@@ -81,7 +81,7 @@ The gate covers the browser, Worker, generated bindings, tooling, portable runti
 
 ## Reusable local admin fixture
 
-Authenticated deployment checks reuse the protected local fixture for ETH `0xE26067c76fdbe877F48b0a8400cf5Db8B47aF0fE`. Use or refresh this fixture before asking the user for credentials. Its files live outside the repository in `/Users/ivan/.codex/secure/mons-link/`:
+Authenticated deployment checks reuse the protected local fixture for ETH `0xE26067c76fdbe877F48b0a8400cf5Db8B47aF0fE`. Use or refresh this fixture before asking the user for credentials. Its files live outside the repository in `/Users/ivan/Library/Application Support/mons-link/admin-fixture/`, with `/Users/ivan/.codex/secure/mons-link/` as the compatibility symlink:
 
 - `admin-session.json`: persistent session credentials, including refresh and revoke capabilities.
 - `admin-auth.json`: smoke authentication with exactly `uid`, `sessionId`, `accessToken`, `accessExpiresAtMs`, and `refreshToken`.
@@ -94,6 +94,14 @@ Run the local helper from the repository root before authenticated verification:
 node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON /Users/ivan/.codex/secure/mons-link/refresh-admin-session.mjs
 npm run smoke:api -- --base-url https://api.mons.link --read-only --auth-token-fixture /Users/ivan/.codex/secure/mons-link/admin-auth.json --smoke-profile-fixture /Users/ivan/.codex/secure/mons-link/admin-profile.json
 ```
+
+If the Codex alias is missing, run the same helper from durable storage. It recreates the alias without creating another session:
+
+```sh
+node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "/Users/ivan/Library/Application Support/mons-link/admin-fixture/refresh-admin-session.mjs"
+```
+
+The durable directory has mode `0700`, and its files have mode `0600`. Keep it across repository checkouts and Codex cache cleanup. The helper refreshes first, verifies identity and admin eligibility, and only then atomically updates the access-token caches. Refresh and revoke capabilities remain unchanged; the helper has no session-provisioning or database-write path.
 
 The helper verifies the ETH identity, canonical profile, and admin access. Access JWTs last five minutes; the refresh capability remains reusable until revoked. Keep these files protected, never print or commit tokens, and never revoke the persistent admin session during temporary smoke-fixture cleanup. If refresh or identity/admin verification fails, stop authenticated checks and investigate; a deliberate revocation must fail closed. Never overwrite or restore session or ownership rows to reactivate the fixture, or change runtime authentication policy to keep it working.
 
