@@ -1,3 +1,4 @@
+import { createWorkflowBatchFixture } from "./workflowFixture.ts";
 import { eventDocumentFixture } from "./eventCompatibilityFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -103,10 +104,10 @@ function fixture({
     },
     EVENT_PROGRESS_WORKFLOW: {
       ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-      async createBatch() {
+      createBatch: createWorkflowBatchFixture(async (batch) => {
         deliveries.push("workflow");
-        return TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW.createBatch();
-      },
+        return TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW.createBatch(batch);
+      }),
     },
   };
   return {

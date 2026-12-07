@@ -36,7 +36,7 @@ function createDependencies(
   const directories: string[] = [];
   return {
     repoRoot: REPOSITORY_ROOT,
-    nodeVersion: "24.5.0",
+    nodeVersion: "24.11.0",
     processEnv: { PATH: "/bin", CLOUDFLARE_API_TOKEN: "cloudflare-token" },
     pid: 42,
     now: () => 1_750_000_123_456,
@@ -346,11 +346,36 @@ test("production uploads, reads the latest metadata record, then deploys it", ()
   assert.equal(metadataFiles.has(outputFile), true);
 });
 
+test("enforces the supported Node range before starting deployment commands", () => {
+  for (const nodeVersion of [
+    "23.9.0",
+    "24.0.0",
+    "24.10.9",
+    "25.0.0",
+    "25.9.0",
+    "invalid",
+  ]) {
+    const dependencies = createDependencies({ nodeVersion });
+    assert.throws(
+      () => execute(["dry-run"], dependencies),
+      /Node \^24\.11\.0 \|\| >=26\.0\.0 is required/,
+    );
+    assert.deepEqual(dependencies.commands, []);
+  }
+  for (const nodeVersion of [
+    "24.11.0",
+    "24.11.1",
+    "24.12.0",
+    "26.0.0",
+    "27.0.0",
+  ]) {
+    assert.doesNotThrow(() =>
+      execute(["dry-run"], createDependencies({ nodeVersion })),
+    );
+  }
+});
+
 test("preserves deployment validation and subprocess exit codes", () => {
-  assert.throws(
-    () => execute(["dry-run"], createDependencies({ nodeVersion: "23.9.0" })),
-    /Node 24 or newer is required/,
-  );
   assert.throws(
     () => execute(["dry-run"], createDependencies({ exists: () => false })),
     /Pinned Wrangler binary not found/,

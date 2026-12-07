@@ -3,24 +3,24 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": ">=24.0.0"
+    "node": "^24.11.0 || >=26.0.0"
   },
   "dependencies": {
-    "@metaplex-foundation/mpl-bubblegum": "^5.1.0",
+    "@metaplex-foundation/mpl-bubblegum": "^6.0.0",
     "@metaplex-foundation/mpl-core": "^1.10.0",
-    "@metaplex-foundation/umi": "^1.5.1",
-    "@metaplex-foundation/umi-bundle-defaults": "^1.5.1",
+    "@metaplex-foundation/umi": "^1.6.0",
+    "@metaplex-foundation/umi-bundle-defaults": "^1.6.0",
     "@mons/shared": "file:cloud/runtime/shared",
     "@spruceid/siwe-parser": "3.0.0",
     "bs58": "^6.0.0",
     "ethers": "^6.17.0",
-    "glicko2": "^1.2.2",
-    "jose": "^6.2.12",
+    "glicko2": "^1.2.4",
+    "jose": "^6.3.0",
     "mons-rules": "0.4.11",
-    "react": "^19.3.0",
-    "react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "react-icons": "^5.7.0",
-    "styled-components": "^6.5.3",
+    "styled-components": "^6.7.0",
     "tweetnacl": "^1.0.3"
   },
   "scripts": {
@@ -92,41 +92,47 @@
     "check:unused": "knip --no-progress --no-config-hints --include files,dependencies,devDependencies,optionalPeerDependencies,unlisted,unresolved,exports,types,nsExports,nsTypes && knip --no-progress --no-config-hints --production --include files"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.1.6",
+    "@cloudflare/vitest-plugin": "^1.10.4",
     "@eslint/js": "^9.39.5",
-    "@metaplex-foundation/digital-asset-standard-api": "2.0.0",
-    "@types/node": "^26.4.0",
-    "@types/react": "^19.3.0",
+    "@metaplex-foundation/digital-asset-standard-api": "2.1.1",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@types/ws": "^8.18.1",
-    "@typescript-eslint/eslint-plugin": "^8.70.0",
-    "@typescript-eslint/parser": "^8.70.0",
-    "@typescript-eslint/utils": "8.70.0",
-    "@vitejs/plugin-react": "^6.1.1",
+    "@types/ws": "^8.18.2",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "@typescript-eslint/utils": "8.74.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "confusing-browser-globals": "^1.0.11",
     "eslint": "^9.39.5",
     "eslint-plugin-import": "^2.32.0",
     "eslint-plugin-jsx-a11y": "^6.10.2",
     "eslint-plugin-react": "^7.37.5",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "knip": "6.44.1",
-    "miniflare": "5.20260908.0-alpha",
-    "playwright": "1.64.1",
-    "prettier": "^3.9.6",
+    "knip": "6.53.0",
+    "miniflare": "5.20261203.0-beta",
+    "playwright": "1.65.2",
+    "prettier": "^3.10.2",
     "typescript": "^6.0.3",
-    "vite": "^8.3.0",
-    "vite-plugin-checker": "^0.14.5",
-    "vitest": "^4.1.11",
-    "wrangler": "4.130.0",
-    "ws": "^8.21.3"
+    "vite": "^8.4.1",
+    "vite-plugin-checker": "^1.1.0",
+    "vitest": "^5.1.2",
+    "wrangler": "4.171.1",
+    "ws": "^8.23.1"
   },
   "overrides": {
     "@metaplex-foundation/mpl-token-metadata": "3.4.0",
+    "@solana/web3.js": {
+      "jayson": "5.1.0"
+    },
+    "ethers": {
+      "ws": "$ws"
+    },
     "ethjs-unit": {
-      "bn.js": "4.12.3"
+      "bn.js": "4.12.5"
     },
     "number-to-bn": {
-      "bn.js": "4.12.3"
+      "bn.js": "4.12.5"
     }
   }
 }

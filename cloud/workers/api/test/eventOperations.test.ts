@@ -1,3 +1,7 @@
+import {
+  createWorkflowBatchFixture,
+  unexpectedWorkflowSubscription,
+} from "./workflowFixture.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import { eventRecordFixture } from "./eventCompatibilityFixture.ts";
 import { LEGACY_CORE_PRIZES_EVENT_ID } from "@mons/shared/event-prizes";
@@ -353,15 +357,16 @@ function workflowEnvironment(
     sendEvent: async () => undefined,
     status: async () => ({ status: "waiting" as const }),
     terminate: async () => undefined,
+    subscribe: unexpectedWorkflowSubscription,
   } satisfies WorkflowInstance;
   return {
     ...TELEGRAM_TEST_ENV,
     EVENT_PROGRESS_WORKFLOW: {
       create: async () => instance,
-      createBatch: async () => {
+      createBatch: createWorkflowBatchFixture(async () => {
         onCreate();
         return [instance];
-      },
+      }),
       deleteBatch: async () => ({ deleted: [], errors: [] }),
       get: async () => (onGet ? onGet() : instance),
     },

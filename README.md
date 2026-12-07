@@ -30,7 +30,7 @@ Invite metadata, automatch, profile-game discovery and projections, wagers and r
 
 ## Setup and development
 
-Use Node.js 24 or newer:
+Use a Node.js version matching `^24.11.0 || >=26.0.0`:
 
 ```sh
 npm ci

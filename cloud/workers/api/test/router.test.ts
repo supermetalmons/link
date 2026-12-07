@@ -25,6 +25,7 @@ const ctx: ExecutionContext = {
     return assert.fail("Unexpected tracing");
   },
   abort: () => assert.fail("Unexpected context abort"),
+  mapVirtualHost: () => assert.fail("Unexpected virtual host mapping"),
 };
 
 const contextRoutes: { path: string; override?: keyof Overrides }[] = [

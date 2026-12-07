@@ -68,7 +68,7 @@ The [canonical cleanup report](../cloud/reports/canonical-cleanup-2026-11-01.md)
 
 ## Validation
 
-Use Node.js 24 or newer. For broad dependency, contract, or stateful changes, install the pinned packages and run the complete gate:
+Use a Node.js version matching `^24.11.0 || >=26.0.0`. For broad dependency, contract, or stateful changes, install the pinned packages and run the complete gate:
 
 ```sh
 npm ci

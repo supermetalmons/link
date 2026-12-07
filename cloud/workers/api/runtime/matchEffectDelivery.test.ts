@@ -1,3 +1,4 @@
+import { createWorkflowBatchFixture } from "../test/workflowFixture.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 import { runInCanonicalMatchWriterFixture as runInDurableObject } from "./canonicalMatchTestFixture.ts";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
@@ -67,11 +68,11 @@ function environment(onDispatch: () => Promise<void>) {
       create: async () => {
         throw new Error("unexpected-workflow-create");
       },
-      createBatch: async () => {
+      createBatch: createWorkflowBatchFixture(async () => {
         dispatched++;
         await onDispatch();
         return [];
-      },
+      }),
       get: async () => {
         throw new Error("workflow-not-found");
       },

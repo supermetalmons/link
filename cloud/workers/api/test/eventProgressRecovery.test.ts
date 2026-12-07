@@ -1,3 +1,7 @@
+import {
+  createWorkflowBatchFixture,
+  unexpectedWorkflowSubscription,
+} from "./workflowFixture.ts";
 import { requiredFixture } from "./requiredFixture.ts";
 import { retainEventProgressRecord } from "../../../runtime/eventProgressRecords.js";
 import assert from "node:assert/strict";
@@ -58,17 +62,18 @@ async function fixture(runAtMs: number | null = 20_000_000) {
       if (!exists) throw new Error("instance-missing");
       return { status };
     },
+    subscribe: unexpectedWorkflowSubscription,
   };
   const env: Env = {
     ...TELEGRAM_TEST_ENV,
     EVENT_PROGRESS_WORKFLOW: {
       create: async () => instance,
-      createBatch: async () => {
+      createBatch: createWorkflowBatchFixture(async () => {
         calls.push("create");
         if (exists) throw new Error("instance-exists");
         exists = true;
         return [instance];
-      },
+      }),
       deleteBatch: async () => ({ deleted: [], errors: [] }),
       get: async () => {
         calls.push("get");
@@ -211,9 +216,11 @@ for (const phase of ["create", "status", "delete", "recreate"] as const) {
     } else {
       if (phase === "create") f.setExists(false);
       else f.setStatus("errored");
-      f.env.EVENT_PROGRESS_WORKFLOW.createBatch = async () => {
-        throw failure;
-      };
+      f.env.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+        async () => {
+          throw failure;
+        },
+      );
     }
     await assert.rejects(f.dispatch(), (error) => error === failure);
     assert.equal(
@@ -233,11 +240,13 @@ test("lookup failure after an empty creation result remains retryable and preser
   const get = f.env.EVENT_PROGRESS_WORKFLOW.get;
   let reads = 0;
   f.setExists(false);
-  f.env.EVENT_PROGRESS_WORKFLOW.createBatch = async () => {
-    f.calls.push("create");
-    f.setExists(true);
-    return [];
-  };
+  f.env.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async () => {
+      f.calls.push("create");
+      f.setExists(true);
+      return [];
+    },
+  );
   f.env.EVENT_PROGRESS_WORKFLOW.get = async (id) => {
     if (++reads === 2) {
       f.calls.push("get");
@@ -273,16 +282,18 @@ for (const reason of ["missing", "retention-expired"] as const) {
     }
     f.setExists(false);
     const create = f.env.EVENT_PROGRESS_WORKFLOW.createBatch;
-    f.env.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-      assert.deepEqual(items, [
-        {
-          id: f.plan.workflowId,
-          params: f.plan.params,
-          retention: { successRetention: "1 day", errorRetention: "30 days" },
-        },
-      ]);
-      return create(items);
-    };
+    f.env.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+      async (items) => {
+        assert.deepEqual(items, [
+          {
+            id: f.plan.workflowId,
+            params: f.plan.params,
+            retention: { successRetention: "1 day", errorRetention: "30 days" },
+          },
+        ]);
+        return create(items);
+      },
+    );
     await f.dispatch();
     assert.deepEqual(f.calls, ["get", "create", "status"]);
     assert.equal(
@@ -316,11 +327,13 @@ for (const race of ["concurrent-create", "ambiguous-create"] as const) {
     const f = await fixture();
     f.setExists(false);
     const create = f.env.EVENT_PROGRESS_WORKFLOW.createBatch;
-    f.env.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-      if (race === "concurrent-create") f.setExists(true);
-      await create(items);
-      throw new Error("provider-response-lost");
-    };
+    f.env.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+      async (items) => {
+        if (race === "concurrent-create") f.setExists(true);
+        await create(items);
+        throw new Error("provider-response-lost");
+      },
+    );
     await f.dispatch();
     assert.deepEqual(f.calls, ["get", "create", "get", "status"]);
     assert.equal(

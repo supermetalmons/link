@@ -8,7 +8,7 @@ export type { EmojiId } from "@mons/shared/appearance";
 
 export const emojipackSize = PROFILE_FALLBACK_EMOJI_COUNT;
 export const swagpackStart = 1000;
-export const swagpackEnd = 1466;
+const swagpackEnd = 1466;
 const swagpackSize = swagpackEnd - swagpackStart + 1;
 
 export const emojis = {

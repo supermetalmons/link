@@ -205,13 +205,18 @@ function execute(
   dependencies: FrontendRuntimeDependencies = createDefaultDependencies(),
 ): void {
   const options = parseArgs(argv);
-  const nodeMajor = Number.parseInt(
-    dependencies.nodeVersion.split(".")[0]!,
-    10,
-  );
-  if (!Number.isFinite(nodeMajor) || nodeMajor < 24) {
+  const [major, minor] = dependencies.nodeVersion.split(".");
+  const nodeMajor = Number(major);
+  const nodeMinor = Number(minor);
+  if (
+    !Number.isInteger(nodeMajor) ||
+    !Number.isInteger(nodeMinor) ||
+    nodeMajor < 24 ||
+    nodeMajor === 25 ||
+    (nodeMajor === 24 && nodeMinor < 11)
+  ) {
     throw new DeployError(
-      `Node 24 or newer is required; current version is ${dependencies.nodeVersion}.`,
+      `Node ^24.11.0 || >=26.0.0 is required; current version is ${dependencies.nodeVersion}.`,
     );
   }
   if (!dependencies.exists(dependencies.wranglerExecutable)) {

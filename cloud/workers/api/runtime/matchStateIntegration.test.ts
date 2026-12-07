@@ -638,6 +638,9 @@ describe("canonical match room integration", () => {
 
   it("preserves live snapshot revisions and sockets when canonical records are initialized", async () => {
     const { room, rpc, inviteId, input } = await fixture();
+    const persistedMatch = matchDocumentFixture(
+      JSON.parse(canonicalMatchStateJson(match)),
+    );
     await runInDurableObject(room, (instance) => {
       const target = instance as unknown as {
         matchSync: {
@@ -653,8 +656,8 @@ describe("canonical match room integration", () => {
               epoch: input.epoch,
               revision: 1,
               status: "changed",
-              playerMatch: match,
-              opponentMatch: { ...match, color: "black" },
+              playerMatch: persistedMatch,
+              opponentMatch: { ...persistedMatch, color: "black" },
             };
     });
     const initial = await admittedApplicationRoom(room).readMatches(

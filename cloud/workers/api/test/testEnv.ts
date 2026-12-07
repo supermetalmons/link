@@ -1,3 +1,8 @@
+import {
+  createWorkflowBatchFixture,
+  unexpectedWorkflowSubscription,
+} from "./workflowFixture.ts";
+
 const queue = {
   metrics: async () => ({ backlogCount: 0, backlogBytes: 0 }),
   send: async () => ({
@@ -32,12 +37,13 @@ const workflowInstance = {
   resume: async () => undefined,
   sendEvent: async () => undefined,
   status: async () => ({ status: "complete" as const }),
+  subscribe: unexpectedWorkflowSubscription,
   terminate: async () => undefined,
 } satisfies WorkflowInstance;
 
 const workflow = {
   create: async () => workflowInstance,
-  createBatch: async () => [workflowInstance],
+  createBatch: createWorkflowBatchFixture(async () => [workflowInstance]),
   deleteBatch: async () => ({ deleted: [], errors: [] }),
   get: async () => workflowInstance,
 } satisfies Workflow;

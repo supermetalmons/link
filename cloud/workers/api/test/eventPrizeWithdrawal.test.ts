@@ -1,3 +1,7 @@
+import {
+  createWorkflowBatchFixture,
+  unexpectedWorkflowSubscription,
+} from "./workflowFixture.ts";
 import { requiredFixture } from "./requiredFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -448,13 +452,14 @@ function workflow(
     sendEvent: async () => undefined,
     status: async () => status(),
     terminate: async () => undefined,
+    subscribe: unexpectedWorkflowSubscription,
   } satisfies WorkflowInstance;
   return {
     create: async () => instance,
-    createBatch: async (batch) => {
+    createBatch: createWorkflowBatchFixture(async (batch) => {
       onCreate(batch);
       return createExisting ? [] : [instance];
-    },
+    }),
     deleteBatch: async () => ({ deleted: [], errors: [] }),
     get: async () => {
       onGet();

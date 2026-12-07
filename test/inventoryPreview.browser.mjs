@@ -1,11 +1,13 @@
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import {
+  browserServerOrigin,
+  createBrowserViteServer as createServer,
+} from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createServer } from "vite";
 
 const require = createRequire(import.meta.url);
 /** @type {typeof import("playwright")} */
@@ -132,7 +134,6 @@ async function fixture(run, { eventPrizes = true } = {}) {
   );
   const server = await createServer({
     root: repository,
-    configFile: false,
     logLevel: "error",
     cacheDir: `node_modules/.vite-inventory-preview-${process.pid}`,
     optimizeDeps: {

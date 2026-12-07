@@ -40,8 +40,8 @@ const BINDINGS: readonly MaintenanceBinding[] = [
 const DEADLINE_MS = 60_000;
 const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 const PINNED_VERSIONS = {
-  wrangler: "4.130.0",
-  miniflare: "5.20260908.0-alpha",
+  wrangler: "4.171.1",
+  miniflare: "5.20261203.0-beta",
 } as const;
 
 type Coordinates = ReturnType<typeof resolveD1Coordinates>;

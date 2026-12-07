@@ -1,3 +1,4 @@
+import { createWorkflowBatchFixture } from "./workflowFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { EventCommand } from "../../../runtime/eventCommands.js";
@@ -382,10 +383,10 @@ test("rediscovery preserves a persisted three-hour reminder without creating a f
         ...TELEGRAM_TEST_ENV,
         EVENT_PROGRESS_WORKFLOW: {
           ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-          createBatch: async (options) => {
+          createBatch: createWorkflowBatchFixture(async (options) => {
             dispatched.push(...options);
             return [];
-          },
+          }),
         },
       };
       await scheduleEventAnnouncements(
@@ -815,14 +816,14 @@ test("sweep scheduling persists before dispatch and preserves an existing first 
     ...TELEGRAM_TEST_ENV,
     EVENT_PROGRESS_WORKFLOW: {
       ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-      createBatch: async (options) => {
+      createBatch: createWorkflowBatchFixture(async (options) => {
         assert.deepEqual(
           memory.get(`eventProgressOutbox/${candidate.outboxId}`),
           candidate.outbox,
         );
         requests.push(...options);
         return [];
-      },
+      }),
     },
   };
 
@@ -865,9 +866,9 @@ test("failed sweep dispatch retains its marker for another attempt", async () =>
     ...TELEGRAM_TEST_ENV,
     EVENT_PROGRESS_WORKFLOW: {
       ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-      createBatch: async () => {
+      createBatch: createWorkflowBatchFixture(async () => {
         throw new Error("workflow-unavailable");
-      },
+      }),
       get: async () => {
         throw new Error("workflow-not-found");
       },

@@ -1,4 +1,5 @@
 import { requiredFixture } from "../test/requiredFixture.ts";
+import { createWorkflowBatchFixture } from "../test/workflowFixture.ts";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import {
   canonicalRatingFixture,
@@ -270,6 +271,7 @@ export function createCombinedCronWorkflowRecorder(
       resume: unexpected,
       terminate: unexpected,
       sendEvent: unexpected,
+      subscribe: unexpected,
     };
     instances.set(id, instance);
     return instance;
@@ -290,7 +292,7 @@ export function createCombinedCronWorkflowRecorder(
   const workflow: Env["EVENT_PROGRESS_WORKFLOW"] = {
     create: unexpected,
     deleteBatch: unexpected,
-    async createBatch(items) {
+    createBatch: createWorkflowBatchFixture(async (items) => {
       onCall();
       return items.map((item) => {
         if (!item.id || !item.params || instances.has(item.id))
@@ -299,7 +301,7 @@ export function createCombinedCronWorkflowRecorder(
         operations.push({ operation: "createBatch", id: item.id });
         return addInstance(item.id, "waiting");
       });
-    },
+    }),
     async get(id) {
       onCall();
       operations.push({ operation: "get", id });

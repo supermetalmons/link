@@ -1,3 +1,7 @@
+import {
+  createWorkflowBatchFixture,
+  unexpectedWorkflowSubscription,
+} from "./workflowFixture.ts";
 import { requiredFixture } from "./requiredFixture.ts";
 import { createHash } from "node:crypto";
 import {
@@ -180,6 +184,7 @@ function workflowEnvironment({
       sendEvent: async () => undefined,
       status: async () => ({ status }),
       terminate: async () => undefined,
+      subscribe: unexpectedWorkflowSubscription,
     };
     instances.set(id, instance);
     return instance;
@@ -190,14 +195,14 @@ function workflowEnvironment({
     EVENT_PROGRESS_WORKFLOW: {
       create: async (options) =>
         addInstance(options?.id || crypto.randomUUID()),
-      createBatch: async (items) => {
+      createBatch: createWorkflowBatchFixture(async (items) => {
         onCreate();
         return items.map(({ id }) => {
           const instanceId = id || crypto.randomUUID();
           if (instances.has(instanceId)) throw new Error("instance-exists");
           return addInstance(instanceId);
         });
-      },
+      }),
       deleteBatch: async () => ({ deleted: [], errors: [] }),
       get: async (id) => {
         const instance = instances.get(id);
@@ -282,18 +287,19 @@ for (const scenario of ["outbox-read", "outbox-dispatch"] as const) {
       const environment = workflowEnvironment();
       const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
       const get = environment.EVENT_PROGRESS_WORKFLOW.get;
-      environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-        if (
-          scenario === "outbox-dispatch" &&
-          requiredFixture(items[0]).id === outbox.plan.workflowId
-        ) {
-          await healthyDispatched.promise;
-          throw failure;
-        }
-        for (const item of items) reasons.add(item.params!.reason);
-        if (reasons.size === 4) healthyDispatched.resolve();
-        return create(items);
-      };
+      environment.EVENT_PROGRESS_WORKFLOW.createBatch =
+        createWorkflowBatchFixture(async (items) => {
+          if (
+            scenario === "outbox-dispatch" &&
+            requiredFixture(items[0]).id === outbox.plan.workflowId
+          ) {
+            await healthyDispatched.promise;
+            throw failure;
+          }
+          for (const item of items) reasons.add(item.params!.reason);
+          if (reasons.size === 4) healthyDispatched.resolve();
+          return create(items);
+        });
       environment.EVENT_PROGRESS_WORKFLOW.get = async (id) => {
         if (scenario === "outbox-dispatch" && id === outbox.plan.workflowId)
           throw failure;
@@ -356,11 +362,12 @@ test(
     const reasons = new Set<string>();
     const environment = workflowEnvironment();
     const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
-    environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-      for (const item of items) reasons.add(item.params!.reason);
-      if (reasons.size === 2) healthyDispatched.resolve();
-      return create(items);
-    };
+    environment.EVENT_PROGRESS_WORKFLOW.createBatch =
+      createWorkflowBatchFixture(async (items) => {
+        for (const item of items) reasons.add(item.params!.reason);
+        if (reasons.size === 2) healthyDispatched.resolve();
+        return create(items);
+      });
     await assert.rejects(
       sweepEventProgress(environment, {
         now: () => 1_000,
@@ -420,12 +427,14 @@ test(
     );
     const environment = workflowEnvironment();
     const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
-    environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-      const reason = requiredFixture(items[0]).params!.reason;
-      if (reason === "outbox") await wait("outbox");
-      if (reason === "scheduled-start-reconciliation") await wait("scheduled");
-      return create(items);
-    };
+    environment.EVENT_PROGRESS_WORKFLOW.createBatch =
+      createWorkflowBatchFixture(async (items) => {
+        const reason = requiredFixture(items[0]).params!.reason;
+        if (reason === "outbox") await wait("outbox");
+        if (reason === "scheduled-start-reconciliation")
+          await wait("scheduled");
+        return create(items);
+      });
     const repository = sweepRepository(
       Object.fromEntries(outboxes),
       async (updates) => {
@@ -616,14 +625,15 @@ for (const kind of ["start", "reminder"] as const) {
       const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
       const get = environment.EVENT_PROGRESS_WORKFLOW.get;
       const original = await get(plan.workflowId);
-      environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-        if (requiredFixture(items[0]).id === plan.workflowId) {
-          creates++;
-          operations.push(`create-${creates}`);
-          recreating = false;
-        }
-        return create(items);
-      };
+      environment.EVENT_PROGRESS_WORKFLOW.createBatch =
+        createWorkflowBatchFixture(async (items) => {
+          if (requiredFixture(items[0]).id === plan.workflowId) {
+            creates++;
+            operations.push(`create-${creates}`);
+            recreating = false;
+          }
+          return create(items);
+        });
       environment.EVENT_PROGRESS_WORKFLOW.get = async (id) =>
         id === plan.workflowId
           ? {
@@ -633,6 +643,7 @@ for (const kind of ["start", "reminder"] as const) {
               terminate: () => original.terminate(),
               restart: () => original.restart(),
               sendEvent: (event) => original.sendEvent(event),
+              subscribe: (options) => original.subscribe(options),
               status: async () => {
                 recreating = true;
                 providerStarted.resolve();
@@ -856,13 +867,15 @@ test("scheduled recovery rotates beyond 1,000 events in bounded pages", async ()
   const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
   const seen = new Set<string>();
   let count = 0;
-  environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-    for (const item of items) {
-      seen.add(item.params!.eventId);
-      count += 1;
-    }
-    return create(items);
-  };
+  environment.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      for (const item of items) {
+        seen.add(item.params!.eventId);
+        count += 1;
+      }
+      return create(items);
+    },
+  );
   for (let page = 0; page < 11; page += 1) {
     const before = count;
     await sweepEventProgress(environment, {
@@ -892,10 +905,12 @@ test("announcement budget defers a background suffix without wrapping or skippin
   const environment = workflowEnvironment();
   const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
   const created: EventProgressWorkflowParams[] = [];
-  environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-    created.push(...items.map(({ params }) => params!));
-    return create(items);
-  };
+  environment.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      created.push(...items.map(({ params }) => params!));
+      return create(items);
+    },
+  );
   const repository = sweepRepository({}).value;
   const run = () =>
     sweepEventProgress(environment, {
@@ -952,10 +967,12 @@ test("urgent announcement deadlines are checked independently of the background 
   const environment = workflowEnvironment();
   const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
   const created: Array<{ eventId: string; reason: string }> = [];
-  environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-    for (const item of items) created.push(item.params!);
-    return create(items);
-  };
+  environment.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      for (const item of items) created.push(item.params!);
+      return create(items);
+    },
+  );
   await sweepEventProgress(environment, {
     now: () => nowMs,
     repository: sweepRepository({}).value,
@@ -991,14 +1008,16 @@ test("recovery deduplicates urgent and background rows and bounds event concurre
   const created: string[] = [];
   let running = 0;
   let maximum = 0;
-  environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-    created.push(requiredFixture(items[0]).params!.eventId);
-    running += 1;
-    maximum = Math.max(maximum, running);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    running -= 1;
-    return create(items);
-  };
+  environment.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      created.push(requiredFixture(items[0]).params!.eventId);
+      running += 1;
+      maximum = Math.max(maximum, running);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      running -= 1;
+      return create(items);
+    },
+  );
   await sweepEventProgress(environment, {
     now: () => 1_000,
     repository: sweepRepository({}).value,
@@ -1101,11 +1120,12 @@ for (const method of ["readCursor", "listPage"] as const) {
       const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
       const reasons: string[] = [];
       let checkpoints = 0;
-      environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-        reasons.push(...items.map((item) => item.params!.reason));
-        if (reasons.length === 3) dispatched.resolve();
-        return create(items);
-      };
+      environment.EVENT_PROGRESS_WORKFLOW.createBatch =
+        createWorkflowBatchFixture(async (items) => {
+          reasons.push(...items.map((item) => item.params!.reason));
+          if (reasons.length === 3) dispatched.resolve();
+          return create(items);
+        });
       const failing = {
         ...recovery,
         [method]: async () => {
@@ -1175,10 +1195,12 @@ test("failed recovery queries and checkpoints preserve the cursor for replay", a
   const environment = workflowEnvironment();
   const create = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
   const created: string[] = [];
-  environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-    created.push(requiredFixture(items[0]).id!);
-    return create(items);
-  };
+  environment.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      created.push(requiredFixture(items[0]).id!);
+      return create(items);
+    },
+  );
   for (const failing of [
     {
       ...recovery,
@@ -1232,13 +1254,15 @@ test("a failed concurrent dispatch keeps its sweep admitted until every other pr
   const environment = workflowEnvironment();
   const originalGet = environment.EVENT_PROGRESS_WORKFLOW.get;
   const originalCreate = environment.EVENT_PROGRESS_WORKFLOW.createBatch;
-  environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-    if (requiredFixture(items[0]).id === first.workflowId)
-      throw new Error("first-dispatch-failed");
-    started.resolve();
-    await delayed.promise;
-    return originalCreate(items);
-  };
+  environment.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      if (requiredFixture(items[0]).id === first.workflowId)
+        throw new Error("first-dispatch-failed");
+      started.resolve();
+      await delayed.promise;
+      return originalCreate(items);
+    },
+  );
   environment.EVENT_PROGRESS_WORKFLOW.get = async (id) => {
     if (id === first.workflowId) {
       failed.resolve();
@@ -1347,17 +1371,18 @@ test("both announcements survive slow start dispatch and all three jobs can fail
       return { status: "waiting" };
     };
     const createdIds = new Set<string>();
-    environment.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-      return items.map((item) => {
-        if (item.params?.reason === failureReason) {
-          failedId = item.id;
-          throw new Error("dispatch-failed");
-        }
-        created.push(item.params!.reason);
-        createdIds.add(item.id!);
-        return instance;
+    environment.EVENT_PROGRESS_WORKFLOW.createBatch =
+      createWorkflowBatchFixture(async (items) => {
+        return items.map((item) => {
+          if (item.params?.reason === failureReason) {
+            failedId = item.id;
+            throw new Error("dispatch-failed");
+          }
+          created.push(item.params!.reason);
+          createdIds.add(item.id!);
+          return instance;
+        });
       });
-    };
     environment.EVENT_PROGRESS_WORKFLOW.get = async (id) => {
       if (id === failedId || !createdIds.has(id))
         throw new Error("instance-missing");

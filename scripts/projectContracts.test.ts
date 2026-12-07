@@ -621,7 +621,7 @@ test("package manifests preserve public scripts and deployment command vectors",
   });
   assert.equal(apiPackage.private, true);
   assert.equal(apiPackage.type, "module");
-  assert.equal(rootPackage.dependencies?.jose, "^6.2.12");
+  assert.equal(rootPackage.dependencies?.jose, "^6.3.0");
   assert.equal(rootPackage.dependencies?.["@spruceid/siwe-parser"], "3.0.0");
 
   for (const packageName of [

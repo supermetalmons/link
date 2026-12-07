@@ -1,3 +1,7 @@
+import {
+  createWorkflowBatchFixture,
+  unexpectedWorkflowSubscription,
+} from "../test/workflowFixture.ts";
 import { requiredFixture } from "../test/requiredFixture.ts";
 import { eventApplicationEnvironment } from "./eventApplicationFixture.ts";
 import {
@@ -84,6 +88,7 @@ function environment(
         return { status };
       },
       terminate: async () => {},
+      subscribe: unexpectedWorkflowSubscription,
     };
     instances.set(id, instance);
     return instance;
@@ -96,14 +101,14 @@ function environment(
         await call("create");
         return addInstance(options?.id || crypto.randomUUID());
       },
-      createBatch: async (items) => {
+      createBatch: createWorkflowBatchFixture(async (items) => {
         await call("createBatch");
         return items.map(({ id }) => {
           const instanceId = id || crypto.randomUUID();
           if (instances.has(instanceId)) throw new Error("instance-exists");
           return addInstance(instanceId);
         });
-      },
+      }),
       deleteBatch: async () => ({ deleted: [], errors: [] }),
       get: async (id) => {
         await call("get");
@@ -209,10 +214,12 @@ describe("event-progress Workflow dispatch admissions", () => {
   it("accepts an empty direct creation result without looking up the existing instance", async () => {
     const { plan } = await seedOutbox();
     const f = environment();
-    f.value.EVENT_PROGRESS_WORKFLOW.createBatch = async () => {
-      f.operations.push("createBatch");
-      return [];
-    };
+    f.value.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+      async () => {
+        f.operations.push("createBatch");
+        return [];
+      },
+    );
     f.value.EVENT_PROGRESS_WORKFLOW.get = async () => {
       f.operations.push("get");
       throw new Error("unexpected-direct-dispatch-lookup");
@@ -239,11 +246,13 @@ describe("event-progress Workflow dispatch admissions", () => {
         }
         return get(id);
       };
-      f.value.EVENT_PROGRESS_WORKFLOW.createBatch = async () => {
-        f.operations.push("createBatch");
-        if (creation === "throws") throw new Error("workflow-already-exists");
-        return [];
-      };
+      f.value.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+        async () => {
+          f.operations.push("createBatch");
+          if (creation === "throws") throw new Error("workflow-already-exists");
+          return [];
+        },
+      );
       await withEventProgressDispatchAdmission(
         testEnv.EVENT_DB,
         async (admission) => {
@@ -268,9 +277,11 @@ describe("event-progress Workflow dispatch admissions", () => {
     const f = environment();
     const creationFailure = new Error("workflow-create-failed");
     const lookupFailure = new Error("workflow-lookup-failed");
-    f.value.EVENT_PROGRESS_WORKFLOW.createBatch = async () => {
-      throw creationFailure;
-    };
+    f.value.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+      async () => {
+        throw creationFailure;
+      },
+    );
     f.value.EVENT_PROGRESS_WORKFLOW.get = async () => {
       throw lookupFailure;
     };
@@ -347,9 +358,10 @@ describe("event-progress Workflow dispatch admissions", () => {
         const failure = new Error("provider-dispatch-failed");
         const f = environment();
         if (providerFails) {
-          f.value.EVENT_PROGRESS_WORKFLOW.createBatch = async () => {
-            throw failure;
-          };
+          f.value.EVENT_PROGRESS_WORKFLOW.createBatch =
+            createWorkflowBatchFixture(async () => {
+              throw failure;
+            });
           f.value.EVENT_PROGRESS_WORKFLOW.get = async () => {
             throw new Error("workflow-not-found");
           };
@@ -636,13 +648,15 @@ describe("event-progress Workflow dispatch admissions", () => {
     const f = environment();
     const create = f.value.EVENT_PROGRESS_WORKFLOW.createBatch;
     const get = f.value.EVENT_PROGRESS_WORKFLOW.get;
-    f.value.EVENT_PROGRESS_WORKFLOW.createBatch = async (items) => {
-      if (requiredFixture(items[0]).id === plan.workflowId)
-        throw new Error("outbox-dispatch-failed");
-      started.resolve();
-      await finish.promise;
-      return create(items);
-    };
+    f.value.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+      async (items) => {
+        if (requiredFixture(items[0]).id === plan.workflowId)
+          throw new Error("outbox-dispatch-failed");
+        started.resolve();
+        await finish.promise;
+        return create(items);
+      },
+    );
     f.value.EVENT_PROGRESS_WORKFLOW.get = async (id) => {
       if (id === plan.workflowId) {
         failed.resolve();

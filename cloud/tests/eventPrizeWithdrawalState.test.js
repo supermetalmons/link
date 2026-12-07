@@ -32,6 +32,7 @@ const { createUmi } =
 const {
   TokenProgramVersion,
   TokenStandard,
+  asCurrentMetadataV2,
   findLeafAssetIdPda,
   getTransferInstructionDataSerializer,
   hash,
@@ -300,6 +301,8 @@ const createCompressedPrizeFixture = ({ collectionVerified = true } = {}) => {
     index: nonce,
     proof,
     metadata,
+    currentMetadata: asCurrentMetadataV2({ metadata }),
+    inherited: false,
     rpcAsset: {
       id: compressedAssetAddress,
       interface: "V1_NFT",
