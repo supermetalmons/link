@@ -683,17 +683,20 @@ function createSqlDependencies(
   };
 }
 
-function createProductionDependencies({
-  apiToken = resolveCloudflareToken(),
+async function createProductionDependencies({
+  apiToken,
   fetcher = fetch,
   dataEpoch = 1,
 }: {
   apiToken?: string;
   fetcher?: typeof fetch;
   dataEpoch?: DataEpoch;
-} = {}): Dependencies {
+} = {}): Promise<Dependencies> {
   return createSqlDependencies(
-    createGuardedOperatorRunner({ apiToken, fetcher }),
+    createGuardedOperatorRunner({
+      apiToken: apiToken ?? (await resolveCloudflareToken()),
+      fetcher,
+    }),
     Date.now,
     dataEpoch,
   );
@@ -703,7 +706,7 @@ async function execute(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
   await manageInviteSource(
     args,
-    createProductionDependencies({ dataEpoch: args.dataEpoch ?? 1 }),
+    await createProductionDependencies({ dataEpoch: args.dataEpoch ?? 1 }),
   );
 }
 

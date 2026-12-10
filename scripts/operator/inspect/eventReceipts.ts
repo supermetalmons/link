@@ -231,16 +231,15 @@ function createSqlDependencies(
   };
 }
 
-function createProvider({
+async function createProvider({
   apiToken = process.env.CLOUDFLARE_API_TOKEN,
   fetcher = fetch,
-}: { apiToken?: string; fetcher?: typeof fetch } = {}): Pick<
-  Dependencies,
-  "deployment" | "workflowPage"
+}: { apiToken?: string; fetcher?: typeof fetch } = {}): Promise<
+  Pick<Dependencies, "deployment" | "workflowPage">
 > {
   if (!apiToken)
     throw new Error("Cloudflare authentication is required for receipt status");
-  const config = readOperatorConfiguration();
+  const config = await readOperatorConfiguration();
   const accountId = config.account_id;
   if (
     typeof accountId !== "string" ||

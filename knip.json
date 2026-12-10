@@ -41,7 +41,11 @@
         "test/fixtures/eventPrizeSelectionEnvironment.ts",
         "test/fixtures/leaderboardEnvironment.ts",
         "scripts/board-shell-html.ts!",
-        "scripts/event-social-metadata.ts!"
+        "scripts/event-social-metadata.ts!",
+        "cloudflare.config.ts",
+        "vite.config.mts",
+        "scripts/deploy-cloudflare-api.ts!",
+        "scripts/cloudflare-maintenance.ts!"
       ],
       "project": [
         "src/**/*.{ts,tsx}!",
@@ -53,7 +57,7 @@
         "scripts/test-fixtures/**/*.ts",
         "types/**/*.d.ts",
         "cloud/tests/**/*.js",
-        "*.config.{mts,mjs}"
+        "*.config.{ts,mts,mjs}"
       ],
       "paths": {
         "/src/*": ["./src/*"]
@@ -82,14 +86,18 @@
         "src/index.ts!",
         "test/*.test.ts",
         "test/*.compile.ts",
-        "runtime/**/*.test.ts"
+        "runtime/**/*.test.ts",
+        "cloudflare.config.ts",
+        "vite.config.ts"
       ],
       "project": [
         "src/**/*.ts!",
         "test/**/*.ts",
         "runtime/**/*.ts",
         "vitest.config.ts",
-        "worker-configuration.d.ts"
+        "cloudflare.config.ts",
+        "vite.config.ts",
+        ".cloudflare/types/**/*.d.ts"
       ],
       "vitest": {
         "config": ["vitest.config.ts"]

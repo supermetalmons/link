@@ -90,7 +90,7 @@ function seed(db: DatabaseSync, key = "ticket", timestamp: unknown = 10) {
   );
 }
 
-test("queue inspection uses Wrangler OAuth and only reads without an environment token", () => {
+test("queue inspection uses cf OAuth and only reads without an environment token", () => {
   const child = spawnSync(
     process.execPath,
     [
@@ -101,15 +101,24 @@ test("queue inspection uses Wrangler OAuth and only reads without an environment
       `
       import assert from "node:assert/strict";
       import childProcess from "node:child_process";
+      import { EventEmitter } from "node:events";
       import { syncBuiltinESMExports } from "node:module";
       import { readFileSync, readdirSync } from "node:fs";
       import { activateStrictLocalSchemaFixture } from "./scripts/test-fixtures/strict-local-schema.ts";
       import { DatabaseSync } from "node:sqlite";
       let authCalls = 0;
-      childProcess.spawnSync = (_command, args) => {
-        assert.deepEqual(args, ["auth", "token", "--json"]);
+      childProcess.fork = (_module, args, options) => {
+        assert.deepEqual(args, ["--resolve-token"]);
+        assert.deepEqual(options.stdio, ["ignore", "ignore", "ignore", "ipc"]);
+        assert.equal(options.env.CLOUDFLARE_API_TOKEN, undefined);
         authCalls++;
-        return { status: 0, stdout: JSON.stringify({ type: "oauth", token: "test-oauth-token" }) };
+        const child = new EventEmitter();
+        child.kill = () => true;
+        queueMicrotask(() => {
+          child.emit("message", { token: "test-oauth-token" });
+          child.emit("exit", 0);
+        });
+        return child;
       };
       syncBuiltinESMExports();
       const db = new DatabaseSync(":memory:");

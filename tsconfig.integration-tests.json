@@ -3,7 +3,7 @@
   "include": [
     "test/moveDeliveryIntegration.test.mjs",
     "test/eventDataBoundary.test.mjs",
-    "cloud/workers/api/worker-configuration.d.ts",
+    "cloud/workers/api/.cloudflare/types",
     "src/glicko2.d.ts"
   ]
 }

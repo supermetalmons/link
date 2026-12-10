@@ -22,20 +22,26 @@ type Statement = { sql: string; params?: (string | number | null)[] };
 
 function fixture(t: test.TestContext) {
   const directory = mkdtempSync(resolve(tmpdir(), "guarded-operator-test-"));
-  const configPath = resolve(directory, "wrangler.jsonc");
+  const configPath = resolve(directory, "cloudflare.config.mts");
   writeFileSync(
     configPath,
-    JSON.stringify({
-      account_id: "a".repeat(32),
-      name: "mons-link-api",
-      d1_databases: Object.entries(databaseIds).map(
-        ([binding, database_id]) => ({
-          binding,
-          database_id,
-          database_name: binding,
-        }),
-      ),
-    }),
+    `export default ${JSON.stringify({
+      accountId: "a".repeat(32),
+      worker: {
+        name: "mons-link-api",
+        compatibilityDate: "2026-08-09",
+        env: Object.fromEntries(
+          Object.entries(databaseIds).map(([binding, id]) => [
+            binding,
+            {
+              type: "d1",
+              id,
+              name: binding,
+            },
+          ]),
+        ),
+      },
+    })};`,
   );
   const databases = Object.fromEntries(
     Object.keys(databaseIds).map((binding) => [

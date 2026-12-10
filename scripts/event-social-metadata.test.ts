@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   build,
@@ -52,6 +52,28 @@ test("event metadata replaces only images and supplies accessible JPEG metadata"
     () => withEventSocialImages("<html><head></head><body></body></html>"),
     /missing social image metadata/,
   );
+});
+
+test("the frontend development configuration preserves event metadata", async (t) => {
+  const server = await createServer({
+    root: resolve(import.meta.dirname, ".."),
+    configFile: resolve(import.meta.dirname, "../vite.config.mts"),
+    logLevel: "silent",
+    server: { port: 0, host: "127.0.0.1" },
+  });
+  t.after(async () => {
+    if (server.httpServer && "closeAllConnections" in server.httpServer)
+      server.httpServer.closeAllConnections();
+    await server.close();
+  });
+  await server.listen();
+  const origin = server.resolvedUrls?.local[0];
+  assert.ok(origin);
+  const response = await fetch(new URL("event/test-id?source=shared", origin), {
+    signal: t.signal,
+  });
+  assert.equal(response.status, 200);
+  assertEventImages(await response.text());
 });
 
 test(

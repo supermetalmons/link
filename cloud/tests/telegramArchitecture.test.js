@@ -29,14 +29,7 @@ const telegramClientPaths = new Set([
     "telegramQueue.ts",
   ),
   path.join(repositoryRoot, "cloud", "workers", "api", "test", "testEnv.ts"),
-  path.join(
-    repositoryRoot,
-    "cloud",
-    "workers",
-    "api",
-    "worker-configuration.d.ts",
-  ),
-  path.join(repositoryRoot, "cloud", "workers", "api", "wrangler.jsonc"),
+  path.join(repositoryRoot, "cloud", "workers", "api", "cloudflare.config.ts"),
 ]);
 const sourceExtensions = new Set([
   ".bash",
@@ -55,6 +48,9 @@ const sourceExtensions = new Set([
 ]);
 const ignoredDirectories = new Set([
   ".git",
+  ".cloudflare",
+  ".cache",
+  ".wrangler",
   ".firebase",
   ".vite",
   "build",
@@ -284,7 +280,7 @@ test("admin Telegram scripts use signed commands and durable aliases", () => {
 
 test("admin tools no longer require Firebase Admin credentials", () => {
   assert.equal(fs.existsSync(path.join(adminRoot, "_admin.js")), false);
-  /** @type {{dependencies?: Record<string, string>}} */
+  /** @type {{private: boolean, dependencies?: Record<string, string>}} */
   const manifest = require("../admin/package.json");
   assert.equal(manifest.dependencies?.["firebase-admin"], undefined);
 });

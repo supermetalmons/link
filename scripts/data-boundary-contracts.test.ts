@@ -26,7 +26,7 @@ function visit(node: ts.Node, check: (node: ts.Node) => void): void {
   node.forEachChild((child) => visit(child, check));
 }
 
-test("all Queue producer binding access goes through the strict keyed capability", () => {
+test("all Queue producer binding access goes through the strict keyed capability", async () => {
   const directory = "cloud/workers/api/src";
   const violations: string[] = [];
   for (const file of readdirSync(resolve(root, directory), {
@@ -62,12 +62,9 @@ test("all Queue producer binding access goes through the strict keyed capability
       .sort(),
     [...queueBindings].sort(),
   );
-  const config = ts.parseConfigFileTextToJson(
-    "wrangler.jsonc",
-    readFileSync(resolve(root, "cloud/workers/api/wrangler.jsonc"), "utf8"),
-  );
-  assert.equal(config.error, undefined);
-  const bindings = config.config as {
+  const { readOperatorConfiguration } =
+    await import("./operator/configuration.ts");
+  const bindings = (await readOperatorConfiguration()) as {
     queues: { producers: { binding: string }[] };
   };
   assert.deepEqual(

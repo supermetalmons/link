@@ -14,7 +14,7 @@ import {
   type MaintenanceTransport,
 } from "./guardedMaintenance.ts";
 import {
-  createWranglerRunner,
+  createCloudflareRunner,
   resolveCloudflareToken,
   type SqlRunner,
 } from "./runtime.ts";
@@ -202,14 +202,14 @@ export function createGuardedOperatorRunner({
   createOperationId = randomUUID,
   openSession,
 }: Options = {}): SqlRunner {
-  let token: string | undefined = apiToken;
+  let token = apiToken === undefined ? undefined : Promise.resolve(apiToken);
   const credentials = () => (token ??= resolveCloudflareToken());
-  const read: SqlRunner = (sql, database, bindings) =>
-    createWranglerRunner({ apiToken: credentials(), fetcher, configPath })(
-      sql,
-      database,
-      bindings,
-    );
+  const read: SqlRunner = async (sql, database, bindings) =>
+    createCloudflareRunner({
+      apiToken: await credentials(),
+      fetcher,
+      configPath,
+    })(sql, database, bindings);
   return async (sql, database = PROFILE_DATABASE, bindings = []) => {
     validateBindings(bindings);
     const normalized = singleStatement(sql);
@@ -222,7 +222,7 @@ export function createGuardedOperatorRunner({
     const operation = match?.[1] ?? match?.[3],
       table = match?.[2] ?? match?.[4];
     const allowed = table ? TABLES[table.toLowerCase()] : undefined;
-    const coordinates = resolveD1Coordinates(database, configPath);
+    const coordinates = await resolveD1Coordinates(database, configPath);
     if (
       !allowed ||
       operation?.toUpperCase() !== allowed.operation ||
@@ -237,7 +237,7 @@ export function createGuardedOperatorRunner({
           await import("./remoteMaintenanceBinding.ts")
         ).openRemoteMaintenanceTransport(binding, {
           configPath,
-          apiToken: credentials(),
+          apiToken: await credentials(),
         });
     let failed = false,
       failure: unknown,

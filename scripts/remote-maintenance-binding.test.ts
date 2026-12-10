@@ -61,35 +61,43 @@ type LocalDatabase = {
   ): Promise<Array<{ results: Record<string, unknown>[] }>>;
 };
 
-function configuration(t: test.TestContext) {
+async function configuration(t: test.TestContext) {
   const directory = mkdtempSync(resolve(tmpdir(), "remote-maintenance-test-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const path = resolve(directory, "source.json");
+  const path = resolve(directory, "source.mts");
   writeFileSync(
     path,
-    JSON.stringify({
-      account_id: ACCOUNT,
-      name: "production-worker",
-      compatibility_date: "2026-08-09",
-      vars: { UNRELATED_SECRET: "must-not-be-copied" },
-      services: [{ binding: "UNRELATED", service: "unrelated" }],
-      d1_databases: Object.entries(IDS).map(([binding, database_id]) => ({
-        binding,
-        database_id,
-        database_name: binding,
-        preview_database_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
-      })),
-    }),
+    `export default ${JSON.stringify({
+      accountId: ACCOUNT,
+      worker: {
+        name: "production-worker",
+        compatibilityDate: "2026-08-09",
+        env: {
+          UNRELATED_SECRET: { type: "text", value: "must-not-be-copied" },
+          UNRELATED: { type: "worker", worker: "unrelated" },
+          ...Object.fromEntries(
+            Object.entries(IDS).map(([binding, id]) => [
+              binding,
+              {
+                type: "d1",
+                id,
+                name: binding,
+              },
+            ]),
+          ),
+        },
+      },
+    })};`,
   );
   return {
     path,
     directory,
-    value: remoteMaintenanceConfiguration("PROFILE_DB", path),
+    value: await remoteMaintenanceConfiguration("PROFILE_DB", path),
   };
 }
 
-function nativeFixture(t: test.TestContext) {
-  const source = configuration(t);
+async function nativeFixture(t: test.TestContext) {
+  const source = await configuration(t);
   type Runtime = Awaited<
     ReturnType<NativeMaintenanceDependencies["createRuntime"]>
   >;
@@ -217,7 +225,7 @@ function nativeFixture(t: test.TestContext) {
 }
 
 test("native transport sends one prepared batch in order and reads central control from first-primary", async (t) => {
-  const f = nativeFixture(t),
+  const f = await nativeFixture(t),
     session = await f.open();
   assert.deepEqual(await session.transport.readControl(), [CONTROL]);
   const statements = [
@@ -248,7 +256,7 @@ test("native transport sends one prepared batch in order and reads central contr
 });
 
 test("missing preflight qualification never starts a remote proxy", async (t) => {
-  const f = nativeFixture(t);
+  const f = await nativeFixture(t);
   f.f.failPreflight = true;
   await assert.rejects(f.open(), /startup-unconfirmed/);
   assert.deepEqual(f.calls, ["preflight"]);
@@ -256,7 +264,7 @@ test("missing preflight qualification never starts a remote proxy", async (t) =>
 
 test("startup failure disposes every acquired handle and unexpected bindings fail closed", async (t) => {
   for (const flag of ["failCreate", "failBindings", "extraBinding"] as const) {
-    const f = nativeFixture(t);
+    const f = await nativeFixture(t);
     f.f[flag] = true;
     await assert.rejects(f.open(), /startup-unconfirmed/);
     assert.ok(f.calls.includes("dispose-remote"));
@@ -266,7 +274,7 @@ test("startup failure disposes every acquired handle and unexpected bindings fai
 });
 
 test("both disposals are attempted when one fails", async (t) => {
-  const f = nativeFixture(t),
+  const f = await nativeFixture(t),
     session = await f.open();
   f.f.failLocalDispose = true;
   await assert.rejects(session.dispose(), /disposal-unconfirmed/);
@@ -274,7 +282,7 @@ test("both disposals are attempted when one fails", async (t) => {
 });
 
 test("native batch failure is never retried and cannot widen selected database coverage", async (t) => {
-  const f = nativeFixture(t),
+  const f = await nativeFixture(t),
     session = await f.open();
   f.f.failBatch = true;
   await assert.rejects(
@@ -361,8 +369,8 @@ class FakeChild extends EventEmitter {
   }
 }
 
-function parentFixture(t: test.TestContext, child = new FakeChild()) {
-  const source = configuration(t);
+async function parentFixture(t: test.TestContext, child = new FakeChild()) {
+  const source = await configuration(t);
   let directory = "",
     stopped = 0;
   return {
@@ -391,7 +399,7 @@ function parentFixture(t: test.TestContext, child = new FakeChild()) {
 }
 
 test("parent creates only private exact-binding config, passes credentials over IPC and disposes its child", async (t) => {
-  const f = parentFixture(t),
+  const f = await parentFixture(t),
     session = await f.open(),
     path = resolve(f.directory(), "wrangler.json");
   const config = JSON.parse(readFileSync(path, "utf8"));
@@ -435,15 +443,15 @@ test("parent startup error and malformed IPC close the entire child group and re
   for (const mode of ["startFailure", "invalidResponse"] as const) {
     const child = new FakeChild();
     child[mode] = true;
-    const f = parentFixture(t, child);
+    const f = await parentFixture(t, child);
     await assert.rejects(f.open(), /startup-unconfirmed/);
     assert.equal(f.stopped(), 1);
     assert.equal(existsSync(f.directory()), false);
   }
 });
 
-test("pinned Miniflare accepts the remote native binding options without persistent local storage", (t) => {
-  const source = configuration(t),
+test("pinned Miniflare accepts the remote native binding options without persistent local storage", async (t) => {
+  const source = await configuration(t),
     connection = new URL(
       "http://127.0.0.1:12345",
     ) as RemoteProxyConnectionString;
@@ -496,7 +504,7 @@ test("existing-subdomain preflight is GET-only and rejects absent or malformed a
 });
 
 test("an idle real child tears down its own process group when the parent disconnects", async (t) => {
-  const source = configuration(t);
+  const source = await configuration(t);
   const child = fork(
     resolve(import.meta.dirname, "operator/remoteMaintenanceBinding.ts"),
     ["--remote-maintenance-child"],
@@ -534,7 +542,7 @@ test("an idle real child tears down its own process group when the parent discon
 });
 
 test("asynchronous fork failure without a PID cleans its private directory without awaiting a nonexistent process", async (t) => {
-  const source = configuration(t),
+  const source = await configuration(t),
     child = new FakeChild() as unknown as ChildProcess;
   Object.defineProperty(child, "pid", { value: undefined });
   let directory = "";
@@ -562,7 +570,7 @@ test(
   "real local Miniflare exposes native D1 batches with the production module shape",
   { timeout: 15_000 },
   async (t) => {
-    const source = configuration(t);
+    const source = await configuration(t);
     const options = remoteMaintenanceRuntimeOptions(
       {
         configuration: source.value,
@@ -608,7 +616,7 @@ test("startup diagnostics distinguish native stages while retaining cleanup unce
     ["failBindings", "binding-read"],
     ["extraBinding", "binding-validation"],
   ] as const) {
-    const f = nativeFixture(t);
+    const f = await nativeFixture(t);
     f.f[flag] = true;
     if (flag === "failBindings") f.f.failLocalDispose = true;
     await assert.rejects(f.open(), (error: unknown) => {
@@ -667,7 +675,7 @@ test("parent preserves sanitized child startup diagnostics and rejects unsafe di
       httpStatus: 403,
       cleanupUnconfirmed: false,
     };
-    const f = parentFixture(t, child);
+    const f = await parentFixture(t, child);
     await assert.rejects(f.open(), (error: unknown) => {
       assert.ok(error instanceof RemoteMaintenanceFailure);
       assert.equal(
@@ -686,7 +694,7 @@ test(
   "real child accepts a canonical private temp path and reaches credential preflight without providers",
   { timeout: 10_000 },
   async (t) => {
-    const source = configuration(t),
+    const source = await configuration(t),
       directory = realpathSync(source.directory);
     const child = fork(
       resolve(import.meta.dirname, "operator/remoteMaintenanceBinding.ts"),
@@ -736,10 +744,10 @@ test(
 );
 
 test("maintenance rejects unsupported bindings before opening a child", async (t) => {
-  const source = configuration(t);
+  const source = await configuration(t);
   for (const binding of ["AUTH_STATE_DB", "TELEGRAM_DB", "UNKNOWN"] as const) {
-    assert.throws(
-      () => remoteMaintenanceConfiguration(binding as never, source.path),
+    await assert.rejects(
+      remoteMaintenanceConfiguration(binding as never, source.path),
       /invalid-binding/,
     );
     await assert.rejects(
@@ -759,8 +767,8 @@ test("maintenance rejects unsupported bindings before opening a child", async (t
 });
 
 test("native and parent transports omit readRows and reject unsupported batch bindings", async (t) => {
-  const native = nativeFixture(t),
-    parent = parentFixture(t),
+  const native = await nativeFixture(t),
+    parent = await parentFixture(t),
     nativeSession = await native.open(),
     parentSession = await parent.open();
   try {

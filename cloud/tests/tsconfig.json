@@ -7,7 +7,7 @@
   },
   "include": [
     "./**/*.js",
-    "../workers/api/worker-configuration.d.ts",
+    "../workers/api/.cloudflare/types",
     "../../src/glicko2.d.ts"
   ]
 }

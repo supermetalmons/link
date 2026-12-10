@@ -21,8 +21,8 @@ const uuid = (index: number) =>
   `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
 type JsonRecord = Record<string, unknown>;
 
-function configurationText(): string {
-  return JSON.stringify({
+function configurationText(): JsonRecord {
+  return {
     name: "mons-link-api",
     account_id: ACCOUNT,
     workflows: workflowNames.map((name, index) => ({
@@ -33,7 +33,7 @@ function configurationText(): string {
     queues: { consumers: [{ queue: "do-not-touch" }] },
     triggers: { crons: ["*/5 * * * *"] },
     routes: [{ pattern: "api.mons.link", custom_domain: true }],
-  });
+  };
 }
 
 function fixture() {
@@ -281,27 +281,24 @@ test("requires an explicit Worker version and validates selected Workflow argume
   }
 });
 
-test("parses JSONC and excludes bindings owned by another Worker", () => {
-  const source = JSON.parse(configurationText());
+test("validates normalized configuration and excludes bindings owned by another Worker", () => {
+  const source = configurationText() as JsonRecord & {
+    workflows: JsonRecord[];
+  };
   source.workflows.push({
     name: "external",
     binding: "EXTERNAL",
     script_name: "different-worker",
   });
-  const result = parseWorkflowPublicationConfiguration(
-    `// tracked configuration\n${JSON.stringify(source)}`,
-  );
+  const result = parseWorkflowPublicationConfiguration(source);
   assert.equal(result.workflows.length, 2);
   assert.throws(
-    () =>
-      parseWorkflowPublicationConfiguration(
-        JSON.stringify({ ...source, name: "other" }),
-      ),
+    () => parseWorkflowPublicationConfiguration({ ...source, name: "other" }),
     /invalid tracked/,
   );
   source.workflows.push({ ...source.workflows[0]! });
   assert.throws(
-    () => parseWorkflowPublicationConfiguration(JSON.stringify(source)),
+    () => parseWorkflowPublicationConfiguration(source),
     /duplicate/,
   );
 });

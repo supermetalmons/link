@@ -1,7 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  createWranglerRunner,
+  createCloudflareRunner,
   digest,
   privateDirectory,
   resolveCloudflareToken,
@@ -161,7 +161,7 @@ export async function executeMatchState(
 ): Promise<void> {
   const args = parseMatchStateArgs(argv);
   await manageMatchState(args, {
-    run: createWranglerRunner({ apiToken: resolveCloudflareToken() }),
+    run: createCloudflareRunner({ apiToken: await resolveCloudflareToken() }),
     now: Date.now,
     log: (value) => console.log(JSON.stringify(value)),
   });

@@ -13,8 +13,11 @@ if (!recommendedReactRules)
 
 /** @type {import("@typescript-eslint/utils").TSESLint.FlatConfig.Config[]} */
 const configuration = [
+  { ignores: ["**/.cloudflare/**"] },
   {
     files: [
+      "cloudflare.config.ts",
+      "vite.config.mts",
       "src/**/*.{ts,tsx}",
       "cloud/workers/api/**/*.ts",
       "cloud/runtime/src/**/*.ts",

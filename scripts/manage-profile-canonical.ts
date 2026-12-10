@@ -1,9 +1,4 @@
 import { runGuardedOperatorSqlSync } from "./operator/guardedSql.ts";
-import {
-  DEFAULT_API_CONFIG,
-  resolveD1Binding,
-} from "./operator/configuration.ts";
-import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import {
@@ -22,8 +17,6 @@ type Dependencies = {
 };
 
 const DATABASE = "mons-link-profiles";
-const CONFIG = DEFAULT_API_CONFIG;
-const RELEASE_ENV = "cloud/workers/api/release.env";
 
 function parseArgs(argv: string[]): Operation {
   if (argv.length !== 1) {
@@ -109,64 +102,12 @@ function manageProfileCanonical(
   );
 }
 
-function runWrangler(
-  command: string,
-  strict = false,
-): Array<Record<string, unknown>> {
-  const result = spawnSync(
-    resolve("node_modules/.bin/wrangler"),
-    [
-      "d1",
-      "execute",
-      resolveD1Binding(DATABASE),
-      "--remote",
-      "--config",
-      CONFIG,
-      "--env-file",
-      RELEASE_ENV,
-      "--command",
-      command,
-      "--json",
-    ],
-    {
-      cwd: resolve(import.meta.dirname, ".."),
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-      shell: false,
-    },
-  );
-  if (result.status !== 0) throw new Error("wrangler command failed");
-  const parsed = JSON.parse(String(result.stdout)) as unknown;
-  if (!Array.isArray(parsed)) throw new Error("invalid D1 JSON response");
-  if (strict) {
-    const entry = parsed[0];
-    if (
-      parsed.length !== 1 ||
-      !entry ||
-      typeof entry !== "object" ||
-      Array.isArray(entry) ||
-      entry.success !== true ||
-      !Array.isArray(entry.results)
-    ) {
-      throw new Error("invalid D1 audit response");
-    }
-    return entry.results;
-  }
-  const entry = parsed.find(
-    (value) =>
-      value &&
-      typeof value === "object" &&
-      !Array.isArray(value) &&
-      Array.isArray((value as { results?: unknown }).results),
-  ) as { results?: unknown[] } | undefined;
-  return (entry?.results || []).filter(
-    (value): value is Record<string, unknown> =>
-      !!value && typeof value === "object" && !Array.isArray(value),
-  );
+function runCloudflareQuery(command: string): Array<Record<string, unknown>> {
+  return runGuardedOperatorSqlSync(command, DATABASE);
 }
 
 function readRemoteControl(): Control {
-  const row = runWrangler(
+  const row = runCloudflareQuery(
     "SELECT state FROM profile_canonical_control WHERE singleton = 1",
   )[0];
   const state = row?.state;
@@ -188,7 +129,7 @@ function execute(argv = process.argv.slice(2)): void {
     log: console.log,
     readControl: readRemoteControl,
     readTopologyAudit: () =>
-      runWrangler(CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL, true),
+      runCloudflareQuery(CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL),
     updateState: updateRemoteState,
   });
 }

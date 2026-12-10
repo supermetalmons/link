@@ -1,6 +1,6 @@
+import { readOperatorConfiguration } from "./operator/configuration.ts";
 import { createGuardedOperatorRunner } from "./operator/guardedSql.ts";
-import { existsSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -672,28 +672,16 @@ function createSqlDependencies(
   };
 }
 
-function createRemoteDependencies(
+async function createRemoteDependencies(
   options: {
     fetcher?: typeof fetch;
     apiToken?: string;
     config?: RecordValue;
   } = {},
-): Pick<Dependencies, "assertDeployment"> {
+): Promise<Pick<Dependencies, "assertDeployment">> {
   const fetcher = options.fetcher || fetch,
     apiToken = options.apiToken || process.env.CLOUDFLARE_API_TOKEN;
-  const require = createRequire(import.meta.url),
-    typescript = require("typescript") as typeof import("typescript");
-  const config =
-    options.config ||
-    record(
-      typescript.parseConfigFileTextToJson(
-        "wrangler.jsonc",
-        readFileSync(
-          resolve(import.meta.dirname, "../cloud/workers/api/wrangler.jsonc"),
-          "utf8",
-        ),
-      ).config,
-    );
+  const config = options.config || (await readOperatorConfiguration());
   if (
     !config ||
     typeof config.account_id !== "string" ||
@@ -750,7 +738,7 @@ async function execute(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
   const dependencies = createSqlDependencies(
     createGuardedOperatorRunner(),
-    createRemoteDependencies(),
+    await createRemoteDependencies(),
   );
   await manageAutomatchState(args, dependencies);
 }

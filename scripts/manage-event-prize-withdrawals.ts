@@ -1,10 +1,5 @@
 import { runGuardedOperatorSqlSync } from "./operator/guardedSql.ts";
-import {
-  DEFAULT_API_CONFIG,
-  resolveD1Binding,
-} from "./operator/configuration.ts";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readStoredWithdrawalDocument } from "../cloud/runtime/eventPrizes/records.js";
@@ -32,8 +27,6 @@ type ManagementDependencies = {
 };
 
 const DATABASE = "mons-link-event-prize-withdrawals";
-const CONFIG_PATH = DEFAULT_API_CONFIG;
-const RELEASE_ENV_PATH = "cloud/workers/api/release.env";
 const VALID_STATUSES = new Set([
   "blocked",
   "completed",
@@ -218,45 +211,14 @@ function manageEventPrizeWithdrawals(
   );
 }
 
-function runWrangler(args: string[]): JsonRecord[] {
-  const result = spawnSync(
-    resolve("node_modules/.bin/wrangler"),
-    [
-      "d1",
-      "execute",
-      resolveD1Binding(DATABASE),
-      "--remote",
-      "--config",
-      CONFIG_PATH,
-      "--env-file",
-      RELEASE_ENV_PATH,
-      ...args,
-      "--json",
-    ],
-    {
-      cwd: resolve(import.meta.dirname, ".."),
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      shell: false,
-    },
-  );
-  if (result.status !== 0) {
-    throw new Error("wrangler command failed");
-  }
-  const parsed = JSON.parse(String(result.stdout)) as unknown;
-  if (!Array.isArray(parsed)) throw new Error("invalid D1 JSON response");
-  const entry = parsed.find(
-    (value) => record(value) && Array.isArray(record(value)?.results),
-  ) as JsonRecord | undefined;
-  return entry && Array.isArray(entry.results)
-    ? entry.results.filter((value): value is JsonRecord =>
-        Boolean(record(value)),
-      )
-    : [];
+function runCloudflareQuery(args: string[]): JsonRecord[] {
+  if (args.length !== 2 || args[0] !== "--command" || !args[1])
+    throw new Error("invalid Cloudflare SQL request");
+  return runGuardedOperatorSqlSync(args[1], DATABASE);
 }
 
 function readRemoteControl(): StorageControl {
-  const row = runWrangler([
+  const row = runCloudflareQuery([
     "--command",
     "SELECT storage_mode, previous_storage_mode FROM event_prize_withdrawal_runtime_control WHERE singleton = 1",
   ])[0];
@@ -275,7 +237,7 @@ function readRemoteControl(): StorageControl {
 
 function readRemoteSnapshot(
   dataEpoch: DataEpoch,
-  executeSql: typeof runWrangler = runWrangler,
+  executeSql: typeof runCloudflareQuery = runCloudflareQuery,
 ): WithdrawalSnapshot {
   const snapshot: WithdrawalSnapshot = {};
   for (const row of executeSql([
@@ -319,7 +281,7 @@ function updateRemoteMode({
 function execute(argv = process.argv.slice(2)): void {
   const { operation, dataEpoch } = parseManagementArgs(argv);
   const table = withdrawalManagementTable(dataEpoch);
-  const tables = runWrangler([
+  const tables = runCloudflareQuery([
     "--command",
     `SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('application_data_control', '${table}')`,
   ]);
@@ -329,7 +291,7 @@ function execute(argv = process.argv.slice(2)): void {
     operation !== "status" &&
     tables.some((row) => row.name === "application_data_control")
   ) {
-    const control = runWrangler([
+    const control = runCloudflareQuery([
       "--command",
       "SELECT data_epoch FROM application_data_control WHERE singleton = 1",
     ])[0];

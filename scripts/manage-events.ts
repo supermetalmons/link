@@ -1,11 +1,6 @@
 import { runGuardedOperatorSqlSync } from "./operator/guardedSql.ts";
-import { spawnSync } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  DEFAULT_API_CONFIG,
-  resolveD1Binding,
-} from "./operator/configuration.ts";
 import { readPrivateJson } from "./operator/runtime.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -66,8 +61,6 @@ type ManagementDependencies = {
 };
 
 const DATABASE = "mons-link-events";
-const CONFIG_PATH = DEFAULT_API_CONFIG;
-const RELEASE_ENV_PATH = "cloud/workers/api/release.env";
 
 function validAdmissionId(value: unknown): value is string {
   if (typeof value !== "string" || value.trim() !== value) return false;
@@ -267,40 +260,8 @@ function readAdmissionRecoveryEvidence(
   );
 }
 
-function runWrangler(command: string): JsonRecord[] {
-  const result = spawnSync(
-    resolve("node_modules/.bin/wrangler"),
-    [
-      "d1",
-      "execute",
-      resolveD1Binding(DATABASE),
-      "--remote",
-      "--config",
-      CONFIG_PATH,
-      "--env-file",
-      RELEASE_ENV_PATH,
-      "--command",
-      command,
-      "--json",
-    ],
-    {
-      cwd: resolve(import.meta.dirname, ".."),
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      shell: false,
-    },
-  );
-  if (result.status !== 0) throw new Error("wrangler command failed");
-  const parsed = JSON.parse(String(result.stdout)) as unknown;
-  if (!Array.isArray(parsed)) throw new Error("invalid D1 JSON response");
-  const entry = parsed.find(
-    (value) => record(value) && Array.isArray(record(value)?.results),
-  ) as JsonRecord | undefined;
-  return entry && Array.isArray(entry.results)
-    ? entry.results.filter((value): value is JsonRecord =>
-        Boolean(record(value)),
-      )
-    : [];
+function runCloudflareQuery(command: string): JsonRecord[] {
+  return runGuardedOperatorSqlSync(command, DATABASE);
 }
 
 function optionalCount(value: unknown): number | null {
@@ -322,7 +283,7 @@ function optionalTimestamp(value: unknown): number | null {
 }
 
 function readRemoteControl(): EventControl {
-  const row = runWrangler(
+  const row = runCloudflareQuery(
     "SELECT storage_mode, freeze_generation FROM event_runtime_control WHERE singleton = 1",
   )[0];
   const storageMode = row?.storage_mode;
@@ -353,7 +314,7 @@ function updateRemoteControl({
 
 function readWriteAdmissions(): number {
   const count = Number(
-    runWrangler(
+    runCloudflareQuery(
       "SELECT COUNT(*) AS write_admissions FROM event_write_admissions",
     )[0]?.write_admissions,
   );
@@ -364,7 +325,7 @@ function readWriteAdmissions(): number {
 }
 
 function readWriteAdmissionRows(_nowMs: number): EventWriteAdmissionStatus[] {
-  const rows = runWrangler(
+  const rows = runCloudflareQuery(
     "SELECT admission_id, freeze_generation, created_at_ms, expires_at_ms, CASE WHEN expires_at_ms <= unixepoch() * 1000 THEN 1 ELSE 0 END AS expired FROM event_write_admissions ORDER BY created_at_ms, admission_id",
   );
   return rows.map((row) => {
@@ -398,7 +359,7 @@ function readWriteAdmissionRows(_nowMs: number): EventWriteAdmissionStatus[] {
 function recoverRemoteStaleAdmission(
   admission: EventWriteAdmissionStatus,
   _nowMs: number,
-  executeSql: typeof runWrangler = (command) =>
+  executeSql: typeof runCloudflareQuery = (command) =>
     runGuardedOperatorSqlSync(command, DATABASE),
 ): boolean {
   const rows = executeSql(
@@ -408,7 +369,7 @@ function recoverRemoteStaleAdmission(
 }
 
 function readPendingTransitionRows(
-  executeSql: typeof runWrangler = runWrangler,
+  executeSql: typeof runCloudflareQuery = runCloudflareQuery,
 ): PendingEventTransitionStatus[] {
   return executeSql(
     `SELECT intent.transition_id, intent.event_id, intent.expected_revision,
@@ -463,7 +424,7 @@ function readPendingTransitionRows(
 
 function readActiveLeases(nowMs: number): number {
   const count = Number(
-    runWrangler(
+    runCloudflareQuery(
       `SELECT COUNT(*) AS active_leases FROM event_leases WHERE expires_at_ms > ${nowMs}`,
     )[0]?.active_leases,
   );

@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  createWranglerRunner,
+  createCloudflareRunner,
   resolveCloudflareToken,
   type SqlRunner,
 } from "./operator/runtime.ts";
@@ -28,7 +28,7 @@ type Arguments = { domain: Domain };
 type Dependencies = {
   run: SqlRunner;
   log(value: Record<string, unknown>): void;
-  receiptProvider?: ReturnType<typeof createProvider>;
+  receiptProvider?: Awaited<ReturnType<typeof createProvider>>;
 };
 
 function parseArgs(argv: string[]): Arguments {
@@ -70,12 +70,14 @@ async function inspectState(
 async function execute(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
   const apiToken =
-    args.domain === "event-receipts" ? resolveCloudflareToken() : undefined;
+    args.domain === "event-receipts"
+      ? await resolveCloudflareToken()
+      : undefined;
   await inspectState(args, {
-    run: createWranglerRunner(apiToken ? { apiToken } : {}),
+    run: createCloudflareRunner(apiToken ? { apiToken } : {}),
     log: (value) => console.log(JSON.stringify(value)),
     ...(args.domain === "event-receipts"
-      ? { receiptProvider: createProvider(apiToken ? { apiToken } : {}) }
+      ? { receiptProvider: await createProvider(apiToken ? { apiToken } : {}) }
       : {}),
   });
 }

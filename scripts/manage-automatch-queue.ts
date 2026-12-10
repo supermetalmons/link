@@ -6,7 +6,7 @@ import {
   AUTOMATCH_QUEUE_SCHEMA_OBJECTS,
 } from "../cloud/workers/api/src/automatchQueueSql.ts";
 import {
-  createWranglerRunner,
+  createCloudflareRunner,
   resolveCloudflareToken,
   type SqlRunner,
 } from "./operator/runtime.ts";
@@ -79,11 +79,11 @@ export async function manageAutomatchQueue(
 
 export async function execute(
   argv = process.argv.slice(2),
-  createRunner: typeof createWranglerRunner = createWranglerRunner,
+  createRunner: typeof createCloudflareRunner = createCloudflareRunner,
 ): Promise<void> {
   const args = parseArgs(argv);
   await manageAutomatchQueue(args, {
-    run: createRunner({ apiToken: resolveCloudflareToken() }),
+    run: createRunner({ apiToken: await resolveCloudflareToken() }),
     log: (value) => console.log(JSON.stringify(value)),
   });
 }

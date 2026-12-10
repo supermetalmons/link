@@ -1,11 +1,9 @@
 import type { SpawnSyncReturns } from "node:child_process";
+import { resolve } from "node:path";
 
-const { resolve } = require("node:path");
-
-export type SpawnResult = Pick<SpawnSyncReturns<Buffer>, "error" | "status">;
+type SpawnResult = Pick<SpawnSyncReturns<Buffer>, "error" | "status">;
 export type ProcessEnvironment = Record<string, string | undefined>;
-type CommandRuntime = {
-  repoRoot: string;
+export type CommandRuntime = {
   spawn: (
     command: string,
     args: string[],
@@ -18,9 +16,8 @@ type CommandRuntime = {
   ) => SpawnResult;
 };
 
-class DeployError extends Error {
+export class DeployError extends Error {
   exitCode: number;
-
   constructor(message: string, exitCode = 1) {
     super(message);
     this.name = "DeployError";
@@ -28,81 +25,89 @@ class DeployError extends Error {
   }
 }
 
-function stripEnvironment(
-  source: ProcessEnvironment,
-  shouldStrip: (normalizedName: string) => boolean,
-): ProcessEnvironment {
-  const environment = { ...source };
-  for (const name of Object.keys(environment)) {
-    if (shouldStrip(name.toUpperCase())) {
-      delete environment[name];
-    }
-  }
-  return environment;
+function stripEnvironment(source: ProcessEnvironment): ProcessEnvironment {
+  return Object.fromEntries(
+    Object.entries(source).filter(([name]) => {
+      const key = name.toUpperCase();
+      return !(
+        /^(?:VITE_|CLOUDFLARE_|CF_|WRANGLER_|MONS_RELEASE_)/.test(key) ||
+        [
+          "DOTENV_KEY",
+          "NODE_ENV",
+          "NODE_OPTIONS",
+          "NODE_PATH",
+          "DEBUG",
+        ].includes(key)
+      );
+    }),
+  );
 }
 
-function createWranglerEnvironment(
+export function createBuildEnvironment(
   source: ProcessEnvironment,
-  logDirectory: string,
+  now: () => number,
 ): ProcessEnvironment {
   return {
-    ...source,
-    WRANGLER_LOG_PATH: logDirectory,
-    WRANGLER_LOG_SANITIZE: "true",
-    WRANGLER_SEND_ERROR_REPORTS: "false",
-    WRANGLER_SEND_METRICS: "false",
+    ...stripEnvironment(source),
+    NODE_ENV: "production",
+    MONS_RELEASE_BUILD: "1",
+    CF_SEND_TELEMETRY: "false",
+    VITE_APPLE_CLIENT_ID: "",
+    VITE_APP_TITLE: "",
+    VITE_BUILD_DATETIME: String(Math.floor(now() / 1000)),
   };
 }
 
-function readCloudflareApiToken({
-  tokenFile,
-  environment,
-  readFile,
-}: {
-  tokenFile?: string;
-  environment: ProcessEnvironment;
-  readFile: (path: string, encoding: "utf8") => string;
-}): string {
-  if (tokenFile) {
-    let token: string;
-    try {
-      token = readFile(resolve(tokenFile), "utf8").trim();
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new DeployError(`Unable to read --token-file: ${detail}`);
-    }
-    if (!token) {
-      throw new DeployError("The Cloudflare token file is empty.");
-    }
-    return token;
-  }
+export function createCliEnvironment(
+  source: ProcessEnvironment,
+  accountId: string,
+  token?: string,
+): ProcessEnvironment {
+  return {
+    ...stripEnvironment(source),
+    CI: "1",
+    CF_SEND_TELEMETRY: "false",
+    WRANGLER_LOG_SANITIZE: "true",
+    WRANGLER_SEND_METRICS: "false",
+    CLOUDFLARE_ACCOUNT_ID: accountId,
+    ...(token === undefined ? {} : { CLOUDFLARE_API_TOKEN: token }),
+  };
+}
 
-  const token = (environment.CLOUDFLARE_API_TOKEN || "").trim();
-  if (!token) {
-    throw new DeployError(
-      "Missing Cloudflare authentication. Pass --token-file or set CLOUDFLARE_API_TOKEN.",
-    );
+export function readTokenFile(
+  tokenFile: string,
+  readFile: (path: string, encoding: "utf8") => string,
+): string {
+  let token: string;
+  try {
+    token = readFile(resolve(tokenFile), "utf8").trim();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new DeployError(`Unable to read --token-file: ${detail}`);
   }
+  if (!token || /[\r\n]/.test(token))
+    throw new DeployError(
+      "The Cloudflare token file must contain one bearer token.",
+    );
   return token;
 }
 
-function runCommand(
+export function runCommand(
   command: string,
   args: string[],
+  cwd: string,
   environment: ProcessEnvironment,
   label: string,
   runtime: CommandRuntime,
 ): void {
   const result = runtime.spawn(command, args, {
-    cwd: runtime.repoRoot,
+    cwd,
     env: environment,
     stdio: "inherit",
     shell: false,
   });
-
-  if (result.error) {
+  if (result.error)
     throw new DeployError(`${label} could not start: ${result.error.message}`);
-  }
   if (result.status !== 0) {
     const exitCode = result.status ?? 1;
     throw new DeployError(
@@ -112,35 +117,11 @@ function runCommand(
   }
 }
 
-function findLatestJsonRecord(
-  contents: string,
-  predicate: (record: Record<string, unknown>) => boolean,
-): Record<string, unknown> | undefined {
-  for (const line of contents.trim().split(/\r?\n/).reverse()) {
-    try {
-      const record = JSON.parse(line) as Record<string, unknown>;
-      if (predicate(record)) {
-        return record;
-      }
-    } catch {}
-  }
-  return undefined;
+export function reportDeployError(error: unknown, prefix: string): void {
+  const exitCode = error instanceof DeployError ? error.exitCode : 1;
+  const message =
+    error instanceof Error ? error.message : "Unexpected failure.";
+  if (exitCode === 0) console.log(message);
+  else console.error(`\n[${prefix}] ${message}\n`);
+  process.exitCode = exitCode;
 }
-
-export type CloudflareRuntime = {
-  DeployError: typeof DeployError;
-  createWranglerEnvironment: typeof createWranglerEnvironment;
-  findLatestJsonRecord: typeof findLatestJsonRecord;
-  readCloudflareApiToken: typeof readCloudflareApiToken;
-  runCommand: typeof runCommand;
-  stripEnvironment: typeof stripEnvironment;
-};
-
-module.exports = {
-  DeployError,
-  createWranglerEnvironment,
-  findLatestJsonRecord,
-  readCloudflareApiToken,
-  runCommand,
-  stripEnvironment,
-};

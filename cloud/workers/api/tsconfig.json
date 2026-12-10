@@ -26,6 +26,8 @@
     "test/**/*.ts",
     "runtime/**/*.ts",
     "vitest.config.ts",
-    "worker-configuration.d.ts"
+    "cloudflare.config.ts",
+    "vite.config.ts",
+    ".cloudflare/types"
   ]
 }

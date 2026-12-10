@@ -8,7 +8,6 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
@@ -16,10 +15,9 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, dirname, relative, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
 import { DEFAULT_API_CONFIG, resolveD1Coordinates } from "./configuration.ts";
+import { resolveCloudflareToken } from "../cloudflare/auth.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -253,7 +251,7 @@ function parseD1Results(response: unknown): JsonRecord[] {
   });
 }
 
-function createWranglerRunner({
+function createCloudflareRunner({
   apiToken = process.env.CLOUDFLARE_API_TOKEN,
   fetcher = fetch,
   configPath = DEFAULT_API_CONFIG,
@@ -265,70 +263,35 @@ function createWranglerRunner({
   return async (sql, database = PROFILE_DATABASE, bindings = []) => {
     if (bindings.length > 100 || Buffer.byteLength(sql) > 90 * 1024)
       throw new Error("D1 query exceeds the bounded SQL or parameter limit");
-    const { accountId, databaseId, binding } = resolveD1Coordinates(
-      database,
-      configPath,
-    );
-    if (apiToken) {
-      const response = await fetcher(
-        `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ sql, params: bindings }),
-          redirect: "error",
-          signal: AbortSignal.timeout(60_000),
-        },
-      );
-      const payload = record(await readResponseJson(response));
-      if (!payload || payload.success !== true)
-        throw new Error("D1 query failed; inspect operator status");
-      return parseD1Results(payload.result);
-    }
-    if (bindings.length > 0 || !sql.trimStart().startsWith("SELECT "))
+    if (
+      !apiToken &&
+      (bindings.length > 0 || !sql.trimStart().startsWith("SELECT "))
+    )
       throw new Error(
         "set CLOUDFLARE_API_TOKEN for parameterized operations; private values must not enter command arguments",
       );
-    const directory = mkdtempSync(resolve(tmpdir(), "mons-operator-sql-"));
-    try {
-      const result = spawnSync(
-        resolve(ROOT, "node_modules/.bin/wrangler"),
-        [
-          "d1",
-          "execute",
-          binding,
-          "--remote",
-          "--command",
-          sql,
-          "--json",
-          "--config",
-          configPath,
-          "--env-file",
-          "cloud/workers/api/release.env",
-        ],
-        {
-          cwd: ROOT,
-          encoding: "utf8",
-          maxBuffer: MAX_FILE_BYTES,
-          shell: false,
-          env: {
-            ...process.env,
-            WRANGLER_LOG_PATH: resolve(directory, "wrangler.log"),
-            WRANGLER_SEND_METRICS: "false",
-          },
+    const { accountId, databaseId } = await resolveD1Coordinates(
+      database,
+      configPath,
+    );
+    const token = apiToken || (await resolveCloudflareToken());
+    const response = await fetcher(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
         },
-      );
-      if (result.status !== 0)
-        throw new Error(
-          "D1 operation failed; keep maintenance controls frozen and retry after inspecting state",
-        );
-      return parseD1Results(parseJson(result.stdout));
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
+        body: JSON.stringify({ sql, params: bindings }),
+        redirect: "error",
+        signal: AbortSignal.timeout(60_000),
+      },
+    );
+    const payload = record(await readResponseJson(response));
+    if (!payload || payload.success !== true)
+      throw new Error("D1 query failed; inspect operator status");
+    return parseD1Results(payload.result);
   };
 }
 
@@ -367,59 +330,13 @@ async function readResponseJson(
   }
 }
 
-function resolveCloudflareToken(): string {
-  if (process.env.CLOUDFLARE_API_TOKEN) return process.env.CLOUDFLARE_API_TOKEN;
-  const directory = privateDirectory(
-    mkdtempSync(resolve(tmpdir(), "mons-operator-auth-")),
-  );
-  try {
-    const result = spawnSync(
-      resolve(ROOT, "node_modules/.bin/wrangler"),
-      ["auth", "token", "--json"],
-      {
-        cwd: ROOT,
-        encoding: "utf8",
-        shell: false,
-        timeout: 60_000,
-        maxBuffer: 64 * 1024,
-        env: {
-          ...process.env,
-          WRANGLER_SEND_METRICS: "false",
-          WRANGLER_LOG_PATH: resolve(directory, "wrangler.log"),
-        },
-      },
-    );
-    if (result.status !== 0)
-      throw new Error(
-        "Cloudflare authentication unavailable; use the existing Wrangler login or CLOUDFLARE_API_TOKEN",
-      );
-    let credentials: JsonRecord | null;
-    try {
-      credentials = record(JSON.parse(result.stdout));
-    } catch {
-      throw new Error(
-        "Cloudflare credential response was invalid; contents were not logged",
-      );
-    }
-    if (
-      !["oauth", "api_token"].includes(String(credentials?.type)) ||
-      typeof credentials?.token !== "string" ||
-      !credentials.token
-    )
-      throw new Error("operator requires an OAuth or API bearer token");
-    return credentials.token;
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
-
 export {
   canonicalJson,
   digest,
   privateDirectory,
   readPrivateJson,
   writePrivateImmutable,
-  createWranglerRunner,
+  createCloudflareRunner,
   readResponseJson,
   resolveCloudflareToken,
   type SqlRunner,

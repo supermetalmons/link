@@ -1,5 +1,4 @@
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { readOperatorConfiguration } from "./operator/configuration.ts";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -10,7 +9,6 @@ import {
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
-const ROOT = resolve(import.meta.dirname, "..");
 type JsonRecord = Record<string, unknown>;
 
 export type PublishWorkflowArguments = {
@@ -119,13 +117,9 @@ export function parsePublishWorkflowArgs(
 }
 
 export function parseWorkflowPublicationConfiguration(
-  text: string,
+  configuration: unknown,
 ): WorkflowPublicationConfiguration {
-  const require = createRequire(import.meta.url);
-  const typescript = require("typescript") as typeof import("typescript");
-  const parsed = typescript.parseConfigFileTextToJson("wrangler.jsonc", text);
-  if (parsed.error) throw new Error("invalid tracked Workflow configuration");
-  const config = record(parsed.config);
+  const config = record(configuration);
   if (
     config.name !== "mons-link-api" ||
     typeof config.account_id !== "string" ||
@@ -525,11 +519,11 @@ export async function executePublishWorkflows(
 ): Promise<void> {
   const args = parsePublishWorkflowArgs(argv);
   const configuration = parseWorkflowPublicationConfiguration(
-    readFileSync(resolve(ROOT, "cloud/workers/api/wrangler.jsonc"), "utf8"),
+    await readOperatorConfiguration(),
   );
   const deps = createWorkflowPublicationDependencies({
     configuration,
-    token: resolveCloudflareToken(),
+    token: await resolveCloudflareToken(),
   });
   const result = await publishCloudflareWorkflows(args, deps);
   deps.log(result);

@@ -14,6 +14,7 @@ playwright-report/
 # Local caches and Cloudflare state
 .cache/
 .wrangler/
+.cloudflare/
 .npm/
 .eslintcache
 *.tsbuildinfo

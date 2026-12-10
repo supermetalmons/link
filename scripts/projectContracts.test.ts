@@ -8,7 +8,6 @@ const {
 }: typeof import("node:fs") = require("node:fs");
 const { resolve }: typeof import("node:path") = require("node:path");
 const test: typeof import("node:test") = require("node:test");
-const typescript: typeof import("typescript") = require("typescript");
 const {
   checkedProjects,
 }: typeof import("./typecheck-coverage.ts") = require("./typecheck-coverage.ts");
@@ -57,21 +56,18 @@ function readJson<T>(relativePath: string): T {
   return JSON.parse(readText(relativePath)) as T;
 }
 
-function readJsonc(relativePath: string): WranglerConfig {
-  const parsed = typescript.parseConfigFileTextToJson(
-    relativePath,
-    readText(relativePath),
-  );
-  if (parsed.error) {
-    assert.fail(
-      typescript.flattenDiagnosticMessageText(parsed.error.messageText, "\n"),
-    );
-  }
-  return parsed.config as WranglerConfig;
+async function readConfiguration(
+  relativePath: string,
+): Promise<WranglerConfig> {
+  const { readOperatorConfiguration } =
+    await import("./operator/configuration.ts");
+  return (await readOperatorConfiguration(
+    resolve(repositoryRoot, relativePath),
+  )) as WranglerConfig;
 }
 
-test("Pages Wrangler configuration preserves its public route and asset contract", () => {
-  const config = readJsonc("wrangler.jsonc");
+test("frontend Cloudflare configuration preserves its public route and asset contract", async () => {
+  const config = await readConfiguration("cloudflare.config.ts");
 
   assert.equal(config.name, "mons-link");
   assert.equal(config.account_id, "e25f90fc073ea309b54b8b5144bf28e0");
@@ -79,7 +75,6 @@ test("Pages Wrangler configuration preserves its public route and asset contract
   assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, true);
   assert.deepEqual(config.assets, {
-    directory: "./build",
     not_found_handling: "single-page-application",
   });
   assert.deepEqual(config.routes, [
@@ -87,12 +82,17 @@ test("Pages Wrangler configuration preserves its public route and asset contract
   ]);
 });
 
-test("API Wrangler configuration preserves its route, secrets, and bindings", () => {
-  const config = readJsonc("cloud/workers/api/wrangler.jsonc");
+test("API Cloudflare configuration preserves its route, secrets, and bindings", async () => {
+  const config = await readConfiguration(
+    "cloud/workers/api/cloudflare.config.ts",
+  );
 
   assert.equal(config.name, "mons-link-api");
   assert.equal(config.account_id, "e25f90fc073ea309b54b8b5144bf28e0");
-  assert.equal(config.main, "src/index.ts");
+  assert.equal(
+    config.main,
+    resolve(repositoryRoot, "cloud/workers/api/src/index.ts"),
+  );
   assert.equal(config.compatibility_date, "2026-08-09");
   assert.deepEqual(config.compatibility_flags, [
     "nodejs_compat",
@@ -106,11 +106,27 @@ test("API Wrangler configuration preserves its route, secrets, and bindings", ()
   assert.deepEqual(config.exports, {
     InviteReactions: { type: "durable-object", storage: "sqlite" },
     EventUpdates: { type: "durable-object", storage: "sqlite" },
+    EventProgressWorkflow: {
+      type: "workflow",
+      name: "mons-link-event-progress-data1",
+    },
+    EventPrizeWithdrawalWorkflow: {
+      type: "workflow",
+      name: "mons-link-event-prize-withdrawal-data1",
+    },
   });
   assert.deepEqual(config.durable_objects, {
     bindings: [
-      { name: "INVITE_REACTIONS", class_name: "InviteReactions" },
-      { name: "EVENT_UPDATES", class_name: "EventUpdates" },
+      {
+        name: "INVITE_REACTIONS",
+        class_name: "InviteReactions",
+        script_name: "mons-link-api",
+      },
+      {
+        name: "EVENT_UPDATES",
+        class_name: "EventUpdates",
+        script_name: "mons-link-api",
+      },
     ],
   });
   assert.equal(config.migrations, undefined);
@@ -119,11 +135,13 @@ test("API Wrangler configuration preserves its route, secrets, and bindings", ()
       binding: "EVENT_PROGRESS_WORKFLOW",
       name: "mons-link-event-progress-data1",
       class_name: "EventProgressWorkflow",
+      script_name: "mons-link-api",
     },
     {
       binding: "EVENT_PRIZE_WITHDRAWAL_WORKFLOW",
       name: "mons-link-event-prize-withdrawal-data1",
       class_name: "EventPrizeWithdrawalWorkflow",
+      script_name: "mons-link-api",
     },
   ]);
   assert.deepEqual(Object.keys(config.vars || {}).sort(), [
@@ -332,7 +350,7 @@ test("ephemeral auth state does not use Firestore collection paths", () => {
   }
 });
 
-test("Wrangler release environment contains no active values", () => {
+test("legacy release environment contains no active values", () => {
   const activeLines = readText("cloud/workers/api/release.env")
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -412,7 +430,7 @@ test("completed cleanup ingress stays retired while permanent match writers rema
     /canonicalCleanup|\/internal\/canonical-cleanup/,
   );
   assert.doesNotMatch(
-    `${readText("cloud/workers/api/wrangler.jsonc")}\n${readText("cloud/workers/api/worker-configuration.d.ts")}`,
+    readText("cloud/workers/api/cloudflare.config.ts"),
     /CANONICAL_CLEANUP_SECRET|NEW_MATCH_TIMER_STORAGE/,
   );
   for (const name of [
@@ -460,11 +478,9 @@ test("package manifests preserve public scripts and deployment command vectors",
     "test:api",
     "test:api:runtime",
     "dry-run:api",
-    "predry-run:api",
     "check:api:core",
     "check:api",
     "upload:api",
-    "preupload:api",
     "promote:api",
     "deploy:api:triggers",
     "smoke:api",
@@ -512,9 +528,14 @@ test("package manifests preserve public scripts and deployment command vectors",
     rootPackage.scripts?.["lint:runtime"],
     'eslint "cloud/runtime/src/**/*.ts"',
   );
-  for (const hook of ["prebuild", "predry-run:api", "preupload:api"]) {
-    assert.equal(rootPackage.scripts?.[hook], "npm run check:runtime", hook);
+  assert.equal(rootPackage.scripts?.prebuild, "npm run check:runtime");
+  for (const hook of ["predry-run:api", "preupload:api"]) {
+    assert.equal(rootPackage.scripts?.[hook], undefined, hook);
   }
+  assert.match(
+    rootPackage.scripts?.["build:api"] || "",
+    /npm run check:runtime/,
+  );
   assert.equal(
     rootPackage.scripts?.["check:all"]
       ?.split(" && ")
@@ -560,18 +581,16 @@ test("package manifests preserve public scripts and deployment command vectors",
     {
       build: "npm run check && vite build",
       preview: "vite preview",
-      "types:api":
-        "wrangler types cloud/workers/api/worker-configuration.d.ts --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
-      "types:api:check":
-        "wrangler types cloud/workers/api/worker-configuration.d.ts --check --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
+      "types:api": "cd cloud/workers/api && cf workers types",
+      "types:api:check": "npm run typecheck:api",
       "dry-run:api":
-        "wrangler versions upload --dry-run --strict --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
+        "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts dry-run",
       "upload:api":
-        "wrangler versions upload --strict --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
+        "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts upload",
       "promote:api":
-        "wrangler versions deploy --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env --percentage 100 --yes",
+        "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts promote",
       "deploy:api:triggers":
-        "wrangler triggers deploy --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
+        "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts triggers",
       "smoke:api":
         "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/smoke-cloudflare-api.ts",
       "manage:event-prize-withdrawals":
@@ -580,7 +599,8 @@ test("package manifests preserve public scripts and deployment command vectors",
         "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/manage-events.ts",
       "manage:profile-canonical":
         "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/manage-profile-canonical.ts",
-      deploy: "node --experimental-strip-types scripts/deploy-cloudflare.ts",
+      deploy:
+        "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare.ts",
       "repo-clean": "bash scripts/repo-clean.sh",
     },
   );

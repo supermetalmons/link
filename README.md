@@ -30,7 +30,7 @@ Invite metadata, automatch, profile-game discovery and projections, wagers and r
 
 ## Setup and development
 
-Use a Node.js version matching `^24.11.0 || >=26.0.0`:
+Use a Node.js version matching `^24.22.0 || ^26.12.0`:
 
 ```sh
 npm ci
@@ -38,7 +38,7 @@ npm ci --prefix cloud/runtime
 npm start
 ```
 
-Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs.
+Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. The API is an npm workspace installed by the root `npm ci`; run `npm run build:api` to build it. The frontend uses Vite directly because `cf` 1.0 does not build an application at a workspace root. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
 
 Edit portable runtime code in `cloud/runtime/src/`, including shared rules in `cloud/runtime/src/shared/`. Run `npm run generate:runtime` after edits and commit the generated JavaScript and declarations alongside the source. For active development, run `npm run watch:runtime` in a second terminal. The existing CommonJS modules and `@mons/shared` import paths remain the consumer interface.
 
@@ -48,7 +48,7 @@ Edit portable runtime code in `cloud/runtime/src/`, including shared rules in `c
 | ------------------------------------------ | ---------------------------------------------------------------------------------------- |
 | `npm start`                                | Start Vite development mode.                                                             |
 | `npm run check`                            | Run client lint, typecheck, and tests.                                                   |
-| `npm run build`                            | Validate and build the frontend into `build/`.                                           |
+| `npm run build`                            | Validate and build the frontend into Cloudflare Build Output.                            |
 | `npm run check:api`                        | Validate Worker formatting, lint, types, tests, generated bindings, and upload dry-run.  |
 | `npm run check:tooling`                    | Validate deployment, maintenance, admin, and architecture tooling.                       |
 | `npm run test:runtime`                     | Run portable runtime tests.                                                              |

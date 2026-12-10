@@ -1,9 +1,8 @@
 import { fork, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   mkdtempSync,
   mkdirSync,
-  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -18,8 +17,8 @@ import type {
 } from "miniflare";
 import {
   DEFAULT_API_CONFIG,
-  readOperatorConfiguration,
-  resolveD1Coordinates,
+  loadOperatorConfiguration,
+  d1CoordinatesFromConfiguration,
 } from "./configuration.ts";
 import type {
   MaintenanceBinding,
@@ -27,7 +26,7 @@ import type {
   MaintenanceStatement,
   MaintenanceTransport,
 } from "./guardedMaintenance.ts";
-import { readResponseJson, resolveCloudflareToken } from "./runtime.ts";
+import { digest, readResponseJson, resolveCloudflareToken } from "./runtime.ts";
 
 const CONTROL_SQL =
   "SELECT singleton, generation, data_epoch, phase, migration_id FROM application_data_control WHERE singleton = 1";
@@ -44,7 +43,7 @@ const PINNED_VERSIONS = {
   miniflare: "5.20261203.0-beta",
 } as const;
 
-type Coordinates = ReturnType<typeof resolveD1Coordinates>;
+type Coordinates = ReturnType<typeof d1CoordinatesFromConfiguration>;
 export type RemoteMaintenanceConfiguration = {
   schemaVersion: 1;
   name: string;
@@ -344,18 +343,22 @@ function results(value: unknown, expected: number): MaintenanceResult[] {
   });
 }
 
-export function remoteMaintenanceConfiguration(
+export async function remoteMaintenanceConfiguration(
   targetBinding: MaintenanceBinding,
   configPath = DEFAULT_API_CONFIG,
-): RemoteMaintenanceConfiguration {
+): Promise<RemoteMaintenanceConfiguration> {
   requireBinding(targetBinding);
-  const before = readFileSync(configPath),
-    source = readOperatorConfiguration(configPath);
+  const before = await loadOperatorConfiguration(configPath),
+    source = before.configuration;
   const databases = [
     ...new Set<MaintenanceBinding>(["PROFILE_GAMES_DB", targetBinding]),
-  ].map((binding) => resolveD1Coordinates(binding, configPath));
+  ].map((binding) =>
+    d1CoordinatesFromConfiguration(binding, source, configPath),
+  );
+  const after = await loadOperatorConfiguration(configPath);
+  const sourceConfigSha256 = digest(JSON.parse(JSON.stringify(before)));
   if (
-    !before.equals(readFileSync(configPath)) ||
+    sourceConfigSha256 !== digest(JSON.parse(JSON.stringify(after))) ||
     databases.some((row) => row.accountId !== databases[0]!.accountId) ||
     new Set(databases.map((row) => row.databaseId)).size !== databases.length
   )
@@ -373,7 +376,7 @@ export function remoteMaintenanceConfiguration(
     compatibilityDate,
     targetBinding,
     databases,
-    sourceConfigSha256: createHash("sha256").update(before).digest("hex"),
+    sourceConfigSha256,
     versions: PINNED_VERSIONS,
   };
 }
@@ -647,11 +650,11 @@ export async function openRemoteMaintenanceTransport(
   dispose(): Promise<void>;
   configuration: RemoteMaintenanceConfiguration;
 }> {
-  const configuration = remoteMaintenanceConfiguration(
+  const configuration = await remoteMaintenanceConfiguration(
     targetBinding,
     options.configPath,
   );
-  const apiToken = options.apiToken ?? resolveCloudflareToken();
+  const apiToken = options.apiToken ?? (await resolveCloudflareToken());
   if (
     typeof apiToken !== "string" ||
     apiToken.length === 0 ||

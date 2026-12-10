@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import {
+  convertToWranglerConfig,
+  loadAndParseConfig,
+} from "@cloudflare/config";
 
 const D1_BINDINGS = {
   "mons-link-profile-games": "PROFILE_GAMES_DB",
@@ -13,12 +17,21 @@ const D1_BINDINGS = {
 
 export type D1Binding = (typeof D1_BINDINGS)[keyof typeof D1_BINDINGS];
 
+const D1_MIGRATIONS: Record<D1Binding, string> = {
+  PROFILE_GAMES_DB: "migrations",
+  AUTH_STATE_DB: "auth-state-migrations",
+  TELEGRAM_DB: "telegram-migrations",
+  EVENT_PRIZE_WITHDRAWALS_DB: "event-prize-withdrawal-migrations",
+  PROFILE_DB: "profile-migrations",
+  EVENT_DB: "event-migrations",
+};
+
 export const DEFAULT_API_CONFIG = resolve(
   import.meta.dirname,
-  "../../cloud/workers/api/wrangler.jsonc",
+  "../../cloud/workers/api/cloudflare.config.ts",
 );
 
-export function resolveD1Binding(target: string): D1Binding {
+function resolveD1Binding(target: string): D1Binding {
   if (Object.values(D1_BINDINGS).includes(target as D1Binding))
     return target as D1Binding;
   if (Object.hasOwn(D1_BINDINGS, target))
@@ -26,21 +39,50 @@ export function resolveD1Binding(target: string): D1Binding {
   throw new Error("unknown canonical D1 binding");
 }
 
-export function readOperatorConfiguration(path = DEFAULT_API_CONFIG) {
-  const require = createRequire(import.meta.url);
-  const ts = require("typescript") as typeof import("typescript");
-  const parsed = ts.parseConfigFileTextToJson(path, readFileSync(path, "utf8"));
-  if (parsed.error || !parsed.config || typeof parsed.config !== "object")
+export async function loadOperatorConfiguration(path = DEFAULT_API_CONFIG) {
+  try {
+    const { config, dependencies } = await loadAndParseConfig(path, {
+      isPreview: false,
+      mode: "production",
+    });
+    const files = [...new Set([resolve(path), ...dependencies])]
+      .sort()
+      .map((file) => ({
+        path: file,
+        sha256: createHash("sha256").update(readFileSync(file)).digest("hex"),
+      }));
+    const configuration = convertToWranglerConfig(config) as Record<
+      string,
+      unknown
+    >;
+    if (Array.isArray(configuration.d1_databases)) {
+      configuration.d1_databases = configuration.d1_databases.map((entry) => ({
+        ...entry,
+        ...(Object.hasOwn(D1_MIGRATIONS, entry.binding)
+          ? { migrations_dir: D1_MIGRATIONS[entry.binding as D1Binding] }
+          : {}),
+      }));
+    }
+    return {
+      config,
+      dependencies: files,
+      configuration,
+    };
+  } catch {
     throw new Error("invalid operator configuration");
-  return parsed.config as Record<string, unknown>;
+  }
 }
 
-export function resolveD1Coordinates(
+export async function readOperatorConfiguration(path = DEFAULT_API_CONFIG) {
+  return (await loadOperatorConfiguration(path)).configuration;
+}
+
+export function d1CoordinatesFromConfiguration(
   target: string,
+  configuration: Record<string, unknown>,
   path = DEFAULT_API_CONFIG,
 ) {
   const binding = resolveD1Binding(target);
-  const configuration = readOperatorConfiguration(path);
   const databases = configuration.d1_databases;
   const entries = Array.isArray(databases)
     ? databases.filter((entry) => entry?.binding === binding)
@@ -64,4 +106,16 @@ export function resolveD1Coordinates(
     databaseName: entry.database_name as string,
     configPath: path,
   };
+}
+
+export async function resolveD1Coordinates(
+  target: string,
+  path = DEFAULT_API_CONFIG,
+) {
+  resolveD1Binding(target);
+  return d1CoordinatesFromConfiguration(
+    target,
+    await readOperatorConfiguration(path),
+    path,
+  );
 }

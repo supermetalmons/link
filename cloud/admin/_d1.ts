@@ -1,13 +1,10 @@
 import { isEmojiId } from "../runtime/shared/appearance.js";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { parse, type ParseError } from "jsonc-parser";
+import {
+  DEFAULT_API_CONFIG,
+  resolveD1Coordinates,
+} from "../../scripts/operator/configuration.ts";
 
-const CONFIG_PATH = resolve(
-  import.meta.dirname,
-  "../workers/api/wrangler.jsonc",
-);
-const DATABASE_BINDING = "PROFILE_DB";
+const CONFIG_PATH = DEFAULT_API_CONFIG;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const ADDRESS_PAGE_SIZE = 500;
 const MAX_ADDRESS_PAGES = 10_000;
@@ -48,35 +45,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function parseConfig(configPath = CONFIG_PATH): D1Coordinates {
-  const errors: ParseError[] = [];
-  const parsed: unknown = parse(readFileSync(configPath, "utf8"), errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-  });
-  if (errors.length > 0) {
-    throw new Error("Invalid Cloudflare Worker configuration.");
-  }
-  const config = isRecord(parsed) ? parsed : null;
-  const accountId = config?.account_id;
-  const databases: unknown[] = Array.isArray(config?.d1_databases)
-    ? config.d1_databases.filter(
-        (entry: unknown) =>
-          isRecord(entry) && entry.binding === DATABASE_BINDING,
-      )
-    : [];
-  const database: unknown = databases[0];
-  const databaseId = isRecord(database) ? database.database_id : undefined;
-  if (
-    databases.length !== 1 ||
-    typeof accountId !== "string" ||
-    !/^[a-f0-9]{32}$/i.test(accountId) ||
-    typeof databaseId !== "string" ||
-    !/^[a-f0-9-]{36}$/i.test(databaseId)
-  ) {
+export async function parseConfig(
+  configPath = CONFIG_PATH,
+): Promise<D1Coordinates> {
+  try {
+    const { accountId, databaseId } = await resolveD1Coordinates(
+      "PROFILE_DB",
+      configPath,
+    );
+    return { accountId, databaseId };
+  } catch {
     throw new Error("Missing canonical profile D1 coordinates.");
   }
-  return { accountId, databaseId };
 }
 
 export function cloudflareToken(
@@ -155,13 +135,15 @@ export function createD1Query({
   coordinates?: D1Coordinates;
   configPath?: string;
 } = {}): D1Query {
-  const { accountId, databaseId } = coordinates || parseConfig(configPath);
   const bearer = token || cloudflareToken();
-  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
+  let configuration: Promise<D1Coordinates> | undefined;
   return async (sql, params = []) => {
     if (!isReadOnlySql(sql)) {
       throw new Error("Admin D1 adapter permits read-only queries only.");
     }
+    const { accountId, databaseId } =
+      coordinates || (await (configuration ??= parseConfig(configPath)));
+    const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
     const response = await fetcher(url, {
       body: JSON.stringify({ sql, params }),
       headers: {

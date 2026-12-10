@@ -16,16 +16,18 @@ Deploy only affected Workers. Shared prize-catalog changes need both the API and
 
 ## Source of truth
 
-- `wrangler.jsonc` owns the frontend Worker configuration; `cloud/workers/api/wrangler.jsonc` owns API routes, bindings, variables, Queues, Workflows, consumers, and the Cron schedule.
-- The six canonical D1 databases run in ENAM. Operators resolve stable bindings from the API configuration; direct Wrangler commands use bindings such as `PROFILE_DB` and `EVENT_DB`.
+- `cloudflare.config.ts` owns the frontend Worker configuration; `cloud/workers/api/cloudflare.config.ts` owns API routes, bindings, variables, Queues, Workflows, consumers, and the Cron schedule. Both Workers build with the Cloudflare Vite plugin and the pinned local `cf` CLI.
+- The six canonical D1 databases run in ENAM. Operators resolve stable bindings from the API configuration; `cf` resource commands use the resolved database UUID and an explicit migration directory.
 - The six migration directories under `cloud/workers/api/` retain the applied D1 schema history. Never rename or rewrite an applied migration.
 - `PROFILE_DB.profile_login_owners_canonical` owns login-to-profile identity. Profiles, authentication state, events, wagers, reservations, projections, withdrawals, and Telegram delivery use their configured D1 databases.
 - `PROFILE_GAMES_DB.invite_sources_canonical` owns invite metadata. Active match records and timer claims live in the existing SQLite `InviteReactions` Durable Object; D1 retains routes and immutable legacy match records.
 - The same Durable Object delivers match, metadata, wager, reaction, and appearance snapshots. Preserve its namespace, canonical records, revisions, alarm behavior, socket attachments, and imported evidence.
 - Existing IDs, historical snapshots, completion records, transition receipts, and stored payload digests are application data. Compatibility codecs preserve their exact serialized forms.
-- `cloud/workers/api/release.env` stays empty. Release commands never load developer environment files. Keep required secret names in Wrangler configuration and encrypted values in Cloudflare.
+- `cloud/workers/api/release.env` stays empty. Release commands never load developer environment files. Keep required secret names in typed configuration and encrypted values in Cloudflare.
 
-Authenticate Wrangler locally or supply `CLOUDFLARE_API_TOKEN` through the process environment. Never put credentials in arguments, source files, release files, or logs.
+Authenticate with `npx cf auth login` or supply `CLOUDFLARE_API_TOKEN` through the process environment. Cloudflare CLI profiles are separate from Wrangler logins. Operator tools resolve the selected `cf` profile without starting an interactive login; admin scripts continue to require their explicit scoped token. Never put credentials in arguments, source files, release files, or logs. Release builds set `MONS_RELEASE_BUILD=1` and disable `.env*` and `.dev.vars*` loading. Uploads and promotions run from a private temporary directory containing the validated Build Output artifact, so `cf` cannot load developer environment files. The legacy `release.env` remains empty; it is not passed to `cf`. Wrangler and its pinned Miniflare remain internal dependencies only for the native D1 maintenance adapter.
+
+Manual resource operations use `npm run cf:maintenance -- ...`, which resolves the tracked API account and the repository’s credentials before running `cf` from a private empty directory. D1 migration operations require an explicit `--dir`, resolved from the repository root; pass absolute paths for other file arguments. This wrapper accepts only D1, Queues, Workflows, and observability commands; it does not bypass the maintenance requirements below.
 
 ## Automatch queue selection
 
@@ -68,7 +70,7 @@ The [canonical cleanup report](../cloud/reports/canonical-cleanup-2026-11-01.md)
 
 ## Validation
 
-Use a Node.js version matching `^24.11.0 || >=26.0.0`. For broad dependency, contract, or stateful changes, install the pinned packages and run the complete gate:
+Use a Node.js version matching `^24.22.0 || ^26.12.0`. For broad dependency, contract, or stateful changes, install the pinned packages and run the complete gate:
 
 ```sh
 npm ci
@@ -77,7 +79,7 @@ npm ci --prefix cloud/admin
 npm run check:all
 ```
 
-The gate covers the browser, Worker, generated bindings, tooling, portable runtime, and dependency boundaries. It needs no Java or external database emulator. For routine narrow changes, run the relevant checks and reuse successful unchanged validation lanes. A frontend candidate preparation performs its build and client checks; avoid rebuilding it separately.
+The gate covers the browser, Worker, generated bindings, tooling, portable runtime, and dependency boundaries. It needs no Java or external database emulator. For routine narrow changes, run the relevant checks and reuse successful unchanged validation lanes. A frontend candidate preparation performs its build and client checks; avoid rebuilding it separately. When an unchanged artifact has already passed its isolated build and dry-run, use `npm run upload:api -- --prebuilt` or `npm run deploy -- preview --prebuilt` to upload that exact artifact. The wrapper records a private `.cloudflare/release.json` receipt after an isolated build and successful dry-run; `--prebuilt` requires the receipt to match every artifact path and byte. A plain development build cannot qualify a release artifact. Promotion of an explicit Version ID never runs a build. The frontend builds through Vite directly because `cf` 1.0 rejects applications at a workspace root; the API uses `cf build`.
 
 ## Reusable local admin fixture
 
@@ -206,29 +208,23 @@ The canonical profile control accepts only `active` and `frozen`. Freeze before 
 ```sh
 npm run manage:profile-canonical -- --status
 npm run manage:profile-canonical -- --freeze
-npx wrangler d1 migrations list PROFILE_DB --remote --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler d1 migrations apply PROFILE_DB --remote --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- d1 migrations list f4115f7f-e9bf-42d6-8a21-eca6837c168d --dir cloud/workers/api/profile-migrations
+npm run cf:maintenance -- d1 migrations apply f4115f7f-e9bf-42d6-8a21-eca6837c168d --dir cloud/workers/api/profile-migrations
 ```
 
-Pause the permanent profile-related Queues when a migration changes profile schema or invariants:
+Pause the permanent profile-related Queues when a migration changes profile schema or invariants. Resolve each reviewed queue name from `npm run cf:maintenance -- queues list`, then edit its exact ID. The affected set can include auth recovery, profile-game projection, event-profile-game projection, Telegram projection, and wager settlement; preserve any pre-existing pause state:
 
 ```sh
-npx wrangler queues pause-delivery mons-link-auth-recovery-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues pause-delivery mons-link-profile-game-projection-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues pause-delivery mons-link-event-profile-game-projection-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues pause-delivery mons-link-telegram-projection-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues pause-delivery mons-link-wager-settlement-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- queues list
+npm run cf:maintenance -- queues edit <queue-id> --settings-delivery-paused true
 ```
 
-After applying the migration, inspect the expected schema, run `PRAGMA foreign_key_check`, smoke production, then resume the control and Queues:
+After applying the migration, inspect the expected schema, run `PRAGMA foreign_key_check`, smoke production, then resume the control and only the Queue IDs paused by this maintenance:
 
 ```sh
 npm run manage:profile-canonical -- --resume
-npx wrangler queues resume-delivery mons-link-auth-recovery-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues resume-delivery mons-link-profile-game-projection-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues resume-delivery mons-link-event-profile-game-projection-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues resume-delivery mons-link-telegram-projection-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler queues resume-delivery mons-link-wager-settlement-data1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- queues list
+npm run cf:maintenance -- queues edit <queue-id> --settings-delivery-paused false
 ```
 
 Rollback versions must retain the [current queue routing](#queue-and-workflow-operations). Telegram delivery does not execute or forward settlement tasks.
@@ -242,14 +238,10 @@ Canonical profile incidents freeze affected writers and fix forward. Retained pr
 During a relevant maintenance observation window or an investigation, tail historical reads and their rating- and transition-driven archival projections. Routine releases require no fixed observation window:
 
 ```sh
-npx wrangler tail mons-link-api --version-id <version-id> --format pretty --search historical_match_read_failed --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler tail mons-link-api --version-id <version-id> --format pretty --search historical_match_archive_descriptor_failed --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler tail mons-link-api --version-id <version-id> --format pretty --search historical-match-conflict --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler tail mons-link-api --version-id <version-id> --format pretty --search profile_game_projection_queue_failed --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler tail mons-link-api --version-id <version-id> --format pretty --status error --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- observability tail --worker mons-link-api
 ```
 
-`historical_match_read_failed` is the handled public-history 503 signal; `--status error` covers uncaught Worker failures and limits, not handled 5xx responses. Any required-history smoke failure, archive conflict, recurring Queue failure, or new history 5xx requires freezing affected writes and repairing forward. Active match synchronization uses canonical invite Durable Object records and timer claims.
+The tail emits newline-delimited JSON. Select the relevant version and inspect `historical_match_read_failed`, `historical_match_archive_descriptor_failed`, `historical-match-conflict`, `profile_game_projection_queue_failed`, and Worker error events. `historical_match_read_failed` is the handled public-history 503 signal; an error-level filter alone does not identify every handled 5xx response. Any required-history smoke failure, archive conflict, recurring Queue failure, or new history 5xx requires freezing affected writes and repairing forward. Active match synchronization uses canonical invite Durable Object records and timer claims.
 
 ## Event D1 operations
 
@@ -265,8 +257,8 @@ npm run manage:events -- --freeze
 Wait until no withdrawal is `processing` or `submitted`, and event/projection leases and write admissions have drained before changing coordinated state. Inspect all pages of version-pinned Workflow instances during schema maintenance. Freeze storage before terminating an instance, and preserve pending D1 work for recovery.
 
 ```sh
-npx wrangler d1 execute EVENT_PRIZE_WITHDRAWALS_DB --remote --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env --command "SELECT COUNT(*) AS pending_withdrawals FROM event_prize_withdrawals_canonical WHERE json_extract(record_json, '$.status') IN ('processing', 'submitted');" --json
-npx wrangler d1 migrations apply EVENT_DB --remote --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- d1 query 2b1b5ada-ae99-4d05-8cbb-63f968d06f4c --sql "SELECT COUNT(*) AS pending_withdrawals FROM event_prize_withdrawals_canonical WHERE json_extract(record_json, '$.status') IN ('processing', 'submitted');"
+npm run cf:maintenance -- d1 migrations apply 446cba4b-31c0-4c5e-8daa-af7d235fbe0f --dir cloud/workers/api/event-migrations
 npm run manage:events -- --recover-stale-admission <admission-id>
 ```
 
@@ -311,8 +303,8 @@ After promoting a candidate, trigger a unique read-only preflight and inspect th
 
 ```sh
 event_prize_preflight_id="preflight-$(date -u +%Y%m%d%H%M%S)-$$"
-npx wrangler workflows trigger mons-link-event-prize-withdrawal-data1 '{"schemaVersion":2,"dataEpoch":1,"kind":"preflight"}' --id "$event_prize_preflight_id" --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler workflows instances describe mons-link-event-prize-withdrawal-data1 "$event_prize_preflight_id" --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- workflows instances create mons-link-event-prize-withdrawal-data1 --params '{"schemaVersion":2,"dataEpoch":1,"kind":"preflight"}' --instance-id "$event_prize_preflight_id"
+npm run cf:maintenance -- workflows instances get "$event_prize_preflight_id" --workflow-name mons-link-event-prize-withdrawal-data1
 ```
 
 The preflight must complete with `{"ok":true,"status":"ready"}`. It validates the encrypted wallet identity, Metaplex runtimes, and a read-only Helius request without building or sending a transaction.
@@ -333,8 +325,8 @@ Each producer targets its owning queue. Scheduled sweeps recover pending jobs an
 `mons-link-event-progress-data1` owns scheduled event starts and retriable synchronization. Inspect every page of Workflow instances before schema maintenance when version-pinned work could still be active:
 
 ```sh
-npx wrangler workflows instances list mons-link-event-progress-data1 --per-page 100 --page 1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
-npx wrangler workflows instances list mons-link-event-prize-withdrawal-data1 --per-page 100 --page 1 --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- workflows instances list --workflow-name mons-link-event-progress-data1 --per-page 100 --page 1
+npm run cf:maintenance -- workflows instances list --workflow-name mons-link-event-prize-withdrawal-data1 --per-page 100 --page 1
 ```
 
 ## Telegram D1 operations
@@ -342,14 +334,14 @@ npx wrangler workflows instances list mons-link-event-prize-withdrawal-data1 --p
 Delivery and recovery records live in `TELEGRAM_DB`. Apply its schema before promoting a Worker that requires it:
 
 ```sh
-npx wrangler d1 migrations apply TELEGRAM_DB --remote --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env
+npm run cf:maintenance -- d1 migrations apply 1cf2a7f7-e6d3-4f79-a30d-6151fb6e218b --dir cloud/workers/api/telegram-migrations
 ```
 
 `telegram_runtime_control` uses `d1` and `frozen`. Missing or unreadable control state fails closed. Ambiguous sends remain `uncertain` and require an operator-reviewed recovery action; never retry them blindly.
 
 ## Auth maintenance and recovery
 
-`AUTH_MUTATIONS_DISABLED` in `cloud/workers/api/wrangler.jsonc` is the tracked auth maintenance switch. Change it through candidate upload, explicit Version ID promotion, and custom-domain smoke; do not create Dashboard overrides.
+`AUTH_MUTATIONS_DISABLED` in `cloud/workers/api/cloudflare.config.ts` is the tracked auth maintenance switch. Change it through candidate upload, explicit Version ID promotion, and custom-domain smoke; do not create Dashboard overrides.
 
 `mons-link-auth-recovery-data1` is the only auth recovery Queue. Delivery is idempotent, and the scheduled sweep re-enqueues stale jobs. Investigate a stuck job without purging the Queue or deleting its job record. Auth origins are enforced in code.
 

@@ -606,9 +606,9 @@ test("uncertain D1 patch reconciliation requires every recorded target and rejec
   await h.command("reconcile-admission", ["--evidence", file]);
   assert.equal((await h.dependencies.status()).admissions, 0);
 });
-test("remote dependency construction requires no source credentials or network", () => {
+test("remote dependency construction requires no source credentials or network", async () => {
   let requests = 0;
-  const deps = createRemoteDependencies({
+  const deps = await createRemoteDependencies({
     config: { name: "mons-link-api", account_id: "a".repeat(32) },
     fetcher: async () => {
       requests++;
@@ -622,7 +622,7 @@ test("deployment verification preserves the exact 100-percent candidate and disa
   let enabled = false,
     version = VERSION;
   const urls: string[] = [];
-  const deps = createRemoteDependencies({
+  const deps = await createRemoteDependencies({
     apiToken: "fixture-token",
     config: { name: "mons-link-api", account_id: "a".repeat(32) },
     fetcher: async (input, init) => {

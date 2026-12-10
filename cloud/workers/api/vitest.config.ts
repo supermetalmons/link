@@ -8,7 +8,7 @@ export default defineConfig(async () => ({
   resolve: { dedupe: ["mons-rules"] },
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./wrangler.jsonc" },
+      config: "./cloudflare.config.ts",
       miniflare: {
         bindings: {
           TEST_AUTH_STATE_D1_MIGRATIONS: await readD1Migrations(

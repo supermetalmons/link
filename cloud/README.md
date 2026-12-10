@@ -62,7 +62,7 @@ npm ci --prefix cloud/admin
 npm run check:all
 ```
 
-The complete gate requires Node.js `^24.11.0 || >=26.0.0` and needs no Java or external database emulator. Release commands use the empty `cloud/workers/api/release.env` and preserve encrypted Cloudflare secrets.
+The complete gate requires Node.js `^24.22.0 || ^26.12.0` and needs no Java or external database emulator. Release commands use the pinned Cloudflare CLI and Vite builds, isolate developer environment files, and preserve encrypted Cloudflare secrets. The compatibility `cloud/workers/api/release.env` stays empty.
 
 Portable runtime code and shared contracts are authored in `cloud/runtime/src/`. After changing source, run `npm run generate:runtime` and commit the emitted CommonJS modules and declarations with it. `npm run watch:runtime` keeps those outputs current during development. `npm run check:runtime` lints and typechecks the source and verifies generated output freshness; it also runs before frontend builds, API upload dry-runs, and API candidate uploads. Existing Worker, admin, browser, and Node import paths continue to consume the generated files.
 
@@ -231,7 +231,7 @@ Each event has one permanent delivery identity per notification kind. A confirme
 
 ## Other admin tools
 
-Canonical profile admin readers require an explicit `CLOUDFLARE_API_TOKEN` scoped to Account D1 Read for `PROFILE_DB`. They accept `frozen` and `active` and never use the Wrangler login token. Use a separate read-only operator token supplied through the process environment; do not place it in arguments or logs.
+Canonical profile admin readers require an explicit `CLOUDFLARE_API_TOKEN` scoped to Account D1 Read for `PROFILE_DB`. They accept `frozen` and `active` and never use an interactive Cloudflare login token. Use a separate read-only operator token supplied through the process environment; do not place it in arguments or logs.
 
 List profile addresses:
 

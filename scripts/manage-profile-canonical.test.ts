@@ -166,9 +166,9 @@ function runAuditCli(stdout: unknown, status = 0) {
     import childProcess from "node:child_process";
     import { syncBuiltinESMExports } from "node:module";
     let calls = 0;
-    childProcess.spawnSync = (_command, args) => {
+    childProcess.spawnSync = (_command, args, options) => {
       calls++;
-      if (args[args.indexOf("--command") + 1] !== ${JSON.stringify(CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL)}) {
+      if (JSON.parse(options.input).sql !== ${JSON.stringify(CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL)}) {
         throw new Error("unexpected audit SQL");
       }
       return ${JSON.stringify({ status, stdout: JSON.stringify(stdout) })};
@@ -196,7 +196,7 @@ function runAuditCli(stdout: unknown, status = 0) {
 }
 
 test("profile topology audit CLI exits successfully for a clean read-only query", () => {
-  const child = runAuditCli([{ success: true, results: [cleanAudit] }]);
+  const child = runAuditCli({ ok: true, rows: [cleanAudit] });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), {
     operation: "audit",
@@ -207,7 +207,7 @@ test("profile topology audit CLI exits successfully for a clean read-only query"
 
 test("profile topology audit CLI exits unsuccessfully after reporting violations", () => {
   const violations = { ...cleanAudit, active_profile_with_redirect: 1 };
-  const child = runAuditCli([{ success: true, results: [violations] }]);
+  const child = runAuditCli({ ok: true, rows: [violations] });
   assert.equal(child.status, 1, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), {
     operation: "audit",
@@ -219,16 +219,16 @@ test("profile topology audit CLI exits unsuccessfully after reporting violations
 
 test("profile topology audit CLI exits unsuccessfully for failed or malformed reads", () => {
   for (const [response, status] of [
-    [[{ success: true, results: [cleanAudit] }], 1],
-    [[{ success: false, results: [cleanAudit] }], 0],
-    [[{ success: true, results: [{}] }], 0],
+    [{ ok: true, rows: [cleanAudit] }, 1],
+    [{ ok: false, rows: [cleanAudit] }, 0],
+    [{ ok: true, rows: [{}] }, 0],
     [[], 0],
-    [{ results: [cleanAudit] }, 0],
-    [[{ results: [cleanAudit] }], 0],
+    [{ rows: [cleanAudit] }, 0],
+    [[{ rows: [cleanAudit] }], 0],
   ] as const) {
     const child = runAuditCli(response, status);
     assert.equal(child.status, 1, child.stderr);
     assert.equal(child.stdout, "");
-    assert.match(child.stderr, /failed|invalid/);
+    assert.match(child.stderr, /unconfirmed|invalid/);
   }
 });

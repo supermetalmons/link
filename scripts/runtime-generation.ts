@@ -298,7 +298,7 @@ export async function generateRuntime({
     );
     const existingFiles = await filesIn(
       runtimeDirectory,
-      new Set(["node_modules", ".cache", ".wrangler", ".git"]),
+      new Set(["node_modules", ".cache", ".wrangler", ".cloudflare", ".git"]),
       new Set([join(runtimeDirectory, "src")]),
     );
     const artifacts = existingFiles.filter((file) =>

@@ -21,7 +21,7 @@ import test from "node:test";
 import {
   canonicalJson,
   digest,
-  createWranglerRunner,
+  createCloudflareRunner,
   privateDirectory,
   readPrivateJson,
   writePrivateImmutable,
@@ -272,7 +272,7 @@ test("an explicit size allowance preserves hard-link and symlink rejection", (t)
 
 test("D1 runner sends query bindings in authenticated HTTP bodies and rejects bulk import summaries", async () => {
   const requests: Array<{ url: string; init: RequestInit }> = [];
-  const run = createWranglerRunner({
+  const run = createCloudflareRunner({
     apiToken: "test-api-token",
     fetcher: (async (input: string | URL | Request, init?: RequestInit) => {
       requests.push({ url: String(input), init: init! });
@@ -301,7 +301,7 @@ test("D1 runner sends query bindings in authenticated HTTP bodies and rejects bu
     "Bearer test-api-token",
   );
   assert.equal(requests[0].init.redirect, "error");
-  const invalid = createWranglerRunner({
+  const invalid = createCloudflareRunner({
     apiToken: "test-api-token",
     fetcher: (async () =>
       Response.json({
@@ -313,7 +313,7 @@ test("D1 runner sends query bindings in authenticated HTTP bodies and rejects bu
     invalid("SELECT singleton FROM fixture"),
     /bulk import summary/,
   );
-  const noToken = createWranglerRunner({ apiToken: "" });
+  const noToken = createCloudflareRunner({ apiToken: "" });
   await assert.rejects(
     noToken(sql, "mons-link-profiles", ["private-wager-content"]),
     /private values/,

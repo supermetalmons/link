@@ -1,9 +1,4 @@
 import { runGuardedOperatorSqlSync } from "./operator/guardedSql.ts";
-import {
-  DEFAULT_API_CONFIG,
-  resolveD1Binding,
-} from "./operator/configuration.ts";
-import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -40,8 +35,6 @@ type Dependencies = {
 
 const DATABASE = "mons-link-profiles";
 const GAMEPLAY_DATABASE = "mons-link-profile-games";
-const CONFIG_PATH = DEFAULT_API_CONFIG;
-const RELEASE_ENV_PATH = "cloud/workers/api/release.env";
 
 function record(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -198,53 +191,8 @@ function manageWagerReservations(
   );
 }
 
-function runTool(
-  executable: string,
-  args: string[],
-  maxBuffer = 16 * 1024 * 1024,
-): string {
-  const result = spawnSync(executable, args, {
-    cwd: resolve(import.meta.dirname, ".."),
-    encoding: "utf8",
-    maxBuffer,
-    shell: false,
-  });
-  if (result.status !== 0)
-    throw new Error("wager reservation subprocess failed");
-  return String(result.stdout);
-}
-
-function wranglerArgs(args: string[]): string[] {
-  return [...args, "--config", CONFIG_PATH, "--env-file", RELEASE_ENV_PATH];
-}
-
 function d1Rows(command: string, database = DATABASE): JsonRecord[] {
-  const value: unknown = JSON.parse(
-    runTool(
-      resolve("node_modules/.bin/wrangler"),
-      wranglerArgs([
-        "d1",
-        "execute",
-        resolveD1Binding(database),
-        "--remote",
-        "--command",
-        command,
-        "--json",
-      ]),
-    ),
-  );
-  if (!Array.isArray(value) || value.length === 0)
-    throw new Error("invalid D1 response");
-  return value.flatMap((entry) => {
-    const result = record(entry);
-    if (!result || result.success === false || !Array.isArray(result.results))
-      throw new Error("invalid D1 response");
-    return result.results.map((row: unknown) => {
-      const parsed = record(row);
-      if (!parsed) throw new Error("invalid D1 row");
-      return parsed;
-    });
-  });
+  return runGuardedOperatorSqlSync(command, database);
 }
 
 function sqlText(value: string): string {

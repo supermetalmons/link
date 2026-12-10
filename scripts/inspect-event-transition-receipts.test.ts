@@ -119,7 +119,7 @@ test("Workflow inventory traverses every page and rejects duplicates, truncation
 });
 test("receipt provider performs only bounded read-only deployment and Workflow queries", async () => {
   const urls: string[] = [];
-  const provider = createProvider({
+  const provider = await createProvider({
     apiToken: "fixture-token",
     fetcher: async (input, init) => {
       const url = String(input);

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { cloudflare } from "@cloudflare/vite-plugin";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import checker from "vite-plugin-checker";
@@ -40,15 +41,20 @@ const restartOnSharedPackageChange = (): Plugin => ({
   },
 });
 
-export default defineConfig(({ mode }) => {
-  const environment = loadEnv(mode, import.meta.dirname, "VITE_");
+export default defineConfig(({ command, mode, isPreview }) => {
+  const releaseBuild = process.env.MONS_RELEASE_BUILD === "1";
+  const environment = releaseBuild
+    ? {}
+    : loadEnv(mode, import.meta.dirname, "VITE_");
   const appTitle = environment.VITE_APP_TITLE?.trim() || defaultAppTitle;
 
   return {
+    ...(releaseBuild ? { envDir: false } : {}),
     define: {
       "import.meta.env.VITE_APP_TITLE": JSON.stringify(appTitle),
     },
     plugins: [
+      (command === "build" || isPreview) && cloudflare(),
       react(),
       checker({
         typescript: true,

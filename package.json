@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": "^24.11.0 || >=26.0.0"
+    "node": "^24.22.0 || ^26.12.0"
   },
   "dependencies": {
     "@metaplex-foundation/mpl-bubblegum": "^6.0.0",
@@ -33,11 +33,11 @@
     "prebuild": "npm run check:runtime",
     "build": "npm run check && vite build",
     "preview": "vite preview",
-    "types:api": "wrangler types cloud/workers/api/worker-configuration.d.ts --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
-    "types:api:check": "wrangler types cloud/workers/api/worker-configuration.d.ts --check --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
-    "format:check:api": "prettier --check \"cloud/workers/api/{src,test,runtime}/**/*.ts\" cloud/workers/api/vitest.config.ts cloud/workers/api/wrangler.jsonc --ignore-unknown",
-    "lint:api": "eslint \"cloud/workers/api/{src,test,runtime}/**/*.ts\" cloud/workers/api/vitest.config.ts",
-    "typecheck:api": "tsc --noEmit -p cloud/workers/api/tsconfig.json",
+    "types:api": "cd cloud/workers/api && cf workers types",
+    "types:api:check": "npm run typecheck:api",
+    "format:check:api": "prettier --check \"cloud/workers/api/{src,test,runtime}/**/*.ts\" \"cloud/workers/api/*.config.ts\" --ignore-unknown",
+    "lint:api": "eslint \"cloud/workers/api/{src,test,runtime}/**/*.ts\" \"cloud/workers/api/*.config.ts\"",
+    "typecheck:api": "npm run types:api && tsc --noEmit -p cloud/workers/api/tsconfig.json",
     "typecheck:runtime": "tsc --noEmit -p cloud/runtime/tsconfig.json",
     "generate:runtime": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/runtime-generation.ts --write",
     "check:runtime": "npm run lint:runtime && node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/runtime-generation.ts --check && npm run typecheck:runtime-tests",
@@ -45,15 +45,14 @@
     "lint:runtime": "eslint \"cloud/runtime/src/**/*.ts\"",
     "test:api": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test cloud/workers/api/test/*.test.ts",
     "test:api:runtime": "vitest run --config cloud/workers/api/vitest.config.ts",
-    "predry-run:api": "npm run check:runtime",
-    "dry-run:api": "wrangler versions upload --dry-run --strict --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
-    "check:api:core": "npm run lint:api && npm run typecheck:api && npm run test:api && npm run test:api:runtime && npm run types:api:check && npm run dry-run:api",
+    "dry-run:api": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts dry-run",
+    "check:api:core": "npm run lint:api && npm run typecheck:api && npm run test:api && npm run test:api:runtime && npm run dry-run:api",
     "check:api": "npm run format:check:api && npm run check:api:core",
-    "preupload:api": "npm run check:runtime",
-    "upload:api": "wrangler versions upload --strict --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
-    "promote:api": "wrangler versions deploy --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env --percentage 100 --yes",
+    "upload:api": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts upload",
+    "promote:api": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts promote",
+    "cf:maintenance": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/cloudflare-maintenance.ts",
     "publish:api:workflows": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/publish-cloudflare-workflows.ts",
-    "deploy:api:triggers": "wrangler triggers deploy --config cloud/workers/api/wrangler.jsonc --env-file cloud/workers/api/release.env",
+    "deploy:api:triggers": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare-api.ts triggers",
     "smoke:api": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/smoke-cloudflare-api.ts",
     "smoke:reactions": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/smoke-cloudflare-reactions.ts",
     "smoke:wagers": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/smoke-cloudflare-wagers.ts",
@@ -65,7 +64,7 @@
     "manage:profile-canonical": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/manage-profile-canonical.ts",
     "manage:event-prize-withdrawals": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/manage-event-prize-withdrawals.ts",
     "format:check:tooling": "prettier --check \"scripts/**/*.{ts,md}\" \"cloud/admin/**/*.ts\" README.md cloud/README.md eslint.config.mjs package.json --ignore-unknown",
-    "lint:tooling": "eslint \"scripts/**/*.ts\" \"cloud/admin/**/*.ts\"",
+    "lint:tooling": "eslint \"scripts/**/*.ts\" \"cloud/admin/**/*.ts\" cloudflare.config.ts vite.config.mts",
     "typecheck:tooling": "tsc --noEmit -p scripts/tsconfig.json && tsc --noEmit -p cloud/admin/tsconfig.json",
     "test:tooling": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test scripts/*.test.ts",
     "check:tooling:core": "npm run lint:tooling && npm run typecheck:tooling && npm run test:tooling",
@@ -75,7 +74,7 @@
     "repo-clean": "bash scripts/repo-clean.sh",
     "format": "prettier --write . --ignore-unknown",
     "format:check": "prettier --check . --ignore-unknown",
-    "deploy": "node --experimental-strip-types scripts/deploy-cloudflare.ts",
+    "deploy": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/deploy-cloudflare.ts",
     "latest:root": "npx --yes npm-check-updates@latest -u --peer && npm install",
     "latest:admin": "npx --yes npm-check-updates@latest -u --peer --packageFile cloud/admin/package.json && npm install --prefix cloud/admin",
     "latest": "npm run latest:root && npm run latest:runtime && npm run latest:admin",
@@ -85,14 +84,19 @@
     "latest:runtime": "npx --yes npm-check-updates@latest -u --peer --packageFile cloud/runtime/package.json && npm install --prefix cloud/runtime",
     "test:runtime": "npm --prefix cloud/runtime test",
     "inspect:state": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/inspect-state.ts",
-    "typecheck:client-tests": "tsc --noEmit -p tsconfig.client-tests.json && tsc --noEmit -p tsconfig.integration-tests.json",
-    "typecheck:runtime-tests": "tsc --noEmit -p cloud/tests/tsconfig.json",
-    "typecheck:config": "tsc --noEmit -p tsconfig.config.json",
-    "typecheck:coverage": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/typecheck-coverage.ts",
-    "check:unused": "knip --no-progress --no-config-hints --include files,dependencies,devDependencies,optionalPeerDependencies,unlisted,unresolved,exports,types,nsExports,nsTypes && knip --no-progress --no-config-hints --production --include files"
+    "typecheck:client-tests": "npm run types:api && tsc --noEmit -p tsconfig.client-tests.json && tsc --noEmit -p tsconfig.integration-tests.json",
+    "typecheck:runtime-tests": "npm run types:api && tsc --noEmit -p cloud/tests/tsconfig.json",
+    "typecheck:config": "npm run types:api && tsc --noEmit -p tsconfig.config.json",
+    "typecheck:coverage": "npm run typecheck:runtime-tests && node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/typecheck-coverage.ts",
+    "check:unused": "knip --no-progress --no-config-hints --include files,dependencies,devDependencies,optionalPeerDependencies,unlisted,unresolved,exports,types,nsExports,nsTypes && knip --no-progress --no-config-hints --production --include files",
+    "build:api": "npm run check:runtime && npm run build --workspace mons-link-api"
   },
   "devDependencies": {
+    "@cloudflare/build-output-utils": "1.0.0",
+    "@cloudflare/config": "1.0.0",
+    "@cloudflare/vite-plugin": "2.0.1",
     "@cloudflare/vitest-plugin": "^1.10.4",
+    "@cloudflare/workers-auth": "0.19.4",
     "@eslint/js": "^9.39.5",
     "@metaplex-foundation/digital-asset-standard-api": "2.1.1",
     "@types/node": "^26.6.11",
@@ -103,6 +107,7 @@
     "@typescript-eslint/parser": "^8.74.0",
     "@typescript-eslint/utils": "8.74.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "cf": "1.0.0",
     "confusing-browser-globals": "^1.0.11",
     "eslint": "^9.39.5",
     "eslint-plugin-import": "^2.32.0",
@@ -134,5 +139,8 @@
     "number-to-bn": {
       "bn.js": "4.12.5"
     }
-  }
+  },
+  "workspaces": [
+    "cloud/workers/api"
+  ]
 }
