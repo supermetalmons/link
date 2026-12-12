@@ -172,7 +172,7 @@ declare const FLOPAWRETTES_PRIZES_EVENT_ID = "5ng5odunECw";
 declare const PEER_STUDY_3_AFELLA_2_PRIZES_EVENT_ID = "qIU70H3CbPK";
 declare const CAKES_PRIZES_EVENT_ID = "2nsvrAIktOL";
 declare const PLASTIC_FOOLS_POCKET_PRIZES_EVENT_ID = "UwPzJ260AZK";
-declare const CARD_NFT_2_PRIZES_EVENT_ID = "CkPMtNHthaT";
+declare const CARD_NFT_2_PRIZES_EVENT_ID = "t8XgAiI2Mc9";
 declare const PICKME_PORTS_PRIZES_EVENT_ID = "3m2w0beABCy";
 declare const AAHNGEEZ_PRIZES_EVENT_ID = "rNup5dmTakA";
 declare const EVENT_PRIZE_CONFIGS: Readonly<

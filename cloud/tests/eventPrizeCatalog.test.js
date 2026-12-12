@@ -682,7 +682,7 @@ for (const {
   },
   {
     eventId: CARD_NFT_2_PRIZES_EVENT_ID,
-    expectedEventId: "CkPMtNHthaT",
+    expectedEventId: "t8XgAiI2Mc9",
     collectionName: "Card NFT 2",
     imageWidth: 2000,
     imageHeight: 2800,
@@ -828,6 +828,10 @@ for (const {
     }
   });
 }
+
+test("the dismissed Card NFT 2 event no longer offers prizes", () => {
+  assert.equal(getEventPrizeConfig("CkPMtNHthaT"), null);
+});
 
 test("maps MI Note Cards to claimable Core prizes with separate Telegram images", () => {
   const eventId = MI_NOTE_CARDS_PRIZES_EVENT_ID;
