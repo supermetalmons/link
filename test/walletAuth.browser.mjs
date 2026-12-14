@@ -1,20 +1,10 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createServer } from "vite";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
 const repository = fileURLToPath(new URL("../", import.meta.url));
-const cacheDir = `node_modules/.vite-wallet-auth-${process.pid}`;
-test.after(() =>
-  rm(path.join(repository, cacheDir), { recursive: true, force: true }),
-);
 const environmentPath = path.join(
   repository,
   "test/fixtures/walletAuthEnvironment.ts",
@@ -56,11 +46,8 @@ async function fixture(
   run,
   { mobile = false, openSignIn = true, query = {} } = {},
 ) {
-  const server = await createServer({
-    root: repository,
+  const server = await createBrowserViteServer({
     configFile: false,
-    logLevel: "error",
-    cacheDir,
     optimizeDeps: {
       include: [
         "react",
@@ -72,13 +59,6 @@ async function fixture(
         "@mons/shared/appearance",
         "@mons/shared/profiles",
       ],
-    },
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
     },
     plugins: [
       {
@@ -104,17 +84,7 @@ async function fixture(
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  await withBrowser(server, async ({ browser, origin }) => {
     const context = await browser.newContext({
       viewport: { width: 1000, height: 760 },
       hasTouch: mobile,
@@ -168,10 +138,7 @@ async function fixture(
     };
     await run({ page, wallet, press });
     assert.deepEqual(errors, []);
-  } finally {
-    await browser?.close();
-    await server.close();
-  }
+  });
 }
 
 /** @param {import("playwright").Page} page @param {"connectCalls" | "verificationCalls" | "xIntentCalls" | "xRedirectCalls"} type @param {number} count */

@@ -1,15 +1,8 @@
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createServer } from "vite";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const repository = fileURLToPath(new URL("../", import.meta.url));
 const harnessSource = `
 import React, { act, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -143,18 +136,8 @@ window.boardReactionsHarness = {
 
 /** @param {(page: import("playwright").Page) => Promise<void>} run */
 async function fixture(run) {
-  const server = await createServer({
-    root: repository,
+  const server = await createBrowserViteServer({
     configFile: false,
-    logLevel: "error",
-    cacheDir: `node_modules/.vite-board-reactions-${process.pid}`,
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
-    },
     plugins: [
       {
         name: "board-reactions-browser-fixture",
@@ -176,17 +159,7 @@ async function fixture(run) {
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  await withBrowser(server, async ({ browser, origin }) => {
     const context = await browser.newContext();
     await context.route("**/*", (route) =>
       new URL(route.request().url()).origin === origin
@@ -201,10 +174,7 @@ async function fixture(run) {
     await page.waitForFunction(() => !!window.boardReactionsHarness);
     await run(page);
     assert.deepEqual(errors, []);
-  } finally {
-    await browser?.close();
-    await server.close();
-  }
+  });
 }
 
 /**

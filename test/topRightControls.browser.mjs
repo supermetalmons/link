@@ -1,18 +1,15 @@
+import {
+  createBrowserViteServer,
+  startSharedBrowser,
+  devices,
+} from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test, { after, before } from "node:test";
-import { createServer } from "vite";
+import test, { before } from "node:test";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium, devices } = require(
-  process.env.MONS_PLAYWRIGHT_PATH || "playwright",
-);
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const sharedManifest = JSON.parse(
   readFileSync(
@@ -203,19 +200,12 @@ const resolvedStubs = new Map(
     source,
   ]),
 );
-/** @type {import("vite").ViteDevServer | undefined} */
-let server;
-/** @type {import("playwright").Browser | undefined} */
-let browser;
-/** @type {string} */
-let origin;
+/** @type {Awaited<ReturnType<typeof startSharedBrowser>>} */
+let session;
 
 before(async () => {
-  server = await createServer({
-    root: repository,
+  const server = await createBrowserViteServer({
     configFile: false,
-    logLevel: "error",
-    cacheDir: `node_modules/.vite-top-right-controls-${process.pid}`,
     optimizeDeps: {
       include: [
         "react",
@@ -225,13 +215,6 @@ before(async () => {
           (subpath) => sharedManifest.name + subpath.slice(1),
         ),
       ],
-    },
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
     },
     plugins: [
       {
@@ -267,51 +250,40 @@ before(async () => {
       },
     ],
   });
-  await server.listen();
-  origin = browserServerOrigin(server);
-  browser = await chromium.launch({
-    headless: true,
-    ...(process.env.MONS_BROWSER_EXECUTABLE
-      ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-      : { channel: "chrome" }),
-  });
-});
-
-after(async () => {
-  await browser?.close();
-  await server?.close();
+  session = await startSharedBrowser(server);
 });
 
 /** @param {(page: import("playwright").Page, activate: (locator: import("playwright").Locator) => Promise<void>) => Promise<void>} run @param {{mobile?: boolean, mainMenu?: boolean}} [options] */
 async function fixture(run, { mobile = false, mainMenu = false } = {}) {
-  const context = await required(browser).newContext({
+  const { browser, origin } = session;
+  const context = await browser.newContext({
     ...(mobile
       ? devices["iPhone 13"]
       : { viewport: { width: 1000, height: 800 } }),
     reducedMotion: "reduce",
   });
-  context.setDefaultTimeout(10000);
-  await context.addInitScript(
-    (options) => {
-      window.fixtureOptions = options;
-    },
-    { mainMenu },
-  );
-  await context.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (url.origin === origin) return route.continue();
-    if (url.origin === "https://cdn.lil.org")
-      return route.fulfill({
-        contentType: "image/svg+xml",
-        body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="blue"/></svg>',
-      });
-    return route.abort();
-  });
-  const page = await context.newPage();
   /** @type {string[]} */
   const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
   try {
+    context.setDefaultTimeout(10000);
+    await context.addInitScript(
+      (options) => {
+        window.fixtureOptions = options;
+      },
+      { mainMenu },
+    );
+    await context.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin) return route.continue();
+      if (url.origin === "https://cdn.lil.org")
+        return route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="blue"/></svg>',
+        });
+      return route.abort();
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${origin}/__top-right`);
     await page.locator("#top-right-more-button").waitFor();
     assert.equal(

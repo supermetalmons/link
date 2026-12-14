@@ -1,15 +1,9 @@
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createBrowserViteServer } from "./browserViteServer.mjs";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const repository = fileURLToPath(new URL("../", import.meta.url));
 const svg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="120"><rect width="100" height="120" fill="#88aa99"/></svg>';
 
@@ -22,21 +16,11 @@ async function fixture(
     new URL("./fixtures/eventPrizeSelectionEnvironment.ts", import.meta.url),
   );
   const server = await createBrowserViteServer({
-    root: repository,
-    cacheDir: `node_modules/.vite-event-prizes-${process.pid}`,
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
-    },
     resolve: {
       alias: [
         { find: /^.*\/connection\/connection$/, replacement: environmentPath },
       ],
     },
-    logLevel: "error",
     plugins: [
       {
         name: "event-prize-browser-fixture",
@@ -52,17 +36,7 @@ async function fixture(
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  await withBrowser(server, async ({ browser, origin }) => {
     const page = await browser.newPage({ viewport });
     page.setDefaultTimeout(10000);
     /** @type {string[]} */
@@ -95,10 +69,7 @@ async function fixture(
     );
     await run(page, releaseImage);
     assert.deepEqual(errors, []);
-  } finally {
-    await browser?.close();
-    await server.close();
-  }
+  });
 }
 
 /** @param {import("playwright").Page} page */

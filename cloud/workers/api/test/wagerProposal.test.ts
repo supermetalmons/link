@@ -3050,6 +3050,59 @@ test("accept reconciles a committed agreement after losing its command response 
   assert.equal(materialsOnly(fixture.state.frozen.guest).dust, 3);
 });
 
+for (const action of ["cancel", "decline"] as const) {
+  test(`${action} reads the wager once before removing the proposal`, async () => {
+    const { repository: value } = await proposalWriteFixture("accept");
+    const read = value.wagers.readWager;
+    const remove = value.wagerWriter.removeProposal;
+    const events: string[] = [];
+    value.wagers.readWager = async (...args) => {
+      events.push("read");
+      return read(...args);
+    };
+    value.wagerWriter.removeProposal = async (...args) => {
+      events.push("remove");
+      return remove(...args);
+    };
+    const result = await removeWagerProposal(
+      { uid: action === "cancel" ? "guest" : "host" },
+      { inviteId: "invite", matchId: "match" },
+      action,
+      value,
+    );
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(events, ["read", "remove", "read", "read"]);
+  });
+}
+
+test("blocked wager removal requires manual review without a write", async () => {
+  const value = repository();
+  value.wagers.readWager = async () =>
+    decodeWager(
+      wagerRecordFixture({
+        blocked: {
+          reason: "legacy-partial",
+          requiresManualReview: true,
+          detectedAtMs: 1,
+          sourceDigest: "e".repeat(64),
+          knownResolution: null,
+          operationIds: [],
+        },
+      }),
+    );
+  value.wagerWriter.removeProposal = async () =>
+    assert.fail("unexpected removal");
+  assert.deepEqual(
+    await removeWagerProposal(
+      identity,
+      { inviteId: "invite", matchId: "match" },
+      "cancel",
+      value,
+    ),
+    { ok: false, reason: "manual-review-required" },
+  );
+});
+
 for (const failureStage of ["lease", "signal"] as const) {
   test(`removal ${failureStage} failure preserves the write recovery boundary`, async () => {
     const proposal = await modernProposal("host", "dust", 2);

@@ -1,14 +1,7 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import { createBrowserViteServer, startBrowser } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createBrowserViteServer as createServer } from "./browserViteServer.mjs";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const repository = fileURLToPath(new URL("../", import.meta.url));
 const noticeText =
   "Your session was reset. Sign in again to restore your profile.";
 const noticeKey = "__mons_link_session_reset_notice__";
@@ -20,23 +13,10 @@ test(
   "the real React sign-in popup stays silent after a legacy session reset, including an old pending notice",
   { timeout: 60_000 },
   async () => {
-    const server = await createServer({
-      root: repository,
-      server: { host: "127.0.0.1", port: 0, open: false },
-      logLevel: "error",
-    });
-    /** @type {import("playwright").Browser | undefined} */
-    let browser;
+    const server = await createBrowserViteServer();
     const releaseCreate = deferred();
+    const { browser, origin, close } = await startBrowser(server);
     try {
-      await server.listen();
-      const origin = browserServerOrigin(server);
-      browser = await chromium.launch({
-        headless: true,
-        ...(process.env.MONS_BROWSER_EXECUTABLE
-          ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-          : { channel: "chrome" }),
-      });
       const context = await browser.newContext({
         viewport: { width: 1280, height: 1000 },
         storageState: {
@@ -182,8 +162,7 @@ test(
       assert.equal(await notice.count(), 0);
     } finally {
       releaseCreate.resolve();
-      await browser?.close();
-      await server.close();
+      await close();
     }
   },
 );

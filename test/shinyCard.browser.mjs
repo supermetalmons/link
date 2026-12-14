@@ -1,17 +1,12 @@
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import { isStickerSlot, isStickerMap } from "@mons/shared/appearance";
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createServer } from "vite";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const environmentPath = path.join(
   repository,
@@ -168,24 +163,14 @@ async function fixture(
   run,
   { deferredSprites = false, deferredImages = false, mobile = false } = {},
 ) {
-  const server = await createServer({
-    root: repository,
+  const server = await createBrowserViteServer({
     configFile: false,
-    cacheDir: `node_modules/.vite-shiny-card-${process.pid}`,
-    logLevel: "error",
     optimizeDeps: {
       include: [
         "@mons/shared/appearance",
         "@mons/shared/profiles",
         "@mons/shared/ids",
       ],
-    },
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
     },
     plugins: [
       {
@@ -230,34 +215,15 @@ export const getSpriteByKey = key => { environment.spriteRequests.push(key); ret
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  /** @type {Promise<void> | undefined} */
-  let cleanupPromise;
-  const cleanup = () =>
-    (cleanupPromise ??= (async () => {
-      try {
-        await browser?.close();
-      } finally {
-        await server.close();
-      }
-    })());
-  t.after(cleanup);
-  /** @type {import("playwright").Route[]} */
-  const heldImages = [];
-  /** @type {PromiseWithResolvers<void>} */
-  const { promise: imageStarted, resolve: resolveImageStarted } =
-    Promise.withResolvers();
-  let holdImages = deferredImages;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  await withBrowser(server, async ({ browser, origin, close }) => {
+    t.after(close);
+    /** @type {import("playwright").Route[]} */
+    const heldImages = [];
+    /** @type {PromiseWithResolvers<void>} */
+    const { promise: imageStarted, resolve: resolveImageStarted } =
+      Promise.withResolvers();
+    let holdImages = deferredImages;
+
     const context = await browser.newContext(
       mobile
         ? {
@@ -314,9 +280,7 @@ export const getSpriteByKey = key => { environment.spriteRequests.push(key); ret
       },
     });
     assert.deepEqual(errors, []);
-  } finally {
-    await cleanup();
-  }
+  });
 }
 
 /** @param {import("playwright").Page} page */

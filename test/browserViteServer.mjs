@@ -1,7 +1,44 @@
+import { once } from "node:events";
+import { rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { after } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createServer, loadConfigFromFile, mergeConfig } from "vite";
 
-/** @param {import("vite").InlineConfig} options */
-export async function createBrowserViteServer(options) {
+const require = createRequire(import.meta.url);
+/** @type {typeof import("playwright")} */
+const { chromium, devices } = require(
+  process.env.MONS_PLAYWRIGHT_PATH || "playwright",
+);
+export { devices };
+
+const cacheDir = fileURLToPath(
+  new URL(
+    `../node_modules/.vite-browser-tests/${process.pid}`,
+    import.meta.url,
+  ),
+);
+const suiteCleanup = new AsyncDisposableStack();
+suiteCleanup.defer(() => rm(cacheDir, { recursive: true, force: true }));
+after(() => suiteCleanup.disposeAsync());
+
+/** @param {import("vite").InlineConfig} [overrides] */
+export async function createBrowserViteServer(overrides = {}) {
+  /** @type {import("vite").InlineConfig} */
+  const options = {
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    cacheDir,
+    logLevel: "error",
+    server: {
+      host: "127.0.0.1",
+      port: 0,
+      open: false,
+      hmr: false,
+      watch: null,
+    },
+    ...overrides,
+  };
+  if (options.configFile === false) return createServer(options);
   const loaded = await loadConfigFromFile(
     { command: "serve", mode: "development" },
     undefined,
@@ -27,10 +64,56 @@ export async function createBrowserViteServer(options) {
   });
 }
 
-/** @param {import("vite").ViteDevServer} server */
-export function browserServerOrigin(server) {
-  const address = server.httpServer?.address();
+/**
+ * @typedef {import("vite").ViteDevServer | import("node:http").Server} TestServer
+ * @param {TestServer} server
+ * @param {import("playwright").LaunchOptions} [options]
+ */
+export async function startBrowser(server, options = {}) {
+  await using setup = new AsyncDisposableStack();
+  if ("httpServer" in server) {
+    setup.defer(() => server.close());
+    await server.listen();
+  } else {
+    setup.use(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+  }
+  const address = (
+    "httpServer" in server ? server.httpServer : server
+  )?.address();
   if (!address || typeof address === "string")
     throw new Error("browser-test-server-address-missing");
-  return `http://127.0.0.1:${address.port}`;
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({
+    headless: true,
+    ...(process.env.MONS_BROWSER_EXECUTABLE
+      ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
+      : { channel: "chrome" }),
+    ...options,
+  });
+  setup.defer(() => browser.close());
+  const resources = setup.move();
+  return { browser, origin, close: () => resources.disposeAsync() };
+}
+
+/** @param {TestServer} server */
+export async function startSharedBrowser(server) {
+  const session = await startBrowser(server);
+  suiteCleanup.defer(session.close);
+  return session;
+}
+
+/**
+ * @param {TestServer} server
+ * @param {(fixture: Awaited<ReturnType<typeof startBrowser>>) => Promise<void>} run
+ * @param {import("playwright").LaunchOptions} [options]
+ */
+export async function withBrowser(server, run, options) {
+  const fixture = await startBrowser(server, options);
+  try {
+    await run(fixture);
+  } finally {
+    await fixture.close();
+  }
 }

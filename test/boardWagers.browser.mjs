@@ -1,17 +1,9 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createServer } from "vite";
 import {
   renderBoardShell,
   renderBoardShellHead,
@@ -25,18 +17,7 @@ import { requireValue } from "./fixtures/browserAssertions.ts";
 /** @typedef {Exclude<keyof BoardHarness, "e">} HarnessMethod */
 /** @typedef {Map<string, {geometry: ReturnType<typeof boardGeometry>, png: Buffer}>} Snapshots */
 
-const require = createRequire(import.meta.url);
-const playwrightPath = process.env.MONS_PLAYWRIGHT_PATH || "playwright";
-/** @type {typeof import("playwright")} */
-const { chromium } = require(playwrightPath);
 const repository = fileURLToPath(new URL("../", import.meta.url));
-const fixtureCacheDirectory = path.join(
-  repository,
-  "node_modules/.vite-board-wagers-" + process.pid,
-);
-test.after(() =>
-  rmSync(fixtureCacheDirectory, { recursive: true, force: true }),
-);
 const baselinePath = process.env.MONS_BOARD_WAGER_BASELINE;
 const outputDirectory = path.resolve(
   process.env.MONS_BOARD_WAGER_OUTPUT || "test-results/board-wagers",
@@ -67,18 +48,8 @@ const stubbedModules = new Set(
  * @param {(context: {browser: Browser, origin: string}) => Promise<void>} run
  */
 async function fixture(sourcePath, run) {
-  const server = await createServer({
-    root: repository,
+  const server = await createBrowserViteServer({
     configFile: false,
-    logLevel: "error",
-    cacheDir: fixtureCacheDirectory,
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
-    },
     plugins: [
       {
         name: "board-wager-browser-fixture",
@@ -122,23 +93,7 @@ async function fixture(sourcePath, run) {
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      args: ["--disable-threaded-animation"],
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
-    await run({ browser, origin });
-  } finally {
-    await browser?.close();
-    await server.close();
-  }
+  await withBrowser(server, run, { args: ["--disable-threaded-animation"] });
 }
 
 /**

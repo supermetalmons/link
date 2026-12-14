@@ -1,22 +1,16 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import { createBrowserViteServer, startBrowser } from "./browserViteServer.mjs";
 import {
   canonicalAppearance,
   canonicalEvent,
 } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
-import { createRequire } from "node:module";
 import { extname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { Game } from "mons-rules";
 import { eventSnapshotEtag } from "@mons/shared/events";
-import { createBrowserViteServer } from "./browserViteServer.mjs";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
 /** @template Value @param {Value} value @returns {NonNullable<Value>} */
 function present(value) {
   assert.ok(value !== null && value !== undefined);
@@ -34,13 +28,6 @@ function stringValue(value) {
   assert.ok(typeof value === "string");
   return value;
 }
-const repository = fileURLToPath(new URL("../", import.meta.url));
-const cacheDirectory = resolve(
-  repository,
-  "node_modules/.vite-browser-tests",
-  `auth-identity-${process.pid}`,
-);
-test.after(() => rm(cacheDirectory, { recursive: true, force: true }));
 const buildDirectory = process.env.MONS_IDENTITY_BUILD;
 const uid = "u".repeat(28);
 const guestId = "g".repeat(28);
@@ -160,26 +147,10 @@ async function withinDeadline(promise) {
   }
 }
 
-async function serve() {
+async function createIdentityServer() {
   if (!buildDirectory) {
-    const server = await createBrowserViteServer({
-      root: repository,
-      cacheDir: cacheDirectory,
-      server: {
-        host: "127.0.0.1",
-        port: 0,
-        open: false,
-        watch: null,
-        hmr: false,
-      },
-      logLevel: "error",
-    });
-    await server.listen();
-    return {
-      origin: browserServerOrigin(server),
-      appPath: "/src/index.tsx",
-      close: () => server.close(),
-    };
+    const server = await createBrowserViteServer();
+    return { server, appPath: "/src/index.tsx" };
   }
   const root = resolve(buildDirectory);
   const html = await readFile(resolve(root, "index.html"), "utf8");
@@ -217,19 +188,7 @@ async function serve() {
       response.end();
     }
   });
-  await /** @type {Promise<void>} */ (
-    new Promise((done) => server.listen(0, "127.0.0.1", done))
-  );
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return {
-    origin: `http://127.0.0.1:${address.port}`,
-    appPath,
-    close: () =>
-      /** @type {Promise<void>} */ (
-        new Promise((done) => server.close(() => done()))
-      ),
-  };
+  return { server, appPath };
 }
 
 /** @param {(context: IdentityFixtureContext) => Promise<void>} run @param {IdentityOptions} [options] */
@@ -304,7 +263,6 @@ async function fixture(
           }),
         );
   };
-  const server = await serve();
   const appGate = deferred();
   const sessionGate = deferred();
   const identityGate = deferred();
@@ -317,20 +275,13 @@ async function fixture(
   const errors = [];
   /** @type {Set<string>} */
   const sessions = new Set();
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
   let closed = false;
   if (!holdApp) appGate.resolve();
   if (!holdSession) sessionGate.resolve();
   if (!holdIdentity) identityGate.resolve();
+  const { server, appPath } = await createIdentityServer();
+  const { browser, origin, close } = await startBrowser(server);
   try {
-    const { origin } = server;
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
     const context = await browser.newContext({
       viewport: { width: 1280, height: 1000 },
     });
@@ -357,7 +308,7 @@ async function fixture(
             contentType: "text/html",
             body: "<!doctype html>",
           });
-        if (url.pathname === server.appPath) {
+        if (url.pathname === appPath) {
           appRequested.resolve();
           await appGate.promise;
         }
@@ -703,8 +654,7 @@ async function fixture(
     appGate.resolve();
     sessionGate.resolve();
     identityGate.resolve();
-    await browser?.close();
-    await server.close();
+    await close();
   }
 }
 

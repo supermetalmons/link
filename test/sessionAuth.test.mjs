@@ -618,6 +618,26 @@ test("a game intent wins over an event intent without mixing the session target"
   assert.equal(h.creates.length, 1);
 });
 
+test("canceling a game during session binding leaves the shared request available to the event", async () => {
+  const h = harness();
+  const auth = h.make();
+  const create = h.api.create;
+  h.api.create = async (session, target) => {
+    assert.deepEqual(target, { eventId: "event-a" });
+    return attachInitialEvent(await create(session), target);
+  };
+  const controller = new AbortController();
+  const game = auth.prepareInitialGame(
+    "game-a",
+    initialGameOptions(controller, undefined, () => controller.abort()),
+  );
+  const event = auth.prepareInitialEvent("event-a", initialEventOptions());
+  await assert.rejects(game, /initial-game-bootstrap-canceled/);
+  assert.deepEqual((await event).bootstrap, { ok: false, status: 503 });
+  assert.equal(h.creates.length, 1);
+  assert.equal(h.refreshes.length, 0);
+});
+
 for (const phase of ["before allocation", "after dispatch"]) {
   test(`initial preparation binds an anonymous request joined ${phase}`, async () => {
     const h = harness();

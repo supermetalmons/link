@@ -71,6 +71,7 @@ import {
   pointInTriangle,
   type Point,
 } from "./geometry";
+import { createDudeAnimation } from "./dudeAnimation";
 import {
   createWalk,
   finishWalk,
@@ -85,8 +86,6 @@ import {
   DUDE_ANCHOR_FRAC,
   DUDE_BOUNDS_HEIGHT_FRAC,
   DUDE_BOUNDS_WIDTH_FRAC,
-  DUDE_FRAME_COUNT,
-  DUDE_SHEET_ROWS,
   DUDE_SPRITE_HEIGHT_FRAC,
   FACING_DX_EPS,
   FACING_FLIP_HYST_MS,
@@ -868,10 +867,6 @@ type Props = {
 
 const DEFAULT_URL = "https://cdn.lil.org/mons/rocks/island.webp";
 
-const MINING_FRAME_MS = 175;
-const WALKING_FRAME_MS = 120;
-const STANDING_FRAME_MS = 200;
-
 const getIslandImageUrl = () => getImageResource(DEFAULT_URL).load();
 
 type MaterialPullRect = {
@@ -1551,21 +1546,19 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     right: false,
   });
 
-  const [miningPlaying, setMiningPlaying] = useState(false);
   const miningFrameWrapRef = useRef<HTMLDivElement | null>(null);
   const miningStripImgRef = useRef<HTMLImageElement | null>(null);
   const miningImageRef = useRef<HTMLImageElement | null>(null);
-  const [walkingPlaying, setWalkingPlaying] = useState(false);
-  const [pettingPlaying, setPettingPlaying] = useState(false);
-  const [standingPlaying, setStandingPlaying] = useState(false);
-  const sheetAnimRef = useRef<{
-    start: number;
-    raf: number | null;
-    lastFrame: number;
-  } | null>(null);
-  const currentAnimKindRef = useRef<
-    "none" | "mining" | "walking" | "petting" | "standing"
-  >("none");
+  const [dudeAnimation] = useState(() =>
+    createDudeAnimation(() => ({
+      wrap: overlayPhaseRef.current === "closing" ? null : dudeWrapRef.current,
+      frame: miningFrameWrapRef.current,
+      strip: miningStripImgRef.current,
+      sheet: miningImageRef.current,
+    })),
+  );
+  const { play: playSheetAnimation, resize: updateDudeStripSizing } =
+    dudeAnimation;
 
   const [monPos, setMonPos] = useState<{ x: number; y: number } | null>(null);
   const [monFacingLeft, setMonFacingLeftState] = useState<boolean>(false);
@@ -1600,7 +1593,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   const monResizeObserverRef = useRef<ResizeObserver | null>(null);
   const monFlipTimerRef = useRef<number | null>(null);
   const monPetTimerRef = useRef<number | null>(null);
-  const startPettingAnimationRef = useRef<() => void>(() => {});
   const initialMonPosRef = useRef<{ x: number; y: number } | null>(null);
   const latestMonPosRef = useRef<{ x: number; y: number } | null>(null);
   const latestMonKeyRef = useRef<string | null>(null);
@@ -1643,202 +1635,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     miningImageRef.current = img;
   }, []);
 
-  const playSheetAnimation = useCallback(
-    (
-      kind: "mining" | "walking" | "petting" | "standing",
-      opts?: { onStep?: () => void },
-    ) => {
-      if (!dudeWrapRef.current) return;
-      const sheetImg = miningImageRef.current;
-      if (!sheetImg) return;
-      if (kind === "mining" && miningPlaying) return;
-      if (
-        kind === "walking" &&
-        currentAnimKindRef.current === "walking" &&
-        sheetAnimRef.current &&
-        sheetAnimRef.current.raf !== null
-      )
-        return;
-      if (kind === "petting" && pettingPlaying) return;
-      if (
-        kind === "standing" &&
-        currentAnimKindRef.current === "standing" &&
-        sheetAnimRef.current &&
-        sheetAnimRef.current.raf !== null
-      )
-        return;
-
-      try {
-        if (sheetAnimRef.current && sheetAnimRef.current.raf)
-          cancelAnimationFrame(sheetAnimRef.current.raf);
-        sheetAnimRef.current = null;
-        currentAnimKindRef.current = "none";
-        setMiningPlaying(false);
-        setWalkingPlaying(false);
-        setPettingPlaying(false);
-        setStandingPlaying(false);
-      } catch {}
-
-      if (kind === "mining") setMiningPlaying(true);
-      if (kind === "walking") setWalkingPlaying(true);
-      if (kind === "petting") setPettingPlaying(true);
-      if (kind === "standing") setStandingPlaying(true);
-
-      let initAttempts = 0;
-      const init = () => {
-        const wrap = dudeWrapRef.current;
-        const frameWrap = miningFrameWrapRef.current;
-        const stripImg = miningStripImgRef.current;
-        const sheet = miningImageRef.current;
-        if (!wrap || !frameWrap || !stripImg || !sheet) {
-          initAttempts += 1;
-          if (initAttempts <= 5) {
-            requestAnimationFrame(init);
-            return;
-          }
-          if (kind === "mining") setMiningPlaying(false);
-          if (kind === "walking") setWalkingPlaying(false);
-          if (kind === "petting") setPettingPlaying(false);
-          if (kind === "standing") setStandingPlaying(false);
-          return;
-        }
-
-        const { naturalWidth, naturalHeight } = sheet;
-        if (!naturalWidth || !naturalHeight) return;
-        const frameWidth = naturalWidth / DUDE_FRAME_COUNT;
-        const singleRowHeight = naturalHeight / DUDE_SHEET_ROWS;
-        if (!frameWidth || !singleRowHeight) return;
-
-        const frameAspect = frameWidth / singleRowHeight;
-        wrap.style.setProperty("--dude-frame-aspect", frameAspect.toString());
-        frameWrap.style.setProperty(
-          "--dude-frame-aspect",
-          frameAspect.toString(),
-        );
-        stripImg.style.setProperty(
-          "--dude-frame-count",
-          DUDE_FRAME_COUNT.toString(),
-        );
-        stripImg.style.setProperty(
-          "--dude-strip-rows",
-          DUDE_SHEET_ROWS.toString(),
-        );
-        wrap.style.removeProperty("width");
-        frameWrap.style.removeProperty("width");
-        frameWrap.style.removeProperty("height");
-        stripImg.style.removeProperty("width");
-        stripImg.style.removeProperty("height");
-
-        const rowIndex =
-          kind === "mining"
-            ? 0
-            : kind === "walking"
-              ? 1
-              : kind === "petting"
-                ? 2
-                : 3;
-        const rowShiftPct = rowIndex * (100 / DUDE_SHEET_ROWS);
-        const initialFrameIndex = kind === "walking" ? 1 : 0;
-        const initialFrameShiftPct =
-          initialFrameIndex * (100 / DUDE_FRAME_COUNT);
-        stripImg.style.transform = `translate(${-initialFrameShiftPct}%, ${-rowShiftPct}%)`;
-
-        const frameMs =
-          kind === "walking"
-            ? WALKING_FRAME_MS
-            : kind === "standing"
-              ? STANDING_FRAME_MS
-              : MINING_FRAME_MS;
-        const loop = kind === "walking" || kind === "standing";
-
-        const animObj = {
-          start: performance.now(),
-          raf: null as number | null,
-          lastFrame: -1,
-        };
-        sheetAnimRef.current = animObj;
-        currentAnimKindRef.current = kind;
-
-        const step = () => {
-          if (sheetAnimRef.current !== animObj) return;
-          const anim = animObj;
-          const elapsed = performance.now() - anim.start;
-          const rawFrame = Math.floor(elapsed / frameMs);
-          const baseFrame = loop
-            ? ((rawFrame % DUDE_FRAME_COUNT) + DUDE_FRAME_COUNT) %
-              DUDE_FRAME_COUNT
-            : Math.min(DUDE_FRAME_COUNT - 1, Math.max(0, rawFrame));
-          const frame =
-            kind === "walking" ? (baseFrame + 1) % DUDE_FRAME_COUNT : baseFrame;
-          if (frame !== anim.lastFrame) {
-            anim.lastFrame = frame;
-            const frameShiftPct = frame * (100 / DUDE_FRAME_COUNT);
-            stripImg.style.transform = `translate(${-frameShiftPct}%, ${-rowShiftPct}%)`;
-          }
-          if (opts && opts.onStep) opts.onStep();
-
-          if (loop) {
-            animObj.raf = requestAnimationFrame(step);
-          } else {
-            if (elapsed < DUDE_FRAME_COUNT * frameMs) {
-              animObj.raf = requestAnimationFrame(step);
-            } else {
-              if (kind === "mining") setMiningPlaying(false);
-              if (kind === "petting") setPettingPlaying(false);
-              sheetAnimRef.current = null;
-              currentAnimKindRef.current = "none";
-              playSheetAnimation("standing");
-            }
-          }
-        };
-        animObj.raf = requestAnimationFrame(step);
-      };
-      requestAnimationFrame(init);
-    },
-    [miningPlaying, pettingPlaying],
-  );
-
-  const updateDudeStripSizing = useCallback(() => {
-    const sheetImg = miningImageRef.current;
-    const wrap = dudeWrapRef.current;
-    const frameWrap = miningFrameWrapRef.current;
-    const stripImg = miningStripImgRef.current;
-    if (!sheetImg || !wrap || !frameWrap || !stripImg) return;
-    const { naturalWidth, naturalHeight } = sheetImg;
-    if (!naturalWidth || !naturalHeight) return;
-    const frameWidth = naturalWidth / DUDE_FRAME_COUNT;
-    const singleRowHeight = naturalHeight / DUDE_SHEET_ROWS;
-    if (!frameWidth || !singleRowHeight) return;
-
-    const frameAspect = frameWidth / singleRowHeight;
-    wrap.style.setProperty("--dude-frame-aspect", frameAspect.toString());
-    frameWrap.style.setProperty("--dude-frame-aspect", frameAspect.toString());
-    stripImg.style.setProperty(
-      "--dude-frame-count",
-      DUDE_FRAME_COUNT.toString(),
-    );
-    stripImg.style.setProperty("--dude-strip-rows", DUDE_SHEET_ROWS.toString());
-    frameWrap.style.removeProperty("width");
-    frameWrap.style.removeProperty("height");
-    stripImg.style.removeProperty("width");
-    stripImg.style.removeProperty("height");
-
-    const kind = currentAnimKindRef.current;
-    const rowIndex =
-      kind === "mining"
-        ? 0
-        : kind === "walking"
-          ? 1
-          : kind === "petting"
-            ? 2
-            : 3;
-    const rowShiftPct = rowIndex * (100 / DUDE_SHEET_ROWS);
-    const lastFrame = sheetAnimRef.current?.lastFrame ?? -1;
-    const frameIndex =
-      lastFrame === -1 && kind === "walking" ? 1 : Math.max(0, lastFrame);
-    const frameShiftPct = frameIndex * (100 / DUDE_FRAME_COUNT);
-    stripImg.style.transform = `translate(${-frameShiftPct}%, ${-rowShiftPct}%)`;
-  }, []);
+  useEffect(() => dudeAnimation.stop, [dudeAnimation]);
 
   useEffect(() => {
     if (!islandOverlayVisible || islandClosing) return;
@@ -1871,39 +1668,30 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     [playSheetAnimation],
   );
 
+  const startPettingAnimation = useCallback(
+    () => playSheetAnimation("petting"),
+    [playSheetAnimation],
+  );
+
   useEffect(() => {
-    if (!islandOverlayVisible || islandClosing) return;
-    if (!dudeVisible) return;
-    let raf1 = 0;
-    let raf2 = 0;
+    if (!islandOverlayVisible || islandClosing || !dudeVisible) return;
     let timer: number | null = null;
-    raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(() => {
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
         timer = window.setTimeout(() => {
-          if (
-            miningPlaying ||
-            walkingPlaying ||
-            pettingPlaying ||
-            standingPlaying
-          )
-            return;
-          startStandingAnimation();
+          if (!dudeAnimation.kind) startStandingAnimation();
         }, 180);
       });
     });
     return () => {
-      if (raf1) cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
+      cancelAnimationFrame(frame);
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [
     islandOverlayVisible,
     islandClosing,
     dudeVisible,
-    miningPlaying,
-    walkingPlaying,
-    pettingPlaying,
-    standingPlaying,
+    dudeAnimation,
     startStandingAnimation,
   ]);
 
@@ -2309,9 +2097,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       frame.style.transform = `scale(${baseX * 1.06}, 0.86)`;
       playSounds([Sound.PetMon]);
     } catch {}
-    try {
-      startPettingAnimationRef.current();
-    } catch {}
+    startPettingAnimation();
     if (monPetTimerRef.current !== null) {
       clearTimeout(monPetTimerRef.current);
       monPetTimerRef.current = null;
@@ -2335,7 +2121,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
         monPetTimerRef.current = null;
       }, 230);
     }, 100);
-  }, [monFacingLeft]);
+  }, [monFacingLeft, startPettingAnimation]);
 
   useEffect(() => {
     return () => {
@@ -2566,10 +2352,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     if (walkCleanup) walkCleanup();
     walkingDragCleanupRef.current = null;
     walkingDragActiveRef.current = false;
-    const sheetAnim = sheetAnimRef.current;
-    if (sheetAnim && sheetAnim.raf) cancelAnimationFrame(sheetAnim.raf);
-    sheetAnimRef.current = null;
-    currentAnimKindRef.current = "none";
+    dudeAnimation.stop();
     const monAnim = monAnimRef.current;
     if (monAnim && monAnim.raf) cancelAnimationFrame(monAnim.raf);
     monAnimRef.current = null;
@@ -2591,10 +2374,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     setMonTeleporting(false);
     setDecorVisible(false);
     setDudeVisible(false);
-    setMiningPlaying(false);
-    setWalkingPlaying(false);
-    setPettingPlaying(false);
-    setStandingPlaying(false);
     setStarsVisible(false);
     setStarsHold(false);
     starsHoldRef.current = false;
@@ -2623,7 +2402,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     setIslandTranslate({ x: 0, y: 0 });
     setIslandScale({ x: 1, y: 1 });
     setWalkReady(false);
-  }, [clearAnonSignInDrop]);
+  }, [clearAnonSignInDrop, dudeAnimation]);
 
   const handleIslandOpen = useCallback(
     function handleIslandOpen() {
@@ -3306,14 +3085,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
         }
       } catch {}
       fxContainerRef.current = null;
-      const anim = sheetAnimRef.current;
-      if (anim && anim.raf) cancelAnimationFrame(anim.raf);
-      sheetAnimRef.current = null;
-      setMiningPlaying(false);
-      currentAnimKindRef.current = "none";
-      setWalkingPlaying(false);
-      setPettingPlaying(false);
-      setStandingPlaying(false);
+      dudeAnimation.stop();
       materialDropsRef.current = [];
       const imgEl = islandButtonImgRef.current;
       if (!imgEl || !islandNatural) {
@@ -3349,6 +3121,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     },
     [
       clearAnonSignInDrop,
+      dudeAnimation,
       finalizeOverlayClose,
       islandNatural,
       islandOverlayVisible,
@@ -3867,15 +3640,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     rafRef.current = null;
     moveAnimRef.current = null;
     scheduleTeleportOverlapCheck();
-    const wAnim =
-      currentAnimKindRef.current === "walking" ? sheetAnimRef.current : null;
-    if (wAnim) {
-      if (wAnim.raf) cancelAnimationFrame(wAnim.raf);
-      sheetAnimRef.current = null;
-      currentAnimKindRef.current = "none";
-    }
-    setWalkingPlaying(false);
-  }, [scheduleTeleportOverlapCheck]);
+    if (dudeAnimation.kind === "walking") dudeAnimation.stop();
+  }, [dudeAnimation, scheduleTeleportOverlapCheck]);
 
   const latestDudePosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const moveTargetMetaRef = useRef<WalkTarget | null>(null);
@@ -4014,15 +3780,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     playSheetAnimation("walking", { onStep });
   }, [playSheetAnimation, getDudeBounds, queueMaterialPull]);
 
-  const startPettingAnimation = useCallback(
-    () => playSheetAnimation("petting"),
-    [playSheetAnimation],
-  );
-
-  useEffect(() => {
-    startPettingAnimationRef.current = startPettingAnimation;
-  }, [startPettingAnimation]);
-
   const moveTo = useCallback(
     (to: Point, mode: "start" | "drag") => {
       if (mode === "start") syncDudePosFromOriginal();
@@ -4033,7 +3790,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       setDudeFacingLeft(decideFacingWithHysteresis(from, to));
       const walk = createWalk(from, to, heroSize, now, mode);
       moveAnimRef.current = walk;
-      if (currentAnimKindRef.current !== "walking") startWalkingAnimation();
+      if (dudeAnimation.kind !== "walking") startWalkingAnimation();
 
       if (rafRef.current === null) {
         const step = () => {
@@ -4062,6 +3819,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     },
     [
       heroSize,
+      dudeAnimation,
       stopMoveAnim,
       syncDudePosFromOriginal,
       decideFacingWithHysteresis,
@@ -4233,7 +3991,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
         moveAnimRef.current = null;
       }
 
-      if (currentAnimKindRef.current !== "walking") {
+      if (dudeAnimation.kind !== "walking") {
         startWalkingAnimation();
       }
       setDudeFacingLeft(decideFacingWithHysteresis(from, target));
@@ -4307,6 +4065,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     islandOpening,
     heroSize.h,
     heroSize.w,
+    dudeAnimation,
     decideFacingWithHysteresis,
     startStandingAnimation,
     startWalkingAnimation,
@@ -4645,11 +4404,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
             x: target.x,
             y: target.y,
             facingLeft,
-            onArrive: () => {
-              try {
-                startPettingAnimationRef.current();
-              } catch {}
-            },
+            onArrive: startPettingAnimation,
           };
           moveTo(target, "start");
           playSounds([Sound.WalkToMon]);
@@ -4787,14 +4542,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
             handleVisibilityChange,
           );
           if (!moveAnimRef.current) {
-            const wAnim =
-              currentAnimKindRef.current === "walking"
-                ? sheetAnimRef.current
-                : null;
-            if (wAnim && wAnim.raf) cancelAnimationFrame(wAnim.raf);
-            sheetAnimRef.current = null;
-            currentAnimKindRef.current = "none";
-            setWalkingPlaying(false);
             scheduleTeleportOverlapCheck();
             startStandingAnimation();
           }
@@ -4896,6 +4643,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       rockReady,
       dudePos,
       startMiningAnimation,
+      startPettingAnimation,
       startStandingAnimation,
       syncDudePosFromOriginal,
       monKey,

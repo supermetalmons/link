@@ -745,9 +745,10 @@ async function removeProposal(
   operationId: string,
   expectedReservationOperationId: string,
   mutation: WagerMutationContext,
-): Promise<WagerRemovalReceipt | null> {
+): Promise<WagerRemovalReceipt | "blocked" | null> {
   const wagerKey: WagerKey = { inviteId, matchId };
   const wagerBefore = await repository.wagers.readWager(wagerKey);
+  if (wagerBefore?.state === "blocked") return "blocked";
   const proposalBefore = readWagerProposal(wagerBefore, proposalUid);
   if (
     !wagerBefore?.agreed &&
@@ -852,16 +853,6 @@ async function removeWagerProposalUnlocked(
       request.matchId,
       proposalUid,
     );
-  if (
-    (
-      await repository.wagers.readWager({
-        inviteId: request.inviteId,
-        matchId: request.matchId,
-      })
-    )?.state === "blocked"
-  ) {
-    return { ok: false, reason: "manual-review-required" };
-  }
   const proposal = await removeProposal(
     repository,
     request.inviteId,
@@ -871,6 +862,9 @@ async function removeWagerProposalUnlocked(
     proposalReservationOperationId,
     mutation,
   );
+  if (proposal === "blocked") {
+    return { ok: false, reason: "manual-review-required" };
+  }
   if (!proposal) {
     return { ok: false, reason: "proposal-missing" };
   }

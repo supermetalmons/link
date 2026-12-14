@@ -3288,22 +3288,14 @@ class Connection {
       }
     };
 
-    const resolveInvite = (async () => {
-      try {
-        return await this.fetchInviteWithPendingCreation(
-          inviteId,
-          connectEpoch,
-          connectAttemptId,
-          readBootstrap,
-        );
-      } catch (error) {
-        if (!autojoin || !isAutoInviteId(inviteId)) {
-          throw error;
-        }
-      }
-      if (!isConnectActive()) {
-        return null;
-      }
+    const fetchInvite = () =>
+      this.fetchInviteWithPendingCreation(
+        inviteId,
+        connectEpoch,
+        connectAttemptId,
+        readBootstrap,
+      );
+    const joinAsGuest = async () => {
       await joinInviteViaApi(
         {
           operationId: crypto.randomUUID(),
@@ -3315,23 +3307,25 @@ class Connection {
       );
       tokenProvider.assertCurrentUser();
       this.notifyNavigationGamesChanged();
-      if (!isConnectActive()) {
-        return null;
+    };
+    const resolveInvite = (async () => {
+      try {
+        return await fetchInvite();
+      } catch (error) {
+        if (!autojoin || !isAutoInviteId(inviteId)) throw error;
       }
-      return this.fetchInviteWithPendingCreation(
-        inviteId,
-        connectEpoch,
-        connectAttemptId,
-        readBootstrap,
-      );
+      if (!isConnectActive()) return null;
+      await joinAsGuest();
+      if (!isConnectActive()) return null;
+      return fetchInvite();
     })();
 
     void resolveInvite
-      .then(async (metadata) => {
+      .then(async (initialBootstrap) => {
         if (!isConnectActive()) {
           return;
         }
-        if (!metadata) {
+        if (!initialBootstrap) {
           console.log("No invite data found");
           const hadActiveContext = !!this.activeContext;
           this.detachFromMatchSession();
@@ -3344,63 +3338,15 @@ class Connection {
           return;
         }
 
-        let bootstrap = metadata;
         const metadataState =
-          cachedMetadataState ?? new InviteMetadataState(bootstrap.metadata);
-        metadataState.accept(bootstrap.metadata);
-        let viewer = bootstrap.viewer;
-        let workingInvite: InviteMetadataSnapshot = {
-          ...metadataState.snapshot,
-        };
-        this.automatchClient.reconcilePendingRequest(
-          uid,
-          inviteId,
-          viewer.automatchOperationId,
-        );
-        if (
-          isAutoInviteId(inviteId) &&
-          workingInvite.automatchStateHint === "canceled" &&
-          !workingInvite.guestId
-        ) {
-          await transitionToHome({
-            forceMatchScopeReset: true,
-            replace: true,
-          });
-          return;
-        }
-        const shouldAutojoinAsGuest =
-          viewer.role === "watch" &&
-          !workingInvite.guestId &&
-          workingInvite.hostId !== uid &&
-          autojoin;
-        if (shouldAutojoinAsGuest) {
-          try {
-            await joinInviteViaApi(
-              {
-                operationId: crypto.randomUUID(),
-                inviteId,
-                emojiId: getPlayersEmojiId(),
-                aura: storage.getPlayerEmojiAura("none"),
-              },
-              tokenProvider,
-            );
-            tokenProvider.assertCurrentUser();
-            this.notifyNavigationGamesChanged();
-            if (!isConnectActive()) {
-              return;
-            }
-          } catch {
-            if (!isConnectActive()) {
-              return;
-            }
-          }
-          bootstrap = await readBootstrap();
-          if (!isConnectActive()) return;
+          cachedMetadataState ??
+          new InviteMetadataState(initialBootstrap.metadata);
+        const leaveCanceledInvite = () =>
+          transitionToHome({ forceMatchScopeReset: true, replace: true });
+        const reconcileBootstrap = (bootstrap: ReadGameBootstrapResponse) => {
           metadataState.accept(bootstrap.metadata);
-          viewer = bootstrap.viewer;
-          workingInvite = {
-            ...metadataState.snapshot,
-          };
+          const invite = metadataState.snapshot;
+          const { viewer, match } = bootstrap;
           this.automatchClient.reconcilePendingRequest(
             uid,
             inviteId,
@@ -3408,50 +3354,63 @@ class Connection {
           );
           if (
             isAutoInviteId(inviteId) &&
-            workingInvite.automatchStateHint === "canceled" &&
-            !workingInvite.guestId
-          ) {
-            await transitionToHome({
-              forceMatchScopeReset: true,
-              replace: true,
-            });
-            return;
-          }
-        }
-
-        let selection = this.getLatestMatchIdForActor(
-          inviteId,
-          workingInvite,
-          viewer.actorUid,
-        );
-        for (let attempt = 0; ; attempt++) {
-          const pair = bootstrap.match;
-          if (
-            pair.inviteId === inviteId &&
-            pair.matchId === selection.matchId &&
-            pair.hostPlayerId === workingInvite.hostId &&
-            pair.guestPlayerId === (workingInvite.guestId ?? null) &&
-            bootstrap.hasPendingProposal === selection.hasPendingProposal
+            invite.automatchStateHint === "canceled" &&
+            !invite.guestId
           )
-            break;
-          if (attempt >= 2)
-            throw new GameBootstrapApiError("bootstrap-metadata-changed");
-          bootstrap = await readBootstrap();
-          if (!isConnectActive()) return;
-          metadataState.accept(bootstrap.metadata);
-          viewer = bootstrap.viewer;
-          workingInvite = {
-            ...metadataState.snapshot,
-          };
-          selection = this.getLatestMatchIdForActor(
+            return null;
+          const selection = this.getLatestMatchIdForActor(
             inviteId,
-            workingInvite,
+            invite,
             viewer.actorUid,
           );
+          const matchesSelection =
+            match.inviteId === inviteId &&
+            match.matchId === selection.matchId &&
+            match.hostPlayerId === invite.hostId &&
+            match.guestPlayerId === invite.guestId &&
+            bootstrap.hasPendingProposal === selection.hasPendingProposal;
+          const actorMatch =
+            viewer.actorUid === match.hostPlayerId
+              ? match.hostMatch
+              : match.guestMatch;
+          return {
+            invite,
+            viewer,
+            match,
+            selection,
+            matchesSelection,
+            actorMatch,
+          };
+        };
+
+        let current = reconcileBootstrap(initialBootstrap);
+        if (!current) return leaveCanceledInvite();
+        if (
+          current.viewer.role === "watch" &&
+          !current.invite.guestId &&
+          current.invite.hostId !== uid &&
+          autojoin
+        ) {
+          try {
+            await joinAsGuest();
+          } catch {}
+          if (!isConnectActive()) return;
+          const refreshed = await readBootstrap();
+          if (!isConnectActive()) return;
+          current = reconcileBootstrap(refreshed);
+          if (!current) return leaveCanceledInvite();
         }
-        const { actorUid, role } = viewer;
-        const { matchId, hasPendingProposal } = selection;
-        if (rematchSeriesEnded(workingInvite)) {
+        for (let attempt = 0; !current.matchesSelection; attempt++) {
+          if (attempt >= 2)
+            throw new GameBootstrapApiError("bootstrap-metadata-changed");
+          const refreshed = await readBootstrap();
+          if (!isConnectActive()) return;
+          current = reconcileBootstrap(refreshed);
+          if (!current) return leaveCanceledInvite();
+        }
+        const { actorUid, role } = current.viewer;
+        const { matchId } = current.selection;
+        if (rematchSeriesEnded(current.invite)) {
           this.confirmRematchEndFromMetadata(uid, inviteId);
         }
         if (!isConnectActive()) return;
@@ -3466,11 +3425,7 @@ class Connection {
             playerId: actorUid,
           };
           const moveKey = moveDeliveryStorageKey(moveScope);
-          myMatch = (
-            actorUid === bootstrap.match.hostPlayerId
-              ? bootstrap.match.hostMatch
-              : bootstrap.match.guestMatch
-          ) as Match | null;
+          myMatch = current.actorMatch;
           if (myMatch === null) {
             try {
               await ensureMatchViaApi(
@@ -3485,35 +3440,24 @@ class Connection {
               );
               tokenProvider.assertCurrentUser();
               if (!isConnectActive()) return;
-              bootstrap = await readBootstrap();
+              const refreshed = await readBootstrap();
               if (!isConnectActive()) return;
-              metadataState.accept(bootstrap.metadata);
-              const nextSelection = this.getLatestMatchIdForActor(
-                inviteId,
-                metadataState.snapshot,
-                bootstrap.viewer.actorUid,
-              );
+              const next = reconcileBootstrap(refreshed);
+              if (!next) return leaveCanceledInvite();
               if (
-                bootstrap.match.matchId !== matchId ||
-                nextSelection.matchId !== matchId ||
-                bootstrap.viewer.actorUid !== actorUid ||
-                bootstrap.viewer.role !== role ||
-                bootstrap.match.hostPlayerId !== workingInvite.hostId ||
-                bootstrap.match.guestPlayerId !==
-                  (workingInvite.guestId ?? null)
+                !next.matchesSelection ||
+                next.selection.matchId !== matchId ||
+                next.viewer.actorUid !== actorUid ||
+                next.viewer.role !== role ||
+                next.invite.hostId !== current.invite.hostId ||
+                next.invite.guestId !== current.invite.guestId
               ) {
                 releaseDeliveries();
                 this.connectToGame(uid, inviteId, false);
                 return;
               }
-              workingInvite = {
-                ...metadataState.snapshot,
-              };
-              myMatch = (
-                actorUid === bootstrap.match.hostPlayerId
-                  ? bootstrap.match.hostMatch
-                  : bootstrap.match.guestMatch
-              ) as Match | null;
+              current = next;
+              myMatch = current.actorMatch;
             } catch (error) {
               console.error("Failed to ensure participant match", error);
             }
@@ -3557,6 +3501,7 @@ class Connection {
         if (!isConnectActive()) {
           return;
         }
+        const { invite: workingInvite, viewer, match } = current;
         const preserveWagerInvite = { inviteId, loginUid: uid };
         this.connectAttemptCleanup = null;
         this.inviteMetadataBootstrapController = null;
@@ -3620,7 +3565,7 @@ class Connection {
               workingInvite.hostId,
               matchId,
               nextContext,
-              bootstrap.match,
+              match,
               workingInvite.guestId ? [workingInvite.guestId] : [],
               isConnectActive,
             );
@@ -3637,7 +3582,7 @@ class Connection {
           this.getRematchEndDelivery(uid, inviteId).refresh();
           if (!isConnectActive()) return;
         }
-        if (hasPendingProposal) {
+        if (current.selection.hasPendingProposal) {
           didDiscoverExistingRematchProposalWaitingForResponse();
           if (!isConnectActive()) return;
         }
@@ -3647,7 +3592,7 @@ class Connection {
               workingInvite.guestId,
               matchId,
               nextContext,
-              bootstrap.match,
+              match,
               [],
               isConnectActive,
             );
@@ -3657,7 +3602,7 @@ class Connection {
               this.ensureMatchSyncSubscription(
                 nextContext,
                 [],
-                bootstrap.match,
+                match,
                 isConnectActive,
               );
             }
@@ -3667,7 +3612,7 @@ class Connection {
             workingInvite.hostId,
             matchId,
             nextContext,
-            bootstrap.match,
+            match,
             [],
             isConnectActive,
           );

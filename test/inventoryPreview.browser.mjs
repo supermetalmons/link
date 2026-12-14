@@ -1,17 +1,10 @@
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
-import {
-  browserServerOrigin,
-  createBrowserViteServer as createServer,
-} from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const recipientAddress = "11111111111111111111111111111111";
 const prizeTileLabel = "View place 1 prize from event NN3eRzoZo80";
@@ -132,10 +125,7 @@ async function fixture(run, { eventPrizes = true } = {}) {
       "ui/profileSurfaceDataPort",
     ].map((name) => path.join(repository, "src", name)),
   );
-  const server = await createServer({
-    root: repository,
-    logLevel: "error",
-    cacheDir: `node_modules/.vite-inventory-preview-${process.pid}`,
+  const server = await createBrowserViteServer({
     optimizeDeps: {
       include: [
         "react",
@@ -144,13 +134,6 @@ async function fixture(run, { eventPrizes = true } = {}) {
         "@mons/shared/event-prizes",
         "@mons/shared/solana",
       ],
-    },
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
     },
     plugins: [
       {
@@ -182,17 +165,7 @@ async function fixture(run, { eventPrizes = true } = {}) {
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  await withBrowser(server, async ({ browser, origin }) => {
     const context = await browser.newContext({
       viewport: { width: 1000, height: 760 },
       reducedMotion: "reduce",
@@ -230,10 +203,7 @@ async function fixture(run, { eventPrizes = true } = {}) {
       throw error;
     }
     assert.deepEqual(errors, []);
-  } finally {
-    await browser?.close();
-    await server.close();
-  }
+  });
 }
 
 /** @param {import("playwright").Page} page */

@@ -1,23 +1,17 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import { createBrowserViteServer, startBrowser } from "./browserViteServer.mjs";
 import { canonicalProfile } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import test from "node:test";
-import { createBrowserViteServer as createViteServer } from "./browserViteServer.mjs";
 import { Game } from "mons-rules";
 import { APPLICATION_DATA_EPOCH } from "@mons/shared/data-contract";
 import { BOARD_GRID_SIZE } from "../src/game/boardSquareTypes.ts";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import { getOutsideTapDismissThresholdMs } from "../src/ui/controls/controlTiming.ts";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
 /** @template Value @param {Value} value @returns {NonNullable<Value>} */
 function present(value) {
   assert.ok(value !== null && value !== undefined);
@@ -35,13 +29,6 @@ function stringValue(value) {
   assert.ok(typeof value === "string");
   return value;
 }
-const repository = fileURLToPath(new URL("../", import.meta.url));
-const cacheDirectory = resolve(
-  repository,
-  "node_modules/.vite-browser-tests",
-  `game-loading-${process.pid}`,
-);
-test.after(() => rm(cacheDirectory, { recursive: true, force: true }));
 const defaultInviteId = "FastLoadingGame";
 const inviteId = defaultInviteId;
 const hostId = "h".repeat(28);
@@ -119,26 +106,9 @@ async function withinDeadline(promise) {
   }
 }
 
-async function serve() {
+async function createLoadingServer() {
   if (!process.env.MONS_LOADING_BUILD) {
-    const server = await createViteServer({
-      root: repository,
-      cacheDir: cacheDirectory,
-      logLevel: "error",
-      optimizeDeps: { force: true },
-      server: {
-        host: "127.0.0.1",
-        port: 0,
-        open: false,
-        watch: null,
-        hmr: false,
-      },
-    });
-    await server.listen();
-    return {
-      origin: browserServerOrigin(server),
-      close: () => server.close(),
-    };
+    return createBrowserViteServer({ optimizeDeps: { force: true } });
   }
   const root = resolve(process.env.MONS_LOADING_BUILD);
   const server = createHttpServer(async (request, response) => {
@@ -164,18 +134,7 @@ async function serve() {
       response.end();
     }
   });
-  await /** @type {Promise<void>} */ (
-    new Promise((done) => server.listen(0, "127.0.0.1", done))
-  );
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return {
-    origin: `http://127.0.0.1:${address.port}`,
-    close: () =>
-      /** @type {Promise<void>} */ (
-        new Promise((done) => server.close(() => done()))
-      ),
-  };
+  return server;
 }
 
 /**
@@ -248,16 +207,6 @@ async function fixture(
   const historyByMatchId = new Map(
     historicalPairs.map((pair) => [pair.matchId, pair]),
   );
-  const server = await serve();
-  const browser = await chromium.launch({
-    headless: true,
-    ...(process.env.MONS_BROWSER_EXECUTABLE
-      ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-      : { channel: "chrome" }),
-  });
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 1000 },
-  });
   const assetsGate = deferred();
   const bootstrapGate = deferred();
   const matchSnapshotGate = deferred();
@@ -291,7 +240,13 @@ async function fixture(
   if (!holdBootstrap) bootstrapGate.resolve();
   if (!holdMatchSnapshots) matchSnapshotGate.resolve();
   if (!holdExtras) extrasGate.resolve();
+  const { browser, origin, close } = await startBrowser(
+    await createLoadingServer(),
+  );
   try {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 1000 },
+    });
     await context.routeWebSocket(/wss:\/\/api\.mons\.link\/.*/, (socket) => {
       sockets.push(socket.url());
       if (!healthyCoreSockets) return;
@@ -325,7 +280,7 @@ async function fixture(
       const request = route.request();
       const url = new URL(request.url());
       resources.push(url.pathname);
-      if (url.origin === server.origin) {
+      if (url.origin === origin) {
         if (url.pathname === "/__loading-seed")
           return route.fulfill({
             contentType: "text/html",
@@ -340,7 +295,7 @@ async function fixture(
       }
       if (url.origin !== "https://api.mons.link") return route.abort();
       const headers = {
-        "Access-Control-Allow-Origin": server.origin,
+        "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Headers":
           "Authorization, Content-Type, X-Mons-Data-Epoch",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -546,7 +501,7 @@ async function fixture(
     if (sessionMode === "restored") {
       const sessionId = crypto.randomUUID();
       sessions.add(sessionId);
-      await page.goto(`${server.origin}/__loading-seed`);
+      await page.goto(`${origin}/__loading-seed`);
       await page.evaluate(
         ({ sessionId, uid }) =>
           /** @type {Promise<void>} */ (
@@ -591,7 +546,7 @@ async function fixture(
       await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
     }
     await beforeNavigate?.(page);
-    await page.goto(`${server.origin}/${startFromHome ? "" : inviteId}`, {
+    await page.goto(`${origin}/${startFromHome ? "" : inviteId}`, {
       waitUntil: "commit",
     });
     await run({
@@ -664,8 +619,7 @@ async function fixture(
     matchSnapshotGate.resolve();
     sessionBootstrapGate.resolve();
     extrasGate.resolve();
-    await browser.close();
-    await server.close();
+    await close();
   }
 }
 

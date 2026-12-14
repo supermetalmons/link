@@ -1,39 +1,11 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createBrowserViteServer } from "./browserViteServer.mjs";
-
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const repository = fileURLToPath(new URL("../", import.meta.url));
 
 /** @param {(fixture: {open: () => Promise<import("playwright").Page>}) => Promise<void>} run */
 async function fixture(run) {
-  const server = await createBrowserViteServer({
-    root: repository,
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      watch: null,
-      hmr: false,
-    },
-    logLevel: "error",
-  });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  const server = await createBrowserViteServer();
+  await withBrowser(server, async ({ browser, origin }) => {
     const context = await browser.newContext();
     const open = async () => {
       const page = await context.newPage();
@@ -74,10 +46,7 @@ async function fixture(run) {
       return page;
     };
     await run({ open });
-  } finally {
-    await browser?.close();
-    await server.close();
-  }
+  });
 }
 
 test(

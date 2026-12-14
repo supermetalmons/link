@@ -127,8 +127,6 @@ test("browser connection code has no RTDB profile-link dependency", () => {
     source.indexOf("public tryNavigateWatchOnlyToLatestApprovedMatch("),
   );
   assert.match(reconnect, /readGameBootstrapViaApi/);
-  assert.match(reconnect, /const \{ actorUid, role \} = viewer/);
-  assert.match(reconnect, /viewer = bootstrap.viewer/);
   assert.doesNotMatch(reconnect, /await readMatchSnapshotViaApi/);
   assert.match(source, /readInviteRoleViaApi/);
 

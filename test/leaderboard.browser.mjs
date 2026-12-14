@@ -1,42 +1,25 @@
-import { browserServerOrigin } from "./browserViteServer.mjs";
+import {
+  createBrowserViteServer,
+  startSharedBrowser,
+} from "./browserViteServer.mjs";
 import { canonicalAppearance, required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { after, before, test } from "node:test";
-import { createBrowserViteServer } from "./browserViteServer.mjs";
+import { before, test } from "node:test";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const repository = fileURLToPath(new URL("../", import.meta.url));
 const environmentPath = fileURLToPath(
   new URL("./fixtures/leaderboardEnvironment.ts", import.meta.url),
 );
-/** @type {import("vite").ViteDevServer | undefined} */
-let server;
-/** @type {import("playwright").Browser | undefined} */
-let browser;
-/** @type {string} */
-let origin;
+/** @type {Awaited<ReturnType<typeof startSharedBrowser>>} */
+let session;
 
 before(async () => {
-  server = await createBrowserViteServer({
-    root: repository,
-    cacheDir: `node_modules/.vite-leaderboard-${process.pid}`,
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
-    },
+  const server = await createBrowserViteServer({
     resolve: {
       alias: [
         { find: /^.*\/utils\/ensResolver$/, replacement: environmentPath },
       ],
     },
-    logLevel: "error",
     plugins: [
       {
         name: "leaderboard-browser-fixture",
@@ -52,35 +35,23 @@ before(async () => {
       },
     ],
   });
-  await server.listen();
-  origin = browserServerOrigin(server);
-  browser = await chromium.launch({
-    headless: true,
-    ...(process.env.MONS_BROWSER_EXECUTABLE
-      ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-      : { channel: "chrome" }),
-  });
-});
-
-after(async () => {
-  await browser?.close();
-  await server?.close();
+  session = await startSharedBrowser(server);
 });
 
 /** @param {(page: import("playwright").Page) => Promise<void>} run */
 async function fixture(run) {
-  assert.ok(browser);
+  const { browser, origin } = session;
   const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
-  /** @type {string[]} */
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("https://cdn.lil.org/**", (route) =>
-    route.fulfill({
-      contentType: "image/svg+xml",
-      body: '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26"><rect width="26" height="26" fill="#789"/></svg>',
-    }),
-  );
   try {
+    /** @type {string[]} */
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.route("https://cdn.lil.org/**", (route) =>
+      route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26"><rect width="26" height="26" fill="#789"/></svg>',
+      }),
+    );
     await page.goto(`${origin}/__leaderboard`);
     await page.waitForFunction(() => !!window.leaderboardHarness);
     await run(page);

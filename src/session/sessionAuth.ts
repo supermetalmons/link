@@ -42,16 +42,22 @@ export type InitialGameSessionOwner = Pick<
   "sessionId" | "generation"
 >;
 
-type InitialGameIntent = {
-  inviteId: string;
+type InitialRouteOptions = {
   signal: AbortSignal;
-  selectionForUid: (uid: string) => SessionBootstrapTarget["selection"];
   onSessionBound?: (owner: InitialGameSessionOwner) => void;
-  target: SessionBootstrapTarget | null;
-  generation: string | null;
-  sessionId: string | null;
-  result: SessionBootstrap | null;
+};
+
+type InitialRouteState = InitialRouteOptions & {
+  owner: InitialGameSessionOwner | null;
   user: SessionUser | null;
+};
+
+type InitialGameIntent = InitialRouteState & {
+  kind: "game";
+  inviteId: string;
+  selectionForUid: (uid: string) => SessionBootstrapTarget["selection"];
+  target: SessionBootstrapTarget | null;
+  result: SessionBootstrap | null;
 };
 
 export type InitialGameSession = {
@@ -60,16 +66,14 @@ export type InitialGameSession = {
   bootstrap: SessionBootstrapResult | null;
 };
 
-type InitialEventIntent = {
+type InitialEventIntent = InitialRouteState & {
+  kind: "event";
   eventId: string;
-  signal: AbortSignal;
-  onSessionBound?: (owner: InitialGameSessionOwner) => void;
   target: SessionEventBootstrapTarget | null;
-  generation: string | null;
-  sessionId: string | null;
   result: SessionEventBootstrap | null;
-  user: SessionUser | null;
 };
+
+type InitialRouteIntent = InitialGameIntent | InitialEventIntent;
 
 export type InitialEventSession = {
   user: SessionUser;
@@ -282,60 +286,21 @@ export class SessionAuth {
 
   prepareInitialGame(
     inviteId: string,
-    options: {
+    options: InitialRouteOptions & {
       selectionForUid: InitialGameIntent["selectionForUid"];
-      signal: AbortSignal;
-      onSessionBound?: NonNullable<InitialGameIntent["onSessionBound"]>;
     },
   ): Promise<InitialGameSession> {
     const intent: InitialGameIntent = {
-      inviteId,
       ...options,
+      kind: "game",
+      inviteId,
       target: null,
-      generation: null,
-      sessionId: null,
+      owner: null,
       result: null,
       user: null,
     };
-    if (options.signal.aborted)
-      return Promise.reject(new Error("initial-game-bootstrap-canceled"));
-    this.initialGameIntent = intent;
-    let rejectCanceled: (error: Error) => void = () => {};
-    const canceled = new Promise<never>((_resolve, reject) => {
-      rejectCanceled = reject;
-    });
-    const cancel = () => {
-      if (this.initialGameIntent === intent) this.initialGameIntent = null;
-      intent.result = null;
-      rejectCanceled(new Error("initial-game-bootstrap-canceled"));
-    };
-    options.signal.addEventListener("abort", cancel, { once: true });
-    const run = async (): Promise<InitialGameSession> => {
-      await this.authStateReady();
-      if (
-        this.state?.session &&
-        !this.bindInitialGameSession(
-          intent,
-          this.state.session,
-          this.state.generation,
-        )
-      )
-        throw this.changed();
-      if (!this.currentUser) await this.signInAnonymously();
-      const user = this.currentUser;
-      if (!user || !this.bindInitialGameSession(intent, user, user.generation))
-        throw this.changed();
-      await user.getIdToken();
-      this.assertUser(user);
-      if (options.signal.aborted)
-        throw new Error("initial-game-bootstrap-canceled");
-      if (
-        intent.sessionId !== user.sessionId ||
-        intent.generation !== user.generation ||
-        (intent.user && intent.user !== user)
-      )
-        throw this.changed();
-      const selection = options.selectionForUid(user.uid);
+    return this.prepareInitialRoute(intent, (user) => {
+      const selection = intent.selectionForUid(user.uid);
       return {
         user,
         selection,
@@ -344,66 +309,150 @@ export class SessionAuth {
             ? (intent.result?.result ?? null)
             : null,
       };
-    };
-    return Promise.race([run(), canceled]).finally(() => {
-      options.signal.removeEventListener("abort", cancel);
-      if (this.initialGameIntent === intent) this.initialGameIntent = null;
-      intent.result = null;
     });
   }
 
-  private bindInitialGameSession(
-    intent: InitialGameIntent,
+  prepareInitialEvent(
+    eventId: string,
+    options: InitialRouteOptions,
+  ): Promise<InitialEventSession> {
+    const intent: InitialEventIntent = {
+      ...options,
+      kind: "event",
+      eventId,
+      target: null,
+      owner: null,
+      result: null,
+      user: null,
+    };
+    return this.prepareInitialRoute(intent, (user) => ({
+      user,
+      bootstrap: intent.result?.result ?? null,
+    }));
+  }
+
+  private prepareInitialRoute<T>(
+    intent: InitialRouteIntent,
+    finish: (user: SessionUser) => T,
+  ): Promise<T> {
+    const { signal } = intent;
+    const canceledError = () =>
+      new Error(`initial-${intent.kind}-bootstrap-canceled`);
+    if (signal.aborted) return Promise.reject(canceledError());
+    if (intent.kind === "game") this.initialGameIntent = intent;
+    else this.initialEventIntent = intent;
+
+    const clear = () => {
+      if (this.initialGameIntent === intent) this.initialGameIntent = null;
+      if (this.initialEventIntent === intent) this.initialEventIntent = null;
+      intent.result = null;
+    };
+    let rejectCanceled: (error: Error) => void = () => {};
+    const canceled = new Promise<never>((_resolve, reject) => {
+      rejectCanceled = reject;
+    });
+    const cancel = () => {
+      clear();
+      rejectCanceled(canceledError());
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    const run = async (): Promise<T> => {
+      await this.authStateReady();
+      if (
+        this.state?.session &&
+        !this.bindInitialRoute(
+          intent,
+          this.state.session,
+          this.state.generation,
+        )
+      )
+        throw this.changed();
+      if (!this.currentUser) await this.signInAnonymously();
+      const user = this.currentUser;
+      if (!user || !this.bindInitialRoute(intent, user, user.generation))
+        throw this.changed();
+      await user.getIdToken();
+      this.assertUser(user);
+      if (signal.aborted) throw canceledError();
+      if (
+        intent.owner?.sessionId !== user.sessionId ||
+        intent.owner.generation !== user.generation ||
+        (intent.user && intent.user !== user)
+      )
+        throw this.changed();
+      return finish(user);
+    };
+    return Promise.race([run(), canceled]).finally(() => {
+      signal.removeEventListener("abort", cancel);
+      clear();
+    });
+  }
+
+  private isCurrentInitialRoute(intent: InitialRouteIntent): boolean {
+    return (
+      !intent.signal.aborted &&
+      (this.initialGameIntent === intent || this.initialEventIntent === intent)
+    );
+  }
+
+  private bindInitialRoute(
+    intent: InitialRouteIntent,
     session: Pick<StoredSession, "sessionId">,
     generation: string,
   ): boolean {
-    if (this.initialGameIntent !== intent || intent.signal.aborted)
-      return false;
-    if (intent.sessionId !== null)
+    if (!this.isCurrentInitialRoute(intent)) return false;
+    if (intent.owner)
       return (
-        intent.sessionId === session.sessionId &&
-        intent.generation === generation
+        intent.owner.sessionId === session.sessionId &&
+        intent.owner.generation === generation
       );
-    intent.sessionId = session.sessionId;
-    intent.generation = generation;
-    intent.onSessionBound?.({ sessionId: session.sessionId, generation });
-    return this.initialGameIntent === intent && !intent.signal.aborted;
+    intent.owner = { sessionId: session.sessionId, generation };
+    intent.onSessionBound?.({ ...intent.owner });
+    return this.isCurrentInitialRoute(intent);
   }
 
-  private claimInitialGame(
+  private claimInitialRoute(
     session: StoredSession,
     generation: string,
-  ): InitialGameIntent | null {
-    const intent = this.initialGameIntent;
-    if (
-      !intent ||
-      !this.bindInitialGameSession(intent, session, generation) ||
-      intent.target ||
-      (this.access &&
-        this.access.accessDeadlineMs >
-          this.dependencies.now() + REFRESH_MARGIN_MS)
-    )
-      return null;
-    let target: SessionBootstrapTarget;
-    try {
-      target = {
-        inviteId: intent.inviteId,
-        selection: session.uid
-          ? intent.selectionForUid(session.uid)
-          : "current",
-      };
-      if (!isSessionBootstrapTarget(target)) return null;
-    } catch {
-      return null;
-    }
-    intent.target = target;
-    return intent;
+  ): InitialRouteIntent | null {
+    const claim = (
+      intent: InitialRouteIntent | null,
+    ): InitialRouteIntent | null => {
+      if (
+        !intent ||
+        !this.bindInitialRoute(intent, session, generation) ||
+        intent.target ||
+        (this.access &&
+          this.access.accessDeadlineMs >
+            this.dependencies.now() + REFRESH_MARGIN_MS)
+      )
+        return null;
+      if (intent.kind === "event") {
+        const target = { eventId: intent.eventId };
+        if (!isSessionEventBootstrapTarget(target)) return null;
+        intent.target = target;
+      } else {
+        try {
+          const target: SessionBootstrapTarget = {
+            inviteId: intent.inviteId,
+            selection: session.uid
+              ? intent.selectionForUid(session.uid)
+              : "current",
+          };
+          if (!isSessionBootstrapTarget(target)) return null;
+          intent.target = target;
+        } catch {
+          return null;
+        }
+      }
+      return intent;
+    };
+    return claim(this.initialGameIntent) ?? claim(this.initialEventIntent);
   }
 
   private retainInitialBootstrapResult(
-    intent: InitialGameIntent | null,
+    intent: InitialRouteIntent | null,
     response: SessionTokenReadResult,
-    eventIntent: InitialEventIntent | null,
     identityIntent: InitialIdentityIntent | null,
   ): SessionTokenResult {
     const { gameBootstrap, eventBootstrap, identityBootstrap, ...token } =
@@ -418,23 +467,14 @@ export class SessionAuth {
       identityIntent.result = identityBootstrap;
     if (
       intent &&
-      this.initialGameIntent === intent &&
-      !intent.signal.aborted &&
-      user?.generation === intent.generation &&
-      user?.sessionId === intent.sessionId
+      this.isCurrentInitialRoute(intent) &&
+      user &&
+      user.generation === intent.owner?.generation &&
+      user.sessionId === intent.owner.sessionId
     ) {
       intent.user = user;
-      intent.result = gameBootstrap ?? null;
-    }
-    if (
-      eventIntent &&
-      this.initialEventIntent === eventIntent &&
-      !eventIntent.signal.aborted &&
-      user?.generation === eventIntent.generation &&
-      user?.sessionId === eventIntent.sessionId
-    ) {
-      eventIntent.user = user;
-      eventIntent.result = eventBootstrap ?? null;
+      if (intent.kind === "game") intent.result = gameBootstrap ?? null;
+      else intent.result = eventBootstrap ?? null;
     }
     return token;
   }
@@ -503,107 +543,6 @@ export class SessionAuth {
     return intent;
   }
 
-  prepareInitialEvent(
-    eventId: string,
-    options: {
-      signal: AbortSignal;
-      onSessionBound?: NonNullable<InitialEventIntent["onSessionBound"]>;
-    },
-  ): Promise<InitialEventSession> {
-    const intent: InitialEventIntent = {
-      eventId,
-      ...options,
-      target: null,
-      generation: null,
-      sessionId: null,
-      result: null,
-      user: null,
-    };
-    if (options.signal.aborted)
-      return Promise.reject(new Error("initial-event-bootstrap-canceled"));
-    this.initialEventIntent = intent;
-    let rejectCanceled: (error: Error) => void = () => {};
-    const canceled = new Promise<never>((_resolve, reject) => {
-      rejectCanceled = reject;
-    });
-    const cancel = () => {
-      if (this.initialEventIntent === intent) this.initialEventIntent = null;
-      intent.result = null;
-      rejectCanceled(new Error("initial-event-bootstrap-canceled"));
-    };
-    options.signal.addEventListener("abort", cancel, { once: true });
-    const run = async (): Promise<InitialEventSession> => {
-      await this.authStateReady();
-      if (
-        this.state?.session &&
-        !this.bindInitialEventSession(
-          intent,
-          this.state.session,
-          this.state.generation,
-        )
-      )
-        throw this.changed();
-      if (!this.currentUser) await this.signInAnonymously();
-      const user = this.currentUser;
-      if (!user || !this.bindInitialEventSession(intent, user, user.generation))
-        throw this.changed();
-      await user.getIdToken();
-      this.assertUser(user);
-      if (options.signal.aborted)
-        throw new Error("initial-event-bootstrap-canceled");
-      if (
-        intent.sessionId !== user.sessionId ||
-        intent.generation !== user.generation ||
-        (intent.user && intent.user !== user)
-      )
-        throw this.changed();
-      return { user, bootstrap: intent.result?.result ?? null };
-    };
-    return Promise.race([run(), canceled]).finally(() => {
-      options.signal.removeEventListener("abort", cancel);
-      if (this.initialEventIntent === intent) this.initialEventIntent = null;
-      intent.result = null;
-    });
-  }
-
-  private bindInitialEventSession(
-    intent: InitialEventIntent,
-    session: Pick<StoredSession, "sessionId">,
-    generation: string,
-  ): boolean {
-    if (this.initialEventIntent !== intent || intent.signal.aborted)
-      return false;
-    if (intent.sessionId !== null)
-      return (
-        intent.sessionId === session.sessionId &&
-        intent.generation === generation
-      );
-    intent.sessionId = session.sessionId;
-    intent.generation = generation;
-    intent.onSessionBound?.({ sessionId: session.sessionId, generation });
-    return this.initialEventIntent === intent && !intent.signal.aborted;
-  }
-
-  private claimInitialEvent(
-    session: StoredSession,
-    generation: string,
-  ): InitialEventIntent | null {
-    const intent = this.initialEventIntent;
-    if (
-      !intent ||
-      !this.bindInitialEventSession(intent, session, generation) ||
-      intent.target ||
-      (this.access &&
-        this.access.accessDeadlineMs >
-          this.dependencies.now() + REFRESH_MARGIN_MS)
-    )
-      return null;
-    const target = { eventId: intent.eventId };
-    if (!isSessionEventBootstrapTarget(target)) return null;
-    intent.target = target;
-    return intent;
-  }
-
   signInAnonymously(): Promise<void> {
     if (this.signingIn) return this.signingIn;
     this.signingIn = this.createAnonymous().finally(() => {
@@ -630,10 +569,7 @@ export class SessionAuth {
     const session = state.session;
     if (!session) throw this.changed();
     if (session.uid) return;
-    const initialGame = this.claimInitialGame(session, state.generation);
-    const initialEvent = initialGame
-      ? null
-      : this.claimInitialEvent(session, state.generation);
+    const initialRoute = this.claimInitialRoute(session, state.generation);
     const initialIdentity = this.claimInitialIdentity(
       session,
       state.generation,
@@ -642,7 +578,7 @@ export class SessionAuth {
     try {
       response = await this.dependencies.api.create(
         session,
-        initialGame?.target ?? initialEvent?.target ?? undefined,
+        initialRoute?.target ?? undefined,
         initialIdentity !== null,
       );
     } catch (error) {
@@ -677,9 +613,8 @@ export class SessionAuth {
     )
       throw this.changed();
     this.access = this.retainInitialBootstrapResult(
-      initialGame,
+      initialRoute,
       response,
-      initialEvent,
       initialIdentity,
     );
     markAuthSessionReady();
@@ -748,15 +683,12 @@ export class SessionAuth {
     this.assertUser(user);
     const session = this.state?.session;
     if (!session || session.sessionId !== user.sessionId) throw this.changed();
-    const initialGame = this.claimInitialGame(session, user.generation);
-    const initialEvent = initialGame
-      ? null
-      : this.claimInitialEvent(session, user.generation);
+    const initialRoute = this.claimInitialRoute(session, user.generation);
     const initialIdentity = this.claimInitialIdentity(session, user.generation);
     try {
       const response = await this.dependencies.api.refresh(
         session,
-        initialGame?.target ?? initialEvent?.target ?? undefined,
+        initialRoute?.target ?? undefined,
         initialIdentity !== null,
       );
       await this.reconcile();
@@ -764,9 +696,8 @@ export class SessionAuth {
       if (response.uid !== user.uid || response.sessionId !== user.sessionId)
         throw new Error("session-identity-conflict");
       this.access = this.retainInitialBootstrapResult(
-        initialGame,
+        initialRoute,
         response,
-        initialEvent,
         initialIdentity,
       );
       markAuthSessionReady();

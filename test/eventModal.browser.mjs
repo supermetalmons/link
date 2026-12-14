@@ -1,38 +1,20 @@
+import {
+  createBrowserViteServer,
+  startSharedBrowser,
+} from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { after, before, test } from "node:test";
-import { createBrowserViteServer } from "./browserViteServer.mjs";
+import { before, test } from "node:test";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const root = fileURLToPath(new URL("../", import.meta.url));
-const cacheDir = `node_modules/.vite-event-modal-${process.pid}`;
 const environmentPath = fileURLToPath(
   new URL("./fixtures/eventModalEnvironment.ts", import.meta.url),
 );
-/** @type {import("vite").ViteDevServer | undefined} */
-let server;
-/** @type {import("playwright").Browser | undefined} */
-let browser;
-/** @type {string} */
-let origin;
+/** @type {Awaited<ReturnType<typeof startSharedBrowser>>} */
+let session;
 
 before(async () => {
-  server = await createBrowserViteServer({
-    root,
-    cacheDir,
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
-    },
+  const server = await createBrowserViteServer({
     resolve: {
       alias: [
         { find: /^.*\/connection\/connection$/, replacement: environmentPath },
@@ -41,7 +23,6 @@ before(async () => {
         { find: /^.*\/utils\/playerMetadata$/, replacement: environmentPath },
       ],
     },
-    logLevel: "error",
     plugins: [
       {
         name: "event-modal-browser-fixture",
@@ -57,19 +38,7 @@ before(async () => {
       },
     ],
   });
-  await server.listen();
-  origin = browserServerOrigin(server);
-  browser = await chromium.launch({
-    headless: true,
-    ...(process.env.MONS_BROWSER_EXECUTABLE
-      ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-      : { channel: "chrome" }),
-  });
-});
-after(async () => {
-  await browser?.close();
-  await server?.close();
-  await rm(`${root}${cacheDir}`, { recursive: true, force: true });
+  session = await startSharedBrowser(server);
 });
 
 /**
@@ -97,23 +66,26 @@ const calls = async (page, kind) =>
     .map((request) => request.args);
 /** @param {(page: import("playwright").Page) => Promise<void>} run */
 async function fixture(run) {
-  const page = await required(browser).newPage();
-  /** @type {string[]} */
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.route("**/*", (route) => {
-    if (new URL(route.request().url()).origin === origin)
-      return route.continue();
-    if (route.request().resourceType() === "image")
-      return route.fulfill({
-        contentType: "image/svg+xml",
-        body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="blue"/></svg>',
-      });
-    return route.abort();
-  });
-  await page.goto(`${origin}/__event-modal`, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => !!window.eventHarness);
+  const { browser, origin } = session;
+  const page = await browser.newPage();
   try {
+    /** @type {string[]} */
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.route("**/*", (route) => {
+      if (new URL(route.request().url()).origin === origin)
+        return route.continue();
+      if (route.request().resourceType() === "image")
+        return route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="blue"/></svg>',
+        });
+      return route.abort();
+    });
+    await page.goto(`${origin}/__event-modal`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page.waitForFunction(() => !!window.eventHarness);
     await run(page);
     assert.deepEqual(errors, []);
   } finally {
@@ -937,7 +909,9 @@ mounted(
     await call(page, "invoke", "copy");
     await call(page, "invoke", "share");
     const state = await snapshot(page);
-    assert.deepEqual(state.copies, [`${origin}/exact-match?event=event-a`]);
+    assert.deepEqual(state.copies, [
+      `${session.origin}/exact-match?event=event-a`,
+    ]);
     assert.deepEqual(state.shared, [
       { url: state.copies[0], title: "Play Mons" },
     ]);
@@ -959,7 +933,7 @@ for (const behavior of /** @type {const} */ ([
       await call(page, "configureShare", behavior);
       await call(page, "invoke", "share");
       assert.deepEqual((await snapshot(page)).copies, [
-        `${origin}/exact-match?event=event-a`,
+        `${session.origin}/exact-match?event=event-a`,
       ]);
     },
   );
@@ -973,7 +947,7 @@ mounted(
     await call(page, "setRoute", "/another-match?event=event-b");
     await call(page, "rejectShare");
     assert.deepEqual((await snapshot(page)).copies, [
-      `${origin}/exact-match?event=event-a`,
+      `${session.origin}/exact-match?event=event-a`,
     ]);
   },
 );

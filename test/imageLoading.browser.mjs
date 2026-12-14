@@ -1,19 +1,12 @@
+import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
-import { browserServerOrigin } from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createServer } from "vite";
 import { getBoardAppearanceScript } from "../src/content/boardAppearance.ts";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 
-const require = createRequire(import.meta.url);
-/** @type {typeof import("playwright")} */
-const { chromium } = require(process.env.MONS_PLAYWRIGHT_PATH || "playwright");
-const repository = fileURLToPath(new URL("../", import.meta.url));
 const sharedManifest = JSON.parse(
   readFileSync(
     new URL("../cloud/runtime/shared/package.json", import.meta.url),
@@ -92,11 +85,8 @@ window.imageLoadingHarness = {
  * @param {(context: {page: import("playwright").Page, requests: import("playwright").Route[], nextRequest: () => Promise<import("playwright").Route>}) => Promise<void>} run
  */
 async function fixture(t, run) {
-  const server = await createServer({
-    root: repository,
-    cacheDir: `node_modules/.vite-image-loading-${process.pid}`,
+  const server = await createBrowserViteServer({
     configFile: false,
-    logLevel: "error",
     optimizeDeps: {
       include: [
         ...sharedImports,
@@ -104,13 +94,6 @@ async function fixture(t, run) {
         "react-dom/client",
         "styled-components",
       ],
-    },
-    server: {
-      host: "127.0.0.1",
-      port: 0,
-      open: false,
-      hmr: false,
-      watch: null,
     },
     plugins: [
       {
@@ -142,25 +125,8 @@ async function fixture(t, run) {
       },
     ],
   });
-  /** @type {import("playwright").Browser | undefined} */
-  let browser;
-  const cleanup = async () => {
-    try {
-      await browser?.close();
-    } finally {
-      await server.close();
-    }
-  };
-  t.after(cleanup);
-  try {
-    await server.listen();
-    const origin = browserServerOrigin(server);
-    browser = await chromium.launch({
-      headless: true,
-      ...(process.env.MONS_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-    });
+  await withBrowser(server, async ({ browser, origin, close }) => {
+    t.after(close);
     const context = await browser.newContext({
       viewport: { width: 1000, height: 700 },
     });
@@ -212,9 +178,7 @@ async function fixture(t, run) {
     });
     assert.deepEqual(errors, []);
     assert.deepEqual(unexpectedRequests, []);
-  } finally {
-    await cleanup();
-  }
+  });
 }
 
 /** @param {import("playwright").Route} request */

@@ -64,6 +64,7 @@ const { GameBootstrapApiError } =
  * @property {ConnectionContract["detachFromMatchSession"]} detachFromMatchSession
  * @property {ConnectionContract["detachMatchSession"]} detachMatchSession
  * @property {ConnectionContract["ensureAuthenticated"]} ensureAuthenticated
+ * @property {ConnectionContract["ensureMatchSyncSubscription"]} ensureMatchSyncSubscription
  * @property {ConnectionContract["eventClient"]} eventClient
  * @property {ConnectionContract["fetchInviteWithPendingCreation"]} fetchInviteWithPendingCreation
  * @property {ConnectionContract["flushPendingMoves"]} flushPendingMoves
@@ -816,6 +817,7 @@ function harness({
         instance.sameProfilePlayerUid = uid;
       },
       ensureAuthenticated: async () => {},
+      ensureMatchSyncSubscription: noop,
       miningFrozenPoller: {
         stop: noop,
         refresh: () => {
@@ -1500,26 +1502,73 @@ for (const invalidation of ["account replacement", "navigation"]) {
 }
 
 test("private automatch denial joins before metadata retry and never reads the old invite root", async () => {
+  /** @type {string[]} */
+  const requests = [];
   const paired = response(snapshot({ inviteId: "auto_invite" }), {
     actorUid: "guest",
     role: "guest",
   });
   const h = harness({
     initial: paired,
-    read: (/** @type {number} */ attempt) => {
+    read: (attempt) => {
+      requests.push("read");
       if (attempt === 1) throw new GameBootstrapApiError("http-403", 403);
       return paired;
     },
+    join: () => {
+      requests.push("join");
+      return {};
+    },
   });
   await h.connect(true);
-  assert.equal(h.events.reads.length, 2);
-  assert.deepEqual(
-    h.events.ui.filter((value) => value === "join-request"),
-    ["join-request"],
-  );
+  assert.deepEqual(requests, ["read", "join", "read"]);
+  assert.deepEqual(h.events.legacyReads, []);
   assert.equal(required(h.instance.activeContext).actorUid, "guest");
   h.instance.detachFromMatchSession();
 });
+
+for (const retry of ["selection change", "missing match"]) {
+  test(`a canceled automatch on retry after ${retry} exits before activating the game`, async () => {
+    const pending = snapshot({
+      inviteId: "auto_invite",
+      guestId: null,
+      automatchStateHint: "pending",
+    });
+    const canceled = response(
+      { ...pending, revision: 2, automatchStateHint: "canceled" },
+      { automatchOperationId: "private-operation" },
+    );
+    const h = harness({
+      initial: response(pending),
+      read: (attempt) => (attempt === 1 ? response(pending) : canceled),
+      readMatch: (attempt) =>
+        retry === "missing match" && attempt === 1 ? null : match,
+    });
+    if (retry === "selection change") {
+      const select = h.instance.getLatestMatchIdForActor.bind(h.instance);
+      h.instance.getLatestMatchIdForActor = (...args) => {
+        h.instance.getLatestMatchIdForActor = select;
+        return { ...select(...args), matchId: "auto_invite1" };
+      };
+    }
+    h.operations.set("login", {
+      operationId: "private-operation",
+      resolvedInviteId: null,
+      uid: "login",
+      createdAtMs: 1,
+      request: { emojiId: 1, aura: "none" },
+    });
+    await h.connect();
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.deepEqual(h.events.home, [
+      { forceMatchScopeReset: true, replace: true },
+    ]);
+    assert.equal(h.operations.has("login"), false);
+    assert.equal(h.instance.activeContext, null);
+    assert.deepEqual(h.events.recoveredMatches, []);
+    assert.deepEqual(h.events.channels, []);
+  });
+}
 
 test("pending invite creation waits after missing metadata and reads the created invite", async () => {
   const h = harness({
@@ -1573,6 +1622,9 @@ test("uncertain manual joining recovers the authoritative viewer and paired meta
   });
   await h.connect(true);
   assert.equal(required(h.instance.activeContext).role, "guest");
+  assert.equal(required(h.instance.activeContext).actorUid, "guest");
+  assert.equal(required(h.instance.activeContext).loginUid, "login");
+  assert.equal(required(h.instance.activeContext).canWrite, true);
   assert.deepEqual(
     h.events.matchReads.map(({ playerId, matchId }) => ({ playerId, matchId })),
     [{ playerId: "guest", matchId: "invite" }],
