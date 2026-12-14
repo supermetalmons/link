@@ -21,6 +21,8 @@ const {
   pointInPolygon,
   pointInTriangle,
 } = await import("../src/ui/island/geometry.ts");
+const { createWalk, finishWalk, sampleWalk, walkSpeed } =
+  await import("../src/ui/island/walk.ts");
 const { decidePendingMiningHydration, decideProfileMiningHydration } =
   await import("../src/island/miningHydration.ts");
 const {
@@ -59,6 +61,80 @@ test("island geometry preserves hotspots, hit regions, and walk clamping", () =>
   assert.equal(isInsideWalkArea(clamped.x, clamped.y), true);
   const outsideHole = clampWalkTarget(from, { x: 0.2, y: 0.45 });
   assert.equal(isInsideHole(outsideHole.x, outsideHole.y), false);
+});
+
+test("island walks keep speed limits and retarget from the current eased position", () => {
+  const size = { w: 180, h: 200 };
+  const start = { x: 0, y: 0.5 };
+  const end = { x: 0.5, y: 0.5 };
+  assert.equal(walkSpeed(100), 60);
+  assert.equal(walkSpeed(1000), 220);
+  const walk = createWalk(start, end, size, 100, "start");
+  assert.equal(walk.duration, 1000);
+  const halfway = sampleWalk(walk, 600);
+  assert.deepEqual(halfway, { position: { x: 0.4375, y: 0.5 }, done: false });
+  assert.equal(sampleWalk(walk, 600, "linear").position.x, 0.25);
+  const next = createWalk(halfway.position, end, size, 600, "drag");
+  assert.equal(next.duration, 200);
+  assert.deepEqual(sampleWalk(next, 600), halfway);
+  assert.deepEqual(sampleWalk(next, 850), { position: end, done: true });
+});
+
+test("the latest walk decides whether to reset facing at the starting point", () => {
+  const size = { w: 180, h: 200 };
+  const initial = { x: 0.33, y: 0.18 };
+  const end = { x: 0.7, y: 0.5 };
+  for (const [outbound, returning, expectedLeft] of /** @type {const} */ ([
+    ["drag", "start", false],
+    ["start", "drag", true],
+  ])) {
+    const first = createWalk(initial, end, size, 0, outbound);
+    const back = createWalk(
+      sampleWalk(first, 200).position,
+      initial,
+      size,
+      200,
+      returning,
+    );
+    let facingLeft = true;
+    finishWalk(back, initial, { current: null }, (left) => {
+      facingLeft = left;
+    });
+    assert.equal(facingLeft, expectedLeft);
+  }
+});
+
+test("a drag retargeted to the rock or pet fires the latest action exactly once", () => {
+  const size = { w: 180, h: 200 };
+  const start = { x: 0.2, y: 0.5 };
+  const drag = createWalk(start, { x: 0.7, y: 0.5 }, size, 0, "drag");
+  for (const action of ["mine", "pet"]) {
+    /** @type {(boolean | string)[]} */
+    const events = [];
+    /** @type {{current: import("../src/ui/island/walk.ts").WalkTarget | null}} */
+    const ref = { current: null };
+    const finish = (/** @type {typeof drag} */ walk) =>
+      finishWalk(walk, start, ref, (left) => events.push(left));
+    const target = {
+      x: action === "mine" ? 0.33 : 0.63,
+      y: 0.2,
+      facingLeft: action === "mine",
+      onArrive: () => events.push(action),
+    };
+    ref.current = target;
+    const next = createWalk(
+      sampleWalk(drag, 200).position,
+      target,
+      size,
+      200,
+      "start",
+    );
+    assert.equal(finish(drag), false);
+    assert.equal(finish(next), true);
+    assert.equal(ref.current, null);
+    assert.equal(finish(next), false);
+    assert.deepEqual(events, [target.facingLeft, action]);
+  }
 });
 
 test("island overlap and safe-area geometry retain exact calculations", () => {

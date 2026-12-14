@@ -1,29 +1,8 @@
-import { canonicalProfile, required } from "./fixtures/canonicalData.mjs";
+import { canonicalProfile } from "./fixtures/canonicalData.mjs";
+import { refreshSpectatorMining } from "../src/island/miningHydration.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
 
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const method = source.statements.find(
-  (node) =>
-    ts.isFunctionDeclaration(node) && node.name?.text === "enterWatchOnlyMode",
-);
-const { outputText } = ts.transpileModule(
-  required(method)
-    .getText(source)
-    .replace(/^export /, ""),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
-const flush = () => new Promise(setImmediate);
 const profile = canonicalProfile({
   id: "profile",
   mining: {
@@ -32,17 +11,11 @@ const profile = canonicalProfile({
   },
 });
 /** @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser */
-/** @typedef {{user: SessionUser; read(): import("@mons/shared/session-bootstrap").SessionIdentityBootstrap | null}} InitialReadProbe */
-/**
- * @template [T=InitialReadProbe]
- * @returns {Pick<PromiseWithResolvers<T>, "promise" | "resolve">}
- */
-const deferred = () => {
-  /** @type {PromiseWithResolvers<T>} */
-  const { promise, resolve } = Promise.withResolvers();
-  return { promise, resolve };
-};
-/** @param {{pending?: Promise<InitialReadProbe> | null; consumed?: boolean}} [options] */
+/** @typedef {import("../src/services/initialIdentityBootstrap.ts").InitialIdentityRead} InitialRead */
+const deferred = () =>
+  /** @type {PromiseWithResolvers<InitialRead>} */ (Promise.withResolvers());
+
+/** @param {{pending?: Promise<InitialRead> | null; consumed?: boolean}} [options] */
 function harness({ pending = null, consumed = false } = {}) {
   /** @type {SessionUser} */
   const user = {
@@ -58,11 +31,8 @@ function harness({ pending = null, consumed = false } = {}) {
   const reads = [];
   /** @type {import("@mons/shared/profiles").PlayerProfile[]} */
   const applied = [];
+  /** @type {Parameters<typeof refreshSpectatorMining>[0]} */
   const dependencies = {
-    /** @template T @param {() => T} callback @returns {T} */
-    batchGameControlsUpdates: (callback) => callback(),
-    setWatchOnlyState: () => {},
-    setWatchOnlyVisible: () => {},
     storage: {
       getLoginId: () => state.loginId,
       getProfileId: () => state.profileId,
@@ -72,58 +42,46 @@ function harness({ pending = null, consumed = false } = {}) {
       const epoch = state.epoch;
       return () => state.epoch === epoch;
     },
-    wasInitialIdentityConsumed: (/** @type {SessionUser} */ owner) => {
+    wasInitialIdentityConsumed: (owner) => {
       assert.equal(owner, user);
       return consumed;
     },
-    peekInitialIdentity: (/** @type {SessionUser} */ owner) => {
+    peekInitialIdentity: (owner) => {
       assert.equal(owner, user);
       return pending;
     },
-    syncOwnProfileMiningState: (
-      /** @type {import("@mons/shared/profiles").PlayerProfile} */ value,
-    ) => applied.push(value),
+    syncOwnProfileMiningState: (value) => applied.push(value),
     connection: {
-      getProfileByLoginId: async (/** @type {string} */ uid) => {
+      getProfileByLoginId: async (uid) => {
         reads.push(uid);
         return profile;
       },
     },
   };
-  const load =
-    /** @type {(...values: unknown[]) => typeof import("../src/game/gameController.ts").enterWatchOnlyMode} */ (
-      new Function(
-        ...Object.keys(dependencies),
-        `${outputText}\nreturn enterWatchOnlyMode;`,
-      )
-    );
-  const enter = load(...Object.values(dependencies));
+  const enter = (reuseInitialIdentity = false) =>
+    refreshSpectatorMining(dependencies, reuseInitialIdentity);
   return { enter, reads, applied, state, auth, user };
 }
 
 test("initial spectator joins verified identity mining; later entry refreshes over the network", async () => {
   const gate = deferred();
   const h = harness({ pending: gate.promise });
-  h.enter(true);
-  await flush();
+  const entering = h.enter(true);
   assert.deepEqual(h.reads, []);
   gate.resolve({ user: h.user, read: () => ({ ok: true, profile }) });
-  await flush();
+  await entering;
   assert.deepEqual(h.applied, [profile]);
   assert.deepEqual(h.reads, []);
-  h.enter();
-  await flush();
+  await h.enter();
   assert.deepEqual(h.reads, ["login"]);
 });
 
 test("initial spectator skips mining already applied by verified profile consumption", async () => {
   const h = harness({ consumed: true });
-  h.enter(true);
-  await flush();
+  await h.enter(true);
   assert.deepEqual(h.reads, []);
   assert.deepEqual(h.applied, []);
-  h.enter();
-  await flush();
+  await h.enter();
   assert.deepEqual(h.reads, ["login"]);
 });
 
@@ -135,15 +93,15 @@ test("missing, unavailable and invalidated identity fall back to fresh own-profi
   ])) {
     const gate = deferred();
     const h = harness({ pending: value === null ? null : gate.promise });
-    h.enter(true);
+    const entering = h.enter(true);
     gate.resolve({
       user: h.user,
       read: () => {
         if (value === "invalidated") throw new Error("authentication-changed");
-        return value;
+        return value ?? { ok: false, status: 503 };
       },
     });
-    await flush();
+    await entering;
     assert.deepEqual(h.reads, ["login"]);
     assert.deepEqual(h.applied, [profile]);
   }
@@ -152,8 +110,7 @@ test("missing, unavailable and invalidated identity fall back to fresh own-profi
 test("later first spectator entry refreshes even with a consumed startup identity", async () => {
   const h = harness({ consumed: true });
   h.state.epoch++;
-  h.enter();
-  await flush();
+  await h.enter();
   assert.deepEqual(h.reads, ["login"]);
   assert.deepEqual(h.applied, [profile]);
 });
@@ -161,8 +118,7 @@ test("later first spectator entry refreshes even with a consumed startup identit
 test("stored alias identities cannot reuse startup mining", async () => {
   const h = harness({ consumed: true });
   h.state.loginId = "alias";
-  h.enter(true);
-  await flush();
+  await h.enter(true);
   assert.deepEqual(h.reads, ["alias"]);
 });
 
@@ -183,10 +139,10 @@ test("late spectator identity cannot hydrate after logout, same-UID replacement,
   ])) {
     const gate = deferred();
     const h = harness({ pending: gate.promise });
-    h.enter(true);
+    const entering = h.enter(true);
     change(h);
     gate.resolve({ user: h.user, read: () => ({ ok: true, profile }) });
-    await flush();
+    await entering;
     assert.deepEqual(h.reads, []);
     assert.deepEqual(h.applied, []);
   }

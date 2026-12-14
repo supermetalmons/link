@@ -2,7 +2,10 @@ import type { RouteState } from "../navigation/routeState";
 import { INVALID_SNAPSHOT_ROUTE_ERROR } from "../session/sessionErrors";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
-import type { RouteControlsPreset } from "./sessionControls";
+import type {
+  GameplayControlsPreset,
+  RouteControlsPreset,
+} from "./sessionControls";
 import type { subscribeToWagerState } from "./wagerState";
 
 interface SessionEffects {
@@ -47,6 +50,8 @@ interface SessionEffects {
   setIslandButtonDimmed(value: boolean): void;
   setAutomatchWaitingState(value: boolean): void;
   applyRouteControlsPreset(preset: RouteControlsPreset): void;
+  applyGameplayControlsPreset(preset: GameplayControlsPreset): void;
+  dismissNotificationBanner(): void;
   applyDisposedControlsPreset(preserve: boolean): void;
   reloadHistory(): void;
   subscribeToWagerState: typeof subscribeToWagerState;
@@ -250,5 +255,17 @@ export function createGameSessionLifecycle(
     });
   }
 
-  return { go, disposeGameSession };
+  function prepareCompletedMove(online: boolean) {
+    if (!online && !session.didStartLocalGame) {
+      effects.batch(() => {
+        effects.initializeLocalSeries();
+        effects.dismissNotificationBanner();
+        session.didStartLocalGame = true;
+        effects.applyGameplayControlsPreset("firstMove");
+      });
+    }
+    session.currentInputs = [];
+  }
+
+  return { go, disposeGameSession, prepareCompletedMove };
 }

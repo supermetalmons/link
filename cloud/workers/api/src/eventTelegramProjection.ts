@@ -45,10 +45,7 @@ import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngin
 import type { InitialTelegramDelivery } from "./telegramDeliveryTasks.ts";
 import { adoptSundayMonsReminderMessage } from "./eventReminderProjection.ts";
 import type { TelegramAnnouncementRepository } from "./telegramD1.ts";
-import {
-  claimAndEnqueueProjectionTasks,
-  collectProjectionRepairs,
-} from "./projectionSweep.ts";
+import { repairAndEnqueueProjectionTasks } from "./projectionSweep.ts";
 import { reportRecoveryFailure } from "./recoveryReporting.ts";
 
 const EVENT_TELEGRAM_PROJECTION_OWNER_UID = "event-telegram-projector";
@@ -379,17 +376,14 @@ export async function sweepEventTelegramProjections(
   if (records.length === 0) return 0;
   return recovery.withAdmission(async (writer) => {
     const entries = eventProjectionSweepEntries(records);
-    const candidates = entries.flatMap((entry) =>
-      entry.kind === "candidate" ? [entry.value] : [],
-    );
-    const invalidEventIds = entries.flatMap((entry) =>
-      entry.kind === "invalid" ? [entry.eventId] : [],
-    );
-    const { failures: repairFailures } = await collectProjectionRepairs(
-      invalidEventIds,
-      (eventId) => markInvalidEventProjectionSweepEntry(writer, eventId, nowMs),
-      "invalid-record-failed",
-      (eventId, error, itemIndex) =>
+    const result = await repairAndEnqueueProjectionTasks({
+      invalidEntries: entries.flatMap((entry) =>
+        entry.kind === "invalid" ? [entry.eventId] : [],
+      ),
+      repair: (eventId) =>
+        markInvalidEventProjectionSweepEntry(writer, eventId, nowMs),
+      repairErrorMessage: "invalid-record-failed",
+      onRepairFailure: (eventId, error, itemIndex) =>
         reportRecoveryFailure(
           logger,
           {
@@ -402,14 +396,14 @@ export async function sweepEventTelegramProjections(
           },
           error,
         ),
-    );
-    const { sentCount, claimFailures } = await claimAndEnqueueProjectionTasks({
-      candidates,
+      candidates: entries.flatMap((entry) =>
+        entry.kind === "candidate" ? [entry.value] : [],
+      ),
       claim: (candidate) =>
         claimEventProjectionSweepCandidate(writer, candidate, nowMs),
-      toTask: (candidate) => candidate.task,
-      queue,
-      fallbackErrorMessage: "event-claim-failed",
+      toTask: ({ task }) => task,
+      getQueue: () => queue,
+      claimErrorMessage: "event-claim-failed",
       onClaimFailure: ({ task }, error, itemIndex) =>
         reportRecoveryFailure(
           logger,
@@ -424,13 +418,13 @@ export async function sweepEventTelegramProjections(
           error,
         ),
     });
-    const failures = [...repairFailures, ...claimFailures];
+    const failures = [...result.repairFailures, ...result.claimFailures];
     if (failures.length === 1) {
       throw failures[0];
     }
     if (failures.length > 1) {
       throw new AggregateError(failures, "event-projection-sweep-failed");
     }
-    return sentCount;
+    return result.sentCount;
   });
 }

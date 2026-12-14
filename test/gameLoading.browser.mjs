@@ -13,6 +13,7 @@ import { Game } from "mons-rules";
 import { APPLICATION_DATA_EPOCH } from "@mons/shared/data-contract";
 import { BOARD_GRID_SIZE } from "../src/game/boardSquareTypes.ts";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
+import { getOutsideTapDismissThresholdMs } from "../src/ui/controls/controlTiming.ts";
 
 const require = createRequire(import.meta.url);
 /** @type {typeof import("playwright")} */
@@ -1242,6 +1243,55 @@ test(
 );
 
 test(
+  "the first local move replaces lobby actions with playable game controls",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        const button = (/** @type {string} */ name) =>
+          page.getByRole("button", { name, exact: true });
+        await button("Automatch").waitFor();
+        await button("New Link Game").waitFor();
+        await assertBoardAcceptsInput(page);
+        await page.locator('.board-rect[x="400"][y="900"]').click();
+        await button("Resign").waitFor();
+        assert.equal(await button("Undo").isEnabled(), true);
+        assert.equal(await button("Move History").isVisible(), true);
+        assert.equal(await button("Automatch").isVisible(), false);
+        assert.equal(await button("New Link Game").isVisible(), false);
+        assert.equal(await button("Navigation").isVisible(), true);
+      },
+      { startFromHome: true },
+    );
+  },
+);
+
+test(
+  "the first puzzle move enables Undo and keeps the lesson controls",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        const button = (/** @type {string} */ name) =>
+          page.getByRole("button", { name, exact: true });
+        await button("Automatch").waitFor();
+        await button("Navigation").click();
+        await button("Moving & Scoring").click();
+        assert.equal(await button("Undo").isEnabled(), false);
+        await page.locator('.board-rect[x="500"][y="700"]').click();
+        await page.locator('.board-rect[x="400"][y="800"]').click();
+        assert.equal(await button("Undo").isEnabled(), true);
+        assert.equal(await button("Navigation").isVisible(), true);
+        for (const name of ["Resign", "Move History", "Bot"]) {
+          assert.equal(await button(name).isVisible(), false, name);
+        }
+      },
+      { startFromHome: true },
+    );
+  },
+);
+
+test(
   "returning to the home board clears puzzle mode and the selected lesson",
   {
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
@@ -1452,6 +1502,7 @@ test(
         const start = await holdAutomatchStart(page, { fail: true });
         await event.waitFor();
         await page.mouse.click(10, 10);
+        const dismissedAt = await page.evaluate(() => Date.now());
         await page.waitForURL("**/");
         try {
           await automatch.click();
@@ -1468,6 +1519,10 @@ test(
         assert.equal(await event.isVisible(), true);
         await page.goForward();
         await page.waitForURL("**/");
+        await page.waitForFunction(
+          (deadline) => Date.now() >= deadline,
+          dismissedAt + getOutsideTapDismissThresholdMs(false),
+        );
         await assertBoardAcceptsInput(page);
       },
       { inviteId: "event/tournament" },

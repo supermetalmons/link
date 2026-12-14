@@ -29,8 +29,6 @@ import {
   reportRecoveryFailure,
 } from "../recoveryReporting.ts";
 import {
-  claimAndEnqueueProjectionTasks,
-  collectProjectionRepairs,
   recoverAndEnqueueProjectionPages,
   repairAndEnqueueProjectionTasks,
 } from "../projectionSweep.ts";
@@ -398,25 +396,16 @@ export async function sweepEventProfileGameProjections(
   let firstClaimFailure: Error | null = null;
   for await (const { entries: records, itemOffset } of pages) {
     if (records.length === 0) continue;
-    const result = await recovery.withAdmission(async (writer) => {
+    const result = await recovery.withAdmission((writer) => {
       const entries = eventSweepEntries(records);
-      const invalidEventIds = Array.from(
-        new Set(
-          entries.flatMap((entry) =>
-            entry.kind === "invalid" ? [entry.eventId] : [],
-          ),
+      return repairAndEnqueueProjectionTasks({
+        invalidEntries: entries.flatMap((entry) =>
+          entry.kind === "invalid" ? [entry.eventId] : [],
         ),
-      );
-      const {
-        repairedTasks,
-        removedCount: invalidRemoved,
-        failures: pageFailures,
-      } = await collectProjectionRepairs(
-        invalidEventIds,
-        (eventId) =>
+        repair: (eventId) =>
           repairInvalidEventSweepEntry(writer, eventId, nowMs, createRequestId),
-        "event-profile-game-invalid-record-failed",
-        (eventId, error, itemIndex) =>
+        repairErrorMessage: "event-profile-game-invalid-record-failed",
+        onRepairFailure: (eventId, error, itemIndex) =>
           reportRecoveryFailure(
             logger,
             {
@@ -429,28 +418,23 @@ export async function sweepEventProfileGameProjections(
             },
             error,
           ),
-      );
-      if (repairedTasks.length > 0 || invalidRemoved > 0) {
-        logRecoveryEvent(logger, "error", {
-          event: "event_profile_game_projection_invalid_outboxes_recovered",
-          repaired: repairedTasks.length,
-          removed: invalidRemoved,
-        });
-      }
-      const candidateByEventId = new Map<string, EventSweepCandidate>();
-      for (const entry of entries) {
-        if (entry.kind === "candidate") {
-          candidateByEventId.set(entry.value.task.eventId, entry.value);
-        }
-      }
-      const { sentCount, claimFailure } = await claimAndEnqueueProjectionTasks({
-        candidates: Array.from(candidateByEventId.values()),
+        onRepairsCollected: ({ repairedTasks, removedCount }) => {
+          if (repairedTasks.length > 0 || removedCount > 0) {
+            logRecoveryEvent(logger, "error", {
+              event: "event_profile_game_projection_invalid_outboxes_recovered",
+              repaired: repairedTasks.length,
+              removed: removedCount,
+            });
+          }
+        },
+        candidates: entries.flatMap((entry) =>
+          entry.kind === "candidate" ? [entry.value] : [],
+        ),
         claim: (candidate) =>
           claimEventSweepCandidate(writer, candidate, nowMs),
         toTask: ({ task }) => task,
-        queue: queueFor(env, "EVENT_PROFILE_GAME_PROJECTION_QUEUE"),
-        initialTasks: repairedTasks,
-        fallbackErrorMessage: "profile-game-projection-claim-failed",
+        getQueue: () => queueFor(env, "EVENT_PROFILE_GAME_PROJECTION_QUEUE"),
+        claimErrorMessage: "profile-game-projection-claim-failed",
         onClaimFailure: ({ task }, error, itemIndex) =>
           reportRecoveryFailure(
             logger,
@@ -465,11 +449,10 @@ export async function sweepEventProfileGameProjections(
             error,
           ),
       });
-      return { sentCount, repairFailures: pageFailures, claimFailure };
     });
     sentCount += result.sentCount;
     repairFailures.push(...result.repairFailures);
-    firstClaimFailure ||= result.claimFailure;
+    firstClaimFailure ||= result.claimFailures[0] ?? null;
   }
   const failures = [
     ...repairFailures,

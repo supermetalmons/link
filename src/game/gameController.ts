@@ -120,6 +120,7 @@ import {
   type RematchSelectionRequest,
   type ViewedRematch,
 } from "./rematchViewing";
+import { refreshSpectatorMining } from "../island/miningHydration";
 import { syncOwnProfileMiningState } from "../services/ownProfileMiningHydration";
 import { sessionAuth } from "../session/sessionAuth";
 import {
@@ -1655,7 +1656,7 @@ export function didAttemptAuthentication() {
   }
 }
 
-export const { go, disposeGameSession } = createGameSessionLifecycle(session, {
+const lifecycle = createGameSessionLifecycle(session, {
   batch: batchGameControlsUpdates,
   currentRoute: getCurrentRouteState,
   connection,
@@ -1677,6 +1678,8 @@ export const { go, disposeGameSession } = createGameSessionLifecycle(session, {
   setAutomatchWaitingState,
   applyRouteControlsPreset,
   applyDisposedControlsPreset,
+  applyGameplayControlsPreset,
+  dismissNotificationBanner: dismissNotificationBannerIfNeeded,
   reloadHistory: triggerMoveHistoryPopupReload,
   subscribeToWagerState,
   onWagerChange() {
@@ -1732,6 +1735,8 @@ export const { go, disposeGameSession } = createGameSessionLifecycle(session, {
     }
   },
 });
+
+export const { go, disposeGameSession } = lifecycle;
 
 export function failedToCreateRematchProposal() {
   return batchGameControlsUpdates(() => {
@@ -3067,31 +3072,7 @@ function applyOutput(
         }
       }
 
-      if (!isOnlineGame && !session.didStartLocalGame) {
-        batchGameControlsUpdates(() => {
-          ensureLocalRematchSeriesInitialized();
-          dismissNotificationBannerIfNeeded();
-          session.didStartLocalGame = true;
-          setHomeVisible(true);
-          setIslandButtonDimmed(true);
-
-          setBrushAndNavigationButtonDimmed(true);
-          setUndoVisible(true);
-          setInviteLinkActionVisible(false);
-          setAutomatchVisible(false);
-          setBotGameOptionVisible(false);
-          if (!puzzleMode) {
-            setNavigationListButtonVisible(false);
-          }
-          setAutomoveActionVisible(true);
-          showMoveHistoryButton(true);
-          if (!puzzleMode) {
-            showResignButton();
-          }
-        });
-      }
-
-      session.currentInputs = [];
+      lifecycle.prepareCompletedMove(isOnlineGame);
 
       let locationsToUpdate: Location[] = [];
       let mightKeepHighlightOnLocation: Location | undefined;
@@ -4849,44 +4830,18 @@ export function enterWatchOnlyMode(reuseInitialIdentity = false) {
     setWatchOnlyState(true);
     setWatchOnlyVisible(true);
   });
-  const storedLoginId = storage.getLoginId("");
-  const storedProfileId = storage.getProfileId("");
-  if (storedLoginId === "" || storedProfileId === "") {
-    return;
-  }
-  const sessionGuard = getSessionGuard();
-  const user = sessionAuth.currentUser;
-  const isCurrent = () =>
-    sessionGuard() &&
-    sessionAuth.currentUser === user &&
-    storage.getLoginId("") === storedLoginId &&
-    storage.getProfileId("") === storedProfileId;
-  const canUseInitialIdentity =
-    reuseInitialIdentity && user?.uid === storedLoginId;
-  void (async () => {
-    if (canUseInitialIdentity) {
-      if (wasInitialIdentityConsumed(user)) return;
-      const pendingIdentity = peekInitialIdentity(user);
-      if (pendingIdentity) {
-        try {
-          const result = await pendingIdentity;
-          if (!isCurrent()) return;
-          if (result.user === user) {
-            const identity = result.read();
-            if (identity.ok) {
-              if (identity.profile?.id === storedProfileId)
-                syncOwnProfileMiningState(identity.profile);
-              return;
-            }
-          }
-        } catch {}
-      }
-    }
-    if (!isCurrent()) return;
-    const profile = await connection.getProfileByLoginId(storedLoginId);
-    if (isCurrent() && profile.id === storedProfileId)
-      syncOwnProfileMiningState(profile);
-  })().catch(() => {});
+  void refreshSpectatorMining(
+    {
+      storage,
+      sessionAuth,
+      getSessionGuard,
+      wasInitialIdentityConsumed,
+      peekInitialIdentity,
+      connection,
+      syncOwnProfileMiningState,
+    },
+    reuseInitialIdentity,
+  ).catch(() => {});
 }
 
 function movesCountOfMatch(match: Match): number {

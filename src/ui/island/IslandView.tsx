@@ -72,6 +72,13 @@ import {
   type Point,
 } from "./geometry";
 import {
+  createWalk,
+  finishWalk,
+  sampleWalk,
+  walkSpeed,
+  type WalkTarget,
+} from "./walk";
+import {
   ALTERNATE_DUDE_X_SHIFT,
   DEFAULT_DUDE_BOTTOM_Y,
   DEFAULT_DUDE_CENTER_X,
@@ -1527,12 +1534,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   });
   const dudeWrapRef = useRef<HTMLDivElement | null>(null);
 
-  const moveAnimRef = useRef<{
-    start: number;
-    from: { x: number; y: number };
-    to: { x: number; y: number };
-    duration: number;
-  } | null>(null);
+  const moveAnimRef = useRef<ReturnType<typeof createWalk> | null>(null);
   const rafRef = useRef<number | null>(null);
   const keyboardWalkRafRef = useRef<number | null>(null);
   const keyboardWalkLastTsRef = useRef<number | null>(null);
@@ -2098,16 +2100,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   }, []);
 
   useLayoutEffect(() => {
-    if (!islandOverlayVisible) return;
-    if (hasSyncedDudeRef.current) return;
-    const cx = DEFAULT_DUDE_CENTER_X + INITIAL_DUDE_X_SHIFT;
-    const cy = DEFAULT_DUDE_BOTTOM_Y + INITIAL_DUDE_Y_SHIFT;
-    const clampedX = Math.max(0, Math.min(1, cx));
-    const clampedY = Math.max(0, Math.min(1, cy));
-    setDudePos({ x: clampedX, y: clampedY });
-    initialDudePosRef.current = { x: clampedX, y: clampedY };
-    hasSyncedDudeRef.current = true;
-  }, [islandOverlayVisible]);
+    if (islandOverlayVisible) syncDudePosFromOriginal();
+  }, [islandOverlayVisible, syncDudePosFromOriginal]);
 
   const initializeWalkPolygonIfNeeded = useCallback(() => {}, []);
 
@@ -3884,12 +3878,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   }, [scheduleTeleportOverlapCheck]);
 
   const latestDudePosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const moveTargetMetaRef = useRef<{
-    x: number;
-    y: number;
-    facingLeft: boolean;
-    onArrive?: () => void;
-  } | null>(null);
+  const moveTargetMetaRef = useRef<WalkTarget | null>(null);
   const dragModeRef = useRef<"none" | "free" | "edge">("none");
   const lastFacingFlipAtRef = useRef<number>(0);
   const lastFacingDirRef = useRef<boolean>(false);
@@ -4034,161 +4023,47 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     startPettingAnimationRef.current = startPettingAnimation;
   }, [startPettingAnimation]);
 
-  const startMoveTo = useCallback(
-    (tx: number, ty: number) => {
-      syncDudePosFromOriginal();
+  const moveTo = useCallback(
+    (to: Point, mode: "start" | "drag") => {
+      if (mode === "start") syncDudePosFromOriginal();
       const now = performance.now();
-      let currentX = latestDudePosRef.current.x;
-      let currentY = latestDudePosRef.current.y;
-      const anim = moveAnimRef.current;
-      if (anim) {
-        const t = Math.min(1, (now - anim.start) / anim.duration);
-        const ease = 1 - Math.pow(1 - t, 3);
-        currentX = anim.from.x + (anim.to.x - anim.from.x) * ease;
-        currentY = anim.from.y + (anim.to.y - anim.from.y) * ease;
-      }
-      const from = { x: currentX, y: currentY };
-      const to = { x: tx, y: ty };
+      const from = moveAnimRef.current
+        ? sampleWalk(moveAnimRef.current, now).position
+        : latestDudePosRef.current;
       setDudeFacingLeft(decideFacingWithHysteresis(from, to));
-      const w = heroSize.w;
-      const h = heroSize.h;
-      const dx = (to.x - from.x) * w;
-      const dy = (to.y - from.y) * h;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const speed = Math.max(60, Math.min(220, h * 0.45));
-      const duration = (dist / speed) * 1000;
-      moveAnimRef.current = {
-        start: now,
-        from,
-        to,
-        duration: Math.max(200, duration),
-      };
+      const walk = createWalk(from, to, heroSize, now, mode);
+      moveAnimRef.current = walk;
       if (currentAnimKindRef.current !== "walking") startWalkingAnimation();
-      if (!rafRef.current) {
+
+      if (rafRef.current === null) {
         const step = () => {
-          if (!moveAnimRef.current) return;
-          const n = performance.now();
-          const t2 = Math.min(
-            1,
-            (n - moveAnimRef.current.start) / moveAnimRef.current.duration,
-          );
-          const e2 = 1 - Math.pow(1 - t2, 3);
-          const nx =
-            moveAnimRef.current.from.x +
-            (moveAnimRef.current.to.x - moveAnimRef.current.from.x) * e2;
-          const ny =
-            moveAnimRef.current.from.y +
-            (moveAnimRef.current.to.y - moveAnimRef.current.from.y) * e2;
-          let nextX = nx;
-          let nextY = ny;
-          setDudePos({ x: nextX, y: nextY });
-          if (t2 < 1) {
+          const activeWalk = moveAnimRef.current;
+          if (!activeWalk) return;
+          const { position, done } = sampleWalk(activeWalk, performance.now());
+          setDudePos(position);
+          if (!done) {
             rafRef.current = requestAnimationFrame(step);
-          } else {
-            let triggeredArrival = false;
-            const targetMeta = moveTargetMetaRef.current;
-            if (targetMeta) {
-              const closeEnough =
-                Math.hypot(nextX - targetMeta.x, nextY - targetMeta.y) < 0.012;
-              if (closeEnough) {
-                setDudeFacingLeft(targetMeta.facingLeft);
-                try {
-                  if (targetMeta.onArrive) {
-                    triggeredArrival = true;
-                    targetMeta.onArrive();
-                  }
-                } catch {}
-                moveTargetMetaRef.current = null;
-              }
-            } else {
-              const initial = initialDudePosRef.current;
-              if (initial) {
-                const closeEnough =
-                  Math.hypot(nextX - initial.x, nextY - initial.y) < 0.012;
-                if (closeEnough) setDudeFacingLeft(INITIAL_DUDE_FACING_LEFT);
-              }
-            }
-            latestDudePosRef.current = { x: nextX, y: nextY };
-            stopMoveAnim();
-            if (!triggeredArrival) startStandingAnimation();
+            return;
           }
+
+          const triggeredArrival = finishWalk(
+            activeWalk,
+            initialDudePosRef.current,
+            moveTargetMetaRef,
+            setDudeFacingLeft,
+          );
+          latestDudePosRef.current = position;
+          stopMoveAnim();
+          if (!triggeredArrival) startStandingAnimation();
         };
         rafRef.current = requestAnimationFrame(step);
       }
+      return walk;
     },
     [
-      heroSize.w,
-      heroSize.h,
+      heroSize,
       stopMoveAnim,
       syncDudePosFromOriginal,
-      decideFacingWithHysteresis,
-      startWalkingAnimation,
-      startStandingAnimation,
-    ],
-  );
-
-  const updateMoveTarget = useCallback(
-    (tx: number, ty: number) => {
-      const now = performance.now();
-      const anim = moveAnimRef.current;
-      let currentX = latestDudePosRef.current.x;
-      let currentY = latestDudePosRef.current.y;
-      if (anim) {
-        const t = Math.min(1, (now - anim.start) / anim.duration);
-        const ease = 1 - Math.pow(1 - t, 3);
-        currentX = anim.from.x + (anim.to.x - anim.from.x) * ease;
-        currentY = anim.from.y + (anim.to.y - anim.from.y) * ease;
-      }
-      const from = { x: currentX, y: currentY };
-      const to = { x: tx, y: ty };
-      setDudeFacingLeft(decideFacingWithHysteresis(from, to));
-      const w = heroSize.w;
-      const h = heroSize.h;
-      const dx = (to.x - from.x) * w;
-      const dy = (to.y - from.y) * h;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const speed = Math.max(60, Math.min(220, h * 0.45));
-      const duration = (dist / speed) * 1000;
-      moveAnimRef.current = {
-        start: now,
-        from,
-        to,
-        duration: Math.max(200, duration),
-      };
-      if (currentAnimKindRef.current !== "walking") startWalkingAnimation();
-      if (!rafRef.current) {
-        const step = () => {
-          if (!moveAnimRef.current) return;
-          const n = performance.now();
-          const tt = Math.min(
-            1,
-            (n - moveAnimRef.current.start) / moveAnimRef.current.duration,
-          );
-          const e = 1 - Math.pow(1 - tt, 3);
-          const nx =
-            moveAnimRef.current.from.x +
-            (moveAnimRef.current.to.x - moveAnimRef.current.from.x) * e;
-          const ny =
-            moveAnimRef.current.from.y +
-            (moveAnimRef.current.to.y - moveAnimRef.current.from.y) * e;
-          let nextX = nx;
-          let nextY = ny;
-          setDudePos({ x: nextX, y: nextY });
-          if (tt < 1) {
-            rafRef.current = requestAnimationFrame(step);
-          } else {
-            latestDudePosRef.current = { x: nextX, y: nextY };
-            stopMoveAnim();
-            startStandingAnimation();
-          }
-        };
-        rafRef.current = requestAnimationFrame(step);
-      }
-    },
-    [
-      heroSize.h,
-      heroSize.w,
-      stopMoveAnim,
       decideFacingWithHysteresis,
       startWalkingAnimation,
       startStandingAnimation,
@@ -4314,7 +4189,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       const dtSec = clampedElapsedMs > 0 ? clampedElapsedMs / 1000 : 1 / 60;
       const h = Math.max(1, heroSize.h);
       const w = Math.max(1, heroSize.w);
-      const walkSpeedPxPerSec = Math.max(60, Math.min(220, h * 0.45));
+      const walkSpeedPxPerSec = walkSpeed(h);
       const unitX = axisX / axisLength;
       const unitY = axisY / axisLength;
 
@@ -4711,7 +4586,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
               startMiningAnimation();
             },
           };
-          startMoveTo(targetPos.x, targetPos.y);
+          moveTo(targetPos, "start");
           playSounds([Sound.WalkToRock]);
         } else {
           setDudeFacingLeft(
@@ -4776,7 +4651,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
               } catch {}
             },
           };
-          startMoveTo(target.x, target.y);
+          moveTo(target, "start");
           playSounds([Sound.WalkToMon]);
         } else {
           setDudeFacingLeft(facingLeft);
@@ -4813,7 +4688,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
           return;
         }
         moveTargetMetaRef.current = null;
-        startMoveTo(target.x, target.y);
+        moveTo(target, "start");
         isDraggingRef.current = true;
         const insideWalkStart = isInsideWalkArea(nx, ny);
         dragModeRef.current = insideWalkStart ? "free" : "edge";
@@ -4879,27 +4754,12 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
             dragModeRef.current = "edge";
             lastEllipsePointerRef.current = { x: nxx, y: nyy };
           }
-          updateMoveTarget(nextTarget.x, nextTarget.y);
-          latestDudePosRef.current = moveAnimRef.current
-            ? {
-                x:
-                  moveAnimRef.current.from.x +
-                  (moveAnimRef.current.to.x - moveAnimRef.current.from.x) *
-                    Math.min(
-                      1,
-                      (performance.now() - moveAnimRef.current.start) /
-                        moveAnimRef.current.duration,
-                    ),
-                y:
-                  moveAnimRef.current.from.y +
-                  (moveAnimRef.current.to.y - moveAnimRef.current.from.y) *
-                    Math.min(
-                      1,
-                      (performance.now() - moveAnimRef.current.start) /
-                        moveAnimRef.current.duration,
-                    ),
-              }
-            : latestDudePosRef.current;
+          const walk = moveTo(nextTarget, "drag");
+          latestDudePosRef.current = sampleWalk(
+            walk,
+            performance.now(),
+            "linear",
+          ).position;
           updateCircleTracking(
             latestDudePosRef.current.x,
             latestDudePosRef.current.y,
@@ -5031,8 +4891,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     },
     [
       handleIslandClose,
-      startMoveTo,
-      updateMoveTarget,
+      moveTo,
       rockAvailable,
       rockReady,
       dudePos,

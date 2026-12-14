@@ -278,7 +278,10 @@ function harness({
     setAutomatchEnabled: (value) => recordControl("setAutomatchEnabled", value),
     setAutomatchWaitingState: (value) =>
       recordControl("setAutomatchWaitingState", value),
-    showResignButton: () => recordControl("showResignButton"),
+    showResignButton() {
+      dispatchGameControls({ type: "showResign" });
+      recordControl("showResignButton");
+    },
     showPrimaryAction(action) {
       dispatchGameControls({ type: "setPrimaryAction", action });
       recordControl("showPrimaryAction", action);
@@ -425,7 +428,8 @@ function harness({
       events.push(["load-snapshot", fen]);
       return snapshotValid;
     },
-    initializeLocalSeries: noop,
+    initializeLocalSeries: () => events.push(["local-history"]),
+    dismissNotificationBanner: () => events.push(["dismiss-banner"]),
     renderPieces: noop,
     updateSquareTypes: () => events.push(["display-square-types"]),
     scheduleWatchAutomove: () => events.push(["schedule-watch"]),
@@ -792,6 +796,55 @@ test("manual invite animation is preserved only for a matching pending creation 
 /** @param {Array<[string, ...unknown[]]>} events */
 const controlCalls = (events) =>
   events.filter(([name]) => name === "control").map(([, ...call]) => call);
+
+test("first local move publishes controls once before clearing inputs", async () => {
+  const h = harness();
+  await h.go(home);
+  h.events.length = 0;
+  h.observedSnapshots.length = 0;
+  h.session.currentInputs.push(oldSelection);
+  h.controlsStore.subscribe(() => {
+    assert.equal(h.session.didStartLocalGame, true);
+    assert.deepEqual(h.session.currentInputs, [oldSelection]);
+  });
+  h.prepareCompletedMove(false);
+  const snapshot = h.controlsStore.getSnapshot();
+  assert.deepEqual(h.observedSnapshots, [snapshot]);
+  assert.deepEqual(h.events.slice(0, 2), [
+    ["local-history"],
+    ["dismiss-banner"],
+  ]);
+  assert.equal(h.session.currentInputs.length, 0);
+  const { presentation } = snapshot;
+  assert.equal(presentation.homeVisible, true);
+  assert.equal(presentation.inviteLinkVisible, false);
+  assert.equal(presentation.botGameVisible, false);
+  assert.equal(presentation.navigationVisible, false);
+  assert.equal(presentation.moveHistoryVisible, true);
+  assert.equal(presentation.gameControls.undo.visible, true);
+  assert.equal(presentation.gameControls.automove.visible, true);
+  assert.equal(presentation.gameControls.resignVisible, true);
+  h.events.length = 0;
+  h.session.currentInputs.push(oldSelection);
+  h.prepareCompletedMove(false);
+  assert.strictEqual(h.controlsStore.getSnapshot(), snapshot);
+  assert.equal(h.observedSnapshots.length, 1);
+  assert.deepEqual(h.events, []);
+  assert.deepEqual(h.session.currentInputs, []);
+});
+
+test("online moves clear inputs without starting a local game", async () => {
+  const h = harness();
+  await h.go(invite());
+  h.events.length = 0;
+  const snapshot = h.controlsStore.getSnapshot();
+  h.session.currentInputs.push(oldSelection);
+  h.prepareCompletedMove(true);
+  assert.equal(h.session.didStartLocalGame, false);
+  assert.deepEqual(h.session.currentInputs, []);
+  assert.strictEqual(h.controlsStore.getSnapshot(), snapshot);
+  assert.deepEqual(h.events, []);
+});
 
 const lobbyControls = [
   ["setInviteLinkActionVisible", true],

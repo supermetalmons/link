@@ -7,7 +7,7 @@ export type RouteControlsPreset =
   "automatchTransition" | "watch" | "snapshot" | "lobby" | "invite";
 
 export type GameplayControlsPreset =
-  "localMatch" | "automatchRequest" | "puzzle";
+  "localMatch" | "automatchRequest" | "puzzle" | "firstMove";
 
 type SessionControlsCommands = Pick<
   typeof bottomControls,
@@ -135,6 +135,7 @@ export function createSessionControlsPresenter(
         commands.setInviteLinkActionVisible(false);
         commands.setBotGameOptionVisible(false);
         return;
+      case "firstMove":
       case "puzzle":
         commands.setHomeVisible(true);
         commands.setIslandButtonDimmed(true);
@@ -143,7 +144,14 @@ export function createSessionControlsPresenter(
         commands.setInviteLinkActionVisible(false);
         commands.setAutomatchVisible(false);
         commands.setBotGameOptionVisible(false);
-        commands.showVoiceReactionButton(true);
+        if (preset === "puzzle") {
+          commands.showVoiceReactionButton(true);
+          return;
+        }
+        commands.setNavigationListButtonVisible(false);
+        commands.setAutomoveActionVisible(true);
+        commands.showMoveHistoryButton(true);
+        commands.showResignButton();
     }
   };
 
