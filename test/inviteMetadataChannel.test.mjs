@@ -60,12 +60,13 @@ const deferred = () => {
  *   receive(value: unknown): void; fail(): void;
  * }} HarnessSocket
  */
-/** @param {Partial<Pick<ConstructorParameters<typeof InviteMetadataChannel>[0], "initialSnapshot" | "getProtocols" | "readMetadata" | "onSnapshot">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
+/** @param {Partial<Pick<ConstructorParameters<typeof InviteMetadataChannel>[0], "initialSnapshot" | "getProtocols" | "readMetadata" | "onSnapshot">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean; wakeOnSubscribe?: boolean}} [options] */
 function harness({
   initialSnapshot,
   getProtocols,
   readMetadata = async () => response(),
   createError = false,
+  wakeOnSubscribe = false,
   onSnapshot,
   online = true,
   visible = true,
@@ -137,6 +138,7 @@ function harness({
     isVisible: () => visible,
     addWakeListener(listener) {
       wake = listener;
+      if (wakeOnSubscribe) listener();
       return () => {
         wake = null;
       };
@@ -221,6 +223,24 @@ test("starts pending-lobby HTTP and metadata sockets asynchronously and delivers
   await h.tick(5_000);
   assert.equal(h.reads.length, 2);
   h.channel.stop();
+});
+
+test("a synchronous wake on subscription leaves startup and later refreshes intact", async () => {
+  for (const seed of [{}, { initialSnapshot: snapshot() }]) {
+    const h = harness({ ...seed, wakeOnSubscribe: true });
+    const initialReads = seed.initialSnapshot ? 0 : 1;
+    await h.tick();
+    assert.equal(h.sockets.length, 1);
+    assert.equal(h.reads.length, initialReads);
+    required(h.sockets[0]).receive(frame());
+    h.wake();
+    await h.tick();
+    assert.equal(h.sockets.length, 1);
+    assert.equal(h.reads.length, initialReads + 1);
+    h.channel.stop();
+    assert.equal(h.timers.size, 0);
+    assert.equal(h.listenerCount(), 0);
+  }
 });
 
 test("bootstrap metadata seeds its revision without a duplicate read or callback", async () => {

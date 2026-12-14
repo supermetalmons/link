@@ -12,36 +12,25 @@ import {
 } from "../services/inviteWagersApi";
 import {
   SnapshotChannel,
+  type SnapshotChannelContext,
   type SnapshotChannelDependencies,
   type SnapshotDelivery,
 } from "./snapshotChannel";
 
 export type InviteWagersDelivery = SnapshotDelivery;
 
-type InviteWagersChannelDependencies = Pick<
-  SnapshotChannelDependencies<InviteWagersSnapshot, ReadInviteWagersResponse>,
-  | "createSocket"
-  | "getProtocols"
-  | "getTokenRemainingMs"
-  | "isActive"
-  | "isOnline"
-  | "isVisible"
-  | "addWakeListener"
-  | "onError"
-  | "setTimer"
-  | "clearTimer"
-  | "random"
-  | "now"
-  | "captureGeneration"
-  | "needsHttpRefresh"
-> & {
-  inviteId: string;
-  readWagers: (signal: AbortSignal) => Promise<ReadInviteWagersResponse>;
-  onSnapshot: (
-    snapshot: InviteWagersSnapshot,
-    delivery: InviteWagersDelivery,
-  ) => void;
-};
+type InviteWagersChannelDependencies = SnapshotChannelContext &
+  Pick<
+    SnapshotChannelDependencies<InviteWagersSnapshot, ReadInviteWagersResponse>,
+    "captureGeneration" | "needsHttpRefresh"
+  > & {
+    inviteId: string;
+    readWagers: (signal: AbortSignal) => Promise<ReadInviteWagersResponse>;
+    onSnapshot: (
+      snapshot: InviteWagersSnapshot,
+      delivery: InviteWagersDelivery,
+    ) => void;
+  };
 
 export class InviteWagersChannel extends SnapshotChannel<
   InviteWagersSnapshot,

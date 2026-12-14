@@ -4,14 +4,20 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
+import manifest from "../package.json" with { type: "json" };
 import {
   checkedProjects,
   inspectTypecheckCoverage,
 } from "./typecheck-coverage.ts";
 
-function fixture(t: test.TestContext) {
+function temporaryRoot(t: test.TestContext) {
   const root = mkdtempSync(resolve(tmpdir(), "strict-coverage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function fixture(t: test.TestContext) {
+  const root = temporaryRoot(t);
   mkdirSync(resolve(root, "test"));
   mkdirSync(resolve(root, "cloud/tests"), { recursive: true });
   const config = {
@@ -67,7 +73,20 @@ test("full gate reaches strict compiler programs covering tests and configuratio
   assert.deepEqual(result.unsafe, []);
 });
 
-test("coverage rejects disabled npm hooks from flags and environment", () => {
+test("coverage rejects disabled npm hooks from flags and environment", (t) => {
+  const root = temporaryRoot(t);
+  const entry = "scripts/typecheck-coverage.ts";
+  const runner =
+    "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON";
+  assert.equal(
+    manifest.scripts["typecheck:coverage"],
+    `npm run typecheck:runtime-tests && ${runner} ${entry}`,
+  );
+  const coverage = resolve(import.meta.dirname, "..", entry);
+  writeFileSync(
+    resolve(root, "package.json"),
+    JSON.stringify({ scripts: { "typecheck:coverage": runner } }),
+  );
   const environment = { ...process.env };
   delete environment.npm_config_ignore_scripts;
   delete environment.NPM_CONFIG_IGNORE_SCRIPTS;
@@ -83,11 +102,15 @@ test("coverage rejects disabled npm hooks from flags and environment", () => {
     { args: [], env: { "npm_config_ignore-scripts": "true" } },
   ];
   for (const { args, env } of cases) {
-    const result = spawnSync("npm", [...args, "run", "typecheck:coverage"], {
-      cwd: resolve(import.meta.dirname, ".."),
-      env: { ...environment, ...env },
-      encoding: "utf8",
-    });
+    const result = spawnSync(
+      "npm",
+      [...args, "run", "typecheck:coverage", "--", coverage],
+      {
+        cwd: root,
+        env: { ...environment, ...env },
+        encoding: "utf8",
+      },
+    );
     assert.ifError(result.error);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /requires npm lifecycle hooks/);

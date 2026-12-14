@@ -247,6 +247,8 @@ test("bounds reconnect backoff and resets it only after a valid snapshot", () =>
     required(h.sockets.at(-1)).fail();
     assert.equal(h.next(), delay);
   }
+  required(h.sockets.at(-1)).receive(snapshot({}, "invite1"));
+  assert.equal(h.next(), 15_000);
   required(h.sockets.at(-1)).receive(snapshot());
   required(h.sockets.at(-1)).fail();
   assert.equal(h.next(), 500);
@@ -873,6 +875,36 @@ test("rejects tokens resolved beyond the handshake deadline even when the timer 
   assert.equal(h.errors.length, 1);
   assert.equal(h.next(), 500);
   h.channel.stop();
+});
+
+test("rejects a first snapshot at the handshake deadline before the timeout callback runs", (t) => {
+  let now = performance.now();
+  t.mock.method(performance, "now", () => now);
+  const h = harness();
+  h.next();
+  const expired = required(h.sockets[0]);
+  now += REACTION_HEARTBEAT_TIMEOUT_MS;
+  expired.receive(snapshot({ host: reaction() }));
+  assert.equal(h.initial.length, 0);
+  assert.equal(h.presentationSnapshots.length, 0);
+  assert.equal(h.errors.length, 1);
+  assert.equal(expired.closes, 1);
+  assert.equal(expired.onmessage, null);
+  assert.equal(expired.onclose, null);
+  assert.equal(expired.onerror, null);
+  assert.equal(h.timers.size, 1);
+  assert.equal(h.next(), REACTION_RECONNECT_DELAYS_MS[0]);
+  const retry = required(h.sockets[1]);
+  now += REACTION_HEARTBEAT_TIMEOUT_MS - 1;
+  retry.receive(snapshot({ guest: reaction(2) }));
+  assert.deepEqual(h.initial, [{ guest: reaction(2) }]);
+  assert.equal(h.presentationSnapshots.length, 1);
+  assert.equal(h.updates.length, 0);
+  now += 2;
+  retry.receive(event(reaction(3)));
+  assert.deepEqual(h.updates, [{ reaction: reaction(3), senderUid: "guest" }]);
+  h.channel.stop();
+  assert.equal(h.timers.size, 0);
 });
 
 test("sanitizes token preparation and native socket errors before reporting failures", async () => {

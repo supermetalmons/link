@@ -12,24 +12,10 @@ import {
 } from "../services/matchSyncApi";
 import {
   SnapshotChannel,
-  type SnapshotChannelDependencies,
+  type SnapshotChannelContext,
 } from "./snapshotChannel";
 
-type MatchSyncChannelDependencies = Pick<
-  SnapshotChannelDependencies<MatchSyncSnapshot, ReadMatchSyncResponse>,
-  | "createSocket"
-  | "getProtocols"
-  | "getTokenRemainingMs"
-  | "isActive"
-  | "isOnline"
-  | "isVisible"
-  | "addWakeListener"
-  | "onError"
-  | "setTimer"
-  | "clearTimer"
-  | "random"
-  | "now"
-> & {
+type MatchSyncChannelDependencies = SnapshotChannelContext & {
   inviteId: string;
   matchId: string;
   requiredPlayerIds: () => Iterable<string>;

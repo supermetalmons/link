@@ -12,27 +12,10 @@ import {
 import { getEventUpdatesSocketUrl } from "../services/eventReadApi";
 import {
   SnapshotChannel,
-  type SnapshotChannelDependencies,
+  type SnapshotChannelContext,
 } from "./snapshotChannel";
 
-type EventUpdatesChannelDependencies = Pick<
-  SnapshotChannelDependencies<
-    EventUpdateMessage,
-    { snapshot: EventUpdateMessage }
-  >,
-  | "createSocket"
-  | "getProtocols"
-  | "getTokenRemainingMs"
-  | "isActive"
-  | "isOnline"
-  | "isVisible"
-  | "addWakeListener"
-  | "onError"
-  | "setTimer"
-  | "clearTimer"
-  | "random"
-  | "now"
-> & {
+type EventUpdatesChannelDependencies = SnapshotChannelContext & {
   eventId: string;
   onUpdate: (update: EventUpdateMessage) => void;
 };

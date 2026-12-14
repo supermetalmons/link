@@ -12,27 +12,10 @@ import {
 } from "../services/inviteMetadataApi";
 import {
   SnapshotChannel,
-  type SnapshotChannelDependencies,
+  type SnapshotChannelContext,
 } from "./snapshotChannel";
 
-type InviteMetadataChannelDependencies = Pick<
-  SnapshotChannelDependencies<
-    InviteMetadataSnapshot,
-    ReadInviteMetadataResponse
-  >,
-  | "createSocket"
-  | "getProtocols"
-  | "getTokenRemainingMs"
-  | "isActive"
-  | "isOnline"
-  | "isVisible"
-  | "addWakeListener"
-  | "onError"
-  | "setTimer"
-  | "clearTimer"
-  | "random"
-  | "now"
-> & {
+type InviteMetadataChannelDependencies = SnapshotChannelContext & {
   inviteId: string;
   initialSnapshot?: InviteMetadataSnapshot;
   readMetadata: (signal: AbortSignal) => Promise<ReadInviteMetadataResponse>;
