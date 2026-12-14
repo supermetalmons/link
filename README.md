@@ -72,7 +72,7 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 `@mons/shared` is the only local runtime package dependency at the root. It preserves direct subpath exports and browser-safe CommonJS modules with matching generated declarations. All portable runtime implementations and types originate in `cloud/runtime/src/`; edit that source instead of generated files. Frontend builds, API upload dry-runs, and API candidate uploads check generation freshness before proceeding. Portable runtime modules and admin tools remain separately installable; TypeScript and framework declarations are development dependencies. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
 
-The complete gate reaches `check:runtime` through the API dry-run's npm lifecycle hook. Compiler coverage follows those hooks so runtime tests stay checked without repeating the runtime validation lane, and rejects runs with hooks disabled (`ignore-scripts`). Browser suites in `test/*.browser.mjs` run separately from the Node tests in `check:all`.
+`check:all` prepares Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which generates the bindings and typechecks the runtime tests. API and client typechecks reuse those bindings. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`). Browser suites in `test/*.browser.mjs` run separately from the Node tests in `check:all`.
 
 ## Unused-code checks
 

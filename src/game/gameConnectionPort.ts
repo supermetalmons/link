@@ -36,7 +36,7 @@ export interface GameConnectionPort {
   hasPendingInviteCreationFor(inviteId: string): boolean;
   setupConnection(autojoin: boolean, routeStateOverride?: RouteState): void;
   tryNavigateWatchOnlyToLatestApprovedMatch(): boolean;
-  sendRematchProposal(): void;
+  sendRematchProposal(onAccepted: () => void): boolean;
   sendEndMatchIndicator(): boolean;
   surrender(): boolean;
   updateEmoji(newId: number, matchOnly: boolean, aura: Aura | undefined): void;

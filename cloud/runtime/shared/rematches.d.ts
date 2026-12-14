@@ -38,9 +38,16 @@ declare const getLatestRematchIndex: (
   inviteData: RematchInviteData | null | undefined,
   minimumIndex?: number,
 ) => number;
+declare const getApprovedRematchIndices: (
+  inviteData: RematchInviteData | null | undefined,
+) => number[];
 declare const getLatestApprovedRematchIndex: (
   inviteData: RematchInviteData | null | undefined,
 ) => number;
+declare const getNextRematchProposalIndex: (
+  inviteData: RematchInviteData,
+  role: "guest" | "host",
+) => number | null;
 declare const selectInviteMatch: (
   inviteId: string,
   inviteData: RematchInviteData & {
@@ -68,7 +75,9 @@ export {
   parseInviteMatchIndex,
   getHintMatchIndex,
   getLatestRematchIndex,
+  getApprovedRematchIndices,
   getLatestApprovedRematchIndex,
+  getNextRematchProposalIndex,
   selectInviteMatch,
   deriveLatestMatchId,
 };

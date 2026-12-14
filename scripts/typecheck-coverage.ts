@@ -38,6 +38,37 @@ function scriptsAt(root: string): Record<string, string> {
   return result;
 }
 
+export function validationCommands(root = ROOT, entry = "check:all"): string[] {
+  const scripts = scriptsAt(root);
+  const commands: string[] = [];
+  const active = new Set<string>();
+  const scan = (name: string): void => {
+    const script = scripts[name];
+    if (!script) throw new Error(`typecheck-script-missing:${name}`);
+    for (const command of script.split(/\s*&&\s*/)) {
+      const nested = /^npm run ([\w:.-]+)$/.exec(command);
+      if (nested?.[1]) visit(nested[1]);
+      else if (
+        /^node (?:--[\w=-]+ )*scripts\/deploy-cloudflare-api\.ts dry-run$/.test(
+          command,
+        )
+      )
+        visit("build:api");
+      else commands.push(command);
+    }
+  };
+  const visit = (name: string): void => {
+    if (active.has(name)) throw new Error(`typecheck-script-cycle:${name}`);
+    active.add(name);
+    if (scripts[`pre${name}`]) scan(`pre${name}`);
+    scan(name);
+    if (scripts[`post${name}`]) scan(`post${name}`);
+    active.delete(name);
+  };
+  visit(entry);
+  return commands;
+}
+
 export function checkedProjects(root = ROOT): string[] {
   if (
     Object.entries(process.env).some(
@@ -52,37 +83,18 @@ export function checkedProjects(root = ROOT): string[] {
     throw new Error(
       "Compiler coverage requires npm lifecycle hooks; unset ignore-scripts or set it to false.",
     );
-  const scripts = scriptsAt(root),
-    requested = new Set<string>(),
-    scanned = new Set<string>(),
-    projects = new Set<string>();
-  const scan = (name: string): void => {
-    if (scanned.has(name)) return;
-    scanned.add(name);
-    const script = scripts[name];
-    if (!script) throw new Error(`typecheck-script-missing:${name}`);
-    for (const command of script.split(/\s*&&\s*/)) {
-      const nested = /^npm run ([\w:.-]+)(?:\s|$)/.exec(command);
-      if (nested?.[1]) visit(nested[1]);
-      if (!/^(?:npx )?tsc(?:\s|$)/.test(command)) continue;
-      const project =
-        /(?:^|\s)(?:-p|--project)(?:=|\s+)([^\s]+)/.exec(command)?.[1] ??
-        "tsconfig.json";
-      const path = resolve(root, project),
-        local = relative(root, path);
-      if (isAbsolute(local) || local === ".." || local.startsWith("../"))
-        throw new Error("typecheck-project-outside-repository");
-      projects.add(path);
-    }
-  };
-  const visit = (name: string): void => {
-    if (requested.has(name)) return;
-    requested.add(name);
-    if (scripts[`pre${name}`]) scan(`pre${name}`);
-    scan(name);
-    if (scripts[`post${name}`]) scan(`post${name}`);
-  };
-  visit("check:all");
+  const projects = new Set<string>();
+  for (const command of validationCommands(root)) {
+    if (!/^(?:npx )?tsc(?:\s|$)/.test(command)) continue;
+    const project =
+      /(?:^|\s)(?:-p|--project)(?:=|\s+)([^\s]+)/.exec(command)?.[1] ??
+      "tsconfig.json";
+    const path = resolve(root, project),
+      local = relative(root, path);
+    if (isAbsolute(local) || local === ".." || local.startsWith("../"))
+      throw new Error("typecheck-project-outside-repository");
+    projects.add(path);
+  }
   return [...projects].sort();
 }
 

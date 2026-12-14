@@ -462,7 +462,6 @@ test("package manifests preserve public scripts and deployment command vectors",
     "test:nft-client",
     "test:client",
     "check",
-    "prebuild",
     "build",
     "preview",
     "types:api",
@@ -528,8 +527,7 @@ test("package manifests preserve public scripts and deployment command vectors",
     rootPackage.scripts?.["lint:runtime"],
     'eslint "cloud/runtime/src/**/*.ts"',
   );
-  assert.equal(rootPackage.scripts?.prebuild, "npm run check:runtime");
-  for (const hook of ["predry-run:api", "preupload:api"]) {
+  for (const hook of ["prebuild", "predry-run:api", "preupload:api"]) {
     assert.equal(rootPackage.scripts?.[hook], undefined, hook);
   }
   assert.match(
@@ -579,7 +577,7 @@ test("package manifests preserve public scripts and deployment command vectors",
       "repo-clean": rootPackage.scripts?.["repo-clean"],
     },
     {
-      build: "npm run check && vite build",
+      build: "npm run check:runtime && npm run check:client:core && vite build",
       preview: "vite preview",
       "types:api": "cd cloud/workers/api && cf workers types",
       "types:api:check": "npm run typecheck:api",

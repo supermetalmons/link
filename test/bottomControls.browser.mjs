@@ -73,11 +73,11 @@ import { updateGameControlsContext } from '/src/game/gameControlsStore.ts';
 import { environment } from 'bottom-environment';
 const invoke = (name, ...args) => {
   environment.calls.push([name, ...args]);
-  environment.callbacks[name]?.(...args);
+  return environment.callbacks[name]?.(...args);
 };
 export const didClickStartTimerButton = () => invoke('timer');
 export const didClickClaimVictoryByTimerButton = () => invoke('claim');
-export const didClickPrimaryActionButton = action => invoke('primary', action);
+export const didClickPrimaryActionButton = action => invoke('primary', action) ?? true;
 export const didClickAutomatchButton = callback => environment.automatchRequests.push(callback);
 export const dismissPendingAutomatchTransition = () => invoke('dismiss');
 export const canHandleUndo = () => true;
@@ -2799,6 +2799,22 @@ test(
     });
   },
 );
+
+test("a blocked rematch leaves End Match usable immediately", async () => {
+  await fixture(async (page) => {
+    await page.evaluate(() => {
+      const { port, environment, run } = window.bottomControlsHarness;
+      environment.callbacks.primary = () => false;
+      run(() => {
+        port.setEndMatchVisible(true);
+        port.showPrimaryAction(port.PrimaryActionType.Rematch);
+      });
+    });
+    await click(page, "Play Again");
+    assert.equal(await button(page, "End Match").isEnabled(), true);
+    assert.equal(await count(page, "Play Again"), 1);
+  });
+});
 
 test(
   "ending a match immediately shows Finished and removes Play Again",

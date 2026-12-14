@@ -861,6 +861,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   ) => {
     event.stopPropagation();
     soundPlayer.initializeOnUserInteraction(false);
+    if (!didClickPrimaryActionButton(primaryAction)) return;
     if (primaryAction === PrimaryActionType.Rematch) {
       if (endMatchGracePeriodTimeoutRef.current !== null) {
         clearTimeout(endMatchGracePeriodTimeoutRef.current);
@@ -871,7 +872,6 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
         setIsEndMatchTemporarilyDisabled(false);
       }, 3000);
     }
-    didClickPrimaryActionButton(primaryAction);
     dispatchGameControls({
       type: "setPrimaryAction",
       action: PrimaryActionType.None,

@@ -6,11 +6,11 @@ import {
 } from "@mons/shared/game-sessions";
 import type { InviteDocument } from "@mons/shared/invite-records";
 import { CONTROLLER_VERSION } from "@mons/shared/match-protocol";
+import { getNextRematchProposalIndex } from "@mons/shared/rematches";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import {
   finalizeRematchProposal,
   inspectRematchProposal,
-  nextRematchIndex,
   planRematchEnd,
 } from "../src/gameSessionRematchPolicy.ts";
 import {
@@ -125,11 +125,39 @@ const indexCases = [
     guest: 2,
   },
   {
-    name: "nonprefix intersection",
+    name: "disjoint histories",
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [2] },
+    host: null,
+    guest: null,
+  },
+  {
+    name: "divergent histories with a later shared index",
     hostRematches: { state: "open", indices: [1, 3] },
     guestRematches: { state: "open", indices: [2, 3] },
-    host: 4,
-    guest: 4,
+    host: null,
+    guest: null,
+  },
+  {
+    name: "divergence after approval",
+    hostRematches: { state: "open", indices: [1, 2] },
+    guestRematches: { state: "open", indices: [1, 3] },
+    host: null,
+    guest: null,
+  },
+  {
+    name: "skipped proposal",
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [1, 3] },
+    host: null,
+    guest: null,
+  },
+  {
+    name: "multiple outstanding proposals",
+    hostRematches: { state: "open", indices: [1, 2] },
+    guestRematches: { state: "open", indices: [] },
+    host: null,
+    guest: null,
   },
   {
     name: "ended",
@@ -162,7 +190,7 @@ for (const entry of indexCases) {
     });
     for (const role of ["host", "guest"] as const) {
       const expected = entry[role];
-      assert.equal(nextRematchIndex(invite, role), expected);
+      assert.equal(getNextRematchProposalIndex(invite, role), expected);
       if (expected === null) {
         assert.throws(
           () => inspectRematchProposal({ invite, inviteId, role }),

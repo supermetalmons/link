@@ -14,6 +14,7 @@ import { buildFreshMatchRecord } from "@mons/shared/match-protocol";
 import {
   getLatestApprovedRematchIndex,
   getLatestRematchIndex,
+  getNextRematchProposalIndex,
   parseRematchIndices,
   rematchSeriesEnded,
   type RematchSeries,
@@ -54,36 +55,6 @@ function failedPrecondition(message: string): AuthApiFailure {
   return new AuthApiFailure(409, "failed-precondition", message);
 }
 
-export function nextRematchIndex(
-  invite: InviteDocument,
-  role: "guest" | "host",
-): number | null {
-  if (rematchSeriesEnded(inviteRematchState(invite))) {
-    return null;
-  }
-  const hostIndices = parseRematchIndices(
-    inviteRematchState(invite).hostRematches,
-  );
-  const guestIndices = parseRematchIndices(
-    inviteRematchState(invite).guestRematches,
-  );
-  const own = role === "host" ? hostIndices : guestIndices;
-  const other = role === "host" ? guestIndices : hostIndices;
-  const common = hostIndices.filter((index) => guestIndices.includes(index));
-  const latestCommon = common.at(-1) || 0;
-  if (latestCommon === 0) {
-    if (own.length === 0 && other.length === 0) {
-      return 1;
-    }
-    return own.length < other.length && own.length === 0 ? 1 : null;
-  }
-  if (own.length > other.length) {
-    return null;
-  }
-  const nextIndex = latestCommon + 1;
-  return Number.isSafeInteger(nextIndex) ? nextIndex : null;
-}
-
 function rematchColor(
   invite: InviteDocument,
   role: "guest" | "host",
@@ -120,7 +91,7 @@ export function inspectRematchProposal({
   inviteId: string;
   role: RematchRole;
 }): RematchProposalInspection {
-  const index = nextRematchIndex(invite, role);
+  const index = getNextRematchProposalIndex(inviteRematchState(invite), role);
   if (!index) {
     throw failedPrecondition("rematch-unavailable");
   }

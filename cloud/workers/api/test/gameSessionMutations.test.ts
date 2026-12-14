@@ -1,4 +1,3 @@
-import { inviteDocumentFixture } from "./inviteDocumentFixture.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import { matchDocumentFixture } from "./matchRecordFixture.ts";
 import {
@@ -32,7 +31,6 @@ import {
   endRematchSeries as endRematchSeriesImpl,
   ensureParticipantMatch as ensureParticipantMatchImpl,
   joinInvite as joinInviteImpl,
-  nextRematchIndex,
   proposeRematch as proposeRematchImpl,
   type GameSessionMutationDependencies,
 } from "../src/gameSessionMutations.ts";
@@ -376,20 +374,6 @@ function repository(initial: Record<string, unknown> = {}, nowMs = 1_000) {
 function presentation() {
   return { emojiId: 1, aura: "none" as const };
 }
-
-test("does not advance beyond the canonical rematch index range", () => {
-  const maximum = String(Number.MAX_SAFE_INTEGER);
-  assert.deepEqual(
-    nextRematchIndex(
-      inviteDocumentFixture({
-        hostRematches: maximum,
-        guestRematches: maximum,
-      }),
-      "host",
-    ),
-    null,
-  );
-});
 
 test("resolves invite roles from authoritative participant links", async () => {
   const request: ResolveInviteRoleRequest = { inviteId: "abcdefghijk" };

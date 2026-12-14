@@ -781,9 +781,11 @@
   "shared/rematches.js": [
     "createInviteCandidatesFromMatchId",
     "deriveLatestMatchId",
+    "getApprovedRematchIndices",
     "getHintMatchIndex",
     "getLatestApprovedRematchIndex",
     "getLatestRematchIndex",
+    "getNextRematchProposalIndex",
     "inviteMatchesPlayers",
     "isRematchSeries",
     "parseInviteMatchIndex",

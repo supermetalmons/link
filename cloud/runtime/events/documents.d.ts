@@ -83,7 +83,7 @@ export declare function eventMatchState(
 ): {
   matchKey: string | undefined;
   inviteId: string | null | undefined;
-  status: "pending" | "host" | "guest" | "upcoming" | "bye" | undefined;
+  status: "guest" | "host" | "pending" | "upcoming" | "bye" | undefined;
   resolvedAtMs: number | null | undefined;
   winnerDisqualified: boolean;
   winnerProfileId: string | null | undefined;

@@ -148,8 +148,10 @@ import {
 } from "../lifecycle/lifecycleDiagnostics";
 import type { MineRockResponse } from "@mons/shared/mining";
 import {
+  getApprovedRematchIndices,
+  getLatestApprovedRematchIndex,
+  getNextRematchProposalIndex,
   parseInviteMatchIndex,
-  parseRematchIndices,
   rematchSeriesEnded,
   selectInviteMatch,
 } from "@mons/shared/rematches";
@@ -1746,13 +1748,13 @@ class Connection {
     });
   }
 
-  public sendRematchProposal(): void {
+  public sendRematchProposal(onAccepted?: () => void): boolean {
     const writableContext = this.requireWritableContext(
       undefined,
       "sendRematchProposal",
     );
     if (!writableContext || this.pendingRematchProposal) {
-      return;
+      return false;
     }
     const sessionGuard = this.createMatchContextGuard(
       writableContext.inviteId,
@@ -1766,14 +1768,19 @@ class Connection {
         writableContext.loginUid,
       );
     } catch {
-      return;
+      return false;
     }
-    const newRematchProposalIndex =
-      this.getRematchIndexAvailableForNewProposal();
-    if (!newRematchProposalIndex || !this.latestInvite) {
-      return;
+    if (
+      !this.latestInvite ||
+      writableContext.role === "watch" ||
+      this.isRematchEndPending(writableContext.inviteId) ||
+      getNextRematchProposalIndex(this.latestInvite, writableContext.role) ===
+        null
+    ) {
+      return false;
     }
 
+    onAccepted?.();
     const previousMatchId = writableContext.matchId;
     const previousMatchPair = previousMatchId
       ? this.getCachedHistoricalMatchPair(previousMatchId)
@@ -1873,6 +1880,7 @@ class Connection {
       console.error("Error updating match and rematches:", error);
       failedToCreateRematchProposal();
     });
+    return true;
   }
 
   public rematchSeriesEndIsIndicated(): boolean | null {
@@ -1881,21 +1889,6 @@ class Connection {
       rematchSeriesEnded(this.latestInvite) ||
       (!!this.inviteId && this.isRematchEndPending(this.inviteId))
     );
-  }
-
-  private approvedRematchIndices(
-    hostIndices: number[],
-    guestIndices: number[],
-  ): number[] {
-    const approved: number[] = [];
-    const total = Math.min(hostIndices.length, guestIndices.length);
-    for (let i = 0; i < total; i++) {
-      if (hostIndices[i] !== guestIndices[i]) {
-        break;
-      }
-      approved.push(hostIndices[i]!);
-    }
-    return approved;
   }
 
   private oppositeColor(color: string): "white" | "black" | null {
@@ -1932,25 +1925,17 @@ class Connection {
   }
 
   private pendingRematchIndexForCurrentPlayer(
-    hostIndices: number[],
-    guestIndices: number[],
     approvedLength: number,
   ): number | null {
     const actorUid = this.getSameProfilePlayerUid();
     if (!this.latestInvite || !actorUid || this.rematchSeriesEndIsIndicated()) {
       return null;
     }
-    if (
-      this.latestInvite.hostId === actorUid &&
-      hostIndices.length > approvedLength
-    ) {
-      return hostIndices[approvedLength] ?? null;
+    if (this.latestInvite.hostId === actorUid) {
+      return this.latestInvite.hostRematches.indices[approvedLength] ?? null;
     }
-    if (
-      this.latestInvite.guestId === actorUid &&
-      guestIndices.length > approvedLength
-    ) {
-      return guestIndices[approvedLength] ?? null;
+    if (this.latestInvite.guestId === actorUid) {
+      return this.latestInvite.guestRematches.indices[approvedLength] ?? null;
     }
     return null;
   }
@@ -1959,15 +1944,8 @@ class Connection {
     if (!this.latestInvite || !this.inviteId) {
       return null;
     }
-    const hostIndices = parseRematchIndices(this.latestInvite.hostRematches);
-    const guestIndices = parseRematchIndices(this.latestInvite.guestRematches);
-    const approvedIndices = this.approvedRematchIndices(
-      hostIndices,
-      guestIndices,
-    );
+    const approvedIndices = getApprovedRematchIndices(this.latestInvite);
     const pendingIndex = this.pendingRematchIndexForCurrentPlayer(
-      hostIndices,
-      guestIndices,
       approvedIndices.length,
     );
     const activeMatchId = this.matchId;
@@ -2109,50 +2087,6 @@ class Connection {
       guestMatch: normalizeHistoricalMatchRecord(guestMatch),
     };
     return isHistoricalMatchPair(pair) ? pair : null;
-  }
-
-  private getRematchIndexAvailableForNewProposal(): string | null {
-    if (!this.latestInvite || this.rematchSeriesEndIsIndicated()) return null;
-
-    const proposingAsHost =
-      this.latestInvite.hostId === this.getSameProfilePlayerUid();
-    const guestRematchesLength = parseRematchIndices(
-      this.latestInvite.guestRematches,
-    ).length;
-    const hostRematchesLength = parseRematchIndices(
-      this.latestInvite.hostRematches,
-    ).length;
-
-    const proposerRematchesLength = proposingAsHost
-      ? hostRematchesLength
-      : guestRematchesLength;
-    const otherPlayerRematchesLength = proposingAsHost
-      ? guestRematchesLength
-      : hostRematchesLength;
-
-    const latestCommonIndex = this.getLatestBothSidesApprovedRematchIndex();
-
-    if (!latestCommonIndex) {
-      if (proposerRematchesLength === 0 && otherPlayerRematchesLength === 0) {
-        return "1";
-      } else if (proposerRematchesLength >= otherPlayerRematchesLength) {
-        return null;
-      } else if (proposerRematchesLength < otherPlayerRematchesLength) {
-        if (proposerRematchesLength === 0) {
-          return "1";
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-    } else {
-      if (proposerRematchesLength > otherPlayerRematchesLength) {
-        return null;
-      } else {
-        return (latestCommonIndex + 1).toString();
-      }
-    }
   }
 
   public getOpponentId(actorUidOverride?: string | null): string {
@@ -3161,29 +3095,6 @@ class Connection {
     return rematchSeriesEnded(invite);
   }
 
-  private getLatestBothSidesApprovedRematchIndexForInvite(
-    invite: Invite | null | undefined,
-  ): number | null {
-    if (!invite) {
-      return null;
-    }
-    const approvedIndices = this.approvedRematchIndices(
-      parseRematchIndices(invite.hostRematches),
-      parseRematchIndices(invite.guestRematches),
-    );
-    if (approvedIndices.length === 0) {
-      return null;
-    }
-    const latestApproved = approvedIndices[approvedIndices.length - 1];
-    return latestApproved ?? null;
-  }
-
-  private getLatestBothSidesApprovedRematchIndex(): number | null {
-    return this.getLatestBothSidesApprovedRematchIndexForInvite(
-      this.latestInvite,
-    );
-  }
-
   private getLatestMatchIdForActor(
     inviteId: string,
     invite: Invite,
@@ -3779,7 +3690,7 @@ class Connection {
 
   public tryNavigateWatchOnlyToLatestApprovedMatch(): boolean {
     if (!this.inviteId || !this.latestInvite) return false;
-    const latestIndex = this.getLatestBothSidesApprovedRematchIndex();
+    const latestIndex = getLatestApprovedRematchIndex(this.latestInvite);
     const newMatchId = latestIndex
       ? this.inviteId + latestIndex.toString()
       : this.inviteId;

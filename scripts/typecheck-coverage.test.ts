@@ -8,6 +8,7 @@ import manifest from "../package.json" with { type: "json" };
 import {
   checkedProjects,
   inspectTypecheckCoverage,
+  validationCommands,
 } from "./typecheck-coverage.ts";
 
 function temporaryRoot(t: test.TestContext) {
@@ -79,8 +80,8 @@ test("coverage rejects disabled npm hooks from flags and environment", (t) => {
   const runner =
     "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON";
   assert.equal(
-    manifest.scripts["typecheck:coverage"],
-    `npm run typecheck:runtime-tests && ${runner} ${entry}`,
+    manifest.scripts["typecheck:coverage:core"],
+    `${runner} ${entry}`,
   );
   const coverage = resolve(import.meta.dirname, "..", entry);
   writeFileSync(
@@ -116,6 +117,61 @@ test("coverage rejects disabled npm hooks from flags and environment", (t) => {
     assert.match(result.stderr, /requires npm lifecycle hooks/);
     assert.doesNotMatch(result.stdout, /Strict semantic coverage:/);
   }
+});
+
+test("only a fresh API dry-run contributes its isolated build to compiler coverage", (t) => {
+  const root = temporaryRoot(t);
+  const scripts = {
+    "check:all": "npm run dry-run:api",
+    "dry-run:api": manifest.scripts["dry-run:api"],
+    "build:api": manifest.scripts["build:api"],
+    "check:runtime": "tsc --noEmit -p cloud/tests/tsconfig.json",
+    build: "tsc --noEmit -p frontend.json",
+  };
+  const projects = () => {
+    writeFileSync(resolve(root, "package.json"), JSON.stringify({ scripts }));
+    return checkedProjects(root);
+  };
+  assert.deepEqual(projects(), [resolve(root, "cloud/tests/tsconfig.json")]);
+  scripts["dry-run:api"] += " --prebuilt";
+  assert.deepEqual(projects(), []);
+  scripts["dry-run:api"] = "node other.ts";
+  assert.deepEqual(projects(), []);
+});
+
+test("full validation prepares bindings and checks each compiler project once", () => {
+  const commands = validationCommands();
+  const compilers = commands.filter((command) => command.startsWith("tsc "));
+  assert.equal(compilers.length, checkedProjects().length);
+  assert.ok(compilers.includes("tsc --noEmit -p cloud/tests/tsconfig.json"));
+  assert.ok(commands.includes(manifest.scripts["typecheck:coverage:core"]));
+});
+
+test("aggregate and standalone checks prepare bindings once before dependent compilers", () => {
+  for (const entry of [
+    "check:all",
+    "check",
+    "build",
+    "check:api",
+    "typecheck:api",
+    "typecheck:client-tests",
+    "typecheck:runtime-tests",
+    "typecheck:coverage",
+  ]) {
+    const commands = validationCommands(undefined, entry);
+    const bindings = commands.indexOf("cf workers types");
+    assert.notEqual(bindings, -1, entry);
+    assert.equal(bindings, commands.lastIndexOf("cf workers types"), entry);
+    assert.ok(
+      bindings < commands.findIndex((command) => command.startsWith("tsc ")),
+      entry,
+    );
+  }
+  assert.ok(
+    validationCommands(undefined, "typecheck:coverage").includes(
+      manifest.scripts["typecheck:coverage:core"],
+    ),
+  );
 });
 
 test("npm lifecycle hooks contribute compiler coverage through nested commands", (t) => {

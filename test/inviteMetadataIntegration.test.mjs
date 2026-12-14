@@ -22,7 +22,8 @@ import {
 } from "../src/connection/rematchEndDelivery.ts";
 import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
 import {
-  parseRematchIndices,
+  getLatestApprovedRematchIndex,
+  getNextRematchProposalIndex,
   rematchSeriesEnded,
   selectInviteMatch,
 } from "../cloud/runtime/shared/rematches.js";
@@ -40,7 +41,6 @@ const { GameBootstrapApiError } =
  * @property {ConnectionContract["activateContext"]} activateContext
  * @property {ConnectionContract["activeContext"]} activeContext
  * @property {ConnectionContract["applyInviteMetadata"]} applyInviteMetadata
- * @property {ConnectionContract["approvedRematchIndices"]} approvedRematchIndices
  * @property {ConnectionContract["auth"]} auth
  * @property {ConnectionContract["authUnsubscribers"]} authUnsubscribers
  * @property {ConnectionContract["automatchClient"]} automatchClient
@@ -67,12 +67,9 @@ const { GameBootstrapApiError } =
  * @property {ConnectionContract["fetchInviteWithPendingCreation"]} fetchInviteWithPendingCreation
  * @property {ConnectionContract["flushPendingMoves"]} flushPendingMoves
  * @property {ConnectionContract["getCachedHistoricalMatchPair"]} getCachedHistoricalMatchPair
- * @property {ConnectionContract["getLatestBothSidesApprovedRematchIndex"]} getLatestBothSidesApprovedRematchIndex
- * @property {ConnectionContract["getLatestBothSidesApprovedRematchIndexForInvite"]} getLatestBothSidesApprovedRematchIndexForInvite
  * @property {ConnectionContract["getLatestMatchIdForActor"]} getLatestMatchIdForActor
  * @property {ConnectionContract["getMoveDelivery"]} getMoveDelivery
  * @property {ConnectionContract["getRematchEndDelivery"]} getRematchEndDelivery
- * @property {ConnectionContract["getRematchIndexAvailableForNewProposal"]} getRematchIndexAvailableForNewProposal
  * @property {ConnectionContract["getUserBoundAuthTokenProvider"]} getUserBoundAuthTokenProvider
  * @property {ConnectionContract["hasPendingInviteCreationFor"]} hasPendingInviteCreationFor
  * @property {ConnectionContract["inviteMetadataState"]} inviteMetadataState
@@ -247,10 +244,7 @@ const names = [
   "cleanupInviteReactionObserver",
   "stopObservingAllMatches",
   "rematchSeriesEndIsIndicatedForInvite",
-  "getLatestBothSidesApprovedRematchIndexForInvite",
-  "getLatestBothSidesApprovedRematchIndex",
   "getLatestMatchIdForActor",
-  "approvedRematchIndices",
   "maybeRefreshContextAfterRematchMetadata",
   "tryNavigateWatchOnlyToLatestApprovedMatch",
   "sendRematchProposal",
@@ -514,7 +508,8 @@ function harness({
     isAutoInviteId,
     /** @type {(value: WagerState | null) => WagerState | null} */
     summarizeWagerState: (value) => value,
-    parseRematchIndices,
+    getLatestApprovedRematchIndex,
+    getNextRematchProposalIndex,
     rematchSeriesEnded,
     storage: {
       /** @type {typeof import("../src/utils/storage.ts").storage.getPendingAutomatchOperation} */
@@ -619,8 +614,9 @@ function harness({
       };
     },
     /** @type {GameplayApi["proposeRematchViaApi"]} */
-    proposeRematchViaApi: async (...args) =>
-      propose
+    proposeRematchViaApi: async (...args) => {
+      events.ui.push("proposal-request");
+      return propose
         ? propose(...args)
         : {
             ok: true,
@@ -629,7 +625,8 @@ function harness({
             matchId: "invite1",
             rematches: { state: "open", indices: [1] },
             match,
-          },
+          };
+    },
     /** @type {GameplayApi["endRematchViaApi"]} */
     endRematchViaApi: async (...args) =>
       end
@@ -830,7 +827,6 @@ function harness({
       observeInviteReactions: noop,
       observeMatch: (uid, matchId) => events.observed.push([uid, matchId]),
       refreshTokenIfNeeded: async () => events.ui.push("refresh-claims"),
-      getRematchIndexAvailableForNewProposal: () => "1",
       getCachedHistoricalMatchPair: () => null,
       observerRegistry: {
         register(contextId, key, cleanup) {
@@ -1696,6 +1692,58 @@ test("an unchanged first snapshot still reconciles rematch UI once for its new c
   h.instance.detachFromMatchSession();
 });
 
+for (const role of /** @type {const} */ (["host", "guest"])) {
+  test(`the ${role} cannot propose when earlier rematch indices disagree`, async () => {
+    const value = snapshot({
+      hostRematches: { state: "open", indices: [1, 3] },
+      guestRematches: { state: "open", indices: [2, 3] },
+    });
+    const h = harness({ initial: response(value, { role, actorUid: role }) });
+    await h.connect();
+    assert.equal(required(h.instance.activeContext).matchId, "invite");
+    assert.equal(
+      h.instance.sendRematchProposal(() =>
+        assert.fail("unexpected waiting UI"),
+      ),
+      false,
+    );
+    await settle();
+    assert.deepEqual(h.events.errors, []);
+    assert.ok(!h.events.ui.includes("proposal-request"));
+    assert.equal(required(h.instance.activeContext).matchId, "invite");
+    h.instance.detachFromMatchSession();
+  });
+}
+
+test("a player can accept the opponent's pending proposal", async () => {
+  const h = harness({
+    initial: response(
+      snapshot({ guestRematches: { state: "open", indices: [1] } }),
+    ),
+  });
+  await h.connect();
+  assert.equal(h.instance.sendRematchProposal(), true);
+  await settle();
+  assert.deepEqual(h.events.errors, []);
+  assert.ok(h.events.ui.includes("proposal-request"));
+  assert.equal(required(h.instance.activeContext).matchId, "invite1");
+  h.instance.detachFromMatchSession();
+});
+
+test("a player with a pending proposal cannot propose again", async () => {
+  const h = harness({
+    initial: response(
+      snapshot({ hostRematches: { state: "open", indices: [1] } }),
+    ),
+  });
+  await h.connect();
+  h.instance.sendRematchProposal();
+  await settle();
+  assert.deepEqual(h.events.errors, []);
+  assert.ok(!h.events.ui.includes("proposal-request"));
+  h.instance.detachFromMatchSession();
+});
+
 test("a pending local proposal defers context rotation and preserves a committed response against stale metadata", async () => {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ProposeRematchResponse>} */
   const pending = deferred();
@@ -1755,7 +1803,9 @@ test("end intent is durable before optimistic Finished and survives busy rejecti
   });
   assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
   assert.equal(records.size, 1);
+  h.instance.sendRematchProposal();
   await settle();
+  assert.ok(!h.events.ui.includes("proposal-request"));
   required(pending.reject)(
     Object.assign(new Error("invite-busy"), { code: "aborted" }),
   );

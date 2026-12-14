@@ -379,6 +379,15 @@ test("production uploads once and promotes only the confirmed uploaded version",
   assert.equal(f.commands[2]!.cwd, f.commands[3]!.cwd);
 });
 
+test("the API dry-run invokes the build counted by compiler coverage exactly once", async (t) => {
+  const f = fixture(t, "api");
+  await executeApiRelease(["dry-run"], f.dependencies);
+  assert.equal(f.commands.length, 2);
+  assert.equal(f.commands[0]!.cwd, f.root);
+  assert.deepEqual(f.commands[0]!.args, ["run", "build:api"]);
+  assert.equal(f.commands[1]!.args.at(-1), "--dry-run");
+});
+
 test("API builds in its workspace artifact scope and keeps triggers separate", async (t) => {
   const f = fixture(t, "api");
   await executeApiRelease(["upload"], f.dependencies);

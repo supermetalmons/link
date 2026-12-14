@@ -638,7 +638,6 @@ export async function ensureParticipantMatch(
   );
 }
 
-export { nextRematchIndex } from "./gameSessionRematchPolicy.ts";
 export {
   GameSessionMutationLeaseReleaseFailure,
   sweepGameSessionMutationReceipts,

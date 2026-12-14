@@ -3,7 +3,9 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.deriveLatestMatchId =
   exports.selectInviteMatch =
+  exports.getNextRematchProposalIndex =
   exports.getLatestApprovedRematchIndex =
+  exports.getApprovedRematchIndices =
   exports.getLatestRematchIndex =
   exports.getHintMatchIndex =
   exports.parseInviteMatchIndex =
@@ -142,19 +144,32 @@ const getApprovedRematchIndices = (inviteData) => {
     inviteData ? inviteData.guestRematches : null,
   );
   const approved = [];
-  for (
-    let index = 0;
-    index < Math.min(hostIndices.length, guestIndices.length);
-    index++
-  ) {
-    if (hostIndices[index] !== guestIndices[index]) break;
-    approved.push(hostIndices[index]);
+  for (const index of hostIndices) {
+    if (guestIndices[approved.length] !== index) break;
+    approved.push(index);
   }
   return approved;
 };
+exports.getApprovedRematchIndices = getApprovedRematchIndices;
 const getLatestApprovedRematchIndex = (inviteData) =>
   getApprovedRematchIndices(inviteData).at(-1) || 0;
 exports.getLatestApprovedRematchIndex = getLatestApprovedRematchIndex;
+const getNextRematchProposalIndex = (inviteData, role) => {
+  if (rematchSeriesEnded(inviteData)) return null;
+  const approved = getApprovedRematchIndices(inviteData);
+  const host = inviteData.hostRematches.indices;
+  const guest = inviteData.guestRematches.indices;
+  const own = role === "host" ? host : guest;
+  const other = role === "host" ? guest : host;
+  if (own.length !== approved.length) return null;
+  const next = (approved.at(-1) ?? 0) + 1;
+  if (!Number.isSafeInteger(next)) return null;
+  if (other.length === approved.length) return next;
+  return other.length === approved.length + 1 && other.at(-1) === next
+    ? next
+    : null;
+};
+exports.getNextRematchProposalIndex = getNextRematchProposalIndex;
 const selectInviteMatch = (inviteId, inviteData, actorUid, options = {}) => {
   const hostIndices = parseRematchIndices(inviteData?.hostRematches);
   const guestIndices = parseRematchIndices(inviteData?.guestRematches);

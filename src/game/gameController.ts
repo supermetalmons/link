@@ -2709,16 +2709,16 @@ function scheduleWatchAutomove() {
   );
 }
 
-function didConfirmRematchProposal() {
+function didConfirmRematchProposal(): boolean {
   return batchGameControlsUpdates(() => {
     if (isReconnect && !didConnect) {
-      return;
+      return false;
     }
     if (puzzleMode) {
       const nextProblem = getNextProblem(selectedProblem!.id);
       if (nextProblem) {
         showNextProblem(nextProblem);
-        return;
+        return true;
       }
     }
 
@@ -2729,28 +2729,28 @@ function didConfirmRematchProposal() {
           ? MonsRules.Color.Black
           : MonsRules.Color.White;
       startBotMatch(nextBotColor);
-      return;
+      return true;
     }
 
     if (!isOnlineGame) {
       if (canTrackLocalRematchSeries()) {
         advanceLocalRematchSeriesToNextMatch();
         startFreshLocalMatch();
-        return;
+        return true;
       }
       void transitionToHome({ forceMatchScopeReset: true });
-      return;
+      return true;
     }
 
-    if (boardViewMode === "historicalView") {
-      isWaitingForRematchResponse = true;
-      enterWaitingLiveView();
-    }
-
-    setEndMatchVisible(false);
-    Board.runMonsBoardAsDisplayWaitingAnimation();
-    connection.sendRematchProposal();
-    Board.hideBoardPlayersInfo();
+    return connection.sendRematchProposal(() => {
+      if (boardViewMode === "historicalView") {
+        isWaitingForRematchResponse = true;
+        enterWaitingLiveView();
+      }
+      setEndMatchVisible(false);
+      Board.runMonsBoardAsDisplayWaitingAnimation();
+      Board.hideBoardPlayersInfo();
+    });
   });
 }
 
@@ -2778,16 +2778,15 @@ export function didClickEndMatchButton(): boolean {
   });
 }
 
-export function didClickPrimaryActionButton(action: PrimaryAction) {
+export function didClickPrimaryActionButton(action: PrimaryAction): boolean {
   switch (action) {
     case PrimaryActionType.JoinGame:
       connection.setupConnection(true);
-      break;
+      return true;
     case PrimaryActionType.Rematch:
-      didConfirmRematchProposal();
-      break;
+      return didConfirmRematchProposal();
     default:
-      break;
+      return false;
   }
 }
 

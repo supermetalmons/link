@@ -1589,6 +1589,7 @@ function historyAppearanceHarness({
   online = true,
   active = true,
   bot = false,
+  canRematch = true,
 } = {}) {
   const player = { uid: "signed-in-login", emojiId: 1001, aura: "rainbow" };
   const opponent = { uid: "opponent", emojiId: 4, aura: "none" };
@@ -1621,7 +1622,7 @@ function historyAppearanceHarness({
   };
   const controllerSource = sourceFile("../src/game/gameController.ts");
   const controller =
-    /** @type {{get(uid: string): Pick<Presentation, "emojiId" | "aura"> | null; refresh(): void; restore(): void; rematch(): void}} */ (
+    /** @type {{get(uid: string): Pick<Presentation, "emojiId" | "aura"> | null; refresh(): void; restore(): void; rematch(): boolean}} */ (
       compile(
         `
     let isOnlineGame = ${online};
@@ -1675,12 +1676,15 @@ function historyAppearanceHarness({
             ) =>
               uid === player.uid ? { emojiId: 1001, aura: "rainbow" } : null,
             setWagerViewMatchId: noop,
-            sendRematchProposal: () => {
+            sendRematchProposal: (/** @type {() => void} */ onAccepted) => {
+              if (!canRematch) return false;
+              onAccepted();
               order.push("send-rematch");
               requests.push({
                 emojiId: board.getPlayersEmojiId(),
                 aura: "rainbow",
               });
+              return true;
             },
           },
           nextBoardRenderSession: noop,
@@ -1750,6 +1754,15 @@ test("local and bot synthetic history preserve the signed-in avatar through hist
   }
 });
 
+test("a blocked rematch leaves the historical board in place", () => {
+  const h = historyAppearanceHarness({ canRematch: false });
+  h.controller.refresh();
+  assert.equal(h.controller.rematch(), false);
+  assert.equal(h.player.emojiId, 1);
+  assert.deepEqual(h.order, []);
+  assert.deepEqual(h.contexts, []);
+});
+
 test("proposing a rematch from online history restores current appearance before reading request seeds", () => {
   const h = historyAppearanceHarness();
   h.controller.refresh();
@@ -1758,7 +1771,7 @@ test("proposing a rematch from online history restores current appearance before
     emojiId: 1,
     aura: "none",
   });
-  h.controller.rematch();
+  assert.equal(h.controller.rematch(), true);
   assert.equal(required(h.contexts.at(-1)).boardViewMode, "waitingLive");
   assert.deepEqual(h.requests, [{ emojiId: 1001, aura: "rainbow" }]);
   assert.deepEqual(h.player, {

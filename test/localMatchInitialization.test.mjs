@@ -158,7 +158,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
     },
   });
   rematchViewing.ensureLocalSeries();
-  /** @type {{state: () => ExtractedState, startBot: () => void, rematch: () => void} | undefined} */
+  /** @type {{state: () => ExtractedState, startBot: () => void, rematch: () => boolean} | undefined} */
   let api;
   const remoteMoveSync = createRemoteMoveSyncController({
     getGame: () => api?.state().game ?? initial.game,
@@ -591,7 +591,7 @@ test("a rematch while reconnecting returns without publishing controls or starti
   const before = h.controlsStore.getSnapshot();
   const state = h.state();
   h.controlsStore.batchUpdates(() => {
-    assert.equal(h.rematch(), undefined);
+    assert.equal(h.rematch(), false);
     assert.equal(h.controlsStore.getSnapshot(), before);
     assert.deepEqual(h.observedSnapshots, []);
   });

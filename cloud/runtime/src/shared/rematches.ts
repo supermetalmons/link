@@ -149,21 +149,17 @@ const getLatestRematchIndex = (
 
 const getApprovedRematchIndices = (
   inviteData: RematchInviteData | null | undefined,
-) => {
+): number[] => {
   const hostIndices = parseRematchIndices(
     inviteData ? inviteData.hostRematches : null,
   );
   const guestIndices = parseRematchIndices(
     inviteData ? inviteData.guestRematches : null,
   );
-  const approved = [];
-  for (
-    let index = 0;
-    index < Math.min(hostIndices.length, guestIndices.length);
-    index++
-  ) {
-    if (hostIndices[index] !== guestIndices[index]) break;
-    approved.push(hostIndices[index]);
+  const approved: number[] = [];
+  for (const index of hostIndices) {
+    if (guestIndices[approved.length] !== index) break;
+    approved.push(index);
   }
   return approved;
 };
@@ -171,6 +167,25 @@ const getApprovedRematchIndices = (
 const getLatestApprovedRematchIndex = (
   inviteData: RematchInviteData | null | undefined,
 ): number => getApprovedRematchIndices(inviteData).at(-1) || 0;
+
+const getNextRematchProposalIndex = (
+  inviteData: RematchInviteData,
+  role: "guest" | "host",
+): number | null => {
+  if (rematchSeriesEnded(inviteData)) return null;
+  const approved = getApprovedRematchIndices(inviteData);
+  const host = inviteData.hostRematches.indices;
+  const guest = inviteData.guestRematches.indices;
+  const own = role === "host" ? host : guest;
+  const other = role === "host" ? guest : host;
+  if (own.length !== approved.length) return null;
+  const next = (approved.at(-1) ?? 0) + 1;
+  if (!Number.isSafeInteger(next)) return null;
+  if (other.length === approved.length) return next;
+  return other.length === approved.length + 1 && other.at(-1) === next
+    ? next
+    : null;
+};
 
 const selectInviteMatch = (
   inviteId: string,
@@ -215,7 +230,9 @@ export {
   parseInviteMatchIndex,
   getHintMatchIndex,
   getLatestRematchIndex,
+  getApprovedRematchIndices,
   getLatestApprovedRematchIndex,
+  getNextRematchProposalIndex,
   selectInviteMatch,
   deriveLatestMatchId,
 };

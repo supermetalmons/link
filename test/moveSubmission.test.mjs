@@ -15,7 +15,10 @@ import {
   rematchEndDeliveryStorageKey,
   REMATCH_END_STORAGE_PREFIX,
 } from "../src/connection/rematchEndDelivery.ts";
-import { rematchSeriesEnded } from "@mons/shared/rematches";
+import {
+  getNextRematchProposalIndex,
+  rematchSeriesEnded,
+} from "@mons/shared/rematches";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
 
 registerTypeScriptTestHooks();
@@ -115,7 +118,7 @@ const scope = {
  * @typedef {"surrender" | "timer" | "claim" | "rating" | "wager" | "end" | "rematch"} TerminalKind
  * @typedef {import("@mons/shared/game-sessions").SurrenderMatchResponse & import("@mons/shared/game-sessions").EndRematchResponse & import("@mons/shared/timers").StartMatchTimerResponse & {mining: null}} TerminalReceipt
  * @typedef {{request: MoveRequest; bearer: string; options: {signal: AbortSignal; timeoutMs: number}; pending: PromiseWithResolvers<MoveResponse>}} MoveCall
- * @typedef {{moveDeliveryScope: SourceConnection["moveDeliveryScope"]; isCurrentMoveBoard: SourceConnection["isCurrentMoveBoard"]; recoverMoveBoard: SourceConnection["recoverMoveBoard"]; getMoveDelivery: SourceConnection["getMoveDelivery"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; sendMove: SourceConnection["sendMove"]; createSessionGuard: SourceConnection["createSessionGuard"]; createMatchContextGuard: SourceConnection["createMatchContextGuard"]; isSessionEpochActive: SourceConnection["isSessionEpochActive"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; requireWritableContext: SourceConnection["requireWritableContext"]; surrender: SourceConnection["surrender"]; startTimer: SourceConnection["startTimer"]; claimVictoryByTimer: SourceConnection["claimVictoryByTimer"]; updateRatings: SourceConnection["updateRatings"]; resolveWagerOutcome: SourceConnection["resolveWagerOutcome"]; getRematchEndDelivery: SourceConnection["getRematchEndDelivery"]; isRematchEndPending: SourceConnection["isRematchEndPending"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; submitRematchEnd: SourceConnection["submitRematchEnd"]; sendEndMatchIndicator: SourceConnection["sendEndMatchIndicator"]; sendRematchProposal: SourceConnection["sendRematchProposal"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; ensureAuthenticated: SourceConnection["ensureAuthenticated"]; getOpponentId: SourceConnection["getOpponentId"]; getCurrentInviteEventId: SourceConnection["getCurrentInviteEventId"]; notifyNavigationGamesChanged: SourceConnection["notifyNavigationGamesChanged"]; logContextEvent: SourceConnection["logContextEvent"]; reconnectAfterMatchUpdateFailure: SourceConnection["reconnectAfterMatchUpdateFailure"]; rematchSeriesEndIsIndicated: SourceConnection["rematchSeriesEndIsIndicated"]; getRematchIndexAvailableForNewProposal: SourceConnection["getRematchIndexAvailableForNewProposal"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; sessionEpoch: SourceConnection["sessionEpoch"]; activeContext: SourceConnection["activeContext"]; moveDeliveries: SourceConnection["moveDeliveries"]; rematchEndDeliveries: SourceConnection["rematchEndDeliveries"]; confirmedSurrenders: SourceConnection["confirmedSurrenders"]; pendingSurrenders: SourceConnection["pendingSurrenders"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; reconcilingMoveKeys: SourceConnection["reconcilingMoveKeys"]; moveRecoveryTimers: SourceConnection["moveRecoveryTimers"]; moveReconnectCooldownMs: SourceConnection["moveReconnectCooldownMs"]; moveReconnectLastAttemptAt: SourceConnection["moveReconnectLastAttemptAt"]; moveReconnectInFlight: SourceConnection["moveReconnectInFlight"]; wagerClient: SourceConnection["wagerClient"]; auth: {currentUser: SessionUser | null; getTokenRemainingMs(token: string): number}; myMatch: LocalMatchProbe; latestInvite: {hostId: string; guestId: string}}} FixtureConnection
+ * @typedef {{moveDeliveryScope: SourceConnection["moveDeliveryScope"]; isCurrentMoveBoard: SourceConnection["isCurrentMoveBoard"]; recoverMoveBoard: SourceConnection["recoverMoveBoard"]; getMoveDelivery: SourceConnection["getMoveDelivery"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; sendMove: SourceConnection["sendMove"]; createSessionGuard: SourceConnection["createSessionGuard"]; createMatchContextGuard: SourceConnection["createMatchContextGuard"]; isSessionEpochActive: SourceConnection["isSessionEpochActive"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; requireWritableContext: SourceConnection["requireWritableContext"]; surrender: SourceConnection["surrender"]; startTimer: SourceConnection["startTimer"]; claimVictoryByTimer: SourceConnection["claimVictoryByTimer"]; updateRatings: SourceConnection["updateRatings"]; resolveWagerOutcome: SourceConnection["resolveWagerOutcome"]; getRematchEndDelivery: SourceConnection["getRematchEndDelivery"]; isRematchEndPending: SourceConnection["isRematchEndPending"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; submitRematchEnd: SourceConnection["submitRematchEnd"]; sendEndMatchIndicator: SourceConnection["sendEndMatchIndicator"]; sendRematchProposal: SourceConnection["sendRematchProposal"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; ensureAuthenticated: SourceConnection["ensureAuthenticated"]; getOpponentId: SourceConnection["getOpponentId"]; getCurrentInviteEventId: SourceConnection["getCurrentInviteEventId"]; notifyNavigationGamesChanged: SourceConnection["notifyNavigationGamesChanged"]; logContextEvent: SourceConnection["logContextEvent"]; reconnectAfterMatchUpdateFailure: SourceConnection["reconnectAfterMatchUpdateFailure"]; rematchSeriesEndIsIndicated: SourceConnection["rematchSeriesEndIsIndicated"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; sessionEpoch: SourceConnection["sessionEpoch"]; activeContext: SourceConnection["activeContext"]; moveDeliveries: SourceConnection["moveDeliveries"]; rematchEndDeliveries: SourceConnection["rematchEndDeliveries"]; confirmedSurrenders: SourceConnection["confirmedSurrenders"]; pendingSurrenders: SourceConnection["pendingSurrenders"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; reconcilingMoveKeys: SourceConnection["reconcilingMoveKeys"]; moveRecoveryTimers: SourceConnection["moveRecoveryTimers"]; moveReconnectCooldownMs: SourceConnection["moveReconnectCooldownMs"]; moveReconnectLastAttemptAt: SourceConnection["moveReconnectLastAttemptAt"]; moveReconnectInFlight: SourceConnection["moveReconnectInFlight"]; wagerClient: SourceConnection["wagerClient"]; auth: {currentUser: SessionUser | null; getTokenRemainingMs(token: string): number}; myMatch: LocalMatchProbe; latestInvite: import("@mons/shared/rematches").RematchInviteData & {hostId: string; guestId: string}}} FixtureConnection
  */
 /** @param {string} uid @param {SessionUser["getIdToken"]} [getIdToken] @returns {SessionUser} */
 const user = (uid, getIdToken = async () => "login-token") => ({
@@ -208,6 +211,7 @@ function harness({ token, records = new Map(), onTerminal, onReconnect } = {}) {
     RematchEndDelivery,
     rematchEndDeliveryStorageKey,
     REMATCH_END_STORAGE_PREFIX,
+    getNextRematchProposalIndex,
     rematchSeriesEnded,
     GameplayApiError,
     window: { sessionStorage: localStorage },
@@ -298,7 +302,12 @@ function harness({ token, records = new Map(), onTerminal, onReconnect } = {}) {
         createdAtMs: 0,
       },
       myMatch: { ...initialMatch },
-      latestInvite: { hostId: scope.playerId, guestId: "opponent" },
+      latestInvite: {
+        hostId: scope.playerId,
+        guestId: "opponent",
+        hostRematches: { state: "open", indices: [] },
+        guestRematches: { state: "open", indices: [] },
+      },
       moveDeliveries: new Map(),
       rematchEndDeliveries: new Map(),
       confirmedSurrenders: new Set(),
@@ -327,7 +336,6 @@ function harness({ token, records = new Map(), onTerminal, onReconnect } = {}) {
         onReconnect?.(inviteId, guard);
       },
       rematchSeriesEndIsIndicated: () => false,
-      getRematchIndexAvailableForNewProposal: () => "1",
       getCachedHistoricalMatchPair: () => null,
     }),
   );
