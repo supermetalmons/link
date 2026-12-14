@@ -10,6 +10,7 @@ import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import ts from "typescript";
 import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 import { MatchPresentationState } from "../src/connection/matchPresentationState.ts";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
@@ -1282,11 +1283,11 @@ test("resign confirmation retains immediate UI handling only when submission was
         )
       );
     click();
-    assert.deepEqual(resignations, writable ? [[false, ""]] : []);
+    assert.deepEqual(resignations, writable ? [[false, "self"]] : []);
     if (writable) {
       h.pendingSurrender.resolve(surrenderReceipt());
       await flush();
-      assert.deepEqual(resignations, [[false, ""]]);
+      assert.deepEqual(resignations, [[false, "self"]]);
     }
   }
 });
@@ -1542,16 +1543,20 @@ test("actual presentation callback is appearance-only and respects hydration, ac
     ) => rendered.push(args),
   };
   const controllerSource = sourceFile("../src/game/gameController.ts");
+  const session = createTestSession();
+  const rematchViewing = createRematchViewingHarness();
   const controller =
-    /** @type {{notify: GameControllerContract["didReceiveMatchPresentationUpdate"]; refresh(): void; history(matchId: string): void; live(): void}} */ (
+    /** @type {{notify: GameControllerContract["didReceiveMatchPresentationUpdate"]; refresh(): void}} */ (
       compile(
-        `
-    let isOnlineGame = true;
-    let boardViewMode = "activeLive";
-    ${functions(controllerSource, ["getDisplayedMatchPresentation", "refreshDisplayedMatchPresentation", "didReceiveMatchPresentationUpdate"])}
-  `,
+        functions(controllerSource, [
+          "getDisplayedMatchPresentation",
+          "refreshDisplayedMatchPresentation",
+          "didReceiveMatchPresentationUpdate",
+        ]),
         {
-          rematchViewing: createRematchViewingHarness(),
+          session,
+          rematchViewing,
+          isOnlineGame: true,
           Board: board,
           connection: {
             getActiveMatchId: () => "invite1",
@@ -1563,7 +1568,7 @@ test("actual presentation callback is appearance-only and respects hydration, ac
           didReceiveMatchUpdate: () =>
             assert.fail("appearance replayed gameplay"),
         },
-        "({ notify: didReceiveMatchPresentationUpdate, refresh: refreshDisplayedMatchPresentation, history: (matchId) => { boardViewMode = 'historicalView'; rematchViewing.commitSelection(rematchViewing.beginSelection(() => true), { matchId, pair: { hostPlayerId: 'actor', hostMatch: { emojiId: 5, aura: 'none' } }, game: {} }); }, live: () => { boardViewMode = 'activeLive'; rematchViewing.clearSelection(); } })",
+        "({ notify: didReceiveMatchPresentationUpdate, refresh: refreshDisplayedMatchPresentation })",
       )
     );
   controller.notify("invite1", "actor");
@@ -1573,14 +1578,29 @@ test("actual presentation callback is appearance-only and respects hydration, ac
   assert.deepEqual(rendered.pop(), [8, "none", false]);
   controller.notify("invite1", "login-alias");
   assert.deepEqual(rendered, []);
-  controller.history("invite");
+  session.boardViewMode = "historicalView";
+  rematchViewing.commitSelection(
+    rematchViewing.beginSelection(() => true),
+    {
+      matchId: "invite",
+      pair: {
+        matchId: "invite",
+        hostPlayerId: "actor",
+        hostMatch: canonicalMatch({ emojiId: 5, aura: "none" }),
+        guestPlayerId: null,
+        guestMatch: null,
+      },
+      game: new Game(),
+    },
+  );
   controller.notify("invite1", "actor");
   assert.deepEqual(rendered, []);
   controller.refresh();
   assert.deepEqual(rendered.pop(), [5, "none", false]);
   controller.notify("invite", "actor");
   assert.deepEqual(rendered, []);
-  controller.live();
+  session.boardViewMode = "activeLive";
+  rematchViewing.clearSelection();
   controller.refresh();
   assert.deepEqual(rendered.pop(), [8, "none", false]);
 });
@@ -1621,25 +1641,32 @@ function historyAppearanceHarness({
       order.push("waiting-animation"),
   };
   const controllerSource = sourceFile("../src/game/gameController.ts");
+  const session = createTestSession();
+  session.didConnect = true;
+  session.isGameOver = true;
+  session.boardViewMode = "historicalView";
+  session.flashbackMode = true;
   const controller =
     /** @type {{get(uid: string): Pick<Presentation, "emojiId" | "aura"> | null; refresh(): void; restore(): void; rematch(): boolean}} */ (
       compile(
-        `
-    let isOnlineGame = ${online};
-    let isGameWithBot = ${bot};
-    let isWatchOnly = false;
-    let isWaitingForRematchResponse = false;
-    let isReconnect = false;
-    let didConnect = true;
-    let puzzleMode = false;
-    let isGameOver = true;
-    let boardViewMode = "historicalView";
-    let boardViewDebugLogsEnabled = false;
-    let flashbackMode = true;
-    let currentInputs = [];
-    ${functions(controllerSource, ["publishGameControlsContext", "getDisplayedMatchPresentation", "refreshDisplayedMatchPresentation", "enterWaitingLiveView", "restoreLiveBoardView", "prepareLiveBoardView", "clearBoardViewInputs", "didConfirmRematchProposal"])}
-  `,
+        functions(controllerSource, [
+          "publishGameControlsContext",
+          "getDisplayedMatchPresentation",
+          "refreshDisplayedMatchPresentation",
+          "enterWaitingLiveView",
+          "restoreLiveBoardView",
+          "prepareLiveBoardView",
+          "clearBoardViewInputs",
+          "didConfirmRematchProposal",
+        ]),
         {
+          session,
+          isOnlineGame: online,
+          isGameWithBot: bot,
+          isWatchOnly: false,
+          isWaitingForRematchResponse: false,
+          puzzleMode: false,
+          boardViewDebugLogsEnabled: false,
           batchGameControlsUpdates,
           getCurrentSessionId: () => 1,
           isGameConnectionBound: () => false,
@@ -1666,7 +1693,6 @@ function historyAppearanceHarness({
             activeMatchId: null,
             isOnlineGame: online,
           }).controller,
-          selectedProblem: null,
           Board: board,
           connection: {
             getActiveMatchId: () => (active ? "current-match" : null),

@@ -3,6 +3,7 @@ import { connection } from "../../connection/connection";
 import type { NavigationGameItem } from "../../connection/connectionModels";
 import {
   didClickAutomatchButton,
+  didClickCancelAutomatchButton,
   dismissPendingAutomatchTransition,
 } from "../../game/gameController";
 import {
@@ -10,7 +11,6 @@ import {
   incrementLifecycleCounter,
 } from "../../lifecycle/lifecycleDiagnostics";
 import { getCurrentRouteState } from "../../navigation/routeState";
-import { transitionToHome } from "../../session/AppSessionManager";
 import { soundPlayer } from "../../utils/SoundPlayer";
 import {
   automatchControlsReducer,
@@ -45,6 +45,7 @@ export const useAutomatchControls = ({
     undefined,
     createAutomatchControlsState,
   );
+  const previousProfileId = useRef(profileId);
   const revealPlanRef = useRef<CancelRevealPlan | null>(null);
   const pendingIntentRef = useRef<PendingCancelIntent | null>(null);
   const revealTimeoutRef = useRef<number | null>(null);
@@ -133,10 +134,19 @@ export const useAutomatchControls = ({
   ]);
 
   useEffect(() => {
-    dispatch({ type: "finishCancellation" });
+    if (previousProfileId.current && previousProfileId.current !== profileId) {
+      dispatch({ type: "finishCancellation" });
+    }
+    previousProfileId.current = profileId;
   }, [profileId]);
 
-  useEffect(() => reset, [reset]);
+  useEffect(
+    () => () => {
+      reset();
+      dismissPendingAutomatchTransition();
+    },
+    [reset],
+  );
 
   const setWaiting = useCallback(
     (waiting: boolean) => {
@@ -183,30 +193,16 @@ export const useAutomatchControls = ({
       if (!options?.skipSoundInit) {
         soundPlayer.initializeOnUserInteraction(false);
       }
-      didClickAutomatchButton((response) => {
-        if (!isAutomatchRequestCurrent()) {
-          return;
-        }
-        const inviteId = response.ok ? response.inviteId : "";
-        const mode = response.ok ? response.mode : "";
-        if (mode === "pending" && inviteId) {
-          pendingIntentRef.current = {
-            inviteId,
-            expiresAt: Date.now() + NAVIGATION_PENDING_CANCEL_INTENT_TTL_MS,
-            plan: { mode: "delayed", deadline },
-          };
+      void didClickAutomatchButton((inviteId) => {
+        pendingIntentRef.current = {
+          inviteId,
+          expiresAt: Date.now() + NAVIGATION_PENDING_CANCEL_INTENT_TTL_MS,
+          plan: { mode: "delayed", deadline },
+        };
+        if (isAutomatchRequestCurrent()) {
           const item =
             connection.createOptimisticPendingAutomatchItem(inviteId);
-          if (item) {
-            setOptimisticPendingAutomatch(item);
-          }
-        } else if (mode === "matched") {
-          pendingIntentRef.current = null;
-          setOptimisticPendingAutomatch(null);
-        } else {
-          pendingIntentRef.current = null;
-          setOptimisticPendingAutomatch(null);
-          dismissPendingAutomatchTransition();
+          if (item) setOptimisticPendingAutomatch(item);
         }
       });
       dispatch({ type: "beginRequest" });
@@ -214,33 +210,15 @@ export const useAutomatchControls = ({
     [createProfileRequestGuard, reset, setOptimisticPendingAutomatch],
   );
 
-  const cancelAutomatch = useCallback(async () => {
+  const cancelAutomatch = useCallback(() => {
     if (state.cancelDisabled) return;
-    const isCancelRequestCurrent = createProfileRequestGuard();
     dispatch({ type: "requestCancellation" });
-    try {
-      const result = await connection.cancelAutomatch();
-      if (!isCancelRequestCurrent()) {
-        return;
-      }
-      if (result && result.ok) {
-        setOptimisticPendingAutomatch(null);
-        dismissPendingAutomatchTransition();
-        await transitionToHome({ forceMatchScopeReset: true });
-      } else {
-        dispatch({ type: "finishCancellation" });
-      }
-    } catch (_) {
-      if (!isCancelRequestCurrent()) {
-        return;
-      }
-      dispatch({ type: "finishCancellation" });
-    }
-  }, [
-    state.cancelDisabled,
-    createProfileRequestGuard,
-    setOptimisticPendingAutomatch,
-  ]);
+    const profileCurrent = createProfileRequestGuard();
+    void didClickCancelAutomatchButton(
+      () => !profileId || profileCurrent(),
+      () => dispatch({ type: "finishCancellation" }),
+    );
+  }, [state.cancelDisabled, profileId, createProfileRequestGuard]);
 
   const selectNavigationGame = useCallback(
     (inviteId: string, isPending: boolean) => {

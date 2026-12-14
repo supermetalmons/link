@@ -60,8 +60,14 @@ export const getWagerState = () => currentState;
 export const hasConfirmedWagerSnapshot = () => hasConfirmedSnapshot;
 
 export const subscribeToWagerState = (listener: WagerStateListener) => {
+  const alreadySubscribed = listeners.has(listener);
   listeners.add(listener);
-  listener(currentState);
+  try {
+    listener(currentState);
+  } catch (error) {
+    if (!alreadySubscribed) listeners.delete(listener);
+    throw error;
+  }
   return () => {
     listeners.delete(listener);
   };

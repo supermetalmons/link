@@ -2,7 +2,10 @@ import type { RatingUpdateResponse } from "@mons/shared/ratings";
 import type { WagerOutcomeResolveResponse } from "@mons/shared/wagers";
 import type { Aura } from "@mons/shared/appearance";
 import type { PlayerColor } from "@mons/shared/ids";
-import type { StartAutomatchResponse } from "@mons/shared/navigation";
+import type {
+  StartAutomatchResponse,
+  CancelAutomatchResponse,
+} from "@mons/shared/navigation";
 import type { StartMatchTimerResponse } from "@mons/shared/timers";
 import type { MatchPresentation } from "@mons/shared/match-presentation";
 import type {
@@ -11,8 +14,6 @@ import type {
   RematchSeriesDescriptor,
 } from "../connection/connectionModels";
 import type { RouteState } from "../navigation/routeState";
-
-export type AutomatchResponse = StartAutomatchResponse;
 
 type TimerStartResponse = StartMatchTimerResponse | { ok: false };
 
@@ -55,7 +56,8 @@ export interface GameConnectionPort {
   ): PlayerColor | null;
   seeIfFreshlySignedInProfileIsOneOfThePlayers(): Promise<void>;
   connectToAutomatch(inviteId: string): void;
-  automatch(): Promise<AutomatchResponse>;
+  automatch(): Promise<StartAutomatchResponse>;
+  cancelAutomatch(): Promise<CancelAutomatchResponse>;
   claimVictoryByTimer(): Promise<TimerClaimResponse>;
   startTimer(): Promise<TimerStartResponse>;
   getProfileByLoginId(loginId: string): Promise<PlayerProfile>;
@@ -194,6 +196,10 @@ export const gameConnection: GameConnectionPort = {
   get automatch() {
     const connection = requireGameConnection();
     return connection.automatch.bind(connection);
+  },
+  get cancelAutomatch() {
+    const connection = requireGameConnection();
+    return connection.cancelAutomatch.bind(connection);
   },
   get claimVictoryByTimer() {
     const connection = requireGameConnection();

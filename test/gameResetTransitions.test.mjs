@@ -1,10 +1,12 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import { Game, Color } from "mons-rules";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import ts from "typescript";
+import { resolveResignation } from "../src/game/resignation.ts";
 
 registerTypeScriptTestHooks();
 
@@ -33,6 +35,9 @@ const names = [
   "didUpdateRematchSeriesMetadata",
   "didReceiveRematchesSeriesEndIndicator",
   "didRecoverMyMatch",
+  "didClickConfirmResignButton",
+  "handleResignStatus",
+  "renderResignation",
   "didReceiveMatchUpdate",
   "didReceiveMatchUpdates",
   "didFailToLoadGame",
@@ -56,8 +61,10 @@ const declarations = names.map((name) => {
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
  * @typedef {ControlsSnapshot["presentation"]} Presentation
  * @typedef {Game & {id: string}} FixtureGame
- * @typedef {{isOnlineGame: boolean; isWatchOnly: boolean; isGameWithBot: boolean; isWaitingForRematchResponse: boolean; pendingRematchNavigationToLiveBoard: boolean; puzzleMode: boolean; selectedProblem: Problem | null; didStartLocalGame: boolean; isGameOver: boolean; isReconnect: boolean; didConnect: boolean; isWaitingForInviteToGetAccepted: boolean; boardViewMode: ControlsSnapshot["context"]["boardViewMode"]; flashbackMode: boolean; currentInputs: string[]; resignedColor: Color | undefined; winnerByTimerColor: Color | undefined; playerSideColor: Color; lastReactionTime: number; game: FixtureGame; watchOnlyListeners: Set<(value: boolean) => void>}} ResetState
- * @typedef {Pick<typeof import("../src/game/gameController.ts"), "didSelectPuzzle" | "playSameCompletedPuzzleAgain" | "didJustCreateRematchProposalSuccessfully" | "didDiscoverExistingRematchProposalWaitingForResponse" | "failedToCreateRematchProposal" | "didUpdateRematchSeriesMetadata" | "didReceiveRematchesSeriesEndIndicator" | "didRecoverMyMatch" | "didReceiveMatchUpdate" | "didReceiveMatchUpdates" | "didFailToLoadGame"> & {resetToTheStartOfThePuzzle(): void; publishGameControlsContext(): void; setWatchOnlyState(value: boolean): void; resetMatchConnectionFlags(waiting: boolean): void; tryRestoreLiveViewAfterRematchAcceptance(): void; state(): ResetState; setState(values: Partial<ResetState>): void; onReady?: () => void}} ResetApi
+ * @typedef {typeof import("../src/game/gameController.ts")} Controller
+ * @typedef {Pick<Controller, "isOnlineGame" | "isWatchOnly" | "isGameWithBot" | "isWaitingForRematchResponse" | "puzzleMode"> & {playerSideColor: Color; game: FixtureGame}} ControllerState
+ * @typedef {ControllerState & Pick<ReturnType<typeof createTestSession>, "pendingRematchNavigationToLiveBoard" | "selectedProblem" | "isGameOver" | "isReconnect" | "didConnect" | "isWaitingForInviteToGetAccepted" | "boardViewMode" | "flashbackMode" | "currentInputs" | "resignedColor" | "winnerByTimerColor" | "wagerOutcomeAnimationAllowed">} ResetState
+ * @typedef {Pick<Controller, "didSelectPuzzle" | "playSameCompletedPuzzleAgain" | "didJustCreateRematchProposalSuccessfully" | "didDiscoverExistingRematchProposalWaitingForResponse" | "failedToCreateRematchProposal" | "didUpdateRematchSeriesMetadata" | "didReceiveRematchesSeriesEndIndicator" | "didRecoverMyMatch" | "didClickConfirmResignButton" | "didReceiveMatchUpdate" | "didReceiveMatchUpdates" | "didFailToLoadGame"> & {resetToTheStartOfThePuzzle(): void; publishGameControlsContext(): void; state(): ResetState; installGame(value: FixtureGame): void; markOnline(): void; onReady?: () => void}} ResetApi
  */
 /** @type {Problem} */
 const problem = {
@@ -84,31 +91,28 @@ const match = (fen = "recovered", color = "white") =>
 
 /** @param {Partial<ResetState>} [overrides] @param {{presentation?: Partial<Presentation>; hydration?: boolean}} [options] */
 function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
-  /** @type {ResetState} */
-  const initial = {
-    isOnlineGame: true,
-    isWatchOnly: false,
-    isGameWithBot: false,
-    isWaitingForRematchResponse: false,
-    pendingRematchNavigationToLiveBoard: false,
-    puzzleMode: false,
-    selectedProblem: null,
-    didStartLocalGame: false,
+  const {
+    isOnlineGame = true,
+    isWatchOnly = false,
+    isGameWithBot = false,
+    isWaitingForRematchResponse = false,
+    puzzleMode = false,
+    playerSideColor = Color.White,
+    game = makeGame("old"),
+    ...sessionOverrides
+  } = overrides;
+  const session = createTestSession();
+  Object.assign(session, {
     isGameOver: true,
     isReconnect: true,
     didConnect: true,
     isWaitingForInviteToGetAccepted: true,
-    boardViewMode: "activeLive",
-    flashbackMode: false,
-    currentInputs: ["selected"],
+    currentInputs: [{ i: 0, j: 0, equals: () => false }],
     resignedColor: Color.White,
     winnerByTimerColor: Color.Black,
-    playerSideColor: Color.White,
     lastReactionTime: 123,
-    game: makeGame("old"),
-    watchOnlyListeners: new Set(),
-    ...overrides,
-  };
+    ...sessionOverrides,
+  });
   const store = createGameControlsStore({
     duration: 60,
     progress: 0,
@@ -116,7 +120,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
   });
   store.updatePresentation({
     endMatchVisible: true,
-    watchOnlyVisible: initial.isWatchOnly,
+    watchOnlyVisible: isWatchOnly,
     replayPuzzleVisible: true,
     ...presentation,
   });
@@ -130,7 +134,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
   let api;
   let epoch = 0;
   let historicalSelection =
-    initial.boardViewMode === "historicalView" ? { matchId: "previous" } : null;
+    session.boardViewMode === "historicalView" ? { matchId: "previous" } : null;
   const record = (
     /** @type {string} */ name,
     /** @type {unknown[]} */ ...args
@@ -153,7 +157,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     record(key, value);
   };
   const setGame = (/** @type {FixtureGame} */ next) => {
-    api.setState({ game: next });
+    api.installGame(next);
     record("install-game", next.id);
   };
   const readGame = (/** @type {string} */ fen) => {
@@ -164,7 +168,8 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     /** @type {ResetState["boardViewMode"]} */ mode,
     /** @type {string} */ name,
   ) => {
-    api.setState({ boardViewMode: mode, flashbackMode: false });
+    session.boardViewMode = mode;
+    session.flashbackMode = false;
     historicalSelection = null;
     api.publishGameControlsContext();
     store.updatePresentation({
@@ -173,7 +178,6 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     });
     record(name);
   };
-  initial.watchOnlyListeners.add(effect("watch-only-listener"));
   const connection = {
     getActiveMatchId: () => "live",
     rematchSeriesEndIsIndicated: () => false,
@@ -181,7 +185,15 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     tryNavigateWatchOnlyToLatestApprovedMatch: () => true,
   };
   const dependencies = {
-    initial,
+    session,
+    isOnlineGame,
+    isWatchOnly,
+    isGameWithBot,
+    isWaitingForRematchResponse,
+    puzzleMode,
+    playerSideColor,
+    game,
+    watchOnlyListeners: new Set([effect("watch-only-listener")]),
     batchGameControlsUpdates: store.batchUpdates,
     updateGameControlsContext: store.updateContext,
     getCurrentSessionId: () => 9,
@@ -189,7 +201,12 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     connection,
     MonsRules: { Color: { White: "white", Black: "black" } },
     PrimaryActionType: { None: "none", Rematch: "rematch" },
-    Sound: { Undo: "undo", DidConnect: "connected" },
+    Sound: {
+      Undo: "undo",
+      DidConnect: "connected",
+      Victory: "victory",
+      Defeat: "defeat",
+    },
     Board: Object.fromEntries(
       [
         "removeHighlights",
@@ -197,6 +214,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
         "setBoardFlipped",
         "stopMonsBoardAsDisplayAnimations",
         "hideTimerCountdownDigits",
+        "updateScore",
         "updateEmojiAndAuraIfNeeded",
         "setupPlayerId",
       ].map((name) => [name, effect(name)]),
@@ -262,8 +280,8 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     }),
     applyGameSeedToCurrentGame: (/** @type {{gameVariant: string}} */ seed) =>
       setGame(makeGame(seed.gameVariant)),
-    resetBotScoreReactionState: effect("reset-bot-reactions"),
     remoteMoveSync: {
+      hasInitializedBothSides: () => hydration,
       resetProgress: effect("reset-progress"),
       setProcessedCount: effect("processed-count"),
       remember: (/** @type {unknown[]} */ ...args) => {
@@ -280,6 +298,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       setScore: effect("archive-score"),
     },
     matchTimers: {
+      clearCooldown: effect("clear-cooldown"),
       reset: effect("reset-timer"),
       update: effect("update-timer"),
     },
@@ -301,15 +320,20 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     markMainGameError: effect("mark-error"),
     ensureBoardViewInvariants: effect("check-view"),
     shouldPreserveHistoricalViewForCurrentInvite: () =>
-      api.state().boardViewMode === "historicalView" &&
+      session.boardViewMode === "historicalView" &&
       historicalSelection !== null,
     resetWagerStateForMatch: effect("reset-wager"),
     verifyMovesIfNeeded: effect("verify-moves"),
     applyWagerState: effect("apply-wager"),
     markKnownWagerInitialStateReceived: effect("initial-wager"),
     preloadRematchScoresAfterGameLoaded: effect("preload-scores"),
-    handleResignStatus: effect("resign"),
-    handleResignStatusWithoutRender: effect("resign-without-render"),
+    resolveResignation,
+    canHandleLiveBoardInput: () => true,
+    syncInviteBotIntoLocalGameButton: effect("sync-invite-bot"),
+    updateRatings: effect("ratings"),
+    updateBoardMoveStatuses: effect("move-statuses"),
+    showRematchInterface: effect("rematch"),
+    syncWagerOutcome: effect("wager-outcome"),
     getSessionGuard: () => {
       const expected = epoch;
       return () => expected === epoch;
@@ -318,7 +342,6 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       hydration
         ? { kind: "provisional", gameModel: makeGame(value.fen) }
         : null,
-    resetOnlineReconnectRequestState: effect("reset-reconnect"),
     didConnectTo: (
       /** @type {Match} */ _match,
       /** @type {string} */ _playerId,
@@ -326,7 +349,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       /** @type {{kind: "provisional"; gameModel: FixtureGame}} */ prepared,
     ) => {
       setGame(prepared.gameModel);
-      api.setState({ isOnlineGame: true });
+      api.markOnline();
       api.publishGameControlsContext();
       record("hydrate");
     },
@@ -336,16 +359,14 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       api.onReady?.();
     },
   };
-  const keys = Object.keys(initial);
   const { outputText } = ts.transpileModule(
-    `${keys.map((key) => `let ${key} = initial.${key};`).join("\n")}
-     ${declarations.join("\n")}
+    `${declarations.join("\n")}
      return {
        ${names.join(",")},
-       state: () => ({ ${keys.join(",")} }),
-       setState: (values) => {
-         ${keys.map((key) => `if (Object.hasOwn(values, "${key}")) ${key} = values.${key};`).join("\n")}
-       }
+       state: () => ({ ...session, isOnlineGame, isWatchOnly, isGameWithBot,
+         isWaitingForRematchResponse, puzzleMode, playerSideColor, game }),
+       installGame: (next) => { game = next; },
+       markOnline: () => { isOnlineGame = true; },
      };`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
   );
@@ -687,6 +708,76 @@ test("own-match recovery preserves historical selection and synchronously publis
       "preload-scores",
     ],
   );
+});
+
+test("recovered resignations update the live result without replaying feedback or rendering over history", () => {
+  for (const historical of [false, true]) {
+    for (const hydration of [false, true]) {
+      const h = harness(
+        {
+          boardViewMode: historical ? "historicalView" : "activeLive",
+          isGameOver: false,
+          winnerByTimerColor: undefined,
+          wagerOutcomeAnimationAllowed: true,
+        },
+        { hydration },
+      );
+      h.didRecoverMyMatch(
+        { ...match("recovered", "black"), status: "surrendered" },
+        "live",
+      );
+      assert.equal(h.state().resignedColor, Color.Black);
+      assert.equal(h.state().wagerOutcomeAnimationAllowed, false);
+      assert.equal(h.store.getSnapshot().context.isGameOver, true);
+      const actions = h.events.map(({ name }) => name);
+      assert.ok(actions.includes("clear-cooldown"));
+      assert.ok(!actions.includes("sounds"));
+      assert.ok(!actions.includes("ratings"));
+      assert.equal(actions.includes("updateScore"), !historical && hydration);
+      assert.equal(actions.includes("move-statuses"), !historical);
+      assert.equal(actions.includes("rematch"), !historical);
+      assert.equal(actions.includes("wager-outcome"), !historical);
+    }
+  }
+});
+
+test("local resignation uses the active side for pass-and-play and the player side against a bot", () => {
+  for (const isGameWithBot of [false, true]) {
+    const h = harness({
+      isOnlineGame: false,
+      isGameWithBot,
+      isGameOver: false,
+      playerSideColor: Color.Black,
+      winnerByTimerColor: undefined,
+    });
+    h.didClickConfirmResignButton();
+    assert.equal(
+      h.state().resignedColor,
+      isGameWithBot ? Color.Black : Color.White,
+    );
+    assert.equal(h.state().wagerOutcomeAnimationAllowed, true);
+    assert.deepEqual(
+      h.events.slice(0, 4).map(({ name, args }) => [name, ...args]),
+      [
+        ["clear-cooldown"],
+        ["sync-invite-bot"],
+        ["sounds", [isGameWithBot ? "defeat" : "victory"]],
+        ["ratings", !isGameWithBot],
+      ],
+    );
+    const count = h.events.length;
+    h.didClickConfirmResignButton();
+    assert.equal(h.events.length, count);
+  }
+});
+
+test("a recovered surrender cannot replace a timer victory", () => {
+  const h = harness({ isGameOver: false, winnerByTimerColor: Color.Black });
+  h.didRecoverMyMatch({ ...match(), status: "surrendered" }, "live");
+  assert.equal(h.state().isGameOver, true);
+  assert.equal(h.state().winnerByTimerColor, Color.Black);
+  assert.equal(h.state().resignedColor, undefined);
+  assert.ok(!h.events.some(({ name }) => name === "updateScore"));
 });
 
 test("stale recovery is a no-op and invalid recovery retains the role change completed before parsing", () => {

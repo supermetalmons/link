@@ -1,4 +1,5 @@
 import { browserServerOrigin } from "./browserViteServer.mjs";
+import { canonicalProfile } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -697,6 +698,21 @@ async function assertBoardAcceptsInput(page) {
 }
 
 /** @param {import("playwright").Page} page */
+async function holdAutomatchStart(page, { fail = false } = {}) {
+  const started = deferred();
+  const release = deferred();
+  await page.route("**/automatch/start**", async (route) => {
+    if (route.request().method() === "POST") {
+      started.resolve();
+      await release.promise;
+      if (fail) return route.abort();
+    }
+    await route.fallback();
+  });
+  return { started: started.promise, release: release.resolve };
+}
+
+/** @param {import("playwright").Page} page */
 async function startAutomatchAndWaitForGame(page) {
   const readyCount = await page.evaluate(
     () => performance.getEntriesByName("main-game:interaction-ready").length,
@@ -1226,6 +1242,302 @@ test(
 );
 
 test(
+  "returning to the home board clears puzzle mode and the selected lesson",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        const readPuzzle = () =>
+          page.evaluate(async () => {
+            const { puzzleMode } = await import("/src/game/gameController.ts");
+            const { getGameControlsSnapshot } =
+              await import("/src/game/gameControlsStore.ts");
+            const { context } = getGameControlsSnapshot();
+            return {
+              puzzleMode,
+              controlsPuzzleMode: context.puzzleMode,
+              selectedPuzzleId: context.selectedPuzzleId,
+            };
+          });
+        const navigation = page.getByRole("button", { name: "Navigation" });
+        const automatch = page.getByRole("button", {
+          name: "Automatch",
+          exact: true,
+        });
+        await automatch.waitFor();
+        await navigation.click();
+        await page.getByRole("button", { name: "Moving & Scoring" }).click();
+        await page.getByRole("button", { name: "Undo" }).waitFor();
+        assert.deepEqual(await readPuzzle(), {
+          puzzleMode: true,
+          controlsPuzzleMode: true,
+          selectedPuzzleId: "drainer",
+        });
+        await navigation.click();
+        await page.getByRole("button", { name: "Home Board" }).click();
+        await automatch.waitFor();
+        assert.deepEqual(await readPuzzle(), {
+          puzzleMode: false,
+          controlsPuzzleMode: false,
+          selectedPuzzleId: null,
+        });
+      },
+      { startFromHome: true },
+    );
+  },
+);
+
+for (const status of [200, 503]) {
+  test(
+    `automatch failure (HTTP ${status}) restores a playable lobby and permits retry`,
+    { skip: benchmark, timeout: 60_000 },
+    async () => {
+      await fixture(
+        async ({ page, requests }) => {
+          const automatch = page.getByRole("button", {
+            name: "Automatch",
+            exact: true,
+          });
+          let failedOperation = "";
+          await page.route("**/automatch/start**", (route) => {
+            if (route.request().method() !== "POST") return route.fallback();
+            failedOperation =
+              new URL(route.request().url()).searchParams.get("operationId") ??
+              "";
+            return route.fulfill({
+              status,
+              headers: {
+                "Access-Control-Allow-Origin": new URL(page.url()).origin,
+              },
+              json:
+                status === 200
+                  ? { ok: false }
+                  : { ok: false, error: "unavailable", message: "Try again" },
+            });
+          });
+          await automatch.click();
+          await page
+            .getByRole("button", { name: "New Link Game" })
+            .waitFor({ timeout: 5000 });
+          assert.equal(await automatch.isEnabled(), true);
+          await assertBoardAcceptsInput(page);
+          await page.unroute("**/automatch/start**");
+          await startAutomatchAndWaitForGame(page);
+          assert.equal(new URL(page.url()).pathname, "/auto_loading");
+          const retry = present(
+            requests.find(({ path }) => path === "/automatch/start"),
+          );
+          const retryOperation = new URLSearchParams(retry.query).get(
+            "operationId",
+          );
+          assert.ok(failedOperation && retryOperation);
+          assert.equal(retryOperation === failedOperation, status === 503);
+        },
+        {
+          inviteId: "auto_loading",
+          startFromHome: true,
+          healthyCoreSockets: true,
+        },
+      );
+    },
+  );
+}
+
+for (const sessionMode of /** @type {const} */ (["fresh", "restored"])) {
+  test(
+    `Cancel during automatch startup restores a playable lobby without a canceled metadata update (${sessionMode} session)`,
+    { skip: benchmark, timeout: 60_000 },
+    async () => {
+      const releaseIdentity = deferred();
+      const username = "RestoredPlayer";
+      await fixture(
+        async ({ page }) => {
+          const start = await holdAutomatchStart(page);
+          const canceling = deferred();
+          const releaseCancel = deferred();
+          const automatch = page.getByRole("button", {
+            name: "Automatch",
+            exact: true,
+          });
+          await page.route("**/automatch/cancel**", async (route) => {
+            if (route.request().method() !== "POST") return route.fallback();
+            canceling.resolve();
+            await releaseCancel.promise;
+            await route.fulfill({
+              headers: {
+                "Access-Control-Allow-Origin": new URL(page.url()).origin,
+              },
+              json: { ok: true },
+            });
+          });
+          try {
+            await automatch.click();
+            await withinDeadline(start.started);
+            await page.evaluate(() => {
+              const now = Date.now;
+              Date.now = () => now() + 10_001;
+              window.dispatchEvent(new Event("focus"));
+              Date.now = now;
+            });
+            await page
+              .getByRole("button", { name: "Cancel", exact: true })
+              .click();
+            await page.getByRole("button", { name: "Canceling" }).waitFor();
+            start.release();
+            await withinDeadline(canceling.promise);
+            assert.equal(new URL(page.url()).pathname, "/");
+            if (sessionMode === "restored") {
+              releaseIdentity.resolve();
+              await page
+                .getByRole("button", { name: username, exact: true })
+                .waitFor();
+            }
+            assert.equal(
+              await page.getByRole("button", { name: "Canceling" }).isVisible(),
+              true,
+            );
+            releaseCancel.resolve();
+            await automatch.waitFor({ timeout: 5000 });
+            assert.equal(new URL(page.url()).pathname, "/");
+            assert.equal(await automatch.isEnabled(), true);
+            await assertBoardAcceptsInput(page);
+          } finally {
+            start.release();
+            releaseIdentity.resolve();
+            releaseCancel.resolve();
+          }
+        },
+        {
+          sessionMode,
+          beforeNavigate: async (page) => {
+            if (sessionMode !== "restored") return;
+            await page.route("**/auth/identity", async (route) => {
+              if (route.request().method() !== "GET") return route.fallback();
+              await releaseIdentity.promise;
+              await route.fulfill({
+                headers: {
+                  "Access-Control-Allow-Origin": new URL(page.url()).origin,
+                },
+                json: { ok: true, profile: canonicalProfile({ username }) },
+              });
+            });
+          },
+          inviteId: "auto_loading",
+          startFromHome: true,
+          paired: false,
+          healthyCoreSockets: true,
+        },
+      );
+    },
+  );
+}
+
+test(
+  "automatch failure preserves an event reopened with Back and restores the board underneath",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        const event = page.getByRole("button", {
+          name: "Copy Link",
+          exact: true,
+        });
+        const automatch = page.getByRole("button", {
+          name: "Automatch",
+          exact: true,
+        });
+        const start = await holdAutomatchStart(page, { fail: true });
+        await event.waitFor();
+        await page.mouse.click(10, 10);
+        await page.waitForURL("**/");
+        try {
+          await automatch.click();
+          await withinDeadline(start.started);
+          await page.goBack();
+          await event.waitFor();
+        } finally {
+          start.release();
+        }
+        await page
+          .getByRole("button", { name: "New Link Game" })
+          .waitFor({ timeout: 5000 });
+        assert.equal(new URL(page.url()).pathname, "/event/tournament");
+        assert.equal(await event.isVisible(), true);
+        await page.goForward();
+        await page.waitForURL("**/");
+        await assertBoardAcceptsInput(page);
+      },
+      { inviteId: "event/tournament" },
+    );
+  },
+);
+
+test(
+  "Back restores a playable snapshot while an automatch request is pending",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    const inviteId = "auto_loading";
+    await fixture(
+      async ({ page }) => {
+        const snapshot = `/snapshot/${encodeURIComponent(fen)}`;
+        const automatch = page.getByRole("button", {
+          name: "Automatch",
+          exact: true,
+        });
+        const start = await holdAutomatchStart(page);
+        const waiting = () =>
+          page.evaluate(async () => {
+            const board = await import("/src/game/board.ts");
+            return board.hasMonsBoardDisplayAnimationRunning();
+          });
+        await automatch.waitFor();
+        await navigateWithinApp(page, snapshot);
+        await assertBoardAcceptsInput(page);
+        await navigateWithinApp(page, "/");
+        await automatch.click();
+        await withinDeadline(start.started);
+        try {
+          assert.equal(await waiting(), true);
+          await page.evaluate(() =>
+            performance.clearMarks("main-game:route-prepared"),
+          );
+          await page.goBack();
+          await page.waitForFunction(
+            () =>
+              performance.getEntriesByName("main-game:route-prepared").length >
+              0,
+          );
+          assert.equal(await waiting(), false);
+          assert.equal(await page.locator("#highlightsLayer > *").count(), 0);
+          await assertBoardAcceptsInput(page);
+        } finally {
+          start.release();
+        }
+        await page.waitForFunction(
+          async ({ hostId, inviteId }) => {
+            const { storage } = await import("/src/utils/storage.ts");
+            return (
+              storage.getPendingAutomatchOperation(hostId)?.resolvedInviteId ===
+              inviteId
+            );
+          },
+          { hostId, inviteId },
+        );
+        assert.equal(new URL(page.url()).pathname, snapshot);
+        assert.equal(await waiting(), false);
+      },
+      { inviteId, startFromHome: true, paired: false },
+    );
+  },
+);
+
+test(
   "an immediate automatch becomes playable from its response without a bootstrap GET",
   { skip: benchmark, timeout: 60_000 },
   async () => {
@@ -1399,6 +1711,39 @@ test(
           .locator('.board-rect[x="500"][y="1000"]')
           .dispatchEvent("click");
         assert.equal(await page.locator("#highlightsLayer > *").count(), 0);
+      },
+      { pendingRematch: true },
+    );
+  },
+);
+
+test(
+  "leaving a pending rematch clears online and waiting modes in the controller",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        const readMode = () =>
+          page.evaluate(async () => {
+            const { isOnlineGame, isWaitingForRematchResponse } =
+              await import("/src/game/gameController.ts");
+            return { isOnlineGame, isWaitingForRematchResponse };
+          });
+        await page
+          .getByRole("button", { name: "End Match", exact: true })
+          .waitFor();
+        assert.deepEqual(await readMode(), {
+          isOnlineGame: true,
+          isWaitingForRematchResponse: true,
+        });
+        await navigateWithinApp(page, "/");
+        assert.deepEqual(await readMode(), {
+          isOnlineGame: false,
+          isWaitingForRematchResponse: false,
+        });
       },
       { pendingRematch: true },
     );

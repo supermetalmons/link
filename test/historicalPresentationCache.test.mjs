@@ -1,4 +1,5 @@
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -125,8 +126,8 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     isWatchOnly: false,
     isGameWithBot: false,
     puzzleMode: false,
-    isGameOver: false,
-    selectedProblem: null,
+    session: Object.assign(createTestSession(), { boardRenderSessionId: 1 }),
+    flashbackStateGame: null,
     rematchViewing,
     buildGame,
     isOnlineGame: true,
@@ -152,33 +153,22 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     getActiveRematchSeriesDescriptor: () => ({ activeMatchId: "invite2" }),
     activeBoardShouldBeFlipped: () => false,
   };
-  const { outputText } = ts.transpileModule(
-    `
-    let boardViewMode = "activeLive";
-    let flashbackMode = false;
-    let flashbackStateGame = null;
-    let currentInputs = [];
-    let boardRenderSessionId = 1;
-    let moveHistoryFlipOverrideEnabled = false;
-    let moveHistoryFlipOverrideSessionId = null;
-    let moveHistoryFlipOverrideBaseBoardFlipped = null;
-    ${functions}
-  `,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
+  const { outputText } = ts.transpileModule(functions, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  });
   const api = /** @type {HarnessApi} */ (
     new Function(
       ...Object.keys(dependencies),
       `${outputText}; return {
     select: (pair) => {
-      const sessionId = boardRenderSessionId;
+      const sessionId = session.boardRenderSessionId;
       return enterHistoricalView(
         { matchId: pair.matchId, pair, game: buildGame(pair) },
         rematchViewing.beginSelection(() => isBoardRenderSessionActive(sessionId)),
       );
     },
     navigate: didSelectRematchSeriesMatch,
-    leave: () => { nextBoardRenderSession(); boardViewMode = "activeLive"; rematchViewing.clearSelection(); }
+    leave: () => { nextBoardRenderSession(); session.boardViewMode = "activeLive"; rematchViewing.clearSelection(); }
   };`,
     )(...Object.values(dependencies))
   );

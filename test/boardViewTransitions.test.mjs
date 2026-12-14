@@ -1,4 +1,5 @@
 import { required } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -56,8 +57,8 @@ const declarations = [
  * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} MatchPair
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
  * @typedef {import("../src/ui/controls/bottomControlsState.ts").GameControlsState} ControlsState
- * @typedef {{ selectedProblem: null, puzzleMode: boolean, boardViewMode: ViewMode, isOnlineGame: boolean, isWatchOnly: boolean, isGameWithBot: boolean, isGameOver: boolean, isWaitingForRematchResponse: boolean, isReconnect: boolean, boardViewDebugLogsEnabled: boolean, boardRenderSessionId: number, flashbackMode: boolean, flashbackStateGame: Game | { fen: string } | null, currentInputs: string[], moveHistoryFlipOverrideEnabled: boolean, moveHistoryFlipOverrideSessionId: number | null, moveHistoryFlipOverrideBaseBoardFlipped: boolean | null, game: Game }} InitialState
- * @typedef {InitialState & { selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
+ * @typedef {{ boardViewMode: ViewMode, isOnlineGame: boolean, isWatchOnly: boolean, isWaitingForRematchResponse: boolean, flashbackMode: boolean }} ViewOptions
+ * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "flashbackMode" | "currentInputs" | "moveHistoryFlipOverrideEnabled"> & { flashbackStateGame: Game | {fen: string} | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
  * @typedef {{ state(): HarnessState, setWaiting(value: boolean): void, wait(): void, restore(): void, prepareLocal(): void, history(matchId: string, pair: MatchPair, game: Game, sessionId: number): boolean, applyUi(): void, selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity }} HarnessApi
  * @typedef {{ name: string, args: unknown[], state: HarnessState, snapshot: ControlsSnapshot, notifications: number }} RecordedEvent
  */
@@ -72,7 +73,7 @@ const matchPair = (matchId) => ({
   guestMatch: null,
 });
 
-/** @param {Partial<InitialState>} [overrides] @param {ControlsState} [initialControls] @param {{ rejectHistoricalCommit?: boolean }} [options] */
+/** @param {Partial<ViewOptions>} [overrides] @param {ControlsState} [initialControls] @param {{ rejectHistoricalCommit?: boolean }} [options] */
 function harness(
   overrides = {},
   initialControls = createGameControlsState(timerConfig),
@@ -82,36 +83,23 @@ function harness(
   const events = [];
   /** @type {(Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>)[]} */
   const contexts = [];
-  /** @type {InitialState} */
-  const initial = {
-    selectedProblem: null,
-    puzzleMode: false,
-    boardViewMode: "historicalView",
-    isOnlineGame: true,
-    isWatchOnly: false,
-    isGameWithBot: false,
-    isGameOver: true,
-    isWaitingForRematchResponse: false,
-    isReconnect: false,
-    boardViewDebugLogsEnabled: false,
-    boardRenderSessionId: 5,
-    flashbackMode: true,
-    flashbackStateGame: labelledGame("old"),
-    currentInputs: ["selected"],
-    moveHistoryFlipOverrideEnabled: true,
-    moveHistoryFlipOverrideSessionId: 5,
-    moveHistoryFlipOverrideBaseBoardFlipped: false,
-    game: new Game(),
-    ...overrides,
-  };
+  const session = createTestSession();
+  session.boardViewMode = overrides.boardViewMode ?? "historicalView";
+  session.isGameOver = true;
+  session.boardRenderSessionId = 5;
+  session.flashbackMode = overrides.flashbackMode ?? true;
+  session.currentInputs.push({ i: 1, j: 2, equals: () => false });
+  session.moveHistoryFlipOverrideEnabled = true;
+  session.moveHistoryFlipOverrideSessionId = 5;
+  session.moveHistoryFlipOverrideBaseBoardFlipped = false;
+  const isOnlineGame = overrides.isOnlineGame ?? true;
+  const isWatchOnly = overrides.isWatchOnly ?? false;
   const controlsStore = createGameControlsStore(timerConfig);
   controlsStore.updateContext({
-    isOnlineGame: initial.isOnlineGame,
-    isWatchOnly: initial.isWatchOnly,
-    isGameWithBot: initial.isGameWithBot,
-    puzzleMode: initial.puzzleMode,
-    isGameOver: initial.isGameOver,
-    boardViewMode: initial.boardViewMode,
+    isOnlineGame,
+    isWatchOnly,
+    isGameOver: session.isGameOver,
+    boardViewMode: session.boardViewMode,
     sessionId: 1,
   });
   controlsStore.updatePresentation({ gameControls: initialControls });
@@ -149,15 +137,12 @@ function harness(
   let seedingTimer = true;
   const timerHarness = createMatchTimerHarness(
     { activeMatchId: "live" },
-    () => {
-      const state = api?.state() ?? initial;
-      return {
-        boardViewMode: seedingTimer ? "historicalView" : state.boardViewMode,
-        isReconnect: state.isReconnect,
-        isWatchOnly: state.isWatchOnly,
-        isGameOver: state.isGameOver,
-      };
-    },
+    () => ({
+      boardViewMode: seedingTimer ? "historicalView" : session.boardViewMode,
+      isReconnect: session.isReconnect,
+      isWatchOnly,
+      isGameOver: session.isGameOver,
+    }),
     ([name, ...args]) =>
       record(name === "terminal" ? "restoreTimer" : name)(...args),
   );
@@ -204,7 +189,15 @@ function harness(
       controlsStore.updateContext(context);
       contexts.push(context);
     },
-    initial,
+    session,
+    isOnlineGame,
+    isWatchOnly,
+    isWaitingForRematchResponse: overrides.isWaitingForRematchResponse ?? false,
+    puzzleMode: false,
+    isGameWithBot: false,
+    boardViewDebugLogsEnabled: false,
+    flashbackStateGame: labelledGame("old"),
+    game: new Game(),
     deriveBoardViewControls,
     Board: board,
     connection: {
@@ -287,13 +280,13 @@ function harness(
   };
 
   const { outputText } = ts.transpileModule(
-    `${Object.keys(initial)
-      .map((name) => `let ${name} = initial.${name};`)
-      .join("\n")}
-    ${declarations.join("\n")}
-    function state() { return { ${Object.keys(initial).join(", ")}, selection: rematchViewing.getSelection() }; }
+    `${declarations.join("\n")}
     return {
-      state,
+      state: () => ({
+        ...session, isOnlineGame, isWatchOnly, isGameWithBot, puzzleMode,
+        isWaitingForRematchResponse, game, flashbackStateGame,
+        selection: rematchViewing.getSelection(),
+      }),
       setWaiting: (value) => { isWaitingForRematchResponse = value; },
       wait: enterWaitingLiveView,
       restore: restoreLiveBoardView,

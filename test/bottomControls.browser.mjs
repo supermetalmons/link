@@ -69,6 +69,10 @@ export const pendingGame = (inviteId) => ({
 });
 `;
 const controllerSource = `
+import { createAutomatchFlow } from '/src/game/automatchFlow.ts';
+import { setAutomatchWaitingState, setAutomatchEnabled } from '/src/ui/controls/bottomControlsPort.ts';
+import { connection } from 'bottom-connection';
+import { transitionToHome } from 'bottom-session';
 import { updateGameControlsContext } from '/src/game/gameControlsStore.ts';
 import { environment } from 'bottom-environment';
 const invoke = (name, ...args) => {
@@ -78,8 +82,26 @@ const invoke = (name, ...args) => {
 export const didClickStartTimerButton = () => invoke('timer');
 export const didClickClaimVictoryByTimerButton = () => invoke('claim');
 export const didClickPrimaryActionButton = action => invoke('primary', action) ?? true;
-export const didClickAutomatchButton = callback => environment.automatchRequests.push(callback);
-export const dismissPendingAutomatchTransition = () => invoke('dismiss');
+const flow = createAutomatchFlow({ pendingAutomatch: null }, {
+  connection,
+  getSessionGuard: connection.createSessionGuard,
+  currentRoute: () => environment.route,
+  transition: () => invoke('resetBoard'),
+  transitionToHome,
+  batch: work => work(),
+  showWaiting: () => {},
+  clearWaiting() {
+    setAutomatchWaitingState(false);
+    setAutomatchEnabled(true);
+  },
+});
+export const didClickAutomatchButton = onPending => {
+  const completion = flow.start(onPending);
+  environment.automatchRequests.at(-1).completion = completion;
+  return completion;
+};
+export const didClickCancelAutomatchButton = flow.cancel;
+export const dismissPendingAutomatchTransition = flow.dismiss;
 export const canHandleUndo = () => true;
 export const isGameWithBot = false;
 export const puzzleMode = false;
@@ -112,6 +134,8 @@ export const connection = {
   removeWaitingNavigationGame: async () => ({ ok: true }),
   didClickInviteButton: callback => environment.inviteRequests.push(callback),
   createOptimisticPendingAutomatchItem: pendingGame,
+  automatch: () => new Promise(resolve => environment.automatchRequests.push({resolve})),
+  connectToAutomatch: () => {},
   cancelAutomatch: () => new Promise((resolve, reject) => environment.cancelRequests.push({ resolve, reject })),
   connectToInvite(inviteId) {
     environment.calls.push(['connect', inviteId]);
@@ -261,7 +285,9 @@ window.bottomControlsHarness = {
   },
   async respondAutomatch(index, response, enterWaiting = true) {
     await settle(async () => {
-      environment.automatchRequests[index](response);
+      const request = environment.automatchRequests[index];
+      request.resolve(response);
+      await request.completion;
       if (enterWaiting) {
         environment.route = { mode: 'invite', inviteId: response.inviteId, path: response.inviteId };
         port.setAutomatchWaitingState(true);
@@ -3019,11 +3045,15 @@ test(
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setAutomatchWaitingState(true),
-        ),
-      );
+      await page.evaluate(() => {
+        const { environment, port, run } = window.bottomControlsHarness;
+        environment.route = {
+          mode: "invite",
+          inviteId: "auto_pending",
+          path: "auto_pending",
+        };
+        run(() => port.setAutomatchWaitingState(true));
+      });
       await click(page, "Cancel");
       assert.equal(await button(page, "Canceling").isDisabled(), true);
       assert.equal(await count(page, "Automatching"), 0);
@@ -3061,7 +3091,7 @@ test(
         await page.evaluate(
           () => window.bottomControlsHarness.environment.calls,
         ),
-        [["dismiss"], ["transitionHome", { forceMatchScopeReset: true }]],
+        [["transitionHome", { forceMatchScopeReset: true }]],
       );
     });
   },

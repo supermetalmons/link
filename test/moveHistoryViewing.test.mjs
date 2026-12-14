@@ -1,4 +1,5 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -95,24 +96,11 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
   });
   /** @type {Array<[string, ...unknown[]]>} */
   const events = [];
-  /** @type {{boardViewMode: "historicalView" | "activeLive"; boardRenderSessionId: number; moveHistoryFlipOverrideEnabled: boolean; moveHistoryFlipOverrideSessionId: number | null; moveHistoryFlipOverrideBaseBoardFlipped: boolean | null; playerSideColor: MonsRules.Color; isMoveHistoryPopupOpen: boolean; flashbackMode: boolean; flashbackStateGame: MonsRules.Game | null; game: MonsRules.Game; currentInputs: string[]; isOnlineGame: boolean; isWatchOnly: boolean; puzzleMode: boolean; isGameWithBot: boolean}} */
-  const initial = {
-    boardViewMode: historical ? "historicalView" : "activeLive",
-    boardRenderSessionId: 1,
-    moveHistoryFlipOverrideEnabled: false,
-    moveHistoryFlipOverrideSessionId: null,
-    moveHistoryFlipOverrideBaseBoardFlipped: null,
-    playerSideColor: MonsRules.Color.White,
-    isMoveHistoryPopupOpen: true,
-    flashbackMode: true,
-    flashbackStateGame: earlierGame,
-    game: liveGame,
-    currentInputs: ["old-input"],
-    isOnlineGame: online,
-    isWatchOnly: false,
-    puzzleMode: false,
-    isGameWithBot: false,
-  };
+  const session = createTestSession();
+  session.boardViewMode = historical ? "historicalView" : "activeLive";
+  session.boardRenderSessionId = 1;
+  session.flashbackMode = true;
+  session.currentInputs.push({ i: 1, j: 2, equals: () => false });
   const board = {
     isFlipped: flipped,
     metadataSwapped: false,
@@ -134,11 +122,19 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     hideItemSelectionOrConfirmationOverlay: () =>
       events.push(["clearSelection"]),
   };
-  /** @typedef {{state(): typeof initial & {selection: ReturnType<typeof viewer.getSelection>}; setState(values: Partial<typeof initial>): void; flip: typeof import("../src/game/gameController.ts").didToggleMoveHistoryBoardFlip; dismiss: typeof import("../src/game/gameController.ts").didDismissMoveHistoryPopup; selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity; open: typeof import("../src/game/gameController.ts").didOpenMoveHistoryPopup; orientation(matchId: string, pair: import("@mons/shared/game-sessions").HistoricalMatchPair): boolean; navigator: typeof import("../src/game/gameController.ts").getRematchSeriesNavigatorItems; refreshArchive(): void; nextRender(): void}} HistoryApi */
+  /** @typedef {{state(): Pick<typeof session, "boardViewMode" | "currentInputs" | "flashbackMode" | "moveHistoryFlipOverrideEnabled" | "moveHistoryFlipOverrideBaseBoardFlipped"> & {isMoveHistoryPopupOpen: boolean; flashbackStateGame: MonsRules.Game | null; selection: ReturnType<typeof viewer.getSelection>}; setPlayerSideColor(color: MonsRules.Color): void; flip: typeof import("../src/game/gameController.ts").didToggleMoveHistoryBoardFlip; dismiss: typeof import("../src/game/gameController.ts").didDismissMoveHistoryPopup; selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity; open: typeof import("../src/game/gameController.ts").didOpenMoveHistoryPopup; orientation(matchId: string, pair: import("@mons/shared/game-sessions").HistoricalMatchPair): boolean; navigator: typeof import("../src/game/gameController.ts").getRematchSeriesNavigatorItems; refreshArchive(): void; nextRender(): void}} HistoryApi */
   /** @type {HistoryApi} */
   let api;
   const dependencies = {
-    initial,
+    session,
+    playerSideColor: MonsRules.Color.White,
+    isMoveHistoryPopupOpen: true,
+    flashbackStateGame: earlierGame,
+    game: liveGame,
+    isOnlineGame: online,
+    isWatchOnly: false,
+    puzzleMode: false,
+    isGameWithBot: false,
     MonsRules,
     Board: board,
     rematchViewing: viewer,
@@ -171,13 +167,11 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     refreshDisplayedMatchPresentation: () =>
       events.push(["appearance", required(viewer.getSelection()).pair]),
   };
-  const keys = Object.keys(initial);
   const { outputText } = ts.transpileModule(
-    `${keys.map((key) => `let ${key} = initial.${key};`).join("\n")}
-    ${declarations.join("\n")}
+    `${declarations.join("\n")}
     return {
-      state: () => ({ ${keys.join(",")}, selection: rematchViewing.getSelection() }),
-      setState: (values) => { ${keys.map((key) => `if (Object.hasOwn(values, "${key}")) ${key} = values.${key};`).join("\n")} },
+      state: () => ({ ...session, isMoveHistoryPopupOpen, flashbackStateGame, selection: rematchViewing.getSelection() }),
+      setPlayerSideColor: (color) => { playerSideColor = color; },
       flip: didToggleMoveHistoryBoardFlip,
       dismiss: didDismissMoveHistoryPopup,
       selectMove: didSelectVerboseTrackingEntity,
@@ -291,7 +285,7 @@ test("online rematch orientation and navigator side alternate by match index", (
     h.navigator().map((item) => item.playerIsWhite),
     [true, false, true],
   );
-  h.setState({ playerSideColor: MonsRules.Color.Black });
+  h.setPlayerSideColor(MonsRules.Color.Black);
   assert.equal(h.orientation("match-0", h.pair), true);
   assert.equal(h.orientation("match-1", h.pair), false);
   assert.deepEqual(

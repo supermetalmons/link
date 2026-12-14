@@ -1,4 +1,5 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -52,16 +53,11 @@ const variables = variableNames.map((name) => {
 const { outputText } = ts.transpileModule(
   `
   let game = initialGame;
-  let isGameOver = false;
-  let didConnect = initiallyConnected;
-  let isWaitingForInviteToGetAccepted = false;
   let isWaitingForRematchResponse = false;
-  let pendingRematchNavigationToLiveBoard = false;
-  function handleResignStatus(_onConnect, color) {
-    isGameOver = true;
-    onSurrender(color, game.toFen());
+  function handleResignStatus(_onConnect, color, shouldRenderLiveBoard) {
+    session.isGameOver = true;
+    onSurrender(color, game.toFen(), shouldRenderLiveBoard);
   }
-  const handleResignStatusWithoutRender = handleResignStatus;
   function didConnectTo(_match, _uid, id, hydration) {
     installInitialGameHydration(id, hydration);
   }
@@ -107,11 +103,14 @@ function harness({
     return game;
   };
   const noop = () => {};
+  const session = createTestSession();
+  session.didConnect = connected;
+  session.boardViewMode = historical ? "historicalView" : "activeLive";
   const dependencies = {
     batchGameControlsUpdates: (/** @type {() => void} */ callback) =>
       callback(),
     initialGame: spy(new Game()),
-    initiallyConnected: connected,
+    session,
     createRemoteMoveSyncController,
     connection: {
       getActiveMatchId: () => activeMatchId,
@@ -121,8 +120,6 @@ function harness({
       const captured = sessionVersion;
       return () => captured === sessionVersion;
     },
-    boardViewMode: historical ? "historicalView" : "activeLive",
-    isReconnect: false,
     isWatchOnly: true,
     isMoveHistoryPopupOpen: false,
     Board: {
@@ -157,7 +154,11 @@ function harness({
     onSurrender: (
       /** @type {Match["color"]} */ color,
       /** @type {string} */ fen,
-    ) => surrendered.push({ color, fen }),
+      /** @type {boolean} */ shouldRenderLiveBoard,
+    ) => {
+      assert.equal(shouldRenderLiveBoard, !historical);
+      surrendered.push({ color, fen });
+    },
     prepareInitialGameHydration: (/** @type {{ fen: string; }} */ match) =>
       trustedGame
         ? {
@@ -173,7 +174,6 @@ function harness({
           },
     markMainGameContentReady: (/** @type {boolean} */ canPlay) =>
       contentReady.push({ canPlay, fen: api.game().toFen() }),
-    resetOnlineReconnectRequestState: noop,
     showWaitingStateText: noop,
     setEndMatchVisible: noop,
     setAutomoveActionVisible: noop,
@@ -201,7 +201,7 @@ function harness({
       game: () => game,
       counts: () => ({ white: remoteMoveSync.getProcessedCount("white"), black: remoteMoveSync.getProcessedCount("black") }),
       initialized: () => remoteMoveSync.hasInitializedBothSides(),
-      install: (nextGame) => { installCurrentGameModel(nextGame); remoteMoveSync.setProcessedCounts(0, 0); isGameOver = false; },
+      install: (nextGame) => { installCurrentGameModel(nextGame); remoteMoveSync.setProcessedCounts(0, 0); session.isGameOver = false; },
     };
   `,
     )(...Object.values(dependencies))

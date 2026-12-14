@@ -105,6 +105,7 @@ test("requires explicit game connection binding and forwards with receiver conte
       assert.fail("unexpected seeIfFreshlySignedInProfileIsOneOfThePlayers"),
     connectToAutomatch: () => assert.fail("unexpected connectToAutomatch"),
     automatch: () => assert.fail("unexpected automatch"),
+    cancelAutomatch: () => assert.fail("unexpected cancelAutomatch"),
     claimVictoryByTimer: () => assert.fail("unexpected claimVictoryByTimer"),
     startTimer: () => assert.fail("unexpected startTimer"),
     getProfileByLoginId: () => assert.fail("unexpected getProfileByLoginId"),

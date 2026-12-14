@@ -1,4 +1,5 @@
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import { createWagerClientHarness } from "./wagerClientHarness.mjs";
 import { createAutomatchObservationClient } from "./automatchClientHarness.mjs";
 import assert from "node:assert/strict";
@@ -301,14 +302,14 @@ const { outputText: endMatchHandlerOutput } = ts.transpileModule(
 
 /** @param {ReturnType<typeof harness>} h */
 function clickEndMatch(h) {
+  const session = createTestSession();
+  session.didConnect = true;
+  session.boardViewMode = "waitingLive";
   const dependencies = {
     batchGameControlsUpdates,
     connection: h.instance,
-    isReconnect: false,
-    didConnect: true,
+    session,
     isWaitingForRematchResponse: true,
-    boardViewMode: "waitingLive",
-    pendingRematchNavigationToLiveBoard: false,
     PrimaryActionType: { None: "none" },
     showPrimaryAction: () => h.events.ui.push("hide-primary"),
     setEndMatchConfirmed: () => {

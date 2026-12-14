@@ -1,4 +1,5 @@
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -54,7 +55,6 @@ const declarations = [
   "ensureLocalRematchSeriesInitialized",
   "localColorFromMonsColor",
   "advanceLocalRematchSeriesToNextMatch",
-  "resetBotScoreReactionState",
   "setCurrentVariant",
   "applyGameSeedToCurrentGame",
 ].map((name) => {
@@ -74,42 +74,34 @@ function harness({ bot = false, reconnecting = false } = {}) {
   const originalGame = variants.createGameModelForStoredVariant(randomVariant);
   /** @type {(Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>)[]} */
   const contexts = [];
+  const session = createTestSession();
+  session.isGameOver = true;
+  session.isReconnect = true;
+  session.didConnect = !reconnecting;
+  session.isWaitingForInviteToGetAccepted = true;
+  session.flashbackMode = true;
+  session.resignedColor = MonsRules.Color.White;
+  session.winnerByTimerColor = MonsRules.Color.Black;
+  session.isInviteBotIntoLocalGameUnavailable = !bot;
+  session.didMakeFirstLocalPlayerMoveOnLocalBoard = true;
+  session.currentInputs.push({ i: 1, j: 2, equals: () => false });
+  session.botScoreReactionPlayedTurns.add(1);
+  session.boardViewMode = "historicalView";
+  session.boardRenderSessionId = 4;
+  session.moveHistoryFlipOverrideEnabled = true;
+  session.moveHistoryFlipOverrideSessionId = 4;
+  session.moveHistoryFlipOverrideBaseBoardFlipped = false;
+  session.lastBotMoveTimestamp = 1234;
   const initial = {
-    selectedProblem: null,
     game: originalGame,
     currentGameVariant: randomVariant,
     isOnlineGame: false,
     isWatchOnly: false,
     puzzleMode: false,
     isGameWithBot: bot,
-    isGameOver: true,
-    isReconnect: true,
-    didConnect: !reconnecting,
-    isWaitingForInviteToGetAccepted: true,
     isWaitingForRematchResponse: true,
-    flashbackMode: true,
-    resignedColor: /** @type {MonsRules.Color | undefined} */ (
-      MonsRules.Color.White
-    ),
-    winnerByTimerColor: /** @type {MonsRules.Color | undefined} */ (
-      MonsRules.Color.Black
-    ),
-    isInviteBotIntoLocalGameUnavailable: !bot,
-    didMakeFirstLocalPlayerMoveOnLocalBoard: true,
-    didStartLocalGame: false,
-    currentInputs: ["old-selection"],
-    botScoreReactionPlayedTurns: new Set([1]),
-    boardViewMode:
-      /** @type {import("../src/game/boardViewPolicy.ts").BoardViewMode} */ (
-        "historicalView"
-      ),
-    boardRenderSessionId: 4,
-    moveHistoryFlipOverrideEnabled: true,
-    moveHistoryFlipOverrideSessionId: 4,
-    moveHistoryFlipOverrideBaseBoardFlipped: false,
     playerSideColor: bot ? MonsRules.Color.Black : MonsRules.Color.White,
     botPlayerColor: MonsRules.Color.White,
-    lastBotMoveTimestamp: 1234,
   };
   const controlsStore = createGameControlsStore({
     duration: 60,
@@ -117,11 +109,12 @@ function harness({ bot = false, reconnecting = false } = {}) {
     requestDate: 1000,
   });
   controlsStore.updateContext({
-    ...Object.fromEntries(
-      Object.keys(controlsStore.getSnapshot().context)
-        .filter((key) => Object.hasOwn(initial, key))
-        .map((key) => [key, Reflect.get(initial, key)]),
-    ),
+    isOnlineGame: initial.isOnlineGame,
+    isWatchOnly: initial.isWatchOnly,
+    isGameWithBot: initial.isGameWithBot,
+    puzzleMode: initial.puzzleMode,
+    isGameOver: session.isGameOver,
+    boardViewMode: session.boardViewMode,
     sessionId: 1,
   });
   /**
@@ -134,7 +127,11 @@ function harness({ bot = false, reconnecting = false } = {}) {
   /** @typedef {Record<string, boolean | string | null | undefined>} UiState */
   /** @type {UiState} */
   const ui = {};
-  /** @typedef {typeof initial & {botScoreReactionPlayedTurnCount: number, whiteProcessedMovesCount: number, blackProcessedMovesCount: number, remoteMovesInitialized: boolean, hasPendingRemoteMoves: boolean, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]>, localSeries: ReturnType<ReturnType<typeof createRematchViewingHarness>["getLocalSeriesDescriptor"]>}} ExtractedState */
+  const sessionSnapshot = () => ({
+    ...session,
+    botScoreReactionPlayedTurnCount: session.botScoreReactionPlayedTurns.size,
+  });
+  /** @typedef {typeof initial & ReturnType<typeof sessionSnapshot> & {whiteProcessedMovesCount: number, blackProcessedMovesCount: number, remoteMovesInitialized: boolean, hasPendingRemoteMoves: boolean, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]>, localSeries: ReturnType<ReturnType<typeof createRematchViewingHarness>["getLocalSeriesDescriptor"]>}} ExtractedState */
   /** @typedef {ExtractedState & {timerMatchId: string | null, ui: UiState, renderCount: number, snapshot: ReturnType<typeof controlsStore.getSnapshot>, notifications: number}} Capture */
   /** @type {Capture[]} */
   const renders = [];
@@ -164,7 +161,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
     getGame: () => api?.state().game ?? initial.game,
     getActiveMatchId: () => "previous-match",
     createSessionGuard: () => () => true,
-    isGameOver: () => api?.state().isGameOver ?? initial.isGameOver,
+    isGameOver: () => session.isGameOver,
     onReplayOutput: () => assert.fail("unexpected replay during local startup"),
   });
   remoteMoveSync.setProcessedCounts(8, 7);
@@ -280,7 +277,9 @@ function harness({ bot = false, reconnecting = false } = {}) {
       controlsStore.updateContext(context);
       contexts.push(context);
     },
-    initial,
+    ...initial,
+    session,
+    sessionSnapshot,
     MonsRules,
     ...variants,
     ...commands,
@@ -381,13 +380,10 @@ function harness({ bot = false, reconnecting = false } = {}) {
   const presenter = createSessionControlsPresenter(dependencies);
   Object.assign(dependencies, presenter);
   const { outputText } = ts.transpileModule(
-    `${Object.keys(initial)
-      .map((name) => `let ${name} = initial.${name};`)
-      .join("\n")}
-    ${declarations.join("\n")}
+    `${declarations.join("\n")}
     function state() { return {
+      ...sessionSnapshot(),
       ${Object.keys(initial).join(", ")},
-      botScoreReactionPlayedTurnCount: botScoreReactionPlayedTurns.size,
       whiteProcessedMovesCount: remoteMoveSync.getProcessedCount("white"),
       blackProcessedMovesCount: remoteMoveSync.getProcessedCount("black"),
       remoteMovesInitialized: remoteMoveSync.hasInitializedBothSides(),

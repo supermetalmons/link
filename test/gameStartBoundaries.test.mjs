@@ -1,4 +1,6 @@
 import { required } from "./fixtures/canonicalData.mjs";
+import { createAutomatchFlow } from "../src/game/automatchFlow.ts";
+import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -21,8 +23,8 @@ const source = ts.createSourceFile(
   true,
 );
 
-/** @param {string[]} names @param {Record<string, unknown>} initial @param {Record<string, unknown>} dependencies @returns {unknown} */
-function instantiate(names, initial, dependencies) {
+/** @param {string[]} names @param {Record<string, unknown>} dependencies @returns {unknown} */
+function instantiate(names, dependencies) {
   const declarations = names.map((name) => {
     const node = source.statements.find(
       (item) => ts.isFunctionDeclaration(item) && item.name?.text === name,
@@ -30,15 +32,12 @@ function instantiate(names, initial, dependencies) {
     assert.ok(node, name);
     return node.getText(source).replace(/^export /, "");
   });
-  const keys = Object.keys(initial);
   const { outputText } = ts.transpileModule(
-    `${keys.map((key) => `let ${key} = initial.${key};`).join("\n")}
-    ${declarations.join("\n")}
-    return { ${names.join(", ")}, state: () => ({ ${keys.join(", ")} }) };`,
+    `${declarations.join("\n")}
+    return { ${names.join(", ")} };`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
   );
-  return new Function("initial", ...Object.keys(dependencies), outputText)(
-    initial,
+  return new Function(...Object.keys(dependencies), outputText)(
     ...Object.values(dependencies),
   );
 }
@@ -130,74 +129,48 @@ function harness({ started = false, puzzle = false } = {}) {
     showWaitingStateText: () => assert.fail("unexpected waiting controls"),
     showPrimaryAction: () => assert.fail("unexpected primary action"),
   };
-  /** @type {PromiseWithResolvers<{ok: true; inviteId: string}>} */
-  const request = Promise.withResolvers();
-  let epoch = 0;
   const game = { toFen: () => "game", activeColor: "white", turnNumber: 1 };
+  const session = createTestSession();
+  session.didStartLocalGame = started;
+  session.currentInputs.push({ i: 1, j: 2, equals: () => false });
   const api =
-    /** @type {Pick<typeof import("../src/game/gameController.ts"), "didClickAutomatchButton" | "dismissPendingAutomatchTransition"> & {applyOutput(previous: readonly string[], fen: string, output: MonsRulesInputResolution, remote: boolean, bot: boolean, assistance: "none"): boolean; state(): {didStartLocalGame: boolean; currentInputs: unknown[]; pendingAutomatchTransition: boolean; isWaitingForInviteToGetAccepted: boolean}}} */ (
-      instantiate(
-        [
-          "applyOutput",
-          "didClickAutomatchButton",
-          "dismissPendingAutomatchTransition",
-        ],
-        {
-          game,
-          isOnlineGame: false,
-          isGameWithBot: false,
-          isGameOver: false,
-          didStartLocalGame: started,
-          puzzleMode: puzzle,
-          flashbackMode: false,
-          currentInputs: ["old-input"],
-          didMakeFirstLocalPlayerMoveOnLocalBoard: false,
-          isWaitingForInviteToGetAccepted: false,
-          pendingAutomatchTransition: false,
-        },
-        {
-          ...commands,
-          ...createSessionControlsPresenter(commands),
-          batchGameControlsUpdates: store.batchUpdates,
-          ensureLocalRematchSeriesInitialized: () => record("local-history"),
-          dismissNotificationBannerIfNeeded: () => record("dismiss-banner"),
-          handleStaleOnlineLocalOutput: () => false,
-          isCreateInviteRoute: () => true,
-          isBotsRoute: () => false,
-          MonsRules: { Color: { White: "white", Black: "black" } },
-          Board: Object.fromEntries(
-            [
-              "removeHighlights",
-              "hideBoardPlayersInfo",
-              "hideAllMoveStatuses",
-              "runMonsBoardAsDisplayWaitingAnimation",
-            ].map((name) => [name, () => record(name)]),
-          ),
-          updateBoardMoveStatuses: () => record("move-statuses"),
-          updateUndoButtonBasedOnGameState: () => record("undo-sync"),
-          syncInviteBotIntoLocalGameButton: () => record("bot-sync"),
-          triggerMoveHistoryPopupReload: () => record("history-reload"),
-          playSounds: () => {},
-          getSessionGuard: () => {
-            const expected = epoch;
-            return () => expected === epoch;
-          },
-          connection: {
-            automatch: () => request.promise,
-            connectToAutomatch: (/** @type {string} */ inviteId) => {
-              record("connect", inviteId);
-            },
-          },
-        },
-      )
+    /** @type {{applyOutput(previous: readonly string[], fen: string, output: MonsRulesInputResolution, remote: boolean, bot: boolean, assistance: "none"): boolean}} */ (
+      instantiate(["applyOutput"], {
+        session,
+        game,
+        isOnlineGame: false,
+        isGameWithBot: false,
+        puzzleMode: puzzle,
+        ...commands,
+        ...createSessionControlsPresenter(commands),
+        batchGameControlsUpdates: store.batchUpdates,
+        ensureLocalRematchSeriesInitialized: () => record("local-history"),
+        dismissNotificationBannerIfNeeded: () => record("dismiss-banner"),
+        handleStaleOnlineLocalOutput: () => false,
+        isCreateInviteRoute: () => true,
+        isBotsRoute: () => false,
+        MonsRules: { Color: { White: "white", Black: "black" } },
+        Board: Object.fromEntries(
+          [
+            "removeHighlights",
+            "hideBoardPlayersInfo",
+            "hideAllMoveStatuses",
+            "runMonsBoardAsDisplayWaitingAnimation",
+          ].map((name) => [name, () => record(name)]),
+        ),
+        updateBoardMoveStatuses: () => record("move-statuses"),
+        updateUndoButtonBasedOnGameState: () => record("undo-sync"),
+        syncInviteBotIntoLocalGameButton: () => record("bot-sync"),
+        triggerMoveHistoryPopupReload: () => record("history-reload"),
+        playSounds: () => {},
+      })
     );
   return {
     ...api,
+    state: () => session,
     store,
     notifications,
     effects,
-    request,
-    invalidate: () => epoch++,
   };
 }
 
@@ -211,7 +184,6 @@ const firstMove = (/** @type {ReturnType<typeof harness>} */ h) =>
     false,
     "none",
   );
-const settle = () => new Promise(setImmediate);
 
 test("the first local move publishes initialized controls once before ordinary move effects", () => {
   const h = harness();
@@ -271,75 +243,183 @@ test("first-move initialization preserves puzzle navigation and does not show re
   );
 });
 
-test("automatch request and response publish separately without holding a batch over the request", async () => {
-  const h = harness();
-  h.didClickAutomatchButton(() => {
-    h.store.updatePresentation({ waitingText: "matched" });
+const pending = /** @type {const} */ ({
+  ok: true,
+  inviteId: "auto-game",
+  mode: "pending",
+  matchedImmediately: false,
+});
+
+function automatchHarness() {
+  const session = createTestSession();
+  const store = createGameControlsStore({
+    duration: 60,
+    progress: 0,
+    requestDate: 1,
+  });
+  const events = /** @type {string[]} */ ([]);
+  const notifications = /** @type {string[]} */ ([]);
+  store.subscribe(() =>
+    notifications.push(store.getSnapshot().presentation.waitingText),
+  );
+  const request =
+    /** @type {PromiseWithResolvers<import("@mons/shared/navigation").StartAutomatchResponse>} */ (
+      Promise.withResolvers()
+    );
+  const cancellation =
+    /** @type {PromiseWithResolvers<import("@mons/shared/navigation").CancelAutomatchResponse>} */ (
+      Promise.withResolvers()
+    );
+  let active = true;
+  let profileCurrent = true;
+  const flow = createAutomatchFlow(session, {
+    connection: {
+      automatch: () => request.promise,
+      cancelAutomatch: () => cancellation.promise,
+      connectToAutomatch: (id) => events.push("connect:" + id),
+    },
+    getSessionGuard: () => () => active,
+    batch: store.batchUpdates,
+    currentRoute: () => session.activeRouteState,
+    transition: async (route, options) => {
+      assert.deepEqual(options, { force: true, skipNavigation: true });
+      events.push("reset:" + route.path);
+    },
+    transitionToHome: async (options) => {
+      assert.deepEqual(options, { forceMatchScopeReset: true });
+      events.push("home");
+    },
+    showWaiting() {
+      store.updatePresentation({ waitingText: "waiting" });
+      store.updatePresentation({ homeVisible: true });
+    },
+    clearWaiting() {
+      store.updatePresentation({ waitingText: "" });
+      events.push("dismiss");
+    },
+  });
+  return {
+    ...flow,
+    session,
+    events,
+    notifications,
+    store,
+    request,
+    cancellation,
+    cancel: () =>
+      flow.cancel(
+        () => profileCurrent,
+        () => events.push("retry"),
+      ),
+    invalidate: () => {
+      active = false;
+    },
+    changeProfile: () => {
+      profileCurrent = false;
+    },
+  };
+}
+
+test("automatch publishes waiting and completion separately without holding a batch across the request", async () => {
+  const h = automatchHarness();
+  const started = h.start(() => {
+    h.store.updatePresentation({ waitingText: "pending" });
     h.store.updatePresentation({ homeVisible: false });
   });
-  assert.equal(h.state().pendingAutomatchTransition, true);
-  assert.equal(h.state().isWaitingForInviteToGetAccepted, true);
-  assert.equal(h.notifications.length, 1);
+  assert.equal(h.session.isWaitingForInviteToGetAccepted, true);
+  assert.deepEqual(h.notifications, ["waiting"]);
   h.store.updatePresentation({ waitingText: "unrelated update" });
-  assert.equal(h.notifications.length, 2);
-  h.request.resolve({ ok: true, inviteId: "auto-game" });
-  await settle();
-  assert.equal(h.notifications.length, 3);
-  assert.equal(
-    required(h.notifications.at(-1)).presentation.homeVisible,
-    false,
-  );
-  assert.equal(
-    required(h.notifications.at(-1)).presentation.waitingText,
-    "matched",
-  );
-  const connect = h.effects.find(
-    (/** @type {{ name: string; }} */ effect) => effect.name === "connect",
-  );
-  assert.equal(required(connect).notifications, 2);
-  assert.equal(required(connect).snapshot.presentation.waitingText, "matched");
+  h.request.resolve(pending);
+  await started;
+  assert.deepEqual(h.notifications, ["waiting", "unrelated update", "pending"]);
+  assert.equal(h.session.pendingAutomatch?.inviteId, pending.inviteId);
+  assert.deepEqual(h.events, ["connect:auto-game"]);
+});
+
+test("dismissal during the pending callback prevents navigation", async () => {
+  const h = automatchHarness();
+  const started = h.start(h.dismiss);
+  h.request.resolve(pending);
+  await started;
+  assert.deepEqual(h.events, ["dismiss"]);
+  assert.equal(h.session.pendingAutomatch, null);
+});
+
+test("only the latest automatch can navigate the same session", async () => {
+  const h = automatchHarness();
+  const first = h.start(() => assert.fail("superseded response"));
+  h.dismiss();
+  h.dismiss();
+  const next = h.start();
+  h.request.resolve(pending);
+  await Promise.all([first, next]);
+  assert.deepEqual(h.events, ["dismiss", "connect:auto-game"]);
 });
 
 for (const outcome of ["resolve", "reject"]) {
-  for (const cancel of [false, true]) {
-    test(`late automatch ${outcome} is ignored after ${cancel ? "cancellation" : "session invalidation"}`, async () => {
-      const h = harness();
-      let responses = 0;
-      h.didClickAutomatchButton(() => responses++);
-      if (cancel) {
-        h.dismissPendingAutomatchTransition();
-        assert.equal(h.state().pendingAutomatchTransition, false);
-        assert.equal(h.state().isWaitingForInviteToGetAccepted, false);
-        assert.equal(required(h.effects.at(-1)).name, "automatch-enabled");
-        const effectCount = h.effects.length;
-        h.dismissPendingAutomatchTransition();
-        assert.equal(h.effects.length, effectCount);
-      } else {
-        h.invalidate();
-      }
-      const snapshot = h.store.getSnapshot();
-      const effectCount = h.effects.length;
-      if (outcome === "resolve")
-        h.request.resolve({ ok: true, inviteId: "stale" });
+  for (const canceled of [false, true]) {
+    test(`late automatch ${outcome} is ignored after ${canceled ? "dismissal" : "navigation"}`, async () => {
+      const h = automatchHarness();
+      const started = h.start(() => assert.fail("late response"));
+      if (canceled) h.dismiss();
+      else h.invalidate();
+      if (outcome === "resolve") h.request.resolve(pending);
       else h.request.reject(new Error("offline"));
-      await settle();
-      assert.equal(responses, 0);
-      assert.equal(h.effects.length, effectCount);
-      assert.equal(h.notifications.length, 1);
-      assert.strictEqual(h.store.getSnapshot(), snapshot);
+      await started;
+      assert.deepEqual(h.events, canceled ? ["dismiss"] : []);
     });
   }
 }
 
-test("automatch request failure clears pending state and reenables its separate UI", async () => {
-  const h = harness();
-  h.didClickAutomatchButton();
-  h.request.reject(new Error("offline"));
-  await settle();
-  assert.equal(h.state().pendingAutomatchTransition, false);
-  assert.equal(required(h.effects.at(-1)).name, "automatch-enabled");
-  assert.equal(required(h.effects.at(-1)).value, true);
-  assert.equal(h.notifications.length, 1);
-  h.store.updatePresentation({ waitingText: "retry" });
-  assert.equal(h.notifications.length, 2);
-});
+for (const outcome of ["decline", "reject"]) {
+  test(`automatch start failure (${outcome}) restores the current board`, async () => {
+    const h = automatchHarness();
+    const started = h.start();
+    h.session.activeRouteState = {
+      ...h.session.activeRouteState,
+      mode: "event",
+      path: "event/party",
+      eventId: "party",
+    };
+    if (outcome === "reject") h.request.reject(new Error("offline"));
+    else h.request.resolve({ ok: false });
+    await started;
+    assert.equal(h.session.pendingAutomatch, null);
+    assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
+    assert.deepEqual(h.events, ["dismiss", "reset:event/party"]);
+  });
+}
+
+for (const outcome of [
+  "canceled",
+  "declined",
+  "offline",
+  "navigated",
+  "restored",
+]) {
+  test(`pending automatch waits for cancellation (${outcome})`, async () => {
+    const h = automatchHarness();
+    const started = h.start((id) => h.events.push("pending:" + id));
+    const cancellation = h.cancel();
+    h.request.resolve(pending);
+    await new Promise(setImmediate);
+    assert.deepEqual(h.events, []);
+    if (outcome === "navigated") h.invalidate();
+    if (outcome === "restored") h.changeProfile();
+    if (outcome === "offline") h.cancellation.reject(new Error("offline"));
+    else h.cancellation.resolve({ ok: outcome !== "declined" });
+    await Promise.all([started, cancellation]);
+    if (outcome === "navigated") assert.deepEqual(h.events, []);
+    else if (outcome === "declined" || outcome === "offline") {
+      assert.deepEqual(h.events, [
+        "retry",
+        "pending:auto-game",
+        "connect:auto-game",
+      ]);
+    } else {
+      assert.deepEqual(h.events, ["dismiss", "reset:"]);
+      assert.equal(h.session.pendingAutomatch, null);
+      assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
+    }
+  });
+}
