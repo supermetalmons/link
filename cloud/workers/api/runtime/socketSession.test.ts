@@ -16,7 +16,9 @@ import {
 } from "@mons/shared/reactions";
 import { env as rawEnv } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApplicationDataUnavailable } from "../src/applicationDataControl.ts";
 import type { InviteReactions } from "../src/inviteReactions.ts";
+import { closeOnMaintenance } from "../src/socketSession.ts";
 import type {
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
@@ -223,6 +225,18 @@ afterEach(async () => {
 });
 
 describe("socket session lifetime", () => {
+  it("closes for maintenance and propagates other operation failures", async () => {
+    const close = vi.fn();
+    const handleError = closeOnMaintenance({ close });
+    await Promise.reject(new ApplicationDataUnavailable()).catch(handleError);
+    expect(close).toHaveBeenCalledWith(1012, "Service maintenance");
+    const failure = new Error("unexpected");
+    await expect(Promise.reject(failure).catch(handleError)).rejects.toBe(
+      failure,
+    );
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it.each([true, false])(
     "retires v1 reactions on a shared wake while preserving current sockets and data (authenticated=%s)",
     async (authenticated) => {

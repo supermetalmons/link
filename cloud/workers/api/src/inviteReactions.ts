@@ -13,11 +13,7 @@ import type {
   MatchPresentationSnapshot,
   UpdateMatchPresentationRequest,
 } from "@mons/shared/match-presentation";
-import {
-  REACTION_HEARTBEAT_REQUEST,
-  REACTION_HEARTBEAT_RESPONSE,
-  type InviteReaction,
-} from "@mons/shared/reactions";
+import type { InviteReaction } from "@mons/shared/reactions";
 import { DurableObject } from "cloudflare:workers";
 import { ApplicationDataUnavailable } from "./applicationDataControl.ts";
 import type {
@@ -79,7 +75,7 @@ import {
   type InviteReactionPublishResult,
 } from "./reactionChannel.ts";
 import { socketCapacityFull } from "./socketCapacity.ts";
-import { SocketSessions } from "./socketSession.ts";
+import { closeOnMaintenance, SocketSessions } from "./socketSession.ts";
 import {
   PARTICIPANT_SOCKET_TAGS,
   channelSocketTag,
@@ -747,71 +743,31 @@ export class InviteReactions extends DurableObject<Env> {
     );
   }
 
-  async webSocketMessage(
+  webSocketMessage(
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    try {
-      await this.withApplicationOperation(
-        "socket",
-        async () => {
-          if (!this.socketSessions.active(socket)) {
-            this.matchSync.closed(socket);
-            return;
-          }
-          if (message === REACTION_HEARTBEAT_REQUEST) {
-            this.socketSessions.send(socket, REACTION_HEARTBEAT_RESPONSE);
-            return;
-          }
-          socket.close(1008, "Reaction sockets are receive-only");
-          this.matchSync.closed(socket);
-        },
-        undefined,
+    return this.withApplicationOperation("socket", async () => {
+      const result = this.socketSessions.handleMessage(
+        socket,
+        message,
+        "Reaction sockets are receive-only",
       );
-    } catch (error) {
-      if (error instanceof ApplicationDataUnavailable) {
-        socket.close(1012, "Service maintenance");
-        return;
-      }
-      throw error;
-    }
+      if (result === "closed") this.matchSync.closed(socket);
+    }).catch(closeOnMaintenance(socket));
   }
 
-  async webSocketClose(socket: WebSocket): Promise<void> {
-    try {
-      await this.withApplicationOperation(
-        "socket",
-        async () => {
-          socket.close();
-          this.matchSync.closed(socket);
-        },
-        undefined,
-      );
-    } catch (error) {
-      if (error instanceof ApplicationDataUnavailable) {
-        socket.close(1012, "Service maintenance");
-        return;
-      }
-      throw error;
-    }
+  webSocketClose(socket: WebSocket): Promise<void> {
+    return this.withApplicationOperation("socket", async () => {
+      socket.close();
+      this.matchSync.closed(socket);
+    }).catch(closeOnMaintenance(socket));
   }
 
-  async webSocketError(socket: WebSocket): Promise<void> {
-    try {
-      await this.withApplicationOperation(
-        "socket",
-        async () => {
-          socket.close(1011, "Reaction connection failed");
-          this.matchSync.closed(socket);
-        },
-        undefined,
-      );
-    } catch (error) {
-      if (error instanceof ApplicationDataUnavailable) {
-        socket.close(1012, "Service maintenance");
-        return;
-      }
-      throw error;
-    }
+  webSocketError(socket: WebSocket): Promise<void> {
+    return this.withApplicationOperation("socket", async () => {
+      socket.close(1011, "Reaction connection failed");
+      this.matchSync.closed(socket);
+    }).catch(closeOnMaintenance(socket));
   }
 }

@@ -1056,7 +1056,10 @@ describe("live match snapshots", () => {
       channel.socket.addEventListener("close", resolve, { once: true }),
     );
     channel.socket.send(JSON.stringify({ type: "move" }));
-    expect((await closed).code).toBe(1008);
+    expect(await closed).toMatchObject({
+      code: 1008,
+      reason: "Reaction sockets are receive-only",
+    });
   });
 
   it("repairs lost notifications after five seconds and stops after the last subscriber", async () => {

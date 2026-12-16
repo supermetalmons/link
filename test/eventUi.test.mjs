@@ -185,8 +185,11 @@ const eventRecord = (values = {}) => {
 
 test("preserves symmetrical bracket geometry and disqualification connectors", () => {
   const rounds = [
-    round(0, 4, { "0_0": { winnerDisqualified: true } }),
-    round(1, 2),
+    round(0, 4, {
+      "0_0": { winnerDisqualified: true },
+      "0_3": { winnerDisqualified: true },
+    }),
+    round(1, 2, { "1_1": { winnerDisqualified: true } }),
     round(2, 1),
   ];
 
@@ -215,12 +218,38 @@ test("preserves symmetrical bracket geometry and disqualification connectors", (
       { key: "R1_0", x: 314, y: 68, width: 72, height: 40 },
     ],
   );
-  assert.deepEqual(layout.connectors[0], {
-    d: "M72,44H116Q126,44 126,54V68",
-    isBlocked: true,
-    crossX: 94,
-    crossY: 44,
-  });
+  assert.deepEqual(
+    layout.positions.map(({ match }) => match.matchKey),
+    ["0_0", "0_1", "1_0", "2_0", "0_2", "0_3", "1_1"],
+  );
+  assert.deepEqual(layout.connectors, [
+    {
+      d: "M72,44H116Q126,44 126,54V68",
+      isBlocked: true,
+      crossX: 94,
+      crossY: 44,
+    },
+    {
+      d: "M72,132H116Q126,132 126,122V108",
+      isBlocked: false,
+      crossX: null,
+      crossY: null,
+    },
+    { d: "M162,88H202", isBlocked: false, crossX: null, crossY: null },
+    {
+      d: "M404,44H360Q350,44 350,54V68",
+      isBlocked: false,
+      crossX: null,
+      crossY: null,
+    },
+    {
+      d: "M404,132H360Q350,132 350,122V108",
+      isBlocked: true,
+      crossX: 382,
+      crossY: 132,
+    },
+    { d: "M314,88H274", isBlocked: true, crossX: 294, crossY: 88 },
+  ]);
 });
 
 test("requires canonical bracket rounds and preserves bye and DQ side display", () => {

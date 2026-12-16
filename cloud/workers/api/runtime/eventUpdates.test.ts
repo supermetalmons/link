@@ -287,7 +287,10 @@ describe("event update rooms", () => {
       sender.socket.addEventListener("close", resolve, { once: true }),
     );
     sender.socket.send(JSON.stringify({ revision: 999 }));
-    expect((await rejected).code).toBe(1008);
+    expect(await rejected).toMatchObject({
+      code: 1008,
+      reason: "Event sockets are receive-only",
+    });
   });
 
   it("bounds per-user sockets without blocking other viewers", async () => {

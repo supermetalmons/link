@@ -159,30 +159,56 @@ for (const rejected of [false, true]) {
   });
 }
 
-test("cancel releases the owner's reservation and restores it after refusal", async (t) => {
-  const h = harness(t, ownProposal, { dust: 3 });
-  h.dependencies.materialStore.setFrozenMaterials(
-    { ...emptyMaterials, dust: 3 },
-    "ready",
-  );
-  /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerProposalRemovalResponse>} */
-  const pending = deferred();
-  h.dependencies.api.cancelWagerProposalViaApi = () => pending.promise;
-  const result = h.client.cancelWagerProposal();
-  await flush();
-  assert.equal(
-    required(h.dependencies.wagerStore.getWagerState()).proposals,
-    undefined,
-  );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 0);
-  pending.resolve({ ok: false, reason: "invite-not-found" });
-  await result;
-  assert.deepEqual(
-    required(h.dependencies.wagerStore.getWagerState()).proposals,
-    ownProposal.proposals,
-  );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 3);
-});
+for (const action of ["cancel", "decline"]) {
+  const cancel = action === "cancel";
+  const apiMethod = cancel
+    ? "cancelWagerProposalViaApi"
+    : "declineWagerProposalViaApi";
+  const method = cancel ? "cancelWagerProposal" : "declineWagerProposal";
+  for (const failure of ["refusal", "exception"]) {
+    test(`${action} restores the proposal and reservation after an API ${failure}`, async (t) => {
+      const state = cancel ? ownProposal : opponentProposal;
+      const h = harness(t, state, { dust: 3 });
+      const { materialStore, wagerStore, api } = h.dependencies;
+      materialStore.setFrozenMaterials({ ...emptyMaterials, dust: 3 }, "ready");
+      /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerProposalRemovalResponse>} */
+      const pending = deferred();
+      api[apiMethod] = () => pending.promise;
+      const result = h.client[method]();
+      await flush();
+      assert.equal(required(wagerStore.getWagerState()).proposals, undefined);
+      assert.equal(materialStore.getFrozenMaterials().dust, cancel ? 0 : 3);
+      const beforeRollback = h.events.frozen.length;
+      if (failure === "exception") {
+        pending.reject(new Error("offline"));
+        await assert.rejects(result, /offline/);
+      } else {
+        pending.resolve({ ok: false, reason: "invite-not-found" });
+        assert.deepEqual(await result, {
+          ok: false,
+          reason: "invite-not-found",
+        });
+      }
+      assert.deepEqual(wagerStore.getWagerState(), state);
+      assert.equal(materialStore.getFrozenMaterials().dust, 3);
+      assert.equal(h.events.frozen.length - beforeRollback, cancel ? 1 : 0);
+    });
+  }
+
+  test(`failed ${action} preserves a replacement proposal`, async (t) => {
+    const h = harness(t, cancel ? ownProposal : opponentProposal);
+    const { api, wagerStore } = h.dependencies;
+    const replacement = {
+      proposals: { [cancel ? "actor" : "opponent"]: proposal(6) },
+    };
+    api[apiMethod] = async () => {
+      wagerStore.setWagerState("finished", replacement);
+      return { ok: false, reason: "invite-not-found" };
+    };
+    await h.client[method]();
+    assert.equal(wagerStore.getWagerState(), replacement);
+  });
+}
 
 test("declining only removes the opponent proposal and never changes the owner's reservations", async (t) => {
   const state = { proposals: { actor: proposal(2), opponent: proposal(3) } };
@@ -230,24 +256,22 @@ test("accepting replaces a prior reservation and applies a smaller confirmed amo
   assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 3);
 });
 
-test("refused acceptance restores both proposals and their prior frozen balance", async (t) => {
-  const state = { proposals: { actor: proposal(2), opponent: proposal(5) } };
-  const h = harness(t, state, { dust: 2 });
-  h.dependencies.api.acceptWagerProposalViaApi = async () => ({
-    ok: false,
-    reason: "invite-not-found",
+for (const failure of ["refusal", "exception"]) {
+  test(`acceptance restores both proposals and their frozen balance after an API ${failure}`, async (t) => {
+    const state = { proposals: { actor: proposal(2), opponent: proposal(5) } };
+    const h = harness(t, state, { dust: 2 });
+    h.dependencies.api.acceptWagerProposalViaApi = async () => {
+      if (failure === "exception") throw new Error("offline");
+      return { ok: false, reason: "invite-not-found" };
+    };
+    const result = h.client.acceptWagerProposal();
+    if (failure === "exception") await assert.rejects(result, /offline/);
+    else
+      assert.deepEqual(await result, { ok: false, reason: "invite-not-found" });
+    assert.deepEqual(h.dependencies.wagerStore.getWagerState(), state);
+    assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
   });
-  await h.client.acceptWagerProposal();
-  assert.deepEqual(
-    required(h.dependencies.wagerStore.getWagerState()).proposals,
-    state.proposals,
-  );
-  assert.equal(
-    required(h.dependencies.wagerStore.getWagerState()).agreed,
-    undefined,
-  );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
-});
+}
 
 test("failed commands cannot roll back a settlement published while they were pending", async (t) => {
   const h = harness(t, opponentProposal);

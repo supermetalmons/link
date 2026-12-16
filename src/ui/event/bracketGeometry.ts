@@ -333,224 +333,93 @@ export const computeSymmetricalBracket = (
     maxBottom = Math.max(maxBottom, y + layout.height);
   };
   const pushConnector = (
+    source: EventMatch | undefined,
     d: string,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    isBlocked: boolean,
-    crossPoint?: { x: number; y: number },
+    crossPoint: { x: number; y: number },
   ): void => {
+    const isBlocked = source?.winnerDisqualified === true;
     connectors.push({
       d,
       isBlocked,
-      crossX: isBlocked ? (crossPoint?.x ?? (x1 + x2) / 2) : null,
-      crossY: isBlocked ? (crossPoint?.y ?? (y1 + y2) / 2) : null,
+      crossX: isBlocked ? crossPoint.x : null,
+      crossY: isBlocked ? crossPoint.y : null,
     });
   };
 
-  for (let r = 0; r < sideRounds; r++) {
-    const layout = roundLayouts[r]!;
-    const x = colX(r);
-    const roundMatches = getSortedMatches(rounds[r]!);
-    const perSideCount = Math.ceil(roundMatches.length / 2);
+  const sideRoundMatches = rounds.slice(0, sideRounds).map(getSortedMatches);
+  const finalX = colX(sideRounds);
+  const layoutSide = (side: "L" | "R"): void => {
+    const isLeft = side === "L";
+    const matchesByRound = sideRoundMatches.map((matches) => {
+      const split = Math.ceil(matches.length / 2);
+      return isLeft ? matches.slice(0, split) : matches.slice(split);
+    });
 
-    for (let m = 0; m < perSideCount; m++) {
-      const match = roundMatches[m]!;
-      const y = getBracketMatchTop(r, m, layout.height);
-      pushPosition(x, y, `L${r}_${m}`, match, layout);
-    }
+    for (const [r, matches] of matchesByRound.entries()) {
+      const layout = roundLayouts[r]!;
+      const column = isLeft ? r : totalCols - 1 - r;
+      const x = colX(column);
+      const sourceX = isLeft ? x + layout.width : x;
 
-    if (r < sideRounds - 1) {
-      const nextX = colX(r + 1);
+      for (const [m, match] of matches.entries()) {
+        const y = getBracketMatchTop(r, m, layout.height);
+        pushPosition(x, y, `${side}${r}_${m}`, match, layout);
+      }
+
+      if (r === sideRounds - 1) {
+        const sourceY = getBracketMatchCenterY(r, 0, layout.height);
+        const targetX = isLeft ? finalX : finalX + finalLayout.width;
+        const targetY = getBracketMatchCenterY(r, 0, finalLayout.height);
+        pushConnector(
+          matches[0],
+          buildClassicElbowConnectorPath(sourceX, sourceY, targetX, targetY),
+          getClassicElbowConnectorCrossPoint(
+            sourceX,
+            sourceY,
+            targetX,
+            targetY,
+          ),
+        );
+        continue;
+      }
+
       const nextLayout = roundLayouts[r + 1]!;
-      const nextPerSideCount = Math.ceil(
-        getSortedMatches(rounds[r + 1]!).length / 2,
-      );
-      for (let j = 0; j < nextPerSideCount; j++) {
-        const srcA = 2 * j;
-        const srcB = 2 * j + 1;
-        if (srcA >= perSideCount) {
-          continue;
-        }
-        const y1 = getBracketMatchCenterY(r, srcA, layout.height);
-        const nextMatchTop = getBracketMatchTop(r + 1, j, nextLayout.height);
-        const sx = x + layout.width;
-        const sourceMatchA = roundMatches[srcA];
-        if (nextLayout.useCompactEntry) {
-          const entryX = nextX + nextLayout.width / 2;
-          pushConnector(
-            buildClassicTopBottomEntryConnectorPath(
-              sx,
-              y1,
-              entryX,
-              nextMatchTop,
-            ),
-            sx,
-            y1,
+      if (!nextLayout.useCompactEntry) continue;
+      const nextX = colX(isLeft ? column + 1 : column - 1);
+      const entryX = nextX + nextLayout.width / 2;
+      const nextMatches = matchesByRound[r + 1]!;
+      for (const [m, match] of matches.entries()) {
+        const targetIndex = Math.floor(m / 2);
+        if (targetIndex >= nextMatches.length) break;
+        const sourceY = getBracketMatchCenterY(r, m, layout.height);
+        const top = getBracketMatchTop(r + 1, targetIndex, nextLayout.height);
+        const entryY = m % 2 === 0 ? top : top + nextLayout.height;
+        pushConnector(
+          match,
+          buildClassicTopBottomEntryConnectorPath(
+            sourceX,
+            sourceY,
             entryX,
-            nextMatchTop,
-            sourceMatchA?.winnerDisqualified === true,
-            getClassicTopBottomEntryConnectorCrossPoint(
-              sx,
-              y1,
-              entryX,
-              nextMatchTop,
-            ),
-          );
-          if (srcB < perSideCount) {
-            const y2 = getBracketMatchCenterY(r, srcB, layout.height);
-            const sourceMatchB = roundMatches[srcB];
-            pushConnector(
-              buildClassicTopBottomEntryConnectorPath(
-                sx,
-                y2,
-                entryX,
-                nextMatchTop + nextLayout.height,
-              ),
-              sx,
-              y2,
-              entryX,
-              nextMatchTop + nextLayout.height,
-              sourceMatchB?.winnerDisqualified === true,
-              getClassicTopBottomEntryConnectorCrossPoint(
-                sx,
-                y2,
-                entryX,
-                nextMatchTop + nextLayout.height,
-              ),
-            );
-          }
-        }
+            entryY,
+          ),
+          getClassicTopBottomEntryConnectorCrossPoint(
+            sourceX,
+            sourceY,
+            entryX,
+            entryY,
+          ),
+        );
       }
     }
+  };
 
-    if (r === sideRounds - 1) {
-      const y = getBracketMatchCenterY(r, 0, layout.height);
-      const sx = x + layout.width;
-      const ex = colX(sideRounds);
-      const finalY = getBracketMatchCenterY(r, 0, finalLayout.height);
-      pushConnector(
-        buildClassicElbowConnectorPath(sx, y, ex, finalY),
-        sx,
-        y,
-        ex,
-        finalY,
-        roundMatches[0]?.winnerDisqualified === true,
-        getClassicElbowConnectorCrossPoint(sx, y, ex, finalY),
-      );
-    }
+  layoutSide("L");
+  const finalMatch = getSortedMatches(rounds[sideRounds]!)[0];
+  if (finalMatch) {
+    const y = getBracketMatchTop(sideRounds - 1, 0, finalLayout.height);
+    pushPosition(finalX, y, "FINAL", finalMatch, finalLayout);
   }
-
-  {
-    const x = colX(sideRounds);
-    const finalRound = rounds[totalRounds - 1]!;
-    const finalMatches = getSortedMatches(finalRound);
-    const match = finalMatches[0];
-    if (match) {
-      const y = getBracketMatchTop(sideRounds - 1, 0, finalLayout.height);
-      pushPosition(x, y, "FINAL", match, finalLayout);
-    }
-  }
-
-  for (let r = 0; r < sideRounds; r++) {
-    const layout = roundLayouts[r]!;
-    const col = 2 * sideRounds - r;
-    const x = colX(col);
-    const roundMatches = getSortedMatches(rounds[r]!);
-    const totalCount = roundMatches.length;
-    const perSideCount = Math.ceil(totalCount / 2);
-    const offset = perSideCount;
-
-    for (let m = 0; m < totalCount - perSideCount; m++) {
-      const match = roundMatches[offset + m]!;
-      const y = getBracketMatchTop(r, m, layout.height);
-      pushPosition(x, y, `R${r}_${m}`, match, layout);
-    }
-
-    if (r < sideRounds - 1) {
-      const innerCol = 2 * sideRounds - (r + 1);
-      const innerX = colX(innerCol);
-      const nextLayout = roundLayouts[r + 1]!;
-      const nextRoundMatches = getSortedMatches(rounds[r + 1]!);
-      const nextTotalCount = nextRoundMatches.length;
-      const nextPerSide = Math.ceil(nextTotalCount / 2);
-      const innerMatchCount = nextTotalCount - nextPerSide;
-      const currentSideCount = totalCount - perSideCount;
-      for (let j = 0; j < innerMatchCount; j++) {
-        const srcA = 2 * j;
-        const srcB = 2 * j + 1;
-        if (srcA >= currentSideCount) {
-          continue;
-        }
-        const y1 = getBracketMatchCenterY(r, srcA, layout.height);
-        const nextMatchTop = getBracketMatchTop(r + 1, j, nextLayout.height);
-        const sx = x;
-        const sourceMatchA = roundMatches[offset + srcA];
-        if (nextLayout.useCompactEntry) {
-          const entryX = innerX + nextLayout.width / 2;
-          pushConnector(
-            buildClassicTopBottomEntryConnectorPath(
-              sx,
-              y1,
-              entryX,
-              nextMatchTop,
-            ),
-            sx,
-            y1,
-            entryX,
-            nextMatchTop,
-            sourceMatchA?.winnerDisqualified === true,
-            getClassicTopBottomEntryConnectorCrossPoint(
-              sx,
-              y1,
-              entryX,
-              nextMatchTop,
-            ),
-          );
-          if (srcB < currentSideCount) {
-            const y2 = getBracketMatchCenterY(r, srcB, layout.height);
-            const sourceMatchB = roundMatches[offset + srcB];
-            pushConnector(
-              buildClassicTopBottomEntryConnectorPath(
-                sx,
-                y2,
-                entryX,
-                nextMatchTop + nextLayout.height,
-              ),
-              sx,
-              y2,
-              entryX,
-              nextMatchTop + nextLayout.height,
-              sourceMatchB?.winnerDisqualified === true,
-              getClassicTopBottomEntryConnectorCrossPoint(
-                sx,
-                y2,
-                entryX,
-                nextMatchTop + nextLayout.height,
-              ),
-            );
-          }
-        }
-      }
-    }
-
-    if (r === sideRounds - 1) {
-      const y = getBracketMatchCenterY(r, 0, layout.height);
-      const sx = x;
-      const ex = colX(sideRounds) + finalLayout.width;
-      const finalY = getBracketMatchCenterY(r, 0, finalLayout.height);
-      pushConnector(
-        buildClassicElbowConnectorPath(sx, y, ex, finalY),
-        sx,
-        y,
-        ex,
-        finalY,
-        roundMatches[offset]?.winnerDisqualified === true,
-        getClassicElbowConnectorCrossPoint(sx, y, ex, finalY),
-      );
-    }
-  }
+  layoutSide("R");
 
   return {
     width,

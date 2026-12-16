@@ -1,4 +1,9 @@
+import {
+  REACTION_HEARTBEAT_REQUEST,
+  REACTION_HEARTBEAT_RESPONSE,
+} from "@mons/shared/reactions";
 import { isSessionId } from "@mons/shared/session-auth";
+import { ApplicationDataUnavailable } from "./applicationDataControl.ts";
 import type { SessionIdentity } from "./sessionAuth.ts";
 import {
   nextSocketAttachmentExpiry,
@@ -49,6 +54,13 @@ export function socketSessionCurrent(session: SocketSession): boolean {
   return !session.authenticated || session.authExpiresAtMs > Date.now();
 }
 
+export function closeOnMaintenance(socket: Pick<WebSocket, "close">) {
+  return (error: unknown): void => {
+    if (!(error instanceof ApplicationDataUnavailable)) throw error;
+    socket.close(1012, "Service maintenance");
+  };
+}
+
 function closeSocket(socket: WebSocket, code: number, reason: string): void {
   try {
     socket.close(code, reason);
@@ -85,6 +97,20 @@ export class SocketSessions {
     } catch {
       closeSocket(socket, 1011, "Socket delivery failed");
     }
+  }
+
+  handleMessage(
+    socket: WebSocket,
+    message: string | ArrayBuffer,
+    receiveOnlyReason: string,
+  ): "heartbeat" | "closed" {
+    if (!this.active(socket)) return "closed";
+    if (message === REACTION_HEARTBEAT_REQUEST) {
+      this.send(socket, REACTION_HEARTBEAT_RESPONSE);
+      return "heartbeat";
+    }
+    socket.close(1008, receiveOnlyReason);
+    return "closed";
   }
 
   nextExpiry(): number | null {

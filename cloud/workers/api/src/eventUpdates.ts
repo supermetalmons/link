@@ -1,8 +1,4 @@
 import { DurableObject } from "cloudflare:workers";
-import {
-  REACTION_HEARTBEAT_REQUEST,
-  REACTION_HEARTBEAT_RESPONSE,
-} from "@mons/shared/reactions";
 import type {
   ApplicationAdmission,
   ApplicationAdmissionKind,
@@ -23,6 +19,7 @@ import {
   readApplicationRpcAdmission,
 } from "./applicationRoomRpc.ts";
 import { EventUpdatesRoom } from "./eventUpdatesRoom.ts";
+import { closeOnMaintenance } from "./socketSession.ts";
 
 export class EventUpdates extends DurableObject<Env> {
   private initialization: Promise<void> | null = null;
@@ -105,51 +102,28 @@ export class EventUpdates extends DurableObject<Env> {
     return this.withApplicationOperation("alarm", () => this.room.alarm());
   }
 
-  async webSocketMessage(
+  webSocketMessage(
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    try {
-      await this.withApplicationOperation("socket", async () => {
-        if (!this.room.sessions.active(socket)) return;
-        if (message === REACTION_HEARTBEAT_REQUEST) {
-          this.room.sessions.send(socket, REACTION_HEARTBEAT_RESPONSE);
-          return;
-        }
-        socket.close(1008, "Event sockets are receive-only");
-      });
-    } catch (error) {
-      if (error instanceof ApplicationDataUnavailable) {
-        socket.close(1012, "Service maintenance");
-        return;
-      }
-      throw error;
-    }
-  }
-
-  async webSocketClose(socket: WebSocket): Promise<void> {
-    try {
-      await this.withApplicationOperation("socket", async () => socket.close());
-    } catch (error) {
-      if (error instanceof ApplicationDataUnavailable) {
-        socket.close(1012, "Service maintenance");
-        return;
-      }
-      throw error;
-    }
-  }
-
-  async webSocketError(socket: WebSocket): Promise<void> {
-    try {
-      await this.withApplicationOperation("socket", async () =>
-        socket.close(1011, "Socket failure"),
+    return this.withApplicationOperation("socket", async () => {
+      this.room.sessions.handleMessage(
+        socket,
+        message,
+        "Event sockets are receive-only",
       );
-    } catch (error) {
-      if (error instanceof ApplicationDataUnavailable) {
-        socket.close(1012, "Service maintenance");
-        return;
-      }
-      throw error;
-    }
+    }).catch(closeOnMaintenance(socket));
+  }
+
+  webSocketClose(socket: WebSocket): Promise<void> {
+    return this.withApplicationOperation("socket", async () =>
+      socket.close(),
+    ).catch(closeOnMaintenance(socket));
+  }
+
+  webSocketError(socket: WebSocket): Promise<void> {
+    return this.withApplicationOperation("socket", async () =>
+      socket.close(1011, "Socket failure"),
+    ).catch(closeOnMaintenance(socket));
   }
 }
