@@ -299,15 +299,16 @@ npm run manage:event-prize-withdrawals -- --resume
 
 Freeze storage before terminating a withdrawal Workflow or changing its schema. After freezing, confirm `activeLeases` is zero before changing its coordinated state.
 
-After promoting a candidate, trigger a unique read-only preflight and inspect the exact instance before resuming withdrawal storage:
+After promoting a candidate, run a unique read-only preflight before resuming withdrawal storage. Use `--body` to send `instance_id` and the nested `params` object together. The pinned CLI sends `--params` as a string, which the Workflow rejects.
 
 ```sh
 event_prize_preflight_id="preflight-$(date -u +%Y%m%d%H%M%S)-$$"
-npm run cf:maintenance -- workflows instances create mons-link-event-prize-withdrawal-data1 --params '{"schemaVersion":2,"dataEpoch":1,"kind":"preflight"}' --instance-id "$event_prize_preflight_id"
+event_prize_preflight_body=$(printf '{"instance_id":"%s","params":{"schemaVersion":2,"dataEpoch":1,"kind":"preflight"}}' "$event_prize_preflight_id")
+npm run cf:maintenance -- workflows instances create mons-link-event-prize-withdrawal-data1 --body "$event_prize_preflight_body"
 npm run cf:maintenance -- workflows instances get "$event_prize_preflight_id" --workflow-name mons-link-event-prize-withdrawal-data1
 ```
 
-The preflight must complete with `{"ok":true,"status":"ready"}`. It validates the encrypted wallet identity, Metaplex runtimes, and a read-only Helius request without building or sending a transaction.
+Confirm that `create` returns the requested `id` and the published Workflow's `version_id`. If the instance is queued or running, repeat only the `get` command for the same ID. The preflight must complete with `{"ok":true,"status":"ready"}`. It validates the encrypted wallet identity, Metaplex runtimes, and a read-only Helius request without building or sending a transaction.
 
 ## Queue and Workflow operations
 
