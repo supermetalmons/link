@@ -25,6 +25,7 @@ import {
 } from "../src/automatch.ts";
 import { GameSessionMutationLeaseReleaseFailure } from "../src/gameSessionMutations.ts";
 import type { AutomatchRepository } from "../src/gameplayContracts.ts";
+import type { GameSessionPort } from "../src/gameSessionContracts.ts";
 import { GameSessionMutationLockFailure } from "../src/gameplayCoordinationD1.ts";
 import type { GameplayProfile } from "../src/gameplayRepository.ts";
 import { cancelAutomatch as cancelAutomatchImpl } from "../src/gameplayRoute.ts";
@@ -300,12 +301,9 @@ function repository(
     patchStateRoot: _ignoredPatch,
     ...remainingOverrides
   } = overrides;
-  const source: Omit<
-    AutomatchRepository,
-    keyof import("../src/gameSessionContracts.ts").GameSessionPort
-  > &
+  const source: Omit<AutomatchRepository, keyof GameSessionPort> &
     LegacyGameplayTestMethods &
-    Pick<AutomatchRepository, "readInviteMetadata"> = {
+    Pick<GameSessionPort, "readInviteMetadata"> = {
     automatchPersistence: createAutomatchPersistenceStub({
       readQueuedByLogins: createAutomatchQueueLookup(getStatePath),
     }),
@@ -1878,14 +1876,14 @@ test("cancellation rejects stale queue and invite snapshots", async (t) => {
     await t.test(name, async () => {
       const value = repository();
       const dispatched: string[] = [];
-      value.readAutomatchEntry = async () =>
-        decodeAutomatchEntry({ ...queued.data, ...queue });
-      value.readInviteMetadata = async () =>
-        retainedInviteSourceFixture({
+      value.readAutomatchInvite = async () => ({
+        entry: decodeAutomatchEntry({ ...queued.data, ...queue }),
+        invite: retainedInviteSourceFixture({
           hostId: identity.uid,
           guestId: null,
           ...invite,
-        });
+        }),
+      });
       value.commitSessionChanges = async () => assert.fail("unexpected commit");
 
       const canceled = await cancelQueuedAutomatch(queued, value, {
@@ -1917,9 +1915,10 @@ test("cancellations with Telegram disabled request only the profile projection",
       let committed: Parameters<
         AutomatchRepository["commitSessionChanges"]
       >[0] = [];
-      value.readAutomatchEntry = async () => decodeAutomatchEntry(queued.data);
-      value.readInviteMetadata = async () =>
-        retainedInviteSourceFixture({ hostId: identity.uid });
+      value.readAutomatchInvite = async () => ({
+        entry: decodeAutomatchEntry(queued.data),
+        invite: retainedInviteSourceFixture({ hostId: identity.uid }),
+      });
       value.commitSessionChanges = async (changes) => {
         events.push("commit");
         committed = changes;
@@ -1981,15 +1980,15 @@ test("cancellation requires the matching outbox request to prove an ambiguous co
   let proofReads = 0;
   const dispatched: string[] = [];
   const patchError = new Error("cancel-response-lost");
-  value.readAutomatchEntry = async () =>
-    decodeAutomatchEntry(attempted ? null : queued.data);
-  value.readInviteMetadata = async () =>
-    retainedInviteSourceFixture({
+  value.readAutomatchInvite = async () => ({
+    entry: decodeAutomatchEntry(attempted ? null : queued.data),
+    invite: retainedInviteSourceFixture({
       hostId: identity.uid,
       guestId: null,
       automatchStateHint: attempted ? "canceled" : "pending",
       automatchCanceledAt: attempted ? 2 : null,
-    });
+    }),
+  });
   value.readAutomatchProfileOutbox = async () => {
     proofReads += 1;
     return createAutomatchProfileOutboxSnapshot(
@@ -2032,13 +2031,15 @@ test("a committed cancellation dispatches in order despite a release-only failur
   const value = repository();
   const events: string[] = [];
   const dispatched: unknown[] = [];
-  value.readAutomatchEntry = async () => {
+  value.readAutomatchInvite = async () => {
     assert.deepEqual(events, []);
-    return decodeAutomatchEntry(queued.data);
-  };
-  value.readInviteMetadata = async () => {
-    assert.deepEqual(events, []);
-    return retainedInviteSourceFixture({ hostId: identity.uid, guestId: null });
+    return {
+      entry: decodeAutomatchEntry(queued.data),
+      invite: retainedInviteSourceFixture({
+        hostId: identity.uid,
+        guestId: null,
+      }),
+    };
   };
   value.readAutomatchProfileOutbox = async () =>
     assert.fail("unexpected proof read");
@@ -3712,11 +3713,13 @@ for (const reason of [
             {}
         : {};
     };
-    value.readAutomatchEntry = async () =>
-      decodeAutomatchEntry({ uid: selectedUid });
-    value.readInviteMetadata = async () => {
+    value.readAutomatchInvite = async (_inviteId, signal) => {
+      assert.equal(signal, controller.signal);
       preparations++;
-      return null;
+      return {
+        entry: decodeAutomatchEntry({ uid: selectedUid }),
+        invite: null,
+      };
     };
     value.commitSessionChanges = async () => assert.fail("unexpected-commit");
 
@@ -3775,13 +3778,16 @@ test("checks cancellation after the fourth failed preparation and preserves ID-b
     uids.includes("host-uid")
       ? decodeAutomatchEntries({ [inviteId]: entry }) || {}
       : {};
-  value.readAutomatchEntry = async () => decodeAutomatchEntry(entry);
-  value.readInviteMetadata = async () => {
+  value.readAutomatchInvite = async (_inviteId, signal) => {
+    assert.equal(signal, controller.signal);
     if (++preparations === 4) controller.abort(new Error("caller-aborted"));
-    return retainedInviteSourceFixture({
-      hostId: "host-uid",
-      guestId: "racing-guest",
-    });
+    return {
+      entry: decodeAutomatchEntry(entry),
+      invite: retainedInviteSourceFixture({
+        hostId: "host-uid",
+        guestId: "racing-guest",
+      }),
+    };
   };
   value.commitSessionChanges = async () => assert.fail("unexpected-commit");
 

@@ -257,6 +257,13 @@ export function rawGameplayTestPort(
     async readInviteMetadataMany(ids, signal) {
       return Promise.all(ids.map((id) => this.readInviteMetadata(id, signal)));
     },
+    async readAutomatchInvite(id, signal) {
+      const [entry, invite] = await Promise.all([
+        this.readAutomatchEntry(id, signal),
+        this.readInviteMetadata(id, signal),
+      ]);
+      return { entry, invite };
+    },
     readAutomatchEntry: (id, signal) =>
       retainedAutomatchReadFixture(
         "automatch",

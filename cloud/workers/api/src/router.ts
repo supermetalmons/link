@@ -1,8 +1,12 @@
 import { MATCH_SNAPSHOT_PATH } from "@mons/shared/game-sessions";
-import { APPLICATION_RELEASE_PATH } from "@mons/shared/data-contract";
+import {
+  APPLICATION_DATA_EPOCH,
+  APPLICATION_RELEASE_PATH,
+} from "@mons/shared/data-contract";
 import {
   ApplicationDataUnavailable,
   readApplicationDataControl,
+  type ApplicationDataControl,
 } from "./applicationDataControl.ts";
 import { runApplicationOperation } from "./applicationExecution.ts";
 import {
@@ -274,27 +278,14 @@ async function dispatchRequest(
   }
   if (route?.needsContext && !ctx)
     return jsonResponse({ ok: false, error: "unavailable" }, 503);
-  if (request.method !== "OPTIONS") {
-    try {
-      const gate = gateApplicationRequest(
-        request,
-        await readApplicationDataControl(env.PROFILE_GAMES_DB),
-      );
-      if (gate) return gate;
-    } catch {
-      return applicationContractResponse(request, "maintenance");
-    }
-  }
-  if (!route) return jsonResponse({ ok: false, error: "not-found" }, 404);
-  const run = (
+  const run = async (
     admittedEnv: Env,
     admittedContext: WorkerExecutionContext | undefined,
   ) => {
+    if (!route) return jsonResponse({ ok: false, error: "not-found" }, 404);
     if (route.needsContext) {
       if (!admittedContext)
-        return Promise.resolve(
-          jsonResponse({ ok: false, error: "unavailable" }, 503),
-        );
+        return jsonResponse({ ok: false, error: "unavailable" }, 503);
       return route.run({
         request,
         env: admittedEnv,
@@ -305,8 +296,22 @@ async function dispatchRequest(
     return route.run({ request, env: admittedEnv, overrides });
   };
   if (request.method === "OPTIONS") return run(env, ctx);
+  let control: ApplicationDataControl;
   try {
-    return await runApplicationOperation(env, "http", 1, run, ctx);
+    control = await readApplicationDataControl(env.PROFILE_GAMES_DB);
+    const gate = gateApplicationRequest(request, control);
+    if (gate) return gate;
+  } catch {
+    return applicationContractResponse(request, "maintenance");
+  }
+  try {
+    return await runApplicationOperation(
+      env,
+      { kind: "http", control },
+      APPLICATION_DATA_EPOCH,
+      run,
+      ctx,
+    );
   } catch (error) {
     if (error instanceof ApplicationDataUnavailable)
       return applicationContractResponse(request, "maintenance");

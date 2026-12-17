@@ -1,5 +1,4 @@
 import {
-  readInviteDocument,
   inviteTrimmedParticipants,
   inviteProjectionState,
   mergeInviteAutomatchOperation,
@@ -472,12 +471,11 @@ async function persistExistingAutomatchReceipt(
       leaseOperationId: request.operationId,
       selectionConflict: "reconcile",
       prepare: async () => {
-        const [queueValue, inviteValue] = await Promise.all([
-          repository.readAutomatchEntry(inviteId, signal),
-          repository.readInviteMetadata(inviteId, signal),
-        ]);
-        const queueUid = normalizeString(queueValue?.uid);
-        const invite = readInviteDocument(inviteValue);
+        const { entry, invite } = await repository.readAutomatchInvite(
+          inviteId,
+          signal,
+        );
+        const queueUid = normalizeString(entry?.uid);
         const { hostId, guestId } = inviteTrimmedParticipants(invite);
         if (!invite || !owned.has(hostId)) return null;
         let response: SuccessfulStartAutomatchResponse;
@@ -638,14 +636,11 @@ async function runAutomatchCandidateAttempts(
         leaseOperationId: profileGameProjectionTask.requestId,
         selectionConflict: "rethrow",
         prepare: async () => {
-          const [currentQueueValue, currentInviteValue] = await Promise.all([
-            repository.readAutomatchEntry(queued.inviteId, signal),
-            repository.readInviteMetadata(queued.inviteId, signal),
-          ]);
-          const currentInvite = readInviteDocument(currentInviteValue);
+          const { entry, invite: currentInvite } =
+            await repository.readAutomatchInvite(queued.inviteId, signal);
           const participants = inviteTrimmedParticipants(currentInvite);
           if (
-            normalizeString(currentQueueValue?.uid) !== existingUid ||
+            normalizeString(entry?.uid) !== existingUid ||
             participants.hostId !== existingUid ||
             participants.guestId
           ) {

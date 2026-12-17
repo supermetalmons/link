@@ -1,4 +1,5 @@
 export type D1FailureKind =
+  | "application-admission-closed"
   | "event-conflict"
   | "profile-conflict"
   | "username-conflict"
@@ -23,6 +24,8 @@ export function classifyD1Failure(error: unknown): D1FailureKind {
         "",
       );
     switch (message) {
+      case "application-admission-closed":
+        return "application-admission-closed";
       case "UNIQUE constraint failed: event_transaction_guards.singleton":
         return "event-conflict";
       case "NOT NULL constraint failed: profile_transaction_guards.singleton":

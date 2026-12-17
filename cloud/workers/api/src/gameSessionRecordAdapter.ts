@@ -1,3 +1,4 @@
+import { readInviteDocument } from "@mons/shared/invite-records";
 import {
   decodeAutomatchEntries,
   decodeAutomatchEntry,
@@ -30,6 +31,13 @@ export function createTypedGameSessionPort(
       raw.commitSessionChanges(changes, signal),
     readAutomatchEntry: async (id, signal) =>
       decodeAutomatchEntry(await raw.readAutomatchEntry(id, signal)),
+    async readAutomatchInvite(id, signal) {
+      const { entry, invite } = await raw.readAutomatchInvite(id, signal);
+      return {
+        entry: decodeAutomatchEntry(entry),
+        invite: readInviteDocument(invite),
+      };
+    },
     listAutomatchEntriesByLogin: async (uid, limit, signal) =>
       decodeAutomatchEntries(
         await raw.listAutomatchEntriesByLogin(uid, limit, signal),

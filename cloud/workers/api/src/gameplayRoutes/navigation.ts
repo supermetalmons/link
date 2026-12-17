@@ -1,5 +1,4 @@
 import {
-  readInviteDocument,
   inviteTrimmedParticipants,
   inviteProjectionState,
 } from "@mons/shared/invite-records";
@@ -47,11 +46,7 @@ export async function removeNavigationGame(
   if (!profileId) {
     return skippedNavigationResponse(inviteId, "profile-unresolved");
   }
-  const [inviteValue, automatchValue] = await Promise.all([
-    repository.readInviteMetadata(inviteId),
-    repository.readAutomatchEntry(inviteId),
-  ]);
-  const invite = readInviteDocument(inviteValue);
+  const { entry, invite } = await repository.readAutomatchInvite(inviteId);
   if (!invite) {
     return skippedNavigationResponse(inviteId, "invite-missing");
   }
@@ -62,7 +57,7 @@ export async function removeNavigationGame(
   if (
     inferAutomatchStateHint({
       inviteId,
-      queueValue: automatchValue !== null,
+      queueValue: entry !== null,
       hasGuest: false,
       storedStateHint: inviteProjectionState(invite).automatchStateHint,
     }) === "pending"

@@ -312,6 +312,11 @@ describe("scheduled event recovery D1 cursor", () => {
           eventId: `ordinary-in-reminder-window-${index}`,
           startAtMs: reminderStart + index,
         })),
+        ...Array.from({ length: 200 }, (_, index) => ({
+          eventId: `uncatalogued-sunday-${index}`,
+          startAtMs: prizeStart + index,
+          isSundayMons: true,
+        })),
         ...Array.from({ length: 2_005 }, (_, index) => ({
           eventId: `future-sunday-${index}`,
           startAtMs: throughMs + 1 + index,
@@ -342,10 +347,12 @@ describe("scheduled event recovery D1 cursor", () => {
           .bind(...read.values)
           .all<{ detail: string }>();
         const details = plan.results.map(({ detail }) => detail).join("\n");
-        const prizeQuery = read.sql.includes("WHERE event_id IN");
+        const prizeQuery = read.sql.includes("AS announcement_covered");
         if (prizeQuery) {
           expect(read.values).toEqual([
             JSON.stringify(Object.keys(EVENT_PRIZE_CONFIGS)),
+            prizeStart,
+            prizeStart + SCHEDULED_EVENT_RECOVERY_MARGIN_MS,
           ]);
         }
         const reminderQuery = read.sql.includes(
@@ -368,6 +375,43 @@ describe("scheduled event recovery D1 cursor", () => {
       }
     },
   );
+
+  it("bounds prize reads by catalog size when Sunday index statistics are stale", async () => {
+    const nowMs = 1_000_000;
+    const prizeStart = nowMs + EVENT_ANNOUNCEMENT_SPECS.prizes.leadMs;
+    await seedEvents(
+      Array.from({ length: 200 }, (_, index) => ({
+        eventId: `ordinary-${index}`,
+        startAtMs: nowMs + index,
+      })),
+    );
+    await db.prepare("ANALYZE event_records_canonical").run();
+    await seedEvents([
+      ...Array.from({ length: 200 }, (_, index) => ({
+        eventId: `uncatalogued-sunday-${index}`,
+        startAtMs: prizeStart + index,
+        isSundayMons: true,
+      })),
+      {
+        eventId: "z3oj52Iiime",
+        startAtMs: prizeStart + 5 * 60_000,
+        isSundayMons: true,
+      },
+    ]);
+    const { store, reads } = await observedRecoveryStore();
+    const rows = await store.listUrgent(
+      prizeStart + SCHEDULED_EVENT_RECOVERY_MARGIN_MS,
+      nowMs,
+    );
+    expect(rows[0]!.cursor.eventId).toBe("z3oj52Iiime");
+    const prizeRead = reads.find((read) =>
+      read.sql.includes("AS announcement_covered"),
+    );
+    expect(prizeRead?.count).toBe(1);
+    expect(prizeRead?.rowsRead).toBeLessThanOrEqual(
+      4 * (Object.keys(EVENT_PRIZE_CONFIGS).length + 1),
+    );
+  });
 
   it("finds an unattempted reminder after 800 checkpointed reminders", async () => {
     const nowMs = 1_000_000;
@@ -576,8 +620,11 @@ describe("scheduled event recovery D1 cursor", () => {
          WHERE event_id = 'Q7uRdLXyVKF'`,
       ),
     ]);
-    const { store } = await recoveryStore();
+    const { store, reads } = await observedRecoveryStore();
     const rows = await store.listUrgent(reminderStart + margin, nowMs);
+    expect(
+      reads.find((read) => read.sql.includes("AS announcement_covered"))?.count,
+    ).toBe(2);
     expect(rows).toHaveLength(SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT);
     expect(rows.slice(0, 4).map((row) => row.cursor.eventId)).toEqual([
       "z3oj52Iiime",

@@ -18,8 +18,7 @@ export type GameSessionRepository = InviteAccessRepository &
 export type AutomatchRepository = ProfileOwnershipReader &
   Pick<
     GameSessionPort,
-    | "readInviteMetadata"
-    | "readAutomatchEntry"
+    | "readAutomatchInvite"
     | "listAutomatchEntriesByLogin"
     | "readFirstAutomatchEntry"
     | "readAutomatchReceipt"

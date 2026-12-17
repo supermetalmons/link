@@ -1,6 +1,7 @@
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
+import { canonicalAutomatchFixture } from "../test/automatchRecordFixture.ts";
 import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -147,6 +148,7 @@ describe("focused invite read repository", () => {
     await db.batch([
       db.prepare("DELETE FROM game_session_transition_resources_canonical"),
       db.prepare("DELETE FROM game_session_transitions_canonical"),
+      db.prepare("DELETE FROM automatch_entries_canonical"),
       db.prepare("DELETE FROM invite_sources_canonical"),
       db.prepare("DELETE FROM automatch_runtime_control"),
       db.prepare(
@@ -191,6 +193,71 @@ describe("focused invite read repository", () => {
       "invite_source_control",
     ].entries())
       expect(narrow.queries[index]).toContain(`FROM ${table}`);
+  });
+
+  it("reads the automatch entry and invite in one guarded primary batch", async () => {
+    const entry = canonicalAutomatchFixture("automatch", {
+      uid: source.hostId,
+    });
+    await db
+      .prepare(
+        "INSERT INTO automatch_entries_canonical (record_key, payload_json, revision, updated_at_ms) VALUES (?, ?, 1, 1)",
+      )
+      .bind(inviteId, JSON.stringify(entry))
+      .run();
+    const observed = observe();
+    const repository = createGameplayRepository(env, { d1: observed.database });
+    expect(await repository.readAutomatchInvite(inviteId)).toEqual({
+      invite: source,
+      entry,
+    });
+    expect(observed.sessions).toEqual(["first-primary"]);
+    expect(observed.batches).toEqual([5]);
+    expect(await repository.readAutomatchInvite("missing")).toEqual({
+      invite: null,
+      entry: null,
+    });
+    await db
+      .prepare("UPDATE automatch_entries_canonical SET payload_json = NULL")
+      .run();
+    expect(await repository.readAutomatchInvite(inviteId)).toEqual({
+      invite: source,
+      entry: null,
+    });
+  });
+
+  it("checks pending transitions before decoding either automatch record", async () => {
+    await pendingTransition();
+    const observed = observe(undefined, (query, rows) =>
+      query.includes("FROM automatch_entries_canonical")
+        ? [{ record_key: inviteId, payload_json: "{}", revision: 1 }]
+        : rows,
+    );
+    const repository = createGameplayRepository(env, { d1: observed.database });
+    await expect(repository.readAutomatchInvite(inviteId)).rejects.toThrow(
+      "game-session-transition-resource-pending",
+    );
+    await db
+      .prepare("DELETE FROM game_session_transition_resources_canonical")
+      .run();
+    await expect(repository.readAutomatchInvite(inviteId)).rejects.toThrow(
+      "invalid-canonical-automatch",
+    );
+  });
+
+  it("checks cancellation before and after the paired automatch read", async () => {
+    const failure = new Error("automatch-cancelled");
+    const controller = new AbortController();
+    const observed = observe(() => controller.abort(failure));
+    const repository = createGameplayRepository(env, { d1: observed.database });
+    await expect(
+      repository.readAutomatchInvite(inviteId, AbortSignal.abort(failure)),
+    ).rejects.toBe(failure);
+    expect(observed.sessions).toEqual([]);
+    await expect(
+      repository.readAutomatchInvite(inviteId, controller.signal),
+    ).rejects.toBe(failure);
+    expect(observed.batches).toEqual([5]);
   });
 
   it("reads frozen D1 metadata and returns null only for genuinely missing sources", async () => {
@@ -244,11 +311,18 @@ describe("focused invite read repository", () => {
     const repository = createInviteReadRepository(
       restrictedEnv(observed.database),
     );
+    const gameplay = createGameplayRepository(env, { d1: observed.database });
     await expect(repository.readInviteMetadata(inviteId)).rejects.toThrow(
+      "automatch-control-unavailable",
+    );
+    await expect(gameplay.readAutomatchInvite(inviteId)).rejects.toThrow(
       "automatch-control-unavailable",
     );
     retiredAutomatch = false;
     await expect(repository.readInviteMetadata(inviteId)).rejects.toThrow(
+      "invite-source-backend-retired",
+    );
+    await expect(gameplay.readAutomatchInvite(inviteId)).rejects.toThrow(
       "invite-source-backend-retired",
     );
   });

@@ -62,14 +62,13 @@ async function readAutomatchCancellationProof(
   signal: AbortSignal,
 ): Promise<boolean> {
   try {
-    const [queueValue, inviteValue, outboxRequestId] = await Promise.all([
-      repository.readAutomatchEntry(inviteId, signal),
-      repository.readInviteMetadata(inviteId, signal),
+    const [snapshot, outboxRequestId] = await Promise.all([
+      repository.readAutomatchInvite(inviteId, signal),
       repository.readAutomatchProfileOutbox(inviteId, signal),
     ]);
-    const invite = inviteProjectionState(inviteValue);
+    const invite = inviteProjectionState(snapshot.invite);
     return Boolean(
-      queueValue === null &&
+      snapshot.entry === null &&
       normalizeString(invite?.hostId) === expectedUid &&
       !normalizeString(invite?.guestId) &&
       invite?.automatchStateHint === "canceled" &&
@@ -153,13 +152,10 @@ export async function cancelQueuedAutomatch(
       profileGameProjectionTask.requestId,
       dependencies.mutationLocks,
       async () => {
-        const [currentQueueValue, currentInvite] = await Promise.all([
-          repository.readAutomatchEntry(queued.inviteId, signal),
-          repository.readInviteMetadata(queued.inviteId, signal),
-        ]);
+        const { entry: currentQueue, invite: currentInvite } =
+          await repository.readAutomatchInvite(queued.inviteId, signal);
         const { guestId: currentGuestId, hostId: currentHostId } =
           inviteTrimmedParticipants(currentInvite);
-        const currentQueue = currentQueueValue;
         const currentUid = normalizeString(currentQueue?.uid);
         if (
           !currentQueue ||

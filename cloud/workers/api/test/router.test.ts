@@ -1,6 +1,7 @@
 import { applicationRequest } from "./testEnv.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { collectD1Telemetry } from "../src/d1Telemetry.ts";
 import { handleFetch, handleRequest } from "../src/router.ts";
 import { TELEGRAM_TEST_ENV } from "./testEnv.ts";
 
@@ -142,6 +143,24 @@ async function responseValue(response: Response) {
     body: await response.text(),
   };
 }
+
+test("HTTP admission uses one primary read per request and skips preflight", async () => {
+  const calls: number[] = [];
+  for (const [path, method, status] of [
+    ["/nfts", "OPTIONS", 204],
+    ["/release", "GET", 200],
+    ["/nfts", "GET", 405],
+    ["/nfts", "GET", 405],
+  ] as const) {
+    const response = await collectD1Telemetry(
+      env,
+      (measured) => handleFetch(request(path, method), measured, ctx),
+      { onComplete: ({ d1 }) => calls.push(d1.calls) },
+    );
+    assert.equal(response.status, status);
+  }
+  assert.deepEqual(calls, [0, 1, 3, 3]);
+});
 
 test("missing context rejects each protected route before method, origin, body, or dependencies", async () => {
   const { overrides, reads } = overridesFor();

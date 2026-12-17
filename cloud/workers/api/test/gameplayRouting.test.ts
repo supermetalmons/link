@@ -322,9 +322,12 @@ function fixture(route: RouteCase) {
       assert.equal(loginUid, uid);
       return failAt("automatch-queues");
     },
-    readAutomatchEntry: async (inviteId) => {
+    readAutomatchInvite: async (inviteId) => {
       assert.equal(inviteId, "invite");
-      return decodeAutomatchEntry(null);
+      return {
+        entry: decodeAutomatchEntry(null),
+        invite: await repository.readInviteMetadata(inviteId),
+      };
     },
     readAutomatchReceipt: async (id) => {
       assert.equal(id, operationId);

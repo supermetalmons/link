@@ -37,6 +37,7 @@ import {
 } from "./automatchAdmissions.ts";
 import {
   assertAutomatchBackend,
+  readAutomatchInvite,
   readAutomatchResourceSnapshot,
   readInviteMetadata,
   readInviteMetadataMany,
@@ -267,6 +268,8 @@ export function createAutomatchPersistence(
       readInviteMetadataMany(db, inviteIds, signal),
     readAutomatchEntry: (inviteId, signal) =>
       readResource(inviteId, "automatch", inviteId, signal),
+    readAutomatchInvite: (inviteId, signal) =>
+      readAutomatchInvite(db, inviteId, signal),
     listAutomatchEntriesByLogin: async (uid, limit, signal) => {
       await control();
       return store.listAutomatchEntriesByLogin(uid, limit, signal);

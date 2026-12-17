@@ -193,25 +193,22 @@ export function createEventScheduledRecoveryStore(
               .prepare(
                 `SELECT ${CANDIDATE_COLUMNS},
                    ${announcementCoverage(kind)} AS announcement_covered
-                 FROM event_records_canonical
-                 WHERE event_id IN (SELECT value FROM json_each(?))`,
+                 FROM json_each(?) AS catalog
+                 CROSS JOIN event_records_canonical
+                   INDEXED BY sqlite_autoindex_event_records_canonical_1
+                   ON event_id = catalog.value
+                 WHERE status = 'scheduled' AND ${CANDIDATE_ORDERING}
+                   AND start_at_ms >= ? AND start_at_ms <= ?
+                   AND json_type(record_json, '$.isSundayMons') = 'true'`,
               )
-              .bind(JSON.stringify(PRIZE_EVENT_IDS))
+              .bind(JSON.stringify(PRIZE_EVENT_IDS), from, through)
               .all<CandidateRow>()
               .then(({ results }) => {
-                const rows = results.filter(
-                  (row) =>
-                    row.status === "scheduled" &&
-                    row.is_sunday_mons === 1 &&
-                    typeof row.start_at_ms === "number" &&
-                    row.start_at_ms >= from &&
-                    row.start_at_ms <= through,
-                );
-                for (const row of rows) {
+                for (const row of results) {
                   if (row.announcement_covered !== 1)
                     missingAnnouncements.add(row.event_id);
                 }
-                return rows;
+                return results;
               }),
           );
         } else {

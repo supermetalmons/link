@@ -1,4 +1,5 @@
 import type {
+  AutomatchEntryRead,
   AutomatchTelegramSourceRecord,
   AutomatchTelegramOutboxRecord,
   AutomatchProfileOutboxRecord,
@@ -140,6 +141,10 @@ export type RawGameSessionPort = RawAutomatchProjectionPort & {
     inviteId: string,
     signal?: AbortSignal,
   ): Promise<AutomatchRecordValue<"automatch">>;
+  readAutomatchInvite(
+    inviteId: string,
+    signal?: AbortSignal,
+  ): Promise<{ entry: AutomatchEntryRead; invite: InviteDocument | null }>;
   listAutomatchEntriesByLogin(
     uid: string,
     limit: number,

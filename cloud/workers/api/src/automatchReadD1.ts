@@ -46,70 +46,76 @@ export function assertAutomatchBackend(
     );
 }
 
-type ResourceSnapshot<Value> = {
-  mode: ReturnType<typeof parseAutomatchRuntimeControlRow>;
-  pending: unknown;
-  value: Value;
-};
+function prepareRecordRead(
+  session: D1DatabaseSession,
+  root: AutomatchRoot,
+  key: string,
+): D1PreparedStatement {
+  const { table, valueColumn, revisionColumn } = AUTOMATCH_RECORD_TABLES[root];
+  return session
+    .prepare(
+      `SELECT record_key, ${valueColumn} AS payload_json, ${revisionColumn} AS revision
+       FROM ${table} WHERE record_key = ?`,
+    )
+    .bind(key);
+}
 
-export function readAutomatchResourceSnapshot<Root extends AutomatchRoot>(
+async function readGuardedResource(
   db: D1Database,
-  resourceKey: string,
-  root: Root,
+  root: AutomatchRoot | "invite" | "inviteWithEntry",
   recordKey: string,
   signal?: AbortSignal,
-): Promise<ResourceSnapshot<AutomatchRecordValue<Root>>>;
-export function readAutomatchResourceSnapshot(
-  db: D1Database,
-  resourceKey: string,
-  root: "invite",
-  recordKey: string,
-  signal?: AbortSignal,
-): Promise<ResourceSnapshot<InviteDocument | null>>;
-export async function readAutomatchResourceSnapshot(
-  db: D1Database,
-  resourceKey: string,
-  root: AutomatchRoot | "invite",
-  recordKey: string,
-  signal?: AbortSignal,
+  resourceKey = recordKey,
 ) {
   if (!isSafeRecordKey(recordKey))
     throw new TypeError("invalid-automatch-record-key");
   signal?.throwIfAborted();
   const session = db.withSession("first-primary");
-  const source =
-    root === "invite"
-      ? prepareInviteSourceSnapshotRead(session, recordKey)
-      : session
-          .prepare(
-            `SELECT record_key, ${AUTOMATCH_RECORD_TABLES[root].valueColumn} AS payload_json,
-        ${AUTOMATCH_RECORD_TABLES[root].revisionColumn} AS revision
-        FROM ${AUTOMATCH_RECORD_TABLES[root].table} WHERE record_key = ?`,
-          )
-          .bind(recordKey);
-  const [modeRows, pendingRows, sourceRows, inviteRows] = await session.batch([
-    prepareAutomatchRuntimeControlRead(session),
-    prepareGameSessionResourceTransitionRead(session, resourceKey),
-    source,
-    ...(root === "invite" ? [prepareInviteSourceControlRead(session)] : []),
-  ]);
+  const includeInvite = root === "invite" || root === "inviteWithEntry";
+  const [modeRows, pendingRows, sourceRows, controlRows, entryRows] =
+    await session.batch([
+      prepareAutomatchRuntimeControlRead(session),
+      prepareGameSessionResourceTransitionRead(session, resourceKey),
+      includeInvite
+        ? prepareInviteSourceSnapshotRead(session, recordKey)
+        : prepareRecordRead(session, root, recordKey),
+      ...(includeInvite ? [prepareInviteSourceControlRead(session)] : []),
+      ...(root === "inviteWithEntry"
+        ? [prepareRecordRead(session, "automatch", recordKey)]
+        : []),
+    ]);
   signal?.throwIfAborted();
   const mode = parseAutomatchRuntimeControlRow(modeRows!.results[0]);
   assertAutomatchBackend(mode);
   if (
-    inviteRows &&
-    parseInviteSourceControlRow(inviteRows.results[0]).backend !== "d1"
+    includeInvite &&
+    parseInviteSourceControlRow(controlRows!.results[0]).backend !== "d1"
   )
     throw new InviteSourceFailure("invite-source-backend-retired");
-  const pending = pendingRows!.results[0];
-  const row = sourceRows!.results[0];
-  const value = pending
-    ? null
-    : root === "invite"
-      ? decodeInviteSourceSnapshot(recordKey, row).value
-      : row
-        ? decodeSnapshot(root, row as RecordRow).value
-        : null;
+  return {
+    mode,
+    pending: pendingRows!.results[0],
+    source: sourceRows!.results[0],
+    entry: root === "inviteWithEntry" ? entryRows!.results[0] : undefined,
+  };
+}
+
+export async function readAutomatchResourceSnapshot<Root extends AutomatchRoot>(
+  db: D1Database,
+  resourceKey: string,
+  root: Root,
+  recordKey: string,
+  signal?: AbortSignal,
+) {
+  const { mode, pending, source } = await readGuardedResource(
+    db,
+    root,
+    recordKey,
+    signal,
+    resourceKey,
+  );
+  const value: AutomatchRecordValue<Root> =
+    !pending && source ? decodeSnapshot(root, source as RecordRow).value : null;
   return { mode, pending, value };
 }
 
@@ -118,15 +124,32 @@ export async function readInviteMetadata(
   inviteId: string,
   signal?: AbortSignal,
 ): Promise<InviteDocument | null> {
-  const snapshot = await readAutomatchResourceSnapshot(
+  const { pending, source } = await readGuardedResource(
     db,
-    inviteId,
     "invite",
     inviteId,
     signal,
   );
-  assertNoGameSessionResourceTransition(snapshot.pending);
-  return readInviteDocument(snapshot.value);
+  assertNoGameSessionResourceTransition(pending);
+  return readInviteDocument(decodeInviteSourceSnapshot(inviteId, source).value);
+}
+
+export async function readAutomatchInvite(
+  db: D1Database,
+  inviteId: string,
+  signal?: AbortSignal,
+) {
+  const { pending, source, entry } = await readGuardedResource(
+    db,
+    "inviteWithEntry",
+    inviteId,
+    signal,
+  );
+  assertNoGameSessionResourceTransition(pending);
+  return {
+    entry: entry ? decodeSnapshot("automatch", entry as RecordRow).value : null,
+    invite: decodeInviteSourceSnapshot(inviteId, source).value,
+  };
 }
 
 export async function readInviteMetadataMany(

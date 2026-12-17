@@ -4,9 +4,13 @@ import {
   type ApplicationDataControl,
   type ApplicationWriteContext,
 } from "./applicationDataControl.ts";
+import { classifyD1Failure } from "./d1Failure.ts";
 
 export type ApplicationAdmissionKind =
   "http" | "rpc" | "queue" | "workflow" | "scheduled" | "alarm" | "socket";
+
+export type ApplicationOperation =
+  ApplicationAdmissionKind | { kind: "http"; control: ApplicationDataControl };
 
 export type ApplicationAdmission = ApplicationWriteContext & {
   kind: "business";
@@ -14,14 +18,17 @@ export type ApplicationAdmission = ApplicationWriteContext & {
 
 export async function beginApplicationAdmission(
   database: D1Database,
-  kind: ApplicationAdmissionKind,
+  operation: ApplicationOperation,
   dataEpoch: ApplicationDataControl["dataEpoch"],
   nowMs: number,
   parent?: ApplicationAdmission,
 ): Promise<ApplicationAdmission> {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0)
     throw new ApplicationDataUnavailable();
-  const control = await readApplicationDataControl(database);
+  const { kind, control } =
+    typeof operation === "string"
+      ? { kind: operation, control: await readApplicationDataControl(database) }
+      : operation;
   if (
     control.dataEpoch !== dataEpoch ||
     (control.phase !== "active" &&
@@ -45,7 +52,15 @@ export async function beginApplicationAdmission(
       nowMs,
       parent?.operationId ?? null,
     )
-    .run();
+    .run()
+    .catch((error: unknown) => {
+      if (
+        kind === "http" &&
+        classifyD1Failure(error) === "application-admission-closed"
+      )
+        throw new ApplicationDataUnavailable();
+      throw error;
+    });
   if (result.meta.changes !== 1) throw new ApplicationDataUnavailable();
   return {
     kind: "business",
