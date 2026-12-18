@@ -559,7 +559,7 @@ function canonicalOwnershipOwnersStatement(
          owner.created_at_ms AS owner_created_at_ms,
          owner.updated_at_ms AS owner_updated_at_ms
        FROM terminals
-       JOIN profile_login_owners_canonical owner
+       CROSS JOIN profile_login_owners_canonical owner
          ON owner.profile_id = terminals.profile_id
        ORDER BY owner.profile_id ASC, owner.login_uid ASC`,
     ),

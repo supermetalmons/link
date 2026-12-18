@@ -30,6 +30,26 @@ import type { createAutomatchReads } from "./reads.ts";
 
 type MutationEvidence = AutomatchRecordMutation;
 
+export const EXPIRED_RECEIPT_KEYS_SQL = `SELECT receipt.record_key FROM game_session_mutation_receipts_canonical AS receipt
+WHERE expiration_json IS NOT NULL
+  AND json_type(expiration_json, '$.completedAtMs') IN ('integer', 'real')
+  AND json_extract(expiration_json, '$.completedAtMs') <= ?
+  AND NOT EXISTS (
+    SELECT 1 FROM game_session_transition_resources_canonical AS resource
+    WHERE resource.resource_key = 'gameplay-operation:' || receipt.record_key
+  )`;
+
+export function assertReceiptExpiration(cutoffMs: number, limit: number): void {
+  if (
+    !Number.isSafeInteger(cutoffMs) ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > 1000
+  ) {
+    throw new TypeError("invalid-automatch-receipt-expiration");
+  }
+}
+
 export function createAutomatchMutations(
   db: D1Database,
   { now = Date.now, writeGuards }: AutomatchD1StoreOptions,
@@ -366,14 +386,7 @@ export function createAutomatchMutations(
     signal?: AbortSignal,
   ): Promise<number> {
     if (!writeGuards) throw new AutomatchD1Failure("automatch-state-read-only");
-    if (
-      !Number.isSafeInteger(cutoffMs) ||
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      limit > 1000
-    ) {
-      throw new TypeError("invalid-automatch-receipt-expiration");
-    }
+    assertReceiptExpiration(cutoffMs, limit);
     signal?.throwIfAborted();
     const results = await db.batch<{ record_key: string }>([
       ...writeGuards(),
@@ -385,14 +398,7 @@ export function createAutomatchMutations(
              expiration_json = NULL, expiration_revision = expiration_revision + 1,
              updated_at_ms = MAX(updated_at_ms, ?)
            WHERE record_key IN (
-             SELECT receipt.record_key FROM game_session_mutation_receipts_canonical AS receipt
-             WHERE expiration_json IS NOT NULL
-               AND json_type(expiration_json, '$.completedAtMs') IN ('integer', 'real')
-               AND json_extract(expiration_json, '$.completedAtMs') <= ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM game_session_transition_resources_canonical AS resource
-                 WHERE resource.resource_key = 'gameplay-operation:' || receipt.record_key
-               )
+             ${EXPIRED_RECEIPT_KEYS_SQL}
              ORDER BY json_extract(expiration_json, '$.completedAtMs'), record_key
              LIMIT ?
            ) RETURNING record_key`,

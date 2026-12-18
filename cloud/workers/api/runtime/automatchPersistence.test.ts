@@ -500,15 +500,15 @@ describe("automatch persistence integration", () => {
         await expect(runtime.readQueuedByLogins(["host"])).rejects.toThrow(
           "automatch-control-unavailable",
         );
-        await expect(runtime.expireReceipts(Date.now(), 10)).rejects.toThrow(
-          "automatch-control-unavailable",
-        );
-        await expect(runtime.sweep()).rejects.toThrow(
-          backend === "automatch"
-            ? "automatch-control-unavailable"
-            : "backend-retired",
-        );
       }
+      const error =
+        backend === "automatch"
+          ? "automatch-control-unavailable"
+          : "invite-source-backend-retired";
+      await expect(runtime.expireReceipts(Date.now(), 10)).rejects.toThrow(
+        error,
+      );
+      await expect(runtime.sweep()).rejects.toThrow(error);
       for (const table of [
         "automatch_write_admissions",
         "invite_source_write_admissions",

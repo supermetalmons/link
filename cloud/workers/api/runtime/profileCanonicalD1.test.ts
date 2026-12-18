@@ -3861,31 +3861,9 @@ describe("canonical profile D1 store", () => {
           })),
         ],
       });
-      let batchReads = 0;
-      let preparedReads = 0;
-      const preparedQueries: string[] = [];
-      const countingDb = new Proxy(testEnv.PROFILE_DB, {
-        get(target, property) {
-          if (property === "batch") {
-            return async (statements: D1PreparedStatement[]) => {
-              batchReads += 1;
-              return target.batch(statements);
-            };
-          }
-          if (property === "prepare") {
-            return (query: string) => {
-              preparedReads += 1;
-              preparedQueries.push(query);
-              return target.prepare(query);
-            };
-          }
-          const member = Reflect.get(target, property, target);
-          return typeof member === "function" ? member.bind(target) : member;
-        },
-      });
-
+      const observed = observeAggregateDatabase();
       const ownership = await readCanonicalProfileOwnershipSnapshot(
-        countingDb,
+        observed.database,
         {
           loginUids:
             kind === "profile-only"
@@ -3909,8 +3887,10 @@ describe("canonical profile D1 store", () => {
             ],
       );
       expect(
-        ownership.loginOwnersByProfileId.get(value.profile.id),
-      ).toHaveLength(loginUids.length);
+        ownership.loginOwnersByProfileId
+          .get(value.profile.id)
+          ?.map((owner) => owner.loginUid),
+      ).toEqual(loginUids.toSorted());
       expect(ownership.profileById.get(value.profile.id)).toMatchObject({
         profileId: value.profile.id,
         state: "active",
@@ -3925,8 +3905,9 @@ describe("canonical profile D1 store", () => {
               ["canonical-bulk-missing", null],
             ],
       );
-      expect(batchReads).toBe(1);
-      expect(preparedReads).toBe(kind === "mixed" ? 4 : 3);
+      expect(observed.batches).toHaveLength(1);
+      const preparedQueries = observed.batches[0]!;
+      expect(preparedQueries).toHaveLength(kind === "mixed" ? 4 : 3);
       expect(
         preparedQueries.every(
           (query) =>
@@ -3934,6 +3915,18 @@ describe("canonical profile D1 store", () => {
             !query.includes("profile.*"),
         ),
       ).toBe(true);
+      const owners = preparedQueries.findIndex((query) =>
+        query.includes("AS owner_login_uid"),
+      );
+      expect(owners).toBeGreaterThanOrEqual(0);
+      const plan = await testEnv.PROFILE_DB.prepare(
+        `EXPLAIN QUERY PLAN ${preparedQueries[owners]}`,
+      )
+        .bind(...observed.batchBindings[0]![owners]!)
+        .all<{ detail: string }>();
+      const details = plan.results.map(({ detail }) => detail).join("\n");
+      expect(details).not.toMatch(/\bSCAN owner\b/);
+      expect(details).toContain("idx_profile_login_owners_profile_canonical");
     },
   );
 

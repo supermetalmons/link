@@ -26,6 +26,7 @@ import {
   releaseInviteSourceAdmission,
 } from "../src/inviteSourceD1.ts";
 import { createAutomatchPersistence } from "../src/automatchPersistence.ts";
+import { prepareCompletedSessionTransition } from "./gameSessionSweepFixture.ts";
 import { isAutomatchRevisionConflict } from "../src/automatchD1.ts";
 import { classifyD1Failure } from "../src/d1Failure.ts";
 import { observeD1FailureDatabase } from "./d1FailureTestUtils.ts";
@@ -760,10 +761,20 @@ describe("canonical invite source", () => {
             uid: "host",
           });
         } else {
+          const transitionId = `expired-${attempt}`;
+          await prepareCompletedSessionTransition(db, transitionId, 100).run();
           expect(await coordinator.sweep()).toEqual({
             recovered: 0,
             failed: 0,
           });
+          expect(
+            await db
+              .prepare(
+                "SELECT 1 FROM game_session_transitions_canonical WHERE transition_id = ?",
+              )
+              .bind(transitionId)
+              .first(),
+          ).toBeNull();
         }
         expect(await admissionRows()).toEqual([]);
         expect(

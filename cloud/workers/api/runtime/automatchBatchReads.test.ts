@@ -3,6 +3,8 @@ import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
 import { applyStrictMatchStateTestMigrations } from "./strictMatchStateTestFixture.ts";
 import { createAutomatchPersistence } from "../src/automatchPersistence.ts";
+import { prepareCompletedSessionTransition } from "./gameSessionSweepFixture.ts";
+import { GAME_SESSION_TRANSITION_RETENTION_MS } from "../src/gameSessionTransitions.ts";
 import { matchTestPort } from "../test/gameSessionTestPorts.ts";
 import {
   acquireAutomatchAdmissions,
@@ -29,6 +31,7 @@ type AdmissionBatchHook = (
 ) => Promise<D1Result[]>;
 
 function withAdmissionBatchHooks(hooks: {
+  onPrepare?: (query: string) => void;
   write?: AdmissionBatchHook;
   readback?: AdmissionBatchHook;
   release?: AdmissionBatchHook;
@@ -47,6 +50,11 @@ function withAdmissionBatchHooks(hooks: {
           const session = target.withSession(constraint);
           return new Proxy(session, {
             get(value, name) {
+              if (name === "prepare" && hooks.onPrepare)
+                return (query: string) => {
+                  hooks.onPrepare!(query);
+                  return session.prepare(query);
+                };
               if (name === "batch" && hook)
                 return (statements: D1PreparedStatement[]) =>
                   hook(() => value.batch(statements));
@@ -67,6 +75,9 @@ describe("batched automatch coordination", () => {
   );
   beforeEach(async () => {
     await db.batch([
+      db.prepare("DELETE FROM game_session_transition_resources_canonical"),
+      db.prepare("DELETE FROM game_session_transitions_canonical"),
+      db.prepare("DELETE FROM game_session_mutation_receipts_canonical"),
       db.prepare("DELETE FROM automatch_write_admissions"),
       db.prepare("DELETE FROM invite_source_write_admissions"),
       db.prepare(
@@ -76,6 +87,150 @@ describe("batched automatch coordination", () => {
         "UPDATE invite_source_control SET backend = 'd1', state = 'active', epoch = 1, freeze_generation = 0, verified_at_ms = 1, activated_at_ms = 1",
       ),
     ]);
+  });
+
+  async function seedCleanupRows() {
+    await db.batch([
+      db.prepare(`INSERT INTO game_session_mutation_receipts_canonical
+        (record_key, expiration_json, expiration_revision, updated_at_ms)
+        VALUES ('receipt', '{"schemaVersion":1,"completedAtMs":100}', 1, 100)`),
+      prepareCompletedSessionTransition(db, "complete", 100),
+    ]);
+  }
+
+  async function expectIdleSweeps(
+    cutoffMs: number,
+    transitionCutoffMs: number,
+  ) {
+    const records: Record<string, unknown>[] = [];
+    await withAutomatchTelemetry(
+      env,
+      async (measured) => {
+        const runtime = createAutomatchPersistence(
+          measured.PROFILE_GAMES_DB,
+          raw,
+          {
+            now: () =>
+              GAME_SESSION_TRANSITION_RETENTION_MS + transitionCutoffMs,
+          },
+        );
+        expect(await runtime.expireReceipts(cutoffMs, 10)).toBe(0);
+        expect(await runtime.sweep()).toEqual({ recovered: 0, failed: 0 });
+        return new Response("ok");
+      },
+      { sample: () => true, log: (entry) => records.push(entry) },
+    );
+    expect(records[0]?.d1).toMatchObject({
+      calls: 2,
+      metadataResults: 6,
+      rowsWritten: 0,
+      failedCalls: 0,
+    });
+  }
+
+  it("uses just one read-only primary batch per idle sweep and preserves both retention boundaries", async () => {
+    await expectIdleSweeps(100, 101);
+    await seedCleanupRows();
+    await expectIdleSweeps(99, 100);
+    const runtime = createAutomatchPersistence(db, raw, {
+      now: () => GAME_SESSION_TRANSITION_RETENTION_MS + 101,
+    });
+    expect(await runtime.expireReceipts(100, 10)).toBe(1);
+    expect(await runtime.sweep()).toEqual({ recovered: 0, failed: 0 });
+    expect(
+      await db
+        .prepare("SELECT transition_id FROM game_session_transitions_canonical")
+        .first(),
+    ).toBeNull();
+    await expectIdleSweeps(100, 101);
+  });
+
+  it("uses indexed searches for receipt and transition eligibility", async () => {
+    const probes: string[] = [];
+    const observed = withAdmissionBatchHooks({
+      onPrepare(sql) {
+        if (sql.includes("AS due")) probes.push(sql);
+      },
+    });
+    const runtime = createAutomatchPersistence(observed, raw);
+    await runtime.expireReceipts(100, 10);
+    await runtime.sweep();
+    expect(probes).toHaveLength(2);
+    const plans = await db.batch<{ detail: string }>(
+      probes.map((sql) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(100)),
+    );
+    const [receipts, transitions] = plans.map((plan) =>
+      plan.results.map((row) => row.detail).join("\n"),
+    );
+    expect(receipts).toContain("idx_game_session_receipt_expiration_canonical");
+    expect(
+      transitions?.match(/idx_game_session_transitions_pending_canonical/g),
+    ).toHaveLength(2);
+    for (const plan of [receipts, transitions])
+      expect(plan).not.toMatch(/SCAN (receipt|game_session_|t\b|r\b|resource)/);
+  });
+
+  it("leaves reserved receipts and retained transitions alone without acquiring write admissions", async () => {
+    await seedCleanupRows();
+    await db
+      .prepare(
+        `INSERT INTO game_session_transition_resources_canonical (resource_key, transition_id)
+      VALUES ('gameplay-operation:receipt', 'complete')`,
+      )
+      .run();
+    await expectIdleSweeps(100, 101);
+  });
+
+  it("validates sweep requests and invite state even when there is no work", async () => {
+    const runtime = createAutomatchPersistence(db, raw);
+    await expect(runtime.sweep(11)).rejects.toThrow("invalid-sweep-limit");
+    await expect(runtime.expireReceipts(NaN, 5)).rejects.toThrow(
+      "invalid-automatch-receipt-expiration",
+    );
+    await expect(runtime.expireReceipts(0, 0)).rejects.toThrow(
+      "invalid-automatch-receipt-expiration",
+    );
+    const invalidClock = createAutomatchPersistence(db, raw, {
+      now: () => NaN,
+    });
+    await expect(invalidClock.sweep()).rejects.toThrow(
+      "invalid-automatch-admission",
+    );
+    await db.prepare("UPDATE invite_source_control SET state = 'frozen'").run();
+    await expect(runtime.sweep()).rejects.toThrow(
+      "invite-source-writes-frozen",
+    );
+    await expect(runtime.expireReceipts(10, 10)).rejects.toThrow(
+      "invite-source-writes-frozen",
+    );
+    await db
+      .prepare("UPDATE automatch_runtime_control SET state = 'frozen'")
+      .run();
+    expect(await runtime.sweep()).toEqual({ recovered: 0, failed: 0 });
+    expect(await runtime.expireReceipts(10, 10)).toBe(0);
+  });
+
+  it("rechecks write authority if the invite source freezes after the availability check", async () => {
+    await seedCleanupRows();
+    const connection = withAdmissionBatchHooks({
+      async write(run) {
+        const result = await run();
+        await db
+          .prepare("UPDATE invite_source_control SET state = 'frozen'")
+          .run();
+        return result;
+      },
+    });
+    await expect(
+      createAutomatchPersistence(connection, raw).expireReceipts(100, 10),
+    ).rejects.toThrow("invite-source-writes-frozen");
+    expect(
+      await db
+        .prepare(
+          "SELECT expiration_revision FROM game_session_mutation_receipts_canonical WHERE record_key = 'receipt'",
+        )
+        .first("expiration_revision"),
+    ).toBe(1);
   });
 
   it("reads a clean receipt in one database call and isolates concurrent timings", async () => {

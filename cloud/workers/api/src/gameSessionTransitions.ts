@@ -44,6 +44,22 @@ export const GAME_SESSION_TRANSITION_SWEEP_LIMIT = 10;
 export const GAME_SESSION_TRANSITION_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const MAX_PREPARATION_ATTEMPTS = 3;
 
+export const EXPIRED_TRANSITION_IDS_SQL = `SELECT t.transition_id FROM game_session_transitions_canonical t
+WHERE t.status = 'completed' AND t.updated_at_ms < ?
+  AND NOT EXISTS (
+    SELECT 1 FROM game_session_transition_resources_canonical r
+    WHERE r.transition_id = t.transition_id
+  )`;
+
+export function assertTransitionSweepLimit(limit: number): void {
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > GAME_SESSION_TRANSITION_SWEEP_LIMIT
+  )
+    fail("invalid-sweep-limit");
+}
+
 export type GameSessionLeaseProof = {
   lockId: string;
   operationId: string;
@@ -616,12 +632,7 @@ export function createGameSessionTransitions({
     limit: number,
     operation: InviteOperation,
   ): Promise<{ recovered: number; failed: number }> {
-    if (
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      limit > GAME_SESSION_TRANSITION_SWEEP_LIMIT
-    )
-      fail("invalid-sweep-limit");
+    assertTransitionSweepLimit(limit);
     const rows = await db
       .withSession("first-primary")
       .prepare(
@@ -645,12 +656,7 @@ export function createGameSessionTransitions({
       db
         .prepare(
           `DELETE FROM game_session_transitions_canonical WHERE transition_id IN (
-        SELECT t.transition_id FROM game_session_transitions_canonical t
-        WHERE t.status = 'completed' AND t.updated_at_ms < ?
-          AND NOT EXISTS (
-            SELECT 1 FROM game_session_transition_resources_canonical r
-            WHERE r.transition_id = t.transition_id
-          )
+        ${EXPIRED_TRANSITION_IDS_SQL}
         ORDER BY t.updated_at_ms, t.transition_id LIMIT ?
       )`,
         )

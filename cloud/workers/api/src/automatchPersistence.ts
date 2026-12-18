@@ -11,8 +11,16 @@ import {
   type AutomatchD1Store,
 } from "./automatchD1.ts";
 import {
+  assertReceiptExpiration,
+  EXPIRED_RECEIPT_KEYS_SQL,
+} from "./automatchD1/mutations.ts";
+import {
+  assertTransitionSweepLimit,
   createGameSessionTransitions,
   assertNoGameSessionResourceTransition,
+  EXPIRED_TRANSITION_IDS_SQL,
+  GAME_SESSION_TRANSITION_RETENTION_MS,
+  GAME_SESSION_TRANSITION_SWEEP_LIMIT,
   gameSessionResourceGuardStatements,
   type GameSessionLeaseProof,
 } from "./gameSessionTransitions.ts";
@@ -52,6 +60,58 @@ class AutomatchPersistenceFrozen extends AuthApiFailure {
   constructor() {
     super(503, "unavailable", "automatch-persistence-frozen");
   }
+}
+
+type SessionSweep =
+  | { kind: "receipts"; cutoffMs: number; limit: number }
+  | { kind: "transitions"; limit: number };
+
+async function hasSessionSweepWork(
+  db: D1Database,
+  sweep: SessionSweep,
+  nowMs: number,
+): Promise<boolean> {
+  const session = db.withSession("first-primary");
+  const cutoffMs =
+    sweep.kind === "receipts"
+      ? sweep.cutoffMs
+      : nowMs - GAME_SESSION_TRANSITION_RETENTION_MS;
+  const query =
+    sweep.kind === "receipts"
+      ? `SELECT EXISTS (${EXPIRED_RECEIPT_KEYS_SQL}) AS due`
+      : `SELECT EXISTS (
+         SELECT 1 FROM game_session_transitions_canonical WHERE status = 'pending'
+       ) OR EXISTS (${EXPIRED_TRANSITION_IDS_SQL}) AS due`;
+  const [modeRows, inviteRows, workRows] = await session.batch<
+    Record<string, unknown>
+  >([
+    prepareAutomatchRuntimeControlRead(session),
+    prepareInviteSourceControlRead(session),
+    session
+      .prepare(query)
+      .bind(Number.isSafeInteger(cutoffMs) ? cutoffMs : null),
+  ]);
+  const mode = parseAutomatchRuntimeControlRow(modeRows?.results[0]);
+  assertAutomatchBackend(mode);
+  if (mode.state === "frozen") return false;
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0)
+    throw new TypeError("invalid-automatch-admission");
+  const invite = parseInviteSourceControlRow(inviteRows?.results[0]);
+  if (invite.backend !== "d1")
+    throw new InviteSourceFailure("invite-source-backend-retired");
+  if (invite.state !== "active")
+    throw new InviteSourceFailure("invite-source-writes-frozen");
+  if (sweep.kind === "receipts")
+    assertReceiptExpiration(sweep.cutoffMs, sweep.limit);
+  else assertTransitionSweepLimit(sweep.limit);
+  const value = workRows?.results[0]?.due;
+  if (
+    !workRows?.success ||
+    workRows.results.length !== 1 ||
+    (value !== 0 && value !== 1)
+  )
+    throw new Error("session-sweep-unavailable");
+  return value === 1;
 }
 
 export function createAutomatchPersistence(
@@ -470,8 +530,12 @@ export function createAutomatchPersistence(
       );
     },
     async expireReceipts(cutoffMs: number, limit: number): Promise<number> {
-      const mode = await control();
-      if (mode.state === "frozen") return 0;
+      const due = await hasSessionSweepWork(
+        db,
+        { kind: "receipts", cutoffMs, limit },
+        now(),
+      );
+      if (!due) return 0;
       return write("session-receipt-expiry", (admission) =>
         createAutomatchD1Store(db, {
           now,
@@ -479,11 +543,13 @@ export function createAutomatchPersistence(
         }).expireReceipts(cutoffMs, limit),
       );
     },
-    async sweep(limit = 10) {
-      const mode = await control();
-      if (mode.state === "frozen") {
-        return { recovered: 0, failed: 0 };
-      }
+    async sweep(limit = GAME_SESSION_TRANSITION_SWEEP_LIMIT) {
+      const due = await hasSessionSweepWork(
+        db,
+        { kind: "transitions", limit },
+        now(),
+      );
+      if (!due) return { recovered: 0, failed: 0 };
       return write("session-transition-sweep", (admission, inviteAdmission) =>
         createGameSessionTransitions({
           db,
