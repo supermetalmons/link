@@ -694,7 +694,7 @@ test(
     assert.ok(plan);
     const published = Promise.withResolvers<void>();
     const malformed = { ...invalidProgressIdentity };
-    let current: OutboxFixtureRecord | null = malformed;
+    let current: OutboxFixtureRecord | null = null;
     const otherOutboxes = new Map<string, OutboxFixtureRecord | null>();
     const repository: EventProgressSweepRepository = {
       readEvent: async () => null,
@@ -782,6 +782,115 @@ test("an outbox repaired after reread survives quarantine without a failure log"
   });
   assert.deepEqual(current, outbox.plan.outbox);
   assert.deepEqual(logs, []);
+});
+
+test("scheduled recovery dispatches the original three-hour reminder once", async () => {
+  const eventId = "z3oj52Iiime";
+  const event = { startAtMs: 30_000_000, isSundayMons: true };
+  const legacy = await buildEventProgressPlan(
+    {
+      eventId,
+      sourceKey: `reminder:${eventId}:${event.startAtMs}`,
+      reason: "sunday-mons-reminder",
+      runAtMs: event.startAtMs - 10_800_000,
+    },
+    100,
+  );
+  const repository = sweepRepository({ [legacy.outboxId]: legacy.outbox });
+  repository.value.listDueEventProgressOutboxes = async () => [];
+  const outboxRecovery = createEventProgressRecoveryTestStore(repository.value);
+  outboxRecovery.read = async () =>
+    assert.fail("unexpected second read after scheduling");
+  const env = workflowEnvironment();
+  const create = env.EVENT_PROGRESS_WORKFLOW.createBatch;
+  const dispatched: WorkflowInstanceCreateOptions<EventProgressWorkflowParams>[] =
+    [];
+  env.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      dispatched.push(...items);
+      return create(items);
+    },
+  );
+  await sweepEventProgress(env, {
+    now: () => 1_000_000,
+    repository: repository.value,
+    outboxRecovery,
+    scheduledRecovery: scheduledRecovery({ [eventId]: event }),
+    ratingRepository: null,
+  });
+  assert.deepEqual(
+    dispatched
+      .filter(({ params }) => params?.reason === legacy.params.reason)
+      .map(({ id, params }) => ({ id, params })),
+    [{ id: legacy.workflowId, params: legacy.params }],
+  );
+  assert.equal(dispatched.length, 3);
+  assert.deepEqual(
+    await repository.value.readEventProgressOutbox(legacy.outboxId),
+    legacy.outbox,
+  );
+  assert.ok(
+    repository.patches.every(
+      (patch) =>
+        !Object.hasOwn(patch, `eventProgressOutbox/${legacy.outboxId}`),
+    ),
+  );
+});
+
+test("a failed prize dispatch leaves its durable schedule for the next eligible retry", async () => {
+  let nowMs = 1_000_000;
+  const eventId = "z3oj52Iiime";
+  const event = {
+    status: "scheduled",
+    startAtMs: 10_000_000,
+    isSundayMons: true,
+  };
+  const plan = await buildEventAnnouncementPlan(
+    eventId,
+    event,
+    nowMs,
+    "prizes",
+  );
+  assert.ok(plan);
+  const repository = sweepRepository({});
+  const env = workflowEnvironment();
+  const create = env.EVENT_PROGRESS_WORKFLOW.createBatch;
+  const attempts: WorkflowInstanceCreateOptions<EventProgressWorkflowParams>[] =
+    [];
+  env.EVENT_PROGRESS_WORKFLOW.createBatch = createWorkflowBatchFixture(
+    async (items) => {
+      for (const item of items) {
+        if (item.id !== plan.workflowId) continue;
+        assert.deepEqual(
+          await repository.value.readEventProgressOutbox(plan.outboxId),
+          plan.outbox,
+        );
+        attempts.push(item);
+        if (attempts.length === 1) throw new Error("workflow-unavailable");
+      }
+      return create(items);
+    },
+  );
+  const sweep = () =>
+    sweepEventProgress(env, {
+      now: () => nowMs,
+      repository: repository.value,
+      scheduledRecovery: scheduledRecovery({ [eventId]: event }),
+      ratingRepository: null,
+    });
+  await assert.rejects(sweep(), /scheduled-event-reconciliation-failed/);
+  assert.deepEqual(
+    await repository.value.readEventProgressOutbox(plan.outboxId),
+    plan.outbox,
+  );
+  nowMs += 1_000;
+  await sweep();
+  assert.equal(attempts.length, 1);
+  nowMs += 300_000;
+  await sweep();
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.deepEqual(attempts[1]!.params, plan.params);
 });
 
 test("scheduled-event sweep discovers both announcements and retains their first scheduling time", async () => {

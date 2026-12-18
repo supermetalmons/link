@@ -20,8 +20,11 @@ import {
   createEventGameplayRepository,
   type EventGameplayRepository,
 } from "./eventRepository.ts";
-import { scheduleEventAnnouncements } from "./eventPrizeAnnouncementSchedule.ts";
-import { EVENT_ANNOUNCEMENT_SPECS } from "./eventAnnouncementKinds.ts";
+import { buildEventAnnouncementPlan } from "./eventPrizeAnnouncementSchedule.ts";
+import {
+  EVENT_ANNOUNCEMENT_KINDS,
+  EVENT_ANNOUNCEMENT_SPECS,
+} from "./eventAnnouncementKinds.ts";
 import {
   createEventProgressWorkExecutor,
   type EventProgressWorkExecutor,
@@ -77,7 +80,6 @@ export type EventProgressSweepDependencies = {
 
 async function reconcileScheduledEvents(
   env: Env,
-  repository: EventProgressSweepRepository,
   recovery: EventScheduledRecoveryStore,
   outboxRecovery: EventProgressRecoveryStore,
   now: () => number,
@@ -89,6 +91,7 @@ async function reconcileScheduledEvents(
   );
   const budget = createScheduledRecoveryBudget(discoveredAtMs);
   const failures: unknown[] = [];
+  const jobs = [...EVENT_ANNOUNCEMENT_KINDS, "start"] as const;
   const recoverCandidate = async ({
     cursor,
     event,
@@ -103,32 +106,35 @@ async function reconcileScheduledEvents(
       );
       return;
     }
-    const results = await Promise.allSettled([
-      scheduleEventAnnouncements(
-        env,
-        repository,
-        eventId,
-        event,
-        discoveredAtMs,
-        execute,
-        (plan) => dispatchOutboxPlan(env, outboxRecovery, plan.outboxId, now),
-      ),
-      (async () => {
-        const plan = await buildEventProgressPlan(
-          {
-            eventId,
-            sourceKey: `start:${eventId}:${startAtMs}`,
-            reason: "scheduled-start-reconciliation",
-            runAtMs: startAtMs,
-          },
-          discoveredAtMs,
-        );
+    const results = await Promise.allSettled(
+      jobs.map(async (kind) => {
+        const plan =
+          kind === "start"
+            ? await buildEventProgressPlan(
+                {
+                  eventId,
+                  sourceKey: `start:${eventId}:${startAtMs}`,
+                  reason: "scheduled-start-reconciliation",
+                  runAtMs: startAtMs,
+                },
+                discoveredAtMs,
+              )
+            : await buildEventAnnouncementPlan(
+                eventId,
+                event,
+                discoveredAtMs,
+                kind,
+              );
+        if (!plan) return;
         await execute(plan.workflowId, async () => {
-          const current = await outboxRecovery.ensureScheduledStart(plan);
+          const current = await outboxRecovery.ensureScheduledOutbox(
+            kind,
+            plan,
+          );
           await dispatchOutboxSnapshot(env, outboxRecovery, current, now);
         });
-      })(),
-    ]);
+      }),
+    );
     const eventFailures = rejectedReasons(results);
     if (eventFailures.length > 0) {
       failures.push(...eventFailures);
@@ -400,7 +406,6 @@ async function sweepAdmittedEventProgress(
   let defaultRepository: EventGameplayRepository | undefined;
   const getDefaultRepository = () =>
     (defaultRepository ||= createEventGameplayRepository(env));
-  const repository = dependencies.repository || getDefaultRepository();
   const now = dependencies.now || Date.now;
   const logger = dependencies.logger || console;
   const ratingRepository =
@@ -426,7 +431,6 @@ async function sweepAdmittedEventProgress(
     ),
     reconcileScheduledEvents(
       env,
-      repository,
       dependencies.scheduledRecovery ||
         createEventScheduledRecoveryStore(env.EVENT_DB, admission),
       outboxRecovery,
@@ -437,7 +441,7 @@ async function sweepAdmittedEventProgress(
       ? [
           recoverRatingEventProgress(
             env,
-            repository,
+            dependencies.repository || getDefaultRepository(),
             ratingRepository,
             outboxRecovery,
             now,

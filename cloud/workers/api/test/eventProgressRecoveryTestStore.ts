@@ -39,9 +39,17 @@ export function createEventProgressRecoveryTestStore(
   };
   return {
     read,
-    async ensureScheduledStart(plan) {
+    async ensureScheduledOutbox(kind, plan) {
       const current = await read(plan.outboxId);
-      if (current) return current;
+      if (current) {
+        if (
+          kind !== "start" &&
+          (current.record.eventId !== plan.outbox.eventId ||
+            current.record.sourceKey !== plan.outbox.sourceKey)
+        )
+          throw new Error("invalid-event-progress-outbox");
+        return current;
+      }
       await repository.commitEventPlan([
         {
           kind: "progress-outbox",

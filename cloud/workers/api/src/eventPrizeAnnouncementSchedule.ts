@@ -19,19 +19,12 @@ import {
   type EventProgressPlan,
 } from "./eventProgressCodec.ts";
 import { ensureEventProgressWorkflow } from "./eventProgressDispatch.ts";
-import type { EventGameplayRepository } from "./eventRepository.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
-import type { EventProgressWorkExecutor } from "./eventProgressExecution.ts";
 import type {
   EventMutationReads,
   PreparedEventMutation,
 } from "./eventMutationCommit.ts";
 const SCHEDULE_FIELDS = new Set(["isSundayMons", "startAtMs", "status"]);
-
-type ScheduleRepository = Pick<
-  EventGameplayRepository,
-  "readEventProgressOutbox" | "commitEventPlan" | "readEvent"
->;
 
 type ScheduleDependencies = {
   enqueue?: (plan: EventProgressPlan) => Promise<void>;
@@ -58,75 +51,6 @@ export async function buildEventAnnouncementPlan(
     },
     nowMs,
   );
-}
-
-async function preserveSchedule(
-  repository: Pick<ScheduleRepository, "readEventProgressOutbox">,
-  plan: EventProgressPlan,
-  signal?: AbortSignal,
-): Promise<EventProgressPlan> {
-  const existing = await parseEventProgressOutbox(
-    plan.outboxId,
-    await repository.readEventProgressOutbox(plan.outboxId, signal),
-  );
-  return existing || plan;
-}
-
-export async function scheduleEventAnnouncement(
-  env: Env,
-  repository: ScheduleRepository,
-  eventId: string,
-  event: unknown,
-  nowMs: number,
-  kind: EventAnnouncementKind,
-  execute: EventProgressWorkExecutor = (_workflowId, work) => work(),
-  dispatch: (plan: EventProgressPlan) => Promise<void> = (plan) =>
-    ensureEventProgressWorkflow(env, plan),
-): Promise<void> {
-  const candidate = await buildEventAnnouncementPlan(
-    eventId,
-    event,
-    nowMs,
-    kind,
-  );
-  if (!candidate) return;
-  await execute(candidate.workflowId, async () => {
-    const plan = await preserveSchedule(repository, candidate);
-    await repository.commitEventPlan([
-      { kind: "progress-outbox", outboxId: plan.outboxId, value: plan.outbox },
-    ]);
-    await dispatch(plan);
-  });
-}
-
-export async function scheduleEventAnnouncements(
-  env: Env,
-  repository: ScheduleRepository,
-  eventId: string,
-  event: unknown,
-  nowMs: number,
-  execute?: EventProgressWorkExecutor,
-  dispatch?: (plan: EventProgressPlan) => Promise<void>,
-): Promise<void> {
-  const results = await Promise.allSettled(
-    EVENT_ANNOUNCEMENT_KINDS.map((kind) =>
-      scheduleEventAnnouncement(
-        env,
-        repository,
-        eventId,
-        event,
-        nowMs,
-        kind,
-        execute,
-        dispatch,
-      ),
-    ),
-  );
-  const failures = results.flatMap((result) =>
-    result.status === "rejected" ? [result.reason] : [],
-  );
-  if (failures.length)
-    throw new AggregateError(failures, "event-announcement-scheduling-failed");
 }
 
 export async function prepareEventAnnouncementSchedule(
@@ -190,7 +114,11 @@ export async function prepareEventAnnouncementSchedule(
         kind,
       );
       if (!candidate) continue;
-      const plan = await preserveSchedule(reads, candidate);
+      const plan =
+        (await parseEventProgressOutbox(
+          candidate.outboxId,
+          await reads.readEventProgressOutbox(candidate.outboxId),
+        )) ?? candidate;
       commands.push({
         kind: "progress-outbox",
         outboxId: plan.outboxId,

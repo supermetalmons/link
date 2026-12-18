@@ -20,12 +20,13 @@ import {
   sameTransitionIntent,
 } from "./eventTransitionCodec.ts";
 import type { EventIntentEffects } from "./eventD1/types.ts";
+import { scanPendingEventTransitionIntents } from "./eventD1/transitions.ts";
+import { logRecoveryEvent } from "./recoveryReporting.ts";
 import { withEventWriteAdmission } from "./eventWriteAdmission.ts";
 import {
   EventD1Conflict,
   EventWritesDisabled,
   createEventTransitionIntent,
-  listPendingEventTransitionIntents,
   commitEventMutations,
   readEventRuntimeControl,
   readEventSnapshot,
@@ -432,10 +433,20 @@ async function recoverPendingIntents(
 ): Promise<number> {
   const control = await readEventRuntimeControl(env.EVENT_DB);
   if (control.storageMode !== "d1") return 0;
-  const intents = await listPendingEventTransitionIntents(env.EVENT_DB, limit);
+  const entries = await scanPendingEventTransitionIntents(env.EVENT_DB, limit);
   const failures: unknown[] = [];
   let processed = 0;
-  for (const intent of intents) {
+  for (const [itemIndex, entry] of entries.entries()) {
+    if (entry.kind === "failure") {
+      failures.push(entry.error);
+      logRecoveryEvent(console, "error", {
+        event: "event_transition_recovery_invalid_intent",
+        ...(entry.transitionId
+          ? { transitionId: entry.transitionId }
+          : { itemIndex }),
+      });
+      continue;
+    }
     try {
       const committed = await withEventWriteAdmission(
         env.EVENT_DB,
@@ -444,7 +455,7 @@ async function recoverPendingIntents(
           return applyIntent(
             env.EVENT_DB,
             env.PROFILE_GAMES_DB,
-            intent,
+            entry.intent,
             admission,
             raw,
             prepareMatchPresentations,

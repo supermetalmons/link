@@ -9,6 +9,10 @@ import {
   type EventD1Connection,
   type EventWriteAdmission,
 } from "./eventD1.ts";
+import {
+  EVENT_ANNOUNCEMENT_SPECS,
+  type EventAnnouncementKind,
+} from "./eventAnnouncementKinds.ts";
 import { eventWriteAdmissionGuard } from "./eventD1/guards.ts";
 import {
   decodeJson,
@@ -30,7 +34,8 @@ export type EventProgressRecoverySnapshot = {
 };
 
 export type EventProgressRecoveryStore = {
-  ensureScheduledStart(
+  ensureScheduledOutbox(
+    kind: "start" | EventAnnouncementKind,
     plan: EventProgressPlan,
   ): Promise<EventProgressRecoverySnapshot>;
   listDue(
@@ -78,15 +83,20 @@ export function createEventProgressRecoveryStore(
     return changes === 1;
   };
   return {
-    async ensureScheduledStart(plan) {
+    async ensureScheduledOutbox(kind, plan) {
       const record = validateEventProgressOutbox(plan.outboxId, plan.outbox);
       const parsed = await parseEventProgressOutbox(plan.outboxId, record);
+      const { reason, leadMs } =
+        kind === "start"
+          ? { reason: "scheduled-start-reconciliation", leadMs: 0 }
+          : EVENT_ANNOUNCEMENT_SPECS[kind];
+      const startAtMs =
+        record.runAtMs === null ? null : record.runAtMs + leadMs;
       if (
         !parsed ||
-        parsed.params.reason !== "scheduled-start-reconciliation" ||
-        parsed.params.runAtMs === null ||
-        parsed.params.sourceKey !==
-          `start:${parsed.params.eventId}:${parsed.params.runAtMs}` ||
+        record.reason !== reason ||
+        !Number.isSafeInteger(startAtMs) ||
+        record.sourceKey !== `${kind}:${record.eventId}:${startAtMs}` ||
         parsed.workflowId !== plan.workflowId ||
         Object.keys(parsed.params).length !== Object.keys(plan.params).length ||
         Object.entries(parsed.params).some(
@@ -94,7 +104,11 @@ export function createEventProgressRecoveryStore(
             plan.params[key as keyof EventProgressPlan["params"]] !== value,
         )
       ) {
-        throw new EventD1Failure("invalid-scheduled-start-plan");
+        throw new EventD1Failure(
+          kind === "start"
+            ? "invalid-scheduled-start-plan"
+            : "invalid-scheduled-announcement-plan",
+        );
       }
       const results = await db.batch<RecoveryRow>([
         eventWriteAdmissionGuard(db, admission),
@@ -124,8 +138,15 @@ export function createEventProgressRecoveryStore(
       const rows = results[2]?.results;
       if (rows?.length !== 1) throw new EventD1Failure();
       const row = rows[0];
-      if (!row) throw new EventD1Failure();
-      return snapshot(row);
+      if (!row || row.outbox_id !== parsed.outboxId) throw new EventD1Failure();
+      const current = snapshot(row);
+      if (
+        kind !== "start" &&
+        (current.record.eventId !== record.eventId ||
+          current.record.sourceKey !== record.sourceKey)
+      )
+        throw new EventD1Failure("invalid-event-progress-outbox");
+      return current;
     },
     async listDue(nowMs, limit) {
       const rows = await db

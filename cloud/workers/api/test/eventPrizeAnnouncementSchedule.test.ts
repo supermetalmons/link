@@ -1,4 +1,3 @@
-import { createWorkflowBatchFixture } from "./workflowFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { EventCommand } from "../../../runtime/eventCommands.js";
@@ -10,8 +9,6 @@ import { commitPreparedEventMutation } from "../src/eventMutationCommit.ts";
 import {
   buildEventAnnouncementPlan,
   prepareEventAnnouncementSchedule,
-  scheduleEventAnnouncement,
-  scheduleEventAnnouncements,
 } from "../src/eventPrizeAnnouncementSchedule.ts";
 import {
   buildEventProgressPlan,
@@ -359,63 +356,35 @@ test("rediscovery preserves a persisted three-hour reminder without creating a f
   assert.equal(current.outboxId, legacy.outboxId);
   assert.equal(current.params.runAtMs, event.startAtMs - 14_400_000);
 
-  for (const mode of ["event-write", "sweep"] as const) {
-    const memory = memoryRepository({
-      events: { [EVENT_ID]: event },
-      eventProgressOutbox: { [legacy.outboxId]: legacy.outbox },
-    });
-    const dispatched: Array<{ id?: string; params?: unknown }> = [];
-    if (mode === "event-write") {
-      const dependencies: AnnouncementMutationDependencies = {
-        enqueue: async (plan) => {
-          dispatched.push({ id: plan.workflowId, params: plan.params });
-        },
-      };
-      await commitAnnouncementMutation(
-        memory,
-        decodeEventCompatibilityPlanFixture({
-          [`${EVENT_PATH}/startAtMs`]: event.startAtMs,
-        }),
-        dependencies,
-      );
-    } else {
-      const env: Env = {
-        ...TELEGRAM_TEST_ENV,
-        EVENT_PROGRESS_WORKFLOW: {
-          ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-          createBatch: createWorkflowBatchFixture(async (options) => {
-            dispatched.push(...options);
-            return [];
-          }),
-        },
-      };
-      await scheduleEventAnnouncements(
-        env,
-        memory.repository,
-        EVENT_ID,
-        event,
-        NOW_MS + 1_000,
-      );
-    }
-    assert.deepEqual(
-      memory.get(`eventProgressOutbox/${legacy.outboxId}`),
-      legacy.outbox,
-      mode,
-    );
-    assert.deepEqual(
-      dispatched
-        .filter(({ id }) => id === legacy.workflowId)
-        .map(({ id, params }) => ({ id, params })),
-      [{ id: legacy.workflowId, params: legacy.params }],
-      mode,
-    );
-    assert.equal(dispatched.length, 2, mode);
-    assert.equal(
-      Object.keys(memory.get("eventProgressOutbox") as object).length,
-      2,
-      mode,
-    );
-  }
+  const memory = memoryRepository({
+    events: { [EVENT_ID]: event },
+    eventProgressOutbox: { [legacy.outboxId]: legacy.outbox },
+  });
+  const dispatched: EventProgressPlan[] = [];
+  await commitAnnouncementMutation(
+    memory,
+    decodeEventCompatibilityPlanFixture({
+      [`${EVENT_PATH}/startAtMs`]: event.startAtMs,
+    }),
+    {
+      enqueue: async (plan) => {
+        dispatched.push(plan);
+      },
+    },
+  );
+  assert.deepEqual(
+    memory.get(`eventProgressOutbox/${legacy.outboxId}`),
+    legacy.outbox,
+  );
+  assert.deepEqual(
+    dispatched.filter((plan) => plan.workflowId === legacy.workflowId),
+    [legacy],
+  );
+  assert.equal(dispatched.length, 2);
+  assert.equal(
+    Object.keys(memory.get("eventProgressOutbox") as object).length,
+    2,
+  );
 });
 
 test("failure dispatching either kind leaves both markers and dispatches the other", async () => {
@@ -800,95 +769,4 @@ test("gameplay updates and existing progress markers pass through unchanged", as
     ...existing.outbox,
     lastQueuedAtMs: NOW_MS + 1,
   });
-});
-
-test("sweep scheduling persists before dispatch and preserves an existing first queue time", async () => {
-  const memory = memoryRepository();
-  const candidate = await buildEventAnnouncementPlan(
-    EVENT_ID,
-    scheduledEvent(),
-    NOW_MS,
-    "prizes",
-  );
-  assert.ok(candidate);
-  const requests: Array<{ id?: string; params?: unknown }> = [];
-  const env: Env = {
-    ...TELEGRAM_TEST_ENV,
-    EVENT_PROGRESS_WORKFLOW: {
-      ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-      createBatch: createWorkflowBatchFixture(async (options) => {
-        assert.deepEqual(
-          memory.get(`eventProgressOutbox/${candidate.outboxId}`),
-          candidate.outbox,
-        );
-        requests.push(...options);
-        return [];
-      }),
-    },
-  };
-
-  await scheduleEventAnnouncement(
-    env,
-    memory.repository,
-    EVENT_ID,
-    scheduledEvent(),
-    NOW_MS,
-    "prizes",
-  );
-  await scheduleEventAnnouncement(
-    env,
-    memory.repository,
-    EVENT_ID,
-    scheduledEvent(),
-    NOW_MS + 1_000,
-    "prizes",
-  );
-
-  assert.equal(requests.length, 2);
-  assert.equal(requests[0]!.id, candidate.workflowId);
-  assert.deepEqual(requests[1], requests[0]);
-  assert.deepEqual(
-    memory.get(`eventProgressOutbox/${candidate.outboxId}`),
-    candidate.outbox,
-  );
-});
-
-test("failed sweep dispatch retains its marker for another attempt", async () => {
-  const memory = memoryRepository();
-  const candidate = await buildEventAnnouncementPlan(
-    EVENT_ID,
-    scheduledEvent(),
-    NOW_MS,
-    "prizes",
-  );
-  assert.ok(candidate);
-  const env: Env = {
-    ...TELEGRAM_TEST_ENV,
-    EVENT_PROGRESS_WORKFLOW: {
-      ...TELEGRAM_TEST_ENV.EVENT_PROGRESS_WORKFLOW,
-      createBatch: createWorkflowBatchFixture(async () => {
-        throw new Error("workflow-unavailable");
-      }),
-      get: async () => {
-        throw new Error("workflow-not-found");
-      },
-    },
-  };
-
-  await assert.rejects(
-    scheduleEventAnnouncement(
-      env,
-      memory.repository,
-      EVENT_ID,
-      scheduledEvent(),
-      NOW_MS,
-      "prizes",
-    ),
-    /workflow-unavailable/,
-  );
-
-  assert.deepEqual(
-    memory.get(`eventProgressOutbox/${candidate.outboxId}`),
-    candidate.outbox,
-  );
 });

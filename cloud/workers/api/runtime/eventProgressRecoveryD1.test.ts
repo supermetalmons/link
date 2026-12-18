@@ -8,6 +8,7 @@ import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import type { D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { EVENT_ANNOUNCEMENT_SPECS } from "../src/eventAnnouncementKinds.ts";
 import {
   acquireEventWriteAdmission,
   commitEventMutations,
@@ -35,6 +36,23 @@ function scheduledStartPlan(queuedAtMs = 100, id = eventId) {
       reason: "scheduled-start-reconciliation",
       sourceKey: `start:${id}:20000000`,
       runAtMs: 20_000_000,
+    },
+    queuedAtMs,
+  );
+}
+
+function scheduledPlan(
+  kind: "start" | "prizes" | "reminder",
+  queuedAtMs = 100,
+) {
+  if (kind === "start") return scheduledStartPlan(queuedAtMs);
+  const { reason, leadMs } = EVENT_ANNOUNCEMENT_SPECS[kind];
+  return buildEventProgressPlan(
+    {
+      eventId,
+      reason,
+      sourceKey: `${kind}:${eventId}:20000000`,
+      runAtMs: 20_000_000 - leadMs,
     },
     queuedAtMs,
   );
@@ -214,50 +232,55 @@ describe("event progress recovery checkpoints", () => {
     expect(legacyAfter).toEqual({ ...legacyBefore, next_reconcile_at_ms: 0 });
   });
 
-  describe("scheduled start initialization", () => {
-    it("creates and returns a canonical outbox in one batch under the existing admission", async () => {
-      const plan = await scheduledStartPlan();
-      const admission = await acquireEventWriteAdmission(testEnv.EVENT_DB);
-      const reads: string[] = [];
-      const observed = observeD1FailureDatabase(testEnv.EVENT_DB, {
-        afterRead: async (query) => {
-          reads.push(query);
-        },
-      });
-      try {
-        const store = createEventProgressRecoveryStore(
-          observed.database,
-          admission,
-        );
-        expect(await store.ensureScheduledStart(plan)).toEqual({
-          outboxId: plan.outboxId,
-          record: plan.outbox,
-          recordJson: JSON.stringify(plan.outbox),
-          nextReconcileAtMs: 0,
-        });
-        expect(observed.batches).toHaveLength(1);
-        expect(observed.writeBatches[0]).toHaveLength(3);
-        expect(reads).toEqual([]);
-        expect(await storedOutboxes()).toEqual([
-          {
-            outbox_id: plan.outboxId,
-            event_id: eventId,
-            status: "pending",
-            run_at_ms: plan.params.runAtMs,
-            last_queued_at_ms: 100,
-            record_json: JSON.stringify(plan.outbox),
-            next_reconcile_at_ms: 0,
+  describe("scheduled outbox initialization", () => {
+    it.each(["start", "prizes", "reminder"] as const)(
+      "creates and returns the %s outbox in one batch under the existing admission",
+      async (kind) => {
+        const plan = await scheduledPlan(kind);
+        const admission = await acquireEventWriteAdmission(testEnv.EVENT_DB);
+        const reads: string[] = [];
+        const observed = observeD1FailureDatabase(testEnv.EVENT_DB, {
+          afterRead: async (query) => {
+            reads.push(query);
           },
-        ]);
-        expect(
-          await testEnv.EVENT_DB.prepare(
-            "SELECT admission_id FROM event_write_admissions",
-          ).all(),
-        ).toMatchObject({ results: [{ admission_id: admission.admissionId }] });
-      } finally {
-        await releaseEventWriteAdmission(testEnv.EVENT_DB, admission);
-      }
-    });
+        });
+        try {
+          const store = createEventProgressRecoveryStore(
+            observed.database,
+            admission,
+          );
+          expect(await store.ensureScheduledOutbox(kind, plan)).toEqual({
+            outboxId: plan.outboxId,
+            record: plan.outbox,
+            recordJson: JSON.stringify(plan.outbox),
+            nextReconcileAtMs: 0,
+          });
+          expect(observed.batches).toHaveLength(1);
+          expect(observed.writeBatches[0]).toHaveLength(3);
+          expect(reads).toEqual([]);
+          expect(await storedOutboxes()).toEqual([
+            {
+              outbox_id: plan.outboxId,
+              event_id: eventId,
+              status: "pending",
+              run_at_ms: plan.params.runAtMs,
+              last_queued_at_ms: 100,
+              record_json: JSON.stringify(plan.outbox),
+              next_reconcile_at_ms: 0,
+            },
+          ]);
+          expect(
+            await testEnv.EVENT_DB.prepare(
+              "SELECT admission_id FROM event_write_admissions",
+            ).all(),
+          ).toMatchObject({
+            results: [{ admission_id: admission.admissionId }],
+          });
+        } finally {
+          await releaseEventWriteAdmission(testEnv.EVENT_DB, admission);
+        }
+      },
+    );
 
     it.each(["valid", "malformed"] as const)(
       "preserves an existing %s payload, archive, and future checkpoint exactly",
@@ -281,7 +304,10 @@ describe("event progress recovery checkpoints", () => {
         const before = await storedOutboxes();
         await withStore(async (store) => {
           expect(
-            await store.ensureScheduledStart(await scheduledStartPlan(200)),
+            await store.ensureScheduledOutbox(
+              "start",
+              await scheduledStartPlan(200),
+            ),
           ).toEqual({
             outboxId: plan.outboxId,
             record,
@@ -294,6 +320,74 @@ describe("event progress recovery checkpoints", () => {
       },
     );
 
+    it("preserves a three-hour reminder and its checkpoint when rediscovered at four hours", async () => {
+      const plan = await scheduledPlan("reminder", 200);
+      const record = {
+        ...plan.outbox,
+        firstQueuedAtMs: 100,
+        lastQueuedAtMs: 150,
+        runAtMs: 20_000_000 - 10_800_000,
+      };
+      const recordJson = JSON.stringify(record, null, 2);
+      await testEnv.EVENT_DB.prepare(
+        `INSERT INTO event_progress_outboxes_canonical (
+           outbox_id, event_id, status, run_at_ms, last_queued_at_ms,
+           record_json, next_reconcile_at_ms
+         ) VALUES (?, ?, 'pending', ?, ?, ?, 3600000)`,
+      )
+        .bind(
+          plan.outboxId,
+          eventId,
+          record.runAtMs,
+          record.lastQueuedAtMs,
+          recordJson,
+        )
+        .run();
+      const before = await storedOutboxes();
+      await withStore(async (store) => {
+        expect(await store.ensureScheduledOutbox("reminder", plan)).toEqual({
+          outboxId: plan.outboxId,
+          record,
+          recordJson,
+          nextReconcileAtMs: 3_600_000,
+        });
+      });
+      expect(await storedOutboxes()).toEqual(before);
+    });
+
+    it("rejects an inconsistent announcement time before writing", async () => {
+      const plan = await scheduledPlan("prizes");
+      const invalid = await buildEventProgressPlan(
+        { ...plan.params, runAtMs: 1 },
+        0,
+      );
+      await withStore(async (store) => {
+        await expect(
+          store.ensureScheduledOutbox("prizes", invalid),
+        ).rejects.toThrow("invalid-scheduled-announcement-plan");
+      });
+      expect(await storedOutboxes()).toEqual([]);
+    });
+
+    it("rejects a mismatched stored announcement identity without overwriting it", async () => {
+      const plan = await scheduledPlan("prizes");
+      await withStore(async (store) => {
+        await store.ensureScheduledOutbox("prizes", plan);
+        await testEnv.EVENT_DB.prepare(
+          "UPDATE event_progress_outboxes_canonical SET record_json = json_set(record_json, '$.sourceKey', 'wrong-source') WHERE outbox_id = ?",
+        )
+          .bind(plan.outboxId)
+          .run();
+        const current = await store.read(plan.outboxId);
+        expect(await store.checkpoint(current!, 3_600_000)).toBe(true);
+        const before = await storedOutboxes();
+        await expect(
+          store.ensureScheduledOutbox("prizes", plan),
+        ).rejects.toThrow("invalid-event-progress-outbox");
+        expect(await storedOutboxes()).toEqual(before);
+      });
+    });
+
     it("returns the same winning payload when overlapping initializations race", async () => {
       const plans = await Promise.all([
         scheduledStartPlan(100),
@@ -301,7 +395,7 @@ describe("event progress recovery checkpoints", () => {
       ]);
       await withStore(async (store) => {
         const snapshots = await Promise.all(
-          plans.map((plan) => store.ensureScheduledStart(plan)),
+          plans.map((plan) => store.ensureScheduledOutbox("start", plan)),
         );
         expect(requiredFixture(snapshots[0])).toEqual(snapshots[1]);
         expect(plans.map((plan) => plan.outbox)).toContainEqual(
@@ -348,8 +442,18 @@ describe("event progress recovery checkpoints", () => {
               "UPDATE event_runtime_control SET storage_mode = 'frozen', freeze_generation = freeze_generation + 1 WHERE singleton = 1",
             ).run();
           const before = await storedOutboxes();
-          await expect(store.ensureScheduledStart(existing)).rejects.toThrow();
-          await expect(store.ensureScheduledStart(absent)).rejects.toThrow();
+          await expect(
+            store.ensureScheduledOutbox("start", existing),
+          ).rejects.toThrow();
+          await expect(
+            store.ensureScheduledOutbox("start", absent),
+          ).rejects.toThrow();
+          await expect(
+            store.ensureScheduledOutbox(
+              "prizes",
+              await scheduledPlan("prizes"),
+            ),
+          ).rejects.toThrow();
           expect(await storedOutboxes()).toEqual(before);
         } finally {
           await releaseEventWriteAdmission(testEnv.EVENT_DB, admission);
@@ -360,7 +464,9 @@ describe("event progress recovery checkpoints", () => {
     it("retains the event foreign key when initializing an absent outbox", async () => {
       const plan = await scheduledStartPlan(100, "missing-scheduled-event");
       await withStore(async (store) => {
-        await expect(store.ensureScheduledStart(plan)).rejects.toThrow();
+        await expect(
+          store.ensureScheduledOutbox("start", plan),
+        ).rejects.toThrow();
       });
       expect(await storedOutboxes()).toEqual([]);
     });
@@ -407,7 +513,9 @@ describe("event progress recovery checkpoints", () => {
           if (kind === "queued-time") plan.outbox.lastQueuedAtMs = -1;
         }
         await withStore(async (store) => {
-          await expect(store.ensureScheduledStart(plan)).rejects.toThrow();
+          await expect(
+            store.ensureScheduledOutbox("start", plan),
+          ).rejects.toThrow();
         });
         expect(await storedOutboxes()).toEqual([]);
       },

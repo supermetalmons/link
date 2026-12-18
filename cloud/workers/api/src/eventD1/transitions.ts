@@ -97,23 +97,45 @@ export async function readEventTransitionIntent(
   return row ? parseTransitionRow(row) : null;
 }
 
-export async function listPendingEventTransitionIntents(
+export async function scanPendingEventTransitionIntents(
   db: EventD1Connection,
-  limit = 100,
-): Promise<Array<EventTransitionIntent & { attempts: number }>> {
+  limit: number,
+) {
   safeInteger(limit, 1);
   const rows = await db
     .prepare(
-      `SELECT intent_json, attempts FROM event_transition_intents_canonical
+      `SELECT transition_id, intent_json, attempts FROM event_transition_intents_canonical
        WHERE status = 'pending'
        ORDER BY updated_at_ms, transition_id LIMIT ?`,
     )
     .bind(Math.min(limit, 100))
-    .all<{ attempts: number; intent_json: string }>();
-  return rows.results.map((row) => ({
-    ...parseTransitionRow(row),
-    attempts: safeInteger(row.attempts),
-  }));
+    .all<{ transition_id: string; attempts: number; intent_json: string }>();
+  return rows.results.map((row) => {
+    try {
+      const intent = {
+        ...parseTransitionRow(row),
+        attempts: safeInteger(row.attempts),
+      };
+      return { kind: "intent" as const, intent };
+    } catch (error) {
+      return {
+        kind: "failure" as const,
+        transitionId: exactKey(row.transition_id),
+        error,
+      };
+    }
+  });
+}
+
+export async function listPendingEventTransitionIntents(
+  db: EventD1Connection,
+  limit = 100,
+): Promise<Array<EventTransitionIntent & { attempts: number }>> {
+  const entries = await scanPendingEventTransitionIntents(db, limit);
+  return entries.map((entry) => {
+    if (entry.kind === "failure") throw entry.error;
+    return entry.intent;
+  });
 }
 
 export async function recordEventTransitionAttempt(

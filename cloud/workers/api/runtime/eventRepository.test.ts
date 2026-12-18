@@ -35,6 +35,7 @@ import {
   createEventTransitionIntent,
   listPendingEventTransitionIntents,
   readEventSnapshot,
+  readEventTransitionIntent,
   releaseEventWriteAdmission,
   type EventTransitionIntent,
   type EventWriteAdmission,
@@ -1745,7 +1746,7 @@ describe("typed event repository", () => {
     ]);
   });
 
-  it("isolates transition recovery failures while keeping poison intents fenced", async () => {
+  async function pendingTransitionPair() {
     const f = eventTransitionFixture(testEnv);
     const otherEventId = "eVKpl6f9aBI";
     for (const [transitionId, targetEventId] of [
@@ -1775,6 +1776,68 @@ describe("typed event repository", () => {
         }),
       );
     }
+    return { ...f, otherEventId };
+  }
+
+  it("recovers later events while retaining a malformed pending intent and its fence", async () => {
+    const f = await pendingTransitionPair();
+    const db = testEnv.EVENT_DB;
+    const transitionId = "a-failing-transition";
+    await db
+      .prepare(
+        `UPDATE event_transition_intents_canonical
+       SET intent_json = json_set(intent_json, '$.effects[0].kind', 'unknown-effect')
+       WHERE transition_id = ?`,
+      )
+      .bind(transitionId)
+      .run();
+    const readRow = () =>
+      db
+        .prepare(
+          "SELECT * FROM event_transition_intents_canonical WHERE transition_id = ?",
+        )
+        .bind(transitionId)
+        .first();
+    const before = await readRow();
+    await expect(readEventTransitionIntent(db, transitionId)).rejects.toThrow(
+      "invalid-event-transition",
+    );
+    await expect(listPendingEventTransitionIntents(db)).rejects.toThrow(
+      "invalid-event-transition",
+    );
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(f.recover()).rejects.toMatchObject({
+        message: "event-transition-recovery-failed",
+        cause: expect.any(EventD1Failure),
+      });
+      expect(log).toHaveBeenCalledWith(
+        JSON.stringify({
+          event: "event_transition_recovery_invalid_intent",
+          transitionId,
+        }),
+      );
+    } finally {
+      log.mockRestore();
+    }
+    expect(await readRow()).toEqual(before);
+    expect(await readEventSnapshot(db, f.otherEventId)).toMatchObject({
+      event: { status: "active" },
+      revision: 2,
+    });
+    expect(f.writes).toEqual([
+      "players/login-one/matches/b-working-transition/timer",
+    ]);
+    await expect(
+      commitEventCompatibilityFixture(
+        f.client,
+        decodeEventUpdates({ [`events/${eventId}/updatedAtMs`]: 300 }),
+      ),
+    ).rejects.toThrow("event-transition-pending");
+  });
+
+  it("isolates transition recovery failures while keeping poison intents fenced", async () => {
+    const f = await pendingTransitionPair();
     f.hooks.beforePatch = async (updates) => {
       if (
         Object.hasOwn(
@@ -1789,7 +1852,7 @@ describe("typed event repository", () => {
       "event-transition-recovery-failed",
     );
     expect(
-      await readEventSnapshot(testEnv.EVENT_DB, otherEventId),
+      await readEventSnapshot(testEnv.EVENT_DB, f.otherEventId),
     ).toMatchObject({
       event: { status: "active" },
       revision: 2,
