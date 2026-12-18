@@ -2,6 +2,7 @@ import { classifyD1Failure } from "./d1Failure.ts";
 
 export type GameplayRepositoryOperation =
   | "applyWagerTransferOnce"
+  | "readLoginProfileId"
   | "readProfileOwnershipSnapshot"
   | "getMiningMaterials"
   | "getMiningSnapshot"

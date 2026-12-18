@@ -1,8 +1,5 @@
 import type { AutomatchRecordValue } from "./automatchD1/types.ts";
-import {
-  readInviteDocument,
-  type InviteDocument,
-} from "@mons/shared/invite-records";
+import type { InviteDocument } from "@mons/shared/invite-records";
 import {
   AUTOMATCH_RECORD_TABLES,
   decodeSnapshot,
@@ -60,44 +57,9 @@ function prepareRecordRead(
     .bind(key);
 }
 
-async function readGuardedResource(
-  db: D1Database,
-  root: AutomatchRoot | "invite" | "inviteWithEntry",
-  recordKey: string,
-  signal?: AbortSignal,
-  resourceKey = recordKey,
-) {
-  if (!isSafeRecordKey(recordKey))
+function requireRecordKey(key: string): void {
+  if (!isSafeRecordKey(key))
     throw new TypeError("invalid-automatch-record-key");
-  signal?.throwIfAborted();
-  const session = db.withSession("first-primary");
-  const includeInvite = root === "invite" || root === "inviteWithEntry";
-  const [modeRows, pendingRows, sourceRows, controlRows, entryRows] =
-    await session.batch([
-      prepareAutomatchRuntimeControlRead(session),
-      prepareGameSessionResourceTransitionRead(session, resourceKey),
-      includeInvite
-        ? prepareInviteSourceSnapshotRead(session, recordKey)
-        : prepareRecordRead(session, root, recordKey),
-      ...(includeInvite ? [prepareInviteSourceControlRead(session)] : []),
-      ...(root === "inviteWithEntry"
-        ? [prepareRecordRead(session, "automatch", recordKey)]
-        : []),
-    ]);
-  signal?.throwIfAborted();
-  const mode = parseAutomatchRuntimeControlRow(modeRows!.results[0]);
-  assertAutomatchBackend(mode);
-  if (
-    includeInvite &&
-    parseInviteSourceControlRow(controlRows!.results[0]).backend !== "d1"
-  )
-    throw new InviteSourceFailure("invite-source-backend-retired");
-  return {
-    mode,
-    pending: pendingRows!.results[0],
-    source: sourceRows!.results[0],
-    entry: root === "inviteWithEntry" ? entryRows!.results[0] : undefined,
-  };
 }
 
 export async function readAutomatchResourceSnapshot<Root extends AutomatchRoot>(
@@ -107,16 +69,61 @@ export async function readAutomatchResourceSnapshot<Root extends AutomatchRoot>(
   recordKey: string,
   signal?: AbortSignal,
 ) {
-  const { mode, pending, source } = await readGuardedResource(
-    db,
-    root,
-    recordKey,
-    signal,
-    resourceKey,
-  );
+  requireRecordKey(recordKey);
+  signal?.throwIfAborted();
+  const session = db.withSession("first-primary");
+  const [modeRows, pendingRows, sourceRows] = await session.batch([
+    prepareAutomatchRuntimeControlRead(session),
+    prepareGameSessionResourceTransitionRead(session, resourceKey),
+    prepareRecordRead(session, root, recordKey),
+  ]);
+  signal?.throwIfAborted();
+  const mode = parseAutomatchRuntimeControlRow(modeRows!.results[0]);
+  assertAutomatchBackend(mode);
+  const pending = pendingRows!.results[0];
+  const source = sourceRows!.results[0];
   const value: AutomatchRecordValue<Root> =
     !pending && source ? decodeSnapshot(root, source as RecordRow).value : null;
   return { mode, pending, value };
+}
+
+export async function readGuardedInvite(
+  db: D1Database,
+  inviteId: string,
+  kind: "metadata" | "room" | "withEntry",
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const session = db.withSession("first-primary");
+  const [modeRows, controlRows, pendingRows, sourceRows, entryRows] =
+    await session.batch([
+      prepareAutomatchRuntimeControlRead(session),
+      prepareInviteSourceControlRead(session),
+      prepareGameSessionResourceTransitionRead(session, inviteId),
+      prepareInviteSourceSnapshotRead(session, inviteId),
+      ...(kind === "withEntry"
+        ? [prepareRecordRead(session, "automatch", inviteId)]
+        : []),
+    ]);
+  signal?.throwIfAborted();
+  const mode = parseAutomatchRuntimeControlRow(modeRows!.results[0]);
+  const control = parseInviteSourceControlRow(controlRows!.results[0]);
+  if (kind === "room") {
+    if (mode.backend !== "d1" && control.backend === "d1")
+      throw new InviteSourceFailure("invite-source-session-backend-conflict");
+    if (control.backend !== "d1")
+      throw new InviteSourceFailure("invite-source-not-activated");
+  } else {
+    assertAutomatchBackend(mode);
+    if (control.backend !== "d1")
+      throw new InviteSourceFailure("invite-source-backend-retired");
+  }
+  assertNoGameSessionResourceTransition(pendingRows!.results[0]);
+  const entry = kind === "withEntry" ? entryRows!.results[0] : undefined;
+  return {
+    entry: entry ? decodeSnapshot("automatch", entry as RecordRow).value : null,
+    invite: decodeInviteSourceSnapshot(inviteId, sourceRows!.results[0]).value,
+  };
 }
 
 export async function readInviteMetadata(
@@ -124,14 +131,8 @@ export async function readInviteMetadata(
   inviteId: string,
   signal?: AbortSignal,
 ): Promise<InviteDocument | null> {
-  const { pending, source } = await readGuardedResource(
-    db,
-    "invite",
-    inviteId,
-    signal,
-  );
-  assertNoGameSessionResourceTransition(pending);
-  return readInviteDocument(decodeInviteSourceSnapshot(inviteId, source).value);
+  requireRecordKey(inviteId);
+  return (await readGuardedInvite(db, inviteId, "metadata", signal)).invite;
 }
 
 export async function readAutomatchInvite(
@@ -139,17 +140,8 @@ export async function readAutomatchInvite(
   inviteId: string,
   signal?: AbortSignal,
 ) {
-  const { pending, source, entry } = await readGuardedResource(
-    db,
-    "inviteWithEntry",
-    inviteId,
-    signal,
-  );
-  assertNoGameSessionResourceTransition(pending);
-  return {
-    entry: entry ? decodeSnapshot("automatch", entry as RecordRow).value : null,
-    invite: decodeInviteSourceSnapshot(inviteId, source).value,
-  };
+  requireRecordKey(inviteId);
+  return readGuardedInvite(db, inviteId, "withEntry", signal);
 }
 
 export async function readInviteMetadataMany(
@@ -163,10 +155,7 @@ export async function readInviteMetadataMany(
   ) {
     throw new TypeError("invalid-invite-metadata-read-batch");
   }
-  for (const inviteId of inviteIds) {
-    if (!isSafeRecordKey(inviteId))
-      throw new TypeError("invalid-automatch-record-key");
-  }
+  for (const inviteId of inviteIds) requireRecordKey(inviteId);
   signal?.throwIfAborted();
   if (inviteIds.length === 0) return [];
   const requested = new Set(inviteIds);

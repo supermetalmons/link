@@ -1,4 +1,4 @@
-import { parseCanonicalLoginOwnerRow } from "./auth.ts";
+import { parseCanonicalLoginOwnerRow } from "./authRecords.ts";
 import { parseCanonicalProfileRow } from "./profiles.ts";
 import {
   CanonicalProfileCorruption,

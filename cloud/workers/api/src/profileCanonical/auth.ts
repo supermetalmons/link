@@ -1,4 +1,8 @@
 import { type AuthMethodKey } from "@mons/shared/auth";
+import {
+  parseCanonicalOwnedProfileRowWith,
+  prepareCanonicalOwnedProfileRead,
+} from "./ownedProfile.ts";
 import { canonicalProfileRedirectCte } from "./redirectSql.ts";
 import {
   canonicalProfileAggregatePart,
@@ -623,6 +627,38 @@ function parseCanonicalOwnershipOwners(
     loginOwnersByProfileId.set(profileId, Object.freeze(owners));
   }
   return { aggregateOwnerByUid, loginOwnersByProfileId };
+}
+
+export async function readCanonicalLoginProfileId(
+  db: D1Database,
+  loginUid: string,
+): Promise<string | null> {
+  const result = await prepareCanonicalOwnedProfileRead(
+    db,
+    nonempty(loginUid),
+    `${CANONICAL_OWNERSHIP_PROFILE_COLUMNS},
+       EXISTS (
+         SELECT 1 FROM profile_login_owners_canonical AS linked
+         WHERE linked.profile_id = owner.profile_id
+           AND (linked.login_uid = ''
+             OR linked.revision NOT BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+             OR linked.created_at_ms NOT BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+             OR linked.updated_at_ms NOT BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER})
+       ) AS invalid_linked_owner`,
+  ).all<Record<string, unknown>>();
+  if (!result.success || result.results.length > 1)
+    throw new CanonicalProfileCorruption();
+  const row = result.results[0];
+  if (!row) return null;
+  safeInteger(row.revision, 1);
+  const snapshot = parseCanonicalOwnedProfileRowWith(
+    row,
+    loginUid,
+    parseCanonicalPublicProfileRow,
+  );
+  if (!snapshot || row.invalid_linked_owner !== 0)
+    throw new CanonicalProfileCorruption();
+  return snapshot.owner.profileId;
 }
 
 export async function readCanonicalProfileIdMap(

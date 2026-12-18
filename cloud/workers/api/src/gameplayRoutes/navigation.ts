@@ -12,23 +12,9 @@ import { AuthApiFailure } from "../authErrors.ts";
 import { isSafeRecordKey } from "../recordKeys.ts";
 import type { RequestIdentity } from "../requestIdentity.ts";
 import type { GameplayRepository } from "../gameplayRepository.ts";
-import {
-  getLoginProfileId,
-  requireProfileOwnershipSnapshot,
-} from "../profileOwnership.ts";
+import { resolveLoginProfileId } from "../profileOwnership.ts";
 import { readProfileGamesPage } from "../profileGamesD1.ts";
 import { defineGameplayRoute, validateBody } from "./definition.ts";
-
-async function resolveProfileId(
-  identity: RequestIdentity,
-  repository: GameplayRepository,
-): Promise<string> {
-  const ownership = await requireProfileOwnershipSnapshot(repository, {
-    loginUids: [identity.uid],
-    profileIds: [],
-  });
-  return getLoginProfileId(ownership, identity.uid) || "";
-}
 
 function skippedNavigationResponse(
   inviteId: string,
@@ -42,7 +28,7 @@ export async function removeNavigationGame(
   inviteId: string,
   repository: GameplayRepository,
 ): Promise<RemoveNavigationGameResponse> {
-  const profileId = await resolveProfileId(identity, repository);
+  const profileId = await resolveLoginProfileId(repository, identity.uid);
   if (!profileId) {
     return skippedNavigationResponse(inviteId, "profile-unresolved");
   }
@@ -102,7 +88,7 @@ export const navigationRoutes = [
     runtime: (context) => context,
     parse: (body) => validateBody(body, isReadNavigationGamesRequest),
     async handle(body, { identity, repository, dependencies, env }) {
-      const profileId = await resolveProfileId(identity, repository);
+      const profileId = await resolveLoginProfileId(repository, identity.uid);
       return profileId
         ? (dependencies.readNavigationPage || readProfileGamesPage)(
             dependencies.profileGamesDb || env.PROFILE_GAMES_DB,

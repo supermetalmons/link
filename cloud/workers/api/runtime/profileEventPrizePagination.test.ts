@@ -11,7 +11,6 @@ import {
 import { MAX_EVENT_READ_RESPONSE_BYTES } from "@mons/shared/events";
 import { handleEventReadRoute } from "../src/eventReadRoute.ts";
 import { readProfileEventPrizePage } from "../src/eventD1/reads.ts";
-import type { ProfileOwnershipReader } from "../src/profileOwnership.ts";
 import { applyEventTestMigrations } from "./eventTestMigrations.ts";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 
@@ -30,41 +29,6 @@ function environmentWithEpoch(value: string): Env {
   });
 }
 
-function ownership(owner: string | null): ProfileOwnershipReader {
-  return {
-    async readProfileOwnershipSnapshot() {
-      return {
-        loginOwnerByUid: new Map([
-          ["login-one", owner ? { profileId: owner, revision: 1 } : null],
-        ]),
-        canonicalProfileIdByProfileId: new Map(),
-        loginUidsByProfileId: new Map(owner ? [[owner, ["login-one"]]] : []),
-        profileById: new Map(
-          owner
-            ? [
-                [
-                  owner,
-                  {
-                    revision: 1,
-                    profile: {
-                      profileId: owner,
-                      aura: "none",
-                      emoji: 1,
-                      eth: "",
-                      rating: 1500,
-                      sol: "",
-                      username: "ivan",
-                    },
-                  },
-                ],
-              ]
-            : [],
-        ),
-      };
-    },
-  };
-}
-
 function request(
   url = path,
   headers: Record<string, string> = {},
@@ -78,7 +42,7 @@ function request(
     workerEnv,
     { waitUntil() {} },
     {
-      repository: ownership(owner),
+      repository: { readLoginProfileId: async () => owner },
       verifyIdentity: async () => ({ uid: "login-one" }),
     },
   );

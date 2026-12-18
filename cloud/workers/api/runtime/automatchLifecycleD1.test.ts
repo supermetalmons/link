@@ -200,6 +200,9 @@ function client(
       readWager: async () => null,
       readWagerSnapshot: async () => ({ wager: null, resolutionMarker: null }),
     },
+    readLoginProfileId: async () => {
+      throw new Error("unexpected-login-profile-read");
+    },
     readProfileOwnershipSnapshot: async (query) => ownership(query),
     applyWagerTransferOnce: async () => {
       throw new Error("unexpected-wager-transfer");

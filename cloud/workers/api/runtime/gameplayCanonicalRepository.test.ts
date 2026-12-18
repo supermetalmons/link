@@ -328,7 +328,7 @@ function projectionRatingRepository(db = testEnv.PROFILE_DB) {
   );
 }
 
-function miningReadRepository(db = testEnv.PROFILE_DB) {
+function gameplayReadRepository(db = testEnv.PROFILE_DB) {
   return createCanonicalGameplayRepository(db, testEnv.PROFILE_GAMES_DB, {
     createFailure: (operation, options) =>
       new GameplayRepositoryFailure(operation, options),
@@ -599,6 +599,72 @@ describe("canonical gameplay repositories", () => {
     ).toBeNull();
   });
 
+  it("resolves a caller in one read without returning the other logins", async () => {
+    const profileId = "navigation-profile";
+    await insertProfile(profileId, "caller");
+    await testEnv.PROFILE_DB.prepare(
+      `INSERT INTO profile_login_owners_canonical
+         (login_uid, profile_id, revision, created_at_ms, updated_at_ms)
+       VALUES ('linked', ?, 1, 1, 1)`,
+    )
+      .bind(profileId)
+      .run();
+    const observed = observeProfileReads(testEnv.PROFILE_DB);
+    const repository = gameplayReadRepository(observed.database);
+    for (const loginUid of ["caller", "linked", "missing"]) {
+      const profile = await repository.readLoginProfileId(loginUid);
+      expect(profile).toBe(loginUid === "missing" ? null : profileId);
+    }
+    expect(observed.queries).toHaveLength(3);
+    expect(observed.reads.map((read) => read.rows.length)).toEqual([1, 1, 0]);
+    for (const read of observed.reads) {
+      expect(read.query).not.toMatch(/RECURSIVE/i);
+      expect(read.rowsWritten).toBe(0);
+    }
+    const read = observed.reads[0]!;
+    const plan = await testEnv.PROFILE_DB.prepare(
+      `EXPLAIN QUERY PLAN ${read.query}`,
+    )
+      .bind(...read.bindings)
+      .all<{ detail: string }>();
+    const details = plan.results.map((row) => row.detail).join("\n");
+    expect(details).toContain("idx_profile_login_owners_profile_canonical");
+    expect(details).not.toMatch(/\bSCAN\b/);
+
+    await testEnv.PROFILE_DB.prepare(
+      "UPDATE profile_login_owners_canonical SET revision = 9007199254740992 WHERE login_uid = 'linked'",
+    ).run();
+    await expect(repository.readLoginProfileId("caller")).rejects.toMatchObject(
+      {
+        cause: expect.any(CanonicalProfileCorruption),
+      },
+    );
+  });
+
+  it.each([
+    { canonical_owner_login_uid: "another-login" },
+    { canonical_owner_revision: 0 },
+    { canonical_owner_profile_id: "other-profile" },
+    { canonical_merge_source_profile_id: "navigation-profile" },
+    { state: "retiring", merged_into_profile_id: "target" },
+    { revision: 0 },
+    { payload_json: "{}" },
+    { profile_id: null },
+  ])("rejects inconsistent login ownership %j", async (patch) => {
+    await insertProfile("navigation-profile", "caller");
+    const observed = observeProfileReads(
+      testEnv.PROFILE_DB,
+      undefined,
+      (rows) => rows.map((row) => ({ ...row, ...patch })),
+    );
+    await expect(
+      gameplayReadRepository(observed.database).readLoginProfileId("caller"),
+    ).rejects.toMatchObject({
+      operation: "readLoginProfileId",
+      cause: expect.any(CanonicalProfileCorruption),
+    });
+  });
+
   describe.each(["getMiningMaterials", "getMiningSnapshot"] as const)(
     "%s",
     (operation) => {
@@ -617,7 +683,7 @@ describe("canonical gameplay repositories", () => {
           targetId,
         ]);
         const observed = observeProfileReads(testEnv.PROFILE_DB);
-        const repository = miningReadRepository(observed.database);
+        const repository = gameplayReadRepository(observed.database);
         for (const profileId of [sourceId, targetId]) {
           await expect(repository[operation](profileId)).resolves.toEqual(
             operation === "getMiningMaterials" ? mining.materials : mining,
@@ -656,7 +722,7 @@ describe("canonical gameplay repositories", () => {
         expect(await readRawProfileRow(profileId)).toEqual(before);
         const mining = profile(profileId).mining;
         await expect(
-          miningReadRepository()[operation](profileId),
+          gameplayReadRepository()[operation](profileId),
         ).resolves.toEqual(
           operation === "getMiningMaterials" ? mining.materials : mining,
         );
@@ -677,7 +743,7 @@ describe("canonical gameplay repositories", () => {
           .run();
         const before = await readRawProfileRow(profileId);
         await expect(
-          miningReadRepository()[operation](profileId),
+          gameplayReadRepository()[operation](profileId),
         ).rejects.toMatchObject({
           operation,
           cause: expect.any(CanonicalProfileCorruption),
@@ -699,7 +765,7 @@ describe("canonical gameplay repositories", () => {
             })),
         );
         await expect(
-          miningReadRepository(observed.database)[operation](profileId),
+          gameplayReadRepository(observed.database)[operation](profileId),
         ).rejects.toMatchObject({
           operation,
           cause: expect.any(CanonicalProfileCorruption),
@@ -711,6 +777,7 @@ describe("canonical gameplay repositories", () => {
   );
 
   it.each([
+    "readLoginProfileId",
     "readProfileOwnershipSnapshot",
     "getMiningMaterials",
     "getMiningSnapshot",
@@ -1632,7 +1699,7 @@ describe("canonical gameplay repositories", () => {
           });
         },
       );
-      const repository = miningReadRepository(racedDb);
+      const repository = gameplayReadRepository(racedDb);
       const transfer = {
         operationId: "batch-wager-race",
         fingerprint: "batch-wager-fingerprint",

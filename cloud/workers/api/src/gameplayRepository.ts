@@ -18,6 +18,7 @@ import { notifyInviteSessionCommitted } from "./inviteWagersNotifications.ts";
 import { prepareCreatedMatchPresentations } from "./matchPresentationRegistry.ts";
 import { createMatchStateSource } from "./matchStateSource.ts";
 import type {
+  LoginProfileReader,
   ProfileOwnershipProfile,
   ProfileOwnershipReader,
 } from "./profileOwnership.ts";
@@ -53,6 +54,7 @@ export type WagerTransferResult =
 export type GameplayProfile = ProfileOwnershipProfile;
 
 export type GameplayRepository = ProfileOwnershipReader &
+  LoginProfileReader &
   GameSessionPort &
   GameSessionRecoveryContext &
   MatchStatePort & {

@@ -38,6 +38,10 @@ export type ProfileOwnershipSnapshot = Readonly<{
   profileById: ReadonlyMap<string, ProfileOwnershipProfileSnapshot>;
 }>;
 
+export type LoginProfileReader = {
+  readLoginProfileId(loginUid: string): Promise<string | null>;
+};
+
 export type ProfileOwnershipReader = {
   readProfileOwnershipSnapshot(
     query: ProfileOwnershipQuery,
@@ -162,6 +166,22 @@ function assertProfileOwnershipSnapshot(
     if (owner && ownerProfileIdByUid.get(loginUid) !== owner.profileId) {
       throw new TypeError("invalid-profile-ownership-snapshot");
     }
+  }
+}
+
+export async function resolveLoginProfileId(
+  reader: LoginProfileReader,
+  loginUid: string,
+): Promise<string | null> {
+  if (typeof loginUid !== "string" || !loginUid)
+    throw profileOwnershipUnavailable();
+  try {
+    const profileId = await reader.readLoginProfileId(loginUid);
+    if (profileId !== null && (typeof profileId !== "string" || !profileId))
+      throw new TypeError("invalid-login-profile-id");
+    return profileId;
+  } catch {
+    throw profileOwnershipUnavailable();
   }
 }
 

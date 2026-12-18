@@ -24,7 +24,6 @@ import {
   assertEventWritesAllowed,
   releaseEventWriteAdmission,
 } from "../src/eventD1.ts";
-import type { GameplayRepository } from "../src/gameplayRepository.ts";
 
 const testEnv = eventApplicationEnvironment(env) as Env & {
   TEST_EVENT_D1_MIGRATIONS: D1Migration[];
@@ -53,8 +52,7 @@ function observedEventDatabase(
 function snapshotDependencies() {
   return {
     repository: {
-      ...{ getStatePath: async () => null },
-      readProfileOwnershipSnapshot: async () => {
+      readLoginProfileId: async () => {
         throw new Error("unused");
       },
     },
@@ -68,43 +66,9 @@ function prizeDependencies(
   return {
     ...snapshotDependencies(),
     repository: {
-      ...{ getStatePath: async () => null },
-      async readProfileOwnershipSnapshot() {
-        return {
-          loginOwnerByUid: new Map([
-            [
-              "login-one",
-              canonicalProfileId
-                ? { profileId: canonicalProfileId, revision: 1 }
-                : null,
-            ],
-          ]),
-          canonicalProfileIdByProfileId: new Map(),
-          loginUidsByProfileId: new Map(
-            canonicalProfileId ? [[canonicalProfileId, ["login-one"]]] : [],
-          ),
-          profileById: new Map(
-            canonicalProfileId
-              ? [
-                  [
-                    canonicalProfileId,
-                    {
-                      revision: 1,
-                      profile: {
-                        profileId: canonicalProfileId,
-                        aura: "none",
-                        emoji: 1,
-                        eth: "",
-                        rating: 1_500,
-                        sol: "",
-                        username: "ivan",
-                      },
-                    },
-                  ],
-                ]
-              : [],
-          ),
-        };
+      async readLoginProfileId(uid) {
+        expect(uid).toBe("login-one");
+        return canonicalProfileId;
       },
     },
   };
@@ -222,15 +186,7 @@ describe("event read route", () => {
       {
         waitUntil() {},
       },
-      {
-        repository: {
-          ...{ getStatePath: async () => null },
-          readProfileOwnershipSnapshot: async () => {
-            throw new Error("unused");
-          },
-        },
-        verifyIdentity: async () => ({ uid: "login-one" }),
-      },
+      snapshotDependencies(),
     );
     expect(response.status).toBe(200);
     expect(response.headers.get("ETag")).toBeTruthy();
@@ -252,15 +208,7 @@ describe("event read route", () => {
       }),
       testEnv,
       { waitUntil() {} },
-      {
-        repository: {
-          ...{ getStatePath: async () => null },
-          readProfileOwnershipSnapshot: async () => {
-            throw new Error("unused");
-          },
-        },
-        verifyIdentity: async () => ({ uid: "login-one" }),
-      },
+      snapshotDependencies(),
     );
     expect(conditional.status).toBe(304);
     expect(await conditional.text()).toBe("");
@@ -420,6 +368,19 @@ describe("event read route", () => {
     });
   });
 
+  it("fails closed on an invalid owner even with a matching prize ETag", async () => {
+    const initial = await readRoute("/events/prizes", {}, prizeDependencies());
+    const response = await readRoute(
+      "/events/prizes",
+      { "If-None-Match": initial.headers.get("ETag")! },
+      prizeDependencies(""),
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      message: "profile-ownership-unavailable",
+    });
+  });
+
   it.each([`/events/snapshot?eventId=${eventId}`, "/events/prizes"])(
     "authenticates matching conditional requests for %s",
     async (path) => {
@@ -448,12 +409,7 @@ describe("event read route", () => {
       testEnv,
       { waitUntil() {} },
       {
-        repository: {
-          ...{ getStatePath: async () => null },
-          readProfileOwnershipSnapshot: async () => {
-            throw new Error("unused");
-          },
-        },
+        ...snapshotDependencies(),
         verifyIdentity: async () => {
           throw new Error("authentication should not run");
         },
@@ -630,65 +586,13 @@ describe("event read route", () => {
       ),
       testEnv,
       { waitUntil() {} },
-      {
-        repository: {
-          ...{
-            getStatePath: async () => {
-              throw new Error("storage should not run");
-            },
-          },
-          readProfileOwnershipSnapshot: async () => {
-            throw new Error("unused");
-          },
-        },
-        verifyIdentity: async () => ({ uid: "login-one" }),
-      },
+      snapshotDependencies(),
     );
     expect(response.status).toBe(400);
   });
 
   it("serves only the caller's canonical profile prizes", async () => {
-    const repository: Pick<GameplayRepository, "readProfileOwnershipSnapshot"> =
-      {
-        ...{ getStatePath: async () => null },
-        async readProfileOwnershipSnapshot() {
-          return {
-            loginOwnerByUid: new Map([
-              ["login-one", { profileId, revision: 1 }],
-            ]),
-            canonicalProfileIdByProfileId: new Map(),
-            loginUidsByProfileId: new Map([[profileId, ["login-one"]]]),
-            profileById: new Map([
-              [
-                profileId,
-                {
-                  revision: 1,
-                  profile: {
-                    profileId,
-                    aura: "none",
-                    emoji: 1,
-                    eth: "",
-                    rating: 1_500,
-                    sol: "",
-                    username: "ivan",
-                  },
-                },
-              ],
-            ]),
-          };
-        },
-      };
-    const response = await handleEventReadRoute(
-      new Request("https://api.mons.link/events/prizes", {
-        headers: { Origin: "https://mons.link" },
-      }),
-      testEnv,
-      { waitUntil() {} },
-      {
-        repository,
-        verifyIdentity: async () => ({ uid: "login-one" }),
-      },
-    );
+    const response = await readRoute("/events/prizes", {}, prizeDependencies());
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       ok: true,
@@ -708,20 +612,13 @@ describe("event read route", () => {
   });
 
   it("includes a D1 bookmark for callers without a canonical profile", async () => {
-    const repository: Pick<GameplayRepository, "readProfileOwnershipSnapshot"> =
-      {
-        ...{ getStatePath: async () => null },
-        async readProfileOwnershipSnapshot() {
-          return {
-            loginOwnerByUid: new Map([["anonymous-login", null]]),
-            canonicalProfileIdByProfileId: new Map(),
-            loginUidsByProfileId: new Map(),
-            profileById: new Map(),
-          };
-        },
-      };
     const dependencies = {
-      repository,
+      repository: {
+        async readLoginProfileId(uid: string) {
+          expect(uid).toBe("anonymous-login");
+          return null;
+        },
+      },
       verifyIdentity: async () => ({ uid: "anonymous-login" }),
     };
     const response = await handleEventReadRoute(

@@ -196,6 +196,7 @@ export function attachMemoryWagerFrozenStore(
       repairInvalidAutomatchTelegramOutbox: unexpected,
       repairInvalidAutomatchProfileOutbox: unexpected,
     },
+    readLoginProfileId: unexpected,
     readAutomatchEntry: unexpected,
     readAutomatchInvite: unexpected,
     listAutomatchEntriesByLogin: unexpected,

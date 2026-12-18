@@ -28,7 +28,10 @@ import {
   reconciliationFailure,
   retryCount,
 } from "./gameplayRepositoryPolicy.ts";
-import { createD1ProfileOwnershipReader } from "./profileOwnershipD1.ts";
+import {
+  createD1LoginProfileReader,
+  createD1ProfileOwnershipReader,
+} from "./profileOwnershipD1.ts";
 
 function replayWagerSettlement(
   settlement: CanonicalWagerSettlement,
@@ -49,6 +52,7 @@ export function createCanonicalGameplayRepository(
 ): Pick<
   GameplayRepository,
   | "applyWagerTransferOnce"
+  | "readLoginProfileId"
   | "readProfileOwnershipSnapshot"
   | "getMiningMaterials"
   | "getMiningSnapshot"
@@ -57,6 +61,7 @@ export function createCanonicalGameplayRepository(
 > {
   const attempts = retryCount(options.maxAttempts);
   return {
+    ...createD1LoginProfileReader(db, options),
     ...createD1ProfileOwnershipReader(db, options),
     async applyWagerTransferOnce(input: WagerTransferInput) {
       if (

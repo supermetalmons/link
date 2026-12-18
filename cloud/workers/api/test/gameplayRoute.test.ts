@@ -196,6 +196,7 @@ function repository(
   const value: Parameters<typeof attachMemoryWagerFrozenStore>[0] = {
     applyWagerTransferOnce: async () => "applied",
     deleteNavigationGame: async () => "deleted",
+    readLoginProfileId: async () => null,
     readProfileOwnershipSnapshot: async (query) => ownershipSnapshot(query),
     getNavigationGame: async () => null,
     getMiningMaterials: async () => ({
@@ -823,7 +824,7 @@ test("preserves every navigation precondition outcome", async () => {
       identity: { uid: "login-uid" },
       repo: {
         readState: async () => null,
-        readProfileOwnershipSnapshot: async (query) => ownershipSnapshot(query),
+        readLoginProfileId: async () => null,
       },
       expected: {
         ok: true,
@@ -916,8 +917,7 @@ test("preserves every navigation precondition outcome", async () => {
         entry.identity || identity,
         entry.inviteId || "invite-1",
         repository({
-          readProfileOwnershipSnapshot: async (query) =>
-            ownershipForLogins(query, () => "profile-1"),
+          readLoginProfileId: async () => "profile-1",
           ...entry.repo,
         }),
       ),
@@ -937,7 +937,7 @@ test("fails closed before removing a D1 game when ownership is unavailable", asy
           readState: async () => {
             throw new Error("state-unavailable");
           },
-          readProfileOwnershipSnapshot: async () => {
+          readLoginProfileId: async () => {
             throw new Error("profile-storage-unavailable");
           },
         }),
@@ -2665,8 +2665,10 @@ test("reads only the authenticated caller profile from D1", async () => {
     context(),
     {
       repository: repository({
-        readProfileOwnershipSnapshot: async (query) =>
-          ownershipForLogins(query, () => "profile-from-d1"),
+        readLoginProfileId: async (loginUid) => {
+          assert.equal(loginUid, identity.uid);
+          return "profile-from-d1";
+        },
         readState: async (path) => {
           assert.fail(`unexpected state read ${path}`);
         },
@@ -2705,7 +2707,7 @@ test("fails closed when navigation profile ownership is unavailable", async () =
         readState: async () => {
           throw new Error("state-unavailable");
         },
-        readProfileOwnershipSnapshot: async () => {
+        readLoginProfileId: async () => {
           throw new Error("profile-storage-unavailable");
         },
       }),

@@ -19,12 +19,11 @@ import {
   verifySessionRequest,
   type WorkerExecutionContext,
 } from "./sessionAuth.ts";
-import { createD1ProfileOwnershipReader } from "./profileOwnershipD1.ts";
+import { createD1LoginProfileReader } from "./profileOwnershipD1.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import {
-  getLoginProfileId,
-  requireProfileOwnershipSnapshot,
-  type ProfileOwnershipReader,
+  resolveLoginProfileId,
+  type LoginProfileReader,
 } from "./profileOwnership.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import {
@@ -38,7 +37,7 @@ export const EVENT_SNAPSHOT_PATH = "/events/snapshot";
 export const PROFILE_EVENT_PRIZES_PATH = "/events/prizes";
 
 type ReadDependencies = {
-  repository?: ProfileOwnershipReader;
+  repository?: LoginProfileReader;
   verifyIdentity?: (
     request: Request,
     env: Env,
@@ -82,17 +81,6 @@ function notModified(headers: Record<string, string>): Response {
     >,
     headers: { ...headers, "Cache-Control": "no-store" },
   });
-}
-
-async function callerProfileId(
-  repository: ProfileOwnershipReader,
-  identity: RequestIdentity,
-): Promise<string | null> {
-  const ownership = await requireProfileOwnershipSnapshot(repository, {
-    loginUids: [identity.uid],
-    profileIds: [],
-  });
-  return getLoginProfileId(ownership, identity.uid);
 }
 
 export async function handleEventReadRoute(
@@ -156,9 +144,8 @@ export async function handleEventReadRoute(
       );
     } else if (url.pathname === PROFILE_EVENT_PRIZES_PATH) {
       const repository =
-        dependencies.repository ||
-        createD1ProfileOwnershipReader(env.PROFILE_DB);
-      const profileId = await callerProfileId(repository, identity);
+        dependencies.repository || createD1LoginProfileReader(env.PROFILE_DB);
+      const profileId = await resolveLoginProfileId(repository, identity.uid);
       const page = await readProfileEventPrizesPageResponse(
         session,
         profileId,

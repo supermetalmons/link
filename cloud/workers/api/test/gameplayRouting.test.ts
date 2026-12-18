@@ -289,6 +289,10 @@ function fixture(route: RouteCase) {
           route.path === "/navigation/games/remove" ? null : "opponent-uid",
       });
     },
+    readLoginProfileId: async (loginUid) => {
+      assert.equal(loginUid, uid);
+      return "profile";
+    },
     readProfileOwnershipSnapshot: async (query) => ({
       canonicalProfileIdByProfileId: new Map(
         query.profileIds.map((id) => [id, id]),
