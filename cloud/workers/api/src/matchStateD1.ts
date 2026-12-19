@@ -69,32 +69,46 @@ function safeKey(value: string): void {
     throw new MatchStateD1Failure("invalid-key");
 }
 
-export async function readMatchStateControl(
-  db: D1Database,
+export function prepareMatchStateControlRead(
+  db: Pick<D1Database, "prepare">,
   forMove = false,
-): Promise<MatchStateControl> {
+): D1PreparedStatement {
   const query = forMove
     ? `SELECT m.*, w.state AS move_state, w.revision AS move_revision
        FROM match_state_control m
        LEFT JOIN move_write_control w ON w.singleton = m.singleton
        WHERE m.singleton = 1`
     : "SELECT * FROM match_state_control WHERE singleton = 1";
-  let result: D1Result<ControlRow>;
+  return db.prepare(query);
+}
+
+export async function readMatchStateControl(
+  db: D1Database,
+  forMove = false,
+): Promise<MatchStateControl> {
+  let result: D1Result;
   try {
-    result = await db
-      .withSession("first-primary")
-      .prepare(query)
-      .all<ControlRow>();
+    result = await prepareMatchStateControlRead(
+      db.withSession("first-primary"),
+      forMove,
+    ).all();
   } catch {
     throw new MatchStateD1Failure("control-unavailable");
   }
+  return parseMatchStateControlResult(result, forMove);
+}
+
+export function parseMatchStateControlResult(
+  result: D1Result | undefined,
+  forMove = false,
+): MatchStateControl {
   if (
     result?.success !== true ||
     !Array.isArray(result.results) ||
     result.results.length !== 1
   )
     throw new MatchStateD1Failure("control-unavailable");
-  const row = result.results[0];
+  const row = result.results[0] as ControlRow | undefined;
   const control = parseMatchStateControl(row);
   if (
     forMove &&
@@ -273,7 +287,7 @@ export async function readMatchStateRouteSnapshot(
 }> {
   const session = db.withSession("first-primary");
   const statements = [
-    session.prepare("SELECT * FROM match_state_control WHERE singleton = 1"),
+    prepareMatchStateControlRead(session),
     ...inputs.map((input) =>
       prepareMatchStateRouteRead(
         session,

@@ -91,7 +91,7 @@ import {
   getProfileByIdViaApi,
   getProfileByLoginIdViaApi,
   readLeaderboardViaApi,
-  resolveProfileIdViaApi,
+  resolveProfileIdsViaApi,
   updateProfileCustomizationViaApi,
 } from "../services/profileApi";
 import {
@@ -857,7 +857,7 @@ class Connection {
         getProfileByIdViaApi,
         getProfileByLoginIdViaApi,
         readLeaderboardViaApi,
-        resolveProfileIdViaApi,
+        resolveProfileIdsViaApi,
         updateProfileCustomizationViaApi,
       },
       wait: async (milliseconds) => {
@@ -1285,8 +1285,10 @@ class Connection {
     return this.profileClient.getProfileById(profileId);
   }
 
-  public resolveProfileId(profileId: string): Promise<string | null> {
-    return this.profileClient.resolveProfileId(profileId);
+  public resolveProfileIds(
+    profileIds: readonly string[],
+  ): Promise<readonly (string | null)[]> {
+    return this.profileClient.resolveProfileIds(profileIds);
   }
 
   private getPlayerProfileWithRetry(

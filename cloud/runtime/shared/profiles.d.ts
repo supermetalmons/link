@@ -23,6 +23,15 @@ export type ResolveProfileIdResponse = {
   ok: true;
   profileId: string | null;
 };
+export declare const MAX_PROFILE_ID_BATCH_SIZE = 33;
+export declare const MAX_PROFILE_ID_REQUEST_BYTES = 4096;
+export type ResolveProfileIdsRequest = {
+  profileIds: string[];
+};
+export type ResolveProfileIdsResponse = {
+  ok: true;
+  profileIds: (string | null)[];
+};
 export type LeaderboardReadType =
   "rating" | "mp" | MiningMaterialName | "total";
 export interface PlayerProfile extends ProfileAppearance {
@@ -118,6 +127,12 @@ declare const isResolveProfileIdRequest: (
 declare const isResolveProfileIdResponse: (
   value: unknown,
 ) => value is ResolveProfileIdResponse;
+declare const isResolveProfileIdsRequest: (
+  value: unknown,
+) => value is ResolveProfileIdsRequest;
+declare const isResolveProfileIdsResponse: (
+  value: unknown,
+) => value is ResolveProfileIdsResponse;
 declare const isLeaderboardReadType: (
   value: unknown,
 ) => value is LeaderboardReadType;
@@ -149,5 +164,7 @@ export {
   isProfileLookupResponse,
   isResolveProfileIdRequest,
   isResolveProfileIdResponse,
+  isResolveProfileIdsRequest,
+  isResolveProfileIdsResponse,
   cropAddress,
 };

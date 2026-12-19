@@ -56,6 +56,6 @@ export const connection = {
     update(environment.event);
     return () => environment.eventListeners.delete(update);
   },
-  resolveProfileId: async (id: string) => id,
+  resolveProfileIds: async (ids: readonly string[]) => ids,
   syncEventState: async () => {},
 };

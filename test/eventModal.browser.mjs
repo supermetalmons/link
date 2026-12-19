@@ -633,6 +633,109 @@ mounted(
 );
 
 mounted(
+  "a new arrival preserves the retry deadline for a merged member's failed batch",
+  async (page) => {
+    await call(page, "mount", {
+      mode: "view",
+      profileId: "p2",
+      loginUid: "another-login",
+      deferredCanonicalIds: true,
+    });
+    const participants = await page.evaluate(() => ({
+      p1: window.eventHarness.participant("p1"),
+      "retired-profile": window.eventHarness.participant("retired-profile"),
+      unrelated: window.eventHarness.participant("unrelated"),
+    }));
+    await call(page, "receive", "event-a", { participants });
+    const roster = ["p1", "retired-profile", "unrelated"];
+    assert.deepEqual(await calls(page, "canonical"), [[roster]]);
+    await call(
+      page,
+      "complete",
+      "canonical",
+      0,
+      "reject",
+      "profile-id-batch-unresolvable",
+    );
+    await call(page, "advance", 1500);
+    const arrival = await call(page, "participant", "arrival");
+    await call(page, "receive", "event-a", {
+      participants: { ...participants, arrival },
+    });
+    await call(page, "advance", 499);
+    assert.deepEqual(await calls(page, "canonical"), [[roster], [["arrival"]]]);
+    await call(page, "complete", "canonical", 1, "resolve", ["arrival"]);
+    await call(page, "advance", 1);
+    assert.deepEqual(await calls(page, "canonical"), [
+      [roster],
+      [["arrival"]],
+      [["p1", "retired-profile"]],
+      [["unrelated"]],
+    ]);
+    await call(page, "complete", "canonical", 2, "resolve", ["p1", "p2"]);
+    const leave = page.getByRole("button", { name: "Leave", exact: true });
+    const join = page.getByRole("button", { name: "Join", exact: true });
+    assert.equal(await leave.isVisible(), true);
+    assert.equal(await join.count(), 0);
+    await call(page, "complete", "canonical", 3, "reject");
+    await call(page, "advance", 4000);
+    const retries = (await calls(page, "canonical")).slice(4);
+    assert.deepEqual(retries, [[["unrelated"]]]);
+    assert.equal(await leave.isVisible(), true);
+    assert.equal(await join.count(), 0);
+    await leave.click();
+    assert.deepEqual(await calls(page, "leave"), [["event-a"]]);
+    await call(page, "complete", "leave");
+  },
+);
+
+mounted(
+  "a profile service outage retries the intact roster with exponential backoff",
+  async (page) => {
+    await call(page, "mount", {
+      profileId: "spectator",
+      loginUid: "spectator-login",
+      deferredCanonicalIds: true,
+    });
+    const participants = await page.evaluate(() =>
+      Object.fromEntries(
+        Array.from({ length: 32 }, (_, i) => {
+          const id = `player-${i}`;
+          return [id, window.eventHarness.participant(id)];
+        }),
+      ),
+    );
+    await call(page, "receive", "event-a", { participants });
+    const roster = ["p1", ...Object.keys(participants)].sort();
+    const expected = [[roster]];
+    for (const delay of [2000, 4000, 8000, 16000, 30000, 30000]) {
+      await call(
+        page,
+        "complete",
+        "canonical",
+        expected.length - 1,
+        "reject",
+        "profile-service-unavailable",
+      );
+      await call(page, "advance", delay - 1);
+      assert.deepEqual(await calls(page, "canonical"), expected);
+      await call(page, "advance", 1);
+      expected.push([roster]);
+      assert.deepEqual(await calls(page, "canonical"), expected);
+    }
+    await call(
+      page,
+      "complete",
+      "canonical",
+      expected.length - 1,
+      "resolve",
+      roster,
+    );
+    assert.equal((await snapshot(page)).resolvingProfiles, false);
+  },
+);
+
+mounted(
   "successful joins wait for fresh canonical membership and allow a resolved nonmember to retry",
   async (page) => {
     for (const canonicalId of /** @type {const} */ ([
@@ -658,22 +761,15 @@ mounted(
       assert.deepEqual(await calls(page, "join"), [["event-a"]]);
       await call(page, "fresh", "event-a", true);
       assert.equal((await snapshot(page)).isJoining, true);
-      const canonicalRequests = await calls(page, "canonical");
-      const participantIndex = canonicalRequests.findIndex(
-        ([id]) => id === "retired-profile",
-      );
-      const creatorIndex = canonicalRequests.findIndex(([id]) => id === "p1");
-      await call(
-        page,
-        "complete",
-        "canonical",
-        participantIndex,
-        "resolve",
-        canonicalId,
-      );
+      assert.deepEqual(await calls(page, "canonical"), [
+        [["p1", "retired-profile"]],
+      ]);
       assert.equal((await snapshot(page)).resolvingProfiles, true);
-      assert.equal((await snapshot(page)).isJoining, canonicalId !== "p2");
-      await call(page, "complete", "canonical", creatorIndex, "resolve", "p1");
+      await call(page, "complete", "canonical", 0, "resolve", [
+        "p1",
+        canonicalId,
+      ]);
+      assert.equal((await snapshot(page)).resolvingProfiles, false);
       assert.equal((await snapshot(page)).isJoining, false);
       if (canonicalId !== "p2") {
         await call(page, "invoke", "join");

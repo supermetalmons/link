@@ -11,7 +11,9 @@ import {
 import { readCanonicalProfileIdMap } from "./profileCanonical/auth.ts";
 
 export type ProfileRepository = {
-  resolveProfileId: (profileId: string) => Promise<string | null>;
+  resolveProfileIds: (
+    profileIds: readonly string[],
+  ) => Promise<(string | null)[]>;
   getProfileById: (profileId: string) => Promise<CompletePlayerProfile | null>;
   getProfileByLoginId: (
     loginId: string,
@@ -31,11 +33,9 @@ export function createProfileRepository(
   if (dependencies.canonical) return dependencies.canonical;
   const db = dependencies.profileDb || env.PROFILE_DB;
   return {
-    async resolveProfileId(profileId) {
-      return (
-        (await readCanonicalProfileIdMap(db, [profileId])).get(profileId) ??
-        null
-      );
+    async resolveProfileIds(profileIds) {
+      const resolved = await readCanonicalProfileIdMap(db, profileIds);
+      return profileIds.map((id) => resolved.get(id) ?? null);
     },
     async getProfileById(profileId) {
       return (

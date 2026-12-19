@@ -22,7 +22,7 @@ const {
   getEventNowRefreshDelayMs,
 } = await import("../src/ui/event/eventState.ts");
 const { storage } = await import("../src/utils/storage.ts");
-const { getProfileByIdViaApi, resolveProfileIdViaApi } =
+const { getProfileByIdViaApi, resolveProfileIdsViaApi } =
   await import("../src/services/profileApi.ts");
 const { getEndedEventWinnerPodiumEntries } =
   await import("../src/ui/event/eventPresentation.ts");
@@ -534,7 +534,7 @@ test("canonical ownership shows Leave without Join when public profile lookup is
   const loginUid = "alternate-login";
   t.mock.method(storage, "getProfileId", () => profileId);
   t.mock.method(storage, "getLoginId", () => loginUid);
-  /** @type {{path: string, body: {profileId: string}}[]} */
+  /** @type {{path: string, body: unknown}[]} */
   const calls = [];
   t.mock.method(
     globalThis,
@@ -543,7 +543,7 @@ test("canonical ownership shows Leave without Join when public profile lookup is
       async (input, init) => {
         const path = new URL(String(input)).pathname;
         assert.equal(typeof init?.body, "string");
-        /** @type {{profileId: string}} */
+        /** @type {{profileIds: string[]}} */
         const body = JSON.parse(String(init?.body));
         calls.push({ path, body });
         const response =
@@ -551,10 +551,9 @@ test("canonical ownership shows Leave without Join when public profile lookup is
             ? { ok: true, profile: null }
             : {
                 ok: true,
-                profileId:
-                  body.profileId === "retired-profile"
-                    ? profileId
-                    : body.profileId,
+                profileIds: body.profileIds.map((id) =>
+                  id === "retired-profile" ? profileId : id,
+                ),
               };
         assert.ok(
           path === "/profiles/lookup" || path === "/profiles/canonical-id",
@@ -579,15 +578,10 @@ test("canonical ownership shows Leave without Join when public profile lookup is
     await getProfileByIdViaApi("retired-profile", tokenProvider),
     null,
   );
+  const ids = getEventProfileIdsToResolve(event, profileId, loginUid);
+  const resolved = await resolveProfileIdsViaApi(ids, tokenProvider);
   const profileIds = Object.fromEntries(
-    await Promise.all(
-      getEventProfileIdsToResolve(event, profileId, loginUid).map(
-        async (id) => [
-          id,
-          (await resolveProfileIdViaApi(id, tokenProvider)) ?? "",
-        ],
-      ),
-    ),
+    ids.map((id, index) => [id, resolved[index] ?? ""]),
   );
   const uiState = getCurrentUiState(event, profileId, loginUid, profileIds);
   const showJoin =
@@ -602,8 +596,10 @@ test("canonical ownership shows Leave without Join when public profile lookup is
       path: "/profiles/lookup",
       body: { kind: "profile", id: "retired-profile" },
     },
-    { path: "/profiles/canonical-id", body: { profileId: "p1" } },
-    { path: "/profiles/canonical-id", body: { profileId: "retired-profile" } },
+    {
+      path: "/profiles/canonical-id",
+      body: { profileIds: ["p1", "retired-profile"] },
+    },
   ]);
 });
 

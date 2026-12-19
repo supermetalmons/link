@@ -1,4 +1,7 @@
-import { MATCH_SNAPSHOT_PATH } from "@mons/shared/game-sessions";
+import {
+  MATCH_MOVE_PATH,
+  MATCH_SNAPSHOT_PATH,
+} from "@mons/shared/game-sessions";
 import {
   APPLICATION_DATA_EPOCH,
   APPLICATION_RELEASE_PATH,
@@ -8,6 +11,7 @@ import {
   readApplicationDataControl,
 } from "./applicationDataControl.ts";
 import { runApplicationOperation } from "./applicationExecution.ts";
+import type { MoveAdmission } from "./applicationAdmissions.ts";
 import {
   applicationContractResponse,
   gateApplicationRequest,
@@ -33,9 +37,11 @@ import {
 } from "./miningRoute.ts";
 import {
   GAMEPLAY_PATHS,
+  gameplayUnavailableResponse,
   handleGameplayRoute,
   type GameplayRouteDependencies,
 } from "./gameplayRoute.ts";
+import { MatchStateD1Failure } from "./matchStateD1.ts";
 import {
   PROFILE_PATHS,
   handleProfileRoute,
@@ -124,6 +130,7 @@ type RouteInput = {
   request: Request;
   env: Env;
   overrides: RequestDependencies;
+  move?: MoveAdmission;
 };
 
 type HttpRoute = {
@@ -236,8 +243,8 @@ const routes: readonly HttpRoute[] = [
   {
     matches: (path) => GAMEPLAY_PATHS.has(path),
     needsContext: true,
-    run: ({ request, env, ctx, overrides }) =>
-      handleGameplayRoute(request, env, ctx, overrides.gameplay),
+    run: ({ request, env, ctx, overrides, move }) =>
+      handleGameplayRoute(request, env, ctx, overrides.gameplay, move),
   },
   {
     matches: (path) => PROFILE_PATHS.has(path),
@@ -293,6 +300,7 @@ async function dispatchRequest(
   const run = async (
     admittedEnv: Env,
     admittedContext: WorkerExecutionContext | undefined,
+    move?: MoveAdmission,
   ) => {
     if (!route) return jsonResponse({ ok: false, error: "not-found" }, 404);
     if (route.needsContext) {
@@ -303,6 +311,7 @@ async function dispatchRequest(
         env: admittedEnv,
         overrides,
         ctx: admittedContext,
+        ...(move && { move }),
       });
     }
     return route.run({ request, env: admittedEnv, overrides });
@@ -323,12 +332,16 @@ async function dispatchRequest(
   try {
     return await runApplicationOperation(
       env,
-      "http",
+      request.method === "POST" && pathname === MATCH_MOVE_PATH
+        ? { kind: "http", move: true }
+        : "http",
       APPLICATION_DATA_EPOCH,
       run,
       ctx,
     );
   } catch (error) {
+    if (pathname === MATCH_MOVE_PATH && error instanceof MatchStateD1Failure)
+      return gameplayUnavailableResponse(request, error);
     if (error instanceof ApplicationDataUnavailable)
       return applicationContractResponse(request, "maintenance");
     throw error;

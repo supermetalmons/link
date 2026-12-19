@@ -3,16 +3,29 @@ import {
   isApplicationIdentifier,
   parseApplicationControlResult,
   prepareApplicationControlRead,
+  readApplicationDataControl,
   type ApplicationDataControl,
   type ApplicationWriteContext,
 } from "./applicationDataControl.ts";
 import { classifyD1Failure } from "./d1Failure.ts";
+import {
+  MatchStateD1Failure,
+  prepareMatchStateControlRead,
+} from "./matchStateD1.ts";
+import { createRequestTiming } from "./requestTiming.ts";
 
 export type ApplicationAdmissionKind =
   "http" | "rpc" | "queue" | "workflow" | "scheduled" | "alarm" | "socket";
 
 export type ApplicationOperation =
-  ApplicationAdmissionKind | { kind: "http"; control: ApplicationDataControl };
+  | ApplicationAdmissionKind
+  | { kind: "http"; control: ApplicationDataControl }
+  | { kind: "http"; move: true };
+
+export type MoveAdmission = {
+  timing: ReturnType<typeof createRequestTiming>;
+  result: D1Result | undefined;
+};
 
 export type ApplicationAdmission = ApplicationWriteContext & {
   kind: "business";
@@ -52,7 +65,7 @@ export async function beginApplicationAdmission(
   dataEpoch: ApplicationDataControl["dataEpoch"],
   nowMs: number,
   parent?: ApplicationAdmission,
-): Promise<ApplicationAdmission> {
+): Promise<{ admission: ApplicationAdmission; move?: MoveAdmission }> {
   const kind = typeof operation === "string" ? operation : operation.kind;
   if (
     !Number.isSafeInteger(nowMs) ||
@@ -68,10 +81,14 @@ export async function beginApplicationAdmission(
   const operationId = crypto.randomUUID();
   let control: ApplicationDataControl;
   let admitted = false;
-  if (typeof operation === "string") {
+  let move: MoveAdmission | undefined;
+  if (typeof operation !== "string" && "control" in operation) {
+    control = operation.control;
+  } else {
+    let readingMove = false;
     try {
       const session = database.withSession("first-primary");
-      const results = await session.batch([
+      const statements = [
         prepareApplicationControlRead(session),
         session
           .prepare(ADMIT_CURRENT)
@@ -83,20 +100,42 @@ export async function beginApplicationAdmission(
             dataEpoch,
             parent?.generation ?? null,
           ),
-      ]);
-      if (!Array.isArray(results) || results.length !== 2)
+      ];
+      const timing =
+        typeof operation !== "string" && operation.move
+          ? createRequestTiming({ now: Date.now, repeated: "replace" })
+          : undefined;
+      if (timing) {
+        readingMove = true;
+        statements.push(prepareMatchStateControlRead(session, true));
+      }
+      const results = timing
+        ? await timing.measure("match", () => session.batch(statements))
+        : await session.batch(statements);
+      readingMove = false;
+      if (!Array.isArray(results) || (!timing && results.length !== 2))
         throw new ApplicationDataUnavailable();
       control = parseApplicationControlResult(results[0]);
       // Only simple migration IDs can be admitted before full identifier validation.
       admitted =
         control.migrationId === null || /^[!-~]+$/.test(control.migrationId);
       assertAdmissionInsert(results[1], admitted ? 1 : 0);
+      if (timing)
+        move = {
+          timing,
+          result: results.length === 3 ? results[2] : undefined,
+        };
     } catch (error) {
+      if (readingMove) {
+        const current = await readApplicationDataControl(database).catch(
+          () => null,
+        );
+        if (current?.phase === "active" && current.dataEpoch === dataEpoch)
+          throw new MatchStateD1Failure("control-unavailable");
+      }
       if (kind === "http") throw new ApplicationDataUnavailable();
       throw error;
     }
-  } else {
-    control = operation.control;
   }
   if (
     control.dataEpoch !== dataEpoch ||
@@ -128,10 +167,13 @@ export async function beginApplicationAdmission(
     assertAdmissionInsert(result, 1);
   }
   return {
-    kind: "business",
-    operationId,
-    generation: control.generation,
-    dataEpoch,
+    admission: {
+      kind: "business",
+      operationId,
+      generation: control.generation,
+      dataEpoch,
+    },
+    ...(move && { move }),
   };
 }
 

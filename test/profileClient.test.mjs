@@ -36,7 +36,7 @@ function harness({ api: handlers = {}, authenticate, wait } = {}) {
   const defaults = {
     getProfileByLoginIdViaApi: async (id) => profile(id),
     getProfileByIdViaApi: async (id) => profile(id),
-    resolveProfileIdViaApi: async (id) => id,
+    resolveProfileIdsViaApi: async (ids) => [...ids],
     readLeaderboardViaApi: async (type) => [profile(type)],
     editUsernameViaApi: async () => ({ ok: true }),
     updateProfileCustomizationViaApi: async () => ({ ok: true }),
@@ -55,10 +55,10 @@ function harness({ api: handlers = {}, authenticate, wait } = {}) {
         ...args,
       );
     },
-    resolveProfileIdViaApi: (...args) => {
-      calls.push({ name: "resolveProfileIdViaApi", args });
+    resolveProfileIdsViaApi: (...args) => {
+      calls.push({ name: "resolveProfileIdsViaApi", args });
       return (
-        handlers.resolveProfileIdViaApi ?? defaults.resolveProfileIdViaApi
+        handlers.resolveProfileIdsViaApi ?? defaults.resolveProfileIdsViaApi
       )(...args);
     },
     readLeaderboardViaApi: (...args) => {
@@ -119,7 +119,8 @@ test("profile lookups preserve blank-ID handling, auth sequencing and unbound to
   const authenticated = Promise.withResolvers();
   const h = harness({ authenticate: () => authenticated.promise });
   assert.equal(await h.client.getProfileById("  "), null);
-  assert.equal(await h.client.resolveProfileId("\t"), null);
+  assert.deepEqual(await h.client.resolveProfileIds(["\t"]), [null]);
+  assert.deepEqual(await h.client.resolveProfileIds([]), []);
   assert.equal(h.state.authCalls, 0);
 
   const login = h.client.getProfileByLoginId(" login ");
@@ -160,26 +161,36 @@ test("plain lookups preserve null results, failures and late unbound replies", a
   assert.equal(h.state.providerCalls, 0);
 });
 
-test("canonical resolution trims IDs, preserves null and rejects stale auth replies", async () => {
-  /** @type {PromiseWithResolvers<string | null>} */
+test("canonical resolution trims and deduplicates IDs and rejects stale auth replies", async () => {
+  /** @type {PromiseWithResolvers<(string | null)[]>} */
   const response = Promise.withResolvers();
   const h = harness({
-    api: { resolveProfileIdViaApi: () => response.promise },
+    api: { resolveProfileIdsViaApi: () => response.promise },
   });
-  const pending = h.client.resolveProfileId(" retired-profile ");
+  const pending = h.client.resolveProfileIds([
+    " retired-profile ",
+    "retired-profile",
+  ]);
   await settle();
   assert.equal(h.state.authCalls, 1);
-  assert.equal(required(h.calls[0]).args[0], "retired-profile");
+  assert.deepEqual(required(h.calls[0]).args[0], ["retired-profile"]);
   assert.notEqual(required(h.calls[0]).args[1], h.tokenProvider);
   h.state.user = { ...h.state.user };
-  response.resolve("canonical-profile");
+  response.resolve(["canonical-profile"]);
   await assert.rejects(pending, /authentication-changed/);
+});
 
-  const missing = harness({
-    api: { resolveProfileIdViaApi: async () => null },
+test("canonical resolution keeps nulls and duplicate IDs in input order", async () => {
+  const h = harness({
+    api: { resolveProfileIdsViaApi: async () => [null, "canonical"] },
   });
-  assert.equal(await missing.client.resolveProfileId("missing"), null);
-  assert.equal(missing.state.providerCalls, 1);
+  assert.deepEqual(
+    await h.client.resolveProfileIds(["missing", " retired ", " ", "retired"]),
+    [null, "canonical", null, "canonical"],
+  );
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(required(h.calls[0]).args[0], ["missing", "retired"]);
+  assert.equal(h.state.providerCalls, 1);
 });
 
 test("player lookup retries once after one second with the same bound provider", async () => {

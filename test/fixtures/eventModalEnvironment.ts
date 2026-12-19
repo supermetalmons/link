@@ -79,10 +79,10 @@ export const connection = {
       subscription.active = false;
     };
   },
-  resolveProfileId: (id: string) =>
+  resolveProfileIds: (ids: readonly string[]) =>
     environment.deferredCanonicalIds
-      ? request("canonical", id)
-      : Promise.resolve(environment.canonicalIds[id] ?? id),
+      ? request("canonical", ids)
+      : Promise.resolve(ids.map((id) => environment.canonicalIds[id] ?? id)),
   joinEvent: (id: string) => request("join", id),
   leaveEvent: (id: string) => request("leave", id),
   syncEventState: (id: string) => request("sync", id),

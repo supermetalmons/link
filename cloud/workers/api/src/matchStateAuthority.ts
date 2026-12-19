@@ -35,7 +35,16 @@ export async function requireActiveDurableMatchState(
   expectedEpoch?: number,
   forMove = false,
 ): Promise<MatchStateControl> {
-  const control = await readMatchStateControl(db, forMove);
+  return requireActiveMatchControl(
+    await readMatchStateControl(db, forMove),
+    expectedEpoch,
+  );
+}
+
+export function requireActiveMatchControl(
+  control: MatchStateControl,
+  expectedEpoch?: number,
+): MatchStateControl {
   assertDurableMatchState(control, expectedEpoch);
   if (control.state !== "active") {
     throw new MatchStateD1Failure("writes-disabled");

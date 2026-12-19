@@ -6,6 +6,7 @@ import {
   completeApplicationAdmission,
   type ApplicationAdmission,
   type ApplicationOperation,
+  type MoveAdmission,
 } from "./applicationAdmissions.ts";
 import {
   APPLICATION_DATABASE_BINDINGS,
@@ -148,12 +149,16 @@ export async function runApplicationOperation<
   env: Env,
   operation: ApplicationOperation,
   dataEpoch: 0 | 1,
-  work: (env: Env, context: Context | undefined) => Promise<T>,
+  work: (
+    env: Env,
+    context: Context | undefined,
+    move?: MoveAdmission,
+  ) => Promise<T>,
   ctx?: Context,
   parent?: ApplicationAdmission,
 ): Promise<T> {
   const database = env.PROFILE_GAMES_DB;
-  const admission = await beginApplicationAdmission(
+  const { admission, move } = await beginApplicationAdmission(
     database,
     operation,
     dataEpoch,
@@ -170,6 +175,7 @@ export async function runApplicationOperation<
       const result = await work(
         applicationExecutionEnv(env, admission),
         ctx ? trackContext(ctx, tasks) : undefined,
+        move,
       );
       failed = false;
       return result;

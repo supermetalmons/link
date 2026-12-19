@@ -32,6 +32,16 @@ export type ResolveProfileIdRequest = { profileId: string };
 
 export type ResolveProfileIdResponse = { ok: true; profileId: string | null };
 
+export const MAX_PROFILE_ID_BATCH_SIZE = 33;
+export const MAX_PROFILE_ID_REQUEST_BYTES = 4096;
+
+export type ResolveProfileIdsRequest = { profileIds: string[] };
+
+export type ResolveProfileIdsResponse = {
+  ok: true;
+  profileIds: (string | null)[];
+};
+
 export type LeaderboardReadType =
   "rating" | "mp" | MiningMaterialName | "total";
 
@@ -213,13 +223,15 @@ const isProfileLookupResponse = (
   value.ok === true &&
   (value.profile === null || isPlayerProfile(value.profile));
 
+const isProfileId = (value: unknown): value is string =>
+  typeof value === "string" && value.trim() !== "";
+
 const isResolveProfileIdRequest = (
   value: unknown,
 ): value is ResolveProfileIdRequest =>
   isRecord(value) &&
   hasExactKeys(value, ["profileId"]) &&
-  typeof value.profileId === "string" &&
-  value.profileId.trim() !== "";
+  isProfileId(value.profileId);
 
 const isResolveProfileIdResponse = (
   value: unknown,
@@ -227,8 +239,29 @@ const isResolveProfileIdResponse = (
   isRecord(value) &&
   hasExactKeys(value, ["ok", "profileId"]) &&
   value.ok === true &&
-  (value.profileId === null ||
-    (typeof value.profileId === "string" && value.profileId.trim() !== ""));
+  (value.profileId === null || isProfileId(value.profileId));
+
+const isProfileIdBatch = (value: unknown): value is unknown[] =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.length <= MAX_PROFILE_ID_BATCH_SIZE;
+
+const isResolveProfileIdsRequest = (
+  value: unknown,
+): value is ResolveProfileIdsRequest =>
+  isRecord(value) &&
+  hasExactKeys(value, ["profileIds"]) &&
+  isProfileIdBatch(value.profileIds) &&
+  value.profileIds.every(isProfileId);
+
+const isResolveProfileIdsResponse = (
+  value: unknown,
+): value is ResolveProfileIdsResponse =>
+  isRecord(value) &&
+  hasExactKeys(value, ["ok", "profileIds"]) &&
+  value.ok === true &&
+  isProfileIdBatch(value.profileIds) &&
+  value.profileIds.every((id) => id === null || isProfileId(id));
 
 const isLeaderboardReadType = (value: unknown): value is LeaderboardReadType =>
   typeof value === "string" &&
@@ -311,5 +344,7 @@ export {
   isProfileLookupResponse,
   isResolveProfileIdRequest,
   isResolveProfileIdResponse,
+  isResolveProfileIdsRequest,
+  isResolveProfileIdsResponse,
   cropAddress,
 };

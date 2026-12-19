@@ -2,6 +2,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.cropAddress =
+  exports.isResolveProfileIdsResponse =
+  exports.isResolveProfileIdsRequest =
   exports.isResolveProfileIdResponse =
   exports.isResolveProfileIdRequest =
   exports.isProfileLookupResponse =
@@ -16,6 +18,8 @@ exports.cropAddress =
   exports.PROFILE_FALLBACK_EMOJI_COUNT =
   exports.PROFILE_STICKER_CATALOG =
   exports.LEADERBOARD_READ_TYPES =
+  exports.MAX_PROFILE_ID_REQUEST_BYTES =
+  exports.MAX_PROFILE_ID_BATCH_SIZE =
     void 0;
 const appearance_js_1 = require("./appearance.js");
 Object.defineProperty(exports, "PROFILE_FALLBACK_EMOJI_COUNT", {
@@ -37,6 +41,8 @@ Object.defineProperty(exports, "getProfileFallbackEmojiId", {
   },
 });
 const mining_js_1 = require("./mining.js");
+exports.MAX_PROFILE_ID_BATCH_SIZE = 33;
+exports.MAX_PROFILE_ID_REQUEST_BYTES = 4096;
 const PROFILE_KEYS = Object.freeze([
   "id",
   "nonce",
@@ -142,19 +148,35 @@ const isProfileLookupResponse = (value) =>
   value.ok === true &&
   (value.profile === null || isPlayerProfile(value.profile));
 exports.isProfileLookupResponse = isProfileLookupResponse;
+const isProfileId = (value) => typeof value === "string" && value.trim() !== "";
 const isResolveProfileIdRequest = (value) =>
   isRecord(value) &&
   hasExactKeys(value, ["profileId"]) &&
-  typeof value.profileId === "string" &&
-  value.profileId.trim() !== "";
+  isProfileId(value.profileId);
 exports.isResolveProfileIdRequest = isResolveProfileIdRequest;
 const isResolveProfileIdResponse = (value) =>
   isRecord(value) &&
   hasExactKeys(value, ["ok", "profileId"]) &&
   value.ok === true &&
-  (value.profileId === null ||
-    (typeof value.profileId === "string" && value.profileId.trim() !== ""));
+  (value.profileId === null || isProfileId(value.profileId));
 exports.isResolveProfileIdResponse = isResolveProfileIdResponse;
+const isProfileIdBatch = (value) =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.length <= exports.MAX_PROFILE_ID_BATCH_SIZE;
+const isResolveProfileIdsRequest = (value) =>
+  isRecord(value) &&
+  hasExactKeys(value, ["profileIds"]) &&
+  isProfileIdBatch(value.profileIds) &&
+  value.profileIds.every(isProfileId);
+exports.isResolveProfileIdsRequest = isResolveProfileIdsRequest;
+const isResolveProfileIdsResponse = (value) =>
+  isRecord(value) &&
+  hasExactKeys(value, ["ok", "profileIds"]) &&
+  value.ok === true &&
+  isProfileIdBatch(value.profileIds) &&
+  value.profileIds.every((id) => id === null || isProfileId(id));
+exports.isResolveProfileIdsResponse = isResolveProfileIdsResponse;
 const isLeaderboardReadType = (value) =>
   typeof value === "string" && LEADERBOARD_READ_TYPES.includes(value);
 exports.isLeaderboardReadType = isLeaderboardReadType;

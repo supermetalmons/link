@@ -8,6 +8,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
+import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
+
+registerTypeScriptTestHooks();
+const { profileIdBatches, isUnresolvableProfileBatch, ProfileApiError } =
+  await import("../src/services/profileApi.ts");
+const unresolvableBatch = () =>
+  new ProfileApiError("unavailable", "profile-id-batch-unresolvable");
 
 const readSource = (/** @type {string | URL} */ path) =>
   ts.createSourceFile(
@@ -42,7 +49,7 @@ function evaluate(source, result, dependencies) {
  * @template {keyof ExtractedConnection} K
  * @param {K[]} methodNames
  * @param {Record<string, unknown>} dependencies
- * @returns {Pick<ExtractedConnection, K> & {profileClient?: Pick<ExtractedConnection, "resolveProfileId">, writeInviteLinkWithLegacyClipboardApi?: (link: string) => boolean}}
+ * @returns {Pick<ExtractedConnection, K> & {profileClient?: Pick<ExtractedConnection, "resolveProfileIds">, writeInviteLinkWithLegacyClipboardApi?: (link: string) => boolean}}
  */
 function createConnection(methodNames, dependencies) {
   const methods = methodNames.map((name) => {
@@ -52,7 +59,7 @@ function createConnection(methodNames, dependencies) {
     assert.ok(method, `missing Connection method ${name}`);
     return method.getText();
   });
-  /** @type {new () => Pick<ExtractedConnection, K> & {profileClient?: Pick<ExtractedConnection, "resolveProfileId">, writeInviteLinkWithLegacyClipboardApi?: (link: string) => boolean}} */
+  /** @type {new () => Pick<ExtractedConnection, K> & {profileClient?: Pick<ExtractedConnection, "resolveProfileIds">, writeInviteLinkWithLegacyClipboardApi?: (link: string) => boolean}} */
   const Connection = evaluate(
     `class Connection { ${methods.join("\n")} }`,
     "Connection",
@@ -62,20 +69,21 @@ function createConnection(methodNames, dependencies) {
 }
 
 test("canonical profile ID resolution delegates to the profile client", async () => {
-  /** @type {string[]} */
+  /** @type {(readonly string[])[]} */
   const calls = [];
-  const response = Promise.resolve("canonical-profile");
-  const instance = createConnection(["resolveProfileId"], {});
+  const response = Promise.resolve(["canonical-profile", null]);
+  const instance = createConnection(["resolveProfileIds"], {});
   instance.profileClient = {
-    resolveProfileId: (id) => {
-      calls.push(id);
+    resolveProfileIds: (ids) => {
+      calls.push(ids);
       return response;
     },
   };
-  const pending = instance.resolveProfileId(" retired-profile ");
+  const ids = [" retired-profile ", "missing-profile"];
+  const pending = instance.resolveProfileIds(ids);
   assert.equal(pending, response);
-  assert.deepEqual(calls, [" retired-profile "]);
-  assert.equal(await pending, "canonical-profile");
+  assert.deepEqual(calls, [ids]);
+  assert.deepEqual(await pending, ["canonical-profile", null]);
 });
 
 function eventProfileIdsHarness() {
@@ -117,7 +125,7 @@ function eventProfileIdsHarness() {
   };
   /** @param {number} id */
   const clearTimeout = (id) => timers.delete(id);
-  /** @type {{id: string, resolve: (value: string | null) => void, reject: (reason: unknown) => void}[]} */
+  /** @type {{ids: string[], resolve: (value: (string | null)[]) => void, reject: (reason: unknown) => void}[]} */
   const calls = [];
   /** @type {Pick<typeof import("../src/ui/event/useEventProfileIds.ts"), "useEventProfileIds"> & Pick<typeof import("../src/ui/event/eventState.ts"), "getEventParticipant">} */
   const { useEventProfileIds, getEventParticipant } = evaluate(
@@ -161,11 +169,13 @@ function eventProfileIdsHarness() {
       },
       setTimeout,
       clearTimeout,
+      profileIdBatches,
+      isUnresolvableProfileBatch,
       window: { setTimeout, clearTimeout },
       connection: {
-        resolveProfileId: (/** @type {string} */ id) =>
+        resolveProfileIds: (/** @type {string[]} */ ids) =>
           new Promise((resolve, reject) => {
-            calls.push({ id, resolve, reject });
+            calls.push({ ids, resolve, reject });
           }),
       },
     },
@@ -173,6 +183,7 @@ function eventProfileIdsHarness() {
   return {
     calls,
     timers,
+    refreshes: () => states[0],
     getEventParticipant,
     /** @param {Parameters<typeof useEventProfileIds>} args */
     render: (...args) => {
@@ -225,6 +236,55 @@ const mergedEvent = () =>
     },
   });
 
+test("a full bracket and distinct creator resolve in one request and refresh", async () => {
+  const h = eventProfileIdsHarness();
+  const event = mergedEvent();
+  event.participants = Object.fromEntries(
+    Array.from({ length: 32 }, (_, index) => {
+      const profileId = `player-${index}`;
+      return [
+        profileId,
+        activeParticipant({ profileId, loginUid: `${profileId}-login` }),
+      ];
+    }),
+  );
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const render = (value = event) =>
+    h.render(value, "spectator", "spectator-login", modal);
+  assert.equal(render().pending, true);
+  const ids = [
+    event.createdByProfileId,
+    ...Object.keys(event.participants),
+  ].sort();
+  assert.deepEqual(
+    h.calls.map((call) => call.ids),
+    [ids],
+  );
+  required(h.calls[0]).resolve(ids);
+  await h.settle();
+  const resolved = render();
+  assert.equal(resolved.pending, false);
+  assert.deepEqual(
+    resolved.profileIds,
+    Object.fromEntries(ids.map((id) => [id, id])),
+  );
+  assert.equal(h.refreshes(), 1);
+  const reordered = {
+    ...event,
+    participants: Object.fromEntries(
+      Object.entries(event.participants).reverse(),
+    ),
+  };
+  assert.equal(render(reordered).profileIds, resolved.profileIds);
+  assert.equal(h.calls.length, 1);
+});
+
 test("canonical membership survives creator lookup failures and unchanged event polling", async () => {
   const h = eventProfileIdsHarness();
   const event = mergedEvent();
@@ -237,13 +297,14 @@ test("canonical membership survives creator lookup failures and unchanged event 
   };
   const render = (value = event) =>
     h.render(value, "canonical-profile", "alternate-login", modal);
+  assert.equal(render({ ...event, participants: {} }).pending, true);
   assert.equal(render().pending, true);
   assert.deepEqual(
-    h.calls.map((call) => call.id),
-    ["creator-profile", "retired-profile"],
+    h.calls.map((call) => call.ids),
+    [["creator-profile"], ["retired-profile"]],
   );
   required(h.calls[0]).reject(new Error("Temporary lookup failure"));
-  required(h.calls[1]).resolve("canonical-profile");
+  required(h.calls[1]).resolve(["canonical-profile"]);
   await h.settle();
   const resolved = render({ ...structuredClone(event), updatedAtMs: 2 });
   assert.equal(resolved.pending, true);
@@ -257,10 +318,10 @@ test("canonical membership survives creator lookup failures and unchanged event 
   h.advance(2000);
   assert.equal(render().pending, true);
   assert.deepEqual(
-    h.calls.map((call) => call.id),
-    ["creator-profile", "retired-profile", "creator-profile"],
+    h.calls.map((call) => call.ids),
+    [["creator-profile"], ["retired-profile"], ["creator-profile"]],
   );
-  required(h.calls[2]).resolve("creator-profile");
+  required(h.calls[2]).resolve(["creator-profile"]);
   await h.settle();
   assert.equal(render().pending, false);
   assert.equal(h.timers.size, 0);
@@ -279,8 +340,7 @@ test("canonical membership recovers after a transient lookup failure", async () 
   const render = () =>
     h.render(event, "canonical-profile", "alternate-login", modal);
   render();
-  required(h.calls[0]).resolve("creator-profile");
-  required(h.calls[1]).reject(new Error("Temporary lookup failure"));
+  required(h.calls[0]).reject(new Error("Temporary lookup failure"));
   await h.settle();
   const incomplete = render();
   assert.equal(incomplete.pending, true);
@@ -295,14 +355,17 @@ test("canonical membership recovers after a transient lookup failure", async () 
     null,
   );
   h.advance(1999);
-  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls.length, 1);
   h.advance(1);
   assert.equal(render().pending, true);
   assert.deepEqual(
-    h.calls.map((call) => call.id),
-    ["creator-profile", "retired-profile", "retired-profile"],
+    h.calls.map((call) => call.ids),
+    [
+      ["creator-profile", "retired-profile"],
+      ["creator-profile", "retired-profile"],
+    ],
   );
-  required(h.calls[2]).resolve("canonical-profile");
+  required(h.calls[1]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
   const resolved = render();
   assert.equal(resolved.pending, false);
@@ -317,6 +380,147 @@ test("canonical membership recovers after a transient lookup failure", async () 
   );
   assert.equal(h.timers.size, 0);
 });
+
+test("roster changes preserve split deadlines and drop departed players before retry", async () => {
+  const h = eventProfileIdsHarness();
+  const event = mergedEvent();
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const render = () =>
+    h.render(event, "canonical-profile", "alternate-login", modal);
+  for (const id of ["departing", "unrelated"]) {
+    event.participants[id] = activeParticipant({ profileId: id, loginUid: id });
+  }
+  render();
+  required(h.calls[0]).reject(unresolvableBatch());
+  await h.settle();
+  delete event.participants.departing;
+  for (let i = 1; i <= 3; i++) {
+    h.advance(500);
+    const id = "player-" + i;
+    event.participants[id] = activeParticipant({ profileId: id, loginUid: id });
+    render();
+    const arrival = required(h.calls[i]);
+    assert.deepEqual(arrival.ids, [id]);
+    arrival.resolve([id]);
+    await h.settle();
+  }
+  h.advance(500);
+  assert.deepEqual(
+    h.calls.slice(4).map((call) => call.ids),
+    [["creator-profile", "retired-profile"], ["unrelated"]],
+  );
+  required(h.calls[4]).resolve(["creator-profile", "canonical-profile"]);
+  await h.settle();
+  assert.equal(render().pending, false);
+  h.unmount();
+  required(h.calls[5]).reject(new Error("Late failure"));
+  await h.settle();
+  assert.equal(h.timers.size, 0);
+});
+
+test("service failures across new arrivals share the original retry and backoff", async () => {
+  const h = eventProfileIdsHarness();
+  const event = mergedEvent();
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const render = () => h.render(event, "spectator", "spectator-login", modal);
+  const failure = new ProfileApiError(
+    "unavailable",
+    "profile-service-unavailable",
+  );
+  render();
+  required(h.calls[0]).reject(failure);
+  await h.settle();
+  h.advance(1500);
+  event.participants.arrival = activeParticipant({
+    profileId: "arrival",
+    loginUid: "arrival-login",
+  });
+  render();
+  assert.deepEqual(required(h.calls[1]).ids, ["arrival"]);
+  required(h.calls[1]).reject(failure);
+  await h.settle();
+  assert.equal(h.timers.size, 1);
+  h.advance(500);
+  const roster = ["creator-profile", "retired-profile", "arrival"];
+  assert.deepEqual(required(h.calls[2]).ids, roster);
+  required(h.calls[2]).reject(failure);
+  await h.settle();
+  h.advance(3999);
+  assert.equal(h.calls.length, 3);
+  h.advance(1);
+  assert.deepEqual(required(h.calls[3]).ids, roster);
+  required(h.calls[3]).resolve(roster);
+  await h.settle();
+  assert.equal(render().pending, false);
+  assert.equal(h.timers.size, 0);
+});
+
+for (const first of ["arrival", "roster"]) {
+  test(`a roster at maximum backoff stays there when the ${first} fails first`, async () => {
+    const h = eventProfileIdsHarness();
+    const event = mergedEvent();
+    const modal = {
+      eventId: event.eventId,
+      isOpen: true,
+      lastCloseReason: null,
+      isPendingCreate: false,
+      pendingCreateError: null,
+    };
+    const render = () => h.render(event, "spectator", "spectator-login", modal);
+    const failure = new ProfileApiError(
+      "unavailable",
+      "profile-service-unavailable",
+    );
+    render();
+    for (const delay of [2000, 4000, 8000, 16000, 30000]) {
+      required(h.calls.at(-1)).reject(failure);
+      await h.settle();
+      h.advance(delay);
+    }
+    const roster = required(h.calls.at(-1));
+    event.participants.arrival = activeParticipant({
+      profileId: "arrival",
+      loginUid: "arrival-login",
+    });
+    render();
+    const arrival = required(h.calls.at(-1));
+    assert.deepEqual(arrival.ids, ["arrival"]);
+    for (const call of first === "arrival"
+      ? [arrival, roster]
+      : [roster, arrival]) {
+      call.reject(failure);
+      await h.settle();
+    }
+    const combined = [...roster.ids, ...arrival.ids];
+    for (const recover of [false, true]) {
+      assert.equal(h.timers.size, 1);
+      const count = h.calls.length;
+      h.advance(29_999);
+      assert.equal(h.calls.length, count);
+      h.advance(1);
+      assert.equal(h.calls.length, count + 1);
+      const retry = required(h.calls.at(-1));
+      assert.deepEqual(retry.ids, combined);
+      if (recover) retry.resolve(combined);
+      else retry.reject(failure);
+      await h.settle();
+    }
+    assert.equal(render().pending, false);
+    assert.equal(h.timers.size, 0);
+  });
+}
 
 test("unchanged creator lookups survive unrelated joins in flight and after resolution", async () => {
   const h = eventProfileIdsHarness();
@@ -343,10 +547,10 @@ test("unchanged creator lookups survive unrelated joins in flight and after reso
   };
   assert.equal(render(joined).pending, true);
   assert.deepEqual(
-    h.calls.map((call) => call.id),
-    ["creator-profile"],
+    h.calls.map((call) => call.ids),
+    [["creator-profile"]],
   );
-  required(h.calls[0]).resolve("creator-profile");
+  required(h.calls[0]).resolve(["creator-profile"]);
   await h.settle();
   assert.deepEqual(render(joined), {
     pending: false,
@@ -369,8 +573,7 @@ test("resolved merged membership stays available while a new participant lookup 
   const render = (/** @type {ReturnType<typeof mergedEvent>} */ value) =>
     h.render(value, "canonical-profile", "alternate-login", modal);
   render(event);
-  required(h.calls[0]).resolve("creator-profile");
-  required(h.calls[1]).resolve("canonical-profile");
+  required(h.calls[0]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
   assert.equal(render(event).pending, false);
   const joined = {
@@ -387,8 +590,8 @@ test("resolved merged membership stays available while a new participant lookup 
   assert.equal(current.pending, false);
   assert.equal(current.profileIds["retired-profile"], "canonical-profile");
   assert.deepEqual(
-    h.calls.map((call) => call.id),
-    ["creator-profile", "retired-profile", "unrelated-profile"],
+    h.calls.map((call) => call.ids),
+    [["creator-profile", "retired-profile"], ["unrelated-profile"]],
   );
 });
 
@@ -409,13 +612,10 @@ test("canonical membership resolves independently of slow or failed unrelated lo
   const render = (value = event) =>
     h.render(value, "canonical-profile", "alternate-login", modal);
   render();
-  required(h.calls[0]).resolve("creator-profile");
+  required(h.calls[0]).reject(unresolvableBatch());
   await h.settle();
-  assert.deepEqual(render(), {
-    pending: true,
-    profileIds: { "creator-profile": "creator-profile" },
-  });
-  required(h.calls[1]).resolve("canonical-profile");
+  h.advance(2000);
+  required(h.calls[1]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
   assert.equal(render().pending, false);
   let currentEvent = event;
@@ -440,13 +640,13 @@ test("canonical membership resolves independently of slow or failed unrelated lo
     );
   }
   assert.deepEqual(
-    h.calls.map((call) => call.id),
+    h.calls.map((call) => call.ids),
     [
-      "creator-profile",
-      "retired-profile",
-      "slow-profile",
-      "new-profile-1",
-      "new-profile-2",
+      ["creator-profile", "retired-profile", "slow-profile"],
+      ["creator-profile", "retired-profile"],
+      ["slow-profile"],
+      ["new-profile-1"],
+      ["new-profile-2"],
     ],
   );
   required(h.calls[3]).reject(new Error("Temporary unrelated lookup failure"));
@@ -455,8 +655,119 @@ test("canonical membership resolves independently of slow or failed unrelated lo
   h.advance(2000);
   assert.equal(render(currentEvent).pending, false);
   assert.equal(h.calls.length, 6);
-  assert.equal(required(h.calls[5]).id, "new-profile-1");
+  assert.deepEqual(required(h.calls[5]).ids, ["new-profile-1"]);
   h.unmount();
+});
+
+test("a failed second HTTP batch cannot discard an already resolved member", async () => {
+  const h = eventProfileIdsHarness();
+  const longIds = Array.from({ length: 6 }, (_, i) => "z".repeat(700) + i);
+  const base = mergedEvent();
+  const event = canonicalEvent({
+    ...base,
+    participants: {
+      ...base.participants,
+      ...Object.fromEntries(
+        longIds.map((id, index) => [id, { loginUid: "login-" + index }]),
+      ),
+    },
+  });
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const render = () =>
+    h.render(event, "canonical-profile", "alternate-login", modal);
+  assert.equal(render().pending, true);
+  assert.deepEqual(
+    h.calls.map((call) => call.ids),
+    [
+      ["creator-profile", "retired-profile", ...longIds.slice(0, 5)],
+      longIds.slice(5),
+    ],
+  );
+  const first = required(h.calls[0]);
+  first.resolve(
+    first.ids.map((id) =>
+      id === "retired-profile" ? "canonical-profile" : id,
+    ),
+  );
+  await h.settle();
+  const member = render();
+  assert.equal(member.pending, false);
+  assert.equal(member.profileIds["retired-profile"], "canonical-profile");
+  required(h.calls[1]).reject(new Error("Temporary failure"));
+  await h.settle();
+  h.advance(2000);
+  assert.deepEqual(
+    h.calls.slice(2).map((call) => call.ids),
+    [longIds.slice(5)],
+  );
+  assert.equal(render().profileIds, member.profileIds);
+  required(h.calls[2]).resolve([null]);
+  await h.settle();
+  assert.equal(render().profileIds[required(longIds[5])], "");
+  assert.equal(h.timers.size, 0);
+});
+
+test("failed groups split independently and each retry stops after success or dismissal", async () => {
+  const h = eventProfileIdsHarness();
+  const event = mergedEvent();
+  for (const id of ["bad-a", "bad-z"]) {
+    event.participants[id] = activeParticipant({
+      profileId: id,
+      loginUid: id + "-login",
+    });
+  }
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const render = () =>
+    h.render(event, "canonical-profile", "alternate-login", modal);
+  render();
+  required(h.calls[0]).reject(unresolvableBatch());
+  await h.settle();
+  h.advance(2000);
+  assert.deepEqual(
+    h.calls.slice(1).map((call) => call.ids),
+    [
+      ["bad-a", "bad-z"],
+      ["creator-profile", "retired-profile"],
+    ],
+  );
+  for (const call of h.calls.slice(1)) call.reject(unresolvableBatch());
+  await h.settle();
+  h.advance(3999);
+  assert.equal(h.calls.length, 3);
+  h.advance(1);
+  assert.deepEqual(
+    h.calls.slice(3).map((call) => call.ids),
+    [["bad-a"], ["bad-z"], ["creator-profile"], ["retired-profile"]],
+  );
+  required(h.calls[3]).reject(new Error("Still unavailable"));
+  required(h.calls[4]).reject(new Error("Still unavailable"));
+  required(h.calls[5]).resolve(["creator-profile"]);
+  required(h.calls[6]).resolve(["canonical-profile"]);
+  await h.settle();
+  assert.equal(render().pending, false);
+  h.advance(8000);
+  assert.deepEqual(
+    h.calls.slice(7).map((call) => call.ids),
+    [["bad-a"], ["bad-z"]],
+  );
+  required(h.calls[7]).reject(new Error("Still unavailable"));
+  required(h.calls[8]).reject(new Error("Still unavailable"));
+  await h.settle();
+  assert.equal(h.timers.size, 2);
+  h.unmount();
+  assert.equal(h.timers.size, 0);
 });
 
 test("nonmembers wait for every canonical participant lookup", async () => {
@@ -469,13 +780,14 @@ test("nonmembers wait for every canonical participant lookup", async () => {
     isPendingCreate: false,
     pendingCreateError: null,
   };
-  const render = () =>
-    h.render(event, "nonparticipant-profile", "nonparticipant-login", modal);
+  const render = (value = event) =>
+    h.render(value, "nonparticipant-profile", "nonparticipant-login", modal);
+  render({ ...event, participants: {} });
   render();
-  required(h.calls[0]).resolve("creator-profile");
+  required(h.calls[0]).resolve(["creator-profile"]);
   await h.settle();
   assert.equal(render().pending, true);
-  required(h.calls[1]).resolve(null);
+  required(h.calls[1]).resolve([null]);
   await h.settle();
   const current = render();
   assert.equal(current.pending, false);
@@ -501,11 +813,10 @@ test("canonical profile lookup discards replies after auth or modal changes", as
     const nextLogin = changed === "login" ? "other-login" : "alternate-login";
     const render = () => h.render(event, nextProfile, nextLogin, nextModal);
     assert.equal(render().pending, true);
-    required(h.calls[0]).resolve("creator-profile");
-    required(h.calls[1]).resolve("canonical-profile");
+    required(h.calls[0]).resolve(["creator-profile", "canonical-profile"]);
     await h.settle();
     assert.deepEqual(render(), { profileIds: {}, pending: true });
-    for (const call of h.calls.slice(2)) call.resolve(call.id);
+    for (const call of h.calls.slice(1)) call.resolve(call.ids);
     await h.settle();
     const current = render();
     assert.equal(current.pending, false);
@@ -528,13 +839,12 @@ test("removed participants cannot reappear through stale lookup replies", async 
   const render = () =>
     h.render(updated, "canonical-profile", "alternate-login", modal);
   render();
-  required(h.calls[0]).resolve("creator-profile");
-  required(h.calls[1]).resolve("canonical-profile");
+  required(h.calls[0]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
   const current = render();
   assert.equal(current.pending, false);
   assert.equal(Object.hasOwn(current.profileIds, "retired-profile"), false);
-  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls.length, 1);
 });
 
 test("canonical lookup retries stop after auth changes, modal closure, or unmount", async () => {
@@ -549,8 +859,7 @@ test("canonical lookup retries stop after auth changes, modal closure, or unmoun
       pendingCreateError: null,
     };
     h.render(event, "canonical-profile", "alternate-login", modal);
-    required(h.calls[0]).resolve("creator-profile");
-    required(h.calls[1]).reject(new Error("Temporary lookup failure"));
+    required(h.calls[0]).reject(new Error("Temporary lookup failure"));
     await h.settle();
     assert.equal(h.timers.size, 1);
     if (changed === "unmount") {

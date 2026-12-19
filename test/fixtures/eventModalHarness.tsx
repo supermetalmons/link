@@ -14,6 +14,7 @@ import type {
   EventRecord,
 } from "../../src/connection/connectionModels";
 import { storage } from "../../src/utils/storage";
+import { ProfileApiError } from "../../src/services/profileApi";
 import {
   closeEventModal,
   getEventModalState,
@@ -465,11 +466,15 @@ export const harness = {
       index
     ];
     if (!request) throw new Error(`missing-request:${kind}:${index}`);
-    await settle(() =>
-      outcome === "reject"
-        ? request.reject(new Error(String(value ?? "request-failed")))
-        : request.resolve(value),
-    );
+    await settle(() => {
+      if (outcome !== "reject") return request.resolve(value);
+      const message = String(value ?? "request-failed");
+      request.reject(
+        kind === "canonical"
+          ? new ProfileApiError("unavailable", message)
+          : new Error(message),
+      );
+    });
   },
   async advance(ms: number) {
     await advance(ms);

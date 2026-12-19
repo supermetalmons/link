@@ -10,10 +10,11 @@ const {
   editUsernameViaApi,
   getProfileByIdViaApi,
   getProfileByLoginIdViaApi,
+  isUnresolvableProfileBatch,
   ProfileApiError,
   PROFILE_API_MAX_RESPONSE_BYTES,
   readLeaderboardViaApi,
-  resolveProfileIdViaApi,
+  resolveProfileIdsViaApi,
   updateProfileCustomizationViaApi,
 } = await import("../src/services/profileApi.ts");
 const { AuthApiError } = await import("../src/services/authApi.ts");
@@ -28,6 +29,8 @@ const {
   isProfileLookupResponse,
   isResolveProfileIdRequest,
   isResolveProfileIdResponse,
+  MAX_PROFILE_ID_BATCH_SIZE,
+  MAX_PROFILE_ID_REQUEST_BYTES,
   PROFILE_STICKER_CATALOG,
 } = await import("@mons/shared/profiles");
 const { STICKER_PATHS } = await import("../src/utils/stickers.ts");
@@ -208,62 +211,94 @@ test("canonical profile ID contracts distinguish missing ownership from malforme
   }
 });
 
-test("resolves canonical profile IDs with an authenticated request and preserves null", async () => {
-  /**
-   * @type {{ input: string; init: RequestInit | undefined; }[]}
-   */
-  const calls = [];
-  const ids = ["canonical-profile", null];
+test("resolves a full event and its creator in one authenticated request", async () => {
+  const profileIds = Array.from(
+    { length: 33 },
+    (_, index) => "profile-" + index,
+  );
+  const resolved = profileIds.map((id, index) =>
+    index === 1 ? null : "canonical-" + id,
+  );
+  let calls = 0;
   globalThis.fetch = async (input, init) => {
-    calls.push({ input: String(input), init });
-    return jsonResponse({ ok: true, profileId: ids.shift() });
-  };
-  const tokenProvider = async () => "session-token";
-  assert.equal(
-    await resolveProfileIdViaApi("retired-profile", tokenProvider),
-    "canonical-profile",
-  );
-  assert.equal(
-    await resolveProfileIdViaApi("missing-profile", tokenProvider),
-    null,
-  );
-  assert.deepEqual(
-    calls.map(({ input, init }) => [
-      input,
-      parseRequestJson(required(init).body),
-    ]),
-    [
-      [
-        "https://api.mons.link/profiles/canonical-id",
-        { profileId: "retired-profile" },
-      ],
-      [
-        "https://api.mons.link/profiles/canonical-id",
-        { profileId: "missing-profile" },
-      ],
-    ],
-  );
-  for (const { init } of calls) {
+    calls++;
+    assert.equal(String(input), "https://api.mons.link/profiles/canonical-id");
+    assert.deepEqual(parseRequestJson(required(init).body), { profileIds });
     assert.equal(required(init).method, "POST");
     assert.equal(required(init).cache, "default");
     assert.equal(
       new Headers(required(init).headers).get("Authorization"),
       "Bearer session-token",
     );
+    return jsonResponse({ ok: true, profileIds: resolved });
+  };
+  assert.deepEqual(
+    await resolveProfileIdsViaApi(profileIds, async () => "session-token"),
+    resolved,
+  );
+  assert.equal(calls, 1);
+});
+
+test("canonical ID batches respect count and UTF-8 limits including JSON escapes", async () => {
+  /** @type {number[]} */
+  const calls = [];
+  globalThis.fetch = async (_input, init) => {
+    const body = required(init).body;
+    assert.ok(typeof body === "string");
+    assert.ok(Buffer.byteLength(body) <= MAX_PROFILE_ID_REQUEST_BYTES);
+    const { profileIds } = parseRequestJson(body);
+    assert.ok(Array.isArray(profileIds));
+    calls.push(profileIds.length);
+    return jsonResponse({ ok: true, profileIds });
+  };
+  const ids = [
+    ...Array.from({ length: MAX_PROFILE_ID_BATCH_SIZE }, (_, index) =>
+      String(index),
+    ),
+    ...Array.from({ length: 5 }, (_, index) => '"雪'.repeat(190) + index),
+  ];
+  assert.deepEqual(
+    await resolveProfileIdsViaApi(ids, async () => "token"),
+    ids,
+  );
+  assert.deepEqual(calls, [MAX_PROFILE_ID_BATCH_SIZE, 4, 1]);
+});
+
+test("only a confirmed profile resolution error signals the client to split a batch", async () => {
+  for (const [error, message, split] of /** @type {const} */ ([
+    ["unavailable", "profile-id-batch-unresolvable", true],
+    ["unavailable", "profile-service-unavailable", false],
+    ["resource-exhausted", "profile-id-batch-unresolvable", false],
+  ])) {
+    globalThis.fetch = async () =>
+      jsonResponse({ ok: false, error, message }, 503);
+    await assert.rejects(
+      resolveProfileIdsViaApi(["first", "second"], async () => "token"),
+      (reason) =>
+        reason instanceof ProfileApiError &&
+        isUnresolvableProfileBatch(reason) === split,
+    );
   }
+  assert.equal(
+    isUnresolvableProfileBatch(new Error("profile-id-batch-unresolvable")),
+    false,
+  );
 });
 
 test("canonical profile ID resolution rejects malformed responses and unavailable ownership", async () => {
   for (const body of [
     { ok: true },
-    { ok: true, profileId: "" },
-    { ok: true, profileId: "   " },
+    { ok: true, profileIds: [""] },
+    { ok: true, profileIds: ["ok", null] },
+    { ok: true, profileIds: [] },
+    { ok: true, profileId: "canonical-profile" },
+    { ok: true, profileIds: ["   "] },
     { ok: true, profile: null },
-    { ok: true, profileId: "canonical-profile", extra: true },
+    { ok: true, profileIds: ["canonical-profile"], extra: true },
   ]) {
     globalThis.fetch = async () => jsonResponse(body);
     await assert.rejects(
-      resolveProfileIdViaApi("retired-profile", async () => "token"),
+      resolveProfileIdsViaApi(["retired-profile"], async () => "token"),
       (error) =>
         error instanceof ProfileApiError && error.code === "unavailable",
     );
@@ -278,7 +313,7 @@ test("canonical profile ID resolution rejects malformed responses and unavailabl
       503,
     );
   await assert.rejects(
-    resolveProfileIdViaApi("retired-profile", async () => "token"),
+    resolveProfileIdsViaApi(["retired-profile"], async () => "token"),
     (error) =>
       error instanceof ProfileApiError &&
       error.code === "unavailable" &&

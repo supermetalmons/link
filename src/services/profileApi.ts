@@ -10,7 +10,9 @@ import {
   isLeaderboardReadResponse,
   isProfileCustomizationUpdateResponse,
   isProfileLookupResponse,
-  isResolveProfileIdResponse,
+  isResolveProfileIdsResponse,
+  MAX_PROFILE_ID_BATCH_SIZE,
+  MAX_PROFILE_ID_REQUEST_BYTES,
   type CompletePlayerProfile,
   type LeaderboardReadResponse,
   type LeaderboardReadType,
@@ -18,6 +20,7 @@ import {
   type ProfileLookupResponse,
   type ProfileCustomizationUpdateRequest,
   type ProfileCustomizationUpdateResponse,
+  type ResolveProfileIdsResponse,
 } from "@mons/shared/profiles";
 import {
   authenticatedJsonRequest,
@@ -60,13 +63,16 @@ type ProfilePath =
   | "/profiles/custom"
   | "/profiles/username";
 
-async function profileRequest<const Path extends ProfilePath>(
+async function profileRequest<
+  const Path extends ProfilePath,
+  Result extends ApiPathResponse<"POST", NoInfer<Path>>,
+>(
   path: Path,
   body: ApiPathRequest<"POST", NoInfer<Path>>,
   tokenProvider: AuthTokenProvider,
-  validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
+  validate: (value: unknown) => value is Result,
   options: { keepalive?: boolean } = {},
-): Promise<ApiPathResponse<"POST", Path>> {
+): Promise<Result> {
   const reusePreflight =
     path === "/profiles/lookup" ||
     path === "/profiles/canonical-id" ||
@@ -124,17 +130,55 @@ export async function getProfileByIdViaApi(
   ).profile;
 }
 
-export async function resolveProfileIdViaApi(
-  profileId: string,
-  tokenProvider: AuthTokenProvider,
-): Promise<string | null> {
-  const response = await profileRequest(
-    "/profiles/canonical-id",
-    { profileId },
-    tokenProvider,
-    isResolveProfileIdResponse,
+export function isUnresolvableProfileBatch(error: unknown): boolean {
+  return (
+    error instanceof ProfileApiError &&
+    error.code === "unavailable" &&
+    error.message === "profile-id-batch-unresolvable"
   );
-  return response.profileId;
+}
+
+export function* profileIdBatches(profileIds: readonly string[]) {
+  const encoder = new TextEncoder();
+  const overhead = JSON.stringify({ profileIds: [] }).length;
+  let batch: string[] = [];
+  let bytes = overhead;
+  for (const id of profileIds) {
+    const size = encoder.encode(JSON.stringify(id)).byteLength;
+    if (size + overhead > MAX_PROFILE_ID_REQUEST_BYTES) {
+      throw new ProfileApiError("invalid-argument", "Profile ID is too long");
+    }
+    if (
+      batch.length === MAX_PROFILE_ID_BATCH_SIZE ||
+      (batch.length && bytes + 1 + size > MAX_PROFILE_ID_REQUEST_BYTES)
+    ) {
+      yield batch;
+      batch = [];
+      bytes = overhead;
+    }
+    bytes += size + (batch.length ? 1 : 0);
+    batch.push(id);
+  }
+  if (batch.length) yield batch;
+}
+
+export async function resolveProfileIdsViaApi(
+  profileIds: readonly string[],
+  tokenProvider: AuthTokenProvider,
+): Promise<(string | null)[]> {
+  const resolved: (string | null)[] = [];
+  for (const batch of profileIdBatches(profileIds)) {
+    const response = await profileRequest(
+      "/profiles/canonical-id",
+      { profileIds: batch },
+      tokenProvider,
+      (value): value is ResolveProfileIdsResponse =>
+        isResolveProfileIdsResponse(value) &&
+        value.profileIds.length === batch.length,
+    );
+    resolved.push(...response.profileIds);
+  }
+  return resolved;
 }
 
 export async function readLeaderboardViaApi(

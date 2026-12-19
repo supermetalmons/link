@@ -12,6 +12,7 @@ import {
   WAGER_STORAGE_VERSION_HEADER,
 } from "@mons/shared/wagers";
 import { AuthApiFailure } from "../src/authErrors.ts";
+import { collectD1Telemetry } from "../src/d1Telemetry.ts";
 import {
   decodeAutomatchReceipt,
   decodeGameSessionMutationReceipt,
@@ -770,6 +771,161 @@ test("default gameplay repository construction does not access the event databas
 type MatchControlState = "active" | "draining" | "frozen" | "unreadable";
 const movesActive = { move_state: "active", move_revision: 1 };
 const movesFrozen = { move_state: "frozen", move_revision: 2 };
+
+test("move requests batch the first match control read, recheck before dispatch and release admission", async () => {
+  const route = routes.find(({ path }) => path === "/matches/move")!;
+  const f = fixture(route);
+  f.dependencies.move = {
+    submitCanonical: async ({ inviteId, matchId, playerId }) => ({
+      ok: true,
+      inviteId,
+      matchId,
+      actorUid: playerId,
+      outcome: "applied",
+    }),
+  };
+  const counts: number[] = [];
+  const response = await collectD1Telemetry(
+    TELEGRAM_TEST_ENV,
+    (env) =>
+      handleRequest(
+        request(route.path, route.body),
+        env,
+        { gameplay: f.dependencies },
+        f.context,
+      ),
+    { onComplete: ({ d1 }) => counts.push(d1.calls, d1.metadataResults) },
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(counts, [3, 5]);
+});
+
+test("a failed move batch only rechecks application control and never retries the insert", async () => {
+  for (const state of [
+    "active",
+    "unavailable",
+    "closing",
+    "wrong epoch",
+    "invalid",
+  ]) {
+    const base: D1Database = TELEGRAM_TEST_ENV.PROFILE_GAMES_DB;
+    const calls: string[] = [];
+    const database: D1Database = {
+      ...TELEGRAM_TEST_ENV.PROFILE_GAMES_DB,
+      prepare: () => assert.fail("unexpected admission write"),
+      withSession(constraint) {
+        assert.equal(constraint, "first-primary");
+        const session = base.withSession(constraint);
+        return {
+          prepare: (query) => {
+            const statement = session.prepare(query);
+            if (!calls.length) return statement;
+            calls.push(query);
+            return {
+              bind: statement.bind.bind(statement),
+              first: statement.first.bind(statement),
+              run: statement.run.bind(statement),
+              raw: statement.raw.bind(statement),
+              async all<T>() {
+                if (state === "unavailable") throw new Error("unavailable");
+                const result = await statement.all<T>();
+                if (state === "invalid") result.results = [];
+                if (state === "closing")
+                  Object.assign(result.results[0]!, {
+                    phase: "closing",
+                    migration_id: "maintenance",
+                  });
+                if (state === "wrong epoch")
+                  Object.assign(result.results[0]!, { data_epoch: 0 });
+                return result;
+              },
+            };
+          },
+          getBookmark: () => null,
+          async batch(inputs) {
+            calls.push(`batch:${inputs.length}`);
+            throw new Error("batch-failed");
+          },
+        };
+      },
+    };
+    const input = request("/matches/move");
+    const response = await handleRequest(
+      input,
+      { ...TELEGRAM_TEST_ENV, PROFILE_GAMES_DB: database },
+      {},
+      { waitUntil: () => assert.fail("unexpected background work") },
+    );
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("Retry-After"), "60");
+    assert.deepEqual(
+      await response.json(),
+      state === "active"
+        ? {
+            ok: false,
+            error: "unavailable",
+            message: "match-state-control-unavailable",
+          }
+        : { ok: false, error: "maintenance", dataEpoch: 1 },
+    );
+    assert.equal(input.bodyUsed, false);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0], "batch:3");
+    assert.match(calls[1]!, /^SELECT .* FROM application_data_control /);
+  }
+});
+
+test("a confirmed move admission is released even if the match control result is malformed", async () => {
+  for (const failure of ["missing", "empty", "invalid", "extra"]) {
+    const base: D1Database = TELEGRAM_TEST_ENV.PROFILE_GAMES_DB;
+    const statements: string[] = [];
+    const database: D1Database = {
+      ...TELEGRAM_TEST_ENV.PROFILE_GAMES_DB,
+      prepare(query) {
+        statements.push(query);
+        return base.prepare(query);
+      },
+      withSession(constraint) {
+        assert.equal(constraint, "first-primary");
+        const session = base.withSession(constraint);
+        return {
+          prepare: (query) => session.prepare(query),
+          getBookmark: () => session.getBookmark(),
+          async batch<T>(inputs: D1PreparedStatement[]) {
+            assert.equal(inputs.length, 3);
+            const results = await session.batch<T>(inputs);
+            if (failure === "missing") results.pop();
+            if (failure === "empty") results[2]!.results = [];
+            if (failure === "invalid")
+              results[2]!.results = results[0]!.results;
+            if (failure === "extra") results.push(results[2]!);
+            return results;
+          },
+        };
+      },
+    };
+    const input = request("/matches/move");
+    const response = await handleRequest(
+      input,
+      { ...TELEGRAM_TEST_ENV, PROFILE_GAMES_DB: database },
+      {
+        gameplay: {
+          verifyIdentity: async () => assert.fail("unexpected authentication"),
+        },
+      },
+      { waitUntil: () => assert.fail("unexpected background work") },
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      ok: false,
+      error: "unavailable",
+      message: "match-state-control-unavailable",
+    });
+    assert.equal(input.bodyUsed, false);
+    assert.equal(statements.length, 1);
+    assert.match(statements[0]!, /^DELETE FROM application_data_admissions/);
+  }
+});
 
 function withMatchControl(
   state: MatchControlState | (() => MatchControlState),

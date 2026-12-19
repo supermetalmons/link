@@ -80,6 +80,7 @@ const profileGamesDb = {
     Promise.all(
       statements.map((statement) =>
         statement === applicationControlStatement ||
+        statements[1] === applicationAdmissionStatement ||
         statement === applicationAdmissionStatement
           ? statement.all<T>()
           : d1Statement.all<T>(),

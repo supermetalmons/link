@@ -25,7 +25,7 @@ export type ProfileClientApi = Pick<
   | "getProfileByIdViaApi"
   | "getProfileByLoginIdViaApi"
   | "readLeaderboardViaApi"
-  | "resolveProfileIdViaApi"
+  | "resolveProfileIdsViaApi"
   | "updateProfileCustomizationViaApi"
 >;
 
@@ -76,17 +76,21 @@ export class ProfileClient {
     );
   }
 
-  public async resolveProfileId(profileId: string): Promise<string | null> {
-    const normalizedProfileId = profileId.trim();
-    if (!normalizedProfileId) return null;
+  public async resolveProfileIds(
+    profileIds: readonly string[],
+  ): Promise<readonly (string | null)[]> {
+    const normalized = profileIds.map((id) => id.trim());
+    const ids = [...new Set(normalized.filter(Boolean))];
+    if (!ids.length) return normalized.map(() => null);
     await this.dependencies.ensureAuthenticated();
     const tokenProvider = this.dependencies.getUserBoundAuthTokenProvider();
-    const canonicalId = await this.dependencies.api.resolveProfileIdViaApi(
-      normalizedProfileId,
+    const resolved = await this.dependencies.api.resolveProfileIdsViaApi(
+      ids,
       tokenProvider,
     );
     tokenProvider.assertCurrentUser();
-    return canonicalId;
+    const canonical = new Map(ids.map((id, index) => [id, resolved[index]]));
+    return normalized.map((id) => canonical.get(id) ?? null);
   }
 
   public async getPlayerProfileWithRetry(

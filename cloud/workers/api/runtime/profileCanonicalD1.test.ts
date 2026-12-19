@@ -20,6 +20,7 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   getProfileFallbackEmojiId,
   LEADERBOARD_READ_TYPES,
+  MAX_PROFILE_ID_BATCH_SIZE,
   type CompletePlayerProfile,
 } from "@mons/shared/profiles";
 import {
@@ -3723,7 +3724,7 @@ describe("canonical profile D1 store", () => {
         profileDb: observed.database,
       });
       await expect(
-        repository.resolveProfileId("id-map-source"),
+        repository.resolveProfileIds(["id-map-source"]),
       ).rejects.toBeInstanceOf(CanonicalProfileCorruption);
       expect(observed.allQueries).toHaveLength(2);
     });
@@ -4215,18 +4216,28 @@ describe("canonical profile D1 store", () => {
     await expect(
       readCanonicalProfileIdMap(testEnv.PROFILE_DB, ["canonical-chain-0"]),
     ).resolves.toEqual(new Map([["canonical-chain-0", "canonical-chain-32"]]));
-    const profileRepository = createProfileRepository(testEnv);
+    const lookup = observeAggregateDatabase({ mapAll: (rows) => rows });
+    const profileRepository = createProfileRepository(testEnv, {
+      profileDb: lookup.database,
+    });
+    const ids = Array.from(
+      { length: MAX_PROFILE_ID_BATCH_SIZE },
+      (_, i) => `canonical-chain-${i}`,
+    );
+    ids[1] = "canonical-id-missing";
+    ids[2] = "canonical-chain-27";
+    await expect(profileRepository.resolveProfileIds(ids)).resolves.toEqual(
+      ids.map((id) =>
+        id === "canonical-id-missing" ? null : "canonical-chain-32",
+      ),
+    );
+    expect(lookup.allQueries).toHaveLength(1);
+    expect(lookup.batches).toHaveLength(0);
     for (const profileId of ["canonical-chain-27", "canonical-chain-0"]) {
-      await expect(profileRepository.resolveProfileId(profileId)).resolves.toBe(
-        "canonical-chain-32",
-      );
       await expect(
         profileRepository.getProfileById(profileId),
       ).resolves.toBeNull();
     }
-    await expect(
-      profileRepository.resolveProfileId("canonical-id-missing"),
-    ).resolves.toBeNull();
     const observed = observeAggregateDatabase({ mapAll: (rows) => rows });
     await expect(
       resolveCanonicalPublicProfile(observed.database, "canonical-chain-28", 4),

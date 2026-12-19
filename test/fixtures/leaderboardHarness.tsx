@@ -50,7 +50,7 @@ const client = new ProfileClient({
     editUsernameViaApi: unexpected,
     getProfileByIdViaApi: unexpected,
     getProfileByLoginIdViaApi: unexpected,
-    resolveProfileIdViaApi: unexpected,
+    resolveProfileIdsViaApi: unexpected,
     updateProfileCustomizationViaApi: unexpected,
     readLeaderboardViaApi: async (type) => {
       const rows = await request(type);

@@ -745,6 +745,8 @@
   ],
   "shared/profiles.js": [
     "LEADERBOARD_READ_TYPES",
+    "MAX_PROFILE_ID_BATCH_SIZE",
+    "MAX_PROFILE_ID_REQUEST_BYTES",
     "PROFILE_FALLBACK_EMOJI_COUNT",
     "PROFILE_STICKER_CATALOG",
     "cropAddress",
@@ -758,7 +760,9 @@
     "isProfileLookupRequest",
     "isProfileLookupResponse",
     "isResolveProfileIdRequest",
-    "isResolveProfileIdResponse"
+    "isResolveProfileIdResponse",
+    "isResolveProfileIdsRequest",
+    "isResolveProfileIdsResponse"
   ],
   "shared/ratings.js": [
     "GLICKO_SETTINGS",

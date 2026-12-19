@@ -7,6 +7,9 @@ import {
   isProfileCustomizationUpdateRequest,
   isProfileLookupRequest,
   isResolveProfileIdRequest,
+  isResolveProfileIdsRequest,
+  isResolveProfileIdsResponse,
+  MAX_PROFILE_ID_REQUEST_BYTES,
 } from "@mons/shared/profiles";
 import { AuthApiFailure } from "./authErrors.ts";
 import { authJsonResponse } from "./authHttp.ts";
@@ -19,6 +22,7 @@ import {
   type ProfileCustomizationRepository,
 } from "./profileCustomizationRepository.ts";
 import { authorizeProfileCustomization } from "./profileCustomizationPolicy.ts";
+import { CanonicalProfileCorruption } from "./profileCanonicalD1.ts";
 import {
   createProfileRepository,
   type ProfileRepository,
@@ -38,7 +42,7 @@ import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
 type LeaderboardReadResponse = ApiResponse<"POST /leaderboards/read">;
 type ProfileCustomizationUpdateResponse = ApiResponse<"POST /profiles/custom">;
 type ProfileLookupResponse = ApiResponse<"POST /profiles/lookup">;
-type ResolveProfileIdResponse = ApiResponse<"POST /profiles/canonical-id">;
+type CanonicalIdResponse = ApiResponse<"POST /profiles/canonical-id">;
 type UsernameEditResponse = ApiResponse<"POST /profiles/username">;
 
 export const PROFILE_PATHS = new Set([
@@ -67,6 +71,11 @@ export type ProfileRouteDependencies = {
 
 const PROFILE_CUSTOMIZATION_TIMEOUT_MS = 12_000;
 
+const isCanonicalIdRequest: ApiRequestValidator<
+  "POST /profiles/canonical-id"
+> = (value) =>
+  isResolveProfileIdRequest(value) || isResolveProfileIdsRequest(value);
+
 function validLookupId(kind: "login" | "profile", id: string): boolean {
   const bytes = new TextEncoder().encode(id);
   const characters = Array.from(id).length;
@@ -82,9 +91,12 @@ function validLookupId(kind: "login" | "profile", id: string): boolean {
   );
 }
 
-async function parseBody(request: Request): Promise<unknown> {
+async function parseBody(
+  request: Request,
+  maxBytes?: number,
+): Promise<unknown> {
   try {
-    return await readBoundedJson(request);
+    return await readBoundedJson(request, maxBytes);
   } catch {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
   }
@@ -115,7 +127,12 @@ export async function handleProfileRoute(
       if (PROFILE_WRITE_PATHS.has(pathname)) {
         await assertProfileMutationAllowed(env);
       }
-      const body = await parseBody(request);
+      const body = await parseBody(
+        request,
+        pathname === "/profiles/canonical-id"
+          ? MAX_PROFILE_ID_REQUEST_BYTES
+          : undefined,
+      );
 
       if (pathname === "/profiles/username") {
         if (
@@ -225,21 +242,38 @@ export async function handleProfileRoute(
         dependencies.repository || createProfileRepository(env);
 
       if (pathname === "/profiles/canonical-id") {
-        if (
-          !(
-            isResolveProfileIdRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-          )(body)
-        ) {
+        if (!isCanonicalIdRequest(body)) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
-        const profileId = body.profileId.trim();
-        if (!validLookupId("profile", profileId)) {
+        const ids = (
+          "profileIds" in body ? body.profileIds : [body.profileId]
+        ).map((id) => id.trim());
+        if (!ids.every((id) => validLookupId("profile", id))) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
-        const response: ResolveProfileIdResponse = {
-          ok: true,
-          profileId: await repository.resolveProfileId(profileId),
-        };
+        let profileIds: (string | null)[];
+        try {
+          profileIds = await repository.resolveProfileIds(ids);
+          if (
+            !isResolveProfileIdsResponse({ ok: true, profileIds }) ||
+            profileIds.length !== ids.length
+          )
+            throw new CanonicalProfileCorruption();
+        } catch (error) {
+          if (ids.length < 2 || !(error instanceof CanonicalProfileCorruption))
+            throw error;
+          throw new AuthApiFailure(
+            503,
+            "unavailable",
+            "profile-id-batch-unresolvable",
+            undefined,
+            { cause: error },
+          );
+        }
+        const response: CanonicalIdResponse =
+          "profileIds" in body
+            ? { ok: true, profileIds }
+            : { ok: true, profileId: profileIds[0]! };
         return authJsonResponse<`POST ${typeof pathname}`, 200>(
           response,
           200,

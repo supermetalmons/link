@@ -1,5 +1,6 @@
 import type { GameplayPath } from "@mons/shared/api-contracts";
 import { MATCH_MOVE_PATH } from "@mons/shared/game-sessions";
+import type { MoveAdmission } from "./applicationAdmissions.ts";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import { authJsonResponse, getAuthCorsHeaders } from "./authHttp.ts";
 import { authenticatedPost } from "./authenticatedPost.ts";
@@ -20,8 +21,13 @@ import { wagerRoutes } from "./gameplayRoutes/wagers.ts";
 import {
   assertMoveWritesAllowed,
   requireActiveDurableMatchState,
+  requireActiveMatchControl,
 } from "./matchStateAuthority.ts";
-import { MatchStateD1Failure, type MatchStateControl } from "./matchStateD1.ts";
+import {
+  MatchStateD1Failure,
+  parseMatchStateControlResult,
+  type MatchStateControl,
+} from "./matchStateD1.ts";
 import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
 import { createRequestTiming } from "./requestTiming.ts";
 import type { WorkerExecutionContext } from "./sessionAuth.ts";
@@ -48,20 +54,28 @@ export async function handleGameplayRoute(
   env: Env,
   ctx: WorkerExecutionContext,
   dependencies: GameplayRouteDependencies = {},
+  move?: MoveAdmission,
 ): Promise<Response> {
   const route = gameplayRoutes.get(new URL(request.url).pathname);
   if (request.method === "POST" && route?.observePost)
     return route.observePost(env, (measuredEnv) =>
-      handleGameplayRouteInternal(request, measuredEnv, ctx, dependencies),
+      handleGameplayRouteInternal(
+        request,
+        measuredEnv,
+        ctx,
+        dependencies,
+        move,
+      ),
     );
-  return handleGameplayRouteInternal(request, env, ctx, dependencies);
+  return handleGameplayRouteInternal(request, env, ctx, dependencies, move);
 }
 
 async function handleGameplayRouteInternal(
   request: Request,
   env: Env,
   ctx: WorkerExecutionContext,
-  dependencies: GameplayRouteDependencies = {},
+  dependencies: GameplayRouteDependencies,
+  move?: MoveAdmission,
 ): Promise<Response> {
   const pathname = new URL(request.url).pathname;
   if (
@@ -73,12 +87,17 @@ async function handleGameplayRouteInternal(
   try {
     const forMove = pathname === MATCH_MOVE_PATH;
     const timing = forMove
-      ? createRequestTiming({ now: Date.now, repeated: "replace" })
+      ? (move?.timing ??
+        createRequestTiming({ now: Date.now, repeated: "replace" }))
       : undefined;
     const checkMatch = () =>
       requireActiveDurableMatchState(env.PROFILE_GAMES_DB, undefined, forMove);
-    const control = await (timing?.measure("match", checkMatch) ??
-      checkMatch());
+    const control =
+      forMove && move
+        ? requireActiveMatchControl(
+            parseMatchStateControlResult(move.result, true),
+          )
+        : await (timing?.measure("match", checkMatch) ?? checkMatch());
     const response = await handleGameplayRequest(
       request,
       env,
@@ -89,21 +108,28 @@ async function handleGameplayRouteInternal(
     );
     return timing && response.ok ? timing.finish(response) : response;
   } catch (error) {
-    let headers: Record<string, string> = { Vary: "Origin" };
-    try {
-      headers = getAuthCorsHeaders(request);
-    } catch {}
-    return authErrorResponse(
-      new AuthApiFailure(
-        503,
-        "unavailable",
-        error instanceof MatchStateD1Failure
-          ? error.message
-          : "gameplay-service-unavailable",
-      ),
-      { ...headers, "Retry-After": "60" },
-    );
+    return gameplayUnavailableResponse(request, error);
   }
+}
+
+export function gameplayUnavailableResponse(
+  request: Request,
+  error: unknown,
+): Response {
+  let headers: Record<string, string> = { Vary: "Origin" };
+  try {
+    headers = getAuthCorsHeaders(request);
+  } catch {}
+  return authErrorResponse(
+    new AuthApiFailure(
+      503,
+      "unavailable",
+      error instanceof MatchStateD1Failure
+        ? error.message
+        : "gameplay-service-unavailable",
+    ),
+    { ...headers, "Retry-After": "60" },
+  );
 }
 
 async function handleGameplayRequest(

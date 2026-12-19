@@ -445,8 +445,8 @@ export type ApiEndpoints = {
     Profiles.ProfileLookupResponse
   >;
   "POST /profiles/canonical-id": Endpoint<
-    Profiles.ResolveProfileIdRequest,
-    Profiles.ResolveProfileIdResponse
+    Profiles.ResolveProfileIdRequest | Profiles.ResolveProfileIdsRequest,
+    Profiles.ResolveProfileIdResponse | Profiles.ResolveProfileIdsResponse
   >;
   "POST /profiles/username": Endpoint<
     Usernames.UsernameEditRequest,

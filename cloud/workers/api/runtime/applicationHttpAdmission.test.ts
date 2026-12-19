@@ -3,6 +3,7 @@ import {
   APPLICATION_DATA_STATUS_HEADER,
   applicationDataHeaders,
 } from "@mons/shared/data-contract";
+import { MATCH_MOVE_PATH } from "@mons/shared/game-sessions";
 import type { D1Migration } from "cloudflare:test";
 import { beforeAll, beforeEach, expect, it } from "vitest";
 import {
@@ -42,6 +43,37 @@ const admissionCount = () =>
   db
     .prepare("SELECT COUNT(*) AS count FROM application_data_admissions")
     .first<number>("count");
+
+it("reads move controls with admission and releases the admission on a frozen move gate", async () => {
+  const request = new Request(`https://api.mons.link${MATCH_MOVE_PATH}`, {
+    method: "POST",
+    headers: applicationDataHeaders({ Origin: "https://mons.link" }),
+    body: "unread",
+  });
+  const counts: number[] = [];
+  const response = await collectD1Telemetry(
+    env,
+    (measured) =>
+      handleRequest(
+        request,
+        measured,
+        { gameplay: { verifyIdentity: async () => ({ uid: "test" }) } },
+        {
+          waitUntil: () => {
+            throw new Error("unexpected-background-task");
+          },
+        },
+      ),
+    { onComplete: ({ d1 }) => counts.push(d1.calls, d1.metadataResults) },
+  );
+  expect(response.status).toBe(503);
+  expect(await response.json()).toMatchObject({
+    message: "profile-writes-disabled",
+  });
+  expect(request.bodyUsed).toBe(false);
+  expect(counts).toEqual([2, 4]);
+  expect(await admissionCount()).toBe(0);
+});
 
 it("prioritizes maintenance over missing epochs without admitting rejected HTTP or socket requests", async () => {
   for (const active of [true, false]) {
@@ -118,7 +150,12 @@ it.each([
 });
 
 it("allows only a running parent's matching RPC while closing", async () => {
-  const parent = await beginApplicationAdmission(db, "http", 1, 1);
+  const { admission: parent } = await beginApplicationAdmission(
+    db,
+    "http",
+    1,
+    1,
+  );
   await db
     .prepare(
       "UPDATE application_data_control SET phase = 'closing', migration_id = 'cutover'",
@@ -137,7 +174,13 @@ it("allows only a running parent's matching RPC while closing", async () => {
       beginApplicationAdmission(db, "rpc", 1, 2, { ...parent, dataEpoch: 0 }),
   ])
     await expect(attempt()).rejects.toBeInstanceOf(ApplicationDataUnavailable);
-  const child = await beginApplicationAdmission(db, "rpc", 1, 2, parent);
+  const { admission: child } = await beginApplicationAdmission(
+    db,
+    "rpc",
+    1,
+    2,
+    parent,
+  );
   await completeApplicationAdmission(db, parent);
   await expect(
     beginApplicationAdmission(db, "rpc", 1, 3, parent),
@@ -171,9 +214,9 @@ it("preserves valid migration identifiers requiring full application validation"
   await db
     .prepare("UPDATE application_data_control SET migration_id = 'cutover 一'")
     .run();
-  const operation = await beginApplicationAdmission(db, "scheduled", 1, 1);
+  const { admission } = await beginApplicationAdmission(db, "scheduled", 1, 1);
   expect(await admissionCount()).toBe(1);
-  await completeApplicationAdmission(db, operation);
+  await completeApplicationAdmission(db, admission);
   expect(await admissionCount()).toBe(0);
 });
 

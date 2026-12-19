@@ -1,8 +1,14 @@
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
+import { MAX_EVENT_PARTICIPANTS } from "@mons/shared/events";
+import {
+  MAX_PROFILE_ID_BATCH_SIZE,
+  isResolveProfileIdsResponse,
+} from "@mons/shared/profiles";
 import { applicationRequest } from "./testEnv.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AuthApiFailure } from "../src/authErrors.ts";
+import { CanonicalProfileCorruption } from "../src/profileCanonicalD1.ts";
 import { handleProfileRoute, validLookupId } from "../src/profileRoute.ts";
 import type { ProfileRepository } from "../src/profileRepository.ts";
 import type {
@@ -49,7 +55,7 @@ function repository(
   overrides: Partial<ProfileRepository> = {},
 ): ProfileRepository {
   return {
-    resolveProfileId: async () => profile.id,
+    resolveProfileIds: async (ids) => ids.map(() => profile.id),
     getProfileById: async () => profile,
     getProfileByLoginId: async () => profile,
     readLeaderboard: async () => [profile],
@@ -169,7 +175,7 @@ test("canonical ID reads require authentication and a valid profile ID", async (
   assert.equal(unauthenticatedRequest.bodyUsed, false);
   const dependencies = {
     repository: repository({
-      resolveProfileId: async () =>
+      resolveProfileIds: async () =>
         assert.fail("Invalid IDs must not reach D1."),
     }),
     verifyIdentity: async () => identity,
@@ -185,6 +191,16 @@ test("canonical ID reads require authentication and a valid profile ID", async (
     { profileId: "é".repeat(751) },
     { profileId: 1 },
     { profileId: "profile-1", extra: true },
+    { profileId: "profile-1", profileIds: ["profile-1"] },
+    { profileIds: "profile-1" },
+    { profileIds: [] },
+    { profileIds: ["profile-1", null] },
+    { profileIds: ["profile-1", "  "] },
+    { profileIds: ["profile-1", "path/segment"] },
+    { profileIds: ["profile-1", "é".repeat(751)] },
+    { profileIds: ["profile-1"], extra: true },
+    { profileIds: Array(MAX_PROFILE_ID_BATCH_SIZE + 1).fill("p") },
+    { profileIds: ["a".repeat(1500), "b".repeat(1500), "c".repeat(1500)] },
   ]) {
     const response = await handleProfileRoute(
       request("/profiles/canonical-id", body),
@@ -196,7 +212,7 @@ test("canonical ID reads require authentication and a valid profile ID", async (
   }
 });
 
-test("routes canonical ID reads while frozen and preserves missing versus failed resolution", async () => {
+test("routes canonical ID reads while frozen and preserves missing results", async () => {
   for (const resolved of ["canonical-profile", null]) {
     const calls: string[] = [];
     const response = await handleRequest(
@@ -205,9 +221,9 @@ test("routes canonical ID reads while frozen and preserves missing versus failed
       {
         profile: {
           repository: repository({
-            resolveProfileId: async (profileId) => {
-              calls.push(profileId);
-              return resolved;
+            resolveProfileIds: async (ids) => {
+              calls.push(...ids);
+              return [resolved];
             },
           }),
           verifyIdentity: async () => identity,
@@ -223,26 +239,85 @@ test("routes canonical ID reads while frozen and preserves missing versus failed
     });
     assert.deepEqual(calls, ["retired-profile"]);
   }
-  const failed = await handleProfileRoute(
-    request("/profiles/canonical-id", { profileId: "retired-profile" }),
-    TELEGRAM_TEST_ENV,
-    ctx,
-    {
-      repository: repository({
-        resolveProfileId: async () => {
-          throw new Error("canonical-profile-corruption");
-        },
-      }),
-      verifyIdentity: async () => identity,
-      logFailure: () => {},
-    },
+});
+
+test("only multi-ID resolution corruption signals a splittable batch", async () => {
+  const batch = { profileIds: ["retired-profile", "another-profile"] };
+  const corruption = new CanonicalProfileCorruption();
+  const unavailable = "profile-service-unavailable";
+  for (const [body, resolution, message] of [
+    [{ profileId: "retired-profile" }, corruption, unavailable],
+    [{ profileIds: ["retired-profile"] }, corruption, unavailable],
+    [{ profileId: "retired-profile" }, ["   "], unavailable],
+    [{ profileIds: ["retired-profile"] }, ["\t"], unavailable],
+    [batch, new Error("D1 unavailable"), unavailable],
+    [batch, new Error("canonical-profile-corruption"), unavailable],
+    [batch, corruption, "profile-id-batch-unresolvable"],
+    [batch, ["canonical-profile", "   "], "profile-id-batch-unresolvable"],
+    [batch, ["canonical-profile"], "profile-id-batch-unresolvable"],
+  ] as const) {
+    const failed = await handleProfileRoute(
+      request("/profiles/canonical-id", body),
+      TELEGRAM_TEST_ENV,
+      ctx,
+      {
+        repository: repository({
+          resolveProfileIds: async () => {
+            if (resolution instanceof Error) throw resolution;
+            return [...resolution];
+          },
+        }),
+        verifyIdentity: async () => identity,
+        logFailure: () => {},
+      },
+    );
+    assert.equal(failed.status, 503);
+    assert.deepEqual(await responseJson(failed), {
+      ok: false,
+      error: "unavailable",
+      message,
+    });
+  }
+});
+
+test("resolves a full event and its creator in one authenticated read", async () => {
+  const profileIds = [
+    "creator",
+    ...Array.from({ length: MAX_EVENT_PARTICIPANTS }, (_, i) => `player-${i}`),
+  ];
+  const resolved = profileIds.map((id, index) =>
+    index === 1 ? null : index === 2 ? "merged-profile" : id,
   );
-  assert.equal(failed.status, 503);
-  assert.deepEqual(await responseJson(failed), {
-    ok: false,
-    error: "unavailable",
-    message: "profile-service-unavailable",
-  });
+  let verifications = 0;
+  const calls: (readonly string[])[] = [];
+  const response = await handleRequest(
+    request("/profiles/canonical-id", {
+      profileIds: profileIds.map((id) => ` ${id} `),
+    }),
+    withProfileControl(TELEGRAM_TEST_ENV, "frozen"),
+    {
+      profile: {
+        verifyIdentity: async () => {
+          verifications++;
+          return identity;
+        },
+        repository: repository({
+          resolveProfileIds: async (ids) => {
+            calls.push(ids);
+            return resolved;
+          },
+        }),
+      },
+    },
+    ctx,
+  );
+  assert.equal(verifications, 1);
+  assert.deepEqual(calls, [profileIds]);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const body = await responseJson(response);
+  assert.equal(isResolveProfileIdsResponse(body), true);
+  assert.deepEqual(body, { ok: true, profileIds: resolved });
 });
 
 test("authenticates before parsing and strictly validates request bodies", async () => {
