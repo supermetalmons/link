@@ -12,6 +12,7 @@ import { matchWriterWriteGuards } from "../src/matchWriterSql.ts";
 import type { MatchStateEventEffectsWireRequest } from "../src/matchStateWire.ts";
 import { parseMatchStateEventEffects } from "../src/matchStateRequestCodec.ts";
 import { currentApplicationAdmission } from "../src/applicationExecution.ts";
+import { applicationWriteBatch } from "../src/applicationDataControl.ts";
 import {
   APPLICATION_ADMISSION_HEADER,
   APPLICATION_ROOM_RPC_ARITY,
@@ -22,6 +23,30 @@ export const evictCanonicalMatchRoom = (room: Room) =>
   evictDurableObject(rawApplicationRoom(room));
 export const runCanonicalMatchAlarm = (room: Room) =>
   runDurableObjectAlarm(rawApplicationRoom(room));
+
+export async function setMoveWriteControl(
+  db: D1Database,
+  state: "active" | "frozen",
+) {
+  await db.batch(
+    applicationWriteBatch(
+      db,
+      {
+        kind: "business",
+        generation: 3,
+        dataEpoch: 1,
+        operationId: crypto.randomUUID(),
+      },
+      [
+        db
+          .prepare(
+            "UPDATE move_write_control SET state = ?1, revision = revision + 1 WHERE singleton = 1 AND state != ?1",
+          )
+          .bind(state),
+      ],
+    ),
+  );
+}
 
 export function admittedLocalMatchRoom(
   instance: InviteReactions,

@@ -207,6 +207,21 @@ If clients fall back to individual sockets, check `game_socket_admission_failed`
 
 ## Canonical profile D1 maintenance
 
+Use the current `manage:profile-canonical` command for every freeze and resume, including after a Worker rollback. Move submissions read `PROFILE_GAMES_DB.move_write_control` with both match authority checks. Direct players can move through a profile outage. Linked players still need a current ownership lookup in `PROFILE_DB`.
+
+For the one-time cutover, leave the previous API serving, check both migration lists and apply only `0042_move_write_control.sql` and `0027_profile_move_revision.sql`. These additive migrations start moves closed on the new path and preserve the existing profile state. Do not run other control transitions during initialization.
+
+```sh
+npm run cf:maintenance -- d1 migrations apply aea8a323-ba3b-4f1e-9a34-32c5a5b85a39 --dir cloud/workers/api/migrations
+npm run cf:maintenance -- d1 migrations apply f4115f7f-e9bf-42d6-8a21-eca6837c168d --dir cloud/workers/api/profile-migrations
+npm run manage:profile-canonical -- --init-moves
+npm run manage:profile-canonical -- --status
+```
+
+Before promotion verify both revisions and states agree, check foreign keys in both stores and preserve any existing freeze. Keep both migrations on rollback. Once initialized, legacy profile-only transitions are rejected.
+
+Freeze closes moves first. Resume opens moves last. Each step advances one revision and checks the previous state and revision. If interrupted, inspect the reported operator admission and `--status` before recovery. A move revision one ahead means finish `--freeze`. A profile revision one ahead means finish the approved `--resume`, including an interrupted active initialization. Moves stay closed in either gap. Never force a revision, resume a pre-existing freeze or rerun uncertain SQL without resolving the outcome.
+
 The canonical profile control accepts only `active` and `frozen`. Freeze before schema maintenance that requires exclusive access and leave affected writes frozen on a failure of that maintenance. Compatible additive changes use the routine release path after reviewing their actual schema and writer dependencies.
 
 ```sh

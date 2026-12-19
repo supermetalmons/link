@@ -17,8 +17,11 @@ import { ratingRoutes } from "./gameplayRoutes/ratings.ts";
 import type { GameplayRouteDependencies } from "./gameplayRoutes/runtime.ts";
 import { sessionRoutes } from "./gameplayRoutes/sessions.ts";
 import { wagerRoutes } from "./gameplayRoutes/wagers.ts";
-import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
-import { MatchStateD1Failure } from "./matchStateD1.ts";
+import {
+  assertMoveWritesAllowed,
+  requireActiveDurableMatchState,
+} from "./matchStateAuthority.ts";
+import { MatchStateD1Failure, type MatchStateControl } from "./matchStateD1.ts";
 import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
 import { createRequestTiming } from "./requestTiming.ts";
 import type { WorkerExecutionContext } from "./sessionAuth.ts";
@@ -68,17 +71,12 @@ async function handleGameplayRouteInternal(
   )
     return handleGameplayRequest(request, env, ctx, dependencies);
   try {
-    const timing =
-      pathname === MATCH_MOVE_PATH
-        ? createRequestTiming({ now: Date.now, repeated: "replace" })
-        : undefined;
-    const moveProfileCheck = timing?.measure("profile", () =>
-      assertProfileMutationAllowed(env),
-    );
-    // Early match or auth failures can return without awaiting this check.
-    void moveProfileCheck?.catch(() => undefined);
+    const forMove = pathname === MATCH_MOVE_PATH;
+    const timing = forMove
+      ? createRequestTiming({ now: Date.now, repeated: "replace" })
+      : undefined;
     const checkMatch = () =>
-      requireActiveDurableMatchState(env.PROFILE_GAMES_DB);
+      requireActiveDurableMatchState(env.PROFILE_GAMES_DB, undefined, forMove);
     const control = await (timing?.measure("match", checkMatch) ??
       checkMatch());
     const response = await handleGameplayRequest(
@@ -86,8 +84,7 @@ async function handleGameplayRouteInternal(
       env,
       ctx,
       dependencies,
-      control.epoch,
-      moveProfileCheck,
+      control,
       timing?.measure,
     );
     return timing && response.ok ? timing.finish(response) : response;
@@ -114,8 +111,7 @@ async function handleGameplayRequest(
   env: Env,
   ctx: WorkerExecutionContext,
   dependencies: GameplayRouteDependencies = {},
-  admittedMatchEpoch?: number,
-  moveProfileCheck?: Promise<void>,
+  matchControl?: MatchStateControl,
   measureMove?: ReturnType<typeof createRequestTiming>["measure"],
 ): Promise<Response> {
   return authenticatedPost(
@@ -178,10 +174,12 @@ async function handleGameplayRequest(
         identity,
         repository,
         ...(measureMove && { measureMove }),
-        ...(admittedMatchEpoch === undefined ? {} : { admittedMatchEpoch }),
+        ...(matchControl && { matchControl }),
       });
-      if (!route.readOnly) {
-        await (moveProfileCheck ?? assertProfileMutationAllowed(env));
+      if (pathname === MATCH_MOVE_PATH) {
+        assertMoveWritesAllowed(matchControl);
+      } else if (!route.readOnly) {
+        await assertProfileMutationAllowed(env);
       }
       await boundRoute.beforeBody?.();
       const prepared = await prepareGameplayRoute(request, boundRoute);

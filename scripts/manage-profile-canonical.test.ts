@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -6,13 +8,17 @@ import { CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL } from "../cloud/workers/api/src/p
 import {
   manageProfileCanonical,
   parseArgs,
-  type Control,
-  type ControlState,
   type Dependencies,
 } from "./manage-profile-canonical.ts";
 
 test("profile canonical control accepts only one explicit operation", () => {
-  for (const operation of ["status", "freeze", "resume", "audit"]) {
+  for (const operation of [
+    "status",
+    "freeze",
+    "resume",
+    "init-moves",
+    "audit",
+  ]) {
     assert.equal(parseArgs([`--${operation}`]), operation);
   }
   assert.throws(() => parseArgs([]));
@@ -23,55 +29,155 @@ test("profile canonical control accepts only one explicit operation", () => {
   assert.throws(() => parseArgs(["--unknown"]));
 });
 
-test("profile canonical control follows the maintenance lifecycle", () => {
-  let control: Control = { state: "active" };
+function fixture(t: test.TestContext, state = "active") {
+  const profile = new DatabaseSync(":memory:");
+  const game = new DatabaseSync(":memory:");
+  t.after(() => {
+    game.close();
+    profile.close();
+  });
+  const migration = (name: string) =>
+    readFileSync(
+      resolve(import.meta.dirname, "../cloud/workers/api", name),
+      "utf8",
+    );
+  profile.exec(
+    "CREATE TABLE profile_canonical_control(singleton INTEGER PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('active','frozen')))",
+  );
+  profile
+    .prepare("INSERT INTO profile_canonical_control VALUES(1, ?)")
+    .run(state);
+  profile.exec(migration("profile-migrations/0027_profile_move_revision.sql"));
+  game.exec(`
+    CREATE TABLE application_data_control(singleton, generation, data_epoch, phase);
+    INSERT INTO application_data_control VALUES (1,3,1,'active');
+    CREATE TABLE application_write_context(singleton, generation, data_epoch, migration_id);
+    INSERT INTO application_write_context VALUES (1,3,1,NULL);
+  `);
+  game.exec(migration("migrations/0042_move_write_control.sql"));
+  const writes: string[] = [];
   const logs: string[] = [];
-  const dependencies = {
-    log: (message: string) => logs.push(message),
-    readControl: () => control,
-    readTopologyAudit: () => assert.fail("must not audit"),
-    updateState: (expected: ControlState, next: ControlState) => {
-      assert.equal(control.state, expected);
-      control = { state: next };
+  const deps: Dependencies = {
+    log: (message) => logs.push(message),
+    run(sql, database, bindings = []) {
+      const target = database === "PROFILE_DB" ? profile : game;
+      if (sql.startsWith("UPDATE")) writes.push(database);
+      return target.prepare(sql).all(...bindings);
     },
   };
-  manageProfileCanonical("freeze", dependencies);
-  manageProfileCanonical("resume", dependencies);
-  manageProfileCanonical("freeze", dependencies);
-  manageProfileCanonical("resume", dependencies);
-  assert.equal(control.state, "active");
-  assert.equal(logs.length, 4);
-  assert.deepEqual(JSON.parse(logs[0]!), {
-    operation: "freeze",
-    state: "frozen",
-  });
-});
-
-test("profile canonical control treats repeated target states as idempotent", () => {
-  let control: Control = { state: "active" };
-  const dependencies = {
-    log: () => undefined,
-    readControl: () => control,
-    readTopologyAudit: () => assert.fail("must not audit"),
-    updateState: () => assert.fail("must not update"),
+  const manage = (operation: Parameters<typeof manageProfileCanonical>[0]) => {
+    manageProfileCanonical(operation, deps);
+    return JSON.parse(logs.at(-1)!);
   };
-  manageProfileCanonical("resume", dependencies);
-  control = { state: "frozen" };
-  manageProfileCanonical("freeze", dependencies);
+  return { profile, game, deps, writes, manage };
+}
+
+test("move initialization preserves the existing profile state and locks out old operators", (t) => {
+  for (const state of ["active", "frozen"]) {
+    const { manage, profile, game, writes } = fixture(t, state);
+    assert.equal(manage("status").moveState, "frozen");
+    assert.throws(() => manage("resume"), /initialization/);
+    assert.deepEqual(writes, []);
+    const revision = state === "active" ? 1 : 0;
+    assert.deepEqual(manage("init-moves"), {
+      operation: "init-moves",
+      state,
+      revision,
+      moveState: state,
+      moveRevision: revision,
+    });
+    assert.throws(() =>
+      profile.exec(
+        `UPDATE profile_canonical_control SET state = '${state === "active" ? "frozen" : "active"}'`,
+      ),
+    );
+    assert.throws(() =>
+      profile.exec("UPDATE profile_canonical_control SET move_revision = NULL"),
+    );
+    assert.throws(() => game.exec("DELETE FROM move_write_control"));
+    assert.throws(() =>
+      game.exec(
+        "INSERT OR REPLACE INTO move_write_control VALUES (1, 'active', 1)",
+      ),
+    );
+    assert.throws(() =>
+      game.exec("UPDATE move_write_control SET revision = revision + 2"),
+    );
+    game.exec("DELETE FROM application_write_context");
+    assert.throws(() =>
+      game.exec(
+        "UPDATE move_write_control SET state=CASE state WHEN 'active' THEN 'frozen' ELSE 'active' END,revision=revision+1",
+      ),
+    );
+  }
 });
 
-test("profile canonical status reads control without updates or an audit", () => {
-  const logs: string[] = [];
-  manageProfileCanonical("status", {
-    log: (message) => logs.push(message),
-    readControl: () => ({ state: "active" }),
-    readTopologyAudit: () => assert.fail("must not audit"),
-    updateState: () => assert.fail("must not update"),
+test("moves close first and reopen last, including idempotent requests", (t) => {
+  const { manage, writes } = fixture(t);
+  manage("init-moves");
+  writes.length = 0;
+  manage("init-moves");
+  manage("resume");
+  assert.deepEqual(writes, []);
+  assert.equal(manage("freeze").revision, 2);
+  assert.equal(manage("freeze").state, "frozen");
+  assert.equal(manage("resume").revision, 3);
+  assert.equal(manage("resume").moveState, "active");
+  assert.deepEqual(writes, [
+    "PROFILE_GAMES_DB",
+    "PROFILE_DB",
+    "PROFILE_DB",
+    "PROFILE_GAMES_DB",
+  ]);
+});
+
+for (const operation of ["freeze", "resume"] as const) {
+  test(`interrupted ${operation} keeps moves frozen until the same transition finishes`, (t) => {
+    const { manage, deps } = fixture(
+      t,
+      operation === "freeze" ? "active" : "frozen",
+    );
+    manage("init-moves");
+    const run = deps.run;
+    let interrupted = false;
+    deps.run = (...args) => {
+      const result = run(...args);
+      if (!interrupted && args[0].startsWith("UPDATE")) {
+        interrupted = true;
+        throw new Error("lost confirmation");
+      }
+      return result;
+    };
+    assert.throws(() => manage(operation), /lost confirmation/);
+    assert.equal(manage("status").moveState, "frozen");
+    assert.throws(() => manage("init-moves"), /incomplete/);
+    assert.throws(
+      () => manage(operation === "freeze" ? "resume" : "freeze"),
+      /incomplete/,
+    );
+    const result = manage(operation);
+    assert.equal(result.moveRevision, result.revision);
+    assert.equal(
+      result.moveState,
+      operation === "freeze" ? "frozen" : "active",
+    );
   });
-  assert.deepEqual(
-    logs.map((message) => JSON.parse(message)),
-    [{ operation: "status", state: "active" }],
-  );
+}
+
+test("a stale resume cannot reopen moves after a newer freeze", (t) => {
+  const { manage, deps } = fixture(t, "frozen");
+  manage("init-moves");
+  const run = deps.run;
+  deps.run = (...args) => {
+    if (args[0].startsWith("UPDATE move_write_control")) {
+      deps.run = run;
+      manage("resume");
+      manage("freeze");
+    }
+    return run(...args);
+  };
+  assert.throws(() => manage("resume"), /concurrent/);
+  assert.equal(manage("status").moveState, "frozen");
 });
 
 const cleanAudit = {
@@ -91,9 +197,10 @@ function auditDependencies(readTopologyAudit: () => unknown): {
     logs,
     dependencies: {
       log: (message) => logs.push(message),
-      readControl: () => assert.fail("audit must not read control"),
-      readTopologyAudit,
-      updateState: () => assert.fail("audit must not update control"),
+      run: (sql) => {
+        assert.equal(sql, CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL);
+        return readTopologyAudit() as Record<string, unknown>[];
+      },
     },
   };
 }

@@ -63,6 +63,7 @@ function fixture(t: test.TestContext) {
   const targets = {
     PROFILE_GAMES_DB: [
       "automatch_runtime_control",
+      "move_write_control",
       "automatch_write_admissions",
       "invite_source_write_admissions",
     ],
@@ -95,7 +96,7 @@ function fixture(t: test.TestContext) {
     requests.push({ binding, statements });
     const db = databases[binding];
     const target = statements.some((statement) =>
-      /^(?:UPDATE|DELETE FROM) (?:event_runtime_control|profile_canonical_control|wager_reservation_runtime_control|automatch_runtime_control|automatch_write_admissions|invite_source_write_admissions|event_prize_withdrawal_runtime_control|event_write_admissions)/.test(
+      /^(?:UPDATE|DELETE FROM) (?:event_runtime_control|move_write_control|profile_canonical_control|wager_reservation_runtime_control|automatch_runtime_control|automatch_write_admissions|invite_source_write_admissions|event_prize_withdrawal_runtime_control|event_write_admissions)/.test(
         statement.sql,
       ),
     );
@@ -219,6 +220,7 @@ function fixture(t: test.TestContext) {
 
 for (const [binding, table] of [
   ["PROFILE_GAMES_DB", "automatch_runtime_control"],
+  ["PROFILE_GAMES_DB", "move_write_control"],
   ["PROFILE_DB", "profile_canonical_control"],
   ["PROFILE_DB", "wager_reservation_runtime_control"],
   ["EVENT_DB", "event_runtime_control"],

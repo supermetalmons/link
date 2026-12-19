@@ -30,7 +30,8 @@ async function createMatchRuntime(context: GameplayRequestContext) {
     assertMutationAllowed: gameplayMutationGuard(context),
     canonical: await canonicalMatchOperations(
       context.env,
-      context.admittedMatchEpoch,
+      context.matchControl?.epoch,
+      context.matchControl?.moveRevision,
     ),
   };
 }
@@ -43,21 +44,20 @@ export const matchRoutes = [
     runtime: createMatchRuntime,
     parse: (body) => validateBody(body, isSubmitMoveRequest),
     handle: async (body, runtime) => {
-      const { canonical, dependencies, assertMutationAllowed, measureMove } =
-        runtime;
+      const { canonical, dependencies, measureMove } = runtime;
       await enforceMatchMoveRateLimit(
         runtime.env.MOVE_RATE_LIMITER,
         runtime.identity.uid,
       );
-      const submit =
-        dependencies.move?.submitCanonical || canonical.submitCanonical;
+      const submit = (move: typeof body) =>
+        canonical.submitCanonical(move, dependencies.move?.submitCanonical);
       return submitMove(runtime.identity, body, runtime.repository, {
         submitCanonical: measureMove
           ? (move) => measureMove("submit", () => submit(move))
           : submit,
-        assertMutationAllowed: measureMove
-          ? () => measureMove("profile-recheck", assertMutationAllowed)
-          : assertMutationAllowed,
+        ...(dependencies.assertMutationAllowed && {
+          assertMutationAllowed: dependencies.assertMutationAllowed,
+        }),
         signal: dependencies.move?.signal || runtime.request.signal,
       });
     },

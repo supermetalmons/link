@@ -47,6 +47,7 @@ const TABLES: Record<
   { binding: string; operation: "UPDATE" | "DELETE" }
 > = {
   automatch_runtime_control: { binding: CENTRAL_DATABASE, operation: "UPDATE" },
+  move_write_control: { binding: CENTRAL_DATABASE, operation: "UPDATE" },
   automatch_write_admissions: {
     binding: CENTRAL_DATABASE,
     operation: "DELETE",

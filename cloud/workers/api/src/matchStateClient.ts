@@ -2,7 +2,11 @@ import {
   inviteTimerEventId,
   type InviteDocument,
 } from "@mons/shared/invite-records";
-import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
+import type { SubmitMoveDependencies } from "./matchMove.ts";
+import {
+  assertMoveWritesAllowed,
+  requireActiveDurableMatchState,
+} from "./matchStateAuthority.ts";
 import {
   getMatchStateRpc,
   unwrapMatchStateRpc,
@@ -23,6 +27,7 @@ import type {
 export async function canonicalMatchOperations(
   env: Env,
   admittedEpoch?: number,
+  admittedMoveRevision?: number,
 ) {
   const epoch =
     admittedEpoch ??
@@ -34,16 +39,25 @@ export async function canonicalMatchOperations(
     return work(epoch);
   };
   return {
-    submitCanonical: (request: SubmitMoveRequest) =>
-      execute(async (epoch) =>
-        unwrapMatchStateRpc(
-          await getMatchStateRpc(env, request.inviteId).submitCanonicalMove({
-            ...request,
-            epoch,
-          }),
-          decodeMatchMoveResponse,
-        ),
-      ),
+    submitCanonical: async (
+      request: SubmitMoveRequest,
+      override?: SubmitMoveDependencies["submitCanonical"],
+    ) => {
+      const control = await requireActiveDurableMatchState(
+        env.PROFILE_GAMES_DB,
+        epoch,
+        true,
+      );
+      assertMoveWritesAllowed(control, admittedMoveRevision);
+      if (override) return override(request);
+      return unwrapMatchStateRpc(
+        await getMatchStateRpc(env, request.inviteId).submitCanonicalMove({
+          ...request,
+          epoch,
+        }),
+        decodeMatchMoveResponse,
+      );
+    },
     surrenderCanonical: (request: SurrenderMatchRequest) =>
       execute(async (epoch) =>
         unwrapMatchStateRpc(

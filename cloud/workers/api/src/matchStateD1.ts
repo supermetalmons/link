@@ -5,12 +5,12 @@ import {
 } from "./matchRecordCodec.ts";
 import { RETIRED_STATE_BACKEND } from "./stateCompatibility.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
-import { readD1FirstRow } from "./d1Reads.ts";
 
 export type MatchStateControl = {
   backend: typeof RETIRED_STATE_BACKEND | "durable";
   state: "active" | "draining" | "frozen";
   epoch: number;
+  moveRevision?: number;
   freezeGeneration: number;
   candidateVersionId: string | null;
   importId: string | null;
@@ -36,6 +36,8 @@ type ControlRow = {
   backend: string;
   state: string;
   epoch: number;
+  move_state?: string | null;
+  move_revision?: number | null;
   freeze_generation: number;
   candidate_version_id: string | null;
   import_id: string | null;
@@ -69,18 +71,40 @@ function safeKey(value: string): void {
 
 export async function readMatchStateControl(
   db: D1Database,
+  forMove = false,
 ): Promise<MatchStateControl> {
-  let row: ControlRow | null;
+  const query = forMove
+    ? `SELECT m.*, w.state AS move_state, w.revision AS move_revision
+       FROM match_state_control m
+       LEFT JOIN move_write_control w ON w.singleton = m.singleton
+       WHERE m.singleton = 1`
+    : "SELECT * FROM match_state_control WHERE singleton = 1";
+  let result: D1Result<ControlRow>;
   try {
-    row = await readD1FirstRow<ControlRow>(
-      db
-        .withSession("first-primary")
-        .prepare("SELECT * FROM match_state_control WHERE singleton = 1"),
-    );
+    result = await db
+      .withSession("first-primary")
+      .prepare(query)
+      .all<ControlRow>();
   } catch {
     throw new MatchStateD1Failure("control-unavailable");
   }
-  return parseMatchStateControl(row);
+  if (
+    result?.success !== true ||
+    !Array.isArray(result.results) ||
+    result.results.length !== 1
+  )
+    throw new MatchStateD1Failure("control-unavailable");
+  const row = result.results[0];
+  const control = parseMatchStateControl(row);
+  if (
+    forMove &&
+    row?.move_state === "active" &&
+    safeInteger(row.move_revision, 1) &&
+    row.move_revision % 2 === 1
+  ) {
+    control.moveRevision = row.move_revision;
+  }
+  return control;
 }
 
 function parseMatchStateControl(

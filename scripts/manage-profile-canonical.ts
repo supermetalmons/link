@@ -7,16 +7,27 @@ import {
 } from "../cloud/workers/api/src/profileTopologySql.ts";
 
 type ControlState = "frozen" | "active";
-type Operation = "status" | "freeze" | "resume" | "audit";
-type Control = { state: ControlState };
+type Operation = "status" | "freeze" | "resume" | "init-moves" | "audit";
 type Dependencies = {
   log(message: string): void;
-  readControl(): Control;
-  readTopologyAudit(): unknown;
-  updateState(expected: ControlState, next: ControlState): void;
+  run: typeof runGuardedOperatorSqlSync;
 };
 
-const DATABASE = "mons-link-profiles";
+const profiles = {
+  database: "PROFILE_DB",
+  table: "profile_canonical_control",
+  column: "move_revision",
+};
+const moves = {
+  database: "PROFILE_GAMES_DB",
+  table: "move_write_control",
+  column: "revision",
+};
+type Control = {
+  store: typeof profiles;
+  state: ControlState;
+  revision: number | null;
+};
 
 function parseArgs(argv: string[]): Operation {
   if (argv.length !== 1) {
@@ -29,6 +40,7 @@ function parseArgs(argv: string[]): Operation {
     value !== "status" &&
     value !== "freeze" &&
     value !== "resume" &&
+    value !== "init-moves" &&
     value !== "audit"
   ) {
     throw new TypeError(
@@ -38,12 +50,51 @@ function parseArgs(argv: string[]): Operation {
   return value;
 }
 
-function transition(operation: Exclude<Operation, "status" | "audit">): {
-  expected: readonly ControlState[];
-  next: ControlState;
-} {
-  if (operation === "freeze") return { expected: ["active"], next: "frozen" };
-  return { expected: ["frozen"], next: "active" };
+function readControl(
+  run: Dependencies["run"],
+  store: typeof profiles,
+): Control {
+  const rows = run(
+    `SELECT state, ${store.column} AS revision FROM ${store.table} WHERE singleton = 1`,
+    store.database,
+  );
+  const { state, revision } = rows[0] ?? {};
+  if (rows.length !== 1 || (state !== "active" && state !== "frozen"))
+    throw new Error(`invalid ${store.table} state`);
+  if (store === profiles && revision === null)
+    return { store, state, revision };
+  if (
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    (revision % 2 === 1) !== (state === "active")
+  )
+    throw new Error(`invalid ${store.table} revision`);
+  return { store, state, revision };
+}
+
+function advance(
+  run: Dependencies["run"],
+  current: Control,
+  target: ControlState,
+  revision: number,
+) {
+  const { database, table, column } = current.store;
+  const rows = run(
+    `UPDATE ${table} SET state = ?, ${column} = ?
+     WHERE singleton = 1 AND state = ? AND ${column} IS ?
+     RETURNING state, ${column} AS revision`,
+    database,
+    [target, revision, current.state, current.revision],
+  );
+  if (
+    rows.length !== 1 ||
+    rows[0]?.state !== target ||
+    rows[0]?.revision !== revision
+  )
+    throw new Error(
+      `concurrent or unconfirmed ${table} transition; inspect --status`,
+    );
 }
 
 function manageProfileCanonical(
@@ -51,7 +102,10 @@ function manageProfileCanonical(
   dependencies: Dependencies,
 ): void {
   if (operation === "audit") {
-    const rows = dependencies.readTopologyAudit();
+    const rows = dependencies.run(
+      CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL,
+      profiles.database,
+    );
     if (
       !Array.isArray(rows) ||
       rows.length !== 1 ||
@@ -80,57 +134,67 @@ function manageProfileCanonical(
     if (!ok) throw new Error("profile canonical topology violations detected");
     return;
   }
-  let control = dependencies.readControl();
+  const { run, log } = dependencies;
+  let profile = readControl(run, profiles);
+  let move = readControl(run, moves);
   if (operation !== "status") {
-    const change = transition(operation);
-    if (control.state !== change.next) {
-      if (!change.expected.includes(control.state)) {
-        throw new Error("profile canonical control transition rejected");
-      }
-      dependencies.updateState(control.state, change.next);
-      control = dependencies.readControl();
-      if (control.state !== change.next) {
-        throw new Error("profile canonical control transition failed");
-      }
+    if (
+      operation === "init-moves" &&
+      profile.revision !== null &&
+      move.revision !== profile.revision
+    )
+      throw new Error("incomplete control transition; inspect --status");
+    if (profile.revision === null) {
+      if (operation !== "init-moves" || move.revision !== 0)
+        throw new Error("move control requires initialization");
+      const revision = profile.state === "active" ? 1 : 0;
+      advance(run, profile, profile.state, revision);
+      profile = { ...profile, revision };
     }
+    const target =
+      operation === "init-moves"
+        ? profile.state
+        : operation === "freeze"
+          ? "frozen"
+          : "active";
+    // Close moves first and reopen last. A one-step gap can only finish in its original direction.
+    const [first, second] =
+      target === "frozen" ? [move, profile] : [profile, move];
+    if (
+      first.revision === null ||
+      second.revision === null ||
+      (first.revision !== second.revision &&
+        !(first.revision === second.revision + 1 && first.state === target))
+    )
+      throw new Error("incomplete control transition; inspect --status");
+    const revision = first.revision + Number(first.state !== target);
+    if (first.state !== target) advance(run, first, target, revision);
+    if (second.state !== target) advance(run, second, target, revision);
+    profile = readControl(run, profiles);
+    move = readControl(run, moves);
+    if (
+      profile.revision !== revision ||
+      move.revision !== revision ||
+      profile.state !== target ||
+      move.state !== target
+    )
+      throw new Error("profile and move controls are not synchronized");
   }
-  dependencies.log(
+  log(
     JSON.stringify({
       operation,
-      state: control.state,
+      state: profile.state,
+      revision: profile.revision,
+      moveState: move.state,
+      moveRevision: move.revision,
     }),
-  );
-}
-
-function runCloudflareQuery(command: string): Array<Record<string, unknown>> {
-  return runGuardedOperatorSqlSync(command, DATABASE);
-}
-
-function readRemoteControl(): Control {
-  const row = runCloudflareQuery(
-    "SELECT state FROM profile_canonical_control WHERE singleton = 1",
-  )[0];
-  const state = row?.state;
-  if (state !== "active" && state !== "frozen") {
-    throw new Error("invalid profile canonical control");
-  }
-  return { state };
-}
-
-function updateRemoteState(expected: ControlState, next: ControlState): void {
-  runGuardedOperatorSqlSync(
-    `UPDATE profile_canonical_control SET state = '${next}' WHERE singleton = 1 AND state = '${expected}'`,
-    DATABASE,
   );
 }
 
 function execute(argv = process.argv.slice(2)): void {
   manageProfileCanonical(parseArgs(argv), {
     log: console.log,
-    readControl: readRemoteControl,
-    readTopologyAudit: () =>
-      runCloudflareQuery(CANONICAL_PROFILE_TOPOLOGY_AUDIT_SQL),
-    updateState: updateRemoteState,
+    run: runGuardedOperatorSqlSync,
   });
 }
 
@@ -146,13 +210,4 @@ if (
   }
 }
 
-export {
-  execute,
-  manageProfileCanonical,
-  parseArgs,
-  transition,
-  type Control,
-  type ControlState,
-  type Dependencies,
-  type Operation,
-};
+export { execute, manageProfileCanonical, parseArgs, type Dependencies };

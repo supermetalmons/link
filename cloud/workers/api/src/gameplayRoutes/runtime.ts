@@ -13,6 +13,7 @@ import type {
 } from "../matchTimer.ts";
 import type { SurrenderMatchDependencies } from "../matchSurrender.ts";
 import type { SubmitMoveDependencies } from "../matchMove.ts";
+import type { MatchStateControl } from "../matchStateD1.ts";
 import type { WagerProposalDependencies } from "../wagerProposal.ts";
 import type { WagerOutcomeDependencies } from "../wagerOutcome.ts";
 import type { RatingUpdateDependencies } from "../ratingUpdate.ts";
@@ -63,7 +64,7 @@ export type GameplayRequestContext = {
   pathname: string;
   identity: RequestIdentity;
   repository: GameplayRepository;
-  admittedMatchEpoch?: number;
+  matchControl?: MatchStateControl;
   measureMove?: ReturnType<typeof createRequestTiming>["measure"];
 };
 

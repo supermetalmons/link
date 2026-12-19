@@ -3026,7 +3026,9 @@ test("moves preserve canonical replay and superseded response payloads", async (
   }
 });
 
-test("moves authorize participants and linked logins before canonical dispatch", async () => {
+test("moves only read profile ownership for linked logins and never read the profile freeze flag", async (t) => {
+  const frozen = withProfileControl(env, "frozen");
+  const prepare = t.mock.method(frozen.PROFILE_DB, "prepare");
   for (const playerId of [identity.uid, "guest"]) {
     for (const loginUid of [playerId, "alternate"]) {
       const h = moveFixture({
@@ -3034,10 +3036,17 @@ test("moves authorize participants and linked logins before canonical dispatch",
         playerId,
         ownerByUid: { alternate: "owner", [playerId]: "owner" },
       });
-      assert.equal((await h.call()).status, 200);
+      const ownership = t.mock.method(
+        h.dependencies.repository!,
+        "readProfileOwnershipSnapshot",
+      );
+      assert.equal((await h.call(frozen)).status, 200);
+      assert.equal(ownership.mock.callCount(), loginUid === playerId ? 0 : 1);
       assert.deepEqual(h.calls, [h.body]);
     }
   }
+  assert.equal(prepare.mock.callCount(), 0);
+  assert.equal((await surrenderFixture().call(frozen)).status, 503);
 });
 
 test("moves reject unauthorized players and invalid invites or rematches before dispatch", async () => {

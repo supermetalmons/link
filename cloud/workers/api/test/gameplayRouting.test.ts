@@ -768,10 +768,14 @@ test("default gameplay repository construction does not access the event databas
 });
 
 type MatchControlState = "active" | "draining" | "frozen" | "unreadable";
+const movesActive = { move_state: "active", move_revision: 1 };
+const movesFrozen = { move_state: "frozen", move_revision: 2 };
 
 function withMatchControl(
   state: MatchControlState | (() => MatchControlState),
   epoch = () => 2,
+  moveControl: () => { move_state: unknown; move_revision: unknown } = () =>
+    movesActive,
 ) {
   let reads = 0;
   const base = TELEGRAM_TEST_ENV.PROFILE_GAMES_DB;
@@ -796,6 +800,7 @@ function withMatchControl(
               state: currentState,
               epoch: epoch(),
               freeze_generation: 0,
+              ...(query.includes("move_write_control") ? moveControl() : {}),
             } as T,
           ],
           meta: {
@@ -826,69 +831,79 @@ function withMatchControl(
   };
 }
 
-test("a move rechecks match writes after a freeze during final profile approval", async (t) => {
-  const route = routes.find(({ path }) => path === "/matches/move")!;
-  const f = fixture(route);
-  delete f.dependencies.move;
-  let state: MatchControlState = "active";
-  const control = withMatchControl(() => state);
-  const room = t.mock.fn(() => assert.fail("unexpected room access"));
-  f.dependencies.assertMutationAllowed = async () => {
-    await setImmediate();
-    state = "frozen";
-  };
-  const response = await handleRequest(
-    request(route.path, route.body),
-    {
-      ...control.env,
-      INVITE_REACTIONS: { ...control.env.INVITE_REACTIONS, getByName: room },
-    },
-    { gameplay: f.dependencies },
-    f.context,
-  );
-  assert.equal(response.status, 503);
-  assert.equal(control.reads(), 2);
-  assert.equal(room.mock.callCount(), 0);
-});
-
-for (const state of ["active", "frozen"] as const) {
-  test(`move rejection with ${state} match control does not wait for the profile read`, async (t) => {
-    const env = withProfileControl(withMatchControl(state).env, "active");
-    const profile = Promise.withResolvers<never>();
-    const statement = env.PROFILE_DB.prepare(
-      "SELECT state FROM profile_canonical_control WHERE singleton = 1",
+for (const [change, gate, override] of [
+  ["match freeze", null, false],
+  ["move freeze", movesFrozen, false],
+  ["move freeze with custom submit", movesFrozen, true],
+  ["freeze and resume", { move_state: "active", move_revision: 3 }, false],
+] as const) {
+  test(`moves reject a late ${change} before dispatch`, async (t) => {
+    const route = routes.find(({ path }) => path === "/matches/move")!;
+    const f = fixture(route);
+    if (!override) delete f.dependencies.move;
+    let changed = false;
+    const control = withMatchControl(
+      () => (changed && !gate ? "frozen" : "active"),
+      undefined,
+      () => (changed && gate ? gate : movesActive),
     );
-    const read = t.mock.method(statement, "all", () => profile.promise);
-    const input = request("/matches/move");
-    const pending = handleRequest(
-      input,
-      env,
-      {},
-      { waitUntil: () => undefined },
+    const room = t.mock.fn(() => assert.fail("unexpected room access"));
+    f.dependencies.assertMutationAllowed = async () => {
+      await setImmediate();
+      changed = true;
+    };
+    const response = await handleRequest(
+      request(route.path, route.body),
+      {
+        ...control.env,
+        INVITE_REACTIONS: { ...control.env.INVITE_REACTIONS, getByName: room },
+      },
+      { gameplay: f.dependencies },
+      f.context,
     );
-    const response = await Promise.race([pending, setImmediate()]);
-    profile.reject(new Error("profile unavailable"));
-    assert.equal(read.mock.callCount(), 1);
-    assert.ok(response, "response blocked on profile read");
-    assert.equal(response.status, state === "active" ? 401 : 503);
-    assert.equal(response.headers.has("Server-Timing"), false);
-    assert.equal(input.bodyUsed, false);
+    assert.equal(response.status, 503);
+    assert.equal(control.reads(), 2);
+    assert.equal(room.mock.callCount(), 0);
+    if (gate) {
+      assert.deepEqual(f.effects, []);
+      assert.equal(response.headers.get("Retry-After"), "60");
+      assert.deepEqual(await response.json(), {
+        ok: false,
+        error: "unavailable",
+        message: "profile-writes-disabled",
+      });
+    }
   });
 }
 
-for (const authenticated of [false, true]) {
-  test(`move profile freeze respects authentication before reading the body (authenticated=${authenticated})`, async () => {
+for (const [name, gate, authenticated] of [
+  ["unauthenticated", movesFrozen, false],
+  ["frozen", movesFrozen, true],
+  ["missing", { move_state: null, move_revision: null }, true],
+  ["unknown state", { move_state: "invalid", move_revision: 1 }, true],
+  ["invalid revision", { move_state: "active", move_revision: "1" }, true],
+  ["even revision", { move_state: "active", move_revision: 2 }, true],
+  ["negative revision", { move_state: "active", move_revision: -1 }, true],
+] as const) {
+  test(`move gate rejects ${name} before reading the body`, async () => {
+    const control = withMatchControl("active", undefined, () => gate);
     const input = request("/matches/move");
     const response = await handleRequest(
       input,
-      withProfileControl(TELEGRAM_TEST_ENV, "frozen"),
+      control.env,
       authenticated
         ? { gameplay: { verifyIdentity: async () => ({ uid }) } }
         : {},
       { waitUntil: () => assert.fail("unexpected background work") },
     );
     assert.equal(response.status, authenticated ? 503 : 401);
+    assert.equal(control.reads(), 1);
     assert.equal(input.bodyUsed, false);
+    assert.equal(response.headers.has("Server-Timing"), false);
+    assert.equal(
+      response.headers.get("Retry-After"),
+      authenticated ? "60" : null,
+    );
     assert.deepEqual(await response.json(), {
       ok: false,
       error: authenticated ? "unavailable" : "unauthenticated",
@@ -999,13 +1014,7 @@ for (const changeEpoch of [false, true]) {
               assert.match(metric, /^[a-z-]+;dur=\d+\.\d$/);
               return metric.split(";")[0];
             });
-            assert.deepEqual(phases.sort(), [
-              "match",
-              "profile",
-              "profile-recheck",
-              "submit",
-              "total",
-            ]);
+            assert.deepEqual(phases.sort(), ["match", "submit", "total"]);
           } else {
             assert.equal(timing, null);
           }

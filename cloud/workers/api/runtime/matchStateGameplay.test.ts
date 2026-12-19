@@ -8,6 +8,7 @@ import { canonicalMatchEnvironment } from "./canonicalMatchTestFixture.ts";
 import {
   runInCanonicalMatchRoom as runInDurableObject,
   canonicalMatchRpc as getMatchStateRpc,
+  setMoveWriteControl,
 } from "./canonicalMatchTestFixture.ts";
 import { unwrapMatchStateWireFixture } from "../test/matchRecordFixture.ts";
 import { commitEventCompatibilityFixture } from "../test/eventCompatibilityFixture.ts";
@@ -94,7 +95,8 @@ function runtime() {
     uid: string,
     path: string,
     body: unknown,
-    expectedStatus: 200 | 503 = 200,
+    expectedStatus: 200 | 403 | 503 = 200,
+    onAuthenticate?: () => Promise<void>,
   ) => {
     const background: Promise<unknown>[] = [];
     const response = await handleGameplayRoute(
@@ -113,7 +115,10 @@ function runtime() {
         },
       },
       {
-        verifyIdentity: async () => ({ uid }),
+        verifyIdentity: async () => {
+          await onAuthenticate?.();
+          return { uid };
+        },
       },
     );
     await Promise.all(background);
@@ -134,7 +139,19 @@ function mutation(inviteId: string) {
   };
 }
 
-async function insertProfile(loginUid: string) {
+function firstMove(inviteId: string, playerId: string) {
+  return {
+    inviteId,
+    matchId: inviteId,
+    playerId,
+    previousFlatMovesString: "",
+    flatMovesString: "l0,0;l0,1",
+    fen: "advanced-fen",
+  };
+}
+
+async function insertProfile(loginUid: string, ...aliases: string[]) {
+  const logins = [loginUid, ...aliases];
   const profile = createStoredPlayerProfile(
     `profile-${loginUid}`,
     { ...createDefaultProfileAppearance(), emoji: 1 },
@@ -153,7 +170,10 @@ async function insertProfile(loginUid: string) {
   await commitCanonicalPlan(env.PROFILE_DB, {
     expectations: [
       { kind: "profile-absent", profileId: profile.id },
-      { kind: "login-owner-absent", loginUid },
+      ...logins.map((loginUid) => ({
+        kind: "login-owner-absent" as const,
+        loginUid,
+      })),
     ],
     mutations: [
       {
@@ -164,15 +184,15 @@ async function insertProfile(loginUid: string) {
           updatedAtMs: Date.now(),
         }),
       },
-      {
-        kind: "insert-login-owner",
+      ...logins.map((loginUid) => ({
+        kind: "insert-login-owner" as const,
         value: {
           loginUid,
           profileId: profile.id,
           createdAtMs: Date.now(),
           updatedAtMs: Date.now(),
         },
-      },
+      })),
     ],
   });
 }
@@ -214,6 +234,7 @@ async function snapshot(workerEnv: Env, playerId: string, matchId: string) {
 
 beforeAll(async () => {
   await applyCanonicalTestMigrations(db, testEnv.TEST_D1_MIGRATIONS);
+  await setMoveWriteControl(db, "active");
   await applyRetiredProfileMigrations(
     env.PROFILE_DB,
     testEnv.TEST_PROFILE_D1_MIGRATIONS,
@@ -441,6 +462,67 @@ describe("gameplay with canonical Durable Object storage", () => {
     },
   );
 
+  it("accepts direct moves during a profile outage and requires live ownership for linked moves", async () => {
+    const { workerEnv, post } = runtime();
+    const { inviteId, host, guest } = await series(post);
+    const alias = `linked-${inviteId}`;
+    await insertProfile(host, alias);
+    const move = firstMove(inviteId, host);
+    const next = {
+      ...move,
+      previousFlatMovesString: move.flatMovesString,
+      flatMovesString: `${move.flatMovesString}-l0,1;l0,2`,
+      fen: "second",
+    };
+    const unavailable = vi.fn(() => {
+      throw new Error("profile-unavailable");
+    });
+    workerEnv.PROFILE_DB = new Proxy(env.PROFILE_DB, { get: unavailable });
+    expect(await post(host, "/matches/move", move)).toMatchObject({
+      outcome: "applied",
+    });
+    expect(unavailable).not.toHaveBeenCalled();
+    expect(await post(alias, "/matches/move", next, 503)).toMatchObject({
+      message: "profile-ownership-unavailable",
+    });
+    workerEnv.PROFILE_DB = env.PROFILE_DB;
+    await post(guest, "/matches/move", next, 403);
+    expect(await snapshot(workerEnv, host, inviteId)).toMatchObject({
+      fen: move.fen,
+    });
+    expect(await post(alias, "/matches/move", next)).toMatchObject({
+      outcome: "applied",
+      actorUid: host,
+    });
+    expect(await snapshot(workerEnv, host, inviteId)).toMatchObject({
+      fen: next.fen,
+    });
+  });
+
+  it("does not change the room when moves freeze before or during authentication", async () => {
+    const { workerEnv, post } = runtime();
+    const { inviteId, host } = await series(post);
+    const before = await snapshot(workerEnv, host, inviteId);
+    const move = firstMove(inviteId, host);
+    try {
+      const freeze = () => setMoveWriteControl(db, "frozen");
+      expect(
+        await post(host, "/matches/move", move, 503, freeze),
+      ).toMatchObject({ message: "profile-writes-disabled" });
+      expect(await post(host, "/matches/move", {}, 503)).toMatchObject({
+        message: "profile-writes-disabled",
+      });
+      await setMoveWriteControl(db, "active");
+      await post(host, "/matches/move", move, 503, async () => {
+        await freeze();
+        await setMoveWriteControl(db, "active");
+      });
+      expect(await snapshot(workerEnv, host, inviteId)).toEqual(before);
+    } finally {
+      await setMoveWriteControl(db, "active");
+    }
+  });
+
   it("runs manual create, join, move, surrender and rematch through default HTTP repositories", async () => {
     const { workerEnv, post, network, credentialReads } = runtime();
     const { inviteId, host, guest } = await series(post);
@@ -470,14 +552,7 @@ describe("gameplay with canonical Durable Object storage", () => {
       epoch: 2,
       kind: "durable",
     });
-    const move = {
-      inviteId,
-      matchId: inviteId,
-      playerId: host,
-      previousFlatMovesString: "",
-      flatMovesString: "l0,0;l0,1",
-      fen: "advanced-fen",
-    };
+    const move = firstMove(inviteId, host);
     expect(await post(host, "/matches/move", move)).toMatchObject({
       outcome: "applied",
     });

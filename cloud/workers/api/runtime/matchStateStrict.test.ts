@@ -1,5 +1,8 @@
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
-import { canonicalMatchEnvironment } from "./canonicalMatchTestFixture.ts";
+import {
+  canonicalMatchEnvironment,
+  setMoveWriteControl,
+} from "./canonicalMatchTestFixture.ts";
 import { activateCanonicalApplicationFixture } from "./applicationRoomFixture.ts";
 import { canonicalMatchRpc as getMatchStateRpc } from "./canonicalMatchTestFixture.ts";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
@@ -25,6 +28,7 @@ const testEnv = env as Env & { TEST_D1_MIGRATIONS: D1Migration[] };
 beforeAll(async () => {
   await applyCanonicalTestMigrations(db, testEnv.TEST_D1_MIGRATIONS);
   await activateCanonicalApplicationFixture();
+  await setMoveWriteControl(db, "active");
   await db
     .prepare(
       `UPDATE match_state_control SET backend = 'durable', state = 'active', epoch = 2,

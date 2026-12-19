@@ -1,3 +1,4 @@
+import { ProfileWritesDisabledFailure } from "./authErrors.ts";
 import {
   MatchStateD1Failure,
   readMatchStateControl,
@@ -16,20 +17,26 @@ export function assertDurableMatchState(
   }
 }
 
-async function requireDurableMatchState(
-  db: D1Database,
-  expectedEpoch?: number,
-): Promise<MatchStateControl> {
-  const control = await readMatchStateControl(db);
-  assertDurableMatchState(control, expectedEpoch);
-  return control;
+export function assertMoveWritesAllowed(
+  control: MatchStateControl | undefined,
+  expectedRevision?: number,
+): void {
+  if (
+    control?.moveRevision === undefined ||
+    (expectedRevision !== undefined &&
+      control.moveRevision !== expectedRevision)
+  ) {
+    throw new ProfileWritesDisabledFailure();
+  }
 }
 
 export async function requireActiveDurableMatchState(
   db: D1Database,
   expectedEpoch?: number,
+  forMove = false,
 ): Promise<MatchStateControl> {
-  const control = await requireDurableMatchState(db, expectedEpoch);
+  const control = await readMatchStateControl(db, forMove);
+  assertDurableMatchState(control, expectedEpoch);
   if (control.state !== "active") {
     throw new MatchStateD1Failure("writes-disabled");
   }

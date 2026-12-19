@@ -88,6 +88,8 @@ Event rating and persisted-outbox recovery emit `event_progress_recovery_record_
 
 ## Canonical profile maintenance
 
+Use the [coordinated profile and move controls](../scripts/deploy-cloudflare.md#canonical-profile-d1-maintenance) for freezes and resumes. Move submissions check the game database twice and reject changes to the move revision. A login acting for another login still requires live profile ownership verification.
+
 ```sh
 npm run manage:profile-canonical -- --status
 npm run manage:profile-canonical -- --audit

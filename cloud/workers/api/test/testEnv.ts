@@ -154,6 +154,9 @@ function matchStateStatement(query: string): D1PreparedStatement {
     state: "active",
     epoch: 2,
     freeze_generation: 0,
+    ...(query.includes("move_write_control")
+      ? { move_state: "active", move_revision: 1 }
+      : {}),
     candidate_version_id: null,
     import_id: null,
     source_digest: null,
