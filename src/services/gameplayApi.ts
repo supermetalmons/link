@@ -206,6 +206,8 @@ async function gameplayMutation<T>(
 ): Promise<T> {
   return authenticatedJsonRequest({
     url: `${GAMEPLAY_API_ROOT}${path}`,
+    // Chromium can reuse the move preflight while the API keeps responses no-store.
+    cache: path === MATCH_MOVE_PATH ? "default" : "no-store",
     createRequestInit: () => ({
       method: "POST",
       headers: {

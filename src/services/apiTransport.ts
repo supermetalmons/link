@@ -27,6 +27,7 @@ export type ApiErrorPolicy = {
 
 type AuthenticatedJsonRequest<T> = {
   url: string;
+  cache?: "default" | "no-store";
   createRequestInit: () => Omit<RequestInit, "cache" | "signal">;
   tokenProvider: AuthTokenProvider;
   validate: (value: unknown) => value is T;
@@ -234,6 +235,7 @@ export async function readSnapshotJson<T>({
 
 export async function authenticatedJsonRequest<T>({
   url,
+  cache = "no-store",
   createRequestInit,
   tokenProvider,
   validate,
@@ -290,7 +292,7 @@ export async function authenticatedJsonRequest<T>({
           {
             ...init,
             headers,
-            cache: "no-store",
+            cache,
             signal: controller.signal,
           },
           fetcher,

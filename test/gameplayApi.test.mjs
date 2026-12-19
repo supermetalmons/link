@@ -1850,7 +1850,7 @@ test("submits authenticated move fields and accepts applied and replay acknowled
     assert.equal(required(init).method, "POST");
     const headers = new Headers(required(init).headers);
     assert.equal(headers.get("Authorization"), "Bearer session-token");
-    assert.equal(required(init).cache, "no-store");
+    assert.equal(required(init).cache, "default");
     assert.deepEqual(
       JSON.parse(String(required(init).body)),
       submitMoveRequest,
@@ -1896,6 +1896,7 @@ test("move authentication refresh retains a snapshot of the original append", as
   /** @type {(boolean)[]} */
   const refreshes = [];
   globalThis.fetch = async (_input, init) => {
+    assert.equal(required(init).cache, "default");
     calls.push(JSON.parse(String(required(init).body)));
     body.fen = "mutated";
     body.playerId = "changed";
