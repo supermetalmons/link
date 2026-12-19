@@ -26,6 +26,7 @@ const {
   isReadNavigationGamesResponse,
 }: typeof import("@mons/shared/navigation") = require("@mons/shared/navigation");
 const {
+  LEADERBOARD_READ_TYPES,
   isLeaderboardReadResponse,
   isProfileLookupResponse,
 }: typeof import("@mons/shared/profiles") = require("@mons/shared/profiles");
@@ -1258,15 +1259,7 @@ async function smokeAuthenticatedAuthState(
       }
     }
     let lookupProfileId = "";
-    for (const type of [
-      "rating",
-      "mp",
-      "dust",
-      "slime",
-      "gum",
-      "metal",
-      "ice",
-    ] as const) {
+    for (const type of LEADERBOARD_READ_TYPES) {
       const leaderboard = await request(
         `${baseUrl}/leaderboards/read`,
         {

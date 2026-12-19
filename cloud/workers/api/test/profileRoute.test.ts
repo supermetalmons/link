@@ -294,7 +294,7 @@ test("authenticates before parsing and strictly validates request bodies", async
     );
     assert.equal(response.status, 400);
   }
-  for (const body of [{}, { type: "total" }, { type: "rating", extra: true }]) {
+  for (const body of [{}, { type: "other" }, { type: "rating", extra: true }]) {
     const response = await handleProfileRoute(
       request("/leaderboards/read", body),
       TELEGRAM_TEST_ENV,
@@ -483,20 +483,23 @@ test("returns exact lookup and leaderboard responses", async () => {
   );
   assert.deepEqual(await responseJson(byId), { ok: true, profile: null });
 
-  const leaderboard = await handleProfileRoute(
-    request("/leaderboards/read", { type: "metal" }),
-    TELEGRAM_TEST_ENV,
-    ctx,
-    dependencies,
-  );
-  assert.deepEqual(await responseJson(leaderboard), {
-    ok: true,
-    profiles: [profile],
-  });
+  for (const type of ["metal", "total"]) {
+    const leaderboard = await handleProfileRoute(
+      request("/leaderboards/read", { type }),
+      TELEGRAM_TEST_ENV,
+      ctx,
+      dependencies,
+    );
+    assert.deepEqual(await responseJson(leaderboard), {
+      ok: true,
+      profiles: [profile],
+    });
+  }
   assert.deepEqual(calls, [
     ["login", "login-1"],
     ["profile", "profile-2"],
     ["leaderboard", "metal"],
+    ["leaderboard", "total"],
   ]);
 });
 

@@ -2,7 +2,11 @@ import {
   createBrowserViteServer,
   startSharedBrowser,
 } from "./browserViteServer.mjs";
-import { canonicalAppearance, required } from "./fixtures/canonicalData.mjs";
+import {
+  canonicalAppearance,
+  canonicalProfile,
+  required,
+} from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { before, test } from "node:test";
@@ -41,7 +45,10 @@ before(async () => {
 /** @param {(page: import("playwright").Page) => Promise<void>} run */
 async function fixture(run) {
   const { browser, origin } = session;
-  const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const page = await browser.newPage({
+    viewport: { width: 900, height: 700 },
+    hasTouch: true,
+  });
   try {
     /** @type {string[]} */
     const errors = [];
@@ -354,35 +361,6 @@ mounted(
 );
 
 mounted(
-  "material caches warm from server rows without the own fallback or overwriting existing selections",
-  async (page) => {
-    await call(page, "writeStorage", {
-      profileId: "own",
-      playerMiningMaterials: { dust: 100, slime: 100 },
-    });
-    await call(page, "seedCache", "ice", [profile("cached-ice")]);
-    await call(page, "render", { show: true, leaderboardType: "dust" });
-    await call(page, "completeRaw", await latestRequest(page), [
-      rawProfile("dust-first", {
-        mining: { materials: { dust: 9, slime: 1 } },
-      }),
-      rawProfile("slime-first", {
-        mining: { materials: { dust: 2, slime: 20 } },
-      }),
-    ]);
-    const result = await snapshot(page);
-    assert.deepEqual(ids(result.data), ["dust-first", "slime-first", "own"]);
-    assert.deepEqual(ids(result.cache.dust), ids(result.data));
-    assert.deepEqual(ids(result.cache.slime), ["slime-first", "dust-first"]);
-    assert.deepEqual(ids(result.cache.total), ["slime-first", "dust-first"]);
-    assert.deepEqual(ids(result.cache.ice), ["cached-ice"]);
-    assert.deepEqual(ids(result.cache.metal), ["dust-first", "slime-first"]);
-    assert.equal(result.cache.rating, undefined);
-    assert.equal(result.cache.mp, undefined);
-  },
-);
-
-mounted(
   "failures preserve rows or null and resetting the cache retains its existing nonreactive behavior",
   async (page) => {
     /** @type {string[]} */
@@ -417,6 +395,143 @@ mounted(
       required(required((await snapshot(page)).cache.mp)[0]).ensName,
       "active.eth",
     );
+  },
+);
+
+mounted(
+  "a cold failure supports touch retry and a failed refresh keeps the verified rows",
+  async (page) => {
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    const failure = page.getByRole("status");
+    const loading = page.getByText("UPDATING...", { exact: true });
+    await call(page, "render", { mode: "view", show: true });
+    await call(page, "render", { leaderboardType: "dust" });
+    await call(page, "reject", 0);
+    assert.ok(await loading.isVisible());
+    assert.equal(await retry.count(), 0);
+
+    await call(page, "reject", 1);
+    assert.equal(await loading.count(), 0);
+    assert.equal(await page.locator("table").count(), 0);
+    assert.equal(await failure.textContent(), "Couldn’t load leaderboard.");
+    await page.evaluate(() =>
+      document.addEventListener(
+        "touchstart",
+        (event) => event.preventDefault(),
+        {
+          passive: false,
+          once: true,
+        },
+      ),
+    );
+    await retry.tap();
+    await loading.waitFor();
+    assert.equal(await failure.count(), 0);
+    assert.equal(await retry.count(), 0);
+    assert.deepEqual((await snapshot(page)).requests, [
+      "rating",
+      "dust",
+      "dust",
+    ]);
+    await call(page, "complete", 2, [
+      canonicalProfile({ username: "Dust Leader" }),
+    ]);
+    assert.ok(await page.getByText("Dust Leader").isVisible());
+    assert.equal(await loading.count(), 0);
+
+    await refresh(page);
+    await call(page, "reject", 3);
+    assert.ok(await page.getByText("Dust Leader").isVisible());
+    assert.equal(await failure.count(), 0);
+    assert.equal(await retry.count(), 0);
+  },
+);
+
+mounted(
+  "Total and Dust refresh on every selection and keep their own verified balances",
+  async (page) => {
+    const player = canonicalProfile({ username: "Player" });
+    player.mining.materials.dust = 100;
+    player.mining.materials.ice = 5;
+    const cells = page.locator("tbody td");
+    await call(page, "render", {
+      mode: "view",
+      show: true,
+      leaderboardType: "total",
+    });
+    await call(page, "complete", 0, [player]);
+    assert.equal(await cells.last().textContent(), "105");
+    assert.deepEqual(Object.keys((await snapshot(page)).cache), ["total"]);
+
+    await call(page, "render", { leaderboardType: "dust" });
+    assert.ok(await page.getByText("UPDATING...").isVisible());
+    assert.equal(await cells.count(), 0);
+    player.mining.materials.dust = 120;
+    await call(page, "complete", 1, [player]);
+    assert.equal(await cells.last().textContent(), "120");
+    await call(page, "render", { leaderboardType: "total" });
+    assert.equal(await cells.first().textContent(), "1");
+    assert.equal(await cells.last().textContent(), "105");
+    await call(page, "complete", 2, [player]);
+    assert.equal(await cells.last().textContent(), "125");
+    await call(page, "render", { leaderboardType: "dust" });
+    assert.equal(await cells.last().textContent(), "120");
+    assert.deepEqual((await snapshot(page)).requests, [
+      "total",
+      "dust",
+      "total",
+      "dust",
+    ]);
+  },
+);
+
+mounted(
+  "Ice shares its pending request across a switch to Total and retries after failure",
+  async (page) => {
+    const loading = page.getByText("UPDATING...", { exact: true });
+    const retry = page.getByRole("button", { name: "Retry" });
+    await call(page, "render", {
+      mode: "view",
+      show: true,
+      leaderboardType: "ice",
+    });
+    await call(page, "render", { leaderboardType: "total" });
+    await call(page, "render", { leaderboardType: "ice" });
+    assert.deepEqual((await snapshot(page)).requests, ["ice", "total"]);
+    assert.ok(await loading.isVisible());
+    await call(page, "reject", 0);
+    assert.ok(await retry.isVisible());
+    await retry.click();
+    await loading.waitFor();
+    await call(page, "render", { leaderboardType: "total" });
+    await call(page, "render", { leaderboardType: "ice" });
+    assert.deepEqual((await snapshot(page)).requests, ["ice", "total", "ice"]);
+    await call(page, "complete", 2, [
+      canonicalProfile({ username: "Ice Leader" }),
+    ]);
+    await call(page, "complete", 1, []);
+    assert.ok(await page.getByText("Ice Leader").isVisible());
+    assert.equal(await page.locator("tbody td:first-child").textContent(), "1");
+    assert.equal(await retry.count(), 0);
+    assert.deepEqual(Object.keys((await snapshot(page)).cache), ["ice"]);
+  },
+);
+
+mounted(
+  "empty and short leaderboards mark local fallback rows unranked and preserve server ranks",
+  async (page) => {
+    await call(page, "writeStorage", { profileId: "own" });
+    await call(page, "render", { mode: "view", show: true });
+    const rank = page.locator('tr[data-current="true"] td:first-child');
+    const leader = canonicalProfile({ id: "first" });
+    await call(page, "complete", 0, []);
+    assert.equal(await rank.textContent(), "∅");
+    await refresh(page);
+    await call(page, "complete", 1, [leader]);
+    assert.equal(await rank.textContent(), "∅");
+    await refresh(page);
+    await call(page, "complete", 2, [leader, canonicalProfile({ id: "own" })]);
+    assert.equal(await rank.textContent(), "2");
   },
 );
 

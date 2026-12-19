@@ -1,4 +1,5 @@
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
+import { MATERIAL_KEYS } from "@mons/shared/mining";
 import {
   createEmptyRatingPayload,
   parseStoredPlayerProfile,
@@ -18,6 +19,7 @@ import type { D1Migration } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   getProfileFallbackEmojiId,
+  LEADERBOARD_READ_TYPES,
   type CompletePlayerProfile,
 } from "@mons/shared/profiles";
 import {
@@ -1386,15 +1388,7 @@ describe("canonical profile D1 store", () => {
         "public-lightweight-login",
       ),
     ).resolves.toMatchObject({ profileId: value.profile.id });
-    for (const type of [
-      "rating",
-      "mp",
-      "dust",
-      "slime",
-      "gum",
-      "metal",
-      "ice",
-    ] as const) {
+    for (const type of LEADERBOARD_READ_TYPES) {
       await expect(
         readCanonicalLeaderboard(testEnv.PROFILE_DB, type),
       ).resolves.toMatchObject([{ id: value.profile.id }]);
@@ -4317,20 +4311,74 @@ describe("canonical profile D1 store", () => {
     ).toBe("active");
   });
 
+  it("ranks Total globally in one indexed read and preserves material tie order at the cutoff", async () => {
+    const db = testEnv.PROFILE_DB;
+    const insert = (value: CanonicalProfileValue) => {
+      const row = profileWriteRow(value);
+      const keys = Object.keys(row);
+      return db
+        .prepare(
+          `INSERT INTO profile_records_canonical (${keys.join(", ")})
+         VALUES (${keys.map(() => "?").join(", ")})`,
+        )
+        .bind(...Object.values(row));
+    };
+    const specialists = Array.from({ length: 99 }, (_, index) =>
+      String(index).padStart(2, "0"),
+    );
+    await db.batch(
+      specialists.map((id) =>
+        insert(
+          profileValue(`a-${id}`, {
+            sortValues: { dust: 18, slime: 15, gum: 0, metal: 0, ice: 0 },
+          }),
+        ),
+      ),
+    );
+    await db.batch(
+      specialists.map((id) =>
+        insert(
+          profileValue(`z-${id}`, {
+            sortValues: { dust: 0, slime: 0, gum: 11, metal: 11, ice: 11 },
+          }),
+        ),
+      ),
+    );
+    await insert(
+      profileValue("balanced", {
+        sortValues: { dust: 10, slime: 10, gum: 10, metal: 10, ice: 10 },
+      }),
+    ).run();
+    for (const key of MATERIAL_KEYS) {
+      const rows = await readCanonicalLeaderboard(db, key);
+      expect(rows.some(({ id }) => id === "balanced")).toBe(false);
+    }
+    const observed = observeAggregateDatabase({ mapAll: (rows) => rows });
+    const rows = await readCanonicalLeaderboard(observed.database, "total");
+    expect(rows.map(({ id }) => id)).toEqual([
+      "balanced",
+      ...specialists
+        .toReversed()
+        .slice(0, 98)
+        .map((id) => `a-${id}`),
+    ]);
+    expect(observed.allQueries).toHaveLength(1);
+    const plan = await db
+      .prepare(`EXPLAIN QUERY PLAN ${observed.allQueries[0]}`)
+      .bind(...observed.allBindings[0]!)
+      .all<{ detail: string }>();
+    const details = plan.results.map(({ detail }) => detail).join("\n");
+    for (const key of [...MATERIAL_KEYS, "material_total"]) {
+      expect(details).toContain(`idx_profile_records_${key}_canonical`);
+    }
+    expect(details).not.toMatch(/\bSCAN profile_records_canonical\b/);
+  });
+
   it("preserves present nulls, excludes missing sorts, and strips tutorials", async () => {
     const allKeys = [
       "rating",
       "mp",
       "nonce",
-      "dust",
-      "slime",
-      "gum",
-      "metal",
-      "ice",
-    ] as const;
-    const leaderboardTypes = [
-      "rating",
-      "mp",
       "dust",
       "slime",
       "gum",
@@ -4421,7 +4469,7 @@ describe("canonical profile D1 store", () => {
       (await readCanonicalProfile(testEnv.PROFILE_DB, "canonical-sort-number"))
         ?.gameplayEmoji,
     ).toBe(2);
-    for (const type of leaderboardTypes) {
+    for (const type of LEADERBOARD_READ_TYPES) {
       const leaderboard = await readCanonicalLeaderboard(
         testEnv.PROFILE_DB,
         type,

@@ -1,4 +1,3 @@
-import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -23,11 +22,8 @@ const {
   showShinyCard,
   updateShinyCardDisplayName,
 } = await import("../src/ui/shinyCardUiPort.ts");
-const {
-  createLeaderboardEntry,
-  getLeaderboardDisplayName,
-  populateMaterialLeaderboardCaches,
-} = await import("../src/ui/leaderboardModels.ts");
+const { createLeaderboardEntry, getLeaderboardDisplayName } =
+  await import("../src/ui/leaderboardModels.ts");
 
 const readSource = (/** @type {string | URL} */ relativePath) =>
   readFileSync(new URL(relativePath, import.meta.url), "utf8");
@@ -244,62 +240,6 @@ test("leaderboard models preserve defaults and display-name priority", () => {
       ensName: "mons.eth",
     }),
     "mons.eth",
-  );
-});
-
-test("material leaderboard warming deduplicates and caps missing rankings while preserving existing caches", () => {
-  /** @type {ReturnType<typeof createLeaderboardEntry>[]} */
-  const entries = Array.from({ length: 105 }, (_, index) =>
-    Reflect.apply(createLeaderboardEntry, undefined, [
-      {
-        id: `profile-${index}`,
-        emoji: 7,
-        mining: { materials: { slime: index } },
-      },
-    ]),
-  );
-  entries.push(
-    Reflect.apply(createLeaderboardEntry, undefined, [
-      {
-        id: "profile-0",
-        emoji: 7,
-        mining: { materials: { slime: 200 } },
-      },
-    ]),
-  );
-  /** @type {ReturnType<typeof createLeaderboardEntry>[]} */
-  const existing = [
-    Reflect.apply(createLeaderboardEntry, undefined, [
-      { id: "existing", emoji: 7 },
-    ]),
-  ];
-  /** @type {Parameters<typeof populateMaterialLeaderboardCaches>[0]} */
-  const cache = new Map([
-    ["dust", existing],
-    ["rating", existing],
-  ]);
-  const originalOrder = entries.map((entry) => entry.id);
-
-  populateMaterialLeaderboardCaches(cache, entries);
-
-  const expected = [
-    "profile-0",
-    ...Array.from({ length: 98 }, (_, index) => `profile-${104 - index}`),
-  ];
-  assert.deepEqual(
-    required(cache.get("slime")).map((entry) => entry.id),
-    expected,
-  );
-  assert.deepEqual(
-    required(cache.get("total")).map((entry) => entry.id),
-    expected,
-  );
-  assert.equal(required(required(cache.get("slime"))[0]).materials.slime, 200);
-  assert.strictEqual(cache.get("dust"), existing);
-  assert.strictEqual(cache.get("rating"), existing);
-  assert.deepEqual(
-    entries.map((entry) => entry.id),
-    originalOrder,
   );
 });
 

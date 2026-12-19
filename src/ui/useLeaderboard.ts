@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { createEmptyMaterials } from "@mons/shared/mining";
 import {
-  type PlayerProfile,
-  type MiningMaterialName,
-  MINING_MATERIAL_NAMES,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import { createEmptyMaterials } from "@mons/shared/mining";
+import type {
+  PlayerProfile,
+  MiningMaterialName,
 } from "../connection/connectionModels";
 import { flushDeferredProfilePresentation } from "../connection/deferredProfilePresentation";
 import { resolveENS } from "../utils/ensResolver";
@@ -16,7 +22,6 @@ import {
 } from "./leaderboardCache";
 import {
   createLeaderboardEntry,
-  populateMaterialLeaderboardCaches,
   profilesToLeaderboardEntries,
 } from "./leaderboardModels";
 import { getLeaderboardProfiles } from "./profileSurfaceDataPort";
@@ -33,6 +38,8 @@ export const useLeaderboard = ({
   const [data, setData] = useState<LeaderboardEntry[] | null>(
     () => leaderboardCache.get(leaderboardType) ?? null,
   );
+  const [failedType, setFailedType] = useState<LeaderboardType | null>(null);
+  const [attempt, retry] = useReducer((value: number) => value + 1, 0);
   const currentFetchRef = useRef<number>(0);
   const currentProfileId = storage.getProfileId("");
   const currentLoginId = storage.getLoginId("");
@@ -86,14 +93,15 @@ export const useLeaderboard = ({
         : { isTutorialCompleted: profile.isTutorialCompleted }),
       mining: profile?.mining ?? storedMining,
     };
-    return createLeaderboardEntry(mergedProfile);
+    return { ...createLeaderboardEntry(mergedProfile), isLocalFallback: true };
   }, [currentProfileId, currentLoginId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setData(leaderboardCache.get(leaderboardType) ?? null);
   }, [leaderboardType]);
 
   useEffect(() => {
+    setFailedType(null);
     if (!show) {
       currentFetchRef.current += 1;
       return;
@@ -107,26 +115,14 @@ export const useLeaderboard = ({
 
         const leaderboardData = profilesToLeaderboardEntries(profiles);
         const currentEntry = getCurrentPlayerEntry();
-        const mergedLeaderboardData =
+        const displayLeaderboardData =
           currentEntry &&
           !leaderboardData.some((entry) => entry.id === currentEntry.id)
             ? [...leaderboardData, currentEntry]
             : leaderboardData;
-        const displayLeaderboardData = mergedLeaderboardData;
         leaderboardCache.set(leaderboardType, displayLeaderboardData);
         setData(displayLeaderboardData);
 
-        if (
-          leaderboardType === "total" ||
-          MINING_MATERIAL_NAMES.includes(leaderboardType as MiningMaterialName)
-        ) {
-          populateMaterialLeaderboardCaches(
-            leaderboardCache,
-            profilesToLeaderboardEntries(profiles),
-          );
-        }
-
-        const activeLeaderboardType = leaderboardType;
         displayLeaderboardData.forEach((entry, index) => {
           if (entry.eth && !entry.username) {
             void resolveENS(entry.eth).then((ensName) => {
@@ -143,7 +139,7 @@ export const useLeaderboard = ({
                 }
                 const newData = [...prevData];
                 newData[index] = { ...newData[index]!, ensName };
-                leaderboardCache.set(activeLeaderboardType, newData);
+                leaderboardCache.set(leaderboardType, newData);
                 return newData;
               });
             });
@@ -151,12 +147,19 @@ export const useLeaderboard = ({
         });
       })
       .catch((error) => {
+        if (fetchId !== currentFetchRef.current) return;
+        setFailedType(leaderboardType);
         console.error("Failed to fetch leaderboard data:", error);
       });
     return () => {
       currentFetchRef.current += 1;
     };
-  }, [show, leaderboardType, getCurrentPlayerEntry]);
+  }, [show, leaderboardType, getCurrentPlayerEntry, attempt]);
 
-  return { data, currentProfileId, currentLoginId };
+  return {
+    data,
+    currentProfileId,
+    currentLoginId,
+    retry: show && !data && failedType === leaderboardType ? retry : null,
+  };
 };

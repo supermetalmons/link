@@ -366,6 +366,22 @@ const LoadingText = styled.div`
   }
 `;
 
+const RetryButton = styled.button`
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--color-blue-0066cc);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+
+  @media (prefers-color-scheme: dark) {
+    color: var(--color-blue-66b3ff);
+  }
+`;
+
 const RatingCell = styled.td<{ $win: boolean }>`
   color: ${(props) =>
     props.$win
@@ -510,7 +526,7 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
   show,
   leaderboardType,
 }) => {
-  const { data, currentProfileId, currentLoginId } = useLeaderboard({
+  const { data, currentProfileId, currentLoginId, retry } = useLeaderboard({
     show,
     leaderboardType,
   });
@@ -647,13 +663,13 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
     return false;
   };
 
-  const currentPlayerData = data?.find((row) => isCurrentProfile(row));
-  const currentPlayerIndex =
-    data?.findIndex((row) => isCurrentProfile(row)) ?? -1;
-  const currentPlayerRankLabel =
-    currentPlayerIndex >= LEADERBOARD_ENTRY_LIMIT
+  const currentPlayerIndex = data?.findIndex(isCurrentProfile) ?? -1;
+  const currentPlayerData = data?.[currentPlayerIndex];
+  const rankLabel = (index: number) => {
+    return data?.[index]?.isLocalFallback || index >= LEADERBOARD_ENTRY_LIMIT
       ? "∅"
-      : currentPlayerIndex + 1;
+      : index + 1;
+  };
 
   const getFloatingValue = (row: LeaderboardEntry) => {
     if (leaderboardType === "rating") {
@@ -704,11 +720,6 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
                 const emojiKey = `${row.id}-${row.emoji}`;
                 const isEmojiLoaded = loadedEmojis.has(emojiKey);
                 const isCurrentPlayer = isCurrentProfile(row);
-                const rankLabel =
-                  isCurrentPlayer &&
-                  currentPlayerIndex >= LEADERBOARD_ENTRY_LIMIT
-                    ? "∅"
-                    : index + 1;
 
                 return (
                   <tr
@@ -717,7 +728,7 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
                     data-current={isCurrentPlayer ? "true" : "false"}
                     onClick={() => handleRowClick(row)}
                   >
-                    <td>{rankLabel}</td>
+                    <td>{rankLabel(index)}</td>
                     <td>
                       {!isEmojiLoaded && <EmojiPlaceholder />}
                       <EmojiImage
@@ -745,6 +756,17 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
             </tbody>
           </LeaderboardTable>
         </TableWrapper>
+      ) : retry ? (
+        <LoadingText>
+          <span role="status">Couldn’t load leaderboard.</span>
+          <RetryButton
+            type="button"
+            onTouchStart={(event) => event.stopPropagation()}
+            onClick={retry}
+          >
+            Retry
+          </RetryButton>
+        </LoadingText>
       ) : (
         <LoadingText>UPDATING...</LoadingText>
       )}
@@ -765,7 +787,9 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
               onClick={scrollToCurrentRow}
             >
               <FloatingRowInner>
-                <FloatingRowRank>{currentPlayerRankLabel}</FloatingRowRank>
+                <FloatingRowRank>
+                  {rankLabel(currentPlayerIndex)}
+                </FloatingRowRank>
                 <FloatingRowEmoji>
                   <EmojiImage>
                     <AvatarImage

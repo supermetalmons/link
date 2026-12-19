@@ -32,7 +32,8 @@ export type ResolveProfileIdRequest = { profileId: string };
 
 export type ResolveProfileIdResponse = { ok: true; profileId: string | null };
 
-export type LeaderboardReadType = "rating" | "mp" | MiningMaterialName;
+export type LeaderboardReadType =
+  "rating" | "mp" | MiningMaterialName | "total";
 
 export interface PlayerProfile extends ProfileAppearance {
   id: string;
@@ -139,6 +140,7 @@ const LEADERBOARD_READ_TYPES: readonly LeaderboardReadType[] = Object.freeze([
   "rating",
   "mp",
   ...MATERIAL_KEYS,
+  "total",
 ]);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

@@ -1,10 +1,7 @@
 import { createEmptyMaterials } from "@mons/shared/mining";
 import { cropAddress } from "@mons/shared/profiles";
-import {
-  MINING_MATERIAL_NAMES,
-  type PlayerProfile,
-} from "../connection/connectionModels";
-import type { LeaderboardEntry, LeaderboardType } from "./leaderboardCache";
+import type { PlayerProfile } from "../connection/connectionModels";
+import type { LeaderboardEntry } from "./leaderboardCache";
 
 export const LEADERBOARD_ENTRY_LIMIT = 99;
 
@@ -41,38 +38,3 @@ export const profilesToLeaderboardEntries = (
 
 export const getLeaderboardMaterialTotal = (entry: LeaderboardEntry): number =>
   Object.values(entry.materials).reduce((sum, value) => sum + value, 0);
-
-export const populateMaterialLeaderboardCaches = (
-  cache: Map<LeaderboardType, LeaderboardEntry[]>,
-  entries: LeaderboardEntry[],
-): void => {
-  const entryMap = new Map<string, LeaderboardEntry>();
-  entries.forEach((entry) => entryMap.set(entry.id, entry));
-
-  MINING_MATERIAL_NAMES.forEach((material) => {
-    if (cache.has(material)) {
-      return;
-    }
-    cache.set(
-      material,
-      [...entryMap.values()]
-        .sort(
-          (left, right) => right.materials[material] - left.materials[material],
-        )
-        .slice(0, LEADERBOARD_ENTRY_LIMIT),
-    );
-  });
-
-  if (!cache.has("total")) {
-    cache.set(
-      "total",
-      [...entryMap.values()]
-        .sort(
-          (left, right) =>
-            getLeaderboardMaterialTotal(right) -
-            getLeaderboardMaterialTotal(left),
-        )
-        .slice(0, LEADERBOARD_ENTRY_LIMIT),
-    );
-  }
-};

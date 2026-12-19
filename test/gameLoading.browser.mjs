@@ -1090,6 +1090,81 @@ for (const destination of ["invite", "home", "event"]) {
 }
 
 test(
+  "production preloads session and route modules without running them before release",
+  { skip: benchmark || !process.env.MONS_LOADING_BUILD, timeout: 60_000 },
+  async () => {
+    const release = deferred();
+    const checking = deferred();
+    await fixture(
+      async ({ page, requests, resources }) => {
+        try {
+          await withinDeadline(checking.promise);
+          const links = await page
+            .locator('link[rel="modulepreload"]')
+            .evaluateAll((nodes) =>
+              nodes.map((link) => link.getAttribute("href")),
+            );
+          assert.equal(new Set(links).size, links.length);
+          for (const name of [
+            "pendingLogoutWipeBootstrap",
+            "logoutOrchestrator",
+            "sessionAuth",
+            "routeState",
+            "initialEventBootstrap",
+            "initialGameBootstrap",
+            "initialIdentityBootstrap",
+          ]) {
+            assert.ok(
+              links.some((href) => href?.startsWith(`/assets/${name}-`)),
+              name,
+            );
+          }
+          await page.waitForFunction(() =>
+            Array.from(
+              document.querySelectorAll('link[rel="modulepreload"]'),
+            ).every(
+              (link) =>
+                link instanceof HTMLLinkElement &&
+                performance.getEntriesByName(link.href).length,
+            ),
+          );
+          assert.deepEqual(requests, []);
+          assert.ok(
+            !resources.some((path) =>
+              /^\/assets\/(src-|gameController-|gameAssets)/.test(path),
+            ),
+          );
+          assert.equal(
+            await page.evaluate(() => localStorage.getItem("username")),
+            "retired",
+          );
+        } finally {
+          release.resolve();
+        }
+        await assertBoardAcceptsInput(page);
+        assertBundledBootstrap(requests);
+        assert.equal(
+          await page.evaluate(() => localStorage.getItem("username")),
+          null,
+        );
+      },
+      {
+        beforeNavigate: async (page) => {
+          await page.addInitScript(() =>
+            localStorage.setItem("username", "retired"),
+          );
+          await page.route("https://api.mons.link/release", async (route) => {
+            checking.resolve();
+            await release.promise;
+            await route.fallback();
+          });
+        },
+      },
+    );
+  },
+);
+
+test(
   "game bootstrap starts before board assets and is adopted once",
   { skip: benchmark, timeout: 60_000 },
   async () => {

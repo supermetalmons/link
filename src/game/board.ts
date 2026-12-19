@@ -239,7 +239,7 @@ const wavesIntervalIds = new Set<number>();
 const smoothWaveAnimations = new Set<SmoothWaveAnimationData>();
 let smoothWaveTickerRafId: number | null = null;
 let smoothWaveTickerTimeoutId: number | null = null;
-const sparkleIntervalIds = new Set<number>();
+const sparkleIntervals = new Map<SVGElement, number>();
 let boardRuntimeToken = 0;
 
 const isBoardRuntimeTokenActive = (runtimeToken: number) =>
@@ -496,26 +496,16 @@ const refreshWaves = () => {
   }
 };
 
-const trackSparkleInterval = (intervalId: number) => {
-  sparkleIntervalIds.add(intervalId);
-  incrementLifecycleCounter("boardIntervals");
-};
-
-const clearTrackedSparkleInterval = (intervalId: number) => {
-  if (!sparkleIntervalIds.has(intervalId)) {
-    return;
-  }
-  sparkleIntervalIds.delete(intervalId);
+const stopSparkles = (item: SVGElement) => {
+  const intervalId = sparkleIntervals.get(item);
+  if (intervalId === undefined) return;
+  sparkleIntervals.delete(item);
   clearInterval(intervalId);
   decrementLifecycleCounter("boardIntervals");
 };
 
 const clearSparkleIntervals = () => {
-  sparkleIntervalIds.forEach((intervalId) => {
-    clearInterval(intervalId);
-    decrementLifecycleCounter("boardIntervals");
-  });
-  sparkleIntervalIds.clear();
+  for (const item of sparkleIntervals.keys()) stopSparkles(item);
 };
 
 export function fastForwardInstructionsIfNeeded() {
@@ -1085,6 +1075,7 @@ function startAnimation(
 }
 
 function removeItemAndCleanUpAnimation(item: SVGElement): void {
+  stopSparkles(item);
   let spriteSheetItem: SVGElement | null = null;
   if (item.getAttribute("data-is-sprite-sheet") === "true") {
     spriteSheetItem = item;
@@ -3459,13 +3450,12 @@ function placeItem(
     }
     addElementToItemsLayer(img, location.i);
     items[key] = img;
-  } else if (sparkles) {
+  } else if (sparkles && !isCustomPictureBoardEnabled()) {
     const container = document.createElementNS(SVG.ns, "g");
-    const sparkles = createSparklingContainer(location);
-    SVG.setOrigin(img, location.j, location.i);
-    container.appendChild(sparkles);
-    container.appendChild(img);
     addElementToItemsLayer(container, location.i);
+    addSparkles(container, location);
+    SVG.setOrigin(img, location.j, location.i);
+    container.appendChild(img);
     items[key] = container;
   } else {
     SVG.setOrigin(img, location.j, location.i);
@@ -3475,11 +3465,11 @@ function placeItem(
   startAnimation(img, fainted, fainted);
 }
 
-function createSparklingContainer(location: Location): SVGElement {
+function addSparkles(item: SVGElement, location: Location) {
   const container = document.createElementNS(SVG.ns, "g");
   container.setAttribute("class", "item");
   container.setAttribute("data-grid-board-only", "true");
-  SVG.setHidden(container, isCustomPictureBoardEnabled());
+  item.appendChild(container);
 
   const mask = document.createElementNS(SVG.ns, "mask");
   mask.setAttribute("id", `mask-square-${location.toString()}`);
@@ -3492,102 +3482,66 @@ function createSparklingContainer(location: Location): SVGElement {
   container.appendChild(mask);
   container.setAttribute("mask", `url(#mask-square-${location.toString()})`);
 
-  if (currentAssetsSet === AssetsSet.Pixel) {
-    const intervalId = window.setInterval(() => {
-      if (!container.parentNode?.parentNode) {
-        clearTrackedSparkleInterval(intervalId);
+  const pixel = currentAssetsSet === AssetsSet.Pixel;
+  const spawn = () => {
+    if (!document.hidden) createSparkleParticle(location, container, pixel);
+  };
+  if (!pixel) spawn();
+  const intervalId = window.setInterval(
+    () => {
+      if (!item.isConnected) {
+        stopSparkles(item);
         return;
       }
-      createSparkleParticle(location, container);
-    }, 230);
-    trackSparkleInterval(intervalId);
-  } else {
-    createSmoothSparkleParticle(location, container);
-    const intervalId = window.setInterval(() => {
-      if (!container.parentNode?.parentNode) {
-        clearTrackedSparkleInterval(intervalId);
-        return;
-      }
-      createSmoothSparkleParticle(location, container);
-    }, 400);
-    trackSparkleInterval(intervalId);
-  }
-
-  return container;
-}
-
-function createSmoothSparkleParticle(
-  location: Location,
-  container: SVGElement,
-) {
-  const particle = smoothSparkle.cloneNode(true) as SVGElement;
-  const y = location.i + Math.random();
-  const size = Math.random() * 0.08 + 0.12;
-  const opacity = 0.45 + 0.4 * Math.random();
-  SVG.setFrame(particle, location.j + Math.random(), y, size, size);
-  SVG.setOpacity(particle, opacity);
-  container.appendChild(particle);
-
-  const velocity = (4 + 2 * Math.random()) * 0.01;
-  const duration = Math.random() * 1000 + 2500;
-  animateSparkleParticle(container, particle, y, opacity, velocity, duration);
+      spawn();
+    },
+    pixel ? 230 : 400,
+  );
+  sparkleIntervals.set(item, intervalId);
+  incrementLifecycleCounter("boardIntervals");
 }
 
 function createSparkleParticle(
   location: Location,
   container: SVGElement,
-  animating: boolean = true,
+  pixel: boolean,
 ) {
-  const particle = sparkle.cloneNode(true) as SVGElement;
+  const particle = (pixel ? sparkle : smoothSparkle).cloneNode(
+    true,
+  ) as SVGSVGElement;
   const y = location.i + Math.random();
-  const size = Math.random() * 0.05 + 0.075;
-  const opacity = 0.3 + 0.42 * Math.random();
+  const size = pixel
+    ? Math.random() * 0.05 + 0.075
+    : Math.random() * 0.08 + 0.12;
+  const opacity = pixel
+    ? 0.3 + 0.42 * Math.random()
+    : 0.45 + 0.4 * Math.random();
   SVG.setFrame(particle, location.j + Math.random(), y, size, size);
   SVG.setOpacity(particle, opacity);
   container.appendChild(particle);
 
-  if (!animating) {
-    return;
-  }
-
-  const velocity = (4 + 2 * Math.random()) * 0.01;
-  const duration = Math.random() * 1000 + 2500;
-  animateSparkleParticle(container, particle, y, opacity, velocity, duration);
-}
-
-function animateSparkleParticle(
-  container: SVGElement,
-  particle: SVGElement,
-  y: number,
-  opacity: number,
-  velocity: number,
-  duration: number,
-) {
-  let startTime: number | null = null;
-
-  function animateParticle(time: number) {
-    if (!startTime) {
-      startTime = time;
-    }
-
-    let timeDelta = time - startTime;
-    let progress = timeDelta / duration;
-    if (progress > 1) {
-      if (particle.parentNode === container) {
-        container.removeChild(particle);
-      }
-      return;
-    }
-
-    particle.setAttribute(
-      "y",
-      ((y - (velocity * timeDelta) / 1000) * 100).toString(),
-    );
-    SVG.setOpacity(particle, Math.max(0, opacity - (0.15 * timeDelta) / 1000));
-    setManagedBoardRaf(animateParticle);
-  }
-
-  setManagedBoardRaf(animateParticle);
+  const velocity = 4 + 2 * Math.random();
+  const duration = Math.random() + 2.5;
+  const begin = `${particle.getCurrentTime()}s`;
+  const animate = (
+    attribute: "y" | "opacity",
+    from: number,
+    to: number,
+    seconds: number,
+  ) => {
+    const animation = document.createElementNS(SVG.ns, "animate");
+    animation.setAttribute("attributeName", attribute);
+    animation.setAttribute("from", String(from));
+    animation.setAttribute("to", String(to));
+    animation.setAttribute("dur", `${seconds}s`);
+    animation.setAttribute("fill", "freeze");
+    animation.setAttribute("begin", begin);
+    particle.appendChild(animation);
+    return animation;
+  };
+  const rise = animate("y", y * 100, y * 100 - velocity * duration, duration);
+  animate("opacity", opacity, 0, opacity / 0.15);
+  rise.addEventListener("endEvent", () => particle.remove(), { once: true });
 }
 
 function setBase(item: SVGElement, location: Location) {

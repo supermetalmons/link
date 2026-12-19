@@ -5,6 +5,7 @@ import {
   parseCanonicalProfileRow,
   parseCanonicalMergeTargetRow,
 } from "./profileRecords.ts";
+import { MATERIAL_KEYS } from "@mons/shared/mining";
 import type {
   CompletePlayerProfile,
   LeaderboardReadType,
@@ -366,26 +367,64 @@ export function resolveCanonicalPublicProfile(
   );
 }
 
-function leaderboardColumns(type: LeaderboardReadType): {
-  present: string;
-  value: string;
-} {
+function leaderboardColumn(
+  type: Exclude<LeaderboardReadType, "total">,
+): string {
   switch (type) {
     case "rating":
-      return { present: "rating_sort_present", value: "rating_sort" };
+      return "rating_sort";
     case "mp":
-      return {
-        present: "mana_points_sort_present",
-        value: "mana_points_sort",
-      };
+      return "mana_points_sort";
     case "dust":
     case "slime":
     case "gum":
     case "metal":
     case "ice":
-      return { present: `${type}_sort_present`, value: `${type}_sort` };
+      return `${type}_sort`;
   }
 }
+
+function leaderboardQuery(
+  type: Exclude<LeaderboardReadType, "total">,
+  columns: "profile_id" | typeof CANONICAL_PUBLIC_PROFILE_COLUMNS,
+): string {
+  const column = leaderboardColumn(type);
+  return `SELECT ${columns}
+          FROM profile_records_canonical
+          WHERE state = 'active' AND ${column}_present = 1
+          ORDER BY ${column} DESC, profile_id DESC
+          LIMIT ${columns === "profile_id" ? CANONICAL_PROFILE_LEADERBOARD_LIMIT : "?"}`;
+}
+
+const materialColumns = MATERIAL_KEYS.map(leaderboardColumn);
+const materialTotal = materialColumns
+  .map((column) => `COALESCE(${column}, 0)`)
+  .join(" + ");
+// Equal totals retain the order of first appearance in the five material top-99 lists.
+const totalLeaderboardQuery = `
+  WITH material_leaders AS (
+    ${MATERIAL_KEYS.map(
+      (key, index) =>
+        `SELECT profile_id, ${index} AS source FROM (${leaderboardQuery(key, "profile_id")})`,
+    ).join(" UNION ALL ")}
+  ), candidates AS (
+    SELECT profile_id, source FROM material_leaders
+    UNION ALL
+    SELECT profile_id, ${MATERIAL_KEYS.length} FROM (
+      SELECT profile_id FROM profile_records_canonical
+      WHERE state = 'active' AND (${materialColumns.map((column) => `${column}_present = 1`).join(" OR ")})
+      ORDER BY ${materialTotal} DESC, profile_id DESC
+      LIMIT ?1
+    )
+  ), first_appearance AS (
+    SELECT profile_id, MIN(source) AS first_source FROM candidates GROUP BY profile_id
+  )
+  SELECT ${CANONICAL_PUBLIC_PROFILE_COLUMNS}
+  FROM first_appearance CROSS JOIN profile_records_canonical USING (profile_id)
+  ORDER BY ${materialTotal} DESC, first_source,
+    CASE first_source ${materialColumns.map((column, index) => `WHEN ${index} THEN ${column}`).join(" ")} END DESC,
+    profile_id DESC
+  LIMIT ?1`;
 
 function withoutTutorialState(
   profile: CompletePlayerProfile,
@@ -406,17 +445,11 @@ export async function readCanonicalLeaderboard(
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new TypeError("invalid-canonical-leaderboard-limit");
   }
-  const columns = leaderboardColumns(type);
-  const rows = await db
-    .prepare(
-      `SELECT ${CANONICAL_PUBLIC_PROFILE_COLUMNS}
-       FROM profile_records_canonical
-       WHERE state = 'active' AND ${columns.present} = 1
-       ORDER BY ${columns.value} DESC, profile_id DESC
-       LIMIT ?`,
-    )
-    .bind(limit)
-    .all<PublicProfileRow>();
+  const query =
+    type === "total"
+      ? totalLeaderboardQuery
+      : leaderboardQuery(type, CANONICAL_PUBLIC_PROFILE_COLUMNS);
+  const rows = await db.prepare(query).bind(limit).all<PublicProfileRow>();
   return rows.results.map((row) =>
     withoutTutorialState(parseCanonicalPublicProfileRow(row).profile),
   );

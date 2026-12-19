@@ -3,10 +3,12 @@ import type {
   MiningMaterialName,
   PlayerProfile,
 } from "../connection/connectionModels";
+import type { LeaderboardReadType } from "@mons/shared/profiles";
 
-export type LeaderboardType = "rating" | "mp" | MiningMaterialName | "total";
+export type LeaderboardType = LeaderboardReadType;
 
 export interface LeaderboardEntry {
+  isLocalFallback?: boolean;
   eth?: string | null;
   sol?: string | null;
   mp: number;

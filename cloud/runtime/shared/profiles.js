@@ -80,6 +80,7 @@ const LEADERBOARD_READ_TYPES = Object.freeze([
   "rating",
   "mp",
   ...mining_js_1.MATERIAL_KEYS,
+  "total",
 ]);
 exports.LEADERBOARD_READ_TYPES = LEADERBOARD_READ_TYPES;
 const isRecord = (value) =>

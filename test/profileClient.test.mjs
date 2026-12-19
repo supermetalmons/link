@@ -8,28 +8,18 @@ registerTypeScriptTestHooks();
 const { ProfileClient } = await import("../src/connection/profileClient.ts");
 const { createUserBoundAuthTokenProvider } =
   await import("../src/services/authApi.ts");
-const { MINING_MATERIAL_NAMES } =
-  await import("../src/connection/connectionModels.ts");
 
 const settle = () => new Promise(setImmediate);
-/** @param {string} id @param {Partial<import("@mons/shared/mining").MiningMaterials>} [materials] */
-const profile = (id, materials = {}) =>
-  canonicalProfile({
-    id,
-    mining: {
-      lastRockDate: null,
-      materials: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0, ...materials },
-    },
-  });
+/** @param {string} id */
+const profile = (id) => canonicalProfile({ id });
 
 /** @param {{api?: Partial<import("../src/connection/profileClient.ts").ProfileClientApi>;
- * authenticate?: () => Promise<void>; wait?: (milliseconds: number) => void | Promise<void>; now?: () => number}} [options] */
-function harness({ api: handlers = {}, authenticate, wait, now } = {}) {
-  /** @type {{now: number; user: Parameters<typeof createUserBoundAuthTokenProvider>[0]; profileId: string | null;
+ * authenticate?: () => Promise<void>; wait?: (milliseconds: number) => void | Promise<void>}} [options] */
+function harness({ api: handlers = {}, authenticate, wait } = {}) {
+  /** @type {{user: Parameters<typeof createUserBoundAuthTokenProvider>[0]; profileId: string | null;
    * storedAura: import("@mons/shared/appearance").Aura; authCalls: number; providerCalls: number;
    * providerError: Error | null; invalidations: number; auraReads: number; waits: number[]}} */
   const state = {
-    now: 100,
     user: { uid: "login", getIdToken: async () => "token" },
     profileId: "profile",
     storedAura: "rainbow",
@@ -111,7 +101,6 @@ function harness({ api: handlers = {}, authenticate, wait, now } = {}) {
     },
     invalidateInitialIdentity: () => state.invalidations++,
     api,
-    now: () => (now ? now() : state.now),
     wait: async (milliseconds) => {
       state.waits.push(milliseconds);
       await wait?.(milliseconds);
@@ -287,98 +276,45 @@ test("player lookup rejects a replaced auth owner and propagates the final failu
   assert.equal(failed.calls.length, 2);
 });
 
-test("material leaderboards share a complete batch until TTL expiry or profile reset", async () => {
-  const h = harness();
-  const dust = await h.client.getLeaderboard("dust");
-  assert.deepEqual(
-    h.calls.map(({ args }) => args[0]),
-    MINING_MATERIAL_NAMES,
-  );
-  assert.ok(h.calls.every(({ args }) => args[1] === h.tokenProvider));
-  h.state.now += 59_999;
-  assert.equal(await h.client.getLeaderboard("dust"), dust);
-  await h.client.getLeaderboard("ice");
-  await h.client.getLeaderboard("total");
-  assert.equal(h.calls.length, 5);
-  h.state.now++;
-  assert.notEqual(await h.client.getLeaderboard("dust"), dust);
-  assert.equal(h.calls.length, 10);
-  h.client.resetProfile();
-  await h.client.getLeaderboard("slime");
-  assert.equal(h.calls.length, 15);
-  assert.equal(h.state.authCalls, 6);
-  assert.equal(h.state.providerCalls, 0);
-});
-
-test("material batches publish only when complete and retain independent simultaneous fetches", async () => {
-  /** @type {Array<PromiseWithResolvers<import("@mons/shared/profiles").CompletePlayerProfile[]>>} */
-  const responses = [];
+test("simultaneous reads share only matching rankings and failures can retry", async () => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
   const h = harness({
     api: {
-      readLeaderboardViaApi: () => {
-        /** @type {PromiseWithResolvers<import("@mons/shared/profiles").CompletePlayerProfile[]>} */
-        const response = Promise.withResolvers();
-        responses.push(response);
-        return response.promise;
-      },
+      readLeaderboardViaApi: (type) =>
+        type === "dust" ? first.promise : second.promise,
     },
   });
-  const first = h.client.getLeaderboard("dust");
+  const dust = h.client.getLeaderboard("dust");
+  const duplicate = h.client.getLeaderboard("dust");
+  const ice = h.client.getLeaderboard("ice");
   await settle();
-  assert.equal(responses.length, 5);
-  const second = h.client.getLeaderboard("ice");
-  await settle();
-  assert.equal(responses.length, 10);
-  for (const response of responses.slice(0, 5)) {
-    response.resolve([profile("batch-0")]);
-  }
-  assert.equal(required((await first)[0]).id, "batch-0");
-  for (const response of responses.slice(5)) {
-    response.resolve([profile("batch-1")]);
-  }
-  assert.equal(required((await second)[0]).id, "batch-1");
-
+  assert.deepEqual(
+    h.calls.map(({ args }) => args[0]),
+    ["dust", "ice"],
+  );
+  second.resolve([profile("ice")]);
+  assert.equal(required((await ice)[0]).id, "ice");
+  first.resolve([profile("dust")]);
+  assert.equal(await dust, await duplicate);
+  const failure = new Error("total-unavailable");
   let shouldFail = true;
-  const failure = new Error("one-material-unavailable");
   const failing = harness({
     api: {
-      readLeaderboardViaApi: async (/** @type {string} */ type) => {
-        if (shouldFail && type === "gum") throw failure;
+      readLeaderboardViaApi: async (type) => {
+        if (shouldFail && type === "total") throw failure;
         return [profile(type)];
       },
     },
   });
   await assert.rejects(failing.client.getLeaderboard("total"), failure);
   shouldFail = false;
-  await failing.client.getLeaderboard("dust");
-  assert.equal(failing.calls.length, 10);
+  const result = await failing.client.getLeaderboard("total");
+  assert.equal(required(result[0]).id, "total");
+  assert.equal(failing.calls.length, 2);
 });
 
-for (const type of /** @type {const} */ (["dust", "total"])) {
-  test(`profile reset rejects a pending ${type} batch without filling the cache`, async () => {
-    /** @type {PromiseWithResolvers<import("@mons/shared/profiles").CompletePlayerProfile[]>} */
-    const response = Promise.withResolvers();
-    const freshRows = [profile("fresh")];
-    let requests = 0;
-    const h = harness({
-      api: {
-        readLeaderboardViaApi: () =>
-          ++requests <= 5 ? response.promise : Promise.resolve(freshRows),
-      },
-    });
-    const rejected = assert.rejects(
-      h.client.getLeaderboard(type),
-      /authentication-changed/,
-    );
-    await settle();
-    h.client.resetProfile();
-    response.resolve([profile("stale")]);
-    await rejected;
-    assert.deepEqual(await h.client.getLeaderboard("total"), freshRows);
-    assert.equal(await h.client.getLeaderboard("ice"), freshRows);
-    assert.equal(h.calls.length, 10);
-  });
-
+for (const type of /** @type {const} */ (["dust", "total", "rating", "mp"])) {
   test(`profile reset during ${type} authentication prevents stale reads`, async () => {
     /** @type {PromiseWithResolvers<void>} */
     const authentication = Promise.withResolvers();
@@ -392,76 +328,8 @@ for (const type of /** @type {const} */ (["dust", "total"])) {
     await rejected;
     assert.deepEqual(h.calls, []);
     await h.client.getLeaderboard("dust");
-    assert.equal(h.calls.length, 5);
+    assert.equal(h.calls.length, 1);
   });
-}
-
-test("old material batches cannot replace a new profile cache or extend its TTL", async () => {
-  /** @type {Array<PromiseWithResolvers<import("@mons/shared/profiles").CompletePlayerProfile[]>>} */
-  const batches = Array.from({ length: 4 }, () => Promise.withResolvers());
-  let requests = 0;
-  const h = harness({
-    api: {
-      readLeaderboardViaApi: () =>
-        required(batches[Math.floor(requests++ / 5)]).promise,
-    },
-  });
-  const firstRejected = assert.rejects(
-    h.client.getLeaderboard("dust"),
-    /authentication-changed/,
-  );
-  await settle();
-  h.client.resetProfile();
-  const secondRejected = assert.rejects(
-    h.client.getLeaderboard("total"),
-    /authentication-changed/,
-  );
-  await settle();
-  h.client.resetProfile();
-  const fresh = h.client.getLeaderboard("ice");
-  await settle();
-  const freshRows = [profile("fresh")];
-  required(batches[2]).resolve(freshRows);
-  assert.equal(await fresh, freshRows);
-
-  h.state.now += 59_999;
-  required(batches[1]).resolve([profile("second-stale")]);
-  required(batches[0]).resolve([profile("first-stale")]);
-  await Promise.all([firstRejected, secondRejected]);
-  assert.equal(await h.client.getLeaderboard("dust"), freshRows);
-  assert.equal(h.calls.length, 15);
-
-  h.state.now++;
-  const refresh = h.client.getLeaderboard("dust");
-  await settle();
-  assert.equal(h.calls.length, 20);
-  const refreshedRows = [profile("refreshed")];
-  required(batches[3]).resolve(refreshedRows);
-  assert.equal(await refresh, refreshedRows);
-});
-
-for (const type of /** @type {const} */ (["dust", "total"])) {
-  test(`profile reset between ${type} publication and return rejects the old caller`, async () => {
-    let resetScheduled = false;
-    const h = harness({
-      now: () => {
-        if (!resetScheduled) {
-          resetScheduled = true;
-          queueMicrotask(() => h.client.resetProfile());
-        }
-        return 100;
-      },
-    });
-    await assert.rejects(
-      h.client.getLeaderboard(type),
-      /authentication-changed/,
-    );
-    assert.equal(required((await h.client.getLeaderboard("ice"))[0]).id, "ice");
-    assert.equal(h.calls.length, 10);
-  });
-}
-
-for (const type of /** @type {const} */ (["rating", "mp"])) {
   test(`profile reset rejects pending ${type} results before they reach UI caches`, async () => {
     /** @type {PromiseWithResolvers<import("@mons/shared/profiles").CompletePlayerProfile[]>} */
     const response = Promise.withResolvers();
@@ -480,59 +348,52 @@ for (const type of /** @type {const} */ (["rating", "mp"])) {
   });
 }
 
-test("total leaderboards preserve first records, summed ordering, ties and the 99-entry cap", async () => {
-  const first = profile("duplicate", { dust: 3, slime: 7 });
-  const tied = profile("tie", { ice: 10 });
-  const highest = profile("highest", { dust: 15 });
-  const { mining: omittedMining, ...noMining } = canonicalProfile({
-    id: "no-mining",
-  });
-  void omittedMining;
-  const rows = [first, tied, noMining];
-  const rawHandlers = {};
-  const h = harness({ api: rawHandlers });
-  Reflect.set(
-    rawHandlers,
-    "readLeaderboardViaApi",
-    async (/** @type {string} */ type) =>
-      type === "dust"
-        ? rows
-        : type === "slime"
-          ? [profile("duplicate", { dust: 500 }), highest]
-          : [],
-  );
-  const result = await h.client.getLeaderboard("total");
-  assert.deepEqual(result, [highest, first, tied, noMining]);
-  assert.deepEqual(rows, [first, tied, noMining]);
-  assert.equal(await h.client.getLeaderboard("dust"), rows);
-
-  const capped = harness({
+test("a stale request cannot evict the new profile's pending read", async () => {
+  const old = Promise.withResolvers();
+  const fresh = Promise.withResolvers();
+  let count = 0;
+  const h = harness({
     api: {
-      readLeaderboardViaApi: async (/** @type {string} */ type) =>
-        type === "dust"
-          ? Array.from({ length: 101 }, (_, index) =>
-              profile(String(index), { dust: index }),
-            )
-          : [],
+      readLeaderboardViaApi: () =>
+        ++count === 1 ? old.promise : fresh.promise,
     },
   });
-  const top = await capped.client.getLeaderboard("total");
-  assert.equal(top.length, 99);
-  assert.equal(required(top[0]).id, "100");
-  assert.equal(required(top.at(-1)).id, "2");
+  const rejected = assert.rejects(
+    h.client.getLeaderboard("dust"),
+    /authentication-changed/,
+  );
+  await settle();
+  h.client.resetProfile();
+  const current = h.client.getLeaderboard("dust");
+  await settle();
+  old.resolve([profile("stale")]);
+  await rejected;
+  const duplicate = h.client.getLeaderboard("dust");
+  await settle();
+  assert.equal(count, 2);
+  fresh.resolve([profile("current")]);
+  assert.equal(await current, await duplicate);
 });
 
-test("rating and mana leaderboards remain uncached and default to rating", async () => {
+test("each selection reads only that ranking and defaults to rating", async () => {
   const h = harness();
   await h.client.getLeaderboard();
-  await h.client.getLeaderboard("rating");
-  await h.client.getLeaderboard("mp");
-  await h.client.getLeaderboard("mp");
+  for (const type of /** @type {const} */ ([
+    "rating",
+    "mp",
+    "total",
+    "dust",
+    "total",
+  ])) {
+    const rows = await h.client.getLeaderboard(type);
+    assert.equal(required(rows[0]).id, type);
+  }
   assert.deepEqual(
     h.calls.map(({ args }) => args[0]),
-    ["rating", "rating", "mp", "mp"],
+    ["rating", "rating", "mp", "total", "dust", "total"],
   );
   assert.ok(h.calls.every(({ args }) => args[1] === h.tokenProvider));
+  assert.equal(h.state.authCalls, 6);
 });
 
 test("username edits preserve response validation, auth guards and successful invalidation", async () => {

@@ -23,7 +23,8 @@ export type ResolveProfileIdResponse = {
   ok: true;
   profileId: string | null;
 };
-export type LeaderboardReadType = "rating" | "mp" | MiningMaterialName;
+export type LeaderboardReadType =
+  "rating" | "mp" | MiningMaterialName | "total";
 export interface PlayerProfile extends ProfileAppearance {
   id: string;
   nonce?: number;

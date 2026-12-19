@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import react from "@vitejs/plugin-react";
-import { defineConfig, loadEnv, type Plugin } from "vite";
+import { defineConfig, loadEnv, normalizePath, type Plugin } from "vite";
 import checker from "vite-plugin-checker";
 import { boardShellHtml } from "./scripts/board-shell-html";
 import { eventSocialMetadata } from "./scripts/event-social-metadata";
@@ -22,6 +22,51 @@ const sharedPackageManifest = JSON.parse(
 const sharedPackageImports = Object.keys(sharedPackageManifest.exports).map(
   (subpath) => `${sharedPackageManifest.name}${subpath.slice(1)}`,
 );
+
+const bootstrapModules = new Set(
+  [
+    "session/pendingLogoutWipeBootstrap.ts",
+    "session/logoutOrchestrator.ts",
+    "navigation/routeState.ts",
+    "services/initialEventBootstrap.ts",
+    "services/initialGameBootstrap.ts",
+    "services/initialIdentityBootstrap.ts",
+  ].map((file) => normalizePath(resolve(import.meta.dirname, "src", file))),
+);
+
+const preloadBootstrap = (): Plugin => ({
+  name: "preload-bootstrap",
+  apply: "build",
+  transformIndexHtml(_html, { bundle, chunk }) {
+    if (!bundle || !chunk) return;
+    const visited = new Set<string>();
+    const visit = (file: string) => {
+      const entry = bundle[file];
+      if (entry?.type !== "chunk" || visited.has(file)) return;
+      visited.add(file);
+      entry.imports.forEach(visit);
+    };
+    visit(chunk.fileName);
+    const alreadyLoaded = new Set(visited);
+    for (const file of chunk.dynamicImports) {
+      const entry = bundle[file];
+      if (
+        entry?.type === "chunk" &&
+        entry.facadeModuleId &&
+        bootstrapModules.has(normalizePath(entry.facadeModuleId))
+      ) {
+        visit(file);
+      }
+    }
+    return [...visited]
+      .filter((file) => !alreadyLoaded.has(file))
+      .map((file) => ({
+        tag: "link",
+        attrs: { rel: "modulepreload", crossorigin: true, href: `/${file}` },
+        injectTo: "head",
+      }));
+  },
+});
 
 const restartOnSharedPackageChange = (): Plugin => ({
   name: "restart-on-shared-package-change",
@@ -66,6 +111,7 @@ export default defineConfig(({ command, mode, isPreview }) => {
       }),
       restartOnSharedPackageChange(),
       boardShellHtml(),
+      preloadBootstrap(),
       eventSocialMetadata(),
     ],
     optimizeDeps: {

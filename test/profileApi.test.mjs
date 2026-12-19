@@ -84,7 +84,8 @@ test("shared profile contracts validate exact requests and responses", () => {
   assert.equal(isProfileLookupRequest({ kind: "login", id: "" }), false);
   assert.equal(isLeaderboardReadRequest({ type: "rating" }), true);
   assert.equal(isLeaderboardReadRequest({ type: "ice" }), true);
-  assert.equal(isLeaderboardReadRequest({ type: "total" }), false);
+  assert.equal(isLeaderboardReadRequest({ type: "total" }), true);
+  assert.equal(isLeaderboardReadRequest({ type: "other" }), false);
   assert.equal(isPlayerProfile(profile), true);
   assert.equal(isPlayerProfile({ ...profile, mining: {} }), false);
   assert.equal(isPlayerProfile({ ...profile, privateField: true }), false);

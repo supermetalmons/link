@@ -2,7 +2,9 @@ import { requireValue } from "./browserAssertions";
 import { applicationStorageKey } from "../../src/session/applicationDataStorage.ts";
 import React, { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
+import { isPlayerProfile } from "@mons/shared/profiles";
 import type { PlayerProfile } from "../../src/connection/connectionModels";
+import { ProfileClient } from "../../src/connection/profileClient";
 import {
   beginVerifiedProfileApplication,
   queueDeferredProfilePresentation,
@@ -29,11 +31,38 @@ const requests: Array<{
 const cards: unknown[][] = [];
 let cosmeticWrites = 0;
 
+const request = (type: LeaderboardType) =>
+  new Promise<PlayerProfile[]>((resolve, reject) => {
+    requests.push({ type, resolve, reject });
+  });
+const unexpected = (): never => {
+  throw new Error("Unexpected profile dependency");
+};
+const client = new ProfileClient({
+  ensureAuthenticated: async () => {},
+  getAuthApiToken: unexpected,
+  getUserBoundAuthTokenProvider: unexpected,
+  getLocalProfileId: unexpected,
+  getStoredEmojiAura: unexpected,
+  invalidateInitialIdentity: unexpected,
+  wait: unexpected,
+  api: {
+    editUsernameViaApi: unexpected,
+    getProfileByIdViaApi: unexpected,
+    getProfileByLoginIdViaApi: unexpected,
+    resolveProfileIdViaApi: unexpected,
+    updateProfileCustomizationViaApi: unexpected,
+    readLeaderboardViaApi: async (type) => {
+      const rows = await request(type);
+      if (!rows.every(isPlayerProfile)) throw new Error("Invalid profiles");
+      return rows;
+    },
+  },
+});
+
 bindProfileSurfaceData({
   getLeaderboard: (type) =>
-    new Promise((resolve, reject) => {
-      requests.push({ type, resolve, reject });
-    }),
+    options.mode === "view" ? client.getLeaderboard(type) : request(type),
   createEvent: async () => {
     throw new Error("Unexpected event creation");
   },
@@ -169,12 +198,6 @@ export const leaderboardHarness = {
   },
   complete: (index: number, profiles: PlayerProfile[]) =>
     update(() => requireValue(requests[index]).resolve(profiles)),
-  completeRaw: (index: number, profiles: readonly unknown[]) =>
-    update(() => {
-      Reflect.apply(requireValue(requests[index]).resolve, undefined, [
-        profiles,
-      ]);
-    }),
   reject: (index: number) =>
     update(() =>
       requireValue(requests[index]).reject(

@@ -1139,6 +1139,7 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
     "gum",
     "metal",
     "ice",
+    "total",
   ]);
   assert.deepEqual(logs, ["[api-smoke] Passed https://api.mons.link"]);
 
@@ -1171,6 +1172,7 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
     "gum",
     "metal",
     "ice",
+    "total",
   ]);
   assert.equal(
     requests.some(

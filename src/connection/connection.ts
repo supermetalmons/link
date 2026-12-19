@@ -186,7 +186,10 @@ import type {
   ClaimMatchVictoryByTimerResponse,
   StartMatchTimerResponse,
 } from "@mons/shared/timers";
-import { isPlayerProfile } from "@mons/shared/profiles";
+import {
+  isPlayerProfile,
+  type LeaderboardReadType,
+} from "@mons/shared/profiles";
 import type { UsernameEditResponse } from "@mons/shared/usernames";
 import type {
   WagerOutcomeResolveResponse,
@@ -857,7 +860,6 @@ class Connection {
         resolveProfileIdViaApi,
         updateProfileCustomizationViaApi,
       },
-      now: () => Date.now(),
       wait: async (milliseconds) => {
         await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
       },
@@ -1295,7 +1297,7 @@ class Connection {
   }
 
   public getLeaderboard(
-    type: "rating" | "mp" | MiningMaterialName | "total" = "rating",
+    type: LeaderboardReadType = "rating",
   ): Promise<PlayerProfile[]> {
     return this.profileClient.getLeaderboard(type);
   }

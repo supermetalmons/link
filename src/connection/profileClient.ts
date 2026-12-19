@@ -6,14 +6,13 @@ import type {
   StickerMap,
 } from "@mons/shared/appearance";
 import type { Aura } from "@mons/shared/appearance";
-import type { ProfileCustomizationUpdateRequest } from "@mons/shared/profiles";
+import type {
+  LeaderboardReadType,
+  ProfileCustomizationUpdateRequest,
+} from "@mons/shared/profiles";
 import type { UsernameEditResponse } from "@mons/shared/usernames";
 import type { AuthTokenProvider } from "../services/apiTransport";
-import {
-  MINING_MATERIAL_NAMES,
-  type MiningMaterialName,
-  type PlayerProfile,
-} from "./connectionModels";
+import type { PlayerProfile } from "./connectionModels";
 import { resolvePlayerProfileWithRetry } from "./playerProfileLookup";
 
 type BoundAuthTokenProvider = AuthTokenProvider & {
@@ -38,20 +37,18 @@ export type ProfileClientDependencies = {
   getStoredEmojiAura: () => Aura;
   invalidateInitialIdentity: () => void;
   api: ProfileClientApi;
-  now: () => number;
   wait: (milliseconds: number) => Promise<void>;
 };
 
-const LEADERBOARD_ENTRY_LIMIT = 99;
-const LEADERBOARD_CACHE_TTL_MS = 60_000;
 const PROFILE_LOOKUP_RETRY_DELAY_MS = 1_000;
 
 export class ProfileClient {
   private readonly dependencies: ProfileClientDependencies;
-  private materialLeaderboardCache: Map<MiningMaterialName, PlayerProfile[]> =
-    new Map();
-  private materialLeaderboardCacheTime = 0;
-  private leaderboardCacheGeneration = 0;
+  private readonly pendingLeaderboards = new Map<
+    LeaderboardReadType,
+    Promise<PlayerProfile[]>
+  >();
+  private profileGeneration = 0;
 
   constructor(dependencies: ProfileClientDependencies) {
     this.dependencies = dependencies;
@@ -119,92 +116,34 @@ export class ProfileClient {
   }
 
   private assertLeaderboardRequestCurrent(generation: number): void {
-    if (generation !== this.leaderboardCacheGeneration) {
+    if (generation !== this.profileGeneration) {
       throw new Error("authentication-changed");
     }
   }
 
-  private async fetchAllMaterialLeaderboards(
-    generation: number,
-  ): Promise<void> {
-    const leaderboards = await Promise.all(
-      MINING_MATERIAL_NAMES.map((material) =>
-        this.dependencies.api.readLeaderboardViaApi(
-          material,
-          this.dependencies.getAuthApiToken,
-        ),
-      ),
-    );
-    this.assertLeaderboardRequestCurrent(generation);
-    MINING_MATERIAL_NAMES.forEach((material, index) => {
-      this.materialLeaderboardCache.set(material, leaderboards[index]!);
-    });
-    this.materialLeaderboardCacheTime = this.dependencies.now();
-  }
-
-  private isMaterialCacheValid(): boolean {
-    return (
-      this.materialLeaderboardCache.size === MINING_MATERIAL_NAMES.length &&
-      this.dependencies.now() - this.materialLeaderboardCacheTime <
-        LEADERBOARD_CACHE_TTL_MS
-    );
-  }
-
   public async getLeaderboard(
-    type: "rating" | "mp" | MiningMaterialName | "total" = "rating",
+    type: LeaderboardReadType = "rating",
   ): Promise<PlayerProfile[]> {
-    const generation = this.leaderboardCacheGeneration;
+    const generation = this.profileGeneration;
     await this.dependencies.ensureAuthenticated();
     this.assertLeaderboardRequestCurrent(generation);
 
-    if (type === "total") {
-      if (!this.isMaterialCacheValid()) {
-        await this.fetchAllMaterialLeaderboards(generation);
-      }
-      this.assertLeaderboardRequestCurrent(generation);
-      const profileMap = new Map<string, PlayerProfile>();
-      MINING_MATERIAL_NAMES.forEach((material) => {
-        const cached = this.materialLeaderboardCache.get(material);
-        if (cached) {
-          cached.forEach((profile) => {
-            if (!profileMap.has(profile.id)) {
-              profileMap.set(profile.id, profile);
-            }
-          });
-        }
-      });
-      const profiles = Array.from(profileMap.values());
-      profiles.sort((a, b) => {
-        const totalA = a.mining
-          ? Object.values(a.mining.materials).reduce((sum, val) => sum + val, 0)
-          : 0;
-        const totalB = b.mining
-          ? Object.values(b.mining.materials).reduce((sum, val) => sum + val, 0)
-          : 0;
-        return totalB - totalA;
-      });
-      return profiles.slice(0, LEADERBOARD_ENTRY_LIMIT);
+    let pending = this.pendingLeaderboards.get(type);
+    if (!pending) {
+      pending = this.dependencies.api.readLeaderboardViaApi(
+        type,
+        this.dependencies.getAuthApiToken,
+      );
+      this.pendingLeaderboards.set(type, pending);
     }
-
-    if (MINING_MATERIAL_NAMES.includes(type as MiningMaterialName)) {
-      const materialType = type as MiningMaterialName;
-      if (this.isMaterialCacheValid()) {
-        const cached = this.materialLeaderboardCache.get(materialType);
-        if (cached) {
-          return cached;
-        }
-      }
-      await this.fetchAllMaterialLeaderboards(generation);
+    try {
+      const profiles = await pending;
       this.assertLeaderboardRequestCurrent(generation);
-      return this.materialLeaderboardCache.get(materialType) ?? [];
+      return profiles;
+    } finally {
+      if (this.pendingLeaderboards.get(type) === pending)
+        this.pendingLeaderboards.delete(type);
     }
-
-    const profiles = await this.dependencies.api.readLeaderboardViaApi(
-      type,
-      this.dependencies.getAuthApiToken,
-    );
-    this.assertLeaderboardRequestCurrent(generation);
-    return profiles;
   }
 
   public async editUsername(username: string): Promise<UsernameEditResponse> {
@@ -286,8 +225,7 @@ export class ProfileClient {
   }
 
   public resetProfile(): void {
-    this.leaderboardCacheGeneration += 1;
-    this.materialLeaderboardCache.clear();
-    this.materialLeaderboardCacheTime = 0;
+    this.profileGeneration += 1;
+    this.pendingLeaderboards.clear();
   }
 }
