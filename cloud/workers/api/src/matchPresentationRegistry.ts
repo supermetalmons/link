@@ -68,6 +68,8 @@ type RegistrationRow = {
 };
 
 const DIGEST = /^[a-f0-9]{64}$/;
+const READ_CONTROL_SQL =
+  "SELECT * FROM match_presentation_control WHERE singleton = 1";
 
 export function assertMatchPresentationRegistration(
   row: MatchPresentationRegistration,
@@ -135,8 +137,14 @@ export async function readMatchPresentationControl(
 ): Promise<MatchPresentationControl> {
   const row = await db
     .withSession("first-primary")
-    .prepare("SELECT * FROM match_presentation_control WHERE singleton = 1")
+    .prepare(READ_CONTROL_SQL)
     .first<ControlRow>();
+  return parseMatchPresentationControl(row);
+}
+
+function parseMatchPresentationControl(
+  row: ControlRow | null | undefined,
+): MatchPresentationControl {
   if (
     !row ||
     !["legacy", "capture", "durable"].includes(row.phase) ||
@@ -202,21 +210,24 @@ export function buildMatchPresentationRegistrationStatements(
   });
 }
 
-export async function listMatchPresentationRegistrations(
-  db: D1Database,
+function prepareRegistrationRead(
+  session: D1DatabaseSession,
   inviteId: string,
   matchId: string,
-): Promise<MatchPresentationRegistration[]> {
+): D1PreparedStatement {
   if (!isSafeRecordKey(inviteId) || !isSafeRecordKey(matchId))
     throw new TypeError("invalid-presentation-key");
-  const result = await db
-    .withSession("first-primary")
+  return session
     .prepare(
       "SELECT invite_id, match_id, actor_uid, seed_digest, provenance, source_id FROM match_presentation_registrations_canonical WHERE invite_id = ? AND match_id = ? ORDER BY actor_uid",
     )
-    .bind(inviteId, matchId)
-    .all<RegistrationRow>();
-  if (!result.success || result.results.length > 2)
+    .bind(inviteId, matchId);
+}
+
+function parseRegistrations(
+  result: D1Result<RegistrationRow> | undefined,
+): MatchPresentationRegistration[] {
+  if (!result?.success || result.results.length > 2)
     throw new Error("match-presentation-registration-unavailable");
   return result.results.map((row) => {
     const value = {
@@ -230,6 +241,19 @@ export async function listMatchPresentationRegistrations(
     assertMatchPresentationRegistration(value);
     return value;
   });
+}
+
+export async function listMatchPresentationRegistrations(
+  db: D1Database,
+  inviteId: string,
+  matchId: string,
+): Promise<MatchPresentationRegistration[]> {
+  const statement = prepareRegistrationRead(
+    db.withSession("first-primary"),
+    inviteId,
+    matchId,
+  );
+  return parseRegistrations(await statement.all<RegistrationRow>());
 }
 
 export async function prepareCreatedMatchPresentations(
@@ -313,6 +337,36 @@ export async function readRegisteredMatchPresentations(
     inviteId,
     matchId,
   );
+  return readRegisteredSnapshot(env, inviteId, matchId, rows);
+}
+
+export async function readDurableMatchPresentations(
+  env: Env,
+  inviteId: string,
+  matchId: string,
+): Promise<MatchPresentationSnapshot> {
+  const session = env.PROFILE_GAMES_DB.withSession("first-primary");
+  const [control, registrations] = await session.batch([
+    session.prepare(READ_CONTROL_SQL),
+    prepareRegistrationRead(session, inviteId, matchId),
+  ]);
+  if (!control?.success || control.results.length !== 1)
+    throw new Error("match-presentation-control-unavailable");
+  if (
+    parseMatchPresentationControl(control.results[0] as ControlRow).phase !==
+    "durable"
+  )
+    throw new Error("match-presentation-authority-not-active");
+  const rows = parseRegistrations(registrations as D1Result<RegistrationRow>);
+  return readRegisteredSnapshot(env, inviteId, matchId, rows);
+}
+
+async function readRegisteredSnapshot(
+  env: Env,
+  inviteId: string,
+  matchId: string,
+  rows: MatchPresentationRegistration[],
+): Promise<MatchPresentationSnapshot> {
   if (!rows.length) return { matchId, players: {} };
   const snapshot =
     await env.INVITE_REACTIONS.getByName(

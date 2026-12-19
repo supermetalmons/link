@@ -145,6 +145,106 @@ describe("batched automatch coordination", () => {
     await expectIdleSweeps(100, 101);
   });
 
+  it("reads the three idle projection pages and their controls in three primary batches", async () => {
+    const records: Record<string, unknown>[] = [];
+    await withAutomatchTelemetry(
+      env,
+      async (measured) => {
+        const { projectionRecovery: recovery } = createAutomatchPersistence(
+          measured.PROFILE_GAMES_DB,
+          raw,
+        ).client;
+        const empty = { entries: null, scannedIdentities: [] };
+        expect(
+          await recovery.listDueAutomatchTelegramOutboxesPage(100, 10),
+        ).toEqual(empty);
+        expect(
+          await recovery.listDueAutomatchProfileOutboxesPage(100, 10),
+        ).toEqual(empty);
+        expect(
+          await recovery.listMalformedAutomatchProfileOutboxesPage(10),
+        ).toEqual(empty);
+        return new Response("ok");
+      },
+      { sample: () => true, log: (record) => records.push(record) },
+    );
+    expect(records[0]?.d1).toMatchObject({
+      calls: 3,
+      metadataResults: 6,
+      rowsWritten: 0,
+      failedCalls: 0,
+    });
+  });
+
+  it("checks fresh controls even for empty projection results and permits frozen reads", async () => {
+    const { projectionRecovery: recovery } = createAutomatchPersistence(
+      db,
+      raw,
+    ).client;
+    await db
+      .prepare("UPDATE automatch_runtime_control SET state = 'frozen'")
+      .run();
+    expect(await recovery.listDueAutomatchProfileOutboxes(100, 10)).toBeNull();
+    await db.prepare("UPDATE automatch_runtime_control SET epoch = 1.5").run();
+    await expect(
+      recovery.listDueAutomatchTelegramOutboxes(100, 10),
+    ).rejects.toThrow("automatch-control-unavailable");
+    await expect(
+      recovery.listMalformedAutomatchProfileOutboxes(10),
+    ).rejects.toThrow("automatch-control-unavailable");
+  });
+
+  it("rejects incomplete recovery batches even when there is no work", async () => {
+    const database = withAdmissionBatchHooks({
+      async write(run) {
+        const results = await run();
+        results[0]!.results = [];
+        return results;
+      },
+      async readback(run) {
+        return (await run()).slice(0, 1);
+      },
+    });
+    const { projectionRecovery: recovery } = createAutomatchPersistence(
+      database,
+      raw,
+    ).client;
+    await expect(
+      recovery.listDueAutomatchProfileOutboxesPage(100, 10),
+    ).rejects.toThrow("automatch-control-unavailable");
+    await expect(
+      recovery.listMalformedAutomatchProfileOutboxesPage(10),
+    ).rejects.toThrow("automatch-state-unavailable");
+  });
+
+  it("honors cancellation before and after the primary recovery batch", async () => {
+    const controller = new AbortController();
+    const reason = new Error("cancelled-recovery");
+    const prepared: string[] = [];
+    const database = withAdmissionBatchHooks({
+      onPrepare: (sql) => prepared.push(sql),
+      async write(run) {
+        const results = await run();
+        controller.abort(reason);
+        return results;
+      },
+    });
+    const { projectionRecovery: recovery } = createAutomatchPersistence(
+      database,
+      raw,
+    ).client;
+    const read = () =>
+      recovery.listDueAutomatchTelegramOutboxesPage(
+        100,
+        10,
+        [],
+        controller.signal,
+      );
+    await expect(read()).rejects.toBe(reason);
+    await expect(read()).rejects.toBe(reason);
+    expect(prepared).toHaveLength(2);
+  });
+
   it("uses indexed searches for receipt and transition eligibility", async () => {
     const probes: string[] = [];
     const observed = withAdmissionBatchHooks({

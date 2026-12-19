@@ -16,6 +16,8 @@ import { handleInviteWagersRoute } from "../src/inviteWagersRoute.ts";
 import { handleMatchSyncRoute } from "../src/matchSyncRoute.ts";
 import { handleInviteReactionRoute } from "../src/inviteReactionRoute.ts";
 import { handleMatchPresentationRoute } from "../src/matchPresentationRoute.ts";
+import { buildMatchPresentationRegistrationStatements } from "../src/matchPresentationRegistry.ts";
+import { activateDurableMatchPresentationTestState } from "./matchPresentationTestFixture.ts";
 import { socketTestIdentity } from "../test/socketTestSession.ts";
 
 const testEnv = env as Env & { TEST_D1_MIGRATIONS: D1Migration[] };
@@ -491,6 +493,107 @@ describe("focused invite read repository", () => {
     expect(upgrades).toHaveLength(1);
     expect(upgrades[0]!.headers.get("X-Mons-Reaction-Role")).toBe("spectator");
     expect(published).toHaveLength(1);
+  });
+
+  it("admits reaction sockets with one invite batch and one guarded registration batch", async () => {
+    const seedDigest = "a".repeat(64);
+    await activateDurableMatchPresentationTestState(db);
+    await db.batch(
+      buildMatchPresentationRegistrationStatements(
+        db,
+        [
+          {
+            inviteId,
+            matchId: inviteId,
+            actorUid: source.hostId,
+            sourceId: "fixture",
+            provenance: "creation",
+            seedDigest,
+          },
+        ],
+        1,
+      ),
+    );
+    const snapshot = {
+      matchId: inviteId,
+      players: {
+        host: {
+          matchId: inviteId,
+          actorUid: source.hostId,
+          emojiId: 1,
+          aura: "none",
+          revision: 0,
+        },
+      },
+      seedDigests: { host: seedDigest },
+    };
+    for (const [scenario, status, expectedCalls] of [
+      ["participant", 200, [inviteId, "host"]],
+      ["spectator", 200, [inviteId, "spectator"]],
+      ["inactive", 503, []],
+      ["missing-control", 503, []],
+      ["missing-registration", 404, []],
+      ["invalid-registration", 503, []],
+      ["seed-mismatch", 503, [inviteId]],
+    ] as const) {
+      const observed = observe(undefined, (query, rows) => {
+        if (query.includes("FROM match_presentation_control")) {
+          if (scenario === "inactive") return [{ phase: "legacy" }];
+          if (scenario === "missing-control") return [];
+        }
+        if (query.includes("FROM match_presentation_registrations_canonical")) {
+          if (scenario === "missing-registration") return [];
+          if (scenario === "invalid-registration")
+            return [{ ...(rows[0] as object), seed_digest: "invalid" }];
+          if (scenario === "seed-mismatch")
+            return [{ ...(rows[0] as object), seed_digest: "b".repeat(64) }];
+        }
+        return rows;
+      });
+      const calls: string[] = [];
+      const room = {
+        getRegisteredPresentationSnapshot: async (matchId: string) => {
+          calls.push(matchId);
+          return snapshot;
+        },
+        fetch: async (request: Request) => {
+          calls.push(request.headers.get("X-Mons-Reaction-Role")!);
+          return new Response("upgrade");
+        },
+      };
+      const worker = new Proxy(restrictedEnv(observed.database), {
+        get(target, property) {
+          return property === "INVITE_REACTIONS"
+            ? { getByName: () => room }
+            : Reflect.get(target, property);
+        },
+      });
+      const response = await handleInviteReactionRoute(
+        new Request(
+          `https://api.mons.link/invites/${inviteId}/reactions/socket?matchId=${inviteId}`,
+          {
+            headers: {
+              Origin: "https://mons.link",
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": `${REACTION_SOCKET_PROTOCOL}, ${APPLICATION_DATA_SOCKET_PROTOCOL}`,
+              ...(scenario === "spectator"
+                ? {}
+                : { Authorization: "Bearer test.socket.token" }),
+            },
+          },
+        ),
+        worker,
+        ctx,
+        {
+          verifyIdentity: async () => socketTestIdentity(source.hostId),
+          logFailure: () => undefined,
+        },
+      );
+      expect(response.status, scenario).toBe(status);
+      expect(observed.sessions).toEqual(["first-primary", "first-primary"]);
+      expect(observed.batches).toEqual([4, 2]);
+      expect(calls, scenario).toEqual(expectedCalls);
+    }
   });
 
   it.each(["GET", "POST"])(

@@ -274,6 +274,10 @@ test("uses canonical linked-profile ownership and the original participant UID",
     state.dependencies,
   );
   assert.equal(socketResponse.status, 200);
+  assert.deepEqual(state.calls.reads, [
+    "invites/invite-one",
+    "invites/invite-one",
+  ]);
   assert.equal(
     state.socketRequests[0]!.headers.get("X-Mons-Reaction-Role"),
     "host",
@@ -541,6 +545,27 @@ test("limits verified spectators before reading invite or ownership data", async
   assert.equal(state.calls.sockets, 0);
 });
 
+test("keeps pending invite errors distinct for participants and public sockets", async () => {
+  for (const authenticated of [true, false]) {
+    const state = setup({ hostId: "host-login" });
+    const response = await handleInviteReactionRoute(
+      request(true, {
+        headers: {
+          "Sec-WebSocket-Protocol": authenticated
+            ? socketProtocols
+            : REACTION_SOCKET_PROTOCOL,
+        },
+      }),
+      state.env,
+      ctx,
+      state.dependencies,
+    );
+    assert.equal(response.status, authenticated ? 403 : 409);
+    assert.deepEqual(state.calls.reads, ["invites/invite-one"]);
+    assert.equal(state.calls.sockets, 0);
+  }
+});
+
 test("public connection rate exhaustion cannot consume participant admission on the same IP", async () => {
   const state = setup();
   state.env.REACTION_RATE_LIMITER = {
@@ -709,14 +734,6 @@ test("fails closed on auth, rate limit and ownership failures and reports confli
 test("v2 sockets validate registered presentation and negotiate anonymous or participant admission", async () => {
   for (const authenticated of [false, true]) {
     const state = setup();
-    state.repository.readInviteMetadata = async (inviteId) => {
-      state.calls.reads.push(`invites/${inviteId}`);
-      assert.equal(inviteId, "invite-one");
-      return retainedInviteSourceFixture({
-        hostId: "host-login",
-        guestId: "guest-login",
-      });
-    };
     state.dependencies.room!.fetch = async (incoming) => {
       state.socketRequests.push(incoming);
       return new Response("upgrade", {
@@ -758,10 +775,7 @@ test("v2 sockets validate registered presentation and negotiate anonymous or par
       state.socketRequests[0]!.headers.get("X-Mons-Presentation-Canonical"),
       "1",
     );
-    assert.equal(
-      state.calls.reads.some((path) => path.startsWith("players/")),
-      false,
-    );
+    assert.deepEqual(state.calls.reads, ["invites/invite-one"]);
   }
 });
 

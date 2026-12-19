@@ -12,6 +12,7 @@ import { decodeCanonicalInviteParticipants } from "./canonicalInviteParticipants
 import type { InviteReadRepository } from "./inviteReadRepository.ts";
 import { registeredInviteMatchIndex } from "./inviteMatchPolicy.ts";
 import {
+  readDurableMatchPresentations,
   readMatchPresentationControl,
   readRegisteredMatchPresentations,
 } from "./matchPresentationRegistry.ts";
@@ -82,6 +83,27 @@ function requireRegisteredPresentationMatch(
   return index;
 }
 
+async function readActivePresentations(
+  env: Env,
+  inviteId: string,
+  matchId: string,
+  dependencies: MatchPresentationReadDependencies,
+): Promise<MatchPresentationSnapshot> {
+  if (
+    !dependencies.readPresentationControl &&
+    !dependencies.readRegisteredPresentations
+  )
+    return readDurableMatchPresentations(env, inviteId, matchId);
+  const control = await (
+    dependencies.readPresentationControl || readMatchPresentationControl
+  )(env.PROFILE_GAMES_DB);
+  if (control.phase !== "durable")
+    throw new Error("match-presentation-authority-not-active");
+  return (
+    dependencies.readRegisteredPresentations || readRegisteredMatchPresentations
+  )(env, inviteId, matchId);
+}
+
 export async function readMatchPresentationSnapshot(
   env: Env,
   inviteId: string,
@@ -92,14 +114,12 @@ export async function readMatchPresentationSnapshot(
   },
 ): Promise<MatchPresentationSnapshot> {
   requireRegisteredPresentationMatch(inviteId, matchId, invite);
-  const control = await (
-    dependencies.readPresentationControl || readMatchPresentationControl
-  )(env.PROFILE_GAMES_DB);
-  if (control.phase !== "durable")
-    throw new Error("match-presentation-authority-not-active");
-  const current = await (
-    dependencies.readRegisteredPresentations || readRegisteredMatchPresentations
-  )(env, inviteId, matchId);
+  const current = await readActivePresentations(
+    env,
+    inviteId,
+    matchId,
+    dependencies,
+  );
   if (!isMatchPresentationSnapshot(current) || current.matchId !== matchId)
     throw new Error("presentation-unavailable");
   const players = Object.fromEntries(

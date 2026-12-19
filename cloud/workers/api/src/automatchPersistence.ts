@@ -146,7 +146,10 @@ export function createAutomatchPersistence(
     pendingNotifications.add(inviteId);
     await flushNotifications();
   };
-  const store = createAutomatchD1Store(db, { now });
+  const store = createAutomatchD1Store(db, {
+    now,
+    assertRecoveryBackend: assertAutomatchBackend,
+  });
   const control = async () => {
     const value = await readAutomatchRuntimeControl(db);
     assertAutomatchBackend(value);
@@ -382,58 +385,16 @@ export function createAutomatchPersistence(
       withProjectionWrite(inviteId, (guarded) =>
         guarded.transactAutomatchProfileOutbox(inviteId, update, signal),
       ),
-    listDueAutomatchTelegramOutboxes: async (atMs, limit, signal) => {
-      await control();
-      return store.listDueAutomatchTelegramOutboxes(atMs, limit, signal);
-    },
-    listDueAutomatchTelegramOutboxesPage: async (
-      atMs,
-      limit,
-      excludedIdentities,
-      signal,
-    ) => {
-      await control();
-      return store.listDueAutomatchTelegramOutboxesPage(
-        atMs,
-        limit,
-        excludedIdentities,
-        signal,
-      );
-    },
-    listDueAutomatchProfileOutboxes: async (atMs, limit, signal) => {
-      await control();
-      return store.listDueAutomatchProfileOutboxes(atMs, limit, signal);
-    },
-    listDueAutomatchProfileOutboxesPage: async (
-      atMs,
-      limit,
-      excludedIdentities,
-      signal,
-    ) => {
-      await control();
-      return store.listDueAutomatchProfileOutboxesPage(
-        atMs,
-        limit,
-        excludedIdentities,
-        signal,
-      );
-    },
-    listMalformedAutomatchProfileOutboxes: async (limit, signal) => {
-      await control();
-      return store.listMalformedAutomatchProfileOutboxes(limit, signal);
-    },
-    listMalformedAutomatchProfileOutboxesPage: async (
-      limit,
-      excludedIdentities,
-      signal,
-    ) => {
-      await control();
-      return store.listMalformedAutomatchProfileOutboxesPage(
-        limit,
-        excludedIdentities,
-        signal,
-      );
-    },
+    listDueAutomatchTelegramOutboxes: store.listDueAutomatchTelegramOutboxes,
+    listDueAutomatchTelegramOutboxesPage:
+      store.listDueAutomatchTelegramOutboxesPage,
+    listDueAutomatchProfileOutboxes: store.listDueAutomatchProfileOutboxes,
+    listDueAutomatchProfileOutboxesPage:
+      store.listDueAutomatchProfileOutboxesPage,
+    listMalformedAutomatchProfileOutboxes:
+      store.listMalformedAutomatchProfileOutboxes,
+    listMalformedAutomatchProfileOutboxesPage:
+      store.listMalformedAutomatchProfileOutboxesPage,
     commitSessionChanges: (changes, signal) =>
       write(
         "automatch-persistence-patch",

@@ -1,5 +1,6 @@
 import {
   AUTOMATCH_RECORD_TABLES,
+  AutomatchD1Failure,
   type AutomatchRoot,
   type AutomatchRecordSnapshot,
   type RecordRow,
@@ -10,6 +11,11 @@ import {
   type AutomatchOutboxRoot,
 } from "./types.ts";
 import { decodeSnapshot, requireKey, requireRoot } from "./codec.ts";
+import {
+  parseAutomatchRuntimeControlRow,
+  prepareAutomatchRuntimeControlRead,
+} from "./control.ts";
+import type { AutomatchD1StoreOptions } from "./options.ts";
 import { readD1FirstRow } from "../d1Reads.ts";
 import {
   readRecoveryScanIdentities,
@@ -59,7 +65,10 @@ function keyOrderSql(expression: string): string {
     CASE WHEN ${integer} IS NOT NULL THEN length(${expression}) ELSE 0 END, ${expression} COLLATE BINARY`;
 }
 
-export function createAutomatchReads(db: D1Database) {
+export function createAutomatchReads(
+  db: D1Database,
+  assertRecoveryBackend?: AutomatchD1StoreOptions["assertRecoveryBackend"],
+) {
   async function read<Root extends AutomatchRoot>(
     root: Root,
     key: string,
@@ -164,11 +173,23 @@ export function createAutomatchReads(db: D1Database) {
     retainSnapshots = false,
   ): Promise<AutomatchOutboxRecoveryPage<Root>> {
     signal?.throwIfAborted();
-    const rows = await db
-      .withSession("first-primary")
-      .prepare(sql)
-      .bind(...values)
-      .all<RecordRow & { recovery_scan_identity?: unknown }>();
+    const session = db.withSession("first-primary");
+    const query = session.prepare(sql).bind(...values);
+    type RecoveryRow = RecordRow & { recovery_scan_identity?: unknown };
+    let rows: D1Result<RecoveryRow>;
+    if (assertRecoveryBackend) {
+      const [mode, page] = await session.batch<RecoveryRow>([
+        prepareAutomatchRuntimeControlRead(session),
+        query,
+      ]);
+      if (!mode?.success || mode.results.length !== 1)
+        throw new AutomatchD1Failure("automatch-control-unavailable");
+      assertRecoveryBackend(parseAutomatchRuntimeControlRow(mode.results[0]));
+      if (!page?.success) throw new AutomatchD1Failure();
+      rows = page;
+    } else {
+      rows = await query.all<RecoveryRow>();
+    }
     signal?.throwIfAborted();
     const scannedIdentities = readRecoveryScanIdentities(rows.results);
     if (!retainSnapshots || rows.results.length === 0) {

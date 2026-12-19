@@ -35,9 +35,13 @@ export {
 
 export function createAutomatchD1Store(
   db: D1Database,
-  { now = Date.now, writeGuards }: AutomatchD1StoreOptions = {},
+  {
+    now = Date.now,
+    writeGuards,
+    assertRecoveryBackend,
+  }: AutomatchD1StoreOptions = {},
 ) {
-  const reads = createAutomatchReads(db);
+  const reads = createAutomatchReads(db, assertRecoveryBackend);
   const {
     read,
     listAutomatchEntriesByLogin,

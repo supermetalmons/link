@@ -617,12 +617,18 @@ it("bounds failed scheduled workflows and announcement-heavy background recovery
       source,
     ).toHaveLength(expected);
   }
-  expect(observed.PROFILE_GAMES_DB.sessions.length).toBeGreaterThan(0);
-  expect(
-    observed.PROFILE_GAMES_DB.executions.some(
-      ({ session, queries }) => session && queries.length > 1,
-    ),
-  ).toBe(true);
+  const automatchPages = observed.PROFILE_GAMES_DB.executions.filter(
+    ({ queries }) =>
+      queries.some((query) => query.includes("AS recovery_scan_identity")),
+  );
+  expect(automatchPages).toHaveLength(5);
+  for (const { session, queries } of automatchPages) {
+    expect(session).toBe(true);
+    expect(queries).toEqual([
+      expect.stringContaining("FROM automatch_runtime_control"),
+      expect.stringContaining("AS recovery_scan_identity"),
+    ]);
+  }
   expect(
     errors.mock.calls.filter(([value]) =>
       String(value).includes('"event":"scheduled_task_failed"'),

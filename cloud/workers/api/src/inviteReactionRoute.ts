@@ -22,7 +22,10 @@ import {
   type InviteReadRepository,
 } from "./inviteReadRepository.ts";
 import { readBoundedJson } from "./http.ts";
-import { resolveInviteRole } from "./inviteAccess.ts";
+import {
+  resolveInviteRole,
+  resolveInviteRoleFromSnapshot,
+} from "./inviteAccess.ts";
 import type { InviteReactions } from "./inviteReactions.ts";
 import {
   isPresentationMatchId,
@@ -199,26 +202,30 @@ export async function handleInviteReactionRoute(
           "invalid-reaction-protocol",
         );
       }
+      const identity = token
+        ? await (dependencies.verifyIdentity || verifySessionRequest)(
+            new Request(request.url, {
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+            env,
+            ctx,
+          )
+        : null;
+      const attemptsLimited = await reactionRateLimit(
+        env,
+        identity
+          ? `reactions:connect:identity:${identity.uid}`
+          : `reactions:connect:spectator:${ip}`,
+        corsHeaders,
+      );
+      if (attemptsLimited) return attemptsLimited;
+      const invite = await readPresentationInvite(repository, route.inviteId);
       let role: "host" | "guest" | "spectator" = "spectator";
-      let rateKey = `reactions:connect:spectator:${ip}`;
-      let identity: SessionIdentity | null = null;
-      if (token) {
-        identity = await (dependencies.verifyIdentity || verifySessionRequest)(
-          new Request(request.url, {
-            headers: { Authorization: `Bearer ${token}` },
-          }),
-          env,
-          ctx,
-        );
-        const attemptsLimited = await reactionRateLimit(
-          env,
-          `reactions:connect:identity:${identity.uid}`,
-          corsHeaders,
-        );
-        if (attemptsLimited) return attemptsLimited;
-        const resolution = await resolveInviteRole(
+      if (identity) {
+        const resolution = await resolveInviteRoleFromSnapshot(
           identity,
           { inviteId: route.inviteId },
+          invite,
           repository,
         );
         if (
@@ -233,13 +240,13 @@ export async function handleInviteReactionRoute(
           );
         }
         role = resolution.role;
-        rateKey = `reactions:connect:participant:${resolution.actorUid}`;
+        const limited = await reactionRateLimit(
+          env,
+          `reactions:connect:participant:${resolution.actorUid}`,
+          corsHeaders,
+        );
+        if (limited) return limited;
       }
-      const limited = await reactionRateLimit(env, rateKey, corsHeaders);
-      if (limited) return limited;
-      const room =
-        dependencies.room || env.INVITE_REACTIONS.getByName(route.inviteId);
-      const invite = await readPresentationInvite(repository, route.inviteId);
       requirePresentationPair(invite);
       await readMatchPresentationSnapshot(
         env,
@@ -248,6 +255,8 @@ export async function handleInviteReactionRoute(
         invite,
         dependencies,
       );
+      const room =
+        dependencies.room || env.INVITE_REACTIONS.getByName(route.inviteId);
       return await room.fetch(
         new Request("https://reactions.internal/socket", {
           headers: {
