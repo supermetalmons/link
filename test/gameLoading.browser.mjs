@@ -1105,6 +1105,12 @@ test(
               nodes.map((link) => link.getAttribute("href")),
             );
           assert.equal(new Set(links).size, links.length);
+          assert.equal(
+            await page
+              .locator('link[rel="modulepreload"][href^="/assets/react-"]')
+              .getAttribute("fetchpriority"),
+            "low",
+          );
           for (const name of [
             "pendingLogoutWipeBootstrap",
             "logoutOrchestrator",
@@ -1156,6 +1162,51 @@ test(
           await page.route("https://api.mons.link/release", async (route) => {
             checking.resolve();
             await release.promise;
+            await route.fallback();
+          });
+        },
+      },
+    );
+  },
+);
+
+test(
+  "production loads the saved pieces while the main app is still downloading",
+  { skip: benchmark || !process.env.MONS_LOADING_BUILD, timeout: 60_000 },
+  async () => {
+    const app = deferred();
+    await fixture(
+      async ({ page, resources }) => {
+        try {
+          await page.waitForFunction(() =>
+            performance
+              .getEntriesByType("resource")
+              .some(({ name }) => name.includes("/gameAssetsOriginal-")),
+          );
+          assert.equal(await page.locator("#monsboard").count(), 0);
+          assert.ok(
+            !resources.some((path) =>
+              /gameAssetsPixel|gameAssetsPangchiu/.test(path),
+            ),
+          );
+        } finally {
+          app.resolve();
+        }
+        await assertBoardAcceptsInput(page);
+        assert.equal(
+          resources.filter((path) => path.includes("/gameAssetsOriginal-"))
+            .length,
+          1,
+        );
+      },
+      {
+        beforeNavigate: async (page) => {
+          await page.addInitScript(
+            (key) => localStorage.setItem(key, '"Original"'),
+            applicationStorageKey("preferredAssetsSet"),
+          );
+          await page.route(/\/assets\/src-[^/]+\.js$/, async (route) => {
+            await app.promise;
             await route.fallback();
           });
         },

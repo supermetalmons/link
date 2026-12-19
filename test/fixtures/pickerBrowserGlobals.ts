@@ -197,6 +197,7 @@ type TopRightState = {
   outsideDismissed: boolean;
 };
 type TopRightHarness = {
+  initialStatusIconCount: number;
   required: RequiredValue;
   environment: {
     calls: [string, ...unknown[]][];

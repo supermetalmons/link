@@ -1,7 +1,7 @@
 import { forwardRef } from "react";
 import styled, { css } from "styled-components";
+import { emojis } from "../content/emojis";
 import { useGameAssets } from "../hooks/useGameAssets";
-import { useEmojis } from "../hooks/useEmojis";
 import { TopRightPopoverBase } from "./TopRightPopoverBase";
 
 export const HowToPlayPopoverSurface = styled(TopRightPopoverBase)`
@@ -17,6 +17,10 @@ export const HowToPlayPopoverSurface = styled(TopRightPopoverBase)`
   flex-grow: 1;
   transform: none;
   transition: none;
+
+  &[aria-hidden="true"] {
+    display: none;
+  }
 
   &:focus-visible {
     outline: none;
@@ -64,7 +68,6 @@ export const HowToPlaySeparator = ({
 
 export const HowToPlayContent = () => {
   const { assets } = useGameAssets();
-  const { emojis } = useEmojis();
 
   const getIconImage = (iconName: string) =>
     assets?.[iconName]
@@ -73,10 +76,7 @@ export const HowToPlayContent = () => {
 
   const getEmojiImage = (
     emojiName: "statusMove" | "statusAction" | "statusMana",
-  ) =>
-    emojis?.[emojiName]
-      ? `data:image/png;base64,${emojis[emojiName]}`
-      : ICON_FALLBACK;
+  ) => `data:image/png;base64,${emojis[emojiName]}`;
 
   return (
     <>

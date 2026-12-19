@@ -1,3 +1,5 @@
+import { go } from "../game/gameController";
+import { markMainGameRoutePrepared } from "../game/mainGameLoadState";
 import {
   beginMatchSession,
   getCurrentSessionEpoch,
@@ -5,6 +7,10 @@ import {
   incrementSessionEpoch,
 } from "../game/matchSession";
 import { getLifecycleCounters } from "../lifecycle/lifecycleDiagnostics";
+import {
+  teardownMatchScope,
+  teardownProfileScope,
+} from "../lifecycle/lifecycleManager";
 import {
   initializeNavigation,
   pushRoutePath,
@@ -137,10 +143,8 @@ const applyPathForTarget = (target: RouteState, replace = false) => {
 
 const bootstrapForRoute = async (target: RouteState) => {
   await waitForBoardRoot();
-  const gameController = await import("../game/gameController");
-  await gameController.go(target);
-  const mainGameLoadState = await import("../game/mainGameLoadState");
-  mainGameLoadState.markMainGameRoutePrepared();
+  await go(target);
+  markMainGameRoutePrepared();
 };
 
 const runTransition = async (
@@ -207,10 +211,9 @@ const runTransition = async (
       applyPathForTarget(target, options?.replace === true);
     }
     syncEventModalToRoute(target);
-    const lifecycleManager = await import("../lifecycle/lifecycleManager");
-    lifecycleManager.teardownMatchScope(target);
+    teardownMatchScope(target);
     if (options?.resetProfileScope) {
-      lifecycleManager.teardownProfileScope();
+      teardownProfileScope();
     }
     beginMatchSession();
     await bootstrapForRoute(target);
@@ -225,8 +228,7 @@ const runTransition = async (
     const shouldRecoverToHome =
       error instanceof Error && error.message === INVALID_SNAPSHOT_ROUTE_ERROR;
     try {
-      const lifecycleManager = await import("../lifecycle/lifecycleManager");
-      lifecycleManager.teardownMatchScope();
+      teardownMatchScope();
       const recoveryTarget = shouldRecoverToHome
         ? createHomeTarget()
         : getCurrentRouteState();
@@ -286,8 +288,7 @@ export const transitionToHome = async (options?: TransitionToHomeOptions) => {
       ...(options?.replace === undefined ? {} : { replace: options.replace }),
     });
   } else if (options?.resetProfileScope) {
-    const lifecycleManager = await import("../lifecycle/lifecycleManager");
-    lifecycleManager.teardownProfileScope();
+    teardownProfileScope();
   }
 };
 

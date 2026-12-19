@@ -168,6 +168,9 @@ window.topRightHarness = {
   unmount() { flushSync(() => root.unmount()); root = null; return getState(); },
 };
 render();
+window.topRightHarness.initialStatusIconCount = document.querySelectorAll(
+  '#top-right-more-popover .emoji-image[src^="data:image/png;base64,"]'
+).length;
 `;
 
 /** @param {string} value */
@@ -182,7 +185,6 @@ const stubSources = new Map([
     "hooks/useGameAssets",
     "export const useGameAssets = () => ({ assets: null });",
   ],
-  ["hooks/useEmojis", "export const useEmojis = () => ({ emojis: null });"],
   ["hooks/useMaterialImages", "export const useMaterialImages = () => ({});"],
   [
     "ui/Leaderboard",
@@ -415,6 +417,15 @@ test(
     });
   },
 );
+
+test("help includes all three status icons on the first render", async () => {
+  await fixture(async (page) => {
+    assert.equal(
+      await page.evaluate(() => window.topRightHarness.initialStatusIconCount),
+      3,
+    );
+  });
+});
 
 test(
   "opening and Escape focus each dialog and its matching trigger",

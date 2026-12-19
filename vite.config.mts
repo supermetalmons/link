@@ -58,11 +58,20 @@ const preloadBootstrap = (): Plugin => ({
         visit(file);
       }
     }
+    const reactChunk = Object.values(bundle).find(
+      (entry) => entry.type === "chunk" && entry.name === "react",
+    );
+    if (reactChunk) visit(reactChunk.fileName);
     return [...visited]
       .filter((file) => !alreadyLoaded.has(file))
       .map((file) => ({
         tag: "link",
-        attrs: { rel: "modulepreload", crossorigin: true, href: `/${file}` },
+        attrs: {
+          rel: "modulepreload",
+          crossorigin: true,
+          href: `/${file}`,
+          ...(file === reactChunk?.fileName && { fetchpriority: "low" }),
+        },
         injectTo: "head",
       }));
   },
@@ -125,6 +134,18 @@ export default defineConfig(({ command, mode, isPreview }) => {
     },
     build: {
       outDir: "build",
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: "react",
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              },
+            ],
+          },
+        },
+      },
     },
   };
 });

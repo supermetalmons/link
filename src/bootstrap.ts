@@ -47,6 +47,12 @@ void startApplicationData({
     startInitialEventBootstrap(initialRoute);
     startInitialGameBootstrap(initialRoute);
     startInitialIdentityBootstrap();
+    const appearance = document.monsEarlyBoardAppearance;
+    if (appearance) {
+      void import("./assets/gameAssetsLoader")
+        .then(({ loadGameAssets }) => loadGameAssets(appearance.assetsSet))
+        .catch(() => {});
+    }
     await import("./index");
   },
   onBlocked: showBlocked,

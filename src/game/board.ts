@@ -1,7 +1,7 @@
 import type { Aura } from "@mons/shared/appearance";
 import * as MonsRules from "mons-rules";
 import { cropAddress } from "@mons/shared/profiles";
-import type { EmojiId } from "../content/emojis";
+import { emojis, type EmojiId } from "../content/emojis";
 import * as SVG from "../utils/svg";
 import { gameInputRuntime } from "./gameInputPort";
 import {
@@ -400,8 +400,6 @@ export function setWagerSlotLayouts(
     wagerRuntime.setWagerSlotLayouts(null);
   }
 }
-
-const emojis = (await import("../content/emojis")).emojis;
 
 let currentTextAnimation: {
   isAnimating: boolean;

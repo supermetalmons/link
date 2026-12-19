@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import styled from "styled-components";
+import { emojis } from "../content/emojis";
 import { showShinyCard } from "./shinyCardUiPort";
 import { AvatarImage } from "./AvatarImage";
 import type { LeaderboardEntry, LeaderboardType } from "./leaderboardCache";
@@ -822,5 +823,3 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
     </LeaderboardContainer>
   );
 };
-
-const emojis = (await import("../content/emojis")).emojis;

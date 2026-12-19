@@ -10,7 +10,6 @@ import {
   didToggleMoveHistoryBoardFlip,
 } from "../game/gameController";
 import { useGameAssets } from "../hooks/useGameAssets";
-import { useEmojis } from "../hooks/useEmojis";
 import type {
   MoveHistoryEntry,
   MoveHistorySegment,
@@ -18,6 +17,7 @@ import type {
   MoveHistorySegmentRole,
 } from "../game/moveEventStrings";
 import { colors } from "../content/boardStyles";
+import { emojis } from "../content/emojis";
 import {
   getMoveHistoryPopupFollowingLatest,
   setMoveHistoryPopupFollowingLatest,
@@ -300,7 +300,6 @@ const EventText = styled.span`
 
 const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const { assets } = useGameAssets();
-  const { emojis } = useEmojis();
   const [version, setVersion] = React.useState(0);
   const items = React.useMemo<MoveHistoryEntry[]>(() => {
     void version;
@@ -548,9 +547,6 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
         );
       }
       if (token.type === "emoji") {
-        const src = emojis?.[token.emoji]
-          ? `data:image/png;base64,${emojis[token.emoji]}`
-          : "data:image/svg+xml,%3Csvg width='20' height='20' viewBox='0 0 20 20' xmlns='http://www.w3.org/2000/svg'%3E%3Ccircle cx='10' cy='10' r='8' fill='%23cccccc' fill-opacity='0.5'/%3E%3C/svg%3E";
         const EmojiComponent =
           token.emoji === "statusAction" || token.emoji === "statusPotion"
             ? ActionEmojiIcon
@@ -558,7 +554,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
         return (
           <EmojiComponent
             key={`emoji-${tokenIndex}`}
-            src={src}
+            src={`data:image/png;base64,${emojis[token.emoji]}`}
             alt={token.alt}
           />
         );
@@ -617,7 +613,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
       }
       return <EventText key={`text-${tokenIndex}`}>{token.text}</EventText>;
     },
-    [getIconImage, emojis],
+    [getIconImage],
   );
 
   const renderSegment = React.useCallback(
