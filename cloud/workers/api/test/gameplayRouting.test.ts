@@ -4,6 +4,7 @@ import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import { matchDocumentFixture } from "./matchRecordFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { decodeAutomatchEntry } from "../../../runtime/automatchRecords.js";
 import {
   WAGER_FROZEN_READ_PATH,
@@ -823,6 +824,78 @@ function withMatchControl(
     env: { ...TELEGRAM_TEST_ENV, PROFILE_GAMES_DB: db },
     reads: () => reads,
   };
+}
+
+test("a move rechecks match writes after a freeze during final profile approval", async (t) => {
+  const route = routes.find(({ path }) => path === "/matches/move")!;
+  const f = fixture(route);
+  delete f.dependencies.move;
+  let state: MatchControlState = "active";
+  const control = withMatchControl(() => state);
+  const room = t.mock.fn(() => assert.fail("unexpected room access"));
+  f.dependencies.assertMutationAllowed = async () => {
+    await setImmediate();
+    state = "frozen";
+  };
+  const response = await handleRequest(
+    request(route.path, route.body),
+    {
+      ...control.env,
+      INVITE_REACTIONS: { ...control.env.INVITE_REACTIONS, getByName: room },
+    },
+    { gameplay: f.dependencies },
+    f.context,
+  );
+  assert.equal(response.status, 503);
+  assert.equal(control.reads(), 2);
+  assert.equal(room.mock.callCount(), 0);
+});
+
+for (const state of ["active", "frozen"] as const) {
+  test(`move rejection with ${state} match control does not wait for the profile read`, async (t) => {
+    const env = withProfileControl(withMatchControl(state).env, "active");
+    const profile = Promise.withResolvers<never>();
+    const statement = env.PROFILE_DB.prepare(
+      "SELECT state FROM profile_canonical_control WHERE singleton = 1",
+    );
+    const read = t.mock.method(statement, "all", () => profile.promise);
+    const input = request("/matches/move");
+    const pending = handleRequest(
+      input,
+      env,
+      {},
+      { waitUntil: () => undefined },
+    );
+    const response = await Promise.race([pending, setImmediate()]);
+    profile.reject(new Error("profile unavailable"));
+    assert.equal(read.mock.callCount(), 1);
+    assert.ok(response, "response blocked on profile read");
+    assert.equal(response.status, state === "active" ? 401 : 503);
+    assert.equal(input.bodyUsed, false);
+  });
+}
+
+for (const authenticated of [false, true]) {
+  test(`move profile freeze respects authentication before reading the body (authenticated=${authenticated})`, async () => {
+    const input = request("/matches/move");
+    const response = await handleRequest(
+      input,
+      withProfileControl(TELEGRAM_TEST_ENV, "frozen"),
+      authenticated
+        ? { gameplay: { verifyIdentity: async () => ({ uid }) } }
+        : {},
+      { waitUntil: () => assert.fail("unexpected background work") },
+    );
+    assert.equal(response.status, authenticated ? 503 : 401);
+    assert.equal(input.bodyUsed, false);
+    assert.deepEqual(await response.json(), {
+      ok: false,
+      error: authenticated ? "unavailable" : "unauthenticated",
+      message: authenticated
+        ? "profile-writes-disabled"
+        : "authentication-required",
+    });
+  });
 }
 
 for (const changeEpoch of [false, true]) {

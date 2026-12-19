@@ -1,4 +1,5 @@
 import type { GameplayPath } from "@mons/shared/api-contracts";
+import { MATCH_MOVE_PATH } from "@mons/shared/game-sessions";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import { authJsonResponse, getAuthCorsHeaders } from "./authHttp.ts";
 import { authenticatedPost } from "./authenticatedPost.ts";
@@ -66,6 +67,12 @@ async function handleGameplayRouteInternal(
   )
     return handleGameplayRequest(request, env, ctx, dependencies);
   try {
+    const moveProfileCheck =
+      pathname === MATCH_MOVE_PATH
+        ? assertProfileMutationAllowed(env)
+        : undefined;
+    // Early match or auth failures can return without awaiting this check.
+    void moveProfileCheck?.catch(() => undefined);
     const control = await requireActiveDurableMatchState(env.PROFILE_GAMES_DB);
     return await handleGameplayRequest(
       request,
@@ -73,6 +80,7 @@ async function handleGameplayRouteInternal(
       ctx,
       dependencies,
       control.epoch,
+      moveProfileCheck,
     );
   } catch (error) {
     let headers: Record<string, string> = { Vary: "Origin" };
@@ -98,6 +106,7 @@ async function handleGameplayRequest(
   ctx: WorkerExecutionContext,
   dependencies: GameplayRouteDependencies = {},
   admittedMatchEpoch?: number,
+  moveProfileCheck?: Promise<void>,
 ): Promise<Response> {
   return authenticatedPost(
     request,
@@ -161,7 +170,7 @@ async function handleGameplayRequest(
         ...(admittedMatchEpoch === undefined ? {} : { admittedMatchEpoch }),
       });
       if (!route.readOnly) {
-        await assertProfileMutationAllowed(env);
+        await (moveProfileCheck ?? assertProfileMutationAllowed(env));
       }
       await boundRoute.beforeBody?.();
       const prepared = await prepareGameplayRoute(request, boundRoute);
