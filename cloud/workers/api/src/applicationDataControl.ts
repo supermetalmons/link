@@ -8,17 +8,33 @@ import {
 export { applicationWriteFenceSql } from "../../../runtime/application-fence.js";
 export * from "./applicationDataRecords.ts";
 
+export function prepareApplicationControlRead(
+  db: Pick<D1Database, "prepare">,
+): D1PreparedStatement {
+  return db.prepare(
+    "SELECT singleton, generation, data_epoch, phase, migration_id FROM application_data_control WHERE singleton = 1",
+  );
+}
+
+export function parseApplicationControlResult(
+  result: D1Result | undefined,
+): ApplicationDataControl {
+  if (
+    result?.success !== true ||
+    !Array.isArray(result.results) ||
+    result.results.length !== 1
+  )
+    throw new ApplicationDataUnavailable();
+  return parseApplicationDataControl(result.results[0]);
+}
+
 export async function readApplicationDataControl(
   database: D1Database,
 ): Promise<ApplicationDataControl> {
-  const rows = await database
-    .withSession("first-primary")
-    .prepare(
-      "SELECT singleton, generation, data_epoch, phase, migration_id FROM application_data_control WHERE singleton = 1",
-    )
-    .all<unknown>();
-  if (rows.results.length !== 1) throw new ApplicationDataUnavailable();
-  return parseApplicationDataControl(rows.results[0]);
+  const rows = await prepareApplicationControlRead(
+    database.withSession("first-primary"),
+  ).all<unknown>();
+  return parseApplicationControlResult(rows);
 }
 
 export function applicationWriteBatch(

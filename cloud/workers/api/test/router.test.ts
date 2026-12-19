@@ -144,7 +144,7 @@ async function responseValue(response: Response) {
   };
 }
 
-test("HTTP admission uses one primary read per request and skips preflight", async () => {
+test("HTTP admission combines the gate and insert and skips preflight", async () => {
   const calls: number[] = [];
   for (const [path, method, status] of [
     ["/nfts", "OPTIONS", 204],
@@ -159,7 +159,7 @@ test("HTTP admission uses one primary read per request and skips preflight", asy
     );
     assert.equal(response.status, status);
   }
-  assert.deepEqual(calls, [0, 1, 3, 3]);
+  assert.deepEqual(calls, [0, 1, 2, 2]);
 });
 
 test("missing context rejects each protected route before method, origin, body, or dependencies", async () => {

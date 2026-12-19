@@ -1,6 +1,8 @@
 import {
   ApplicationDataUnavailable,
-  readApplicationDataControl,
+  isApplicationIdentifier,
+  parseApplicationControlResult,
+  prepareApplicationControlRead,
   type ApplicationDataControl,
   type ApplicationWriteContext,
 } from "./applicationDataControl.ts";
@@ -16,6 +18,34 @@ export type ApplicationAdmission = ApplicationWriteContext & {
   kind: "business";
 };
 
+const INSERT_ADMISSION = `INSERT INTO application_data_admissions
+  (operation_id, generation, data_epoch, kind, started_at_ms, status, failure_code, parent_operation_id)`;
+
+const ADMIT_CURRENT = `${INSERT_ADMISSION}
+  SELECT ?1, generation, data_epoch, ?2, ?3, 'running', NULL, ?4
+  FROM application_data_control
+  WHERE singleton = 1 AND data_epoch = ?5
+    AND generation BETWEEN 1 AND 9007199254740991
+    AND (?6 IS NULL OR generation = ?6)
+    AND (phase = 'active' OR (phase = 'closing' AND ?4 IS NOT NULL AND migration_id IS NOT NULL))
+    AND (migration_id IS NULL OR (
+      length(migration_id) BETWEEN 1 AND 256 AND instr(migration_id, char(0)) = 0
+      AND migration_id NOT GLOB '*[^!-~]*'
+    ))`;
+
+function assertAdmissionInsert(
+  result: D1Result | undefined,
+  expectedChanges: 0 | 1,
+): void {
+  if (
+    result?.success !== true ||
+    !Array.isArray(result.results) ||
+    result.results.length !== 0 ||
+    result.meta?.changes !== expectedChanges
+  )
+    throw new ApplicationDataUnavailable();
+}
+
 export async function beginApplicationAdmission(
   database: D1Database,
   operation: ApplicationOperation,
@@ -23,45 +53,80 @@ export async function beginApplicationAdmission(
   nowMs: number,
   parent?: ApplicationAdmission,
 ): Promise<ApplicationAdmission> {
-  if (!Number.isSafeInteger(nowMs) || nowMs < 0)
+  const kind = typeof operation === "string" ? operation : operation.kind;
+  if (
+    !Number.isSafeInteger(nowMs) ||
+    nowMs < 0 ||
+    (dataEpoch !== 0 && dataEpoch !== 1) ||
+    (parent &&
+      (kind !== "rpc" ||
+        parent.dataEpoch !== dataEpoch ||
+        !Number.isSafeInteger(parent.generation) ||
+        !isApplicationIdentifier(parent.operationId)))
+  )
     throw new ApplicationDataUnavailable();
-  const { kind, control } =
-    typeof operation === "string"
-      ? { kind: operation, control: await readApplicationDataControl(database) }
-      : operation;
+  const operationId = crypto.randomUUID();
+  let control: ApplicationDataControl;
+  let admitted = false;
+  if (typeof operation === "string") {
+    try {
+      const session = database.withSession("first-primary");
+      const results = await session.batch([
+        prepareApplicationControlRead(session),
+        session
+          .prepare(ADMIT_CURRENT)
+          .bind(
+            operationId,
+            kind,
+            nowMs,
+            parent?.operationId ?? null,
+            dataEpoch,
+            parent?.generation ?? null,
+          ),
+      ]);
+      if (!Array.isArray(results) || results.length !== 2)
+        throw new ApplicationDataUnavailable();
+      control = parseApplicationControlResult(results[0]);
+      // Only simple migration IDs can be admitted before full identifier validation.
+      admitted =
+        control.migrationId === null || /^[!-~]+$/.test(control.migrationId);
+      assertAdmissionInsert(results[1], admitted ? 1 : 0);
+    } catch (error) {
+      if (kind === "http") throw new ApplicationDataUnavailable();
+      throw error;
+    }
+  } else {
+    control = operation.control;
+  }
   if (
     control.dataEpoch !== dataEpoch ||
     (control.phase !== "active" &&
       !(control.phase === "closing" && kind === "rpc" && parent)) ||
-    (parent &&
-      (kind !== "rpc" ||
-        parent.dataEpoch !== dataEpoch ||
-        parent.generation !== control.generation))
+    (parent && parent.generation !== control.generation)
   )
     throw new ApplicationDataUnavailable();
-  const operationId = crypto.randomUUID();
-  const result = await database
-    .prepare(
-      "INSERT INTO application_data_admissions (operation_id, generation, data_epoch, kind, started_at_ms, status, failure_code, parent_operation_id) VALUES (?, ?, ?, ?, ?, 'running', NULL, ?)",
-    )
-    .bind(
-      operationId,
-      control.generation,
-      dataEpoch,
-      kind,
-      nowMs,
-      parent?.operationId ?? null,
-    )
-    .run()
-    .catch((error: unknown) => {
-      if (
-        kind === "http" &&
-        classifyD1Failure(error) === "application-admission-closed"
+  if (!admitted) {
+    const result = await database
+      .prepare(`${INSERT_ADMISSION} VALUES (?, ?, ?, ?, ?, 'running', NULL, ?)`)
+      .bind(
+        operationId,
+        control.generation,
+        dataEpoch,
+        kind,
+        nowMs,
+        parent?.operationId ?? null,
       )
-        throw new ApplicationDataUnavailable();
-      throw error;
-    });
-  if (result.meta.changes !== 1) throw new ApplicationDataUnavailable();
+      .run()
+      .catch((error: unknown) => {
+        if (
+          kind === "http" &&
+          classifyD1Failure(error) === "application-admission-closed"
+        )
+          throw new ApplicationDataUnavailable();
+        throw error;
+      });
+    assertAdmissionInsert(result, 1);
+  }
   return {
     kind: "business",
     operationId,

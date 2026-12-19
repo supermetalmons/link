@@ -11,17 +11,21 @@ const transactions = new AsyncLocalStorage<{
   operationId: string;
 }>();
 
-export async function initializeApplicationObjectControl(
-  storage: DurableObjectStorage,
-  context: ApplicationWriteContext,
-): Promise<void> {
-  const present =
+function hasApplicationObjectControl(storage: DurableObjectStorage): boolean {
+  return (
     storage.sql
       .exec(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'application_data_control'",
       )
-      .toArray().length !== 0;
-  if (present) return;
+      .toArray().length !== 0
+  );
+}
+
+export async function initializeApplicationObjectControl(
+  storage: DurableObjectStorage,
+  context: ApplicationWriteContext,
+): Promise<void> {
+  if (hasApplicationObjectControl(storage)) return;
   if (context.dataEpoch === 1) {
     const tables = storage.sql
       .exec(
@@ -70,17 +74,30 @@ BEGIN SELECT RAISE(ABORT, 'application-write-fenced'); END`);
   });
 }
 
+export function readApplicationObjectControl(storage: DurableObjectStorage) {
+  try {
+    return parseApplicationDataControl(
+      storage.sql
+        .exec(
+          "SELECT singleton, generation, data_epoch, phase, migration_id FROM application_data_control WHERE singleton = 1",
+        )
+        .toArray()[0],
+    );
+  } catch (error) {
+    if (
+      error instanceof ApplicationDataUnavailable ||
+      hasApplicationObjectControl(storage)
+    )
+      throw error;
+    throw new ApplicationDataUnavailable();
+  }
+}
+
 export function assertApplicationObjectAdmission(
   storage: DurableObjectStorage,
   context: ApplicationWriteContext,
 ): void {
-  const control = parseApplicationDataControl(
-    storage.sql
-      .exec(
-        "SELECT singleton, generation, data_epoch, phase, migration_id FROM application_data_control WHERE singleton = 1",
-      )
-      .toArray()[0],
-  );
+  const control = readApplicationObjectControl(storage);
   if (
     control.generation !== context.generation ||
     control.dataEpoch !== context.dataEpoch ||

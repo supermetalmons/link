@@ -9,7 +9,7 @@ import { isCanonicalLoginUid, isSafeRecordKey } from "./recordKeys.ts";
 import {
   readSocketSession,
   socketSessionCurrent,
-  SocketSessions,
+  type SocketSessions,
 } from "./socketSession.ts";
 import { acceptRoomSocket, sendSocketSnapshot } from "./socketUpgrade.ts";
 
@@ -18,13 +18,14 @@ export const MAX_EVENT_UPDATE_SOCKETS_PER_USER = 4;
 const MAX_EVENT_UPDATE_SOCKETS_PER_IP = 32;
 
 type EventUpdatesDependencies = {
+  sessions: SocketSessions;
   storage: DurableObjectStorage;
   epoch: string;
   readRevision(eventId: string): Promise<number>;
 };
 
 export class EventUpdatesRoom {
-  readonly sessions: SocketSessions;
+  private readonly sessions: SocketSessions;
   private readonly epoch: string;
   private alarmTail: Promise<void> = Promise.resolve();
 
@@ -33,7 +34,7 @@ export class EventUpdatesRoom {
     private readonly dependencies: EventUpdatesDependencies,
   ) {
     this.epoch = requireEventBookmarkEpoch(dependencies.epoch);
-    this.sessions = new SocketSessions(ctx);
+    this.sessions = dependencies.sessions;
     dependencies.storage.sql
       .exec(`CREATE TABLE IF NOT EXISTS event_update_state (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

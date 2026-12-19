@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { REACTION_HEARTBEAT_REQUEST } from "@mons/shared/reactions";
 import type {
   ApplicationAdmission,
   ApplicationAdmissionKind,
@@ -19,10 +20,11 @@ import {
   readApplicationRpcAdmission,
 } from "./applicationRoomRpc.ts";
 import { EventUpdatesRoom } from "./eventUpdatesRoom.ts";
-import { closeOnMaintenance } from "./socketSession.ts";
+import { closeOnMaintenance, SocketSessions } from "./socketSession.ts";
 
 export class EventUpdates extends DurableObject<Env> {
   private initialization: Promise<void> | null = null;
+  private readonly sessions = new SocketSessions(this.ctx);
   private room!: EventUpdatesRoom;
 
   private async ensureRuntime(): Promise<void> {
@@ -37,6 +39,7 @@ export class EventUpdates extends DurableObject<Env> {
         assertApplicationObjectAdmission(this.ctx.storage, admission());
         const env = scopedApplicationEnv(this.env);
         this.room = new EventUpdatesRoom(this.ctx, {
+          sessions: this.sessions,
           storage: fenceApplicationObjectStorage(this.ctx.storage, admission),
           epoch: env.EVENT_DB_BOOKMARK_EPOCH,
           readRevision: async (eventId) => {
@@ -102,17 +105,22 @@ export class EventUpdates extends DurableObject<Env> {
     return this.withApplicationOperation("alarm", () => this.room.alarm());
   }
 
-  webSocketMessage(
+  async webSocketMessage(
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    return this.withApplicationOperation("socket", async () => {
-      this.room.sessions.handleMessage(
-        socket,
-        message,
-        "Event sockets are receive-only",
-      );
-    }).catch(closeOnMaintenance(socket));
+    try {
+      if (message === REACTION_HEARTBEAT_REQUEST) {
+        await this.sessions.heartbeat(socket, this.env.PROFILE_GAMES_DB);
+        return;
+      }
+      await this.withApplicationOperation("socket", async () => {
+        if (this.sessions.active(socket))
+          socket.close(1008, "Event sockets are receive-only");
+      });
+    } catch (error) {
+      closeOnMaintenance(socket)(error);
+    }
   }
 
   webSocketClose(socket: WebSocket): Promise<void> {

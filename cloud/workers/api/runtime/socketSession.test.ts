@@ -17,7 +17,8 @@ import {
 import { env as rawEnv } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApplicationDataUnavailable } from "../src/applicationDataControl.ts";
-import type { InviteReactions } from "../src/inviteReactions.ts";
+import { collectD1Telemetry } from "../src/d1Telemetry.ts";
+import { InviteReactions } from "../src/inviteReactions.ts";
 import { closeOnMaintenance, SocketSessions } from "../src/socketSession.ts";
 import type {
   MatchStateSyncReadRequest,
@@ -225,6 +226,92 @@ afterEach(async () => {
 });
 
 describe("socket session lifetime", () => {
+  it("answers cold and warm heartbeats with a fresh primary read and no writes", async () => {
+    const { room, inviteId } = await fixture();
+    const client = await connect(
+      room,
+      "matches",
+      inviteId,
+      Date.now() + 300_000,
+    );
+    await runInCanonicalMatchRoom(room, async (_instance, state) => {
+      const socket = state.getWebSockets()[0]!;
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      const metrics: unknown[] = [];
+      try {
+        await collectD1Telemetry(
+          rawEnv,
+          async (measured) => {
+            const target = new InviteReactions(state, measured);
+            await target.webSocketMessage(socket, REACTION_HEARTBEAT_REQUEST);
+            await target.webSocketMessage(socket, REACTION_HEARTBEAT_REQUEST);
+          },
+          { onComplete: ({ d1 }) => metrics.push(d1) },
+        );
+        expect(metrics).toMatchObject([
+          { calls: 2, metadataResults: 2, rowsWritten: 0 },
+        ]);
+        expect(exec.mock.calls.map(([query]) => query)).toEqual([
+          expect.stringMatching(/^SELECT .* FROM application_data_control/),
+          expect.stringMatching(/^SELECT .* FROM application_data_control/),
+        ]);
+      } finally {
+        exec.mockRestore();
+      }
+    });
+    expect(await client.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
+    expect(await client.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
+  });
+
+  it.each(["global", "local", "epoch", "generation"])(
+    "closes heartbeats on a %s control mismatch without a pong",
+    async (mismatch) => {
+      const { room, inviteId } = await fixture();
+      const client = await connect(room, "metadata", inviteId, null);
+      await runInCanonicalMatchRoom(room, async (instance, state) => {
+        const socket = state.getWebSockets()[0]!;
+        const db = env.PROFILE_GAMES_DB;
+        if (mismatch === "global")
+          await db
+            .prepare(
+              "UPDATE application_data_control SET phase = 'closing', migration_id = 'test'",
+            )
+            .run();
+        else if (mismatch === "generation")
+          state.storage.sql.exec(
+            "UPDATE application_data_control SET generation = generation + 1",
+          );
+        else if (mismatch === "epoch")
+          state.storage.sql.exec(
+            "UPDATE application_data_control SET data_epoch = 0",
+          );
+        else
+          state.storage.sql.exec(
+            "UPDATE application_data_control SET phase = 'closed', migration_id = 'test'",
+          );
+        try {
+          await instance.webSocketMessage(socket, REACTION_HEARTBEAT_REQUEST);
+        } finally {
+          if (mismatch === "global")
+            await db
+              .prepare(
+                "UPDATE application_data_control SET phase = 'active', migration_id = NULL",
+              )
+              .run();
+          else if (mismatch === "generation") {
+            await state.storage.deleteAlarm();
+            rooms.splice(rooms.indexOf(room), 1);
+          } else
+            state.storage.sql.exec(
+              "UPDATE application_data_control SET phase = 'active', migration_id = NULL, data_epoch = 1",
+            );
+        }
+      });
+      expect(await client.closed).toBe(1012);
+      expect(client.messages).toEqual([]);
+    },
+  );
+
   it("decodes once per heartbeat, expiry pass, reaction and presentation broadcast", async () => {
     const { room, inviteId } = await fixture();
     const expiry = Date.now() + 300_000;
@@ -236,13 +323,7 @@ describe("socket session lifetime", () => {
       expect(sessions.nextExpiry()).toBe(expiry);
       expect(reads).toHaveBeenCalledOnce();
       reads.mockClear();
-      expect(
-        sessions.handleMessage(
-          socket,
-          REACTION_HEARTBEAT_REQUEST,
-          "receive-only",
-        ),
-      ).toBe("heartbeat");
+      expect(await sessions.heartbeat(socket, env.PROFILE_GAMES_DB)).toBe(true);
       expect(reads).toHaveBeenCalledOnce();
       reads.mockClear();
       await instance.publish("host-login", {

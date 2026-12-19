@@ -1,9 +1,11 @@
-import {
-  REACTION_HEARTBEAT_REQUEST,
-  REACTION_HEARTBEAT_RESPONSE,
-} from "@mons/shared/reactions";
+import { APPLICATION_DATA_EPOCH } from "@mons/shared/data-contract";
+import { REACTION_HEARTBEAT_RESPONSE } from "@mons/shared/reactions";
 import { isSessionId } from "@mons/shared/session-auth";
-import { ApplicationDataUnavailable } from "./applicationDataControl.ts";
+import {
+  ApplicationDataUnavailable,
+  readApplicationDataControl,
+} from "./applicationDataControl.ts";
+import { readApplicationObjectControl } from "./applicationObjectStorage.ts";
 import type { SessionIdentity } from "./sessionAuth.ts";
 import {
   nextSocketAttachmentExpiry,
@@ -81,6 +83,7 @@ function sendMessage(socket: WebSocket, message: string): void {
 
 export class SocketSessions {
   private readonly ctx: DurableObjectState;
+  private checkedExpiry = false;
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
@@ -135,26 +138,34 @@ export class SocketSessions {
     }
   }
 
-  handleMessage(
-    socket: WebSocket,
-    message: string | ArrayBuffer,
-    receiveOnlyReason: string,
-  ): "heartbeat" | "closed" {
-    if (!this.active(socket)) return "closed";
-    if (message === REACTION_HEARTBEAT_REQUEST) {
-      sendMessage(socket, REACTION_HEARTBEAT_RESPONSE);
-      return "heartbeat";
-    }
-    socket.close(1008, receiveOnlyReason);
-    return "closed";
+  async heartbeat(socket: WebSocket, database: D1Database): Promise<boolean> {
+    const control = await readApplicationDataControl(database);
+    if (
+      control.phase !== "active" ||
+      control.dataEpoch !== APPLICATION_DATA_EPOCH
+    )
+      throw new ApplicationDataUnavailable();
+    const local = readApplicationObjectControl(this.ctx.storage);
+    if (
+      local.phase !== "active" ||
+      local.generation !== control.generation ||
+      local.dataEpoch !== control.dataEpoch
+    )
+      throw new ApplicationDataUnavailable();
+    if (!this.checkedExpiry) this.nextExpiry(socket);
+    if (!this.active(socket)) return false;
+    sendMessage(socket, REACTION_HEARTBEAT_RESPONSE);
+    return true;
   }
 
-  nextExpiry(): number | null {
+  nextExpiry(except?: WebSocket): number | null {
     let next: number | null = null;
     for (const socket of this.ctx.getWebSockets()) {
+      if (socket === except) continue;
       const attachment = this.activeAttachment(socket);
       next = nextSocketAttachmentExpiry(next, attachment);
     }
+    this.checkedExpiry = true;
     return next;
   }
 }

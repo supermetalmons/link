@@ -15,7 +15,8 @@ import {
   REACTION_HEARTBEAT_REQUEST,
   REACTION_HEARTBEAT_RESPONSE,
 } from "@mons/shared/reactions";
-import type { EventUpdates } from "../src/eventUpdates.ts";
+import { EventUpdates } from "../src/eventUpdates.ts";
+import { collectD1Telemetry } from "../src/d1Telemetry.ts";
 import { MAX_EVENT_UPDATE_SOCKETS_PER_USER } from "../src/eventUpdatesRoom.ts";
 import { commitEventMutations } from "../src/eventD1.ts";
 import { withEventWriteAdmission } from "../src/eventWriteAdmission.ts";
@@ -228,6 +229,29 @@ describe("event update rooms", () => {
     expect((await viewer.hint()).eventId).toBe(eventId);
     await room.notifyEventChanged(eventId, epoch, 1);
     expect(await viewer.hint()).toMatchObject({ eventId, revision: 1 });
+  });
+
+  it("answers a heartbeat with one D1 read without initializing the event writer", async () => {
+    const { room, eventId } = await fixture();
+    const viewer = await connect(room, eventId);
+    await viewer.hint();
+    await runInAdmittedEventRoom(room, async (_instance, state) => {
+      const socket = state.getWebSockets()[0]!;
+      const metrics: unknown[] = [];
+      await collectD1Telemetry(
+        env,
+        (measured) =>
+          new EventUpdates(state, measured).webSocketMessage(
+            socket,
+            REACTION_HEARTBEAT_REQUEST,
+          ),
+        { onComplete: ({ d1 }) => metrics.push(d1) },
+      );
+      expect(metrics).toMatchObject([
+        { calls: 1, metadataResults: 1, rowsWritten: 0 },
+      ]);
+    });
+    expect(await viewer.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
   });
 
   it("retains its revision and socket session attachments after hibernation", async () => {

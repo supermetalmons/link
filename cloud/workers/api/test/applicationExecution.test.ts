@@ -7,6 +7,7 @@ import {
   scopedApplicationEnv,
 } from "../src/applicationExecution.ts";
 import { TELEGRAM_TEST_ENV } from "./testEnv.ts";
+import { ApplicationDataUnavailable } from "../src/applicationDataControl.ts";
 import { notifyEventUpdates } from "../src/eventUpdatesNotifications.ts";
 import { readApplicationRpcAdmission } from "../src/applicationRoomRpc.ts";
 
@@ -56,6 +57,52 @@ test("execution waits for waitUntil work before releasing its admission", async 
     ),
     true,
   );
+});
+
+test("an ambiguous HTTP admission never retries the insert or enters the handler", async () => {
+  const db: D1Database = TELEGRAM_TEST_ENV.PROFILE_GAMES_DB;
+  for (const failure of [
+    "missing",
+    "ignored",
+    "transport",
+    "unexpected rows",
+    "malformed status",
+  ]) {
+    const sessions: string[] = [];
+    const database: D1Database = {
+      ...TELEGRAM_TEST_ENV.PROFILE_GAMES_DB,
+      prepare: () => assert.fail("unexpected admission retry"),
+      withSession(constraint) {
+        sessions.push(constraint!);
+        const session = db.withSession(constraint);
+        return {
+          prepare: (query) => session.prepare(query),
+          getBookmark: () => session.getBookmark(),
+          async batch<T>(statements: D1PreparedStatement[]) {
+            const results = await session.batch<T>(statements);
+            if (failure === "transport") throw new Error("unconfirmed");
+            if (failure === "missing") return results.slice(0, 1);
+            if (failure === "ignored") results[1]!.meta.changes = 0;
+            if (failure === "unexpected rows")
+              results[1]!.results = results[0]!.results;
+            if (failure === "malformed status")
+              Reflect.set(results[1]!, "success", "false");
+            return results;
+          },
+        };
+      },
+    };
+    await assert.rejects(
+      runApplicationOperation(
+        { ...TELEGRAM_TEST_ENV, PROFILE_GAMES_DB: database },
+        "http",
+        1,
+        async () => assert.fail("unexpected handler"),
+      ),
+      ApplicationDataUnavailable,
+    );
+    assert.deepEqual(sessions, ["first-primary"]);
+  }
 });
 
 test("lazy Workflow repositories cannot write outside an admitted step", async () => {

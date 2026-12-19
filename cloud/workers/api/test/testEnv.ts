@@ -76,12 +76,15 @@ const d1Statement: D1PreparedStatement = {
   run: async () => ({ success: true, results: [], meta: d1Meta }),
 };
 const profileGamesDb = {
-  batch: async (statements: D1PreparedStatement[]) =>
-    statements.map(() => ({
-      success: true as const,
-      results: [],
-      meta: d1Meta,
-    })),
+  batch: async <T>(statements: D1PreparedStatement[]) =>
+    Promise.all(
+      statements.map((statement) =>
+        statement === applicationControlStatement ||
+        statement === applicationAdmissionStatement
+          ? statement.all<T>()
+          : d1Statement.all<T>(),
+      ),
+    ),
   dump: async () => new ArrayBuffer(0),
   exec: async () => ({ count: 0, duration: 0 }),
   prepare: (query: string): D1PreparedStatement =>
@@ -132,7 +135,11 @@ const applicationControlStatement: D1PreparedStatement = {
 const applicationAdmissionStatement: D1PreparedStatement = {
   bind: () => applicationAdmissionStatement,
   first: d1Statement.first,
-  all: d1Statement.all,
+  all: async () => ({
+    success: true,
+    results: [],
+    meta: { ...d1Meta, changes: 1 },
+  }),
   raw: d1Statement.raw,
   run: async () => ({
     success: true,

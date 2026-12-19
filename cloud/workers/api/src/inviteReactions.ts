@@ -13,7 +13,10 @@ import type {
   MatchPresentationSnapshot,
   UpdateMatchPresentationRequest,
 } from "@mons/shared/match-presentation";
-import type { InviteReaction } from "@mons/shared/reactions";
+import {
+  REACTION_HEARTBEAT_REQUEST,
+  type InviteReaction,
+} from "@mons/shared/reactions";
 import { DurableObject } from "cloudflare:workers";
 import { ApplicationDataUnavailable } from "./applicationDataControl.ts";
 import type {
@@ -113,7 +116,7 @@ export class InviteReactions extends DurableObject<Env> {
   private initialization: Promise<void> | null = null;
   private matchSync!: MatchSyncRoom;
   private matchState!: MatchStateStore;
-  private socketSessions!: SocketSessions;
+  private readonly socketSessions = new SocketSessions(this.ctx);
   private matchEffects!: MatchEffectsDispatcher;
   private inviteReader!: (inviteId: string) => Promise<InviteDocument | null>;
   private wagerReader!: (inviteId: string) => Promise<WagerStateSnapshot[]>;
@@ -209,7 +212,6 @@ export class InviteReactions extends DurableObject<Env> {
     this.matchWriterStore = new MatchWriterStore(this.ctx.storage, ctx.storage);
     this.matchWriter.initialize({ fresh });
     if (fresh) this.matchWriter.initializeFreshLocalLayout();
-    this.socketSessions = new SocketSessions(ctx);
     this.alarmCoordinator = new InviteAlarmCoordinator(ctx.storage, {
       expireSessions: () => this.socketSessions.nextExpiry(),
       prepareInviteChannels: () => this.inviteChannels.prepareAlarm(),
@@ -743,18 +745,25 @@ export class InviteReactions extends DurableObject<Env> {
     );
   }
 
-  webSocketMessage(
+  async webSocketMessage(
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    return this.withApplicationOperation("socket", async () => {
-      const result = this.socketSessions.handleMessage(
-        socket,
-        message,
-        "Reaction sockets are receive-only",
-      );
-      if (result === "closed") this.matchSync.closed(socket);
-    }).catch(closeOnMaintenance(socket));
+    try {
+      const heartbeat = message === REACTION_HEARTBEAT_REQUEST;
+      if (
+        heartbeat &&
+        (await this.socketSessions.heartbeat(socket, this.env.PROFILE_GAMES_DB))
+      )
+        return;
+      await this.withApplicationOperation("socket", async () => {
+        if (!heartbeat && this.socketSessions.active(socket))
+          socket.close(1008, "Reaction sockets are receive-only");
+        this.matchSync.closed(socket);
+      });
+    } catch (error) {
+      closeOnMaintenance(socket)(error);
+    }
   }
 
   webSocketClose(socket: WebSocket): Promise<void> {

@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   fenceApplicationObjectStorage,
   initializeApplicationObjectControl,
+  readApplicationObjectControl,
 } from "../src/applicationObjectStorage.ts";
 import {
+  ApplicationDataUnavailable,
   applicationWriteFenceSql,
   type ApplicationWriteContext,
 } from "../src/applicationDataControl.ts";
@@ -13,6 +15,9 @@ describe("application object storage fence", () => {
   it("does not initialize business state merely by constructing an object", async () => {
     const stub = env.INVITE_REACTIONS.getByName(crypto.randomUUID());
     await runInDurableObject(stub, async (_instance, state) => {
+      expect(() => readApplicationObjectControl(state.storage)).toThrow(
+        ApplicationDataUnavailable,
+      );
       expect(
         state.storage.sql
           .exec(

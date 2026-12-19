@@ -69,6 +69,16 @@ function applicationReleaseResponse(
   });
 }
 
+export function hasApplicationRequestEpoch(
+  request: Request,
+  pathname: string,
+): boolean {
+  if (pathname === "/auth/x/callback" && request.method === "GET") return true;
+  return request.headers.get("Upgrade")?.toLowerCase() === "websocket"
+    ? hasApplicationSocketEpoch(request.headers)
+    : hasApplicationDataEpoch(request.headers);
+}
+
 export function gateApplicationRequest(
   request: Request,
   control: ApplicationDataControl,
@@ -82,13 +92,7 @@ export function gateApplicationRequest(
     control.dataEpoch !== APPLICATION_DATA_EPOCH
   )
     return applicationContractResponse(request, "maintenance");
-  if (pathname === "/auth/x/callback" && request.method === "GET") return null;
-  const socket = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
-  if (
-    socket
-      ? !hasApplicationSocketEpoch(request.headers)
-      : !hasApplicationDataEpoch(request.headers)
-  )
+  if (!hasApplicationRequestEpoch(request, pathname))
     return applicationContractResponse(request, "update-required");
   return null;
 }

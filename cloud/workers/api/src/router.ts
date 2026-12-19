@@ -6,12 +6,12 @@ import {
 import {
   ApplicationDataUnavailable,
   readApplicationDataControl,
-  type ApplicationDataControl,
 } from "./applicationDataControl.ts";
 import { runApplicationOperation } from "./applicationExecution.ts";
 import {
   applicationContractResponse,
   gateApplicationRequest,
+  hasApplicationRequestEpoch,
 } from "./applicationDataHttp.ts";
 import { jsonResponse } from "./http.ts";
 import { handleNftRoute } from "./nftRoute.ts";
@@ -296,18 +296,22 @@ async function dispatchRequest(
     return route.run({ request, env: admittedEnv, overrides });
   };
   if (request.method === "OPTIONS") return run(env, ctx);
-  let control: ApplicationDataControl;
-  try {
-    control = await readApplicationDataControl(env.PROFILE_GAMES_DB);
-    const gate = gateApplicationRequest(request, control);
-    if (gate) return gate;
-  } catch {
-    return applicationContractResponse(request, "maintenance");
+  if (
+    pathname === APPLICATION_RELEASE_PATH ||
+    !hasApplicationRequestEpoch(request, pathname)
+  ) {
+    try {
+      const control = await readApplicationDataControl(env.PROFILE_GAMES_DB);
+      const gate = gateApplicationRequest(request, control);
+      if (gate) return gate;
+    } catch {
+      return applicationContractResponse(request, "maintenance");
+    }
   }
   try {
     return await runApplicationOperation(
       env,
-      { kind: "http", control },
+      "http",
       APPLICATION_DATA_EPOCH,
       run,
       ctx,
