@@ -194,15 +194,7 @@ describe("durable invite metadata", () => {
       indices: [1, 2],
     });
     expect(source.wagerReads).toBe(0);
-    const alarmWriterPayload = JSON.stringify({
-      kind: "alarm",
-      request: { objectId: room.id.toString() },
-    });
-    expect(
-      digest.mock.calls.filter(
-        ([, value]) => new TextDecoder().decode(value) !== alarmWriterPayload,
-      ),
-    ).toEqual([]);
+    expect(digest).not.toHaveBeenCalled();
   });
 
   it("persists monotonic sanitized snapshots while private-only changes leave the public revision unchanged", async () => {

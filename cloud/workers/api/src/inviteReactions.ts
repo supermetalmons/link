@@ -216,7 +216,6 @@ export class InviteReactions extends DurableObject<Env> {
       expireSessions: () => this.socketSessions.nextExpiry(),
       prepareInviteChannels: () => this.inviteChannels.prepareAlarm(),
       refreshMatches: () => this.matchSync.alarm(),
-      dispatchEffects: () => this.matchEffects.dispatch(),
       inviteDeadline: () => this.inviteChannels.nextAlarm(),
       matchDeadline: () => this.matchSync.nextAlarm(),
       effectDeadline: () => this.matchState.effects.nextEffectAt(),
@@ -522,25 +521,29 @@ export class InviteReactions extends DurableObject<Env> {
       this.inviteChannels.pinInvite(inviteId);
       const result = await this.matchWriter.runWriter(mutation, mutate);
       const matchIds = changedMatchIds(result);
-      if (matchIds !== null)
-        await this.notifyCanonicalMatches(inviteId, matchIds);
+      if (matchIds === null) return result;
+      const reportFailure = (error: unknown) => {
+        console.error({
+          event: "canonical_match_notification_failed",
+          inviteId,
+          kind: error instanceof Error ? error.name : "unknown",
+        });
+      };
+      try {
+        if (mutation.kind === "move") {
+          const delivery = this.matchSync.publishMove(
+            inviteId,
+            mutation.request.matchId,
+          );
+          applicationWaitUntil(delivery.catch(reportFailure));
+        } else {
+          await this.matchSync.notify(inviteId, matchIds);
+        }
+      } catch (error) {
+        reportFailure(error);
+      }
       return result;
     });
-  }
-
-  private async notifyCanonicalMatches(
-    inviteId: string,
-    matchIds?: string[],
-  ): Promise<void> {
-    try {
-      await this.matchSync.notify(inviteId, matchIds);
-    } catch (error) {
-      console.error({
-        event: "canonical_match_notification_failed",
-        inviteId,
-        kind: error instanceof Error ? error.name : "unknown",
-      });
-    }
   }
 
   async notifyMatchesChanged(
@@ -610,10 +613,17 @@ export class InviteReactions extends DurableObject<Env> {
     return this.withApplicationOperation(
       "alarm",
       async () => {
-        return this.matchWriter.runWriter(
-          { kind: "alarm", request: { objectId: this.ctx.id.toString() } },
-          () => this.alarmCoordinator.run(),
-        );
+        const fence = this.matchWriter.assertOpen();
+        await this.alarmCoordinator.run(async () => {
+          const next = this.matchState.effects.nextEffectAt();
+          if (next === null || next > Date.now()) return;
+          await this.matchWriter.runWriter(
+            { kind: "alarm", request: { objectId: this.ctx.id.toString() } },
+            () => this.matchEffects.dispatch(),
+            fence,
+          );
+        });
+        this.matchWriter.assertOpen(fence);
       },
       undefined,
     );

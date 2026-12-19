@@ -24,6 +24,8 @@ import {
   REACTION_HEARTBEAT_RESPONSE,
 } from "@mons/shared/reactions";
 import type { InviteReactions } from "../src/inviteReactions.ts";
+import type { InviteAlarmCoordinator } from "../src/inviteAlarmCoordinator.ts";
+import type { InviteChannelsRoom } from "../src/inviteChannelsRoom.ts";
 import type {
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
@@ -32,11 +34,17 @@ import type {
 import {
   MATCH_SYNC_REPAIR_MS,
   MAX_CACHED_MATCH_SYNC_STATES,
+  type MatchSyncRoom,
 } from "../src/matchSyncRoom.ts";
 import { GameSessionTransitionFailure } from "../src/gameSessionCodec.ts";
 const env = canonicalMatchEnvironment(nativeEnv);
 
 type Room = DurableObjectStub<InviteReactions>;
+type RefreshComponents = {
+  matchSync: MatchSyncRoom;
+  alarmCoordinator: InviteAlarmCoordinator;
+  inviteChannels: InviteChannelsRoom;
+};
 type SyncReader = (
   input: MatchStateSyncReadRequest,
 ) => MatchStateSyncReadResult | Promise<MatchStateSyncReadResult>;
@@ -817,6 +825,326 @@ describe("live match snapshots", () => {
     },
   );
 
+  it("publishes the next move immediately after the previous snapshot was sent", async () => {
+    const { room, inviteId, source } = await fixture();
+    const channel = await connect(room, inviteId);
+    const initial = await channel.snapshot();
+    await runInDurableObject(room, async (instance, state) => {
+      const { matchSync } = instance as unknown as { matchSync: MatchSyncRoom };
+      const socket = state.getWebSockets("channel:matches")[0]!;
+      const send = socket.send.bind(socket);
+      const sent = Promise.withResolvers<void>();
+      const spy = vi.spyOn(socket, "send").mockImplementationOnce((message) => {
+        send(message);
+        sent.resolve();
+      });
+      const deadline = matchSync.nextAlarm();
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "first" });
+      const first = matchSync.publishMove(inviteId, inviteId);
+      await sent.promise;
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "second" });
+      const second = matchSync.publishMove(inviteId, inviteId);
+      await Promise.all([first, second]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(matchSync.nextAlarm()).toBe(deadline);
+    });
+    expect(await channel.snapshot()).toMatchObject({
+      revision: initial.revision + 1,
+      hostMatch: { fen: "first" },
+    });
+    expect(await channel.snapshot()).toMatchObject({
+      revision: initial.revision + 2,
+      hostMatch: { fen: "second" },
+    });
+  });
+
+  it("allows a fresh read after a refresh fails before its first await", async () => {
+    const { room, inviteId } = await fixture();
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync } = instance as unknown as {
+        matchSync: {
+          dependencies: { sourceEpoch: () => number };
+          read: MatchSyncRoom["read"];
+        };
+      };
+      vi.spyOn(matchSync.dependencies, "sourceEpoch").mockImplementationOnce(
+        () => {
+          throw new Error("source-unavailable");
+        },
+      );
+      await expect(matchSync.read(inviteId, inviteId)).rejects.toThrow(
+        "source-unavailable",
+      );
+      expect(await matchSync.read(inviteId, inviteId)).toMatchObject({
+        status: "ok",
+        snapshot: { revision: 1 },
+      });
+    });
+  });
+
+  it("coalesces overlapping move refreshes and only broadcasts the latest target", async () => {
+    const { room, inviteId, source } = await fixture();
+    addRematches(source, inviteId, 1);
+    const target = await connect(room, inviteId);
+    const other = await connect(room, inviteId, `${inviteId}1`);
+    await Promise.all([target.snapshot(), other.snapshot()]);
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    source.read = async (playerId, matchId) => {
+      const value = source.matches.get(`${playerId}/${matchId}`) ?? null;
+      if (playerId === "host-login" && value?.fen === "first") {
+        started.resolve();
+        await resume.promise;
+      }
+      return value;
+    };
+    const before = source.revisionReads.length;
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync } = instance as unknown as { matchSync: MatchSyncRoom };
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "first" });
+      const first = matchSync.publishMove(inviteId, inviteId);
+      await started.promise;
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+      const second = matchSync.publishMove(inviteId, inviteId);
+      resume.resolve();
+      await Promise.all([first, second]);
+    });
+    expect(source.revisionReads.slice(before)).toEqual([inviteId, inviteId]);
+    expect(await target.snapshot()).toMatchObject({
+      revision: 2,
+      hostMatch: { fen: "latest" },
+    });
+    expect(target.messages).toHaveLength(0);
+    expect(other.messages).toHaveLength(0);
+  });
+
+  it.each(["read", "alarm"] as const)(
+    "preserves retries and advances the repair deadline when a %s joins a move refresh",
+    async (joiner) => {
+      const now = Date.now() + 60_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const { room, inviteId, source } = await fixture();
+      const channel = await connect(room, inviteId);
+      await channel.snapshot();
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+      await runInDurableObject(room, async (instance) => {
+        const { matchSync } = instance as unknown as {
+          matchSync: MatchSyncRoom;
+        };
+        const started = Promise.withResolvers<void>();
+        const blocked = Promise.withResolvers<void>();
+        let attempts = 0;
+        source.read = async (playerId, matchId) => {
+          if (playerId === "host-login" && ++attempts === 1) {
+            started.resolve();
+            await blocked.promise;
+            throw new Error("transient");
+          }
+          return source.matches.get(`${playerId}/${matchId}`) ?? null;
+        };
+        const push = matchSync.publishMove(inviteId, inviteId);
+        await started.promise;
+        clock.mockReturnValue(now + MATCH_SYNC_REPAIR_MS);
+        const joined =
+          joiner === "alarm"
+            ? matchSync.alarm()
+            : matchSync.read(inviteId, inviteId);
+        await Promise.resolve();
+        blocked.resolve();
+        await Promise.all([push, joined]);
+        expect(attempts).toBe(2);
+        expect(matchSync.nextAlarm()).toBe(Date.now() + MATCH_SYNC_REPAIR_MS);
+      });
+      expect(await channel.snapshot()).toMatchObject({
+        revision: 2,
+        hostMatch: { fen: "latest" },
+      });
+      expect(channel.socket.readyState).toBe(WebSocket.OPEN);
+    },
+  );
+
+  it.each([false, true])(
+    "keeps the repair interval when a move meets a pending transition (shared: %s)",
+    async (shared) => {
+      const now = Date.now() + 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { room, inviteId, source } = await fixture();
+      const channel = await connect(room, inviteId);
+      await channel.snapshot();
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+      const pending = new GameSessionTransitionFailure("resource-pending");
+      source.read = async () => {
+        throw pending;
+      };
+      await runInDurableObject(room, async (instance, state) => {
+        const { matchSync } = instance as unknown as {
+          matchSync: MatchSyncRoom;
+        };
+        const push = matchSync.publishMove(inviteId, inviteId);
+        const read = shared ? matchSync.read(inviteId, inviteId) : undefined;
+        await Promise.all([
+          expect(push).rejects.toBe(pending),
+          read && expect(read).rejects.toBe(pending),
+        ]);
+        expect(matchSync.nextAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+        expect(await state.storage.getAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+      });
+      delete source.read;
+      await runNextAlarm(room);
+      expect(await channel.snapshot()).toMatchObject({
+        hostMatch: { fen: "latest" },
+      });
+    },
+  );
+
+  it("retains normal retries when a read joins just after the move lookup rejects", async () => {
+    const { room, inviteId, source } = await fixture();
+    const channel = await connect(room, inviteId);
+    await channel.snapshot();
+    setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync } = instance as unknown as RefreshComponents;
+      const lookup = matchSync as unknown as { readSyncState: SyncReader };
+      const started = Promise.withResolvers<void>();
+      const pending = Promise.withResolvers<MatchStateSyncReadResult>();
+      const readPair = vi
+        .spyOn(lookup, "readSyncState")
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return pending.promise;
+        });
+      const push = matchSync.publishMove(inviteId, inviteId);
+      await started.promise;
+      pending.reject(new Error("transient"));
+      await Promise.resolve();
+      const read = matchSync.read(inviteId, inviteId, true);
+      const [, result] = await Promise.all([push, read]);
+      expect(readPair).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({
+        snapshot: { hostMatch: { fen: "latest" } },
+      });
+    });
+    expect(await channel.snapshot()).toMatchObject({
+      hostMatch: { fen: "latest" },
+    });
+    expect(channel.messages).toHaveLength(0);
+  });
+
+  it.each(["resolved", "rejected"] as const)(
+    "delivers a newer move when scheduling a pending transition retry is %s",
+    async (outcome) => {
+      const now = Date.now() + 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { room, inviteId, source } = await fixture();
+      const channel = await connect(room, inviteId);
+      const initial = await channel.snapshot();
+      await runInDurableObject(room, async (instance, state) => {
+        const { matchSync, alarmCoordinator, inviteChannels } =
+          instance as unknown as RefreshComponents;
+        const scheduling = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const metadata = vi.spyOn(inviteChannels, "readMetadata");
+        for (let i = 0; i < 3; i++)
+          metadata.mockRejectedValueOnce(
+            new GameSessionTransitionFailure("resource-pending"),
+          );
+        const schedule = vi
+          .spyOn(alarmCoordinator, "schedule")
+          .mockImplementationOnce(async () => {
+            scheduling.resolve();
+            await resume.promise;
+            if (outcome === "rejected") throw new Error("old-retry-failed");
+          });
+        const read = matchSync.read(inviteId, inviteId, true);
+        await scheduling.promise;
+        setMatch(source, `host-login/${inviteId}`, {
+          ...match,
+          fen: "committed",
+        });
+        const move = matchSync.publishMove(inviteId, inviteId);
+        resume.resolve();
+        const [result] = await Promise.all([read, move]);
+        expect(result).toMatchObject({
+          status: "ok",
+          snapshot: {
+            revision: initial.revision + 1,
+            hostMatch: { fen: "committed" },
+          },
+        });
+        expect(metadata).toHaveBeenCalledTimes(4);
+        expect(
+          schedule.mock.calls.every(
+            ([atMs]) => atMs === now + MATCH_SYNC_REPAIR_MS,
+          ),
+        ).toBe(true);
+        expect(matchSync.nextAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+        expect(await state.storage.getAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+      });
+      expect(await channel.snapshot()).toMatchObject({
+        revision: initial.revision + 1,
+        hostMatch: { fen: "committed" },
+      });
+      expect(channel.messages).toHaveLength(0);
+    },
+  );
+
+  it("bounds retries across invalidations and allows a clean refresh afterward", async () => {
+    const { room, inviteId, source } = await fixture();
+    const channel = await connect(room, inviteId);
+    const initial = await channel.snapshot();
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync, alarmCoordinator, inviteChannels } =
+        instance as unknown as RefreshComponents;
+      const metadata = vi
+        .spyOn(inviteChannels, "readMetadata")
+        .mockRejectedValue(
+          new GameSessionTransitionFailure("resource-pending"),
+        );
+      const schedule = vi
+        .spyOn(alarmCoordinator, "schedule")
+        .mockImplementation(async () => {
+          matchSync.invalidateSource();
+        });
+      try {
+        await expect(matchSync.read(inviteId, inviteId, true)).rejects.toThrow(
+          "match-sync-source-kept-changing",
+        );
+        expect(schedule).toHaveBeenCalledTimes(3);
+        expect(metadata).toHaveBeenCalledTimes(9);
+      } finally {
+        schedule.mockRestore();
+        metadata.mockRestore();
+      }
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+      await matchSync.publishMove(inviteId, inviteId);
+    });
+    expect(await channel.snapshot()).toMatchObject({
+      revision: initial.revision + 1,
+      hostMatch: { fen: "latest" },
+    });
+  });
+
+  it("rechecks participant access before sending a committed move", async () => {
+    const { room, inviteId, source } = await fixture();
+    const channel = await connect(room, inviteId);
+    await channel.snapshot();
+    const closed = new Promise<CloseEvent>((resolve) =>
+      channel.socket.addEventListener("close", resolve, { once: true }),
+    );
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync } = instance as unknown as { matchSync: MatchSyncRoom };
+      source.invite.hostId = "different-login";
+      setMatch(source, `different-login/${inviteId}`, {
+        ...match,
+        fen: "new-position",
+      });
+      await instance.notifyMetadataChanged(inviteId);
+      await matchSync.publishMove(inviteId, inviteId);
+    });
+    expect((await closed).code).toBe(1008);
+    expect(channel.messages).toHaveLength(0);
+  });
+
   it("revalidates password-only access changes without rebuilding the projection", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
     const { room, inviteId, source } = await fixture(false);
@@ -1401,15 +1729,9 @@ describe("live match snapshots", () => {
           };
         } else {
           const digest = crypto.subtle.digest.bind(crypto.subtle);
-          const alarmWriterPayload = JSON.stringify({
-            kind: "alarm",
-            request: { objectId: state.id.toString() },
-          });
           const digestSpy = vi
             .spyOn(crypto.subtle, "digest")
             .mockImplementation(async (...args) => {
-              if (new TextDecoder().decode(args[1]) === alarmWriterPayload)
-                return digest(...args);
               began();
               await blocked;
               return digest(...args);

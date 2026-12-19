@@ -148,6 +148,25 @@ function pendingWriters(storage: DurableObjectStorage) {
 }
 
 describe("permanent strict-local writer fence", () => {
+  it("rejects an alarm that changed application generation before opening the effect writer", async () => {
+    await fixture(async ({ writer, raw, objectId }) => {
+      const fence = writer.assertOpen();
+      raw.sql.exec(
+        "UPDATE application_data_control SET generation = generation + 1",
+      );
+      const deliver = vi.fn();
+      await expect(
+        writer.runWriter(
+          { kind: "alarm", request: { objectId } },
+          deliver,
+          fence,
+        ),
+      ).rejects.toThrow("timer-handoff-writer-fenced");
+      expect(deliver).not.toHaveBeenCalled();
+      expect(pendingWriters(raw)).toEqual([]);
+    }, false);
+  });
+
   it("checks every move write with one query per assertion and reads the outcome once per phase", async () => {
     await fixture(async ({ input, writer, raw, store }) => {
       const request = {

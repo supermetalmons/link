@@ -38,7 +38,6 @@ function roomAlarm(storage: DurableObjectStorage) {
     expireSessions: () => null,
     prepareInviteChannels: () => null,
     refreshMatches: async () => {},
-    dispatchEffects: async () => {},
     inviteDeadline: () => null,
     matchDeadline: () => null,
     effectDeadline: () => null,

@@ -10,7 +10,6 @@ function idleCallbacks(): InviteAlarmCallbacks {
     expireSessions: () => null,
     prepareInviteChannels: () => null,
     refreshMatches: async () => {},
-    dispatchEffects: async () => {},
     inviteDeadline: () => null,
     matchDeadline: () => null,
     effectDeadline: () => null,
@@ -111,9 +110,6 @@ test("an idle run neither schedules an alarm nor reads callbacks during construc
   callbacks.refreshMatches = async () => {
     refreshes++;
   };
-  callbacks.dispatchEffects = async () => {
-    refreshes++;
-  };
   const coordinator = new InviteAlarmCoordinator(
     {
       transaction: async () => {
@@ -124,7 +120,9 @@ test("an idle run neither schedules an alarm nor reads callbacks during construc
   );
   assert.equal(expirations, 0);
   assert.equal(refreshes, 0);
-  await coordinator.run();
+  await coordinator.run(async () => {
+    refreshes++;
+  });
   assert.equal(expirations, 3);
   assert.equal(refreshes, 3);
 });
@@ -148,9 +146,6 @@ test("settles both refreshes before effects and reports failures in lane order",
     matchStarted.resolve();
     throw matchError;
   };
-  callbacks.dispatchEffects = async () => {
-    effects++;
-  };
   const coordinator = new InviteAlarmCoordinator(
     {
       transaction: async () => {
@@ -160,7 +155,9 @@ test("settles both refreshes before effects and reports failures in lane order",
     callbacks,
   );
   const failed = assert.rejects(
-    coordinator.run(),
+    coordinator.run(async () => {
+      effects++;
+    }),
     (error) => error === wagerError,
   );
   await matchStarted.promise;

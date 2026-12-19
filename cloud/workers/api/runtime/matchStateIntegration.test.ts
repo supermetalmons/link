@@ -38,7 +38,10 @@ import { resolveMatchTimerGame } from "../src/matchTimer.ts";
 import { socketTestSessionHeaders } from "../test/socketTestSession.ts";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import type { MatchStateStore } from "../src/matchStateStore.ts";
-import type { MatchSyncRoom } from "../src/matchSyncRoom.ts";
+import {
+  MATCH_SYNC_REPAIR_MS,
+  type MatchSyncRoom,
+} from "../src/matchSyncRoom.ts";
 import type { InviteChannelsRoom } from "../src/inviteChannelsRoom.ts";
 
 type Room = DurableObjectStub<InviteReactions>;
@@ -106,6 +109,63 @@ async function createMatches(
   return unwrapMatchStateWireFixture(await rpc.createCanonicalMatch(input));
 }
 
+function move(inviteId: string) {
+  return {
+    epoch: 2,
+    inviteId,
+    matchId: inviteId,
+    playerId: "host-login",
+    previousFlatMovesString: "",
+    flatMovesString: "a",
+    fen: "moved",
+  };
+}
+
+async function subscribe(
+  room: Room,
+  inviteId: string,
+  role: "host" | "guest" = "host",
+) {
+  const admitted = admittedApplicationRoom(room);
+  const initial = await admitted.readMatches(inviteId, inviteId);
+  if (initial.status !== "ok") throw new Error("missing-fixture");
+  const response = await admitted.fetch(
+    new Request("https://room.internal/matches/socket", {
+      headers: {
+        Upgrade: "websocket",
+        "Sec-WebSocket-Protocol": MATCH_SYNC_SOCKET_PROTOCOL,
+        "X-Mons-Match-Invite": inviteId,
+        "X-Mons-Match-Match": inviteId,
+        "X-Mons-Match-Role": role,
+        "X-Mons-Match-Actor": `${role}-login`,
+        "X-Mons-Match-IP": "192.0.2.1",
+        "X-Mons-Match-Revision": String(initial.snapshot.revision),
+        "X-Mons-Match-Protected": "0",
+        "X-Mons-Match-Authenticated": "1",
+        ...socketTestSessionHeaders(),
+      },
+    }),
+  );
+  expect(response.status).toBe(101);
+  const socket = response.webSocket!;
+  sockets.push(socket);
+  const messages: unknown[] = [];
+  const next = Promise.withResolvers<unknown>();
+  const welcome = Promise.withResolvers<unknown>();
+  socket.addEventListener("message", ({ data }) => {
+    const message: unknown = JSON.parse(String(data));
+    messages.push(message);
+    if (messages.length === 1) welcome.resolve(message);
+    else next.resolve(message);
+  });
+  socket.accept();
+  expect(await welcome.promise).toMatchObject({
+    type: "snapshot",
+    snapshot: { revision: initial.snapshot.revision },
+  });
+  return { socket, initial, messages, next: next.promise };
+}
+
 async function close(socket: WebSocket) {
   if (socket.readyState === WebSocket.CLOSED) return;
   await new Promise<void>((resolve) => {
@@ -151,6 +211,11 @@ describe("canonical match room integration", () => {
         .spyOn(target.matchSync, "notify")
         .mockImplementation(async () => {
           events.push("notify");
+        });
+      const publish = vi
+        .spyOn(target.matchSync, "publishMove")
+        .mockImplementation(async () => {
+          events.push("publish");
         });
       const creation = {
         records: [],
@@ -249,11 +314,19 @@ describe("canonical match room integration", () => {
       for (const { run, value, ids } of cases) {
         events.length = 0;
         notify.mockClear();
+        publish.mockClear();
         const pending = run();
 
         await expect(pending).resolves.toEqual({ ok: true, value });
-        expect(events).toEqual(["pin", "mutation", "notify"]);
-        expect(notify).toHaveBeenCalledExactlyOnceWith(inviteId, ids);
+        if (value === moved) {
+          expect(events).toEqual(["pin", "mutation", "publish"]);
+          expect(publish).toHaveBeenCalledExactlyOnceWith(inviteId, inviteId);
+          expect(notify).not.toHaveBeenCalled();
+        } else {
+          expect(events).toEqual(["pin", "mutation", "notify"]);
+          expect(notify).toHaveBeenCalledExactlyOnceWith(inviteId, ids);
+          expect(publish).not.toHaveBeenCalled();
+        }
       }
     });
   });
@@ -496,54 +569,132 @@ describe("canonical match room integration", () => {
     ).toBe(receipt);
   });
 
+  it("sends a committed move to the opponent before the repair alarm and deduplicates replay", async () => {
+    const now = Date.now() + 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const { room, rpc, inviteId, input } = await fixture();
+    await createMatches(input);
+    const { initial, next, messages } = await subscribe(
+      room,
+      inviteId,
+      "guest",
+    );
+    clock.mockReturnValue(now + 250);
+    expect(
+      unwrapMatchStateWireFixture(
+        await rpc.submitCanonicalMove(move(inviteId)),
+      ),
+    ).toMatchObject({ outcome: "applied" });
+    expect(await next).toMatchObject({
+      type: "snapshot",
+      snapshot: {
+        revision: initial.snapshot.revision + 1,
+        hostMatch: { fen: "moved", flatMovesString: "a" },
+        guestMatch: { color: "black" },
+      },
+    });
+    await runInDurableObject(room, async (instance, state) => {
+      const { matchSync } = instance as unknown as { matchSync: MatchSyncRoom };
+      const send = vi.spyOn(state.getWebSockets("channel:matches")[0]!, "send");
+      const publish = vi.spyOn(matchSync, "publishMove");
+      expect(await instance.submitCanonicalMove(move(inviteId))).toMatchObject({
+        ok: true,
+        value: { outcome: "already-applied" },
+      });
+      await publish.mock.results[0]!.value;
+      expect(send).not.toHaveBeenCalled();
+      expect(await state.storage.getAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+      expect(matchSync.nextAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+    });
+    expect(messages).toHaveLength(2);
+  });
+
+  it("returns a committed move while delivery is blocked and repairs a failed push after eviction", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const { room, inviteId, input } = await fixture();
+    await createMatches(input);
+    const { socket, next, messages } = await subscribe(room, inviteId, "guest");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await runInDurableObject(room, async (instance, state) => {
+      const { matchSync, inviteChannels } = instance as unknown as {
+        matchSync: MatchSyncRoom;
+        inviteChannels: InviteChannelsRoom;
+      };
+      const blocked = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const failure = new Error("metadata-offline");
+      vi.spyOn(inviteChannels, "readMetadata").mockImplementationOnce(
+        async () => {
+          started.resolve();
+          await blocked.promise;
+          throw failure;
+        },
+      );
+      const publish = vi.spyOn(matchSync, "publishMove");
+      const submitted = instance.submitCanonicalMove(move(inviteId));
+      try {
+        await started.promise;
+        expect(await submitted).toMatchObject({
+          ok: true,
+          value: { outcome: "applied" },
+        });
+        expect(await state.storage.getAlarm()).toBe(
+          Date.now() + MATCH_SYNC_REPAIR_MS,
+        );
+      } finally {
+        blocked.resolve();
+      }
+      await expect(publish.mock.results[0]!.value).rejects.toBe(failure);
+      expect(await state.storage.getAlarm()).toBe(Date.now());
+    });
+    expect(log).toHaveBeenCalledWith({
+      event: "canonical_match_notification_failed",
+      inviteId,
+      kind: "Error",
+    });
+    expect(messages).toHaveLength(1);
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+    await evictDurableObject(room);
+    await installMetadata(room);
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    expect(await next).toMatchObject({
+      snapshot: { revision: 2, hostMatch: { fen: "moved" } },
+    });
+  });
+
+  it("invalidates an unsubscribed match without starting a refresh or alarm", async () => {
+    const { room, inviteId, input } = await fixture();
+    await createMatches(input);
+    await runInDurableObject(room, async (instance, state) => {
+      const { inviteChannels } = instance as unknown as {
+        inviteChannels: InviteChannelsRoom;
+      };
+      expect(await instance.readMatches(inviteId, inviteId)).toMatchObject({
+        snapshot: { revision: 1 },
+      });
+      const read = vi.spyOn(inviteChannels, "readMetadata");
+      expect(await instance.submitCanonicalMove(move(inviteId))).toMatchObject({
+        ok: true,
+        value: { outcome: "applied" },
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await instance.readMatches(inviteId, inviteId)).toMatchObject({
+        snapshot: { revision: 2, hostMatch: { fen: "moved" } },
+      });
+    });
+  });
+
   it("repairs deferred event effects when the post-commit notification is lost", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
     const { room, rpc, inviteId, input } = await fixture();
     await createMatches(input);
-    const initial = await admittedApplicationRoom(room).readMatches(
-      inviteId,
-      inviteId,
-    );
-    if (initial.status !== "ok") throw new Error("missing-fixture");
-    const response = await admittedApplicationRoom(room).fetch(
-      new Request("https://room.internal/matches/socket", {
-        headers: {
-          Upgrade: "websocket",
-          "Sec-WebSocket-Protocol": MATCH_SYNC_SOCKET_PROTOCOL,
-          "X-Mons-Match-Invite": inviteId,
-          "X-Mons-Match-Match": inviteId,
-          "X-Mons-Match-Role": "host",
-          "X-Mons-Match-Actor": "host-login",
-          "X-Mons-Match-IP": "192.0.2.1",
-          "X-Mons-Match-Revision": String(initial.snapshot.revision),
-          "X-Mons-Match-Protected": "0",
-          "X-Mons-Match-Authenticated": "1",
-          ...socketTestSessionHeaders(),
-        },
-      }),
-    );
-    expect(response.status).toBe(101);
-    const socket = response.webSocket!;
-    sockets.push(socket);
-    const messages: unknown[] = [];
-    let received!: (value: unknown) => void;
-    const update = new Promise((resolve) => {
-      received = resolve;
-    });
-    socket.addEventListener("message", ({ data }) => {
-      const message: unknown = JSON.parse(String(data));
-      messages.push(message);
-      received(message);
-    });
-    socket.accept();
-    expect(await update).toMatchObject({
-      type: "snapshot",
-      snapshot: { revision: initial.snapshot.revision },
-    });
-    messages.length = 0;
-    const repaired = new Promise((resolve) => {
-      received = resolve;
-    });
+    const {
+      initial,
+      socket,
+      messages,
+      next: repaired,
+    } = await subscribe(room, inviteId);
     unwrapMatchStateWireFixture(
       await rpc.applyCanonicalMatchEventEffects(
         matchEventEffectsFixture({
@@ -555,7 +706,7 @@ describe("canonical match room integration", () => {
         { deferNotifications: true },
       ),
     );
-    expect(messages).toEqual([]);
+    expect(messages).toHaveLength(1);
     const alarm = await runInDurableObject(room, (_instance, state) =>
       state.storage.getAlarm(),
     );
@@ -660,32 +811,7 @@ describe("canonical match room integration", () => {
               opponentMatch: { ...persistedMatch, color: "black" },
             };
     });
-    const initial = await admittedApplicationRoom(room).readMatches(
-      inviteId,
-      inviteId,
-    );
-    if (initial.status !== "ok") throw new Error("missing-fixture");
-    const response = await admittedApplicationRoom(room).fetch(
-      new Request("https://room.internal/matches/socket", {
-        headers: {
-          Upgrade: "websocket",
-          "Sec-WebSocket-Protocol": MATCH_SYNC_SOCKET_PROTOCOL,
-          "X-Mons-Match-Invite": inviteId,
-          "X-Mons-Match-Match": inviteId,
-          "X-Mons-Match-Role": "host",
-          "X-Mons-Match-Actor": "host-login",
-          "X-Mons-Match-IP": "192.0.2.1",
-          "X-Mons-Match-Revision": String(initial.snapshot.revision),
-          "X-Mons-Match-Protected": "0",
-          "X-Mons-Match-Authenticated": "1",
-          ...socketTestSessionHeaders(),
-        },
-      }),
-    );
-    expect(response.status).toBe(101);
-    const socket = response.webSocket!;
-    socket.accept();
-    sockets.push(socket);
+    const { initial, socket } = await subscribe(room, inviteId);
     await createMatches(input);
     await runInDurableObject(room, (instance) => {
       const target = instance as unknown as {

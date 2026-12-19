@@ -19,6 +19,11 @@ type ApplicationRow = {
   phase: string;
 };
 
+type WriterFence = {
+  generation: number;
+  revision: number;
+};
+
 type ControlRow = {
   revision: number;
   phase: string;
@@ -204,6 +209,28 @@ export class MatchWriterStore {
       .one();
   }
 
+  assertOpen(expected?: WriterFence): WriterFence {
+    const [row] = this.storage.sql
+      .exec<ApplicationRow & { revision: number | null }>(
+        `SELECT generation, data_epoch, phase, (
+           SELECT revision FROM timer_handoff_control
+           WHERE singleton = 1 AND phase = 'open' AND incarnation = ?
+         ) AS revision
+         FROM application_data_control WHERE singleton = 1`,
+        this.incarnation,
+      )
+      .toArray();
+    assertActive(row);
+    if (row.revision === null) unavailable("timer-handoff-in-progress");
+    if (
+      expected &&
+      (row.revision !== expected.revision ||
+        row.generation !== expected.generation)
+    )
+      unavailable("timer-handoff-writer-fenced");
+    return { revision: row.revision, generation: row.generation };
+  }
+
   assertWriter(): void {
     const writer = writers.getStore();
     if (!writer || writer.store !== this)
@@ -329,9 +356,11 @@ export class MatchWriterStore {
   async runWriter<T>(
     mutation: MatchWriterMutation,
     work: () => T | Promise<T>,
+    expected?: WriterFence,
   ): Promise<T> {
     const inherited = writers.getStore();
     if (inherited?.store === this) {
+      if (expected) this.assertOpen(expected);
       this.assertWriter();
       return work();
     }
@@ -340,14 +369,11 @@ export class MatchWriterStore {
     const inputJson = matchWriterJson(normalized);
     const inputDigest = await hashMatchWriter(normalized);
     const writer = this.storage.transactionSync(() => {
-      this.active();
-      const row = this.control();
-      if (row.phase !== "open" || row.incarnation !== this.incarnation)
-        unavailable("timer-handoff-in-progress");
+      const { revision } = this.assertOpen(expected);
       const writer: Writer = {
         store: this,
         writerId: crypto.randomUUID(),
-        revision: row.revision,
+        revision,
         incarnation: this.incarnation,
         kind: mutation.kind,
         mutationId:

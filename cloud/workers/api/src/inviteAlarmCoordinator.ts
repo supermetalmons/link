@@ -10,7 +10,6 @@ export type InviteAlarmCallbacks = {
   expireSessions: () => number | null;
   prepareInviteChannels: () => InviteAlarmWork | null;
   refreshMatches: () => Promise<void>;
-  dispatchEffects: () => Promise<void>;
   inviteDeadline: () => number | null;
   matchDeadline: () => number | null;
   effectDeadline: () => number | null;
@@ -44,7 +43,7 @@ export class InviteAlarmCoordinator {
     return pending;
   }
 
-  async run(): Promise<void> {
+  async run(dispatchEffects: () => Promise<void>): Promise<void> {
     const failures: unknown[] = [];
     const run = async (work: () => unknown) => {
       try {
@@ -73,7 +72,7 @@ export class InviteAlarmCoordinator {
       for (const result of refreshes)
         if (result.status === "rejected") failures.push(result.reason);
       await run(() => this.callbacks.expireSessions());
-      await run(() => this.callbacks.dispatchEffects());
+      await run(dispatchEffects);
     } finally {
       const due: number[] = [];
       for (const readDeadline of [

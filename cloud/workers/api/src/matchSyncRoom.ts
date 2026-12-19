@@ -45,10 +45,20 @@ import type {
 } from "./matchStateTypes.ts";
 export const MATCH_SYNC_REPAIR_MS = 5_000;
 export const MAX_CACHED_MATCH_SYNC_STATES = 64;
+const MAX_REFRESH_VERSIONS = 3;
+const MAX_SOURCE_ATTEMPTS = 3;
+
+function isPendingTransition(error: unknown): boolean {
+  return (
+    error instanceof GameSessionTransitionFailure &&
+    error.message === "game-session-transition-resource-pending"
+  );
+}
 
 type MatchReadState = {
   generation: number;
   pending?: Promise<MatchSyncReadResult>;
+  moveOnly: boolean;
   checkedAt: number;
   inviteGeneration: number;
   sourceEpoch: number;
@@ -122,6 +132,7 @@ export class MatchSyncRoom {
     if (!state) {
       state = {
         generation: 0,
+        moveOnly: false,
         checkedAt: 0,
         inviteGeneration: -1,
         sourceEpoch: -1,
@@ -229,116 +240,155 @@ export class MatchSyncRoom {
     await this.dependencies.scheduleAlarm(atMs);
   }
 
+  private async readSource(
+    inviteId: string,
+    matchId: string,
+    state: MatchReadState,
+    sourceEpoch: number,
+    current: () => boolean,
+  ) {
+    const metadata = await this.dependencies.readMetadata(inviteId);
+    if (!current()) return;
+    if (metadata.status !== "ok")
+      return { status: metadata.status, reason: "Invite unavailable" };
+    if (!isRegisteredSyncMatch(metadata, matchId))
+      return { status: "missing" as const, reason: "Match unavailable" };
+    const projection = state.projection;
+    const reusable =
+      projection &&
+      projection.sourceEpoch === sourceEpoch &&
+      projection.metadataRevision === metadata.snapshot.revision &&
+      projection.snapshot.inviteId === inviteId &&
+      projection.snapshot.matchId === matchId &&
+      projection.snapshot.hostPlayerId === metadata.snapshot.hostId &&
+      projection.snapshot.guestPlayerId === metadata.snapshot.guestId
+        ? projection
+        : undefined;
+    const pair = await this.readSyncState({
+      inviteId,
+      epoch: sourceEpoch,
+      matchId,
+      playerId: metadata.snapshot.hostId,
+      opponentId: metadata.snapshot.guestId,
+      ...(reusable ? { knownRevision: reusable.matchRevision } : {}),
+    });
+    return { status: "ok" as const, metadata, pair, reusable };
+  }
+
   private async refresh(
     inviteId: string,
     matchId: string,
     state: MatchReadState,
   ): Promise<MatchSyncReadResult> {
-    delete state.result;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const generation = state.generation;
-      const inviteGeneration = this.dependencies.inviteGeneration();
-      const sourceEpoch = this.dependencies.sourceEpoch();
-      const current = () =>
-        generation === state.generation &&
-        inviteGeneration === this.dependencies.inviteGeneration() &&
-        sourceEpoch === this.dependencies.sourceEpoch();
-      let readingSource = true;
-      try {
-        const metadata = await this.dependencies.readMetadata(inviteId);
-        if (!current()) continue;
-        if (metadata.status !== "ok") {
-          delete state.projection;
-          this.close(matchId, 1008, "Invite unavailable");
-          return metadata;
-        }
-        if (!isRegisteredSyncMatch(metadata, matchId)) {
-          delete state.projection;
-          this.close(matchId, 1008, "Match unavailable");
-          return { status: "missing" };
-        }
-        const projection = state.projection;
-        const reusable =
-          projection &&
-          projection.sourceEpoch === sourceEpoch &&
-          projection.metadataRevision === metadata.snapshot.revision &&
-          projection.snapshot.inviteId === inviteId &&
-          projection.snapshot.matchId === matchId &&
-          projection.snapshot.hostPlayerId === metadata.snapshot.hostId &&
-          projection.snapshot.guestPlayerId === metadata.snapshot.guestId
-            ? projection
-            : undefined;
-        const pair = await this.readSyncState({
-          inviteId,
-          epoch: sourceEpoch,
-          matchId,
-          playerId: metadata.snapshot.hostId,
-          opponentId: metadata.snapshot.guestId,
-          ...(reusable ? { knownRevision: reusable.matchRevision } : {}),
-        });
-        if (!current()) continue;
-        readingSource = false;
-        if (
-          pair.epoch !== sourceEpoch ||
-          !Number.isSafeInteger(pair.revision) ||
-          pair.revision < 0
-        ) {
-          throw new Error("match-sync-source-invalid");
-        }
-        let snapshot: MatchSyncSnapshot;
-        if (pair.status === "unchanged") {
-          if (!reusable || reusable.matchRevision !== pair.revision)
-            throw new Error("match-sync-source-invalid");
-          snapshot = reusable.snapshot;
-          this.updateSubscribers(matchId, metadata, null);
-        } else {
-          snapshot = this.apply(
-            createMatchSyncSnapshot(
-              metadata,
-              matchId,
-              pair.playerMatch,
-              pair.opponentMatch,
-            ),
-            metadata,
-          );
-          state.projection = {
-            sourceEpoch: pair.epoch,
-            matchRevision: pair.revision,
-            metadataRevision: metadata.snapshot.revision,
-            snapshot,
-          };
-        }
-        const result = { status: "ok" as const, snapshot, metadata };
-        state.result = result;
-        state.checkedAt = Date.now();
-        state.inviteGeneration = inviteGeneration;
-        state.sourceEpoch = sourceEpoch;
-        await this.scheduleMatch(
-          matchId,
-          state.checkedAt + MATCH_SYNC_REPAIR_MS,
-        );
-        if (!current()) continue;
-        return result;
-      } catch (error) {
-        if (!current()) continue;
+    try {
+      for (let pass = 0; pass < MAX_REFRESH_VERSIONS; pass++) {
         delete state.result;
-        delete state.projection;
-        if (readingSource && attempt < 2) continue;
-        if (
-          readingSource &&
-          error instanceof GameSessionTransitionFailure &&
-          error.message === "game-session-transition-resource-pending"
-        ) {
-          await this.scheduleMatch(matchId, Date.now() + MATCH_SYNC_REPAIR_MS);
+        const generation = state.generation;
+        const inviteGeneration = this.dependencies.inviteGeneration();
+        const sourceEpoch = this.dependencies.sourceEpoch();
+        const current = () =>
+          generation === state.generation &&
+          inviteGeneration === this.dependencies.inviteGeneration() &&
+          sourceEpoch === this.dependencies.sourceEpoch();
+        let source;
+        for (let attempt = 1; attempt <= MAX_SOURCE_ATTEMPTS; attempt++) {
+          try {
+            source = await this.readSource(
+              inviteId,
+              matchId,
+              state,
+              sourceEpoch,
+              current,
+            );
+            break;
+          } catch (error) {
+            if (!current()) break;
+            delete state.projection;
+            if (state.moveOnly) throw error;
+            if (attempt < MAX_SOURCE_ATTEMPTS) continue;
+            if (!isPendingTransition(error)) {
+              this.close(matchId, 1011, "Match source unavailable");
+              throw error;
+            }
+            let failure = error;
+            try {
+              await this.scheduleMatch(
+                matchId,
+                Date.now() + MATCH_SYNC_REPAIR_MS,
+              );
+            } catch (scheduleError) {
+              failure = scheduleError;
+            }
+            if (current()) throw failure;
+          }
+        }
+        if (!source || !current()) continue;
+        try {
+          if (source.status !== "ok") {
+            delete state.projection;
+            this.close(matchId, 1008, source.reason);
+            return { status: source.status };
+          }
+          const { metadata, pair, reusable } = source;
+          if (
+            pair.epoch !== sourceEpoch ||
+            !Number.isSafeInteger(pair.revision) ||
+            pair.revision < 0
+          ) {
+            throw new Error("match-sync-source-invalid");
+          }
+          let snapshot: MatchSyncSnapshot;
+          if (pair.status === "unchanged") {
+            if (!reusable || reusable.matchRevision !== pair.revision)
+              throw new Error("match-sync-source-invalid");
+            snapshot = reusable.snapshot;
+            this.updateSubscribers(matchId, metadata, null);
+          } else {
+            snapshot = this.apply(
+              createMatchSyncSnapshot(
+                metadata,
+                matchId,
+                pair.playerMatch,
+                pair.opponentMatch,
+              ),
+              metadata,
+            );
+            state.projection = {
+              sourceEpoch: pair.epoch,
+              matchRevision: pair.revision,
+              metadataRevision: metadata.snapshot.revision,
+              snapshot,
+            };
+          }
+          const result = { status: "ok" as const, snapshot, metadata };
+          state.result = result;
+          state.checkedAt = Date.now();
+          state.inviteGeneration = inviteGeneration;
+          state.sourceEpoch = sourceEpoch;
+          // A move-only push keeps the repair deadline armed at socket admission.
+          if (!state.moveOnly)
+            await this.scheduleMatch(
+              matchId,
+              state.checkedAt + MATCH_SYNC_REPAIR_MS,
+            );
+          if (!current()) continue;
+          return result;
+        } catch (error) {
+          if (!current()) continue;
+          delete state.result;
+          delete state.projection;
+          if (state.moveOnly) throw error;
+          this.close(matchId, 1011, "Match source unavailable");
           throw error;
         }
-        this.close(matchId, 1011, "Match source unavailable");
-        throw error;
       }
+      delete state.result;
+      delete state.projection;
+      throw new Error("match-sync-source-kept-changing");
+    } finally {
+      delete state.pending;
+      this.pruneStates();
     }
-    delete state.result;
-    delete state.projection;
-    throw new Error("match-sync-source-kept-changing");
   }
 
   read(
@@ -350,7 +400,10 @@ export class MatchSyncRoom {
     if (untrimmedSocketMatchKey(matchId) || !isSafeRecordKey(matchId))
       throw new TypeError("invalid-match-sync-target");
     const state = this.state(matchId);
-    if (state.pending) return state.pending;
+    if (state.pending) {
+      state.moveOnly = false;
+      return state.pending;
+    }
     if (
       !force &&
       state.result &&
@@ -359,15 +412,21 @@ export class MatchSyncRoom {
       Date.now() - state.checkedAt < MATCH_SYNC_REFRESH_MS
     )
       return Promise.resolve(state.result);
-    const pending = this.refresh(inviteId, matchId, state);
+    return this.startRefresh(inviteId, matchId, state, false);
+  }
+
+  private startRefresh(
+    inviteId: string,
+    matchId: string,
+    state: MatchReadState,
+    moveOnly: boolean,
+  ): Promise<MatchSyncReadResult> {
+    state.moveOnly = moveOnly;
+    const pending = Promise.resolve().then(() =>
+      this.refresh(inviteId, matchId, state),
+    );
     state.pending = pending;
     this.pruneStates();
-    void pending
-      .finally(() => {
-        if (state.pending === pending) delete state.pending;
-        this.pruneStates();
-      })
-      .catch(() => undefined);
     return pending;
   }
 
@@ -376,6 +435,31 @@ export class MatchSyncRoom {
       state.generation++;
       delete state.result;
       delete state.projection;
+    }
+  }
+
+  private invalidateMatch(matchId: SocketMatchKey): asserts matchId is string {
+    if (untrimmedSocketMatchKey(matchId) || !isSafeRecordKey(matchId))
+      throw new TypeError("invalid-match-sync-target");
+    const state = this.states.get(matchId);
+    if (state) {
+      state.generation++;
+      delete state.result;
+    }
+  }
+
+  async publishMove(inviteId: string, matchId: string): Promise<void> {
+    this.dependencies.pinInvite(inviteId);
+    this.invalidateMatch(matchId);
+    if (!this.hasSubscribers(matchId)) return;
+    const state = this.state(matchId);
+    try {
+      await (state.pending ??
+        this.startRefresh(inviteId, matchId, state, true));
+    } catch (error) {
+      if (!isPendingTransition(error))
+        await this.scheduleMatch(matchId, Date.now(), true);
+      throw error;
     }
   }
 
@@ -389,13 +473,7 @@ export class MatchSyncRoom {
     let subscribed = false;
     const now = Date.now();
     for (const matchId of targets) {
-      if (untrimmedSocketMatchKey(matchId) || !isSafeRecordKey(matchId))
-        throw new TypeError("invalid-match-sync-target");
-      const state = this.states.get(matchId);
-      if (state) {
-        state.generation++;
-        delete state.result;
-      }
+      this.invalidateMatch(matchId);
       if (!subscriptions.has(matchId)) continue;
       this.snapshots.setDeadline(matchId, now);
       subscribed = true;
