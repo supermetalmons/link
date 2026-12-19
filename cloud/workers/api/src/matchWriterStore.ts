@@ -261,14 +261,20 @@ export class MatchWriterStore {
         "SELECT invite_id, active_epoch, import_id, digest FROM match_state_source_canonical WHERE singleton = 1",
       )
       .toArray();
-    const revisions = matchIds.flatMap((matchId) =>
-      this.storage.sql
-        .exec<{ match_id: string; revision: number }>(
-          "SELECT match_id, revision FROM match_state_revisions_canonical WHERE match_id = ?",
-          matchId,
-        )
-        .toArray(),
-    );
+    if (!matchIds.length) return { source, revisions: [] };
+    const single = matchIds.length === 1;
+    const revisions = this.storage.sql
+      .exec<{ match_id: string; revision: number }>(
+        single
+          ? "SELECT match_id, revision FROM match_state_revisions_canonical WHERE match_id = ?"
+          : `SELECT revisions.match_id, revisions.revision
+             FROM json_each(?) AS requested
+             CROSS JOIN match_state_revisions_canonical AS revisions
+               ON revisions.match_id = requested.value
+             ORDER BY requested.key`,
+        single ? matchIds[0]! : JSON.stringify(matchIds),
+      )
+      .toArray();
     return { source, revisions };
   }
 

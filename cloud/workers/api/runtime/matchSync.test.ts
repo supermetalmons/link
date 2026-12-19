@@ -262,6 +262,26 @@ afterEach(async () => {
 });
 
 describe("live match snapshots", () => {
+  it("reads each subscriber attachment once to deliver a changed match", async () => {
+    const { room, inviteId, source } = await fixture();
+    const client = await connect(room, inviteId);
+    await client.snapshot();
+    setMatch(source, `host-login/${inviteId}`, { ...match, fen: "updated" });
+    await room.notifyMatchesChanged(inviteId, [inviteId]);
+    await runInDurableObject(room, async (instance, state) => {
+      const socket = state.getWebSockets("channel:matches")[0]!;
+      const reads = vi.spyOn(socket, "deserializeAttachment");
+      const send = vi.spyOn(socket, "send");
+      await instance.readMatches(inviteId, inviteId);
+      expect(send).toHaveBeenCalledOnce();
+      const sentAt = send.mock.invocationCallOrder[0]!;
+      expect(
+        reads.mock.invocationCallOrder.filter((at) => at < sentAt),
+      ).toHaveLength(1);
+    });
+    expect((await client.snapshot()).revision).toBe(2);
+  });
+
   it.each([false, true])(
     "keeps single-match notification reads bounded with duplicate targets %s",
     async (duplicate) => {
@@ -287,10 +307,7 @@ describe("live match snapshots", () => {
           expect(
             enumerate.mock.calls.filter(([tag]) => tag === "channel:matches"),
           ).toHaveLength(1);
-          for (const spy of attachments) {
-            expect(spy).toHaveBeenCalled();
-            expect(spy.mock.calls.length).toBeLessThanOrEqual(2);
-          }
+          for (const spy of attachments) expect(spy).toHaveBeenCalledOnce();
           expect(
             state.storage.sql
               .exec<{ match_id: string; next_at_ms: number }>(

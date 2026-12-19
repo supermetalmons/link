@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   initializeApplicationObjectControl,
   fenceApplicationObjectStorage,
@@ -8,7 +8,7 @@ import { applicationWriteFenceSql } from "../src/applicationDataControl.ts";
 import { ensureInviteRoomSchema } from "../src/inviteRoomSchema.ts";
 import { MatchStateStore } from "../src/matchStateStore.ts";
 import { MatchWriterStore } from "../src/matchWriterStore.ts";
-import { hashMatchWriter } from "../src/matchWriterRecords.ts";
+import { hashMatchWriter, matchWriterJson } from "../src/matchWriterRecords.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 
 const now = 2_000_000_000_000;
@@ -36,6 +36,7 @@ async function fixture(
     };
     setTime: (value: number) => void;
   }) => Promise<void>,
+  seedMatch = true,
 ) {
   const inviteId = `writer-${crypto.randomUUID()}`;
   await runInDurableObject(
@@ -94,9 +95,10 @@ async function fixture(
           }),
         })),
       };
-      await writer.runWriter({ kind: "create", request }, () =>
-        store.createRecords(request),
-      );
+      if (seedMatch)
+        await writer.runWriter({ kind: "create", request }, () =>
+          store.createRecords(request),
+        );
       await work({
         raw: ctx.storage,
         business,
@@ -146,6 +148,82 @@ function pendingWriters(storage: DurableObjectStorage) {
 }
 
 describe("permanent strict-local writer fence", () => {
+  it.each([0, 1, 64])(
+    "reads revision evidence for %i captured alarm matches in at most one query",
+    async (count) => {
+      await fixture(async ({ writer, raw, objectId, input }) => {
+        const sql = writer.guardStorage().sql;
+        const add = (id: string, revision?: number) => {
+          sql.exec(
+            "INSERT INTO match_state_timer_cohorts_canonical VALUES (?, 'local', 1)",
+            id,
+          );
+          if (revision !== undefined)
+            sql.exec(
+              "INSERT INTO match_state_revisions_canonical VALUES (?, ?)",
+              id,
+              revision,
+            );
+        };
+        const samples = [input.matchId, "\u{10000}", "\uE000", "missing"];
+        const ids = Array.from(
+          { length: count },
+          (_, index) => samples[index] ?? `match-${index}`,
+        );
+        if (count > 1) {
+          await writer.runWriter(
+            { kind: "start-timer", request: input },
+            () => {
+              for (const [index, id] of ids.slice(1).entries())
+                add(id, id === "missing" ? undefined : index + 1);
+            },
+          );
+        }
+        const exec = vi.spyOn(raw.sql, "exec");
+        try {
+          await writer.runWriter(
+            { kind: "alarm", request: { objectId } },
+            async () => {
+              await Promise.resolve();
+              sql.exec(
+                "UPDATE match_state_revisions_canonical SET revision = revision + 1",
+              );
+              add("late", 99);
+            },
+          );
+          const queries = exec.mock.calls.filter(([query]) =>
+            /^SELECT.*match_state_revisions_canonical/s.test(query),
+          );
+          expect(queries).toHaveLength(count ? 1 : 0);
+        } finally {
+          exec.mockRestore();
+        }
+        const source = raw.sql
+          .exec(
+            "SELECT invite_id, active_epoch, import_id, digest FROM match_state_source_canonical WHERE singleton = 1",
+          )
+          .toArray();
+        const revisions = ids
+          .sort()
+          .flatMap((id) =>
+            raw.sql
+              .exec(
+                "SELECT match_id, revision FROM match_state_revisions_canonical WHERE match_id = ?",
+                id,
+              )
+              .toArray(),
+          );
+        expect(
+          raw.sql
+            .exec(
+              "SELECT evidence_json FROM timer_handoff_writer_outcomes WHERE mutation_id LIKE 'alarm:%'",
+            )
+            .one().evidence_json,
+        ).toBe(matchWriterJson({ source, revisions }));
+      }, count > 0);
+    },
+  );
+
   it("records a typed committed mutation and preserves local data across incarnation replacement", async () => {
     await fixture(async (f) => {
       await f.writer.runWriter({ kind: "start-timer", request: f.input }, () =>

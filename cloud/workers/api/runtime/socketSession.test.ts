@@ -18,7 +18,7 @@ import { env as rawEnv } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApplicationDataUnavailable } from "../src/applicationDataControl.ts";
 import type { InviteReactions } from "../src/inviteReactions.ts";
-import { closeOnMaintenance } from "../src/socketSession.ts";
+import { closeOnMaintenance, SocketSessions } from "../src/socketSession.ts";
 import type {
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
@@ -225,6 +225,64 @@ afterEach(async () => {
 });
 
 describe("socket session lifetime", () => {
+  it("decodes once per heartbeat, expiry pass, reaction and presentation broadcast", async () => {
+    const { room, inviteId } = await fixture();
+    const expiry = Date.now() + 300_000;
+    const client = await connect(room, "reactions", inviteId, expiry);
+    await runInCanonicalMatchRoom(room, async (instance, state) => {
+      const socket = state.getWebSockets()[0]!;
+      const reads = vi.spyOn(socket, "deserializeAttachment");
+      const sessions = new SocketSessions(state);
+      expect(sessions.nextExpiry()).toBe(expiry);
+      expect(reads).toHaveBeenCalledOnce();
+      reads.mockClear();
+      expect(
+        sessions.handleMessage(
+          socket,
+          REACTION_HEARTBEAT_REQUEST,
+          "receive-only",
+        ),
+      ).toBe("heartbeat");
+      expect(reads).toHaveBeenCalledOnce();
+      reads.mockClear();
+      await instance.publish("host-login", {
+        uuid: crypto.randomUUID(),
+        kind: "yo",
+        variation: 1,
+        matchId: inviteId,
+      });
+      expect(reads).toHaveBeenCalledOnce();
+      reads.mockClear();
+      await instance.updatePresentation("host-login", inviteId, {
+        operationId: crypto.randomUUID(),
+        expectedRevision: 0,
+        emojiId: 2,
+        aura: "none",
+      });
+      expect(reads).toHaveBeenCalledOnce();
+    });
+    expect(await client.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
+    expect(JSON.parse(await client.read()).type).toBe("reaction");
+    expect(JSON.parse(await client.read()).type).toBe("presentation");
+  });
+
+  it("rechecks expiry immediately before sending without reading the attachment again", async () => {
+    const { room, inviteId } = await fixture();
+    const expiry = Date.now() + 300_000;
+    const client = await connect(room, "matches", inviteId, expiry);
+    await runInCanonicalMatchRoom(room, (_instance, state) => {
+      const socket = state.getWebSockets()[0]!;
+      const reads = vi.spyOn(socket, "deserializeAttachment");
+      new SocketSessions(state).broadcast([socket], () => {
+        vi.spyOn(Date, "now").mockReturnValue(expiry);
+        return "expired";
+      });
+      expect(reads).toHaveBeenCalledOnce();
+    });
+    expect(await client.closed).toBe(4001);
+    expect(client.messages).toEqual([]);
+  });
+
   it("closes for maintenance and propagates other operation failures", async () => {
     const close = vi.fn();
     const handleError = closeOnMaintenance({ close });

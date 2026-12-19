@@ -11,6 +11,8 @@ import {
   socketAttachmentRequiresSession,
   socketAttachmentSessionCurrent,
   unsupportedReactionAttachment,
+  type RoomSocketAttachment,
+  type SocketAttachment,
 } from "./socketAttachmentRecords.ts";
 
 export type SocketSession =
@@ -67,6 +69,16 @@ function closeSocket(socket: WebSocket, code: number, reason: string): void {
   } catch {}
 }
 
+type SocketFilter = (attachment: SocketAttachment) => boolean;
+
+function sendMessage(socket: WebSocket, message: string): void {
+  try {
+    socket.send(message);
+  } catch {
+    closeSocket(socket, 1011, "Socket delivery failed");
+  }
+}
+
 export class SocketSessions {
   private readonly ctx: DurableObjectState;
 
@@ -74,28 +86,52 @@ export class SocketSessions {
     this.ctx = ctx;
   }
 
-  active(socket: WebSocket): boolean {
-    if (socket.readyState !== WebSocket.OPEN) return false;
+  activeAttachment(
+    socket: WebSocket,
+    include?: SocketFilter,
+  ): RoomSocketAttachment | null {
+    if (socket.readyState !== WebSocket.OPEN) return null;
     const attachment = readSocketAttachment(socket);
+    if (include && !include(attachment)) return null;
     if (unsupportedReactionAttachment(attachment)) {
       closeSocket(socket, 1008, "Unsupported reaction protocol");
-      return false;
+      return null;
     }
     const authenticated = socketAttachmentRequiresSession(attachment, () =>
       this.ctx.getTags(socket),
     );
-    if (!authenticated) return true;
-    if (socketAttachmentSessionCurrent(attachment)) return true;
+    if (!authenticated || socketAttachmentSessionCurrent(attachment))
+      return attachment;
     closeSocket(socket, 4001, "Session expired");
-    return false;
+    return null;
+  }
+
+  active(socket: WebSocket): boolean {
+    return this.activeAttachment(socket) !== null;
   }
 
   send(socket: WebSocket, message: string): void {
-    if (!this.active(socket)) return;
-    try {
-      socket.send(message);
-    } catch {
-      closeSocket(socket, 1011, "Socket delivery failed");
+    if (this.active(socket)) sendMessage(socket, message);
+  }
+
+  broadcast(
+    sockets: readonly WebSocket[],
+    messageFor: (
+      socket: WebSocket,
+      attachment: RoomSocketAttachment,
+    ) => string | null,
+    include?: SocketFilter,
+  ): void {
+    for (const socket of sockets) {
+      const attachment = this.activeAttachment(socket, include);
+      if (!attachment) continue;
+      const message = messageFor(socket, attachment);
+      if (message === null || socket.readyState !== WebSocket.OPEN) continue;
+      if (!socketSessionCurrent(attachment)) {
+        closeSocket(socket, 4001, "Session expired");
+        continue;
+      }
+      sendMessage(socket, message);
     }
   }
 
@@ -106,7 +142,7 @@ export class SocketSessions {
   ): "heartbeat" | "closed" {
     if (!this.active(socket)) return "closed";
     if (message === REACTION_HEARTBEAT_REQUEST) {
-      this.send(socket, REACTION_HEARTBEAT_RESPONSE);
+      sendMessage(socket, REACTION_HEARTBEAT_RESPONSE);
       return "heartbeat";
     }
     socket.close(1008, receiveOnlyReason);
@@ -116,8 +152,7 @@ export class SocketSessions {
   nextExpiry(): number | null {
     let next: number | null = null;
     for (const socket of this.ctx.getWebSockets()) {
-      if (!this.active(socket)) continue;
-      const attachment = readSocketAttachment(socket);
+      const attachment = this.activeAttachment(socket);
       next = nextSocketAttachmentExpiry(next, attachment);
     }
     return next;

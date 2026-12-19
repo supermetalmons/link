@@ -438,6 +438,37 @@ describe("durable invite wagers", () => {
     ).toBeNull();
   });
 
+  it("reads attachments once per metadata delivery, wager access check and wager delivery", async () => {
+    const { room, inviteId, source } = await fixture();
+    const wagers = acceptSocket(await room.fetch(request(inviteId)));
+    const metadata = acceptSocket(
+      await room.fetch(request(inviteId, "metadata")),
+    );
+    await Promise.all([wagers.read(), metadata.read()]);
+    source.value = {
+      ...invite,
+      hostRematches: { state: "open", indices: [1] },
+      wagers: {
+        [inviteId]: { proposals: { "host-login": { ...proposal, count: 5 } } },
+      },
+    };
+    await runInAdmittedRoom(room, async (instance, state) => {
+      const metadataReads = vi.spyOn(
+        state.getWebSockets("channel:metadata")[0]!,
+        "deserializeAttachment",
+      );
+      const wagerReads = vi.spyOn(
+        state.getWebSockets("channel:wagers")[0]!,
+        "deserializeAttachment",
+      );
+      await instance.readWagers(inviteId);
+      expect(metadataReads).toHaveBeenCalledOnce();
+      expect(wagerReads).toHaveBeenCalledTimes(2);
+    });
+    expect(JSON.parse(await metadata.read()).snapshot.revision).toBe(2);
+    expect(JSON.parse(await wagers.read()).snapshot.revision).toBe(2);
+  });
+
   it("refreshes both active channels independently and broadcasts only to the matching channel", async () => {
     const { room, inviteId, source } = await fixture();
     const wager = acceptSocket(await room.fetch(request(inviteId)));

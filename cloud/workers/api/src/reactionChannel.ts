@@ -19,6 +19,7 @@ import {
   socketAttachmentChannel,
   socketAttachmentMatches,
   socketAttachmentSchemaVersion,
+  type SocketAttachment,
 } from "./socketAttachmentRecords.ts";
 import {
   selectRegisteredPresentations,
@@ -54,7 +55,7 @@ type ReactionChannelDependencies = {
   ) => Promise<MatchPresentationRegistration[]>;
   scheduleAlarm: (atMs: number) => Promise<void>;
   capacityFull: (role: SocketRole) => boolean;
-  socketSessions: Pick<SocketSessions, "send">;
+  socketSessions: Pick<SocketSessions, "send" | "broadcast">;
   limits: SocketCapacityLimits;
 };
 
@@ -63,9 +64,8 @@ type StoredReaction = {
   reaction_json: string;
 };
 
-function isReactionSocket(socket: WebSocket): boolean {
-  const channel = socketAttachmentChannel(readSocketAttachment(socket));
-  return channel === "reaction";
+function isReactionAttachment(attachment: SocketAttachment): boolean {
+  return socketAttachmentChannel(attachment) === "reaction";
 }
 
 export type InviteReactionPublishResult =
@@ -205,7 +205,9 @@ export class ReactionChannel {
         >,
       });
     const allSockets = this.ctx.getWebSockets();
-    const reactionSockets = allSockets.filter(isReactionSocket);
+    const reactionSockets = allSockets.filter((socket) =>
+      isReactionAttachment(readSocketAttachment(socket)),
+    );
     const roleCount = (value: SocketRole) =>
       this.ctx.getWebSockets(roleSocketTag("reaction", value)).length;
     const spectatorCount =
@@ -319,11 +321,11 @@ export class ReactionChannel {
       reaction: normalized,
     };
     const message = JSON.stringify(event);
-    for (const socket of this.ctx.getWebSockets()) {
-      if (isReactionSocket(socket)) {
-        this.dependencies.socketSessions.send(socket, message);
-      }
-    }
+    this.dependencies.socketSessions.broadcast(
+      this.ctx.getWebSockets(),
+      () => message,
+      isReactionAttachment,
+    );
     return "published";
   }
 
@@ -336,14 +338,13 @@ export class ReactionChannel {
       type: "presentation",
       presentation,
     } satisfies InviteRoomPresentationEvent);
-    for (const socket of this.ctx.getWebSockets()) {
-      const attachment = readSocketAttachment(socket);
-      if (
-        isReactionSocket(socket) &&
+    this.dependencies.socketSessions.broadcast(
+      this.ctx.getWebSockets(),
+      () => message,
+      (attachment) =>
+        isReactionAttachment(attachment) &&
         socketAttachmentSchemaVersion(attachment) === 2 &&
-        socketAttachmentMatches(attachment, matchId)
-      )
-        this.dependencies.socketSessions.send(socket, message);
-    }
+        socketAttachmentMatches(attachment, matchId),
+    );
   }
 }

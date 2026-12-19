@@ -17,9 +17,7 @@ import {
 import { createMatchSyncSnapshotStore } from "./matchSyncSnapshotStore.ts";
 import type { SocketSessions } from "./socketSession.ts";
 import {
-  readOptionalSocketAttachment,
   readSocketAttachment,
-  readSocketMatchGroupKey,
   socketAttachmentChannel,
   socketAttachmentInviteKey,
   socketAttachmentMatchKey,
@@ -91,28 +89,31 @@ export class MatchSyncRoom {
     this.readSyncState = dependencies.readSyncState;
   }
 
-  private sockets(matchId?: SocketMatchKey): WebSocket[] {
-    return this.ctx
-      .getWebSockets(channelSocketTag("matches"))
-      .filter((socket) => {
-        const attachment = readSocketAttachment(socket);
-        return (
-          this.dependencies.socketSessions.active(socket) &&
-          socketAttachmentChannel(attachment) === "matches" &&
-          (matchId === undefined ||
-            socketAttachmentMatches(attachment, matchId))
-        );
-      });
+  private visitSubscribers(
+    visit: (socket: WebSocket, matchId: SocketMatchKey) => void,
+  ): void {
+    for (const socket of this.ctx.getWebSockets(channelSocketTag("matches"))) {
+      const attachment =
+        this.dependencies.socketSessions.activeAttachment(socket);
+      if (socketAttachmentChannel(attachment) === "matches") {
+        visit(socket, socketAttachmentMatchKey(attachment));
+      }
+    }
+  }
+
+  private subscribedMatches(): Set<SocketMatchKey> {
+    const ids = new Set<SocketMatchKey>();
+    this.visitSubscribers((_socket, matchId) => ids.add(matchId));
+    return ids;
   }
 
   private socketGroups(): Map<SocketMatchKey, WebSocket[]> {
     const groups = new Map<SocketMatchKey, WebSocket[]>();
-    for (const socket of this.sockets()) {
-      const matchId = readSocketMatchGroupKey(socket);
+    this.visitSubscribers((socket, matchId) => {
       const group = groups.get(matchId);
       if (group) group.push(socket);
       else groups.set(matchId, [socket]);
-    }
+    });
     return groups;
   }
 
@@ -133,11 +134,7 @@ export class MatchSyncRoom {
 
   private pruneStates(): void {
     if (this.states.size <= MAX_CACHED_MATCH_SYNC_STATES) return;
-    const subscribed = new Set<SocketMatchKey>(
-      this.sockets().map((socket) =>
-        socketAttachmentMatchKey(readSocketAttachment(socket)),
-      ),
-    );
+    const subscribed = this.subscribedMatches();
     for (const [matchId, state] of this.states) {
       if (this.states.size <= MAX_CACHED_MATCH_SYNC_STATES) break;
       if (
@@ -150,12 +147,18 @@ export class MatchSyncRoom {
     }
   }
 
-  hasSubscribers(): boolean {
-    return this.sockets().length > 0;
+  hasSubscribers(matchId?: SocketMatchKey): boolean {
+    let subscribed = false;
+    this.visitSubscribers((_socket, key) => {
+      if (matchId === undefined || key === matchId) subscribed = true;
+    });
+    return subscribed;
   }
 
   private close(matchId: string, code: number, reason: string): void {
-    for (const socket of this.sockets(matchId)) socket.close(code, reason);
+    this.visitSubscribers((socket, key) => {
+      if (key === matchId) socket.close(code, reason);
+    });
     this.snapshots.clearDeadline(matchId);
   }
 
@@ -193,14 +196,19 @@ export class MatchSyncRoom {
     metadata: MatchSyncMetadata,
     message: string | null,
   ): void {
-    for (const socket of this.sockets(matchId)) {
-      const attachment = readSocketAttachment(socket);
-      if (!this.dependencies.canReceive(attachment, metadata)) {
+    this.dependencies.socketSessions.broadcast(
+      this.ctx.getWebSockets(channelSocketTag("matches")),
+      (socket, attachment) => {
+        if (
+          socketAttachmentChannel(attachment) !== "matches" ||
+          !socketAttachmentMatches(attachment, matchId)
+        )
+          return null;
+        if (this.dependencies.canReceive(attachment, metadata)) return message;
         socket.close(1008, "Invite access changed");
-      } else if (message) {
-        this.dependencies.socketSessions.send(socket, message);
-      }
-    }
+        return null;
+      },
+    );
   }
 
   private async scheduleMatch(
@@ -212,7 +220,7 @@ export class MatchSyncRoom {
     if (
       !admitting &&
       !this.admissions.get(matchId) &&
-      this.sockets(matchId).length === 0
+      !this.hasSubscribers(matchId)
     ) {
       this.snapshots.clearDeadline(matchId);
       return;
@@ -373,12 +381,11 @@ export class MatchSyncRoom {
 
   async notify(inviteId: string, matchIds?: string[]): Promise<void> {
     this.dependencies.pinInvite(inviteId);
-    let groups: Map<SocketMatchKey, WebSocket[]> | undefined;
-    const ids =
-      matchIds === undefined
-        ? [...this.states.keys(), ...(groups = this.socketGroups()).keys()]
-        : matchIds;
-    const targets = new Set(ids);
+    if (matchIds?.length === 0) return;
+    const subscriptions = this.subscribedMatches();
+    const targets = new Set(
+      matchIds ?? [...this.states.keys(), ...subscriptions],
+    );
     let subscribed = false;
     const now = Date.now();
     for (const matchId of targets) {
@@ -389,15 +396,7 @@ export class MatchSyncRoom {
         state.generation++;
         delete state.result;
       }
-      const hasSubscribers =
-        groups === undefined && targets.size === 1
-          ? this.sockets(matchId).length > 0
-          : (groups ??= this.socketGroups())
-              .get(matchId)
-              ?.some((socket) =>
-                this.dependencies.socketSessions.active(socket),
-              );
-      if (!hasSubscribers) continue;
+      if (!subscriptions.has(matchId)) continue;
       this.snapshots.setDeadline(matchId, now);
       subscribed = true;
     }
@@ -405,13 +404,7 @@ export class MatchSyncRoom {
   }
 
   async refreshSubscribed(inviteId: string): Promise<void> {
-    const matchIds = [
-      ...new Set(
-        this.sockets().map((socket) =>
-          socketAttachmentMatchKey(readSocketAttachment(socket)),
-        ),
-      ),
-    ];
+    const matchIds = [...this.subscribedMatches()];
     let cursor = 0;
     const refresh = async () => {
       while (cursor < matchIds.length) {
@@ -556,7 +549,7 @@ export class MatchSyncRoom {
       if (pending > 0) this.admissions.set(matchId, pending);
       else {
         this.admissions.delete(matchId);
-        if (this.sockets(matchId).length === 0) {
+        if (!this.hasSubscribers(matchId)) {
           this.snapshots.clearDeadline(matchId);
         }
       }
@@ -571,14 +564,19 @@ export class MatchSyncRoom {
     const run = async () => {
       while (cursor < due.length) {
         const { match_id: matchId } = due[cursor++]!;
-        const socket = (groups ??= this.socketGroups())
-          .get(matchId)
-          ?.find((candidate) =>
-            this.dependencies.socketSessions.active(candidate),
-          );
-        const inviteId = socketAttachmentInviteKey(
-          readOptionalSocketAttachment(socket),
-        );
+        const candidates = (groups ??= this.socketGroups()).get(matchId);
+        let inviteId: SocketInviteKey = null;
+        for (const socket of candidates ?? []) {
+          const attachment =
+            this.dependencies.socketSessions.activeAttachment(socket);
+          if (
+            socketAttachmentChannel(attachment) === "matches" &&
+            socketAttachmentMatches(attachment, matchId)
+          ) {
+            inviteId = socketAttachmentInviteKey(attachment);
+            break;
+          }
+        }
         if (!inviteId) {
           if (this.admissions.get(matchId)) {
             this.snapshots.setDeadline(
@@ -624,7 +622,7 @@ export class MatchSyncRoom {
     if (
       socketAttachmentChannel(attachment) === "matches" &&
       !this.admissions.get(socketAttachmentMatchKey(attachment)) &&
-      this.sockets(socketAttachmentMatchKey(attachment)).length === 0
+      !this.hasSubscribers(socketAttachmentMatchKey(attachment))
     ) {
       this.snapshots.clearDeadline(socketAttachmentMatchKey(attachment));
       this.pruneStates();

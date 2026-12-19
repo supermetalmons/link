@@ -27,7 +27,6 @@ import { createInviteChannelSnapshotStore } from "./inviteChannelSnapshotStore.t
 import type { WagerStateSnapshot } from "./wagerStateD1.ts";
 import type { SocketSessions } from "./socketSession.ts";
 import {
-  readSocketAttachment,
   socketCanReceiveInvite,
   socketAttachmentChannel,
   untrimmedSocketInviteKey,
@@ -82,6 +81,11 @@ export function canReceiveInvite(
   source: Extract<InviteMetadataReadResult, { status: "ok" }>,
 ): boolean {
   return socketCanReceiveInvite(attachment, source);
+}
+
+function isInviteChannel(attachment: SocketAttachment): boolean {
+  const channel = socketAttachmentChannel(attachment);
+  return channel === "metadata" || channel === "wagers";
 }
 
 function logWagersRefreshFailure(inviteId: string, error: unknown): void {
@@ -189,21 +193,24 @@ export class InviteChannelsRoom {
     this.wagerInvalidationGeneration++;
   }
 
-  private inviteSockets(
-    channel?: InviteChannel,
-    activeOnly = false,
-  ): WebSocket[] {
-    return this.ctx
-      .getWebSockets(channel ? channelSocketTag(channel) : undefined)
-      .filter((socket) => {
-        const attachment = readSocketAttachment(socket);
-        return (
-          (socketAttachmentChannel(attachment) === "metadata" ||
-            socketAttachmentChannel(attachment) === "wagers") &&
-          this.dependencies.socketSessions.active(socket) &&
-          (!activeOnly || socket.readyState === WebSocket.OPEN)
-        );
-      });
+  private inviteSockets(channel?: InviteChannel): WebSocket[] {
+    return this.ctx.getWebSockets(
+      channel ? channelSocketTag(channel) : undefined,
+    );
+  }
+
+  private inviteSocketCount(channel?: InviteChannel): number {
+    let count = 0;
+    for (const socket of this.inviteSockets(channel)) {
+      if (
+        this.dependencies.socketSessions.activeAttachment(
+          socket,
+          isInviteChannel,
+        )
+      )
+        count++;
+    }
+    return count;
   }
 
   private serializeMetadata<T>(work: () => T | Promise<T>): Promise<T> {
@@ -238,10 +245,16 @@ export class InviteChannelsRoom {
   ): InviteMetadataReadResult {
     this.pinInvite(inviteId);
     const stored = this.snapshots.readMetadata();
-    const sockets = this.inviteSockets("metadata", true);
+    const sockets = this.inviteSockets("metadata");
     if (result.status !== "ok") {
       for (const socket of sockets) {
-        socket.close(1008, "Invite metadata unavailable");
+        if (
+          this.dependencies.socketSessions.activeAttachment(
+            socket,
+            isInviteChannel,
+          )
+        )
+          socket.close(1008, "Invite metadata unavailable");
       }
       return result;
     }
@@ -264,22 +277,28 @@ export class InviteChannelsRoom {
       snapshot,
     };
     const serialized = changed ? JSON.stringify(message) : null;
-    for (const socket of sockets) {
-      if (!canReceiveInvite(readSocketAttachment(socket), source)) {
+    this.dependencies.socketSessions.broadcast(
+      sockets,
+      (socket, attachment) => {
+        if (canReceiveInvite(attachment, source)) return serialized;
         socket.close(1008, "Invite access changed");
-      } else if (serialized) {
-        this.dependencies.socketSessions.send(socket, serialized);
-      }
-    }
+        return null;
+      },
+      isInviteChannel,
+    );
     return source;
   }
 
   private revalidateWagerAccess(metadata: InviteMetadataReadResult): void {
-    for (const socket of this.inviteSockets("wagers", true)) {
+    for (const socket of this.inviteSockets("wagers")) {
+      const attachment = this.dependencies.socketSessions.activeAttachment(
+        socket,
+        isInviteChannel,
+      );
+      if (!attachment) continue;
       if (
         metadata.status === "missing" ||
-        (metadata.status === "ok" &&
-          !canReceiveInvite(readSocketAttachment(socket), metadata))
+        (metadata.status === "ok" && !canReceiveInvite(attachment, metadata))
       ) {
         socket.close(1008, "Invite access changed");
       }
@@ -314,11 +333,12 @@ export class InviteChannelsRoom {
         snapshot,
       };
       const serialized = JSON.stringify(message);
-      for (const socket of this.inviteSockets("wagers", true)) {
-        if (canReceiveInvite(readSocketAttachment(socket), metadata)) {
-          this.dependencies.socketSessions.send(socket, serialized);
-        }
-      }
+      this.dependencies.socketSessions.broadcast(
+        this.inviteSockets("wagers"),
+        (_socket, attachment) =>
+          canReceiveInvite(attachment, metadata) ? serialized : null,
+        isInviteChannel,
+      );
     }
     return { status: "ok", snapshot, metadata };
   }
@@ -504,9 +524,9 @@ export class InviteChannelsRoom {
     matchesSubscribed: boolean,
   ): Promise<void> {
     this.pinInvite(inviteId);
-    const wagersSubscribed = this.inviteSockets("wagers", true).length > 0;
+    const wagersSubscribed = this.inviteSocketCount("wagers") > 0;
     const channelsSubscribed =
-      wagersSubscribed || this.inviteSockets("metadata", true).length > 0;
+      wagersSubscribed || this.inviteSocketCount("metadata") > 0;
     if (channelsSubscribed) {
       await this.scheduleInviteRefresh(
         Date.now() + (wagersSubscribed ? 0 : INVITE_METADATA_REFRESH_MS),
@@ -524,14 +544,13 @@ export class InviteChannelsRoom {
     inviteId: string,
     channel?: InviteChannel,
   ): Promise<void> {
-    if (this.inviteSockets(channel, true).length === 0) return;
+    if (this.inviteSocketCount(channel) === 0) return;
     this.pinInvite(inviteId);
     await this.scheduleInviteRefresh(Date.now());
   }
 
   prepareAlarm(): InviteAlarmWork | null {
-    const sockets = this.inviteSockets(undefined, true);
-    if (sockets.length === 0 && this.pendingAdmissions === 0) {
+    if (this.inviteSocketCount() === 0 && this.pendingAdmissions === 0) {
       this.ctx.storage.sql.exec(
         "DELETE FROM invite_refresh_schedule_canonical",
       );
@@ -568,13 +587,13 @@ export class InviteChannelsRoom {
     return {
       schedule: () => this.dependencies.scheduleAlarm(nextAtMs),
       metadata: async () => {
-        if (this.inviteSockets(undefined, true).length > 0)
+        if (this.inviteSocketCount() > 0)
           await refresh(async () => {
             alarmMetadata = await this.readMetadataSnapshot(inviteId);
           });
       },
       wagers: async () => {
-        if (this.inviteSockets("wagers", true).length > 0)
+        if (this.inviteSocketCount("wagers") > 0)
           await refresh(() =>
             this.serializeWagers(() =>
               this.refreshWagers(inviteId, alarmMetadata),
@@ -598,7 +617,7 @@ export class InviteChannelsRoom {
     role: SocketRole,
     ip: string,
   ): boolean {
-    const sockets = this.inviteSockets(channel);
+    const sockets = this.inviteSocketCount(channel);
     const roleCount = (value: SocketRole) =>
       this.ctx.getWebSockets(roleSocketTag(channel, value)).length;
     return (
@@ -606,7 +625,7 @@ export class InviteChannelsRoom {
       socketCapacityFull(
         role,
         {
-          sockets: sockets.length,
+          sockets,
           spectators: roleCount("spectator"),
           spectatorsPerIp: this.ctx.getWebSockets(
             spectatorIpSocketTag(channel, ip),
