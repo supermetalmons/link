@@ -1,6 +1,7 @@
 import {
   buildEventProgressPlan,
   parseEventProgressOutbox,
+  type EventProgressPlan,
   workflowIdFromOutboxId,
 } from "./eventProgressCodec.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
@@ -78,6 +79,53 @@ export type EventProgressSweepDependencies = {
   outboxRecovery?: EventProgressRecoveryStore;
 };
 
+const scheduledJobs = [...EVENT_ANNOUNCEMENT_KINDS, "start"] as const;
+
+async function prepareScheduledEvent(
+  { cursor, event }: ScheduledEventRecoveryCandidate,
+  discoveredAtMs: number,
+) {
+  const { eventId, startAtMs } = cursor;
+  if (!event) {
+    console.error(
+      JSON.stringify({
+        event: "scheduled_event_recovery_invalid_record",
+        eventId,
+      }),
+    );
+    return null;
+  }
+  const results = await Promise.allSettled(
+    scheduledJobs.map(async (kind) => {
+      const plan =
+        kind === "start"
+          ? await buildEventProgressPlan(
+              {
+                eventId,
+                sourceKey: `start:${eventId}:${startAtMs}`,
+                reason: "scheduled-start-reconciliation",
+                runAtMs: startAtMs,
+              },
+              discoveredAtMs,
+            )
+          : await buildEventAnnouncementPlan(
+              eventId,
+              event,
+              discoveredAtMs,
+              kind,
+            );
+      return plan && { kind, plan };
+    }),
+  );
+  return {
+    eventId,
+    plans: results.flatMap((result) =>
+      result.status === "fulfilled" && result.value ? [result.value] : [],
+    ),
+    errors: rejectedReasons(results),
+  };
+}
+
 async function reconcileScheduledEvents(
   env: Env,
   recovery: EventScheduledRecoveryStore,
@@ -91,68 +139,66 @@ async function reconcileScheduledEvents(
   );
   const budget = createScheduledRecoveryBudget(discoveredAtMs);
   const failures: unknown[] = [];
-  const jobs = [...EVENT_ANNOUNCEMENT_KINDS, "start"] as const;
-  const recoverCandidate = async ({
-    cursor,
-    event,
-  }: ScheduledEventRecoveryCandidate) => {
-    const { eventId, startAtMs } = cursor;
-    if (!event) {
-      console.error(
-        JSON.stringify({
-          event: "scheduled_event_recovery_invalid_record",
-          eventId,
-        }),
-      );
-      return;
-    }
-    const results = await Promise.allSettled(
-      jobs.map(async (kind) => {
-        const plan =
-          kind === "start"
-            ? await buildEventProgressPlan(
-                {
-                  eventId,
-                  sourceKey: `start:${eventId}:${startAtMs}`,
-                  reason: "scheduled-start-reconciliation",
-                  runAtMs: startAtMs,
-                },
-                discoveredAtMs,
-              )
-            : await buildEventAnnouncementPlan(
-                eventId,
-                event,
-                discoveredAtMs,
-                kind,
-              );
-        if (!plan) return;
-        await execute(plan.workflowId, async () => {
-          const current = await outboxRecovery.ensureScheduledOutbox(
-            kind,
-            plan,
-          );
-          await dispatchOutboxSnapshot(env, outboxRecovery, current, now);
-        });
-      }),
+  const recoverPage = async (selected: ScheduledEventRecoveryCandidate[]) => {
+    const events = (
+      await Promise.all(
+        selected.map((item) => prepareScheduledEvent(item, discoveredAtMs)),
+      )
+    ).filter((event) => event !== null);
+    const ids = events.flatMap(({ plans }) =>
+      plans.map(({ plan }) => plan.outboxId),
     );
-    const eventFailures = rejectedReasons(results);
-    if (eventFailures.length > 0) {
-      failures.push(...eventFailures);
-      console.error(
-        JSON.stringify({
-          event: "scheduled_event_recovery_failed",
-          eventId,
-          error: summarizeError(
-            eventFailures.length === 1
-              ? eventFailures[0]
-              : new AggregateError(
-                  eventFailures,
-                  "scheduled-event-recovery-failed",
-                ),
-          ),
-        }),
-      );
-    }
+    const deferred = await outboxRecovery
+      .readDeferred(ids, discoveredAtMs)
+      .catch((error) => {
+        failures.push(error);
+        return null;
+      });
+    const recoverJob = (
+      kind: (typeof scheduledJobs)[number],
+      plan: EventProgressPlan,
+    ) =>
+      execute(plan.workflowId, async () => {
+        const saved = deferred?.get(plan.outboxId);
+        if (
+          saved &&
+          saved.nextReconcileAtMs > now() &&
+          saved.record.eventId === plan.outbox.eventId &&
+          saved.record.sourceKey === plan.outbox.sourceKey &&
+          saved.record.reason === plan.outbox.reason &&
+          saved.record.runAtMs === plan.outbox.runAtMs
+        )
+          return;
+        const current = await outboxRecovery.ensureScheduledOutbox(kind, plan);
+        await dispatchOutboxSnapshot(env, outboxRecovery, current, now);
+      });
+    await runRecoveryItems(
+      events,
+      async ({ eventId, plans, errors }) => {
+        const results = await Promise.allSettled(
+          plans.map(({ kind, plan }) => recoverJob(kind, plan)),
+        );
+        errors.push(...rejectedReasons(results));
+        if (!errors.length) return;
+        failures.push(...errors);
+        console.error(
+          JSON.stringify({
+            event: "scheduled_event_recovery_failed",
+            eventId,
+            error: summarizeError(
+              errors.length === 1
+                ? errors[0]
+                : new AggregateError(errors, "scheduled-event-recovery-failed"),
+            ),
+          }),
+        );
+      },
+      {
+        concurrency: EVENT_PROGRESS_SWEEP_CONCURRENCY,
+        aggregateErrorMessage: "event-progress-records-failed",
+      },
+    );
+    return deferred !== null;
   };
   const [urgent, background] = await Promise.allSettled([
     (async () => {
@@ -161,10 +207,7 @@ async function reconcileScheduledEvents(
         discoveredAtMs,
       );
       const { selected } = budget.select(rows, "urgent");
-      await runRecoveryItems(selected, recoverCandidate, {
-        concurrency: EVENT_PROGRESS_SWEEP_CONCURRENCY,
-        aggregateErrorMessage: "event-progress-records-failed",
-      });
+      return recoverPage(selected);
     })(),
     (async () => {
       const snapshot = await recovery.readCursor();
@@ -178,12 +221,11 @@ async function reconcileScheduledEvents(
     const { snapshot, rows } = background.value;
     const page = rows.slice(0, SCHEDULED_EVENT_RECOVERY_PAGE_SIZE);
     const { selected, traversedCount } = budget.select(page, "background");
-    await runRecoveryItems(selected, recoverCandidate, {
-      concurrency: EVENT_PROGRESS_SWEEP_CONCURRENCY,
-      aggregateErrorMessage: "event-progress-records-failed",
-    });
+    const backgroundRead = await recoverPage(selected);
     if (
       urgent.status === "fulfilled" &&
+      urgent.value &&
+      backgroundRead &&
       (traversedCount > 0 || rows.length === 0)
     ) {
       const traversed = page[traversedCount - 1];
@@ -318,7 +360,7 @@ async function recoverRatingEventProgress(
   );
 }
 
-function rejectedReasons(results: PromiseSettledResult<void>[]): unknown[] {
+function rejectedReasons(results: PromiseSettledResult<unknown>[]): unknown[] {
   return results.flatMap((result) =>
     result.status === "rejected" ? [result.reason] : [],
   );

@@ -184,7 +184,9 @@ Execution reserves 10 call-budget units per start plus 40 per eligible announcem
 
 Scheduled-event recovery, persisted progress outboxes, and rating recovery run independently with reserved concurrency of ten, five, and five records respectively. Each sweep serializes work targeting the same Workflow ID and retains its write admission until every recovery task settles.
 
-For each scheduled start, prize announcement, or Sunday reminder, the sweep inserts a missing outbox and reads the stored row in one D1 batch under its existing write admission. Dispatch uses the returned snapshot. Rediscovery preserves the original JSON, queue times, and reconciliation deadline, including older three-hour reminders. Event creation and updates still commit their announcement markers atomically with the event. New Workflow instances are inspected directly from the creation result. Duplicate creation results use the existing lookup fallback.
+For each selected urgent or background page, the sweep checks scheduled starts, prize announcements, and Sunday reminders in one indexed D1 read. It skips matching outboxes only while their next reconciliation is still in the future. Other jobs use the existing guarded batch to insert a missing outbox and read the stored row for dispatch. If the page lookup fails, the sweep uses the guarded path for that page and preserves the cursor for replay.
+
+Rediscovery preserves the original JSON, queue times, and reconciliation deadline, including older three-hour reminders. Event creation and updates still commit their announcement markers atomically with the event. New Workflow instances are inspected directly from the creation result. Duplicate creation results use the existing lookup fallback.
 
 Transition recovery decodes up to 100 pending intents individually. A malformed intent remains pending and keeps its event fenced. The sweep logs `event_transition_recovery_invalid_intent`, continues with valid entries on the page, and reports the failure at the end. Investigate retained records without clearing the fence or rewriting the intent.
 

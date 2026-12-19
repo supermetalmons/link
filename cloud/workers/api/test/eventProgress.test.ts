@@ -1298,6 +1298,71 @@ test("background recovery continues after an urgent read failure without advanci
   assert.deepEqual(await recovery.readCursor(), { cursor: null, revision: 0 });
 });
 
+test("a failed checkpoint lookup falls back to guarded recovery and preserves the cursor", async () => {
+  for (const failedPage of [0, 1]) {
+    const recovery = scheduledRecovery({
+      urgent: { startAtMs: 50_000 },
+      later: { startAtMs: 50_000_000 },
+    });
+    const repository = sweepRepository({}).value;
+    const outboxes = createEventProgressRecoveryTestStore(repository);
+    let page = 0;
+    let creates = 0;
+    const failure = new Error("checkpoint-read-failed");
+    await assert.rejects(
+      sweepEventProgress(workflowEnvironment({ onCreate: () => creates++ }), {
+        now: () => 1_000,
+        repository,
+        ratingRepository: null,
+        scheduledRecovery: recovery,
+        outboxRecovery: {
+          ...outboxes,
+          async readDeferred(ids, nowMs) {
+            if (page++ === failedPage) throw failure;
+            return outboxes.readDeferred(ids, nowMs);
+          },
+        },
+      }),
+      (error) => error instanceof AggregateError && error.errors[0] === failure,
+    );
+    assert.equal(creates, 2);
+    assert.equal((await recovery.readCursor()).revision, 0);
+  }
+});
+
+test("a deadline reached after the page lookup is still dispatched", async () => {
+  let nowMs = 1_000;
+  const repository = sweepRepository({}).value;
+  const outboxes = createEventProgressRecoveryTestStore(repository);
+  const environment = workflowEnvironment();
+  const sweep = () =>
+    sweepEventProgress(environment, {
+      now: () => nowMs,
+      repository,
+      ratingRepository: null,
+      outboxRecovery: outboxes,
+      scheduledRecovery: scheduledRecovery({
+        later: { startAtMs: 50_000_000 },
+      }),
+    });
+  await sweep();
+  const read = outboxes.readDeferred;
+  outboxes.readDeferred = async (ids, time) => {
+    const rows = await read(ids, time);
+    if (rows.size)
+      nowMs = requiredFixture(rows.values().next().value).nextReconcileAtMs;
+    return rows;
+  };
+  const get = environment.EVENT_PROGRESS_WORKFLOW.get;
+  const checked: string[] = [];
+  environment.EVENT_PROGRESS_WORKFLOW.get = async (id) => {
+    checked.push(id);
+    return get(id);
+  };
+  await sweep();
+  assert.equal(checked.length, 1);
+});
+
 test("failed recovery queries and checkpoints preserve the cursor for replay", async () => {
   const recovery = scheduledRecovery({ first: { startAtMs: 50_000_000 } });
   const repository = sweepRepository({});

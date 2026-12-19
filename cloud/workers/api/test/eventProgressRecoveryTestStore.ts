@@ -39,6 +39,16 @@ export function createEventProgressRecoveryTestStore(
   };
   return {
     read,
+    async readDeferred(outboxIds, nowMs) {
+      const deferred = new Map<string, EventProgressRecoverySnapshot>();
+      for (const id of outboxIds) {
+        if ((checkpoints.get(id)?.nextReconcileAtMs ?? 0) <= nowMs) continue;
+        const current = await read(id);
+        if (current && current.nextReconcileAtMs > nowMs)
+          deferred.set(id, current);
+      }
+      return deferred;
+    },
     async ensureScheduledOutbox(kind, plan) {
       const current = await read(plan.outboxId);
       if (current) {

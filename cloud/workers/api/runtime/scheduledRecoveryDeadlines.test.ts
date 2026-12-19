@@ -19,6 +19,13 @@ const nowMs = 1_800_000_000_000;
 const hourMs = 60 * 60 * 1_000;
 const marginMs = 10 * 60 * 1_000;
 
+function sweepAt(timeMs: number, workflow: Env["EVENT_PROGRESS_WORKFLOW"]) {
+  return sweepEventProgress(
+    { ...testEnv, EVENT_PROGRESS_WORKFLOW: workflow },
+    { ratingRepository: null, now: () => timeMs },
+  );
+}
+
 function eventRecord(eventId: string, startAtMs: number, isSundayMons = false) {
   return eventDocumentFixture({
     schemaVersion: 3,
@@ -106,6 +113,69 @@ beforeEach(async () => {
 
 afterEach(() => vi.restoreAllMocks());
 
+it("checks a full page of tomorrow's starts with one indexed read and recovers missing and due outboxes", async () => {
+  await seedEvents(
+    Array.from({ length: 100 }, (_, index) =>
+      eventRecord(ordinaryId(index), nowMs + 24 * hourMs),
+    ),
+  );
+  const workflows = createCombinedCronWorkflowRecorder({
+    scheduled: [],
+    persisted: [],
+    rating: [],
+  });
+  await sweepAt(nowMs, workflows.workflow);
+  const original = await storedOutboxes();
+  expect(original).toHaveLength(100);
+  expect(workflows.creations).toHaveLength(100);
+  workflows.operations.length = 0;
+
+  const nextSweepMs = nowMs + 5 * 60_000;
+  const prepared = vi.spyOn(db, "prepare");
+  await sweepAt(nextSweepMs, workflows.workflow);
+  const lookups = prepared.mock.calls
+    .flat()
+    .filter(
+      (sql) =>
+        sql.includes("event_progress_outboxes_canonical") &&
+        !sql.includes("event_records_canonical") &&
+        !sql.includes("next_reconcile_at_ms <="),
+    );
+  prepared.mockRestore();
+  expect(lookups).toHaveLength(1);
+  const plan = await db
+    .prepare(`EXPLAIN QUERY PLAN ${lookups[0]}`)
+    .bind(JSON.stringify(original.map((row) => row.outbox_id)), nextSweepMs)
+    .all<{ detail: string }>();
+  expect(plan.results.map((row) => row.detail).join("\n")).toContain(
+    "USING PRIMARY KEY (status=? AND outbox_id=?)",
+  );
+  expect(workflows.operations).toEqual([]);
+  expect(await storedOutboxes()).toEqual(original);
+  expect(await storedCursor()).toMatchObject({ revision: 2 });
+
+  await db
+    .prepare("DELETE FROM event_progress_outboxes_canonical WHERE event_id = ?")
+    .bind(ordinaryId(0))
+    .run();
+  await sweepAt(nowMs + hourMs, workflows.workflow);
+  expect(
+    workflows.operations
+      .filter(({ operation }) => operation === "status")
+      .map(({ id }) => id)
+      .sort(),
+  ).toEqual(workflows.creations.map(({ id }) => id).sort());
+  expect(
+    await db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM event_progress_outboxes_canonical
+         WHERE status = 'pending' AND next_reconcile_at_ms = ?`,
+      )
+      .bind(nowMs + 2 * hourMs)
+      .first("count"),
+  ).toBe(100);
+});
+
 it.each([
   { kind: "reminder" as const, eventId: "deadline-sunday", leadMs: 4 * hourMs },
   {
@@ -116,7 +186,6 @@ it.each([
 ])(
   "creates $kind and start workflows before their deadlines behind 800 earlier ordinary events",
   async ({ kind, eventId, leadMs }) => {
-    const time = vi.spyOn(Date, "now").mockReturnValue(nowMs);
     const fetch = vi
       .spyOn(globalThis, "fetch")
       .mockRejectedValue(new Error("unexpected-deadline-test-network-call"));
@@ -156,11 +225,7 @@ it.each([
       persisted: [],
       rating: [],
     });
-    const measuredEnv: Env = {
-      ...testEnv,
-      EVENT_PROGRESS_WORKFLOW: workflows.workflow,
-    };
-    await sweepEventProgress(measuredEnv, { ratingRepository: null });
+    await sweepAt(nowMs, workflows.workflow);
     expect(
       workflows.creations.filter(({ params }) => params?.eventId === eventId),
     ).toEqual(
@@ -194,8 +259,7 @@ it.each([
       updated_at_ms: nowMs,
     });
 
-    time.mockReturnValue(nowMs + 5 * 60_000);
-    await sweepEventProgress(measuredEnv, { ratingRepository: null });
+    await sweepAt(nowMs + 5 * 60_000, workflows.workflow);
     const secondOutboxes = await storedOutboxes();
     expect(secondOutboxes).toEqual(expect.arrayContaining(firstOutboxes));
     for (const plan of plans)
@@ -224,7 +288,6 @@ it.each([
 );
 
 it("reaches deferred reminders by their deadline without background recovery rescuing them", async () => {
-  const time = vi.spyOn(Date, "now").mockReturnValue(nowMs);
   const fetch = vi
     .spyOn(globalThis, "fetch")
     .mockRejectedValue(new Error("unexpected-deadline-test-network-call"));
@@ -257,10 +320,6 @@ it("reaches deferred reminders by their deadline without background recovery res
     persisted: [],
     rating: [],
   });
-  const measuredEnv: Env = {
-    ...testEnv,
-    EVENT_PROGRESS_WORKFLOW: workflows.workflow,
-  };
   const createdReminders = () =>
     workflows.creations.filter(
       ({ params }) =>
@@ -268,7 +327,7 @@ it("reaches deferred reminders by their deadline without background recovery res
         targetIds.has(params.eventId),
     );
 
-  await sweepEventProgress(measuredEnv, { ratingRepository: null });
+  await sweepAt(nowMs, workflows.workflow);
   expect(createdReminders()).toHaveLength(90);
   const firstOutboxes = await storedOutboxes();
   expect(await storedCursor()).toEqual({
@@ -278,8 +337,7 @@ it("reaches deferred reminders by their deadline without background recovery res
     updated_at_ms: nowMs,
   });
 
-  time.mockReturnValue(deadlineMs);
-  await sweepEventProgress(measuredEnv, { ratingRepository: null });
+  await sweepAt(deadlineMs, workflows.workflow);
   expect(createdReminders()).toHaveLength(100);
   expect(
     createdReminders()

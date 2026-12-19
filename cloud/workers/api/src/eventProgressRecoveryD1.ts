@@ -34,6 +34,10 @@ export type EventProgressRecoverySnapshot = {
 };
 
 export type EventProgressRecoveryStore = {
+  readDeferred(
+    outboxIds: readonly string[],
+    nowMs: number,
+  ): Promise<ReadonlyMap<string, EventProgressRecoverySnapshot>>;
   ensureScheduledOutbox(
     kind: "start" | EventAnnouncementKind,
     plan: EventProgressPlan,
@@ -83,6 +87,30 @@ export function createEventProgressRecoveryStore(
     return changes === 1;
   };
   return {
+    async readDeferred(outboxIds, nowMs) {
+      const deferred = new Map<string, EventProgressRecoverySnapshot>();
+      if (!outboxIds.length) return deferred;
+      const rows = await db
+        .prepare(
+          `SELECT o.outbox_id, o.record_json, o.next_reconcile_at_ms
+           FROM json_each(?) AS requested
+           CROSS JOIN event_progress_outboxes_canonical AS o
+             ON o.status = 'pending' AND o.outbox_id = requested.value
+           WHERE o.next_reconcile_at_ms > ?`,
+        )
+        .bind(JSON.stringify(outboxIds), safeInteger(nowMs))
+        .all<RecoveryRow>();
+      if (!rows.success) throw new EventD1Failure();
+      for (const row of rows.results) {
+        try {
+          deferred.set(row.outbox_id, snapshot(row));
+        } catch {
+          // Let the guarded per-job read handle an invalid row in isolation.
+          continue;
+        }
+      }
+      return deferred;
+    },
     async ensureScheduledOutbox(kind, plan) {
       const record = validateEventProgressOutbox(plan.outboxId, plan.outbox);
       const parsed = await parseEventProgressOutbox(plan.outboxId, record);
