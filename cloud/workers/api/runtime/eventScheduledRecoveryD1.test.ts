@@ -104,19 +104,31 @@ async function recoveryStore() {
 }
 
 async function observedRecoveryStore() {
-  const rowsRead: number[] = [];
+  const batches: number[] = [];
   const reads: Array<{
     sql: string;
     values: unknown[];
     count: number;
     rowsRead: number;
   }> = [];
+  const prepared = new WeakMap<
+    D1PreparedStatement,
+    { statement: D1PreparedStatement; record: (result: D1Result) => void }
+  >();
   const observeStatement = (
     statement: D1PreparedStatement,
     sql: string,
     values: unknown[] = [],
-  ): D1PreparedStatement =>
-    new Proxy(statement, {
+  ): D1PreparedStatement => {
+    const record = (result: D1Result) => {
+      reads.push({
+        sql,
+        values,
+        count: result.results.length,
+        rowsRead: result.meta.rows_read,
+      });
+    };
+    const wrapped = new Proxy(statement, {
       get(target, property) {
         if (property === "bind") {
           return (...boundValues: unknown[]) =>
@@ -125,13 +137,7 @@ async function observedRecoveryStore() {
         if (property === "all") {
           return async <T>() => {
             const result = await target.all<T>();
-            rowsRead.push(result.meta.rows_read);
-            reads.push({
-              sql,
-              values,
-              count: result.results.length,
-              rowsRead: result.meta.rows_read,
-            });
+            record(result);
             return result;
           };
         }
@@ -139,13 +145,24 @@ async function observedRecoveryStore() {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    prepared.set(wrapped, { statement, record });
+    return wrapped;
+  };
   const observedDb: EventD1Connection = {
-    batch: db.batch.bind(db),
+    async batch<T>(statements: D1PreparedStatement[]) {
+      batches.push(statements.length);
+      const entries = statements.map((statement) => prepared.get(statement)!);
+      const results = await db.batch<T>(
+        entries.map((entry) => entry.statement),
+      );
+      results.forEach((result, index) => entries[index]!.record(result));
+      return results;
+    },
     prepare: (sql) => observeStatement(db.prepare(sql), sql),
   };
   const admission = await acquireEventWriteAdmission(db);
   return {
-    rowsRead,
+    batches,
     reads,
     store: createEventScheduledRecoveryStore(observedDb, admission),
   };
@@ -211,7 +228,7 @@ describe("scheduled event recovery D1 cursor", () => {
         startAtMs: index < 1_500 ? 100 : index,
       })),
     );
-    const { store, rowsRead } = await observedRecoveryStore();
+    const { store, reads } = await observedRecoveryStore();
     for (const [cursor, firstEventId] of [
       [null, "event-0000"],
       [{ startAtMs: 100, eventId: "event-1400" }, "event-1401"],
@@ -221,10 +238,10 @@ describe("scheduled event recovery D1 cursor", () => {
       expect(page).toHaveLength(SCHEDULED_EVENT_RECOVERY_PAGE_SIZE + 1);
       expect(page[0]!.cursor.eventId).toBe(firstEventId);
     }
-    expect(rowsRead).toHaveLength(3);
-    for (const count of rowsRead) {
-      expect(count).toBeGreaterThan(0);
-      expect(count).toBeLessThanOrEqual(
+    expect(reads).toHaveLength(3);
+    for (const { rowsRead } of reads) {
+      expect(rowsRead).toBeGreaterThan(0);
+      expect(rowsRead).toBeLessThanOrEqual(
         4 * (SCHEDULED_EVENT_RECOVERY_PAGE_SIZE + 1),
       );
     }
@@ -240,7 +257,7 @@ describe("scheduled event recovery D1 cursor", () => {
         startAtMs: 1_000 + index,
       })),
     ]);
-    const { store, rowsRead } = await observedRecoveryStore();
+    const { store, reads } = await observedRecoveryStore();
     for (const [throughMs, expectedIds] of [
       [98, []],
       [99, ["before-cutoff"]],
@@ -248,9 +265,51 @@ describe("scheduled event recovery D1 cursor", () => {
     ] as const) {
       const rows = await store.listUrgent(throughMs);
       expect(rows.map((row) => row.cursor.eventId)).toEqual(expectedIds);
-      expect(rowsRead.at(-1)).toBeLessThanOrEqual(4 * (rows.length + 1));
+      expect(reads.at(-1)!.rowsRead).toBeLessThanOrEqual(4 * (rows.length + 1));
     }
-    expect(rowsRead).toHaveLength(3);
+    expect(reads).toHaveLength(3);
+  });
+
+  it("batches urgent reads and skips the prize catalog outside a Sunday event window", async () => {
+    const nowMs = 1_000_000;
+    const start = nowMs + EVENT_ANNOUNCEMENT_SPECS.prizes.leadMs;
+    const end = start + SCHEDULED_EVENT_RECOVERY_MARGIN_MS;
+    await seedEvents([
+      { eventId: "before", startAtMs: start - 1, isSundayMons: true },
+      { eventId: "after", startAtMs: end + 1, isSundayMons: true },
+      { eventId: "ordinary", startAtMs: start },
+    ]);
+    const { store, reads, batches } = await observedRecoveryStore();
+    const throughMs =
+      nowMs +
+      EVENT_ANNOUNCEMENT_SPECS.reminder.leadMs +
+      SCHEDULED_EVENT_RECOVERY_MARGIN_MS;
+    const rows = await store.listUrgent(throughMs, nowMs);
+    expect(rows.map((row) => row.cursor.eventId)).toEqual([
+      "before",
+      "ordinary",
+      "after",
+    ]);
+    expect(batches).toEqual([4]);
+    const prize = reads.find((read) => read.sql.includes("AS catalog"))!;
+    expect(prize.count).toBe(0);
+    expect(prize.rowsRead).toBeLessThanOrEqual(4);
+  });
+
+  it("rejects an incomplete urgent batch instead of treating missing results as empty", async () => {
+    const admission = await acquireEventWriteAdmission(db);
+    const store = createEventScheduledRecoveryStore(
+      {
+        prepare: (sql) => db.prepare(sql),
+        async batch<T>(statements: D1PreparedStatement[]) {
+          return (await db.batch<T>(statements)).slice(0, -1);
+        },
+      },
+      admission,
+    );
+    await expect(store.listUrgent(20_000_000, 1_000_000)).rejects.toThrow(
+      "event-d1-unavailable",
+    );
   });
 
   it("caps urgent eligibility at the largest safe integer", async () => {
@@ -333,8 +392,9 @@ describe("scheduled event recovery D1 cursor", () => {
           isSundayMons: true,
         },
       ]);
-      const { store, reads } = await observedRecoveryStore();
+      const { store, reads, batches } = await observedRecoveryStore();
       const rows = await store.listUrgent(throughMs, nowMs);
+      expect(batches).toEqual([4]);
       expect(rows).toHaveLength(SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT);
       expect(rows.slice(0, 2).map((row) => row.cursor.eventId)).toEqual([
         "z3oj52Iiime",
@@ -347,23 +407,22 @@ describe("scheduled event recovery D1 cursor", () => {
           .bind(...read.values)
           .all<{ detail: string }>();
         const details = plan.results.map(({ detail }) => detail).join("\n");
-        const prizeQuery = read.sql.includes("AS announcement_covered");
+        const prizeQuery = read.sql.includes("AS catalog");
         if (prizeQuery) {
           expect(read.values).toEqual([
-            JSON.stringify(Object.keys(EVENT_PRIZE_CONFIGS)),
             prizeStart,
             prizeStart + SCHEDULED_EVENT_RECOVERY_MARGIN_MS,
+            JSON.stringify(Object.keys(EVENT_PRIZE_CONFIGS)),
           ]);
+          expect(details).toContain("USING PRIMARY KEY (event_id=?)");
         }
-        const reminderQuery = read.sql.includes(
+        const sundayQuery = read.sql.includes(
           "INDEXED BY idx_event_records_canonical_scheduled_sunday_start",
         );
         expect(details).toContain(
-          prizeQuery
-            ? "USING PRIMARY KEY (event_id=?)"
-            : reminderQuery
-              ? "USING INDEX idx_event_records_canonical_scheduled_sunday_start"
-              : "USING INDEX idx_event_records_canonical_status_start",
+          sundayQuery
+            ? "USING INDEX idx_event_records_canonical_scheduled_sunday_start"
+            : "USING INDEX idx_event_records_canonical_status_start",
         );
         expect(details).not.toContain("TEMP B-TREE");
         expect(read.rowsRead).toBeLessThanOrEqual(
@@ -404,9 +463,7 @@ describe("scheduled event recovery D1 cursor", () => {
       nowMs,
     );
     expect(rows[0]!.cursor.eventId).toBe("z3oj52Iiime");
-    const prizeRead = reads.find((read) =>
-      read.sql.includes("AS announcement_covered"),
-    );
+    const prizeRead = reads.find((read) => read.sql.includes("AS catalog"));
     expect(prizeRead?.count).toBe(1);
     expect(prizeRead?.rowsRead).toBeLessThanOrEqual(
       4 * (Object.keys(EVENT_PRIZE_CONFIGS).length + 1),
@@ -622,9 +679,9 @@ describe("scheduled event recovery D1 cursor", () => {
     ]);
     const { store, reads } = await observedRecoveryStore();
     const rows = await store.listUrgent(reminderStart + margin, nowMs);
-    expect(
-      reads.find((read) => read.sql.includes("AS announcement_covered"))?.count,
-    ).toBe(2);
+    expect(reads.find((read) => read.sql.includes("AS catalog"))?.count).toBe(
+      2,
+    );
     expect(rows).toHaveLength(SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT);
     expect(rows.slice(0, 4).map((row) => row.cursor.eventId)).toEqual([
       "z3oj52Iiime",

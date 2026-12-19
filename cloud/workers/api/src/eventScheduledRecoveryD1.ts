@@ -68,6 +68,12 @@ const CANDIDATE_COLUMNS = `event_id, start_at_ms, status,
   json_extract(record_json, '$.status') AS record_status,
   json_type(record_json, '$.isSundayMons') = 'true' AS is_sunday_mons`;
 const CANDIDATE_ORDERING = `typeof(start_at_ms) IN ('integer', 'real')`;
+const SUNDAY_WINDOW = `status = 'scheduled' AND ${CANDIDATE_ORDERING}
+  AND json_type(record_json, '$.isSundayMons') = 'true'
+  AND start_at_ms BETWEEN ?1 AND ?2`;
+const SCHEDULED_SUNDAYS = `FROM event_records_canonical
+  INDEXED BY idx_event_records_canonical_scheduled_sunday_start
+  WHERE ${SUNDAY_WINDOW}`;
 const PRIZE_EVENT_IDS = Object.keys(EVENT_PRIZE_CONFIGS);
 
 function announcementCoverage(kind: EventAnnouncementKind): string {
@@ -166,7 +172,6 @@ export function createEventScheduledRecoveryStore(
     },
     async listUrgent(throughMs, nowMs = Date.now()) {
       const cutoff = Math.min(throughMs, Number.MAX_SAFE_INTEGER);
-      const missingAnnouncements = new Set<string>();
       const queries = [
         db
           .prepare(
@@ -175,9 +180,7 @@ export function createEventScheduledRecoveryStore(
              AND start_at_ms >= 0 AND start_at_ms <= ?
            ORDER BY start_at_ms, event_id LIMIT ?`,
           )
-          .bind(cutoff, SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT)
-          .all<CandidateRow>()
-          .then(({ results }) => results),
+          .bind(cutoff, SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT),
       ];
       for (const kind of EVENT_ANNOUNCEMENT_KINDS) {
         const from = Math.max(0, nowMs + EVENT_ANNOUNCEMENT_SPECS[kind].leadMs);
@@ -193,66 +196,48 @@ export function createEventScheduledRecoveryStore(
               .prepare(
                 `SELECT ${CANDIDATE_COLUMNS},
                    ${announcementCoverage(kind)} AS announcement_covered
-                 FROM json_each(?) AS catalog
+                 FROM json_each(
+                   CASE WHEN EXISTS (SELECT 1 ${SCHEDULED_SUNDAYS})
+                     THEN ?3 ELSE '[]' END
+                 ) AS catalog
                  CROSS JOIN event_records_canonical
                    INDEXED BY sqlite_autoindex_event_records_canonical_1
                    ON event_id = catalog.value
-                 WHERE status = 'scheduled' AND ${CANDIDATE_ORDERING}
-                   AND start_at_ms >= ? AND start_at_ms <= ?
-                   AND json_type(record_json, '$.isSundayMons') = 'true'`,
+                 WHERE ${SUNDAY_WINDOW}`,
               )
-              .bind(JSON.stringify(PRIZE_EVENT_IDS), from, through)
-              .all<CandidateRow>()
-              .then(({ results }) => {
-                for (const row of results) {
-                  if (row.announcement_covered !== 1)
-                    missingAnnouncements.add(row.event_id);
-                }
-                return results;
-              }),
+              .bind(from, through, JSON.stringify(PRIZE_EVENT_IDS)),
           );
         } else {
           queries.push(
             db
               .prepare(
-                `SELECT ${CANDIDATE_COLUMNS} FROM event_records_canonical
-                 INDEXED BY idx_event_records_canonical_scheduled_sunday_start
-                 WHERE status = 'scheduled' AND ${CANDIDATE_ORDERING}
-                   AND json_type(record_json, '$.isSundayMons') = 'true'
-                   AND start_at_ms >= ? AND start_at_ms <= ?
+                `SELECT ${CANDIDATE_COLUMNS}, 0 AS announcement_covered
+                 ${SCHEDULED_SUNDAYS}
                    AND NOT ${announcementCoverage(kind)}
-                 ORDER BY start_at_ms, event_id LIMIT ?`,
+                 ORDER BY start_at_ms, event_id LIMIT ?3`,
               )
-              .bind(from, through, SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT)
-              .all<CandidateRow>()
-              .then(({ results }) => {
-                for (const row of results)
-                  missingAnnouncements.add(row.event_id);
-                return results;
-              }),
-          );
-          queries.push(
+              .bind(from, through, SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT),
             db
               .prepare(
-                `SELECT ${CANDIDATE_COLUMNS} FROM event_records_canonical
-                 INDEXED BY idx_event_records_canonical_scheduled_sunday_start
-                 WHERE status = 'scheduled' AND ${CANDIDATE_ORDERING}
-                   AND json_type(record_json, '$.isSundayMons') = 'true'
-                   AND start_at_ms >= ? AND start_at_ms <= ?
-                 ORDER BY start_at_ms, event_id LIMIT ?`,
+                `SELECT ${CANDIDATE_COLUMNS} ${SCHEDULED_SUNDAYS}
+                 ORDER BY start_at_ms, event_id LIMIT ?3`,
               )
-              .bind(from, through, SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT)
-              .all<CandidateRow>()
-              .then(({ results }) => results),
+              .bind(from, through, SCHEDULED_EVENT_RECOVERY_URGENT_LIMIT),
           );
         }
       }
-      const results = await Promise.all(queries);
-      const candidates = new Map(
-        results.flatMap((rows) =>
-          rows.map((row) => [row.event_id, candidateFromRow(row)] as const),
-        ),
-      );
+      const results = await db.batch<CandidateRow>(queries);
+      if (results.length !== queries.length) throw new EventD1Failure();
+      const candidates = new Map<string, ScheduledEventRecoveryCandidate>();
+      const missingAnnouncements = new Set<string>();
+      for (const result of results) {
+        if (!result.success) throw new EventD1Failure();
+        for (const row of result.results) {
+          if (row.announcement_covered === 0)
+            missingAnnouncements.add(row.event_id);
+          candidates.set(row.event_id, candidateFromRow(row));
+        }
+      }
       return [...candidates.values()]
         .map((candidate) => {
           const announcementAtMs = Math.min(

@@ -723,11 +723,11 @@ describe("Worker entrypoint", () => {
         operation: "scheduled.recovery",
         outcome: "ok",
       });
-      expect(timing[0].phases.authState.d1.calls).toBe(1);
-      expect(timing[0].phases.authState.d1.metadataResults).toBe(5);
+      const idleAuth = { calls: 1, metadataResults: 1, rowsWritten: 0 };
+      expect(timing[0].phases.authState.d1).toMatchObject(idleAuth);
       expect(timing[0].phases.gameSessionLocks.d1.calls).toBe(1);
       expect(timing[0].phases.gameSessionLocks.d1.metadataResults).toBe(1);
-      expect(timing[0].databases.AUTH_STATE_DB.metadataResults).toBe(5);
+      expect(timing[0].databases.AUTH_STATE_DB).toMatchObject(idleAuth);
       expect(timing[0].databases.PROFILE_GAMES_DB.calls).toBeGreaterThanOrEqual(
         2,
       );

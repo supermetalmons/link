@@ -8,6 +8,7 @@ import {
 } from "./canonicalRatingFixture.ts";
 import { runApplicationOperation } from "../src/applicationExecution.ts";
 import { fenceApplicationDatabase } from "../src/applicationD1.ts";
+import { sweepExpiredAuthState } from "../src/authStateD1.ts";
 import { createGameSessionMutationLockStore } from "../src/gameplayCoordinationD1.ts";
 import { createProfileGameProjectionLockStore } from "../src/profileGameProjectionLocksD1.ts";
 import type { D1Migration } from "cloudflare:test";
@@ -403,6 +404,32 @@ beforeAll(async () => {
 }, 30_000);
 
 afterEach(() => vi.restoreAllMocks());
+
+it("checks idle auth cleanup with one indexed primary read and no writes", async () => {
+  const observed = observeDatabase(testEnv.AUTH_STATE_DB, () => {});
+  const db = fenceApplicationDatabase(observed.database, () => {
+    throw new Error("unexpected-idle-auth-write");
+  });
+  await sweepExpiredAuthState(db, nowMs);
+  expect(observed.sessions).toEqual(["first-primary"]);
+  expect(observed.summary()).toEqual({
+    bindingCalls: 1,
+    sqlStatements: 1,
+    failedCalls: 0,
+  });
+  const [sql] = observed.executions[0]!.queries;
+  const plan = await testEnv.AUTH_STATE_DB.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+    .bind(nowMs, nowMs, nowMs, nowMs, nowMs)
+    .all<{ detail: string }>();
+  const details = plan.results.map(({ detail }) => detail).join("\n");
+  expect(details).not.toMatch(
+    /SCAN (auth_intents_canonical|x_redirect_flows_canonical)/,
+  );
+  expect(details).toContain("idx_x_redirect_flows_canonical_terminal_updated");
+  expect(details).toContain(
+    "idx_x_redirect_flows_canonical_uncompacted_expires",
+  );
+});
 
 it("checks idle lock sweeps with one indexed primary read each and no write context", async () => {
   const observed = observeDatabase(testEnv.PROFILE_GAMES_DB, () => {});

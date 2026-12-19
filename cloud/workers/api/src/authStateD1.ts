@@ -312,6 +312,31 @@ export function createAuthStateRepository(db: D1Database): AuthStateRepository {
   };
 }
 
+const TERMINAL_FLOW_STATUSES =
+  "('verified', 'completed', 'failed', 'cancelled')";
+const EXPIRED_FLOWS = `SELECT flow_id FROM x_redirect_flows_canonical
+  WHERE expires_at_ms < ? AND status IN ('created', 'processing')`;
+const EXPIRED_TERMINAL_FLOWS = `SELECT flow_id FROM x_redirect_flows_canonical
+  INDEXED BY idx_x_redirect_flows_canonical_terminal_updated
+  WHERE updated_at_ms < ? AND status IN ${TERMINAL_FLOW_STATUSES}`;
+const EXPIRED_ORPHAN_INTENTS = `SELECT intent_id FROM auth_intents_canonical
+  WHERE expires_at_ms < ?
+    AND NOT EXISTS (
+      SELECT 1 FROM x_redirect_flows_canonical
+      WHERE x_redirect_flows_canonical.intent_id = auth_intents_canonical.intent_id
+    )`;
+const COMPACTABLE_FLOWS = `SELECT flow_id FROM x_redirect_flows_canonical
+  INDEXED BY idx_x_redirect_flows_canonical_uncompacted_expires
+  WHERE expires_at_ms < ? AND status IN ${TERMINAL_FLOW_STATUSES}
+    AND (code_challenge <> 'retired' OR code_verifier <> 'retired')`;
+const COMPACTABLE_INTENTS = `SELECT intent_id FROM auth_intents_canonical
+  WHERE expires_at_ms < ? AND (nonce <> 'retired' OR state <> 'retired')
+    AND EXISTS (
+      SELECT 1 FROM x_redirect_flows_canonical
+      WHERE x_redirect_flows_canonical.intent_id = auth_intents_canonical.intent_id
+        AND x_redirect_flows_canonical.status IN ${TERMINAL_FLOW_STATUSES}
+    )`;
+
 export async function sweepExpiredAuthState(
   db: D1Database,
   nowMs: number,
@@ -331,6 +356,30 @@ export async function sweepExpiredAuthState(
     throw new AuthStateFailure();
   }
   try {
+    const work = await db
+      .withSession("first-primary")
+      .prepare(
+        `SELECT CASE
+           WHEN EXISTS (${EXPIRED_FLOWS}) THEN 1
+           WHEN EXISTS (${EXPIRED_TERMINAL_FLOWS}) THEN 1
+           WHEN EXISTS (${COMPACTABLE_FLOWS}) THEN 1
+           WHEN EXISTS (${COMPACTABLE_INTENTS}) THEN 1
+           WHEN EXISTS (${EXPIRED_ORPHAN_INTENTS}) THEN 1
+           ELSE 0 END AS due`,
+      )
+      .bind(cutoffMs, terminalCutoffMs, cutoffMs, cutoffMs, cutoffMs)
+      .all<{ due: number }>();
+    const due = work.results[0]?.due;
+    if (!work.success || work.results.length !== 1 || (due !== 0 && due !== 1))
+      throw new AuthStateFailure();
+    if (due === 0)
+      return {
+        flowsCompacted: 0,
+        flowsDeleted: 0,
+        intentsCompacted: 0,
+        intentsDeleted: 0,
+        terminalFlowsDeleted: 0,
+      };
     const [
       deletedFlows,
       deletedTerminalFlows,
@@ -342,9 +391,7 @@ export async function sweepExpiredAuthState(
         .prepare(
           `DELETE FROM x_redirect_flows_canonical
            WHERE flow_id IN (
-             SELECT flow_id FROM x_redirect_flows_canonical
-             WHERE expires_at_ms < ?
-               AND status IN ('created', 'processing')
+             ${EXPIRED_FLOWS}
              ORDER BY expires_at_ms, flow_id
              LIMIT ?
            )`,
@@ -354,9 +401,7 @@ export async function sweepExpiredAuthState(
         .prepare(
           `DELETE FROM x_redirect_flows_canonical
            WHERE flow_id IN (
-             SELECT flow_id FROM x_redirect_flows_canonical
-             WHERE updated_at_ms < ?
-               AND status IN ('verified', 'completed', 'failed', 'cancelled')
+             ${EXPIRED_TERMINAL_FLOWS}
              ORDER BY updated_at_ms, flow_id
              LIMIT ?
            )`,
@@ -366,12 +411,7 @@ export async function sweepExpiredAuthState(
         .prepare(
           `DELETE FROM auth_intents_canonical
            WHERE intent_id IN (
-             SELECT intent_id FROM auth_intents_canonical
-             WHERE expires_at_ms < ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM x_redirect_flows_canonical
-                 WHERE x_redirect_flows_canonical.intent_id = auth_intents_canonical.intent_id
-               )
+             ${EXPIRED_ORPHAN_INTENTS}
              ORDER BY expires_at_ms, intent_id
              LIMIT ?
            )`,
@@ -382,10 +422,7 @@ export async function sweepExpiredAuthState(
           `UPDATE x_redirect_flows_canonical
            SET code_challenge = 'retired', code_verifier = 'retired'
            WHERE flow_id IN (
-             SELECT flow_id FROM x_redirect_flows_canonical
-             WHERE expires_at_ms < ?
-               AND status IN ('verified', 'completed', 'failed', 'cancelled')
-               AND (code_challenge <> 'retired' OR code_verifier <> 'retired')
+             ${COMPACTABLE_FLOWS}
              ORDER BY expires_at_ms, flow_id
              LIMIT ?
            )`,
@@ -396,14 +433,7 @@ export async function sweepExpiredAuthState(
           `UPDATE auth_intents_canonical
            SET nonce = 'retired', state = 'retired'
            WHERE intent_id IN (
-             SELECT intent_id FROM auth_intents_canonical
-             WHERE expires_at_ms < ?
-               AND (nonce <> 'retired' OR state <> 'retired')
-               AND EXISTS (
-                 SELECT 1 FROM x_redirect_flows_canonical
-                 WHERE x_redirect_flows_canonical.intent_id = auth_intents_canonical.intent_id
-                   AND x_redirect_flows_canonical.status IN ('verified', 'completed', 'failed', 'cancelled')
-               )
+             ${COMPACTABLE_INTENTS}
              ORDER BY expires_at_ms, intent_id
              LIMIT ?
            )`,

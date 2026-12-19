@@ -1,5 +1,7 @@
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
+import { observeD1FailureDatabase } from "./d1FailureTestUtils.ts";
 import { xFlowFixture } from "../test/authStateFixture.ts";
+import { fenceApplicationDatabase } from "../src/applicationD1.ts";
 import type { XFlowUpdate, XRedirectFlow } from "../src/authStateRecords.ts";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
@@ -442,6 +444,58 @@ describe("auth state D1 repository", () => {
     },
   );
 
+  it.each([
+    "SELECT 2 AS due",
+    "SELECT 0 AS due WHERE 0",
+    "SELECT 0 AS due UNION ALL SELECT 0",
+  ])("rejects malformed sweep eligibility from %s", async (query) => {
+    const db = failingDatabase(new Error("unexpected-cleanup-write"));
+    db.withSession = () => ({
+      getBookmark: () => null,
+      batch: db.batch,
+      prepare: (sql) =>
+        testEnv.AUTH_STATE_DB.prepare(`WITH probe AS (${sql}) ${query}`),
+    });
+    const failure = await sweepExpiredAuthState(
+      db,
+      AUTH_STATE_NONTERMINAL_RETENTION_MS + 1,
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(AuthStateFailure);
+    expect(failure).not.toHaveProperty("cause");
+  });
+
+  it("retains a flow completed between the eligibility read and the cleanup batch", async () => {
+    const db = testEnv.AUTH_STATE_DB;
+    const repository = createAuthStateRepository(db);
+    const flow = xFlow();
+    const nowMs = flow.expiresAtMs + AUTH_STATE_NONTERMINAL_RETENTION_MS + 1;
+    await repository.createAuthIntent(authIntent());
+    await repository.createXFlow(flow);
+    const observed = observeD1FailureDatabase(db, {
+      async beforeWriteBatch() {
+        await repository.updateXFlow(
+          flow.flowId,
+          transition("completed", nowMs),
+          1,
+        );
+      },
+    });
+    expect(await sweepExpiredAuthState(observed.database, nowMs)).toEqual({
+      flowsCompacted: 1,
+      flowsDeleted: 0,
+      intentsCompacted: 1,
+      intentsDeleted: 0,
+      terminalFlowsDeleted: 0,
+    });
+    expect(observed.sessions).toEqual(["first-primary"]);
+    expect(observed.writeBatches.map((batch) => batch.length)).toEqual([5]);
+    expect(await repository.getXFlow(flow.flowId)).toMatchObject({
+      status: "completed",
+      codeChallenge: "retired",
+      codeVerifier: "retired",
+    });
+  });
+
   it("removes expired nonterminal state without deleting terminal replays", async () => {
     const repository = createAuthStateRepository(testEnv.AUTH_STATE_DB);
     await repository.createAuthIntent(authIntent());
@@ -600,7 +654,10 @@ describe("auth state D1 repository", () => {
       expect(
         (await db.prepare("PRAGMA foreign_key_check").all()).results,
       ).toEqual([]);
-      expect(await sweepExpiredAuthState(db, nowMs)).toEqual({
+      const idle = fenceApplicationDatabase(db, () => {
+        throw new Error("unexpected-idle-auth-cleanup-write");
+      });
+      expect(await sweepExpiredAuthState(idle, nowMs)).toEqual({
         flowsCompacted: 0,
         flowsDeleted: 0,
         intentsCompacted: 0,
