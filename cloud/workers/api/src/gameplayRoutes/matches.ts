@@ -43,15 +43,21 @@ export const matchRoutes = [
     runtime: createMatchRuntime,
     parse: (body) => validateBody(body, isSubmitMoveRequest),
     handle: async (body, runtime) => {
-      const { canonical, dependencies } = runtime;
+      const { canonical, dependencies, assertMutationAllowed, measureMove } =
+        runtime;
       await enforceMatchMoveRateLimit(
         runtime.env.MOVE_RATE_LIMITER,
         runtime.identity.uid,
       );
+      const submit =
+        dependencies.move?.submitCanonical || canonical.submitCanonical;
       return submitMove(runtime.identity, body, runtime.repository, {
-        submitCanonical:
-          dependencies.move?.submitCanonical || canonical.submitCanonical,
-        assertMutationAllowed: runtime.assertMutationAllowed,
+        submitCanonical: measureMove
+          ? (move) => measureMove("submit", () => submit(move))
+          : submit,
+        assertMutationAllowed: measureMove
+          ? () => measureMove("profile-recheck", assertMutationAllowed)
+          : assertMutationAllowed,
         signal: dependencies.move?.signal || runtime.request.signal,
       });
     },

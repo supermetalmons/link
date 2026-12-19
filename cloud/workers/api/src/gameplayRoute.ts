@@ -20,6 +20,7 @@ import { wagerRoutes } from "./gameplayRoutes/wagers.ts";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
 import { MatchStateD1Failure } from "./matchStateD1.ts";
 import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
+import { createRequestTiming } from "./requestTiming.ts";
 import type { WorkerExecutionContext } from "./sessionAuth.ts";
 import { WagerClientUpdateRequired } from "./wagerReservationRuntime.ts";
 export { cancelAutomatch } from "./gameplayRoutes/automatch.ts";
@@ -67,21 +68,29 @@ async function handleGameplayRouteInternal(
   )
     return handleGameplayRequest(request, env, ctx, dependencies);
   try {
-    const moveProfileCheck =
+    const timing =
       pathname === MATCH_MOVE_PATH
-        ? assertProfileMutationAllowed(env)
+        ? createRequestTiming({ now: Date.now, repeated: "replace" })
         : undefined;
+    const moveProfileCheck = timing?.measure("profile", () =>
+      assertProfileMutationAllowed(env),
+    );
     // Early match or auth failures can return without awaiting this check.
     void moveProfileCheck?.catch(() => undefined);
-    const control = await requireActiveDurableMatchState(env.PROFILE_GAMES_DB);
-    return await handleGameplayRequest(
+    const checkMatch = () =>
+      requireActiveDurableMatchState(env.PROFILE_GAMES_DB);
+    const control = await (timing?.measure("match", checkMatch) ??
+      checkMatch());
+    const response = await handleGameplayRequest(
       request,
       env,
       ctx,
       dependencies,
       control.epoch,
       moveProfileCheck,
+      timing?.measure,
     );
+    return timing && response.ok ? timing.finish(response) : response;
   } catch (error) {
     let headers: Record<string, string> = { Vary: "Origin" };
     try {
@@ -107,6 +116,7 @@ async function handleGameplayRequest(
   dependencies: GameplayRouteDependencies = {},
   admittedMatchEpoch?: number,
   moveProfileCheck?: Promise<void>,
+  measureMove?: ReturnType<typeof createRequestTiming>["measure"],
 ): Promise<Response> {
   return authenticatedPost(
     request,
@@ -167,6 +177,7 @@ async function handleGameplayRequest(
         pathname,
         identity,
         repository,
+        ...(measureMove && { measureMove }),
         ...(admittedMatchEpoch === undefined ? {} : { admittedMatchEpoch }),
       });
       if (!route.readOnly) {

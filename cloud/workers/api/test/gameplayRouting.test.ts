@@ -871,6 +871,7 @@ for (const state of ["active", "frozen"] as const) {
     assert.equal(read.mock.callCount(), 1);
     assert.ok(response, "response blocked on profile read");
     assert.equal(response.status, state === "active" ? 401 : 503);
+    assert.equal(response.headers.has("Server-Timing"), false);
     assert.equal(input.bodyUsed, false);
   });
 }
@@ -991,6 +992,23 @@ for (const changeEpoch of [false, true]) {
           await Promise.all(f.pending);
           assert.equal(control.reads(), 2);
           assert.equal(response.status, changeEpoch ? 503 : 200);
+          const timing = response.headers.get("Server-Timing");
+          if (!changeEpoch && entry.path === "/matches/move") {
+            assert.ok(timing);
+            const phases = timing.split(", ").map((metric) => {
+              assert.match(metric, /^[a-z-]+;dur=\d+\.\d$/);
+              return metric.split(";")[0];
+            });
+            assert.deepEqual(phases.sort(), [
+              "match",
+              "profile",
+              "profile-recheck",
+              "submit",
+              "total",
+            ]);
+          } else {
+            assert.equal(timing, null);
+          }
           assert.deepEqual(
             await response.json(),
             changeEpoch

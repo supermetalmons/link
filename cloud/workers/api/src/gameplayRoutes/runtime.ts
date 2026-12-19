@@ -19,6 +19,7 @@ import type { RatingUpdateDependencies } from "../ratingUpdate.ts";
 import type { WagerReservationRuntime } from "../wagerReservationRuntime.ts";
 import type { readProfileGamesPage } from "../profileGamesD1.ts";
 import type { RequestIdentity } from "../requestIdentity.ts";
+import type { createRequestTiming } from "../requestTiming.ts";
 import type { WorkerExecutionContext } from "../sessionAuth.ts";
 import { assertProfileMutationAllowed } from "../profileCanonicalActivation.ts";
 import type { TelegramProjectionTask } from "../telegramProjectionTasks.ts";
@@ -63,6 +64,7 @@ export type GameplayRequestContext = {
   identity: RequestIdentity;
   repository: GameplayRepository;
   admittedMatchEpoch?: number;
+  measureMove?: ReturnType<typeof createRequestTiming>["measure"];
 };
 
 export function gameplayMutationGuard({
