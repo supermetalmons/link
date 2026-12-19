@@ -1,6 +1,9 @@
 import { timerClaimFixture } from "../test/matchClaimFixture.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
-import { runInCanonicalMatchWriterFixture as runInDurableObject } from "./canonicalMatchTestFixture.ts";
+import {
+  runInCanonicalMatchWriterFixture as runInDurableObject,
+  uncheckedMatchStorageFixture,
+} from "./canonicalMatchTestFixture.ts";
 import { env } from "cloudflare:workers";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -93,15 +96,24 @@ describe("conditional canonical sync reads", () => {
   it("checks authority and revision without reading or parsing unchanged records", async () => {
     await fixture((input, storage) => {
       const { store, calls } = observedStore(storage);
-      createPair(store, input);
+      const created = createPair(store, input);
+      const claim = timerClaimFixture({ inviteId: input.inviteId });
       storage.sql.exec(
         "INSERT INTO match_state_claims_canonical(match_id, value_json) VALUES (?, ?)",
         input.matchId,
-        JSON.stringify(timerClaimFixture({ inviteId: input.inviteId })),
+        JSON.stringify(claim),
       );
       calls.length = 0;
       const pair = store.readPair(input);
-      expect(calls).toHaveLength(5);
+      expect(pair).toEqual({
+        ...input,
+        revision: 1,
+        playerMatch: created.records[0]!.value,
+        opponentMatch: created.records[1]!.value,
+        claim,
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls.map(({ cursor }) => cursor.rowsRead)).toEqual([1, 2, 2]);
       const payloads = new Set(
         storage.sql
           .exec<{ value_json: string }>(
@@ -153,12 +165,13 @@ describe("conditional canonical sync reads", () => {
         playerMatch: created.records[0]!.value,
         opponentMatch: created.records[1]!.value,
       });
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3);
+      expect(calls.map(({ cursor }) => cursor.rowsRead)).toEqual([1, 1, 2]);
       expect(
         calls.filter(({ query }) =>
           query.includes("FROM match_state_records_canonical"),
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
       expect(
         calls.some(({ query }) =>
           query.includes("match_state_claims_canonical"),
@@ -185,7 +198,7 @@ describe("conditional canonical sync reads", () => {
         revision: cold.revision + 1,
         playerMatch: { fen: "moved" },
       });
-      expect(calls).toHaveLength(4);
+      expect(calls).toHaveLength(3);
       expect(
         calls.some(({ query }) =>
           query.includes("match_state_claims_canonical"),
@@ -199,6 +212,64 @@ describe("conditional canonical sync reads", () => {
         },
       );
       expect(calls).toHaveLength(3);
+      expect(calls[2]!.cursor.rowsRead).toBe(1);
+    });
+  });
+
+  it("matches requested players by ID, including missing or reversed players", async () => {
+    await fixture((input, storage) => {
+      const { store } = observedStore(storage);
+      const { records } = createPair(store, input);
+      const host = records[0]!.value;
+      const guest = records[1]!.value;
+      for (const [playerId, opponentId, playerMatch, opponentMatch] of [
+        [input.opponentId!, input.playerId, guest, host],
+        ["missing", input.playerId, null, host],
+        [input.playerId, "missing", host, null],
+        [input.playerId, null, host, null],
+      ] as const) {
+        const target = { ...input, playerId, opponentId };
+        const expected = { playerMatch, opponentMatch, revision: 1 };
+        expect(store.readPair(target)).toEqual({
+          ...target,
+          ...expected,
+          claim: null,
+        });
+        expect(store.readSyncState(target)).toEqual({
+          ...expected,
+          epoch: input.epoch,
+          status: "changed",
+        });
+      }
+    });
+  });
+
+  it("decodes only requested records and reads claims only on full pair reads", async () => {
+    await fixture((input, storage) => {
+      const { store } = observedStore(storage);
+      createPair(store, input);
+      uncheckedMatchStorageFixture(storage, "records");
+      uncheckedMatchStorageFixture(storage, "claims");
+      storage.sql.exec(
+        "INSERT INTO match_state_records_canonical(match_id, player_id, value_json) VALUES (?, 'other', '{}')",
+        input.matchId,
+      );
+      expect(store.readPair(input).opponentMatch).toMatchObject({
+        color: "black",
+      });
+      const invalid = { ...input, opponentId: "other" };
+      expect(() => store.readPair(invalid)).toThrow(
+        "match-state-invalid-record",
+      );
+      expect(() => store.readSyncState(invalid)).toThrow(
+        "match-state-invalid-record",
+      );
+      storage.sql.exec(
+        "INSERT INTO match_state_claims_canonical(match_id, value_json) VALUES (?, '{}')",
+        input.matchId,
+      );
+      expect(() => store.readPair(input)).toThrow("match-state-invalid-claim");
+      expect(store.readSyncState(input)).toMatchObject({ status: "changed" });
     });
   });
 
@@ -210,6 +281,20 @@ describe("conditional canonical sync reads", () => {
         "DELETE FROM match_state_revisions_canonical WHERE match_id = ?",
         input.matchId,
       );
+      const claim = timerClaimFixture({
+        inviteId: input.inviteId,
+        status: "pending",
+      });
+      storage.sql.exec(
+        "INSERT INTO match_state_claims_canonical(match_id, value_json) VALUES (?, ?)",
+        input.matchId,
+        JSON.stringify(claim),
+      );
+      expect(store.readPair(input)).toMatchObject({
+        revision: 0,
+        claim,
+        playerMatch: { fen: "initial" },
+      });
       expect(store.readSyncState(input)).toMatchObject({
         status: "changed",
         revision: 0,
@@ -248,6 +333,7 @@ describe("conditional canonical sync reads", () => {
       for (const changes of invalid) {
         calls.length = 0;
         expect(() => store.readSyncState({ ...known, ...changes })).toThrow();
+        expect(() => store.readPair({ ...input, ...changes })).toThrow();
         expect(
           calls.some(({ query }) =>
             /match_state_(records|claims|revisions)/.test(query),

@@ -92,6 +92,13 @@ import type {
   MatchStateSyncReadResult,
 } from "./matchStateTypes.ts";
 
+const READ_CLAIM_SQL =
+  "SELECT value_json FROM match_state_claims_canonical WHERE match_id = ?";
+const READ_REVISION_SQL =
+  "SELECT revision FROM match_state_revisions_canonical WHERE match_id = ?";
+const READ_PLAYER_SQL =
+  "SELECT player_id, value_json FROM match_state_records_canonical WHERE match_id = ? AND player_id = ?";
+
 type SourceRow = {
   invite_id: string;
   active_epoch: number | null;
@@ -241,20 +248,14 @@ export class MatchStateStore {
 
   private claim(matchId: string): RetainedTimerClaim {
     const [row] = this.storage.sql
-      .exec<{ value_json: string }>(
-        "SELECT value_json FROM match_state_claims_canonical WHERE match_id = ?",
-        matchId,
-      )
+      .exec<{ value_json: string }>(READ_CLAIM_SQL, matchId)
       .toArray();
     return row ? readStoredTimerClaim(row.value_json) : null;
   }
 
   private revision(matchId: string): number {
     const [row] = this.storage.sql
-      .exec<{ revision: number }>(
-        "SELECT revision FROM match_state_revisions_canonical WHERE match_id = ?",
-        matchId,
-      )
+      .exec<{ revision: number }>(READ_REVISION_SQL, matchId)
       .toArray();
     return row?.revision ?? 0;
   }
@@ -344,18 +345,45 @@ export class MatchStateStore {
     }
   }
 
+  private pairRecords({
+    matchId,
+    playerId,
+    opponentId,
+  }: MatchStatePairRequest) {
+    const rows = this.storage.sql
+      .exec<{ player_id: string; value_json: string }>(
+        `${READ_PLAYER_SQL} UNION ALL ${READ_PLAYER_SQL}`,
+        matchId,
+        playerId,
+        matchId,
+        opponentId,
+      )
+      .toArray();
+    const read = (id: string | null) =>
+      storedMatchValue(
+        readStoredMatchJson(
+          rows.find((row) => row.player_id === id),
+          "durable",
+        ),
+      );
+    return { playerMatch: read(playerId), opponentMatch: read(opponentId) };
+  }
+
   readPair(input: MatchStatePairRequest): MatchStatePair {
     this.authority(input);
     this.pairTarget(input);
+    const { revision, claim_json } = this.storage.sql
+      .exec<{ revision: number | null; claim_json: string | null }>(
+        `SELECT (${READ_REVISION_SQL}) AS revision, (${READ_CLAIM_SQL}) AS claim_json`,
+        input.matchId,
+        input.matchId,
+      )
+      .one();
     return {
       ...input,
-      revision: this.revision(input.matchId),
-      playerMatch: this.record(input.matchId, input.playerId),
-      opponentMatch:
-        input.opponentId === null
-          ? null
-          : this.record(input.matchId, input.opponentId),
-      claim: this.claim(input.matchId),
+      revision: revision ?? 0,
+      ...this.pairRecords(input),
+      claim: claim_json === null ? null : readStoredTimerClaim(claim_json),
     };
   }
 
@@ -375,11 +403,7 @@ export class MatchStateStore {
     return {
       ...version,
       status: "changed",
-      playerMatch: this.record(input.matchId, input.playerId),
-      opponentMatch:
-        input.opponentId === null
-          ? null
-          : this.record(input.matchId, input.opponentId),
+      ...this.pairRecords(input),
     };
   }
 

@@ -377,6 +377,46 @@ describe("live match snapshots", () => {
     },
   );
 
+  it("keeps an unchanged refresh read-only once an unsubscribed match has no deadline", async () => {
+    const { room, inviteId, source } = await fixture();
+    const initial = await room.readMatches(inviteId, inviteId);
+    expect(initial.status).toBe("ok");
+    await runInDurableObject(room, async (instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE match_sync_snapshots_canonical SET next_at_ms = 0 WHERE match_id = ?",
+        inviteId,
+      );
+      const refresh = () =>
+        instance.readMatches(inviteId, inviteId, { fresh: true });
+      expect(await refresh()).toEqual(initial);
+      expect(
+        state.storage.sql
+          .exec(
+            "SELECT next_at_ms FROM match_sync_snapshots_canonical WHERE match_id = ?",
+            inviteId,
+          )
+          .one().next_at_ms,
+      ).toBeNull();
+      const reads = source.revisionReads.length;
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      try {
+        expect(await refresh()).toEqual(initial);
+        expect(source.revisionReads).toHaveLength(reads + 1);
+        expect(exec.mock.calls).toContainEqual([
+          expect.stringMatching(
+            /^SELECT .* FROM match_sync_snapshots_canonical/,
+          ),
+          inviteId,
+        ]);
+        expect(
+          exec.mock.calls.filter(([sql]) => !sql.startsWith("SELECT")),
+        ).toEqual([]);
+      } finally {
+        exec.mockRestore();
+      }
+    });
+  });
+
   it("preserves a recent match snapshot after a wager-only notification", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.now());
     const { room, inviteId, source } = await fixture();

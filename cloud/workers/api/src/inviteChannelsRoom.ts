@@ -550,18 +550,16 @@ export class InviteChannelsRoom {
   }
 
   prepareAlarm(): InviteAlarmWork | null {
-    if (this.inviteSocketCount() === 0 && this.pendingAdmissions === 0) {
-      this.ctx.storage.sql.exec(
-        "DELETE FROM invite_refresh_schedule_canonical",
-      );
+    const idle = this.inviteSocketCount() === 0 && this.pendingAdmissions === 0;
+    const scheduled = this.nextAlarm();
+    if (idle) {
+      if (scheduled !== null)
+        this.ctx.storage.sql.exec(
+          "DELETE FROM invite_refresh_schedule_canonical",
+        );
       return null;
     }
-    const [scheduled] = this.ctx.storage.sql
-      .exec<{ next_at_ms: number }>(
-        "SELECT next_at_ms FROM invite_refresh_schedule_canonical WHERE singleton = 1",
-      )
-      .toArray();
-    if (scheduled && scheduled.next_at_ms > Date.now()) return null;
+    if (scheduled !== null && scheduled > Date.now()) return null;
     const nextAtMs =
       Date.now() +
       Math.min(INVITE_METADATA_REFRESH_MS, INVITE_WAGERS_REFRESH_MS);

@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { runInCanonicalMatchRoom as runInDurableObject } from "./canonicalMatchTestFixture.ts";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { InviteReactions } from "../src/inviteReactions.ts";
 import type { InviteAlarmWork } from "../src/inviteAlarmCoordinator.ts";
 
@@ -38,6 +38,33 @@ afterEach(async () => {
       ),
   );
 });
+
+it.each([0, Number.MAX_SAFE_INTEGER])(
+  "clears the unused invite deadline %i once and keeps later checks read-only",
+  async (deadline) => {
+    await runInDurableObject(fixture(), (instance, state) => {
+      const { inviteChannels } = instance as unknown as AlarmComponents;
+      state.storage.sql.exec(
+        "INSERT INTO invite_refresh_schedule_canonical (singleton, next_at_ms) VALUES (1, ?)",
+        deadline,
+      );
+      expect(inviteChannels.nextAlarm()).toBe(deadline);
+      expect(inviteChannels.prepareAlarm()).toBeNull();
+      expect(inviteChannels.nextAlarm()).toBeNull();
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      try {
+        expect(inviteChannels.prepareAlarm()).toBeNull();
+        expect(exec.mock.calls.map(([sql]) => sql)).toEqual([
+          expect.stringMatching(
+            /^SELECT .* FROM invite_refresh_schedule_canonical/,
+          ),
+        ]);
+      } finally {
+        exec.mockRestore();
+      }
+    });
+  },
+);
 
 it("refreshes sockets and expiry before awaiting effects, then schedules the earliest deadline", async () => {
   await runInDurableObject(fixture(), async (instance, state) => {
