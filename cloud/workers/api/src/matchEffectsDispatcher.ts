@@ -9,11 +9,14 @@ import { commitEventMutations } from "./eventD1.ts";
 import { withEventWriteAdmission } from "./eventWriteAdmission.ts";
 import { ensureRetainedEventProgressWorkflow } from "./eventProgressDispatch.ts";
 import { summarizeError } from "./errorSummary.ts";
+import { logRecoveryEvent } from "./recoveryReporting.ts";
 import { assertProfileBackgroundMutationsEnabled } from "./profileCanonicalActivation.ts";
+
+const EFFECT_RETRY_MS = 60_000;
 
 type MatchEffectsStore = Pick<
   MatchEffectsOutbox,
-  "listDueEffects" | "completeEffect" | "retryEffect" | "nextEffectAt"
+  "scanDueEffects" | "completeEffect" | "retryEffect" | "nextEffectAt"
 >;
 
 type MatchEffectsDependencies = {
@@ -76,15 +79,14 @@ export class MatchEffectsDispatcher {
   }
 
   private async flush(): Promise<void> {
-    for (const effect of this.effects.listDueEffects(this.now(), 20)) {
+    const { effects, invalid } = this.effects.scanDueEffects(this.now(), 20);
+    for (const effect of effects) {
+      const target = captureMatchEffectTarget(effect);
       try {
         await this.dependencies.deliver(effect);
-        this.effects.completeEffect(captureMatchEffectTarget(effect));
+        this.effects.completeEffect(target);
       } catch (error) {
-        await this.effects.retryEffect(
-          captureMatchEffectTarget(effect),
-          this.now() + 60_000,
-        );
+        await this.effects.retryEffect(target, this.now() + EFFECT_RETRY_MS);
         console.error({
           event: "canonical_match_effect_retry",
           ...matchEffectLogIdentity(effect),
@@ -92,6 +94,13 @@ export class MatchEffectsDispatcher {
           error: summarizeError(error),
         });
       }
+    }
+    if (invalid) {
+      await invalid.retry(this.now() + EFFECT_RETRY_MS);
+      logRecoveryEvent(console, "error", {
+        event: "canonical_match_effect_invalid",
+        count: invalid.count,
+      });
     }
     const next = this.effects.nextEffectAt();
     if (next !== null) await this.dependencies.scheduleAlarm(next);

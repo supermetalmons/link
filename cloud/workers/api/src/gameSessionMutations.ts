@@ -337,12 +337,12 @@ export async function joinInvite(
         }
       }
       const guestUid = currentGuestUid || identity.uid;
-      const existingMatch = normalizeMatch(
-        await repository.readMatchRecord({
-          playerId: guestUid,
-          matchId: request.inviteId,
-        }),
-      );
+      const guestKey = { playerId: guestUid, matchId: request.inviteId };
+      const hostKey = { playerId: hostUid, matchId: request.inviteId };
+      const [guestRecord, hostRecord] = joinedExisting
+        ? [await repository.readMatchRecord(guestKey)]
+        : await repository.readMatchRecords([guestKey, hostKey]);
+      const existingMatch = normalizeMatch(guestRecord);
       if (joinedExisting && existingMatch) {
         return {
           response: {
@@ -355,10 +355,7 @@ export async function joinInvite(
         };
       }
       const hostMatch = normalizeMatch(
-        await repository.readMatchRecord({
-          playerId: hostUid,
-          matchId: request.inviteId,
-        }),
+        joinedExisting ? await repository.readMatchRecord(hostKey) : hostRecord,
       );
       if (!hostMatch) {
         throw failedPrecondition("host-match-not-found");

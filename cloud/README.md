@@ -131,6 +131,8 @@ Repair canonical data only through the existing profile maintenance procedure, p
 
 Moves, takebacks, timer starts/claims, surrender, and rematches use authenticated Worker APIs and typed Durable Object mutations. Cumulative delivery preserves prefixes, replay, status, and timer fences. Pending downstream effects remain durable and recover through the existing alarm.
 
+Each alarm processes up to 20 due timer effects in order. If a record fails validation, the room logs `canonical_match_effect_invalid`, keeps the original payload pending, and retries it after one minute while continuing with valid records. A concurrent repair keeps its own deadline.
+
 Timer markers and match updates commit in one local transaction, preserving the first deadline for each highest turn across retries, takebacks, and eviction. Follow the [timer storage requirements](../scripts/deploy-cloudflare.md#canonical-timer-storage) when changing or releasing this behavior.
 
 `GET /matches/snapshot?playerId=…&matchId=…` resolves D1 routing and reads the exact canonical or archived match. An absent route returns `match: null`; unavailable canonical state is an error. Public historical pairs come solely from D1 and never backfill on reads.

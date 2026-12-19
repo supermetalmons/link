@@ -36,10 +36,13 @@ function fixture(count = 1) {
   const delivered: string[] = [];
   const alarms: number[] = [];
   const effects = {
-    listDueEffects(atMs = now, limit = 20) {
-      return [...pending.values()]
-        .filter((effect) => effect.nextAtMs <= atMs)
-        .slice(0, limit);
+    scanDueEffects(atMs = now, limit = 20) {
+      return {
+        effects: [...pending.values()]
+          .filter((effect) => effect.nextAtMs <= atMs)
+          .slice(0, limit),
+        invalid: null,
+      };
     },
     completeEffect(target: MatchEffectTarget) {
       const effectId = matchEffectKeyFixture(target);
@@ -105,6 +108,17 @@ test("overlapping drains share delivery and complete only after it succeeds", as
   await next;
   assert.equal(f.delivered.length, 1);
   assert.deepEqual(f.alarms, []);
+});
+
+test("completion targets the original effect even if delivery changes its copy", async () => {
+  const f = fixture();
+  const [id] = f.pending.keys();
+  f.dependencies.deliver = async (effect) => {
+    effect.effectId = "changed-after-read";
+  };
+  await f.dispatcher.dispatch();
+  assert.deepEqual(f.completed, [id]);
+  assert.equal(f.pending.size, 0);
 });
 
 test("a failed effect retries in sixty seconds without starving the next effect", async (t) => {

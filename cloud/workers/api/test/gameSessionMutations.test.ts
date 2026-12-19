@@ -1091,7 +1091,7 @@ test("rechecks mutation control immediately before the state commit", async () =
   assert.equal(coordination(state.repository).lockRows.size, 0);
 });
 
-test("joins a manual invite and persists the mirrored guest match", async () => {
+test("batches a fresh join in guest then host order and replays without another read", async () => {
   const state = repository({
     "invites/abcdefghijk": {
       version: 2,
@@ -1100,8 +1100,16 @@ test("joins a manual invite and persists the mirrored guest match", async () => 
       guestId: null,
     },
     "players/host-login/profile": "profile-host",
-    "players/host-login/matches/abcdefghijk": match("white"),
   });
+  const batches: Array<
+    Parameters<GameSessionRepository["readMatchRecords"]>[0]
+  > = [];
+  state.repository.readMatchRecords = async (inputs) => {
+    batches.push(inputs);
+    return [null, match("white")];
+  };
+  state.repository.readMatchRecord = async () =>
+    assert.fail("unexpected scalar read");
   const request: JoinInviteRequest = {
     operationId: ids.join,
     inviteId: "abcdefghijk",
@@ -1125,6 +1133,88 @@ test("joins a manual invite and persists the mirrored guest match", async () => 
       .color,
     "black",
   );
+  assert.deepEqual(
+    await joinInvite(identity, request, state.repository),
+    response,
+  );
+  assert.equal(state.patches.length, 1);
+  assert.deepEqual(batches, [
+    [
+      { playerId: identity.uid, matchId: request.inviteId },
+      { playerId: "host-login", matchId: request.inviteId },
+    ],
+  ]);
+});
+
+for (const missing of [false, true]) {
+  test(`rejoining a linked guest reads the host only when needed (missing=${missing})`, async () => {
+    const inviteId = "abcdefghijk";
+    const state = repository({
+      [`invites/${inviteId}`]: {
+        hostId: "host-login",
+        guestId: "guest-login",
+        hostColor: "white",
+      },
+      "players/guest-login/profile": "guest-profile",
+      "players/login-1/profile": "guest-profile",
+    });
+    const reads: string[] = [];
+    state.repository.readMatchRecords = async () =>
+      assert.fail("unexpected batch");
+    state.repository.readMatchRecord = async (key) => {
+      assert.equal(key.matchId, inviteId);
+      reads.push(key.playerId);
+      if (key.playerId === "guest-login")
+        return missing ? null : match("black");
+      return match("white");
+    };
+    const result = await joinInvite(
+      identity,
+      { operationId: ids.join, inviteId, ...presentation() },
+      state.repository,
+    );
+    assert.deepEqual(result, {
+      ok: true,
+      inviteId,
+      joined: true,
+      guestId: "guest-login",
+      matchId: inviteId,
+    });
+    assert.deepEqual(
+      reads,
+      missing ? ["guest-login", "host-login"] : ["guest-login"],
+    );
+    assert.equal(
+      state.values.has(`players/guest-login/matches/${inviteId}`),
+      missing,
+    );
+    assert.equal(
+      state.values.has(`players/${identity.uid}/matches/${inviteId}`),
+      false,
+    );
+  });
+}
+
+test("a fresh join cannot substitute a stray guest record for a missing host", async () => {
+  const inviteId = "abcdefghijk";
+  const state = repository({
+    [`invites/${inviteId}`]: {
+      hostId: "host-login",
+      guestId: null,
+      hostColor: "white",
+    },
+    [`players/${identity.uid}/matches/${inviteId}`]: match("black"),
+  });
+  await assert.rejects(
+    joinInvite(
+      identity,
+      { operationId: ids.join, inviteId, ...presentation() },
+      state.repository,
+    ),
+    /host-match-not-found/,
+  );
+  assert.equal(state.patches.length, 0);
+  assert.equal(coordination(state.repository).lockRows.size, 0);
 });
 
 test("does not join a host through the same canonical merged profile", async () => {

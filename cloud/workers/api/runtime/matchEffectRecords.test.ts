@@ -1,7 +1,9 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { runInCanonicalMatchWriterFixture } from "./canonicalMatchTestFixture.ts";
+import { InviteAlarmCoordinator } from "../src/inviteAlarmCoordinator.ts";
 import { MatchEffectsOutbox } from "../src/matchEffectsOutbox.ts";
+import { MatchEffectsDispatcher } from "../src/matchEffectsDispatcher.ts";
 import {
   captureMatchEffectTarget,
   createTimerClaimEffectPayload,
@@ -31,7 +33,240 @@ async function fixture(
   });
 }
 
+function roomAlarm(storage: DurableObjectStorage) {
+  const coordinator = new InviteAlarmCoordinator(storage, {
+    expireSessions: () => null,
+    prepareInviteChannels: () => null,
+    refreshMatches: async () => {},
+    dispatchEffects: async () => {},
+    inviteDeadline: () => null,
+    matchDeadline: () => null,
+    effectDeadline: () => null,
+  });
+  return coordinator.schedule.bind(coordinator);
+}
+
 describe("canonical match effect persistence", () => {
+  it("schedules the earliest retry when a malformed row and failed delivery share a page", async () => {
+    await fixture(async (storage) => {
+      let timestamp = Date.now() + 120_000;
+      const now = () => timestamp;
+      const scheduleAlarm = roomAlarm(storage);
+      const outbox = new MatchEffectsOutbox(storage, { now, scheduleAlarm });
+      outbox.insertTimerClaim(input, timestamp);
+      storage.sql.exec(
+        "UPDATE match_state_effects_canonical SET payload_json = json_remove(payload_json, '$.playerId')",
+      );
+      for (const matchId of ["a", "b"])
+        outbox.insertTimerClaim({ ...input, matchId }, timestamp);
+      const retryAt = timestamp + 60_000;
+      const dispatcher = new MatchEffectsDispatcher(outbox, {
+        now,
+        scheduleAlarm,
+        async deliver(effect) {
+          if (effect.matchId === "a") throw new Error("delivery-unavailable");
+          timestamp += 500;
+        },
+      });
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await dispatcher.dispatch();
+      } finally {
+        log.mockRestore();
+      }
+      expect(outbox.nextEffectAt()).toBe(retryAt);
+      expect(await storage.getAlarm()).toBe(retryAt);
+    });
+  });
+
+  it("defers a malformed timer effect without blocking the valid claims on either side", async () => {
+    await fixture(async (storage) => {
+      const timestamp = Date.now() + 120_000;
+      const now = () => timestamp;
+      const scheduleAlarm = roomAlarm(storage);
+      const outbox = new MatchEffectsOutbox(storage, { now, scheduleAlarm });
+      for (const matchId of ["a", "b", "c"])
+        outbox.insertTimerClaim({ ...input, matchId }, 900);
+      const malformed = JSON.stringify({
+        ...createTimerClaimEffectPayload({ ...input, matchId: "b" }, 900),
+        unknown: "private-field",
+      });
+      storage.sql.exec(
+        "UPDATE match_state_effects_canonical SET payload_json = ? WHERE effect_id = 'timer:invite:b'",
+        malformed,
+      );
+      const delivered: string[] = [];
+      const dispatcher = new MatchEffectsDispatcher(outbox, {
+        now,
+        scheduleAlarm,
+        async deliver(effect) {
+          delivered.push(effect.matchId);
+        },
+      });
+      expect(() => outbox.listDueEffects()).toThrow(
+        "match-state-invalid-effect",
+      );
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await dispatcher.dispatch();
+        await dispatcher.dispatch();
+        expect(log).toHaveBeenCalledOnce();
+        expect(log).toHaveBeenCalledWith(
+          JSON.stringify({
+            event: "canonical_match_effect_invalid",
+            count: 1,
+          }),
+        );
+      } finally {
+        log.mockRestore();
+      }
+      expect(delivered).toEqual(["a", "c"]);
+      expect(
+        storage.sql
+          .exec(
+            "SELECT effect_id, payload_json, attempts, next_at_ms FROM match_state_effects_canonical WHERE state = 'pending'",
+          )
+          .toArray(),
+      ).toEqual([
+        {
+          effect_id: "timer:invite:b",
+          payload_json: malformed,
+          attempts: 1,
+          next_at_ms: timestamp + 60_000,
+        },
+      ]);
+      expect(outbox.nextEffectAt()).toBe(timestamp + 60_000);
+      expect(await storage.getAlarm()).toBe(timestamp + 60_000);
+    });
+  });
+
+  it("makes progress past a full page of malformed storage keys, even at the attempt limit", async () => {
+    await fixture(async (storage) => {
+      const now = () => 1000;
+      const scheduleAlarm = vi.fn(async () => {});
+      const outbox = new MatchEffectsOutbox(storage, { now, scheduleAlarm });
+      for (let index = 0; index < 20; index++) {
+        const effectId = `invalid.${index}`;
+        storage.sql.exec(
+          "INSERT INTO match_state_effects_canonical(effect_id, payload_json, state, next_at_ms, attempts) VALUES (?, ?, 'pending', 900, ?)",
+          effectId,
+          JSON.stringify({
+            ...createTimerClaimEffectPayload(input, 900),
+            effectId,
+          }),
+          index === 0 ? Number.MAX_SAFE_INTEGER : 0,
+        );
+      }
+      outbox.insertTimerClaim(input, 900);
+      const deliver = vi.fn(async () => {});
+      const dispatcher = new MatchEffectsDispatcher(outbox, {
+        now,
+        scheduleAlarm,
+        deliver,
+      });
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await dispatcher.dispatch();
+        expect(log).toHaveBeenCalledOnce();
+        expect(log).toHaveBeenCalledWith(
+          JSON.stringify({
+            event: "canonical_match_effect_invalid",
+            count: 20,
+          }),
+        );
+        expect(deliver).not.toHaveBeenCalled();
+        expect(scheduleAlarm).toHaveBeenLastCalledWith(1000);
+        await dispatcher.dispatch();
+        expect(deliver).toHaveBeenCalledOnce();
+        expect(outbox.nextEffectAt()).toBe(61000);
+        expect(outbox.scanDueEffects(61000, 20).invalid?.count).toBe(20);
+      } finally {
+        log.mockRestore();
+      }
+    });
+  });
+
+  it("does not postpone an effect repaired while an earlier claim is being delivered", async () => {
+    await fixture(async (storage) => {
+      const now = () => 1000;
+      const scheduleAlarm = vi.fn(async () => {});
+      const outbox = new MatchEffectsOutbox(storage, { now, scheduleAlarm });
+      outbox.insertTimerClaim({ ...input, matchId: "a" }, 900);
+      outbox.insertTimerClaim({ ...input, matchId: "b" }, 900);
+      const other = createTimerClaimEffectPayload(
+        { ...input, matchId: "a" },
+        900,
+      );
+      const mismatched = `{"effectId":"timer:invite:b",${JSON.stringify(other).slice(1)}`;
+      storage.sql.exec(
+        "UPDATE match_state_effects_canonical SET payload_json = ? WHERE effect_id = 'timer:invite:b'",
+        mismatched,
+      );
+      const delivered: string[] = [];
+      const dispatcher = new MatchEffectsDispatcher(outbox, {
+        now,
+        scheduleAlarm,
+        async deliver(effect) {
+          delivered.push(effect.matchId);
+          if (effect.matchId === "a") {
+            storage.sql.exec(
+              "UPDATE match_state_effects_canonical SET payload_json = ? WHERE effect_id = 'timer:invite:b'",
+              JSON.stringify(
+                createTimerClaimEffectPayload({ ...input, matchId: "b" }, 900),
+              ),
+            );
+          }
+        },
+      });
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await dispatcher.dispatch();
+        expect(delivered).toEqual(["a"]);
+        expect(outbox.listDueEffects()).toMatchObject([
+          { matchId: "b", attempts: 0 },
+        ]);
+        await dispatcher.dispatch();
+        expect(delivered).toEqual(["a", "b"]);
+        expect(outbox.nextEffectAt()).toBeNull();
+      } finally {
+        log.mockRestore();
+      }
+    });
+  });
+
+  it("rolls back a malformed row's retry if its alarm cannot be persisted", async () => {
+    await fixture(async (storage) => {
+      const now = Date.now();
+      const outbox = new MatchEffectsOutbox(storage, {
+        now: () => now,
+        async scheduleAlarm(atMs, transaction) {
+          await transaction.setAlarm(atMs);
+          throw new Error("alarm-unavailable");
+        },
+      });
+      outbox.insertTimerClaim(input, now);
+      storage.sql.exec(
+        "UPDATE match_state_effects_canonical SET payload_json = json_remove(payload_json, '$.playerId')",
+      );
+      const before = await storage.getAlarm();
+      const deliver = vi.fn(async () => {});
+      const dispatcher = new MatchEffectsDispatcher(outbox, {
+        now: () => now,
+        deliver,
+        scheduleAlarm: async () => {},
+      });
+      await expect(dispatcher.dispatch()).rejects.toThrow("alarm-unavailable");
+      expect(deliver).not.toHaveBeenCalled();
+      expect(
+        storage.sql
+          .exec("SELECT attempts FROM match_state_effects_canonical")
+          .one().attempts,
+      ).toBe(0);
+      expect(outbox.nextEffectAt()).toBe(now);
+      expect(await storage.getAlarm()).toBe(before);
+    });
+  });
+
   it("preserves identity through retry, completion and duplicate claim insertion", async () => {
     await fixture(async (storage) => {
       const now = vi.fn(() => 1000);
