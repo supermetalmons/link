@@ -67,8 +67,13 @@ async function profileRequest<const Path extends ProfilePath>(
   validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
   options: { keepalive?: boolean } = {},
 ): Promise<ApiPathResponse<"POST", Path>> {
+  const reusePreflight =
+    path === "/profiles/lookup" ||
+    path === "/profiles/canonical-id" ||
+    path === "/leaderboards/read";
   return authenticatedJsonRequest({
     url: `${PROFILE_API_ROOT}${path}`,
+    cache: reusePreflight ? "default" : "no-store",
     createRequestInit: () => ({
       method: "POST",
       body: JSON.stringify(body),

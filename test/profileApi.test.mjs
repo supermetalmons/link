@@ -245,7 +245,7 @@ test("resolves canonical profile IDs with an authenticated request and preserves
   );
   for (const { init } of calls) {
     assert.equal(required(init).method, "POST");
-    assert.equal(required(init).cache, "no-store");
+    assert.equal(required(init).cache, "default");
     assert.equal(
       new Headers(required(init).headers).get("Authorization"),
       "Bearer session-token",
@@ -329,30 +329,41 @@ test("sends exact authenticated profile requests", async () => {
     calls.map((call) => [
       call.input,
       parseRequestJson(required(call.init).body),
+      required(call.init).cache,
     ]),
     [
       [
         "https://api.mons.link/profiles/lookup",
         { kind: "login", id: "login-1" },
+        "default",
       ],
       [
         "https://api.mons.link/profiles/lookup",
         { kind: "profile", id: "missing" },
+        "default",
       ],
-      ["https://api.mons.link/leaderboards/read", { type: "rating" }],
-      ["https://api.mons.link/profiles/username", { username: "Mons" }],
+      [
+        "https://api.mons.link/leaderboards/read",
+        { type: "rating" },
+        "default",
+      ],
+      [
+        "https://api.mons.link/profiles/username",
+        { username: "Mons" },
+        "no-store",
+      ],
       [
         "https://api.mons.link/profiles/custom",
         {
           field: "emojiAndAura",
           value: { emoji: 1009, aura: "rainbow" },
         },
+        "no-store",
       ],
     ],
   );
   for (const call of calls) {
     assert.equal(required(call.init).method, "POST");
-    assert.equal(required(call.init).cache, "no-store");
     assert.ok(required(call.init).signal instanceof AbortSignal);
     const headers = new Headers(required(call.init).headers);
     assert.equal(headers.get("Authorization"), "Bearer session-token");
@@ -368,6 +379,7 @@ test("refreshes once after 401 and preserves missing-login compatibility", async
   /** @type {Array<string | null>} */
   const tokens = [];
   globalThis.fetch = async (_input, init) => {
+    assert.equal(required(init).cache, "default");
     tokens.push(new Headers(required(init).headers).get("Authorization"));
     if (tokens.length === 1) {
       return jsonResponse(
