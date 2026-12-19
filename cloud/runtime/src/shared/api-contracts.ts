@@ -5,6 +5,7 @@ import type * as EventPrizes from "./event-prizes.js";
 import type * as Events from "./events.js";
 import type * as Bootstrap from "./game-bootstrap.js";
 import type * as Sessions from "./game-sessions.js";
+import type { GameSocketMessage } from "./game-socket.js";
 import type * as Metadata from "./invite-metadata.js";
 import type * as WagersRead from "./invite-wagers.js";
 import type * as Presentation from "./match-presentation.js";
@@ -224,6 +225,12 @@ export type ApiEndpoints = {
     undefined,
     never,
     ApiSocket<Sync.MatchSyncMessage>,
+    MatchParameters
+  >;
+  "GET /invites/:inviteId/matches/:matchId/live": Endpoint<
+    undefined,
+    never,
+    ApiSocket<GameSocketMessage>,
     MatchParameters
   >;
   "GET /invites/:inviteId/wagers": Endpoint<

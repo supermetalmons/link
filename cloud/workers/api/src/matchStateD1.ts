@@ -141,17 +141,16 @@ export function buildMatchStateRouteStatements(
   });
 }
 
-export async function registerMatchStateRoutes(
+export function buildDurableMatchRouteStatements(
   db: D1Database,
-  routes: readonly MatchStateRoute[],
+  inviteId: string,
+  records: readonly { playerId: string; matchId: string }[],
   epoch: number,
-): Promise<void> {
-  if (
-    !safeInteger(epoch, 1) ||
-    routes.some((route) => route.kind !== "durable" || route.epoch !== epoch)
-  )
+): D1PreparedStatement[] {
+  if (!safeInteger(epoch, 1))
     throw new MatchStateD1Failure("route-authority-conflict");
-  await db.batch([
+  if (!records.length) return [];
+  return [
     db
       .prepare(
         `INSERT INTO match_state_guards (singleton)
@@ -161,8 +160,17 @@ export async function registerMatchStateRoutes(
       )`,
       )
       .bind(epoch),
-    ...buildMatchStateRouteStatements(db, routes),
-  ]);
+    ...buildMatchStateRouteStatements(
+      db,
+      records.map(({ playerId, matchId }) => ({
+        actorUid: playerId,
+        matchId,
+        inviteId,
+        kind: "durable",
+        epoch,
+      })),
+    ),
+  ];
 }
 
 type MatchStateRouteRow = {
@@ -173,17 +181,31 @@ type MatchStateRouteRow = {
   epoch: number;
 };
 
+// Older workers could publish a route before the session committed its creation.
+const EXCLUDE_STAGED_CREATIONS = `
+  AND NOT EXISTS (
+    SELECT 1
+    FROM game_session_transition_resources_canonical r
+    JOIN game_session_transitions_canonical t ON t.transition_id = r.transition_id
+    JOIN json_each(t.payload_json, '$.creations') creation
+    WHERE r.resource_key = route.invite_id
+      AND json_extract(creation.value, '$.path') =
+        'players/' || route.actor_uid || '/matches/' || route.match_id
+  )`;
+
 function prepareMatchStateRouteRead(
   db: D1DatabaseSession,
   actorUid: string,
   matchId: string,
+  scope: "all" | "published",
 ): D1PreparedStatement {
   safeKey(actorUid);
   safeKey(matchId);
   return db
     .prepare(
       `SELECT actor_uid, match_id, kind, invite_id, epoch
-       FROM match_state_routes_canonical WHERE actor_uid = ? AND match_id = ?`,
+       FROM match_state_routes_canonical route WHERE actor_uid = ? AND match_id = ?
+       ${scope === "published" ? EXCLUDE_STAGED_CREATIONS : ""}`,
     )
     .bind(actorUid, matchId);
 }
@@ -210,7 +232,7 @@ export async function readMatchStateRoutes(
   const session = db.withSession("first-primary");
   const results = await session.batch<MatchStateRouteRow>(
     inputs.map((input) =>
-      prepareMatchStateRouteRead(session, input.playerId, input.matchId),
+      prepareMatchStateRouteRead(session, input.playerId, input.matchId, "all"),
     ),
   );
   if (results.length !== inputs.length)
@@ -229,7 +251,12 @@ export async function readMatchStateRouteSnapshot(
   const statements = [
     session.prepare("SELECT * FROM match_state_control WHERE singleton = 1"),
     ...inputs.map((input) =>
-      prepareMatchStateRouteRead(session, input.playerId, input.matchId),
+      prepareMatchStateRouteRead(
+        session,
+        input.playerId,
+        input.matchId,
+        "published",
+      ),
     ),
   ];
   let results: D1Result<ControlRow | MatchStateRouteRow>[];

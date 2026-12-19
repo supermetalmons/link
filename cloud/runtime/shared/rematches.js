@@ -15,6 +15,7 @@ exports.deriveLatestMatchId =
   exports.parseRematchIndices =
     void 0;
 exports.isRematchSeries = isRematchSeries;
+exports.registeredInviteMatchIndex = registeredInviteMatchIndex;
 function isRematchSeries(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     return false;
@@ -99,6 +100,14 @@ const parseInviteMatchIndex = (inviteId, matchId) => {
   return parseCanonicalRematchIndex(suffix);
 };
 exports.parseInviteMatchIndex = parseInviteMatchIndex;
+function registeredInviteMatchIndex(inviteId, matchId, rematches) {
+  const index = parseInviteMatchIndex(inviteId, matchId);
+  if (index === null || index === 0) return index;
+  return parseRematchIndices(rematches.hostRematches).includes(index) ||
+    parseRematchIndices(rematches.guestRematches).includes(index)
+    ? index
+    : null;
+}
 const getHintMatchIndex = (inviteId, latestMatchIdHint) => {
   const rawIndex = parseInviteMatchIndex(inviteId, latestMatchIdHint);
   if (rawIndex !== null) {

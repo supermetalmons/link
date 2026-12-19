@@ -84,9 +84,17 @@ function sendMessage(socket: WebSocket, message: string): void {
 export class SocketSessions {
   private readonly ctx: DurableObjectState;
   private checkedExpiry = false;
+  private readonly pendingExpiries = new Set<{ atMs: number }>();
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
+  }
+
+  trackAdmission(session: SocketSession): () => void {
+    if (!session.authenticated) return () => {};
+    const deadline = { atMs: session.authExpiresAtMs };
+    this.pendingExpiries.add(deadline);
+    return () => this.pendingExpiries.delete(deadline);
   }
 
   activeAttachment(
@@ -160,6 +168,10 @@ export class SocketSessions {
 
   nextExpiry(except?: WebSocket): number | null {
     let next: number | null = null;
+    const now = Date.now();
+    for (const { atMs } of this.pendingExpiries) {
+      if (atMs > now) next = Math.min(next ?? Infinity, atMs);
+    }
     for (const socket of this.ctx.getWebSockets()) {
       if (socket === except) continue;
       const attachment = this.activeAttachment(socket);

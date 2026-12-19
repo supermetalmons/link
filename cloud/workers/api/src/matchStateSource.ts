@@ -3,7 +3,7 @@ import type {
   MatchStatePairRequest,
 } from "./matchStateTypes.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
-import { registerMatchStateRoutes } from "./matchStateD1.ts";
+import { buildDurableMatchRouteStatements } from "./matchStateD1.ts";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
 import {
   readCurrentMatchState,
@@ -117,6 +117,7 @@ export function createMatchStateSource(env: Env): MatchStatePort {
       signal?.throwIfAborted();
       const control = await requireActiveDurableMatchState(
         env.PROFILE_GAMES_DB,
+        input.sessionCommitEpoch,
       );
       unwrapMatchStateRpc(
         await getMatchStateRpc(env, input.inviteId).createCanonicalMatch(
@@ -128,17 +129,15 @@ export function createMatchStateSource(env: Env): MatchStatePort {
         ),
         decodeMatchStateCreateResult,
       );
-      await registerMatchStateRoutes(
-        env.PROFILE_GAMES_DB,
-        input.records.map((row) => ({
-          actorUid: row.playerId,
-          matchId: row.matchId,
-          inviteId: input.inviteId,
-          kind: "durable" as const,
-          epoch: control.epoch,
-        })),
-        control.epoch,
-      );
+      if (input.sessionCommitEpoch === undefined)
+        await env.PROFILE_GAMES_DB.batch(
+          buildDurableMatchRouteStatements(
+            env.PROFILE_GAMES_DB,
+            input.inviteId,
+            input.records,
+            control.epoch,
+          ),
+        );
     },
     async applyMatchEventEffects(input, signal) {
       signal?.throwIfAborted();
@@ -156,16 +155,13 @@ export function createMatchStateSource(env: Env): MatchStatePort {
         decodeMatchStateCreateResult,
       );
       if (input.creations?.length) {
-        await registerMatchStateRoutes(
-          env.PROFILE_GAMES_DB,
-          input.creations.map((row) => ({
-            actorUid: row.playerId,
-            matchId: row.matchId,
-            inviteId: input.inviteId,
-            kind: "durable" as const,
-            epoch: control.epoch,
-          })),
-          control.epoch,
+        await env.PROFILE_GAMES_DB.batch(
+          buildDurableMatchRouteStatements(
+            env.PROFILE_GAMES_DB,
+            input.inviteId,
+            input.creations,
+            control.epoch,
+          ),
         );
       }
     },

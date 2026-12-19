@@ -1,15 +1,20 @@
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
 const { EventEmitter }: typeof import("node:events") = require("node:events");
 const test: typeof import("node:test") = require("node:test");
+const {
+  GAME_SOCKET_MAX_MESSAGE_BYTES,
+}: typeof import("@mons/shared/game-socket") = require("@mons/shared/game-socket");
+type Options = {
+  baseUrl: string;
+  inviteId: string;
+  matchId: string;
+  live?: boolean;
+};
 const { parseArgs, smokeReactions } =
   require("./smoke-cloudflare-reactions.ts") as {
-    parseArgs: (argv: string[]) => {
-      baseUrl: string;
-      inviteId: string;
-      matchId: string;
-    };
+    parseArgs: (argv: string[]) => Options;
     smokeReactions: (
-      options: { baseUrl: string; inviteId: string; matchId: string },
+      options: Options,
       dependencies: {
         connect: (
           url: string,
@@ -480,4 +485,279 @@ test("rejects foreign presentation, missing v2 negotiation, and v1 downgrade", a
       /Usage:/,
     );
   }
+});
+
+const LIVE = { ...OPTIONS, matchId: "invite11", live: true };
+function roomSnapshot(
+  matchId: string,
+  actors: readonly string[] = ["host", "guest"],
+) {
+  const players = Object.fromEntries(
+    actors.map((actorUid) => [
+      actorUid,
+      {
+        matchId,
+        actorUid,
+        emojiId: actorUid === "host" ? 1 : 2,
+        aura: "none",
+        revision: 0,
+      },
+    ]),
+  );
+  return { ...SNAPSHOT, presentation: { matchId, players } };
+}
+const ROOM = roomSnapshot(LIVE.matchId);
+const INVITE = { inviteId: LIVE.inviteId, revision: 1 };
+const METADATA = {
+  ...INVITE,
+  hostId: "host",
+  guestId: "guest",
+  hostColor: "white",
+  hostRematches: { state: "open", indices: [1] },
+  guestRematches: { state: "open", indices: [1] },
+  automatchStateHint: null,
+  eventId: null,
+  eventOwned: false,
+};
+const HOST_MATCH = {
+  schemaVersion: 1,
+  version: 2,
+  color: "black",
+  emojiId: 1,
+  aura: "none",
+  gameVariant: "Classic",
+  fen: "initial",
+  status: "active",
+  flatMovesString: "",
+  timer: { state: "idle" },
+};
+const MATCH = {
+  ...INVITE,
+  matchId: LIVE.matchId,
+  hostPlayerId: "host",
+  guestPlayerId: "guest",
+  hostMatch: HOST_MATCH,
+  guestMatch: { ...HOST_MATCH, color: "white", emojiId: 2 },
+};
+
+function liveHarness(opened: (socket: FakeSocket) => void, room = ROOM) {
+  return harness((socket) => {
+    if (socket.protocol === "mons-game-v1") opened(socket);
+    else socket.emit("message", Buffer.from(JSON.stringify(room)), false);
+  });
+}
+
+function frame(channel: string, snapshot: unknown) {
+  return {
+    channel,
+    message: { schemaVersion: 1, type: "snapshot", snapshot },
+  };
+}
+const WAGERS_FRAME = frame("wagers", { ...INVITE, wagers: {} });
+const REACTION_FRAME = { channel: "reaction", message: ROOM };
+
+test("--live preserves both legacy checks and verifies one paired rematch socket", async () => {
+  const args = [
+    "--base-url",
+    LIVE.baseUrl,
+    "--invite-id",
+    LIVE.inviteId,
+    "--match-id",
+    LIVE.matchId,
+    "--live",
+  ];
+  assert.deepEqual(parseArgs(args), LIVE);
+  assert.throws(() => parseArgs([...args, "--live"]), /Usage:/);
+  assert.throws(() => parseArgs([...args, "false"]), /Usage:/);
+  const state = liveHarness((socket) => {
+    for (const value of [
+      REACTION_FRAME,
+      frame("matches", MATCH),
+      WAGERS_FRAME,
+      frame("matches", { ...MATCH, revision: 2 }),
+    ]) {
+      socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+      assert.deepEqual(socket.sent, []);
+    }
+    for (const value of [frame("metadata", METADATA), WAGERS_FRAME])
+      socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+  });
+  await smokeReactions(parseArgs(args), state.dependencies);
+  assert.equal(state.requests.length, 3);
+  assert.deepEqual(state.requests[2], {
+    url: "wss://api.mons.link/invites/invite1/matches/invite11/live",
+    protocol: ["mons-game-v1", "mons-data-v1"],
+    options: {
+      origin: "https://mons.link",
+      followRedirects: false,
+      handshakeTimeout: 10_000,
+      maxPayload: GAME_SOCKET_MAX_MESSAGE_BYTES,
+      perMessageDeflate: false,
+    },
+  });
+  for (const socket of state.sockets) {
+    assert.deepEqual(socket.sent, ["ping"]);
+    assert.equal(socket.terminated, 1);
+  }
+  assert.equal(state.timers.size, 0);
+  assert.match(state.logs[1]!, /four live game snapshots and heartbeat/);
+});
+
+test("--live accepts the base match and requires the requested rematch on at least one side", async () => {
+  const empty = { state: "open", indices: [] };
+  for (const [matchId, hostRematches, guestRematches, registered] of [
+    [LIVE.inviteId, empty, empty, true],
+    [LIVE.matchId, METADATA.hostRematches, empty, true],
+    [LIVE.matchId, empty, METADATA.guestRematches, true],
+    [LIVE.matchId, empty, empty, false],
+    [
+      LIVE.inviteId + "2",
+      METADATA.hostRematches,
+      METADATA.guestRematches,
+      false,
+    ],
+  ] as const) {
+    const room = roomSnapshot(matchId);
+    const state = liveHarness((socket) => {
+      for (const value of [
+        frame("matches", { ...MATCH, matchId }),
+        WAGERS_FRAME,
+        { channel: "reaction", message: room },
+        frame("metadata", { ...METADATA, hostRematches, guestRematches }),
+      ])
+        socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+    }, room);
+    const result = smokeReactions({ ...LIVE, matchId }, state.dependencies);
+    if (registered) await result;
+    else
+      await assert.rejects(
+        result,
+        /Live game smoke received an invalid message/,
+      );
+    assert.deepEqual(state.sockets[2]!.sent, registered ? ["ping"] : []);
+    assert.equal(state.timers.size, 0);
+  }
+});
+
+test("--live requires initial appearances for every rematch participant and stored match", async () => {
+  const empty = { state: "open", indices: [] };
+  const base = { ...METADATA, hostRematches: empty, guestRematches: empty };
+  const hostOnly = { ...METADATA, guestRematches: empty };
+  const guestOnly = { ...METADATA, hostRematches: empty };
+  const hostProposed = { ...MATCH, guestMatch: null };
+  const guestProposed = { ...MATCH, hostMatch: null };
+  for (const [metadata, match, actors, valid] of [
+    [METADATA, MATCH, ["host"], false],
+    [METADATA, MATCH, ["guest"], false],
+    [METADATA, hostProposed, ["host"], false],
+    [METADATA, guestProposed, ["guest"], false],
+    [hostOnly, hostProposed, ["host"], true],
+    [guestOnly, guestProposed, ["guest"], true],
+    [hostOnly, MATCH, ["host"], false],
+    [guestOnly, MATCH, ["guest"], false],
+    [base, { ...MATCH, matchId: LIVE.inviteId }, ["host"], false],
+    [base, { ...MATCH, matchId: LIVE.inviteId }, ["guest"], false],
+    [base, { ...hostProposed, matchId: LIVE.inviteId }, ["host"], true],
+    [
+      base,
+      { ...MATCH, matchId: LIVE.inviteId, hostMatch: null, guestMatch: null },
+      [],
+      false,
+    ],
+  ] as const) {
+    const { matchId } = match;
+    const room = roomSnapshot(matchId);
+    const reaction = {
+      channel: "reaction",
+      message: roomSnapshot(matchId, actors),
+    };
+    const state = liveHarness((socket) => {
+      for (const value of [
+        frame("metadata", metadata),
+        frame("matches", match),
+        reaction,
+        WAGERS_FRAME,
+      ])
+        socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+    }, room);
+    const result = smokeReactions({ ...LIVE, matchId }, state.dependencies);
+    if (valid) await result;
+    else
+      await assert.rejects(
+        result,
+        /Live game smoke received an invalid message/,
+      );
+    assert.deepEqual(state.sockets[2]!.sent, valid ? ["ping"] : []);
+    assert.equal(state.timers.size, 0);
+  }
+});
+
+test("--live cannot replace a missing welcome appearance with a later event", async () => {
+  const state = liveHarness((socket) => {
+    for (const value of [
+      { channel: "reaction", message: roomSnapshot(LIVE.matchId, ["host"]) },
+      {
+        channel: "reaction",
+        message: {
+          schemaVersion: 2,
+          type: "presentation",
+          presentation: { ...ROOM.presentation.players.guest!, revision: 1 },
+        },
+      },
+      WAGERS_FRAME,
+      frame("matches", MATCH),
+      frame("metadata", METADATA),
+    ])
+      socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+  });
+  await assert.rejects(
+    smokeReactions(LIVE, state.dependencies),
+    /Live game smoke received an invalid message/,
+  );
+  assert.deepEqual(state.sockets[2]!.sent, []);
+});
+
+test("--live rejects unpaired or mismatched targets and malformed snapshots", async () => {
+  const metadata = frame("metadata", METADATA);
+  for (const values of [
+    [frame("metadata", { ...METADATA, guestId: null })],
+    [metadata, frame("matches", { ...MATCH, guestPlayerId: "other" })],
+    [frame("matches", { ...MATCH, matchId: LIVE.inviteId })],
+    [frame("wagers", { ...INVITE, inviteId: "other", wagers: {} })],
+    [{ channel: "reaction", message: SNAPSHOT }],
+    [REACTION_FRAME, frame("metadata", { ...METADATA, hostId: "other" })],
+    [metadata, { ...REACTION_FRAME, schemaVersion: 1 }],
+    [metadata, ROOM],
+    [metadata, REACTION_FRAME, REACTION_FRAME],
+    [metadata, frame("matches", MATCH), REACTION_FRAME, "pong"],
+  ]) {
+    const state = liveHarness((socket) => {
+      for (const value of values)
+        socket.emit(
+          "message",
+          Buffer.from(value === "pong" ? value : JSON.stringify(value)),
+          false,
+        );
+      socket.emit("close");
+    });
+    await assert.rejects(
+      smokeReactions(LIVE, state.dependencies),
+      /Live game smoke received an invalid message/,
+    );
+    assert.deepEqual(state.sockets[2]!.sent, []);
+    assert.equal(state.sockets[2]!.terminated, 1);
+    assert.equal(state.timers.size, 0);
+  }
+});
+
+test("--live fails explicitly when a staged Worker lacks the endpoint", async () => {
+  const state = liveHarness((socket) => {
+    socket.emit("unexpected-response", {}, { statusCode: 404, destroy() {} });
+  });
+  await assert.rejects(
+    smokeReactions(LIVE, state.dependencies),
+    /Live game smoke upgrade returned 404/,
+  );
+  assert.equal(state.requests.length, 3);
+  assert.equal(state.timers.size, 0);
 });

@@ -18,7 +18,7 @@ import { createMatchSyncSnapshotStore } from "./matchSyncSnapshotStore.ts";
 import type { SocketSessions } from "./socketSession.ts";
 import {
   readSocketAttachment,
-  socketAttachmentChannel,
+  isMatchAttachment,
   socketAttachmentInviteKey,
   socketAttachmentMatchKey,
   socketAttachmentMatches,
@@ -32,13 +32,17 @@ import {
   readSocketAdmission,
   validateCurrentSocketAdmission,
 } from "./socketAdmission.ts";
-import { acceptRoomSocket, sendSocketSnapshot } from "./socketUpgrade.ts";
+import {
+  channelPayload,
+  acceptRoomSocket,
+  sendSocketSnapshot,
+} from "./socketUpgrade.ts";
 import {
   admissionSocketTags,
   channelSocketTag,
   type SocketRole,
 } from "./socketTags.ts";
-import { GameSessionTransitionFailure } from "./gameSessionCodec.ts";
+import { isPendingTransition } from "./gameSessionIntentRecords.ts";
 import type {
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
@@ -48,17 +52,11 @@ export const MAX_CACHED_MATCH_SYNC_STATES = 64;
 const MAX_REFRESH_VERSIONS = 3;
 const MAX_SOURCE_ATTEMPTS = 3;
 
-function isPendingTransition(error: unknown): boolean {
-  return (
-    error instanceof GameSessionTransitionFailure &&
-    error.message === "game-session-transition-resource-pending"
-  );
-}
-
+type RefreshPurpose = "move" | "admission" | "read";
 type MatchReadState = {
   generation: number;
   pending?: Promise<MatchSyncReadResult>;
-  moveOnly: boolean;
+  purpose: RefreshPurpose;
   checkedAt: number;
   inviteGeneration: number;
   sourceEpoch: number;
@@ -105,7 +103,7 @@ export class MatchSyncRoom {
     for (const socket of this.ctx.getWebSockets(channelSocketTag("matches"))) {
       const attachment =
         this.dependencies.socketSessions.activeAttachment(socket);
-      if (socketAttachmentChannel(attachment) === "matches") {
+      if (isMatchAttachment(attachment)) {
         visit(socket, socketAttachmentMatchKey(attachment));
       }
     }
@@ -132,7 +130,7 @@ export class MatchSyncRoom {
     if (!state) {
       state = {
         generation: 0,
-        moveOnly: false,
+        purpose: "read",
         checkedAt: 0,
         inviteGeneration: -1,
         sourceEpoch: -1,
@@ -207,15 +205,17 @@ export class MatchSyncRoom {
     metadata: MatchSyncMetadata,
     message: string | null,
   ): void {
+    const payload = channelPayload("matches", message);
     this.dependencies.socketSessions.broadcast(
       this.ctx.getWebSockets(channelSocketTag("matches")),
       (socket, attachment) => {
         if (
-          socketAttachmentChannel(attachment) !== "matches" ||
+          !isMatchAttachment(attachment) ||
           !socketAttachmentMatches(attachment, matchId)
         )
           return null;
-        if (this.dependencies.canReceive(attachment, metadata)) return message;
+        if (this.dependencies.canReceive(attachment, metadata))
+          return payload(attachment);
         socket.close(1008, "Invite access changed");
         return null;
       },
@@ -238,6 +238,17 @@ export class MatchSyncRoom {
     }
     this.snapshots.setDeadline(matchId, atMs, preserveEarlier);
     await this.dependencies.scheduleAlarm(atMs);
+  }
+
+  private needsRepairSchedule(
+    matchId: string,
+    purpose: RefreshPurpose,
+  ): boolean {
+    // Only a normal refresh consumes a deadline. Overlapping admissions can restore a missing one.
+    return (
+      purpose === "read" ||
+      (this.admissions.has(matchId) && !this.snapshots.hasDeadline(matchId))
+    );
   }
 
   private async readSource(
@@ -304,12 +315,13 @@ export class MatchSyncRoom {
           } catch (error) {
             if (!current()) break;
             delete state.projection;
-            if (state.moveOnly) throw error;
+            if (state.purpose === "move") throw error;
             if (attempt < MAX_SOURCE_ATTEMPTS) continue;
             if (!isPendingTransition(error)) {
               this.close(matchId, 1011, "Match source unavailable");
               throw error;
             }
+            if (!this.needsRepairSchedule(matchId, state.purpose)) throw error;
             let failure = error;
             try {
               await this.scheduleMatch(
@@ -365,8 +377,7 @@ export class MatchSyncRoom {
           state.checkedAt = Date.now();
           state.inviteGeneration = inviteGeneration;
           state.sourceEpoch = sourceEpoch;
-          // A move-only push keeps the repair deadline armed at socket admission.
-          if (!state.moveOnly)
+          if (this.needsRepairSchedule(matchId, state.purpose))
             await this.scheduleMatch(
               matchId,
               state.checkedAt + MATCH_SYNC_REPAIR_MS,
@@ -377,7 +388,7 @@ export class MatchSyncRoom {
           if (!current()) continue;
           delete state.result;
           delete state.projection;
-          if (state.moveOnly) throw error;
+          if (state.purpose === "move") throw error;
           this.close(matchId, 1011, "Match source unavailable");
           throw error;
         }
@@ -391,37 +402,50 @@ export class MatchSyncRoom {
     }
   }
 
+  private freshResult(
+    state: MatchReadState | undefined,
+    metadataRevision?: number,
+  ) {
+    if (
+      !state?.result ||
+      state.pending ||
+      Date.now() - state.checkedAt >= MATCH_SYNC_REFRESH_MS ||
+      state.inviteGeneration !== this.dependencies.inviteGeneration() ||
+      (metadataRevision !== undefined &&
+        state.result.metadata.snapshot.revision !== metadataRevision) ||
+      state.sourceEpoch !== this.dependencies.sourceEpoch()
+    )
+      return null;
+    return state.result;
+  }
+
   read(
     inviteId: SocketInviteKey,
     matchId: SocketMatchKey,
     force = false,
+    purpose: "read" | "admission" = "read",
   ): Promise<MatchSyncReadResult> {
     this.dependencies.pinInvite(inviteId);
     if (untrimmedSocketMatchKey(matchId) || !isSafeRecordKey(matchId))
       throw new TypeError("invalid-match-sync-target");
     const state = this.state(matchId);
     if (state.pending) {
-      state.moveOnly = false;
+      if (state.purpose === "move" || purpose === "read")
+        state.purpose = purpose;
       return state.pending;
     }
-    if (
-      !force &&
-      state.result &&
-      state.inviteGeneration === this.dependencies.inviteGeneration() &&
-      state.sourceEpoch === this.dependencies.sourceEpoch() &&
-      Date.now() - state.checkedAt < MATCH_SYNC_REFRESH_MS
-    )
-      return Promise.resolve(state.result);
-    return this.startRefresh(inviteId, matchId, state, false);
+    const cached = force ? null : this.freshResult(state);
+    if (cached) return Promise.resolve(cached);
+    return this.startRefresh(inviteId, matchId, state, purpose);
   }
 
   private startRefresh(
     inviteId: string,
     matchId: string,
     state: MatchReadState,
-    moveOnly: boolean,
+    purpose: RefreshPurpose,
   ): Promise<MatchSyncReadResult> {
-    state.moveOnly = moveOnly;
+    state.purpose = purpose;
     const pending = Promise.resolve().then(() =>
       this.refresh(inviteId, matchId, state),
     );
@@ -455,7 +479,7 @@ export class MatchSyncRoom {
     const state = this.state(matchId);
     try {
       await (state.pending ??
-        this.startRefresh(inviteId, matchId, state, true));
+        this.startRefresh(inviteId, matchId, state, "move"));
     } catch (error) {
       if (!isPendingTransition(error))
         await this.scheduleMatch(matchId, Date.now(), true);
@@ -492,6 +516,38 @@ export class MatchSyncRoom {
     await Promise.all(
       Array.from({ length: Math.min(4, matchIds.length) }, refresh),
     );
+  }
+
+  beginGameAdmission(inviteId: string, matchId: string) {
+    const release = this.beginAdmission(matchId);
+    const beforeAdmission = this.states.get(matchId)?.result;
+    const current = (metadataRevision: number) =>
+      this.freshResult(this.states.get(matchId), metadataRevision);
+    const refresh = (
+      metadataRevision: number,
+    ): Promise<MatchSyncReadResult> => {
+      if (this.states.get(matchId)?.result !== beforeAdmission) {
+        const latest = current(metadataRevision);
+        if (latest) return Promise.resolve(latest);
+      }
+      return this.read(inviteId, matchId, true, "admission");
+    };
+    return { refresh, current, release };
+  }
+
+  private beginAdmission(matchId: string): () => void {
+    this.admissions.set(matchId, (this.admissions.get(matchId) ?? 0) + 1);
+    return () => {
+      const pending = (this.admissions.get(matchId) ?? 1) - 1;
+      if (pending > 0) this.admissions.set(matchId, pending);
+      else {
+        this.admissions.delete(matchId);
+        if (!this.hasSubscribers(matchId)) {
+          this.snapshots.clearDeadline(matchId);
+        }
+      }
+      this.pruneStates();
+    };
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -544,9 +600,11 @@ export class MatchSyncRoom {
         headers: { "Retry-After": "60" },
       });
     let acceptedSocket: WebSocket | null = null;
-    this.admissions.set(matchId, (this.admissions.get(matchId) ?? 0) + 1);
+    const release = this.beginAdmission(matchId);
+    const releaseSession =
+      this.dependencies.socketSessions.trackAdmission(session);
     try {
-      const initial = await this.read(inviteId, matchId);
+      const initial = await this.read(inviteId, matchId, false, "admission");
       if (initial.status !== "ok")
         return new Response("Match unavailable", {
           status: (initial.status === "missing"
@@ -564,7 +622,7 @@ export class MatchSyncRoom {
       );
       if (session.authenticated)
         await this.dependencies.scheduleAlarm(session.authExpiresAtMs);
-      const latest = await this.read(inviteId, matchId);
+      const latest = await this.read(inviteId, matchId, false, "admission");
       if (latest.status !== "ok")
         return new Response("Match unavailable", {
           status: (latest.status === "missing"
@@ -623,15 +681,8 @@ export class MatchSyncRoom {
         >,
       });
     } finally {
-      const pending = (this.admissions.get(matchId) ?? 1) - 1;
-      if (pending > 0) this.admissions.set(matchId, pending);
-      else {
-        this.admissions.delete(matchId);
-        if (!this.hasSubscribers(matchId)) {
-          this.snapshots.clearDeadline(matchId);
-        }
-      }
-      this.pruneStates();
+      releaseSession();
+      release();
     }
   }
 
@@ -648,7 +699,7 @@ export class MatchSyncRoom {
           const attachment =
             this.dependencies.socketSessions.activeAttachment(socket);
           if (
-            socketAttachmentChannel(attachment) === "matches" &&
+            isMatchAttachment(attachment) &&
             socketAttachmentMatches(attachment, matchId)
           ) {
             inviteId = socketAttachmentInviteKey(attachment);
@@ -698,7 +749,7 @@ export class MatchSyncRoom {
   closed(socket: WebSocket): void {
     const attachment = readSocketAttachment(socket);
     if (
-      socketAttachmentChannel(attachment) === "matches" &&
+      isMatchAttachment(attachment) &&
       !this.admissions.get(socketAttachmentMatchKey(attachment)) &&
       !this.hasSubscribers(socketAttachmentMatchKey(attachment))
     ) {

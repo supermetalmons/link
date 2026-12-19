@@ -345,7 +345,20 @@ export async function readDurableMatchPresentations(
   inviteId: string,
   matchId: string,
 ): Promise<MatchPresentationSnapshot> {
-  const session = env.PROFILE_GAMES_DB.withSession("first-primary");
+  const rows = await listDurableMatchPresentationRegistrations(
+    env.PROFILE_GAMES_DB,
+    inviteId,
+    matchId,
+  );
+  return readRegisteredSnapshot(env, inviteId, matchId, rows);
+}
+
+export async function listDurableMatchPresentationRegistrations(
+  db: D1Database,
+  inviteId: string,
+  matchId: string,
+): Promise<MatchPresentationRegistration[]> {
+  const session = db.withSession("first-primary");
   const [control, registrations] = await session.batch([
     session.prepare(READ_CONTROL_SQL),
     prepareRegistrationRead(session, inviteId, matchId),
@@ -357,8 +370,7 @@ export async function readDurableMatchPresentations(
     "durable"
   )
     throw new Error("match-presentation-authority-not-active");
-  const rows = parseRegistrations(registrations as D1Result<RegistrationRow>);
-  return readRegisteredSnapshot(env, inviteId, matchId, rows);
+  return parseRegistrations(registrations as D1Result<RegistrationRow>);
 }
 
 async function readRegisteredSnapshot(

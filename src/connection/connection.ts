@@ -214,6 +214,7 @@ import { ObserverRegistry } from "./observerRegistry";
 import { InviteReactionChannel } from "./inviteReactionChannel";
 import { InviteMetadataChannel } from "./inviteMetadataChannel";
 import { MatchSyncChannel } from "./matchSyncChannel";
+import { GameSocket } from "./gameSocket";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import { isCompletedMatchPair } from "./matchCompletion";
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
@@ -226,6 +227,7 @@ import {
   takeInitialGameBootstrap,
 } from "../services/initialGameBootstrap";
 import {
+  createGameSocketProtocols,
   createMatchSyncSocketProtocols,
   readMatchSyncViaApi,
 } from "../services/matchSyncApi";
@@ -338,6 +340,7 @@ class Connection {
   private inviteId: string | null = null;
   private matchId: string | null = null;
   private activeContext: MatchRuntimeContext | null = null;
+  private gameSocket: GameSocket | null = null;
   private nextContextId = 1;
   private connectAttemptId = 0;
 
@@ -480,6 +483,49 @@ class Connection {
     };
   }
 
+  private addSocketWakeListener(listener: () => void): () => void {
+    if (typeof window === "undefined") return () => {};
+    window.addEventListener("online", listener);
+    window.addEventListener("offline", listener);
+    window.addEventListener("pageshow", listener);
+    document.addEventListener("visibilitychange", listener);
+    return () => {
+      window.removeEventListener("online", listener);
+      window.removeEventListener("offline", listener);
+      window.removeEventListener("pageshow", listener);
+      document.removeEventListener("visibilitychange", listener);
+    };
+  }
+
+  private createGameSocket(context: MatchRuntimeContext): GameSocket | null {
+    const invite = this.latestInvite;
+    if (invite?.inviteId !== context.inviteId) return null;
+    return new GameSocket({
+      inviteId: context.inviteId,
+      matchId: context.matchId,
+      hostId: invite.hostId,
+      guestId: invite.guestId,
+      createSocket: (url, protocols) => new WebSocket(url, protocols),
+      getTokenRemainingMs: (token) => this.auth.getTokenRemainingMs(token),
+      getProtocols: async (forceRefresh) => {
+        const tokenProvider = this.getUserBoundAuthTokenProvider(
+          context.loginUid,
+        );
+        const token = await tokenProvider(forceRefresh);
+        tokenProvider.assertCurrentUser();
+        return createGameSocketProtocols(token);
+      },
+      isActive: () =>
+        this.isContextActive(context.contextId, context.sessionEpoch) &&
+        this.isCurrentAuthUser(context.loginUid),
+      isOnline: () => typeof navigator === "undefined" || navigator.onLine,
+      addWakeListener: this.addSocketWakeListener,
+      setTimer: (callback, delayMs) => setTimeout(callback, delayMs),
+      clearTimer: (timer) => clearTimeout(timer),
+      random: Math.random,
+    });
+  }
+
   private activateContext(
     nextContext: MatchRuntimeContext,
     reason: string,
@@ -497,6 +543,7 @@ class Connection {
       this.stopObservingAllMatches();
     }
     this.activeContext = nextContext;
+    this.gameSocket = this.createGameSocket(nextContext);
     this.inviteId = nextContext.inviteId;
     this.matchId = nextContext.matchId;
     this.wagerClient.bindContext(nextContext);
@@ -525,6 +572,7 @@ class Connection {
       });
     }
     this.activeContext = null;
+    this.gameSocket = null;
     this.inviteId = null;
     this.matchId = null;
     this.setSameProfilePlayerUid(null);
@@ -656,6 +704,7 @@ class Connection {
     return new WagerClient({
       auth: this.auth,
       getActiveContext: () => this.activeContext,
+      getWagerFeed: () => this.gameSocket?.feed("wagers"),
       getSessionEpoch: () => this.sessionEpoch,
       getSameProfilePlayerUid: () => this.sameProfilePlayerUid,
       getProfileId: () => storage.getProfileId(""),
@@ -722,19 +771,7 @@ class Connection {
       isVisible: () =>
         typeof document === "undefined" ||
         document.visibilityState !== "hidden",
-      addWakeListener: (listener) => {
-        if (typeof window === "undefined") return () => {};
-        window.addEventListener("online", listener);
-        window.addEventListener("offline", listener);
-        window.addEventListener("pageshow", listener);
-        document.addEventListener("visibilitychange", listener);
-        return () => {
-          window.removeEventListener("online", listener);
-          window.removeEventListener("offline", listener);
-          window.removeEventListener("pageshow", listener);
-          document.removeEventListener("visibilitychange", listener);
-        };
-      },
+      addWakeListener: this.addSocketWakeListener,
       addVisibilityListener: (listener) => {
         if (typeof document === "undefined") return () => {};
         document.addEventListener("visibilitychange", listener);
@@ -893,19 +930,7 @@ class Connection {
           isVisible: () =>
             typeof document === "undefined" ||
             document.visibilityState === "visible",
-          addWakeListener: (listener) => {
-            if (typeof window === "undefined") return () => {};
-            window.addEventListener("online", listener);
-            window.addEventListener("offline", listener);
-            window.addEventListener("pageshow", listener);
-            document.addEventListener("visibilitychange", listener);
-            return () => {
-              window.removeEventListener("online", listener);
-              window.removeEventListener("offline", listener);
-              window.removeEventListener("pageshow", listener);
-              document.removeEventListener("visibilitychange", listener);
-            };
-          },
+          addWakeListener: this.addSocketWakeListener,
           onUpdate,
           onError: (error) =>
             this.logContextEvent("event.updates.unavailable", {
@@ -3668,10 +3693,14 @@ class Connection {
     this.wagerClient.observeWagers(nextWatchContext);
     this.wagerClient.updateWagerStateForCurrentMatch();
     this.stopObservingAllMatches();
-    const hostId = this.latestInvite.hostId;
-    const guestId = this.latestInvite.guestId;
-    if (hostId) this.observeMatch(hostId, newMatchId, nextWatchContext);
-    if (guestId) this.observeMatch(guestId, newMatchId, nextWatchContext);
+    const { hostId, guestId } = this.latestInvite;
+    this.observeMatch(
+      hostId,
+      newMatchId,
+      nextWatchContext,
+      undefined,
+      guestId ? [guestId] : [],
+    );
     return true;
   }
 
@@ -3747,6 +3776,7 @@ class Connection {
       return;
     }
     if (guestJoined && next.guestId) {
+      this.gameSocket?.pair(next.guestId);
       this.inviteReactionSubscription?.channel.refresh();
       this.observeMatch(next.guestId, context.matchId, context);
     }
@@ -3786,6 +3816,7 @@ class Connection {
       this.isCurrentAuthUser(context.loginUid);
     let initialized = initialSnapshot !== undefined;
     const channel = new InviteMetadataChannel({
+      feed: this.gameSocket?.feed("metadata"),
       inviteId: context.inviteId,
       ...(initialSnapshot === undefined ? {} : { initialSnapshot }),
       createSocket: (url, protocols) => new WebSocket(url, protocols),
@@ -3809,19 +3840,7 @@ class Connection {
       isVisible: () =>
         typeof document === "undefined" ||
         document.visibilityState === "visible",
-      addWakeListener: (listener) => {
-        if (typeof window === "undefined") return () => undefined;
-        window.addEventListener("online", listener);
-        window.addEventListener("offline", listener);
-        window.addEventListener("pageshow", listener);
-        document.addEventListener("visibilitychange", listener);
-        return () => {
-          window.removeEventListener("online", listener);
-          window.removeEventListener("offline", listener);
-          window.removeEventListener("pageshow", listener);
-          document.removeEventListener("visibilitychange", listener);
-        };
-      },
+      addWakeListener: this.addSocketWakeListener,
       onSnapshot: (snapshot, viewer) => {
         if (
           !isActive() ||
@@ -3913,6 +3932,7 @@ class Connection {
         console.error("Error updating match appearance:", error),
     });
     const channel = new InviteReactionChannel({
+      feed: this.gameSocket?.feed("reaction"),
       inviteId: context.inviteId,
       matchId: context.matchId,
       createSocket: (url, protocols) => new WebSocket(url, protocols),
@@ -3995,7 +4015,7 @@ class Connection {
       stop,
     };
     incrementLifecycleCounter("connectionObservers");
-    void presentation.refresh();
+    if (!channel.usingSharedSocket) void presentation.refresh();
   }
 
   private cleanupInviteMetadataObserver() {
@@ -4101,6 +4121,7 @@ class Connection {
       const players = new Set(playerIds);
       const key = `match-sync:${matchId}`;
       const channel = new MatchSyncChannel({
+        feed: this.gameSocket?.feed("matches"),
         inviteId: context.inviteId,
         matchId,
         requiredPlayerIds: () => players,
@@ -4127,19 +4148,7 @@ class Connection {
         isVisible: () =>
           typeof document === "undefined" ||
           document.visibilityState === "visible",
-        addWakeListener: (listener) => {
-          if (typeof window === "undefined") return () => undefined;
-          window.addEventListener("online", listener);
-          window.addEventListener("offline", listener);
-          window.addEventListener("pageshow", listener);
-          document.addEventListener("visibilitychange", listener);
-          return () => {
-            window.removeEventListener("online", listener);
-            window.removeEventListener("offline", listener);
-            window.removeEventListener("pageshow", listener);
-            document.removeEventListener("visibilitychange", listener);
-          };
-        },
+        addWakeListener: this.addSocketWakeListener,
         onSnapshot: (snapshot) => {
           if (subscription?.contextId !== context.contextId) return;
           subscription.snapshot = snapshot;

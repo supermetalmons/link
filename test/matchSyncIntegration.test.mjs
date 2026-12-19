@@ -13,8 +13,12 @@ import {
   normalizeHistoricalMatchRecord,
 } from "@mons/shared/game-sessions";
 import { getLatestApprovedRematchIndex } from "@mons/shared/rematches";
+import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import { ObserverRegistry } from "../src/connection/observerRegistry.ts";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
+
+registerTypeScriptTestHooks();
+const { GameSocket } = await import("../src/connection/gameSocket.ts");
 
 const source = ts.createSourceFile(
   "connection.ts",
@@ -40,6 +44,7 @@ const methods = [
   "cleanupObserverContext",
   "clearAllObserverContexts",
   "buildRuntimeContext",
+  "createGameSocket",
   "activateContext",
   "clearActiveContext",
   "detachFromMatchSession",
@@ -66,7 +71,7 @@ const { outputText } = ts.transpileModule(
  * @typedef {ConstructorParameters<typeof import("../src/connection/matchSyncChannel.ts").MatchSyncChannel>[0]} ChannelDependencies
  * @typedef {{dependencies: ChannelDependencies; signal: AbortSignal; stops: number; refreshes: number; stop(): void; refresh(): void; emit(value: Snapshot): void}} ChannelProbe
  * @typedef {{pending: string[]; confirmationVersion: number}} JournalProbe
- * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; applyMatchSyncSnapshot: SourceConnection["applyMatchSyncSnapshot"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; cleanupObserverContext: SourceConnection["cleanupObserverContext"]; clearAllObserverContexts: SourceConnection["clearAllObserverContexts"]; buildRuntimeContext: SourceConnection["buildRuntimeContext"]; activateContext: SourceConnection["activateContext"]; clearActiveContext: SourceConnection["clearActiveContext"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; detachMatchSession: SourceConnection["detachMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; beginConnectAttempt: SourceConnection["beginConnectAttempt"]; bumpSessionEpoch: SourceConnection["bumpSessionEpoch"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; authUnsubscribers: SourceConnection["authUnsubscribers"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; matchPresentations: SourceConnection["matchPresentations"]; wagerClient: SourceConnection["wagerClient"]; observerRegistry: SourceConnection["observerRegistry"]; auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {hostId: string; guestId: string | null}) | null; moveDeliveries: Map<string, JournalProbe>; matchSyncSubscription: {contextId: number; channel: ChannelProbe; players: Set<string>; snapshot: Snapshot | null; stop(): void} | null; eventClient: {reset(options?: {preserveSnapshots?: boolean}): void}}} FixtureConnection
+ * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; applyMatchSyncSnapshot: SourceConnection["applyMatchSyncSnapshot"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; cleanupObserverContext: SourceConnection["cleanupObserverContext"]; clearAllObserverContexts: SourceConnection["clearAllObserverContexts"]; buildRuntimeContext: SourceConnection["buildRuntimeContext"]; activateContext: SourceConnection["activateContext"]; clearActiveContext: SourceConnection["clearActiveContext"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; detachMatchSession: SourceConnection["detachMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; beginConnectAttempt: SourceConnection["beginConnectAttempt"]; bumpSessionEpoch: SourceConnection["bumpSessionEpoch"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; authUnsubscribers: SourceConnection["authUnsubscribers"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; matchPresentations: SourceConnection["matchPresentations"]; wagerClient: SourceConnection["wagerClient"]; observerRegistry: SourceConnection["observerRegistry"]; auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {inviteId:string; hostId: string; guestId: string | null}) | null; moveDeliveries: Map<string, JournalProbe>; matchSyncSubscription: {contextId: number; channel: ChannelProbe; players: Set<string>; snapshot: Snapshot | null; stop(): void} | null; eventClient: {reset(options?: {preserveSnapshots?: boolean}): void}}} FixtureConnection
  */
 /** @param {Match["color"]} color @param {Partial<Match>} [changes] @returns {Match} */
 const match = (color, changes = {}) =>
@@ -144,6 +149,7 @@ function harness({
     getLatestApprovedRematchIndex,
     moveDeliveryStorageKey,
     MatchSyncChannel: Channel,
+    GameSocket,
     isHistoricalMatchPair,
     normalizeHistoricalMatchRecord,
     didReceiveMatchUpdates: (
@@ -218,6 +224,7 @@ function harness({
       inviteId: "invite",
       matchId: "invite",
       latestInvite: {
+        inviteId: "invite",
         hostId: "host",
         guestId: paired ? "guest" : null,
         hostRematches: { state: "open", indices: [1] },
@@ -531,6 +538,7 @@ test("spectator rematch navigation replaces the channel and ignores all old matc
   assert.equal(required(previous).signal.aborted, true);
   assert.equal(h.channels.length, 2);
   assert.equal(required(h.channels[1]).dependencies.matchId, "invite1");
+  assert.equal(typeof required(h.channels[1]).dependencies.feed, "function");
   assert.deepEqual(
     [...required(h.channels[1]).dependencies.requiredPlayerIds()],
     ["host", "guest"],

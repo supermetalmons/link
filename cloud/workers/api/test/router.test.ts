@@ -31,6 +31,7 @@ const ctx: ExecutionContext = {
 
 const contextRoutes: { path: string; override?: keyof Overrides }[] = [
   { path: "/invites/invite-1/bootstrap", override: "gameBootstrap" },
+  { path: "/invites/invite-1/matches/invite-1/live", override: "gameSocket" },
   { path: "/invites/invite-1/matches/match-1/snapshot", override: "matchSync" },
   { path: "/invites/invite-1/wagers", override: "wagers" },
   { path: "/invites/invite-1/metadata", override: "metadata" },

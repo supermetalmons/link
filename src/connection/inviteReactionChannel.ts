@@ -19,15 +19,16 @@ export {
   SOCKET_HEARTBEAT_TIMEOUT_MS as REACTION_HEARTBEAT_TIMEOUT_MS,
 } from "./socketChannel";
 
-type InviteReactionChannelDependencies = SocketChannelDependencies & {
-  inviteId: string;
-  matchId: string;
-  canConnect: () => boolean;
-  onInitialSnapshot: (reactions: Record<string, InviteReaction>) => void;
-  onReaction: (reaction: InviteReaction, senderUid: string) => void;
-  onPresentationSnapshot?: (snapshot: MatchPresentationSnapshot) => void;
-  onPresentation?: (presentation: MatchPresentation) => void;
-};
+type InviteReactionChannelDependencies =
+  SocketChannelDependencies<InviteRoomMessage> & {
+    inviteId: string;
+    matchId: string;
+    canConnect: () => boolean;
+    onInitialSnapshot: (reactions: Record<string, InviteReaction>) => void;
+    onReaction: (reaction: InviteReaction, senderUid: string) => void;
+    onPresentationSnapshot?: (snapshot: MatchPresentationSnapshot) => void;
+    onPresentation?: (presentation: MatchPresentation) => void;
+  };
 
 export class InviteReactionChannel extends SocketChannel<InviteRoomMessage> {
   constructor(dependencies: InviteReactionChannelDependencies) {

@@ -30,6 +30,11 @@ declare const parseInviteMatchIndex: (
   inviteId: unknown,
   matchId: unknown,
 ) => number | null;
+export declare function registeredInviteMatchIndex(
+  inviteId: string,
+  matchId: string,
+  rematches: Readonly<RematchInviteData>,
+): number | null;
 declare const getHintMatchIndex: (
   inviteId: unknown,
   latestMatchIdHint: unknown,

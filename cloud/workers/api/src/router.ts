@@ -88,6 +88,11 @@ import {
   isGameBootstrapPath,
   type GameBootstrapRouteDependencies,
 } from "./gameBootstrapRoute.ts";
+import {
+  handleGameSocketRoute,
+  isGameSocketPath,
+  type GameSocketRouteDependencies,
+} from "./gameSocketRoute.ts";
 import { handleMatchSnapshotRoute } from "./matchSnapshotRoute.ts";
 import {
   handleHistoricalMatchRoute,
@@ -111,6 +116,7 @@ type RequestDependencies = Partial<WorkerDependencies> & {
   matchSync?: MatchSyncRouteDependencies;
   eventUpdates?: EventUpdatesRouteDependencies;
   gameBootstrap?: GameBootstrapRouteDependencies;
+  gameSocket?: GameSocketRouteDependencies;
   xCallback?: XCallbackDependencyOverrides;
 };
 
@@ -172,6 +178,12 @@ const routes: readonly HttpRoute[] = [
     needsContext: true,
     run: ({ request, env, ctx, overrides }) =>
       handleGameBootstrapRoute(request, env, ctx, overrides.gameBootstrap),
+  },
+  {
+    matches: isGameSocketPath,
+    needsContext: true,
+    run: ({ request, env, ctx, overrides }) =>
+      handleGameSocketRoute(request, env, ctx, overrides.gameSocket),
   },
   {
     matches: isMatchSyncPath,

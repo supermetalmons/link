@@ -38,6 +38,7 @@ import {
   readApplicationAdmissionHeader,
   readApplicationRpcAdmission,
 } from "./applicationRoomRpc.ts";
+import { acceptGameSocket } from "./gameSocketRoom.ts";
 import { canReceiveInvite, InviteChannelsRoom } from "./inviteChannelsRoom.ts";
 import type { InviteMetadataReadResult } from "./inviteMetadata.ts";
 import { ensureInviteRoomSchema } from "./inviteRoomSchema.ts";
@@ -55,6 +56,7 @@ import {
 } from "./matchEffectsDispatcher.ts";
 import {
   listMatchPresentationRegistrations,
+  listDurableMatchPresentationRegistrations,
   type MatchPresentationRegistration,
   type MatchPresentationSeedRegistration,
   type RegisteredMatchPresentationSnapshot,
@@ -237,8 +239,10 @@ export class InviteReactions extends DurableObject<Env> {
     this.reactions = new ReactionChannel(ctx, {
       presentations: this.presentations,
       pinnedInviteId: () => this.inviteChannels.pinnedInviteId(),
-      readRegistrations: (inviteId, matchId) =>
-        listMatchPresentationRegistrations(
+      readRegistrations: (inviteId, matchId, requireDurable) =>
+        (requireDurable
+          ? listDurableMatchPresentationRegistrations
+          : listMatchPresentationRegistrations)(
           env.PROFILE_GAMES_DB,
           inviteId,
           matchId,
@@ -289,6 +293,15 @@ export class InviteReactions extends DurableObject<Env> {
           return new Response("WebSocket upgrade required", { status: 426 });
         }
         const pathname = new URL(request.url).pathname;
+        if (pathname === "/game/socket")
+          return acceptGameSocket(
+            request,
+            this.ctx,
+            this.inviteChannels,
+            this.matchSync,
+            this.reactions,
+            (role, ip) => this.matchRoomFull(role, ip),
+          );
         if (pathname === "/matches/socket")
           return this.matchSync.fetch(request);
         if (pathname === "/metadata/socket")
@@ -410,7 +423,12 @@ export class InviteReactions extends DurableObject<Env> {
       async () => {
         return this.mutateCanonicalMatch(
           { kind: "create", request: input },
-          () => matchCreateWireResult(this.matchState.createRecords(input)),
+          () => {
+            const result = this.matchState.createRecords(input);
+            // D1 commits after this write. Fence cached and in-flight reads before yielding.
+            if (result.changedMatchIds.length) this.inviteChannels.invalidate();
+            return matchCreateWireResult(result);
+          },
           (result) => result.changedMatchIds,
         );
       },
@@ -653,11 +671,11 @@ export class InviteReactions extends DurableObject<Env> {
   private roomCapacityFull(role: string): boolean {
     const total = this.ctx.getWebSockets().length;
     if (total >= MAX_INVITE_ROOM_SOCKETS) return true;
-    if (role !== "spectator") return false;
-    const participants = PARTICIPANT_SOCKET_TAGS.reduce(
-      (count, tag) => count + this.ctx.getWebSockets(tag).length,
-      0,
-    );
+    if (role !== "spectator" || total < MAX_INVITE_ROOM_SPECTATOR_SOCKETS)
+      return false;
+    const participants = new Set(
+      PARTICIPANT_SOCKET_TAGS.flatMap((tag) => this.ctx.getWebSockets(tag)),
+    ).size;
     return total - participants >= MAX_INVITE_ROOM_SPECTATOR_SOCKETS;
   }
 

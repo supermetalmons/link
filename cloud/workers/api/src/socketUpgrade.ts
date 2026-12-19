@@ -1,3 +1,4 @@
+import type { GameSocketMessage } from "@mons/shared/game-socket";
 import type {
   ApiSocketMessage,
   ApiSocketEndpoint,
@@ -54,4 +55,17 @@ export function sendSocketSnapshot(
     webSocket: pair[0],
     headers: protocol ? { "Sec-WebSocket-Protocol": protocol } : {},
   });
+}
+
+export function channelPayload(
+  channel: GameSocketMessage["channel"],
+  serialized: string | null,
+) {
+  let framed: string | undefined;
+  return (attachment: RoomSocketAttachment): string | null => {
+    if (serialized === null || attachment.channel === channel)
+      return serialized;
+    if (attachment.channel !== "game") return null;
+    return (framed ??= `{"channel":"${channel}","message":${serialized}}`);
+  };
 }

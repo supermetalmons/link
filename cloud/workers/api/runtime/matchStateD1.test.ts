@@ -1,7 +1,7 @@
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 import type { D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   buildMatchStateRouteStatements,
   readArchivedMatchStates,
@@ -12,6 +12,22 @@ import {
 
 const runtime = env as Env & { TEST_D1_MIGRATIONS: D1Migration[] };
 const db = env.PROFILE_GAMES_DB;
+
+beforeAll(async () => {
+  const gameplay = runtime.TEST_D1_MIGRATIONS.find((migration) =>
+    migration.name.startsWith("0031_"),
+  );
+  if (!gameplay) throw new Error("gameplay-test-migration-missing");
+  await db.batch(
+    gameplay.queries
+      .filter((sql) =>
+        /CREATE TABLE game_session_transition(s|_resources)_canonical/.test(
+          sql,
+        ),
+      )
+      .map((sql) => db.prepare(sql)),
+  );
+});
 
 beforeEach(async () => {
   const tables = await db

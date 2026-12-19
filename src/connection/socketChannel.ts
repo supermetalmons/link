@@ -22,9 +22,23 @@ type ChannelSocket = Pick<
   | "onerror"
   | "send"
   | "close"
->;
+> &
+  Partial<Pick<WebSocket, "protocol">>;
 
-export type SocketChannelDependencies = {
+type ReconnectReason = "failure" | "renewal";
+
+export type SocketFeedListener<TMessage> = {
+  onAttach: () => void;
+  onMessage: (message: TMessage, isCurrent: () => boolean) => void;
+  onReconnect: (reason: ReconnectReason | "fallback") => void;
+};
+
+export type SocketFeed<TMessage> = (
+  listener: SocketFeedListener<TMessage>,
+) => (() => void) | null;
+
+export type SocketChannelDependencies<TMessage = never> = {
+  feed?: SocketFeed<TMessage> | undefined;
   createSocket: (url: string, protocols?: string[]) => ChannelSocket;
   getProtocols?: (forceRefresh: boolean) => Promise<string[]>;
   getTokenRemainingMs?: (token: string) => number;
@@ -38,15 +52,21 @@ export type SocketChannelDependencies = {
   now?: () => number;
 };
 
-type SocketChannelOptions<TMessage> = SocketChannelDependencies & {
+type SocketChannelOptions<TMessage> = SocketChannelDependencies<TMessage> & {
   socketUrl: string;
   socketProtocol: string;
   maxMessageBytes: number;
   canConnect?: () => boolean;
   channelError: () => unknown;
-  parseMessage: (value: unknown, first: boolean) => TMessage | null;
+  parseMessage: (
+    value: unknown,
+    first: boolean,
+    bytes: number,
+  ) => TMessage | null;
+  handshakeComplete?: () => boolean;
+  onDisconnect?: () => void;
   onMessage: (message: TMessage, isCurrent: () => boolean) => void;
-  onReconnect?: (reason: "failure" | "renewal") => void;
+  onReconnect?: (reason: ReconnectReason) => void;
 };
 
 export class SocketChannel<TMessage> {
@@ -55,6 +75,9 @@ export class SocketChannel<TMessage> {
   private readonly removeWakeListener: () => void;
   private readonly removeApplicationListener: () => void;
   private socket: ChannelSocket | null = null;
+  private detachFeed: (() => void) | null = null;
+  private transport: "individual" | "handoff" | "shared" = "individual";
+  private feedCurrent: (() => boolean) | null = null;
   private handshake: { deadline: number } | null = null;
   private reconnectTimer: Timer | null = null;
   private heartbeatTimer: Timer | null = null;
@@ -77,7 +100,39 @@ export class SocketChannel<TMessage> {
       this.stop();
       return;
     }
-    this.scheduleReconnect(0);
+    this.detachFeed =
+      options.feed?.({
+        onAttach: () => {
+          if (this.connectionAttempts > 0) {
+            this.transport = "handoff";
+          } else {
+            this.transport = "shared";
+            this.clearTimer("reconnectTimer");
+          }
+        },
+        onMessage: (message, isCurrent) => {
+          if (!this.isActive()) return;
+          if (this.transport === "handoff") {
+            this.transport = "shared";
+            this.suspendSocket();
+          }
+          this.feedCurrent = isCurrent;
+          options.onMessage(message, () => this.isActive() && isCurrent());
+        },
+        onReconnect: (reason) => {
+          if (!this.isActive()) return;
+          this.feedCurrent = null;
+          if (reason === "fallback") {
+            this.detachFeed = null;
+            this.transport = "individual";
+            this.refreshSocket();
+            if (this.healthy) return;
+          }
+          if (reason !== "renewal") options.onError(options.channelError());
+          options.onReconnect?.(reason === "fallback" ? "failure" : reason);
+        },
+      }) ?? null;
+    if (!this.usingSharedSocket) this.scheduleReconnect(0);
     started = true;
   }
 
@@ -85,24 +140,44 @@ export class SocketChannel<TMessage> {
     return this.controller.signal;
   }
 
+  get usingSharedSocket(): boolean {
+    return this.transport !== "individual";
+  }
+
   protected get healthy(): boolean {
-    return this.socket !== null && this.handshake === null;
+    return (
+      this.feedCurrent?.() ?? (this.socket !== null && this.handshake === null)
+    );
   }
 
   stop(): void {
     if (this.signal.aborted) return;
     this.controller.abort();
+    this.detachFeed?.();
+    this.detachFeed = null;
+    this.transport = "individual";
+    this.feedCurrent = null;
     this.suspendSocket();
     this.removeWakeListener();
     this.removeApplicationListener();
   }
 
   refresh(): void {
-    if (!this.isActive()) return;
+    if (!this.isActive() || this.transport === "shared") return;
+    this.refreshSocket();
+  }
+
+  private refreshSocket(): void {
+    if (!this.canConnect()) {
+      this.suspendSocket();
+      return;
+    }
     if (
       this.socket &&
       (this.socket.readyState >= 2 ||
-        (this.authRefreshAt !== null && this.now() >= this.authRefreshAt))
+        (this.transport === "individual" &&
+          this.authRefreshAt !== null &&
+          this.now() >= this.authRefreshAt))
     )
       this.disconnect();
     if (!this.socket && !this.handshake) this.scheduleReconnect(0);
@@ -126,7 +201,11 @@ export class SocketChannel<TMessage> {
   }
 
   private canConnect(): boolean {
-    return this.options.isOnline() && (this.options.canConnect?.() ?? true);
+    return (
+      this.transport !== "shared" &&
+      this.options.isOnline() &&
+      (this.options.canConnect?.() ?? true)
+    );
   }
 
   private isCurrent(socket: ChannelSocket): boolean {
@@ -149,6 +228,7 @@ export class SocketChannel<TMessage> {
     this.authRefreshAt = null;
     const socket = this.socket;
     this.socket = null;
+    this.options.onDisconnect?.();
     if (!socket) return;
     socket.onopen = null;
     socket.onmessage = null;
@@ -233,6 +313,9 @@ export class SocketChannel<TMessage> {
     this.authRefreshAt = this.now() + delay;
     this.authTimer = this.options.setTimer(() => {
       if (!this.isCurrent(socket)) return;
+      this.authTimer = null;
+      // Keep the authenticated socket during handoff. Fallback checks the original renewal deadline.
+      if (this.transport === "handoff") return;
       this.disconnect();
       this.scheduleReconnect(0);
       this.options.onReconnect?.("renewal");
@@ -258,7 +341,12 @@ export class SocketChannel<TMessage> {
 
   private receive(socket: ChannelSocket, data: unknown): void {
     if (!this.isCurrent(socket)) return;
-    if (this.handshake && this.now() >= this.handshake.deadline) {
+    if (
+      this.handshake &&
+      (this.now() >= this.handshake.deadline ||
+        (socket.protocol !== undefined &&
+          socket.protocol !== this.options.socketProtocol))
+    ) {
       this.fail(socket);
       return;
     }
@@ -270,21 +358,26 @@ export class SocketChannel<TMessage> {
     try {
       if (
         typeof data !== "string" ||
-        data.length > this.options.maxMessageBytes ||
-        new TextEncoder().encode(data).byteLength > this.options.maxMessageBytes
+        data.length > this.options.maxMessageBytes
       ) {
+        this.fail(socket);
+        return;
+      }
+      const bytes = new TextEncoder().encode(data).byteLength;
+      if (bytes > this.options.maxMessageBytes) {
         this.fail(socket);
         return;
       }
       const message = this.options.parseMessage(
         JSON.parse(data),
         !!this.handshake,
+        bytes,
       );
       if (message === null) {
         this.fail(socket);
         return;
       }
-      if (this.handshake) {
+      if (this.handshake && (this.options.handshakeComplete?.() ?? true)) {
         this.handshake = null;
         this.failures = 0;
         this.clearTimer("responseTimer");

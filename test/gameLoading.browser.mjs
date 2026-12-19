@@ -86,7 +86,7 @@ const benchmark = process.env.MONS_LOADING_BENCHMARK === "1";
 const deferred = () => Promise.withResolvers();
 
 /** @template Value @param {Promise<Value>} promise @returns {Promise<Value>} */
-async function withinDeadline(promise) {
+async function withinDeadline(promise, timeoutMs = 30_000) {
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
   try {
@@ -96,7 +96,7 @@ async function withinDeadline(promise) {
         new Promise((_, reject) => {
           timer = setTimeout(
             () => reject(new Error("loading-fixture-timeout")),
-            30_000,
+            timeoutMs,
           );
         })
       ),
@@ -142,8 +142,8 @@ async function createLoadingServer() {
  * @typedef {import("@mons/shared/match-sync").MatchSyncSnapshot} MatchSnapshot
  * @typedef {import("@mons/shared/invite-wagers").InviteWagersSnapshot} WagersSnapshot
  * @typedef {{path: string, query: string, method: string, at: number}} LoadingRequest
- * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<[void, void]>, publishMetadata(update: Partial<Metadata>): void, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
- * @typedef {{beforeNavigate?: (page: import("playwright").Page) => Promise<void>, inviteId?: string, startFromHome?: boolean, inlineAutomatchBootstrap?: boolean, holdMatchSnapshots?: boolean, apiDelayMs?: number, holdAssets?: boolean, holdBootstrap?: boolean, holdExtras?: boolean, spectator?: boolean, paired?: boolean, pendingRematch?: boolean, healthyCoreSockets?: boolean, sessionMode?: "fresh" | "restored", sessionBootstrapResult?: unknown, holdSessionBootstrap?: boolean, initialSessionUid?: string, initialSessionStatus?: number, initialSessionGame?: unknown, initialMetadata?: Partial<Metadata>, initialMatch?: Partial<MatchSnapshot>, historicalPairs?: import("@mons/shared/game-sessions").HistoricalMatchPair[], initialWagers?: WagersSnapshot["wagers"] | null}} LoadingOptions
+ * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<void[]>, liveRequested: Promise<void>, legacyClosed: Promise<void[]>, publishMetadata(update: Partial<Metadata>): void, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
+ * @typedef {{beforeNavigate?: (page: import("playwright").Page) => Promise<void>, inviteId?: string, startFromHome?: boolean, inlineAutomatchBootstrap?: boolean, holdMatchSnapshots?: boolean, apiDelayMs?: number, holdAssets?: boolean, holdBootstrap?: boolean, holdExtras?: boolean, spectator?: boolean, paired?: boolean, pendingRematch?: boolean, healthyCoreSockets?: boolean, stallLive?: boolean, sessionMode?: "fresh" | "restored", sessionBootstrapResult?: unknown, holdSessionBootstrap?: boolean, initialSessionUid?: string, initialSessionStatus?: number, initialSessionGame?: unknown, initialMetadata?: Partial<Metadata>, initialMatch?: Partial<MatchSnapshot>, historicalPairs?: import("@mons/shared/game-sessions").HistoricalMatchPair[], initialWagers?: WagersSnapshot["wagers"] | null}} LoadingOptions
  */
 /** @param {(context: LoadingFixtureContext) => Promise<void>} run @param {LoadingOptions} [options] */
 async function fixture(
@@ -162,6 +162,7 @@ async function fixture(
     paired = true,
     pendingRematch = false,
     healthyCoreSockets = false,
+    stallLive = false,
     sessionMode = "fresh",
     sessionBootstrapResult = "success",
     holdSessionBootstrap = false,
@@ -210,11 +211,31 @@ async function fixture(
   const assetsGate = deferred();
   const bootstrapGate = deferred();
   const matchSnapshotGate = deferred();
-  const metadataSocketReady = deferred();
-  const matchSocketReady = deferred();
-  const wagersSocketReady = deferred();
-  /** @type {Map<string, import("playwright").WebSocketRoute>} */
-  const coreSockets = new Map();
+  const liveRequested = deferred();
+  const guestMatchReady = deferred();
+  if (currentMatch.guestPlayerId) guestMatchReady.resolve();
+  const channels = {
+    metadata: {
+      path: "/metadata/socket",
+      snapshot: currentMetadata,
+      ready: deferred(),
+      retired: deferred(),
+    },
+    matches: {
+      path: `/matches/${currentMatch.matchId}/socket`,
+      snapshot: currentMatch,
+      ready: deferred(),
+      retired: deferred(),
+    },
+    wagers: {
+      path: "/wagers/socket",
+      snapshot: currentWagers,
+      ready: deferred(),
+      retired: deferred(),
+    },
+  };
+  /** @type {Map<string, () => void>} */
+  const publishers = new Map();
   const sessionBootstrapGate = holdSessionBootstrap
     ? deferred()
     : bootstrapGate;
@@ -247,35 +268,59 @@ async function fixture(
     const context = await browser.newContext({
       viewport: { width: 1280, height: 1000 },
     });
-    await context.routeWebSocket(/wss:\/\/api\.mons\.link\/.*/, (socket) => {
-      sockets.push(socket.url());
-      if (!healthyCoreSockets) return;
-      const pathname = new URL(socket.url()).pathname;
-      const snapshot = pathname.endsWith("/metadata/socket")
-        ? currentMetadata
-        : pathname.endsWith(`/matches/${currentMatch.matchId}/socket`)
-          ? currentMatch
-          : pathname.endsWith("/wagers/socket") && initialWagers !== null
-            ? currentWagers
-            : null;
-      if (snapshot)
-        socket.send(
-          JSON.stringify({ schemaVersion: 1, type: "snapshot", snapshot }),
-        );
-      if (pathname.endsWith("/metadata/socket")) {
-        coreSockets.set("metadata", socket);
-        metadataSocketReady.resolve();
-      } else if (pathname.endsWith(`/matches/${currentMatch.matchId}/socket`)) {
-        coreSockets.set("match", socket);
-        matchSocketReady.resolve();
-      } else if (pathname.endsWith("/wagers/socket")) {
-        coreSockets.set("wagers", socket);
-        wagersSocketReady.resolve();
-      }
-      socket.onMessage((message) => {
-        if (message === "ping") socket.send("pong");
-      });
-    });
+    await context.routeWebSocket(
+      /wss:\/\/api\.mons\.link\/.*/,
+      async (socket) => {
+        sockets.push(socket.url());
+        if (!healthyCoreSockets) return;
+        const pathname = new URL(socket.url()).pathname;
+        const live = pathname.endsWith(`/matches/${currentMatch.matchId}/live`);
+        if (live) {
+          liveRequested.resolve();
+          if (stallLive) return;
+          await guestMatchReady.promise;
+          if (closed) return;
+        }
+        for (const [
+          channel,
+          { path, snapshot, ready, retired },
+        ] of Object.entries(channels)) {
+          if (!live && !pathname.endsWith(path)) continue;
+          if (!live) socket.onClose(() => retired.resolve());
+          const publish = () => {
+            const message = { schemaVersion: 1, type: "snapshot", snapshot };
+            socket.send(JSON.stringify(live ? { channel, message } : message));
+          };
+          publishers.set(channel, publish);
+          if (live || channel !== "wagers" || initialWagers !== null) publish();
+          ready.resolve();
+        }
+        if (live) {
+          const { matchId } = currentMatch;
+          const actors = currentMatch.guestMatch ? [hostId, guestId] : [hostId];
+          const players = Object.fromEntries(
+            actors.map((actorUid) => [
+              actorUid,
+              { matchId, actorUid, emojiId: 1, aura: "none", revision: 0 },
+            ]),
+          );
+          socket.send(
+            JSON.stringify({
+              channel: "reaction",
+              message: {
+                schemaVersion: 2,
+                type: "snapshot",
+                reactions: {},
+                presentation: { matchId, players },
+              },
+            }),
+          );
+        }
+        socket.onMessage((message) => {
+          if (message === "ping") socket.send("pong");
+        });
+      },
+    );
     await context.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -559,40 +604,26 @@ async function fixture(
       },
       requests,
       sockets,
-      coreSocketsReady: Promise.all([
-        metadataSocketReady.promise,
-        matchSocketReady.promise,
-      ]),
+      coreSocketsReady: Promise.all(
+        Object.values(channels).map(({ ready }) => ready.promise),
+      ),
+      liveRequested: liveRequested.promise,
+      legacyClosed: Promise.all(
+        Object.values(channels).map(({ retired }) => retired.promise),
+      ),
       publishMetadata(update) {
         Object.assign(currentMetadata, update);
-        present(coreSockets.get("metadata")).send(
-          JSON.stringify({
-            schemaVersion: 1,
-            type: "snapshot",
-            snapshot: currentMetadata,
-          }),
-        );
+        present(publishers.get("metadata"))();
       },
       publishMatch(update) {
         Object.assign(currentMatch, update);
-        present(coreSockets.get("match")).send(
-          JSON.stringify({
-            schemaVersion: 1,
-            type: "snapshot",
-            snapshot: currentMatch,
-          }),
-        );
+        present(publishers.get("matches"))();
+        if (currentMatch.guestPlayerId) guestMatchReady.resolve();
       },
       async publishWagers(update) {
-        await withinDeadline(wagersSocketReady.promise);
+        await withinDeadline(channels.wagers.ready.promise);
         Object.assign(currentWagers, update);
-        present(coreSockets.get("wagers")).send(
-          JSON.stringify({
-            schemaVersion: 1,
-            type: "snapshot",
-            snapshot: currentWagers,
-          }),
-        );
+        present(publishers.get("wagers"))();
       },
       resources,
       assetsGate,
@@ -614,6 +645,7 @@ async function fixture(
     assert.deepEqual(pageErrors, []);
   } finally {
     closed = true;
+    guestMatchReady.resolve();
     assetsGate.resolve();
     bootstrapGate.resolve();
     matchSnapshotGate.resolve();
@@ -1065,6 +1097,8 @@ test(
       async ({
         page,
         requests,
+        sockets,
+        coreSocketsReady,
         resources,
         assetsGate,
         selectedAssetsRequested,
@@ -1084,12 +1118,18 @@ test(
         assert.equal(await page.locator("#monsboard").count(), 0);
         assetsGate.resolve();
         await assertBoardAcceptsInput(page);
+        await withinDeadline(coreSocketsReady);
         assertBundledBootstrap(requests);
+        assert.deepEqual(sockets, [
+          `wss://api.mons.link/invites/${inviteId}/matches/${inviteId}/live`,
+        ]);
         assert.equal(
           requests.some(
             ({ path }) =>
               path === "/matches/snapshot" ||
               path.endsWith("/metadata") ||
+              path.endsWith("/presentation") ||
+              path.endsWith("/wagers") ||
               path.endsWith("/snapshot"),
           ),
           false,
@@ -1606,9 +1646,15 @@ test(
   },
 );
 
-for (const metadataFirst of [false, true]) {
+for (const { metadataFirst, stallLive } of [
+  { metadataFirst: false, stallLive: false },
+  { metadataFirst: true, stallLive: false },
+  { metadataFirst: true, stallLive: true },
+]) {
   test(
-    `a waiting automatch host uses its existing match socket when ${metadataFirst ? "metadata" : "the pair"} arrives first`,
+    stallLive
+      ? "a waiting automatch host receives the guest match while the shared socket stalls"
+      : `a waiting automatch host switches to one shared socket when ${metadataFirst ? "metadata" : "the pair"} arrives first`,
     { skip: benchmark, timeout: 60_000 },
     async () => {
       await fixture(
@@ -1617,6 +1663,8 @@ for (const metadataFirst of [false, true]) {
           requests,
           sockets,
           coreSocketsReady,
+          liveRequested,
+          legacyClosed,
           publishMetadata,
           publishMatch,
         }) => {
@@ -1644,7 +1692,7 @@ for (const metadataFirst of [false, true]) {
             publishMatch({
               revision: 2,
               guestPlayerId: guestId,
-              guestMatch: record("black"),
+              guestMatch: record(stallLive ? "black" : "white"),
             });
           if (metadataFirst) sendMetadata();
           else sendMatch();
@@ -1664,15 +1712,50 @@ for (const metadataFirst of [false, true]) {
             ),
             0,
           );
-          if (metadataFirst) sendMatch();
-          else sendMetadata();
-          await assertBoardAcceptsInput(page);
-          assert.equal(
-            sockets.filter((url) =>
-              url.endsWith("/matches/auto_loading/socket"),
-            ).length,
-            1,
+          if (metadataFirst) {
+            await withinDeadline(liveRequested);
+            sendMatch();
+          } else {
+            sendMetadata();
+            await withinDeadline(liveRequested);
+          }
+          await page.waitForFunction(
+            () =>
+              performance.getEntriesByName("main-game:interaction-ready")
+                .length > 0,
+            undefined,
+            { timeout: 3_000 },
           );
+          if (!stallLive) {
+            await withinDeadline(legacyClosed, 3_000);
+            const drainer = '#itemsLayer [data-asset-type="drainer"][x="500"]';
+            await page.locator(`${drainer}[y="0"]`).waitFor({ timeout: 3_000 });
+            const game = new Game({ variant: "Classic" });
+            const moves = [3, 4, 5, 6, 7].map(
+              (column) => `l10,${column};l9,${column}`,
+            );
+            for (const move of moves)
+              assert.equal(game.playFen(move).kind, "complete");
+            assert.equal(game.activeColor, "black");
+            publishMatch({
+              revision: 3,
+              guestMatch: {
+                ...record("white"),
+                fen: game.toFen(),
+                flatMovesString: moves.join("-"),
+              },
+            });
+            await page
+              .locator(`${drainer}[y="100"]`)
+              .waitFor({ timeout: 3_000 });
+          }
+          await assertBoardAcceptsInput(page);
+          assert.deepEqual(sockets.map((url) => new URL(url).pathname).sort(), [
+            "/invites/auto_loading/matches/auto_loading/live",
+            "/invites/auto_loading/matches/auto_loading/socket",
+            "/invites/auto_loading/metadata/socket",
+            "/invites/auto_loading/wagers/socket",
+          ]);
           assert.equal(
             requests.some(({ path }) => path.endsWith("/bootstrap")),
             false,
@@ -1686,7 +1769,10 @@ for (const metadataFirst of [false, true]) {
         {
           inviteId: "auto_loading",
           paired: false,
+          initialMetadata: { hostColor: stallLive ? "white" : "black" },
+          initialMatch: { hostMatch: record(stallLive ? "white" : "black") },
           healthyCoreSockets: true,
+          stallLive,
           holdMatchSnapshots: true,
         },
       );

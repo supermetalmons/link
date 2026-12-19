@@ -15,15 +15,16 @@ import {
   type SnapshotChannelContext,
 } from "./snapshotChannel";
 
-type InviteMetadataChannelDependencies = SnapshotChannelContext & {
-  inviteId: string;
-  initialSnapshot?: InviteMetadataSnapshot;
-  readMetadata: (signal: AbortSignal) => Promise<ReadInviteMetadataResponse>;
-  onSnapshot: (
-    snapshot: InviteMetadataSnapshot,
-    viewer?: ReadInviteMetadataResponse["viewer"],
-  ) => void;
-};
+type InviteMetadataChannelDependencies =
+  SnapshotChannelContext<InviteMetadataSnapshot> & {
+    inviteId: string;
+    initialSnapshot?: InviteMetadataSnapshot;
+    readMetadata: (signal: AbortSignal) => Promise<ReadInviteMetadataResponse>;
+    onSnapshot: (
+      snapshot: InviteMetadataSnapshot,
+      viewer?: ReadInviteMetadataResponse["viewer"],
+    ) => void;
+  };
 
 export class InviteMetadataChannel extends SnapshotChannel<
   InviteMetadataSnapshot,

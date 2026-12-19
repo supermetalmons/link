@@ -26,7 +26,16 @@ function validateSnapshot(
 }
 
 export function createMatchSyncSnapshotStore(sql: Pick<SqlStorage, "exec">) {
+  const hasDeadline = (matchId: string): boolean =>
+    sql
+      .exec(
+        "SELECT 1 FROM match_sync_snapshots_canonical WHERE match_id = ? AND next_at_ms IS NOT NULL",
+        matchId,
+      )
+      .toArray().length > 0;
+
   return {
+    hasDeadline,
     read(matchId: string): StoredMatch | undefined {
       const row = sql
         .exec<StoredMatch & { schema_version: number }>(
@@ -65,14 +74,7 @@ export function createMatchSyncSnapshotStore(sql: Pick<SqlStorage, "exec">) {
     },
     clearDeadline(matchId: SocketMatchKey): void {
       const key = socketMatchKeyBinding(matchId);
-      if (key === null) return;
-      const [scheduled] = sql
-        .exec(
-          "SELECT 1 FROM match_sync_snapshots_canonical WHERE match_id = ? AND next_at_ms IS NOT NULL",
-          key,
-        )
-        .toArray();
-      if (!scheduled) return;
+      if (key === null || !hasDeadline(key)) return;
       sql.exec(
         "UPDATE match_sync_snapshots_canonical SET next_at_ms = NULL WHERE match_id = ?",
         key,

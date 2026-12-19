@@ -31,7 +31,10 @@ import { createGameplayRepository } from "../src/gameplayRepository.ts";
 import { handleGameplayRoute } from "../src/gameplayRoute.ts";
 import { readHistoricalMatch } from "../src/historicalMatchRoute.ts";
 import { handleMatchSnapshotRoute } from "../src/matchSnapshotRoute.ts";
-import { readMatchStateRoutes } from "../src/matchStateD1.ts";
+import {
+  buildDurableMatchRouteStatements,
+  readMatchStateRoutes,
+} from "../src/matchStateD1.ts";
 
 import { resolveMatchTimerGame } from "../src/matchTimer.ts";
 import {
@@ -87,7 +90,12 @@ function runtime() {
   const network = vi
     .spyOn(globalThis, "fetch")
     .mockRejectedValue(new Error("unexpected-outbound-fetch"));
-  const post = async (uid: string, path: string, body: unknown) => {
+  const post = async (
+    uid: string,
+    path: string,
+    body: unknown,
+    expectedStatus: 200 | 503 = 200,
+  ) => {
     const background: Promise<unknown>[] = [];
     const response = await handleGameplayRoute(
       new Request(`https://api.mons.link${path}`, {
@@ -110,8 +118,8 @@ function runtime() {
     );
     await Promise.all(background);
     const value = await response.json<Record<string, unknown>>();
-    expect(response.status, JSON.stringify(value)).toBe(200);
-    expect(value.ok).toBe(true);
+    expect(response.status, JSON.stringify(value)).toBe(expectedStatus);
+    expect(value.ok).toBe(expectedStatus === 200);
     return value;
   };
   return { workerEnv, post, network, credentialReads };
@@ -361,6 +369,77 @@ describe("gameplay with canonical Durable Object storage", () => {
     expect(credentialReads).toEqual([]);
     expect(network).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "publishes the guest's rematch snapshot only after recovery (early route from older worker=%s)",
+    async (earlyRoute) => {
+      const { workerEnv, post } = runtime();
+      const { inviteId, host, guest } = await series(post);
+      const { matchId } = await post(
+        host,
+        "/rematches/propose",
+        mutation(inviteId),
+      );
+      if (typeof matchId !== "string") throw new Error("missing-rematch");
+      const request = { ...mutation(inviteId), matchId, emojiId: 2 };
+      const hostSnapshot = await snapshot(workerEnv, host, matchId);
+      expect(hostSnapshot).not.toBeNull();
+      expect(await snapshot(workerEnv, guest, matchId)).toBeNull();
+      await db.exec(
+        "CREATE TRIGGER test_rematch_commit_failure BEFORE INSERT ON login_match_discovery_canonical BEGIN SELECT RAISE(ABORT, 'test-finalize-unavailable'); END;",
+      );
+      try {
+        await post(guest, "/matches/ensure", request, 503);
+        expect(
+          await db
+            .prepare(
+              "SELECT status FROM game_session_transitions_canonical WHERE invite_id = ? AND status = 'pending'",
+            )
+            .bind(inviteId)
+            .first("status"),
+        ).toBe("pending");
+        expect(
+          unwrapMatchStateWireFixture(
+            await getMatchStateRpc(
+              workerEnv,
+              inviteId,
+            ).readCanonicalMatchRecord({
+              inviteId,
+              matchId,
+              playerId: guest,
+              epoch: 2,
+            }),
+          ),
+        ).toMatchObject({ emojiId: 2 });
+        expect(await snapshot(workerEnv, guest, matchId)).toBeNull();
+        expect(
+          await readMatchStateRoutes(db, [{ playerId: guest, matchId }]),
+        ).toEqual([null]);
+        if (earlyRoute) {
+          await db.batch(
+            buildDurableMatchRouteStatements(
+              db,
+              inviteId,
+              [{ playerId: guest, matchId }],
+              2,
+            ),
+          );
+          expect(await snapshot(workerEnv, guest, matchId)).toBeNull();
+        }
+        expect(await snapshot(workerEnv, host, matchId)).toEqual(hostSnapshot);
+      } finally {
+        await db.exec("DROP TRIGGER test_rematch_commit_failure");
+      }
+      expect(
+        await createGameplayRepository(workerEnv).automatchPersistence.sweep(),
+      ).toEqual({ recovered: 1, failed: 0 });
+      expect(await snapshot(workerEnv, guest, matchId)).toMatchObject({
+        emojiId: 2,
+        status: "active",
+      });
+      expect(await snapshot(workerEnv, host, matchId)).toEqual(hostSnapshot);
+    },
+  );
 
   it("runs manual create, join, move, surrender and rematch through default HTTP repositories", async () => {
     const { workerEnv, post, network, credentialReads } = runtime();

@@ -31,6 +31,7 @@ import {
 
 registerTypeScriptTestHooks();
 
+const { GameSocket } = await import("../src/connection/gameSocket.ts");
 const { batchGameControlsUpdates } =
   await import("../src/game/gameControlsStore.ts");
 const { GameBootstrapApiError } =
@@ -229,6 +230,7 @@ const names = [
   "cleanupObserverContext",
   "clearAllObserverContexts",
   "buildRuntimeContext",
+  "createGameSocket",
   "activateContext",
   "clearActiveContext",
   "bumpSessionEpoch",
@@ -525,6 +527,7 @@ function harness({
       getPlayerEmojiAura: () => "none",
     },
     InviteMetadataChannel,
+    GameSocket,
     InviteWagersChannel,
     /** @type {typeof import("../src/services/inviteWagersApi.ts").createInviteWagersSocketProtocols} */
     createInviteWagersSocketProtocols: (token) => [

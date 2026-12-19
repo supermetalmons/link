@@ -49,9 +49,19 @@ export type GameSessionIntentWrite = {
 };
 
 export class GameSessionTransitionFailure extends Error {
-  constructor(code: string) {
-    super(`game-session-transition-${code}`);
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`game-session-transition-${reason}`);
+    this.reason = reason;
   }
+}
+
+export function isPendingTransition(error: unknown): boolean {
+  return (
+    error instanceof GameSessionTransitionFailure &&
+    error.reason === "resource-pending"
+  );
 }
 
 function fail(code: string): never {

@@ -1,24 +1,29 @@
+import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { isSessionId } from "@mons/shared/session-auth";
 import { isCanonicalLoginUid, isSafeRecordKey } from "./recordKeys.ts";
 import type { SocketSession } from "./socketSession.ts";
 import { isParticipantSocketTag, type SocketRole } from "./socketTags.ts";
 
 export type InviteChannel = "metadata" | "wagers";
-export type InviteSocketAttachment = {
+type InviteAttachment = {
+  schemaVersion: 1;
+  inviteId: string;
+  role: SocketRole;
+  actorUid: string | null;
+} & SocketSession;
+export type InviteSocketAttachment = InviteAttachment & {
   channel: InviteChannel;
-  schemaVersion: 1;
-  inviteId: string;
-  role: SocketRole;
-  actorUid: string | null;
-} & SocketSession;
-export type MatchSocketAttachment = {
+};
+export type MatchSocketAttachment = InviteAttachment & {
   channel: "matches";
-  schemaVersion: 1;
-  inviteId: string;
   matchId: string;
-  role: SocketRole;
-  actorUid: string | null;
-} & SocketSession;
+};
+export type GameSocketAttachment = InviteAttachment & {
+  channel: "game";
+  matchId: string;
+  hostId: string;
+  guestId: string;
+};
 type ReactionSocketAttachment = {
   channel: "reaction";
   schemaVersion: 2;
@@ -33,6 +38,7 @@ type EventSocketAttachment = {
 export type RoomSocketAttachment =
   | InviteSocketAttachment
   | MatchSocketAttachment
+  | GameSocketAttachment
   | ReactionSocketAttachment
   | EventSocketAttachment;
 export type SocketAttachment = RoomSocketAttachment | null;
@@ -73,7 +79,11 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
             "role",
             "actorUid",
             ...sessionKeys,
-            ...(row.channel === "matches" ? ["matchId"] : []),
+            ...(row.channel === "game"
+              ? ["matchId", "hostId", "guestId"]
+              : row.channel === "matches"
+                ? ["matchId"]
+                : []),
           ];
   if (
     Object.keys(row).length !== keys.length ||
@@ -104,7 +114,8 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
         }
       : null;
   if (
-    (row.channel !== "matches" &&
+    (row.channel !== "game" &&
+      row.channel !== "matches" &&
       row.channel !== "metadata" &&
       row.channel !== "wagers") ||
     row.schemaVersion !== 1 ||
@@ -116,6 +127,31 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
   )
     return null;
   const actorUid = typeof row.actorUid === "string" ? row.actorUid : null;
+  if (row.channel === "game") {
+    if (
+      row.inviteId !== row.inviteId.trim() ||
+      !isSafeRecordKey(row.matchId) ||
+      row.matchId !== row.matchId.trim() ||
+      parseInviteMatchIndex(row.inviteId, row.matchId) === null ||
+      !isCanonicalLoginUid(row.hostId) ||
+      !isCanonicalLoginUid(row.guestId) ||
+      row.hostId === row.guestId ||
+      (row.role === "host" && actorUid !== row.hostId) ||
+      (row.role === "guest" && actorUid !== row.guestId)
+    )
+      return null;
+    return {
+      channel: row.channel,
+      schemaVersion: 1,
+      inviteId: row.inviteId,
+      matchId: row.matchId,
+      hostId: row.hostId,
+      guestId: row.guestId,
+      role: row.role,
+      actorUid,
+      ...session,
+    };
+  }
   if (row.channel === "matches")
     return isSafeRecordKey(row.matchId)
       ? {
@@ -155,6 +191,9 @@ export function socketAttachmentChannel(
   value: SocketAttachment,
 ): RoomSocketAttachment["channel"] | null {
   return value?.channel ?? null;
+}
+export function isMatchAttachment(value: SocketAttachment): boolean {
+  return value?.channel === "matches" || value?.channel === "game";
 }
 export function socketAttachmentSchemaVersion(
   value: SocketAttachment,
@@ -226,6 +265,13 @@ export function socketCanReceiveInvite(
   source: InviteSocketAccessSource,
 ): boolean {
   if (attachment === null || !("role" in attachment)) return false;
+  if (
+    "channel" in attachment &&
+    attachment.channel === "game" &&
+    (source.snapshot.hostId !== attachment.hostId ||
+      source.snapshot.guestId !== attachment.guestId)
+  )
+    return false;
   if (attachment.role === "host")
     return (
       attachment.authenticated && attachment.actorUid === source.snapshot.hostId

@@ -1,4 +1,5 @@
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
+import { GAME_SOCKET_PROTOCOL } from "@mons/shared/game-socket";
 import type { ApiSocketUrl, ApiResponse } from "@mons/shared/api-contracts";
 import { normalizeRecordKey } from "@mons/shared/ids";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
@@ -58,12 +59,27 @@ export function getMatchSyncSocketUrl(
   return `${MATCH_SYNC_API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/socket`;
 }
 
+export function getGameSocketUrl(
+  inviteId: string,
+  matchId: string,
+): ApiSocketUrl<"GET /invites/:inviteId/matches/:matchId/live"> {
+  return `${MATCH_SYNC_API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/live`;
+}
+
 export function createMatchSyncSocketProtocols(token: string): string[] {
+  return socketProtocols(MATCH_SYNC_SOCKET_PROTOCOL, token);
+}
+
+export function createGameSocketProtocols(token: string): string[] {
+  return socketProtocols(GAME_SOCKET_PROTOCOL, token);
+}
+
+function socketProtocols(protocol: string, token: string): string[] {
   if (!isReactionSocketToken(token)) {
     throw new MatchSyncApiError("invalid-match-sync-socket-token");
   }
   return [
-    MATCH_SYNC_SOCKET_PROTOCOL,
+    protocol,
     `${REACTION_AUTH_PROTOCOL_PREFIX}${token}`,
     APPLICATION_DATA_SOCKET_PROTOCOL,
   ];

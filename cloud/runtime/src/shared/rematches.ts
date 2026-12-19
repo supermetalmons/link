@@ -103,6 +103,19 @@ const parseInviteMatchIndex = (
   return parseCanonicalRematchIndex(suffix);
 };
 
+export function registeredInviteMatchIndex(
+  inviteId: string,
+  matchId: string,
+  rematches: Readonly<RematchInviteData>,
+): number | null {
+  const index = parseInviteMatchIndex(inviteId, matchId);
+  if (index === null || index === 0) return index;
+  return parseRematchIndices(rematches.hostRematches).includes(index) ||
+    parseRematchIndices(rematches.guestRematches).includes(index)
+    ? index
+    : null;
+}
+
 const getHintMatchIndex = (
   inviteId: unknown,
   latestMatchIdHint: unknown,

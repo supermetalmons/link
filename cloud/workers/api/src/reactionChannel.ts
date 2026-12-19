@@ -24,6 +24,7 @@ import {
 import {
   selectRegisteredPresentations,
   type MatchPresentationRegistration,
+  type RegisteredMatchPresentationSnapshot,
 } from "./matchPresentationRegistry.ts";
 import type { MatchPresentationStore } from "./matchPresentationStore.ts";
 import { isCanonicalLoginUid, isSafeRecordKey } from "./recordKeys.ts";
@@ -36,7 +37,11 @@ import {
   socketSessionCurrent,
   type SocketSessions,
 } from "./socketSession.ts";
-import { acceptRoomSocket, sendSocketSnapshot } from "./socketUpgrade.ts";
+import {
+  channelPayload,
+  acceptRoomSocket,
+  sendSocketSnapshot,
+} from "./socketUpgrade.ts";
 import {
   admissionSocketTags,
   roleSocketTag,
@@ -52,10 +57,11 @@ type ReactionChannelDependencies = {
   readRegistrations: (
     inviteId: string,
     matchId: string,
+    requireDurable: boolean,
   ) => Promise<MatchPresentationRegistration[]>;
   scheduleAlarm: (atMs: number) => Promise<void>;
   capacityFull: (role: SocketRole) => boolean;
-  socketSessions: Pick<SocketSessions, "send" | "broadcast">;
+  socketSessions: Pick<SocketSessions, "send" | "broadcast" | "trackAdmission">;
   limits: SocketCapacityLimits;
 };
 
@@ -65,7 +71,10 @@ type StoredReaction = {
 };
 
 function isReactionAttachment(attachment: SocketAttachment): boolean {
-  return socketAttachmentChannel(attachment) === "reaction";
+  return (
+    socketAttachmentChannel(attachment) === "reaction" ||
+    attachment?.channel === "game"
+  );
 }
 
 export type InviteReactionPublishResult =
@@ -163,47 +172,57 @@ export class ReactionChannel {
           "text"
         >,
       });
-    if (session.authenticated)
-      await this.dependencies.scheduleAlarm(session.authExpiresAtMs);
-    const inviteId = this.dependencies.pinnedInviteId();
-    const actors = canonicalActors;
-    const before =
-      this.dependencies.presentations.readPresentations(matchId).players;
-    const read = async () =>
-      (await this.dependencies.readRegistrations(inviteId, matchId)).filter(
-        (row) => actors.includes(row.actorUid),
+    const releaseSession =
+      this.dependencies.socketSessions.trackAdmission(session);
+    try {
+      if (session.authenticated)
+        await this.dependencies.scheduleAlarm(session.authExpiresAtMs);
+      const inviteId = this.dependencies.pinnedInviteId();
+      const prepared = await this.prepareSnapshot(
+        inviteId,
+        matchId,
+        canonicalActors,
+        false,
       );
-    let canonicalRegistrations = await read();
-    if (!canonicalRegistrations.length)
-      throw new Error("match-presentation-unavailable");
-    const registeredActors = new Set(
-      canonicalRegistrations.map((row) => row.actorUid),
-    );
-    const missedUpdates = Object.values(
-      this.dependencies.presentations.readPresentations(matchId).players,
-    )
-      .filter(
-        (value) =>
-          actors.includes(value.actorUid) &&
-          !registeredActors.has(value.actorUid) &&
-          value.revision > (before[value.actorUid]?.revision ?? 0),
-      )
-      .map((value) => value.actorUid);
-    if (missedUpdates.length) {
-      canonicalRegistrations = await read();
-      const refreshedActors = new Set(
-        canonicalRegistrations.map((row) => row.actorUid),
+      if (!socketSessionCurrent(session))
+        return new Response("Session expired", {
+          status: 401 satisfies ApiTransportStatus<
+            "GET /invites/:inviteId/reactions/socket",
+            "text"
+          >,
+        });
+      if (this.roomFull(role, ip)) {
+        return new Response("Reaction room is full", {
+          status: 429 satisfies ApiTransportStatus<
+            "GET /invites/:inviteId/reactions/socket",
+            "text"
+          >,
+          headers: { "Retry-After": "60" },
+        });
+      }
+      const initial = prepared.snapshot();
+      const pair = acceptRoomSocket(
+        this.ctx,
+        {
+          channel: "reaction",
+          schemaVersion: REACTION_PROTOCOL_VERSION,
+          matchId,
+          ...session,
+        },
+        admissionSocketTags("reaction", role, ip),
       );
-      if (missedUpdates.some((actorUid) => !refreshedActors.has(actorUid)))
-        throw new Error("match-presentation-unavailable");
+      return sendSocketSnapshot(
+        this.dependencies.socketSessions,
+        pair,
+        initial,
+        REACTION_SOCKET_PROTOCOL,
+      );
+    } finally {
+      releaseSession();
     }
-    if (!socketSessionCurrent(session))
-      return new Response("Session expired", {
-        status: 401 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/reactions/socket",
-          "text"
-        >,
-      });
+  }
+
+  roomFull(role: SocketRole, ip: string): boolean {
     const allSockets = this.ctx.getWebSockets();
     const reactionSockets = allSockets.filter((socket) =>
       isReactionAttachment(readSocketAttachment(socket)),
@@ -215,7 +234,7 @@ export class ReactionChannel {
     const ipCount = this.ctx.getWebSockets(
       spectatorIpSocketTag("reaction", ip),
     ).length;
-    if (
+    return (
       this.dependencies.capacityFull(role) ||
       socketCapacityFull(
         role,
@@ -227,15 +246,64 @@ export class ReactionChannel {
         },
         this.dependencies.limits,
       )
-    ) {
-      return new Response("Reaction room is full", {
-        status: 429 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/reactions/socket",
-          "text"
-        >,
-        headers: { "Retry-After": "60" },
-      });
+    );
+  }
+
+  async prepareSnapshot(
+    inviteId: string,
+    matchId: string,
+    actors: string[],
+    requireDurable: boolean,
+  ) {
+    const before =
+      this.dependencies.presentations.readPresentations(matchId).players;
+    const read = async () =>
+      (
+        await this.dependencies.readRegistrations(
+          inviteId,
+          matchId,
+          requireDurable,
+        )
+      ).filter((row) => actors.includes(row.actorUid));
+    let canonicalRegistrations = await read();
+    if (!canonicalRegistrations.length)
+      throw new Error("match-presentation-unavailable");
+    const missing = (actor: string) =>
+      !canonicalRegistrations.some((row) => row.actorUid === actor);
+    const missedUpdates = (players: Record<string, MatchPresentation>) =>
+      actors.filter(
+        (actor) =>
+          missing(actor) &&
+          (players[actor]?.revision ?? 0) > (before[actor]?.revision ?? 0),
+      );
+    if (!requireDurable || actors.some(missing)) {
+      const updated = missedUpdates(
+        this.dependencies.presentations.readPresentations(matchId).players,
+      );
+      if (updated.length) {
+        canonicalRegistrations = await read();
+        if (updated.some(missing))
+          throw new Error("match-presentation-unavailable");
+      }
     }
+    const snapshot = () => {
+      const current =
+        this.dependencies.presentations.registeredPresentationSnapshot(matchId);
+      if (missedUpdates(current.players).length)
+        throw new Error("match-presentation-unavailable");
+      return this.snapshot(matchId, canonicalRegistrations, current);
+    };
+    return {
+      actorUids: canonicalRegistrations.map((row) => row.actorUid),
+      snapshot,
+    };
+  }
+
+  private snapshot(
+    matchId: string,
+    canonicalRegistrations: MatchPresentationRegistration[],
+    current: RegisteredMatchPresentationSnapshot,
+  ): StoredReactionSnapshot {
     const reactions = Object.fromEntries<StoredReactionDocument>(
       this.ctx.storage.sql
         .exec<StoredReaction>(
@@ -247,32 +315,16 @@ export class ReactionChannel {
           decodeStoredReaction(row.reaction_json),
         ]),
     );
-    const snapshot: StoredReactionSnapshot = {
+    return {
       schemaVersion: REACTION_PROTOCOL_VERSION,
       type: "snapshot",
       reactions,
       presentation: selectRegisteredPresentations(
         matchId,
         canonicalRegistrations,
-        this.dependencies.presentations.registeredPresentationSnapshot(matchId),
+        current,
       ),
     };
-    const pair = acceptRoomSocket(
-      this.ctx,
-      {
-        channel: "reaction",
-        schemaVersion: REACTION_PROTOCOL_VERSION,
-        matchId,
-        ...session,
-      },
-      admissionSocketTags("reaction", role, ip),
-    );
-    return sendSocketSnapshot(
-      this.dependencies.socketSessions,
-      pair,
-      snapshot,
-      REACTION_SOCKET_PROTOCOL,
-    );
   }
 
   publish(
@@ -321,9 +373,10 @@ export class ReactionChannel {
       reaction: normalized,
     };
     const message = JSON.stringify(event);
+    const payload = channelPayload("reaction", message);
     this.dependencies.socketSessions.broadcast(
       this.ctx.getWebSockets(),
-      () => message,
+      (_socket, attachment) => payload(attachment),
       isReactionAttachment,
     );
     return "published";
@@ -338,12 +391,14 @@ export class ReactionChannel {
       type: "presentation",
       presentation,
     } satisfies InviteRoomPresentationEvent);
+    const payload = channelPayload("reaction", message);
     this.dependencies.socketSessions.broadcast(
       this.ctx.getWebSockets(),
-      () => message,
+      (_socket, attachment) => payload(attachment),
       (attachment) =>
         isReactionAttachment(attachment) &&
-        socketAttachmentSchemaVersion(attachment) === 2 &&
+        (attachment?.channel === "game" ||
+          socketAttachmentSchemaVersion(attachment) === 2) &&
         socketAttachmentMatches(attachment, matchId),
     );
   }

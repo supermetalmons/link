@@ -14,6 +14,7 @@
     "./game-bootstrap": "./game-bootstrap.js",
     "./game-variants": "./game-variants.js",
     "./game-sessions": "./game-sessions.js",
+    "./game-socket": "./game-socket.js",
     "./ids": "./ids.js",
     "./invite-records": "./invite-records.js",
     "./invite-metadata": "./invite-metadata.js",

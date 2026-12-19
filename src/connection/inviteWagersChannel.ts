@@ -19,18 +19,22 @@ import {
 
 export type InviteWagersDelivery = SnapshotDelivery;
 
-type InviteWagersChannelDependencies = SnapshotChannelContext &
-  Pick<
-    SnapshotChannelDependencies<InviteWagersSnapshot, ReadInviteWagersResponse>,
-    "captureGeneration" | "needsHttpRefresh"
-  > & {
-    inviteId: string;
-    readWagers: (signal: AbortSignal) => Promise<ReadInviteWagersResponse>;
-    onSnapshot: (
-      snapshot: InviteWagersSnapshot,
-      delivery: InviteWagersDelivery,
-    ) => void;
-  };
+type InviteWagersChannelDependencies =
+  SnapshotChannelContext<InviteWagersSnapshot> &
+    Pick<
+      SnapshotChannelDependencies<
+        InviteWagersSnapshot,
+        ReadInviteWagersResponse
+      >,
+      "captureGeneration" | "needsHttpRefresh"
+    > & {
+      inviteId: string;
+      readWagers: (signal: AbortSignal) => Promise<ReadInviteWagersResponse>;
+      onSnapshot: (
+        snapshot: InviteWagersSnapshot,
+        delivery: InviteWagersDelivery,
+      ) => void;
+    };
 
 export class InviteWagersChannel extends SnapshotChannel<
   InviteWagersSnapshot,

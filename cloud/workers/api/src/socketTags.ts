@@ -72,6 +72,18 @@ export function admissionSocketTags(
   ];
 }
 
+export function gameSocketTags(role: SocketRole, ip: string): string[] {
+  return [
+    ...admissionSocketTags("metadata", role, ip),
+    ...admissionSocketTags("matches", role, ip),
+    ...admissionSocketTags("wagers", role, ip),
+    // Reaction spectators are counted by exclusion. Keep the IP tag within the ten-tag limit.
+    role === "spectator"
+      ? spectatorIpSocketTag("reaction", ip)
+      : roleSocketTag("reaction", role),
+  ];
+}
+
 export function isParticipantSocketTag(tag: string): boolean {
   return PARTICIPANT_TAG.test(tag);
 }

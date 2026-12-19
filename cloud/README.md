@@ -152,6 +152,16 @@ Match inspection reads its import identity from D1 and writes an immutable prote
 
 ## Live delivery and appearance
 
+Paired games use one `mons-game-v1` WebSocket at `/invites/:inviteId/matches/:matchId/live`. The room sends one initial snapshot per channel (`metadata`, `matches`, `wagers`, `reaction`) and wraps each subsequent message in `{ channel, message }`. All four share one heartbeat and session. Each keeps its own payload rules and delivery limits. Matches and appearances follow the selected match. Reactions span the invite.
+
+Overlapping connections to the same match can share a refresh while wager reads continue independently. Before accepting a socket, the room checks that the match snapshot is less than one second old and the wager read started less than five seconds ago. A metadata refresh does not extend the life of a wager snapshot. The room also checks that the snapshots agree on the invite revision and that the viewer still has access. A move that finishes during a reconnect restores a missing repair deadline and preserves an earlier one.
+
+Pending games use individual sockets. On pairing, each channel keeps its working connection until its first valid shared snapshot arrives. During this handoff the shared connection handles proactive token renewal. If the handshake fails, each individual channel checks its original renewal deadline and immediately reauthenticates if due. Session expiry still applies on the server. Existing clients can continue using the individual endpoints.
+
+The Worker, browser and live smoke check require an initial appearance for every player with a match record or a registered proposal for that rematch. The browser holds an early reaction snapshot until the first metadata and match snapshots confirm who must appear. An incomplete snapshot triggers fallback. A proposal with only the proposer's record can still open normally.
+
+Game sessions stage new player records in the room before D1 commits. Creation invalidates cached and in-flight invite reads immediately, so the room checks the pending transition before publishing another match snapshot. The final D1 batch publishes the new snapshot routes, appearance registrations and invite changes together. Recovery uses the same batch. A player can have a committed record before accepting a rematch.
+
 Invite metadata uses `/invites/:inviteId/metadata` and its `mons-invite-metadata-v1` socket. Wager snapshots use `/invites/:inviteId/wagers` and `mons-invite-wagers-v1`. Match snapshots use the existing `mons-match-sync-v1` channel. These channels have separate revisions, admission checks, and broadcasts in the same Durable Object.
 
 Paired invites allow spectators. Pending open invites require authentication; pending private invites require canonical host ownership. Metadata never exposes passwords, another login's operation ID, or private wager bookkeeping. The browser discards stale revisions and recovers through bounded HTTP reads when sockets are unavailable.

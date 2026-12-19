@@ -671,6 +671,7 @@ test("shared package preserves every direct export subpath", () => {
     "./events": "./events.js",
     "./game-bootstrap": "./game-bootstrap.js",
     "./game-sessions": "./game-sessions.js",
+    "./game-socket": "./game-socket.js",
     "./game-variants": "./game-variants.js",
     "./ids": "./ids.js",
     "./invite-metadata": "./invite-metadata.js",

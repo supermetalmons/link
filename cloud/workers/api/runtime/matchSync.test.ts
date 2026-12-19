@@ -997,6 +997,41 @@ describe("live match snapshots", () => {
     },
   );
 
+  it("keeps the earlier repair after a joining socket exhausts its transition retries", async () => {
+    const now = Date.now() + 60_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const { room, inviteId, source } = await fixture();
+    const client = await connect(room, inviteId);
+    await client.snapshot();
+    clock.mockReturnValue(now + MATCH_SYNC_REPAIR_MS - 1_000);
+    setMatch(source, `host-login/${inviteId}`, { ...match, fen: "committed" });
+    const pending = new GameSessionTransitionFailure("resource-pending");
+    source.read = async () => {
+      throw pending;
+    };
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync } = instance as unknown as RefreshComponents;
+      const admission = matchSync.beginGameAdmission(inviteId, inviteId);
+      const reads = source.revisionReads.length;
+      try {
+        const push = matchSync.publishMove(inviteId, inviteId);
+        await Promise.all([
+          expect(push).rejects.toBe(pending),
+          expect(admission.refresh(1)).rejects.toBe(pending),
+        ]);
+        expect(source.revisionReads.length - reads).toBe(3);
+        expect(matchSync.nextAlarm()).toBe(now + MATCH_SYNC_REPAIR_MS);
+      } finally {
+        admission.release();
+      }
+    });
+    delete source.read;
+    await runNextAlarm(room);
+    expect(await client.snapshot()).toMatchObject({
+      hostMatch: { fen: "committed" },
+    });
+  });
+
   it("retains normal retries when a read joins just after the move lookup rejects", async () => {
     const { room, inviteId, source } = await fixture();
     const channel = await connect(room, inviteId);

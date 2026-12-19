@@ -20,6 +20,7 @@ import type {
   WagerProposalSendResponse,
 } from "@mons/shared/wagers";
 import { InviteWagersChannel } from "./inviteWagersChannel";
+import type { SocketFeed } from "./socketChannel";
 import { FrozenMaterialsPoller } from "./frozenMaterialsPoller";
 import { createInviteWagersSocketProtocols } from "../services/inviteWagersApi";
 import { isWagerClientUpdateRequired, retryWagerApi } from "./wagerApiRetry";
@@ -44,6 +45,7 @@ export type WagerClientDependencies = {
     getTokenRemainingMs: (token: string) => number;
   };
   getActiveContext: () => MatchRuntimeContext | null;
+  getWagerFeed?: () => SocketFeed<InviteWagersSnapshot> | undefined;
   getSessionEpoch: () => number;
   getSameProfilePlayerUid: () => string | null;
   getProfileId: () => string;
@@ -1096,6 +1098,7 @@ export class WagerClient {
         context.sessionEpoch,
       ) && this.dependencies.isCurrentAuthUser(context.loginUid);
     const channel = this.createWagerChannel({
+      feed: this.dependencies.getWagerFeed?.(),
       inviteId: context.inviteId,
       createSocket: (url, protocols) =>
         this.dependencies.createSocket(url, protocols),

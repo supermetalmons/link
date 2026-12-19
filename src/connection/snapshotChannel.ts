@@ -11,14 +11,15 @@ export type SnapshotDelivery = {
 
 const HTTP_ERROR_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
 
-export type SnapshotChannelContext = SocketChannelDependencies & {
-  isVisible: () => boolean;
-};
+export type SnapshotChannelContext<TSnapshot = never> =
+  SocketChannelDependencies<TSnapshot> & {
+    isVisible: () => boolean;
+  };
 
 export type SnapshotChannelDependencies<
   TSnapshot,
   TResponse extends { snapshot: TSnapshot },
-> = SnapshotChannelContext & {
+> = SnapshotChannelContext<TSnapshot> & {
   socketUrl: string;
   socketProtocol: string;
   maxMessageBytes: number;
@@ -74,7 +75,7 @@ export class SnapshotChannel<
       once: true,
     });
     if (
-      dependencies.initialSnapshotAccepted &&
+      (dependencies.initialSnapshotAccepted ?? this.usingSharedSocket) &&
       !dependencies.needsHttpRefresh?.()
     ) {
       this.scheduleHttp(

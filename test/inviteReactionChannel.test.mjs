@@ -17,6 +17,9 @@ const {
 } = await import("../src/connection/inviteReactionChannel.ts");
 const { createInviteReactionSocketProtocols } =
   await import("../src/services/inviteReactionsApi.ts");
+const { GameSocket } = await import("../src/connection/gameSocket.ts");
+const { createGameSocketProtocols } =
+  await import("../src/services/matchSyncApi.ts");
 const { MatchPresentationState } =
   await import("../src/connection/matchPresentationState.ts");
 
@@ -384,6 +387,8 @@ test("the actual session auth callback tears down participant and spectator reso
   assert.ok(declaration && ts.isClassDeclaration(declaration));
   const methods = [
     "subscribeToAuthChanges",
+    "createGameSocket",
+    "addSocketWakeListener",
     "observeInviteReactions",
     "cleanupInviteReactionObserver",
     "cleanupInviteMetadataObserver",
@@ -403,7 +408,7 @@ test("the actual session auth callback tears down participant and spectator reso
   );
   /** @typedef {typeof import("../src/connection/connection.ts").connection} SourceConnection */
   /** @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser */
-  /** @typedef {{auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; currentUid: string | null; sessionEpoch: number; activeContext: SourceConnection["activeContext"]; authUnsubscribers: Set<() => void>; latestInvite: {hostId: string; guestId: string}; inviteReactionSubscription: SourceConnection["inviteReactionSubscription"]; observedMatchSnapshots: Map<string, unknown>; rememberMatchPresentation: SourceConnection["rememberMatchPresentation"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; eventClient: {reset(): void}; refreshMoveDeliveries(): void; refreshRematchEndDeliveries(): void; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; wagerClient: SourceConnection["wagerClient"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]}} FixtureConnection */
+  /** @typedef {{auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; currentUid: string | null; sessionEpoch: number; activeContext: SourceConnection["activeContext"]; authUnsubscribers: Set<() => void>; latestInvite: {inviteId:string; hostId: string; guestId: string}; gameSocket: SourceConnection["gameSocket"]; createGameSocket: SourceConnection["createGameSocket"]; inviteReactionSubscription: SourceConnection["inviteReactionSubscription"]; observedMatchSnapshots: Map<string, unknown>; rememberMatchPresentation: SourceConnection["rememberMatchPresentation"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; eventClient: {reset(): void}; refreshMoveDeliveries(): void; refreshRematchEndDeliveries(): void; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; wagerClient: SourceConnection["wagerClient"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]}} FixtureConnection */
   /** @param {string} uid @returns {SessionUser} */
   const user = (uid) => ({
     uid,
@@ -414,11 +419,14 @@ test("the actual session auth callback tears down participant and spectator reso
   for (const [
     newUser,
     canWrite,
-  ] of /** @satisfies {Array<[SessionUser | null, boolean]>} */ ([
+    shared = false,
+  ] of /** @satisfies {Array<[SessionUser | null, boolean, boolean?]>} */ ([
     [null, false],
     [user("replacement-login"), false],
     [null, true],
     [user("replacement-login"), true],
+    [user("replacement-login"), false, true],
+    [null, true, true],
   ])) {
     /** @type {Map<ReturnType<typeof createTimerHandle>, {callback: () => void; delayMs: number}>} */
     const timers = new Map();
@@ -454,16 +462,19 @@ test("the actual session auth callback tears down participant and spectator reso
       removeEventListener: (/** @type {string} */ kind) =>
         listeners.delete(kind),
     };
+    let presentationReads = 0;
     const dependencies = {
+      GameSocket,
+      createGameSocketProtocols,
       InviteReactionChannel,
       MatchPresentationState,
       readMatchPresentationViaApi: async (
         /** @type {string} */ _inviteId,
         /** @type {string} */ matchId,
-      ) => ({
-        ok: true,
-        presentation: { matchId, players: {} },
-      }),
+      ) => {
+        presentationReads++;
+        return { ok: true, presentation: { matchId, players: {} } };
+      },
       updateMatchPresentationViaApi: () =>
         assert.fail("unexpected presentation write"),
       didReceiveMatchPresentationUpdate: () => undefined,
@@ -522,7 +533,7 @@ test("the actual session auth callback tears down participant and spectator reso
           role: canWrite ? "host" : "watch",
           createdAtMs: 0,
         },
-        latestInvite: { hostId: "host", guestId: "guest" },
+        latestInvite: { inviteId: "invite", hostId: "host", guestId: "guest" },
         inviteReactionSubscription: null,
         observedMatchSnapshots: new Map([["old-match", {}]]),
         rememberMatchPresentation: () => undefined,
@@ -563,16 +574,21 @@ test("the actual session auth callback tears down participant and spectator reso
         Reflect.get(connection.wagerClient, "pendingWagerMutations")
       );
     pendingMutations.add({});
+    if (shared)
+      connection.gameSocket = connection.createGameSocket(
+        required(connection.activeContext),
+      );
     connection.observeInviteReactions();
     const [timerId, timer] = required(timers.entries().next().value);
     timers.delete(timerId);
     timer.callback();
     await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(presentationReads, shared ? 0 : 1);
     assert.deepEqual(
       required(captured.socket).protocols,
-      canWrite
+      canWrite || shared
         ? [
-            "mons-reactions-v2",
+            shared ? "mons-game-v1" : "mons-reactions-v2",
             "bearer.header.payload.signature",
             "mons-data-v1",
           ]
@@ -587,7 +603,7 @@ test("the actual session auth callback tears down participant and spectator reso
     });
     required(captured.authCallback)(user("original-login"));
     assert.equal(signal.aborted, false);
-    assert.equal(listeners.size, 3);
+    assert.equal(listeners.size, shared ? 4 : 3);
     connection.auth.currentUser = newUser;
     required(captured.authCallback)(newUser);
     assert.equal(signal.aborted, true);

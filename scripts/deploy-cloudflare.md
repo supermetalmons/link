@@ -199,6 +199,10 @@ npm run smoke:invite-metadata -- --base-url https://api.mons.link --invite-id <e
 
 Reaction checks require the match ID for v2 appearance delivery and publish no reaction. Metadata and reaction checks verify HTTP or socket snapshots, heartbeat, and reconnect behavior while preserving canonical data.
 
+For shared game socket changes, promote the API first and add `--live` to the reaction check above. This also checks all four initial snapshots and one heartbeat on a single public `mons-game-v1` connection. For a rematch, the requested index must appear in at least one player's rematch list. The initial appearance snapshot must include each player who has a match record or registered that rematch. After frontend promotion, verify that a paired game opens one `/live` socket and receives live moves. Individual endpoints remain available for fallback and older clients.
+
+If clients fall back to individual sockets, check `game_socket_admission_failed` in the API logs. Its `stage` identifies where the room failed. A `wagers-unavailable` reason at `invite-read` or `finalize` means the room could not read, prepare or store the wager snapshot and returned 503. Invalid data still returns 409. Normal access denials, capacity limits and pending game transitions do not emit this event.
+
 `smoke:wagers` supports read-only snapshots and a separate isolated mutation lifecycle using dedicated profiles and their own mined dust. Keep its protected fixture across retries and use only the fixture-owned games and balances. Match validation and surrender preparation read `/matches/snapshot`.
 
 ## Canonical profile D1 maintenance

@@ -15,14 +15,15 @@ import {
   type SnapshotChannelContext,
 } from "./snapshotChannel";
 
-type MatchSyncChannelDependencies = SnapshotChannelContext & {
-  inviteId: string;
-  matchId: string;
-  requiredPlayerIds: () => Iterable<string>;
-  initialSnapshot?: MatchSyncSnapshot;
-  readMatches: (signal: AbortSignal) => Promise<ReadMatchSyncResponse>;
-  onSnapshot: (snapshot: MatchSyncSnapshot) => void;
-};
+type MatchSyncChannelDependencies =
+  SnapshotChannelContext<MatchSyncSnapshot> & {
+    inviteId: string;
+    matchId: string;
+    requiredPlayerIds: () => Iterable<string>;
+    initialSnapshot?: MatchSyncSnapshot;
+    readMatches: (signal: AbortSignal) => Promise<ReadMatchSyncResponse>;
+    onSnapshot: (snapshot: MatchSyncSnapshot) => void;
+  };
 
 export class MatchSyncChannel extends SnapshotChannel<
   MatchSyncSnapshot,
@@ -32,7 +33,7 @@ export class MatchSyncChannel extends SnapshotChannel<
     let latest: MatchSyncSnapshot | null = dependencies.initialSnapshot ?? null;
     super({
       ...dependencies,
-      initialSnapshotAccepted: latest !== null,
+      ...(latest ? { initialSnapshotAccepted: true } : {}),
       socketUrl: getMatchSyncSocketUrl(
         dependencies.inviteId,
         dependencies.matchId,
@@ -49,7 +50,7 @@ export class MatchSyncChannel extends SnapshotChannel<
           : null,
       needsHttpRefresh: () => {
         const snapshot = latest;
-        if (!snapshot) return true;
+        if (!snapshot) return false;
         return Array.from(dependencies.requiredPlayerIds()).some((playerId) => {
           const match =
             playerId === snapshot.hostPlayerId

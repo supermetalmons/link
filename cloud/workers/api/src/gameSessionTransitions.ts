@@ -1,6 +1,7 @@
 import { matchCreationWireValue } from "./matchRecordCodec.ts";
 import { normalizeHistoricalMatchRecord } from "@mons/shared/game-sessions";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
+import { buildDurableMatchRouteStatements } from "./matchStateD1.ts";
 import { measureAutomatchPhase } from "./automatchTelemetry.ts";
 import {
   createAutomatchD1Store,
@@ -25,7 +26,6 @@ import { isSafeRecordKey } from "./recordKeys.ts";
 import { buildLoginMatchDiscoveryStatements } from "./loginMatchDiscoveryD1.ts";
 import {
   buildMatchPresentationRegistrationStatements,
-  type MatchPresentationRegistration,
   type PrepareMatchPresentations,
 } from "./matchPresentationRegistry.ts";
 import {
@@ -272,18 +272,21 @@ export function createGameSessionTransitions({
   async function materialize(
     payload: GameSessionIntentWrite,
     operation: InviteOperation,
+    sessionCommitEpoch: number,
     signal?: AbortSignal,
-  ): Promise<MatchPresentationRegistration[]> {
+  ) {
     await assertInviteOperation(operation);
     if (payload.inviteSourceEpoch !== operation.control.epoch)
       fail("invite-source-backend-conflict");
-    if (payload.creations.length) {
+    const records = payload.creations.map(decodeSessionMatchCreation);
+    if (records.length) {
       await measureAutomatchPhase("creation", () =>
         state.createMatchRecords(
           {
             inviteId: payload.inviteId,
             transitionId: payload.transitionId,
-            records: payload.creations.map(decodeSessionMatchCreation),
+            records,
+            sessionCommitEpoch,
           },
           signal,
         ),
@@ -292,8 +295,7 @@ export function createGameSessionTransitions({
     signal?.throwIfAborted();
     const presentations = prepareMatchPresentations
       ? await prepareMatchPresentations(
-          payload.creations.map((stored) => {
-            const creation = decodeSessionMatchCreation(stored);
+          records.map((creation) => {
             const { playerId: actorUid, matchId } = creation;
             const match = normalizeHistoricalMatchRecord(
               matchCreationWireValue(creation.value),
@@ -310,7 +312,7 @@ export function createGameSessionTransitions({
           }),
         )
       : [];
-    return presentations;
+    return { records, presentations };
   }
 
   async function applyState(
@@ -320,26 +322,27 @@ export function createGameSessionTransitions({
   ): Promise<void> {
     if (row.status === "completed") return;
     if (row.status !== "pending") fail("manual-review-required");
-    await requireActiveDurableMatchState(db);
-    await applyAdmittedState(row, operation, signal);
-  }
-
-  async function applyAdmittedState(
-    row: TransitionRow,
-    operation: InviteOperation,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    if (row.status === "completed") return;
-    if (row.status !== "pending") fail("manual-review-required");
+    const { epoch } = await requireActiveDurableMatchState(db);
     const payload = readGameSessionIntent(row);
     try {
-      const presentations = await materialize(payload, operation, signal);
+      const { records, presentations } = await materialize(
+        payload,
+        operation,
+        epoch,
+        signal,
+      );
       signal?.throwIfAborted();
       const active = await read(payload.transitionId);
       if (!active || active.status === "completed") return;
       const statements = [
         ...(await writeGuards()),
         ...inviteGuards(operation),
+        ...buildDurableMatchRouteStatements(
+          db,
+          payload.inviteId,
+          records,
+          epoch,
+        ),
         ...buildMatchPresentationRegistrationStatements(
           db,
           presentations,
@@ -356,17 +359,13 @@ export function createGameSessionTransitions({
         ...gameSessionIntentResourceGuards(db, payload),
         ...buildLoginMatchDiscoveryStatements(
           db,
-          payload.creations.map((stored) => {
-            const { playerId: loginUid, matchId } =
-              decodeSessionMatchCreation(stored);
-            return {
-              loginUid,
-              matchId,
-              inviteId: payload.inviteId,
-              resolution: "resolved",
-              provenance: "capture",
-            };
-          }),
+          records.map(({ playerId: loginUid, matchId }) => ({
+            loginUid,
+            matchId,
+            inviteId: payload.inviteId,
+            resolution: "resolved",
+            provenance: "capture",
+          })),
           now(),
         ),
         ...store.buildCommitStatements(payload.mutations, now()),

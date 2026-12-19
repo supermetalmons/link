@@ -33,6 +33,7 @@ export type MatchStatePort = {
       inviteId: string;
       transitionId: string;
       records: MatchStateCreation[];
+      sessionCommitEpoch?: number;
     },
     signal?: AbortSignal,
   ): Promise<void>;

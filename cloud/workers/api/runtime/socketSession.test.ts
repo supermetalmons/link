@@ -226,6 +226,32 @@ afterEach(async () => {
 });
 
 describe("socket session lifetime", () => {
+  it("tracks overlapping admissions independently and ignores elapsed or released deadlines", async () => {
+    const { room } = await fixture();
+    await runInCanonicalMatchRoom(room, (_instance, state) => {
+      const sessions = new SocketSessions(state);
+      const expiry = Date.now() + 2_000;
+      const session = {
+        authenticated: true as const,
+        sid: SOCKET_TEST_SESSION_ID,
+        authExpiresAtMs: expiry,
+      };
+      const first = sessions.trackAdmission(session);
+      const second = sessions.trackAdmission(session);
+      const later = sessions.trackAdmission({
+        ...session,
+        authExpiresAtMs: expiry + 500,
+      });
+      first();
+      expect(sessions.nextExpiry()).toBe(expiry);
+      vi.spyOn(Date, "now").mockReturnValue(expiry);
+      expect(sessions.nextExpiry()).toBe(expiry + 500);
+      later();
+      expect(sessions.nextExpiry()).toBeNull();
+      second();
+    });
+  });
+
   it("answers cold and warm heartbeats with a fresh primary read and no writes", async () => {
     const { room, inviteId } = await fixture();
     const client = await connect(

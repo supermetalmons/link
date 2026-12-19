@@ -3,6 +3,12 @@ const {
 }: typeof import("@mons/shared/data-contract") = require("@mons/shared/data-contract");
 const { WebSocket }: typeof import("ws") = require("ws");
 const {
+  GAME_SOCKET_PROTOCOL,
+  GameSocketHandshake,
+  GAME_SOCKET_MAX_MESSAGE_BYTES,
+  isGameSocketMessage,
+}: typeof import("@mons/shared/game-socket") = require("@mons/shared/game-socket");
+const {
   normalizeRecordKey,
 }: typeof import("@mons/shared/ids") = require("@mons/shared/ids");
 const {
@@ -24,7 +30,12 @@ const ORIGIN = "https://mons.link";
 const PREVIEW_HOST_PATTERN =
   /^[0-9a-f]{8}-mons-link-api\.lil-org\.workers\.dev$/;
 
-type Options = { baseUrl: string; inviteId: string; matchId: string };
+type Options = {
+  baseUrl: string;
+  inviteId: string;
+  matchId: string;
+  live?: boolean;
+};
 type Dependencies = {
   connect: (
     url: string,
@@ -37,7 +48,7 @@ type Dependencies = {
 };
 
 function usage(): string {
-  return "Usage: npm run smoke:reactions -- --base-url <https-api-url> --invite-id <existing-paired-invite-id> --match-id <existing-match-id>";
+  return "Usage: npm run smoke:reactions -- --base-url <https-api-url> --invite-id <existing-paired-invite-id> --match-id <existing-match-id> [--live]";
 }
 
 function validateOptions(options: Options): Options {
@@ -59,7 +70,8 @@ function validateOptions(options: Options): Options {
       !PREVIEW_HOST_PATTERN.test(url.hostname)) ||
     normalizeRecordKey(options.inviteId) !== options.inviteId ||
     normalizeRecordKey(options.matchId) !== options.matchId ||
-    parseInviteMatchIndex(options.inviteId, options.matchId) === null
+    parseInviteMatchIndex(options.inviteId, options.matchId) === null ||
+    (options.live !== undefined && typeof options.live !== "boolean")
   ) {
     throw new TypeError(usage());
   }
@@ -67,14 +79,20 @@ function validateOptions(options: Options): Options {
     baseUrl: url.origin,
     inviteId: options.inviteId,
     matchId: options.matchId,
+    ...(options.live ? { live: true } : {}),
   };
 }
 
 function parseArgs(argv: string[]): Options {
   const values = new Map<string, string>();
-  for (let index = 0; index < argv.length; index += 2) {
+  let live = false;
+  for (let index = 0; index < argv.length; index++) {
     const key = argv[index];
-    const value = argv[index + 1];
+    if (key === "--live" && !live) {
+      live = true;
+      continue;
+    }
+    const value = argv[++index];
     if (
       (key !== "--base-url" && key !== "--invite-id" && key !== "--match-id") ||
       !value ||
@@ -88,20 +106,64 @@ function parseArgs(argv: string[]): Options {
     baseUrl: values.get("--base-url") || "",
     inviteId: values.get("--invite-id") || "",
     matchId: values.get("--match-id") || "",
+    live,
   });
+}
+
+function snapshotTracker({ inviteId, matchId }: Options, live: boolean) {
+  const handshake = live ? new GameSocketHandshake(inviteId, matchId) : null;
+  let receivedSnapshot = false;
+  return (value: unknown, bytes: number): "invalid" | "pending" | "ready" => {
+    if (handshake) {
+      if (!isGameSocketMessage(value, bytes) || !handshake.accept(value))
+        return "invalid";
+      return handshake.complete ? "ready" : "pending";
+    }
+    if (
+      !isInviteRoomMessage(value) ||
+      receivedSnapshot === (value.type === "snapshot")
+    )
+      return "invalid";
+    if (value.type === "reaction")
+      return isInviteReactionForInvite(inviteId, value.reaction)
+        ? "ready"
+        : "invalid";
+    if (value.presentation.matchId !== matchId) return "invalid";
+    if (value.type === "snapshot") {
+      if (
+        !Object.values(value.reactions).every((reaction) =>
+          isInviteReactionForInvite(inviteId, reaction),
+        )
+      )
+        return "invalid";
+      receivedSnapshot = true;
+    }
+    return "ready";
+  };
 }
 
 async function smokeConnection(
   options: Options,
   dependencies: Dependencies,
+  protocol:
+    | typeof REACTION_SOCKET_PROTOCOL
+    | typeof GAME_SOCKET_PROTOCOL = REACTION_SOCKET_PROTOCOL,
 ): Promise<void> {
+  const live = protocol === GAME_SOCKET_PROTOCOL;
+  const label = live ? "Live game smoke" : "Reaction smoke";
+  const path = live
+    ? `matches/${encodeURIComponent(options.matchId)}/live`
+    : "reactions/socket";
   const url = new URL(
-    `/invites/${encodeURIComponent(options.inviteId)}/reactions/socket`,
+    `/invites/${encodeURIComponent(options.inviteId)}/${path}`,
     options.baseUrl,
   );
   url.protocol = "wss:";
-  url.searchParams.set("matchId", options.matchId);
-  const maxMessageBytes = PRESENTATION_MAX_MESSAGE_BYTES;
+  if (!live) url.searchParams.set("matchId", options.matchId);
+  const maxMessageBytes = live
+    ? GAME_SOCKET_MAX_MESSAGE_BYTES
+    : PRESENTATION_MAX_MESSAGE_BYTES;
+  const track = snapshotTracker(options, live);
   await new Promise<void>((resolve, reject) => {
     let socket: import("ws").WebSocket;
     try {
@@ -114,14 +176,14 @@ async function smokeConnection(
           maxPayload: maxMessageBytes,
           perMessageDeflate: false,
         },
-        [REACTION_SOCKET_PROTOCOL, APPLICATION_DATA_SOCKET_PROTOCOL],
+        [protocol, APPLICATION_DATA_SOCKET_PROTOCOL],
       );
     } catch {
-      reject(new Error("Reaction smoke could not open its WebSocket."));
+      reject(new Error(`${label} could not open its WebSocket.`));
       return;
     }
     let settled = false;
-    let snapshotReceived = false;
+    let heartbeatSent = false;
     const finish = (error?: Error) => {
       if (settled) {
         return;
@@ -138,20 +200,16 @@ async function smokeConnection(
       }
     };
     const timeout = dependencies.setTimeout(
-      () => finish(new Error("Reaction smoke timed out.")),
+      () => finish(new Error(`${label} timed out.`)),
       TIMEOUT_MS,
     );
-    socket.on("error", () =>
-      finish(new Error("Reaction smoke WebSocket failed.")),
-    );
+    socket.on("error", () => finish(new Error(`${label} WebSocket failed.`)));
     socket.on("close", () =>
-      finish(new Error("Reaction smoke WebSocket closed before completion.")),
+      finish(new Error(`${label} WebSocket closed before completion.`)),
     );
     socket.on("unexpected-response", (_request, response) => {
       response.destroy();
-      finish(
-        new Error(`Reaction smoke upgrade returned ${response.statusCode}.`),
-      );
+      finish(new Error(`${label} upgrade returned ${response.statusCode}.`));
     });
     socket.on("message", (data, isBinary) => {
       if (settled) {
@@ -160,59 +218,34 @@ async function smokeConnection(
       const bytes = Array.isArray(data)
         ? Buffer.concat(data)
         : Buffer.from(data as ArrayBuffer);
-      if (isBinary || bytes.byteLength > maxMessageBytes) {
-        finish(new Error("Reaction smoke received an invalid message."));
+      if (
+        isBinary ||
+        bytes.byteLength > maxMessageBytes ||
+        socket.protocol !== protocol
+      ) {
+        finish(new Error(`${label} received an invalid message.`));
         return;
       }
       const text = bytes.toString("utf8");
-      if (text === REACTION_HEARTBEAT_RESPONSE && snapshotReceived) {
+      if (text === REACTION_HEARTBEAT_RESPONSE && heartbeatSent) {
         finish();
         return;
       }
-      let message: unknown;
+      let state: ReturnType<typeof track>;
       try {
-        message = JSON.parse(text) as unknown;
+        state = track(JSON.parse(text) as unknown, bytes.byteLength);
       } catch {
-        finish(new Error("Reaction smoke received an invalid message."));
+        state = "invalid";
+      }
+      if (state === "invalid") {
+        finish(new Error(`${label} received an invalid message.`));
         return;
       }
-      if (
-        !isInviteRoomMessage(message) ||
-        socket.protocol !== REACTION_SOCKET_PROTOCOL ||
-        (!snapshotReceived && message.type !== "snapshot") ||
-        (snapshotReceived && message.type === "snapshot")
-      ) {
-        finish(new Error("Reaction smoke received an invalid message."));
-        return;
-      }
-      if (
-        (message.type === "snapshot" || message.type === "presentation") &&
-        message.presentation.matchId !== options.matchId
-      ) {
-        finish(
-          new Error("Reaction smoke received another match's presentation."),
-        );
-        return;
-      }
-      const reactions =
-        message.type === "snapshot"
-          ? Object.values(message.reactions)
-          : message.type === "reaction"
-            ? [message.reaction]
-            : [];
-      if (
-        reactions.some(
-          (reaction) => !isInviteReactionForInvite(options.inviteId, reaction),
-        )
-      ) {
-        finish(new Error("Reaction smoke received another invite's reaction."));
-        return;
-      }
-      if (message.type === "snapshot") {
-        snapshotReceived = true;
+      if (state === "ready" && !heartbeatSent) {
+        heartbeatSent = true;
         socket.send(REACTION_HEARTBEAT_REQUEST, (error) => {
           if (error) {
-            finish(new Error("Reaction smoke heartbeat failed."));
+            finish(new Error(`${label} heartbeat failed.`));
           }
         });
       }
@@ -235,6 +268,12 @@ async function smokeReactions(
   dependencies.log(
     `[reactions-smoke] Passed read-only snapshot, heartbeat and reconnect with v2 match presentation on ${validated.baseUrl}`,
   );
+  if (validated.live) {
+    await smokeConnection(validated, dependencies, GAME_SOCKET_PROTOCOL);
+    dependencies.log(
+      `[reactions-smoke] Passed all four live game snapshots and heartbeat on ${validated.baseUrl}`,
+    );
+  }
 }
 
 if (require.main === module) {
