@@ -1,6 +1,10 @@
+import { hasExpiredLocks } from "./lockCleanupD1.ts";
+
 export const PROFILE_GAME_PROJECTION_LOCK_MS = 15 * 60 * 1_000;
 export const PROFILE_GAME_PROJECTION_LOCK_SWEEP_LIMIT = 1_000;
 const RELEASE_ATTEMPTS = 3;
+const EXPIRED_LOCKS_SQL = `SELECT scope, resource_id FROM profile_game_projection_locks
+  WHERE expires_at_ms <= ?`;
 
 export type ProfileGameProjectionLock = {
   scope: "invite" | "profile-link";
@@ -60,7 +64,7 @@ function assertTimestamp(nowMs: number): void {
 }
 
 export function createProfileGameProjectionLockStore(
-  db: Pick<D1Database, "prepare">,
+  db: Pick<D1Database, "prepare" | "withSession">,
 ): ProfileGameProjectionLockStore {
   return {
     async acquire(lock, ownerId, nowMs) {
@@ -128,12 +132,12 @@ export function createProfileGameProjectionLockStore(
     async deleteExpired(nowMs) {
       try {
         assertTimestamp(nowMs);
+        if (!(await hasExpiredLocks(db, EXPIRED_LOCKS_SQL, nowMs))) return 0;
         const result = await db
           .prepare(
             `DELETE FROM profile_game_projection_locks
              WHERE (scope, resource_id) IN (
-               SELECT scope, resource_id FROM profile_game_projection_locks
-               WHERE expires_at_ms <= ?
+               ${EXPIRED_LOCKS_SQL}
                ORDER BY expires_at_ms, scope, resource_id
                LIMIT ?
              )`,

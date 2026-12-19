@@ -148,6 +148,152 @@ function pendingWriters(storage: DurableObjectStorage) {
 }
 
 describe("permanent strict-local writer fence", () => {
+  it("checks every move write with one query per assertion and reads the outcome once per phase", async () => {
+    await fixture(async ({ input, writer, raw, store }) => {
+      const request = {
+        inviteId: input.inviteId,
+        matchId: input.matchId,
+        epoch: input.epoch,
+        playerId: input.playerId,
+        previousFlatMovesString: "",
+        flatMovesString: "a",
+        fen: "first",
+      };
+      const exec = vi.spyOn(raw.sql, "exec");
+      const check = vi.spyOn(writer, "assertWriter");
+      try {
+        const result = await writer.runWriter({ kind: "move", request }, () =>
+          store.move(request),
+        );
+        expect(result.outcome).toBe("applied");
+        expect(check).toHaveBeenCalledTimes(7);
+        const queries = exec.mock.calls.map(([sql]) => sql);
+        expect(queries.length).toBeLessThanOrEqual(32);
+        expect(
+          queries.filter((sql) =>
+            sql.includes("FROM timer_handoff_writer_outcomes"),
+          ),
+        ).toHaveLength(2);
+        const checks = queries.filter((sql) =>
+          /^SELECT.*\btimer_handoff_writers\b/s.test(sql),
+        );
+        expect(checks).toHaveLength(7);
+        for (const sql of checks) {
+          expect(sql).toContain("application_data_control");
+          expect(sql).toContain("timer_handoff_control");
+        }
+      } finally {
+        check.mockRestore();
+        exec.mockRestore();
+      }
+    });
+  });
+
+  it.each([
+    [
+      "UPDATE application_data_control SET phase = 'closing', migration_id = 'maintenance'",
+      "timer-handoff-application-not-active",
+    ],
+    [
+      "UPDATE application_data_control SET data_epoch = 0",
+      "timer-handoff-application-not-active",
+    ],
+    [
+      "UPDATE application_data_control SET generation = 9007199254740992",
+      "timer-handoff-application-not-active",
+    ],
+    [
+      "DELETE FROM application_data_control",
+      "timer-handoff-application-not-active",
+    ],
+    [
+      "UPDATE timer_handoff_control SET phase = 'draining'",
+      "timer-handoff-writer-fenced",
+    ],
+    [
+      "UPDATE timer_handoff_control SET revision = revision + 1",
+      "timer-handoff-writer-fenced",
+    ],
+    [
+      "UPDATE timer_handoff_writers SET revision = revision + 1",
+      "timer-handoff-writer-fenced",
+    ],
+    [
+      "UPDATE timer_handoff_writers SET incarnation = 'other'",
+      "timer-handoff-writer-fenced",
+    ],
+    [
+      "UPDATE timer_handoff_control SET revision = revision + 1; UPDATE timer_handoff_writers SET revision = revision + 1",
+      "timer-handoff-writer-fenced",
+    ],
+    [
+      "UPDATE timer_handoff_control SET incarnation = 'other'; UPDATE timer_handoff_writers SET incarnation = 'other'",
+      "timer-handoff-writer-fenced",
+    ],
+    ["DELETE FROM timer_handoff_writers", "timer-handoff-writer-fenced"],
+  ] as const)("rejects a writer after %s", async (sql, message) => {
+    await fixture(async ({ raw, writer, objectId }) => {
+      const before = localState(raw);
+      await expect(
+        writer.runWriter({ kind: "alarm", request: { objectId } }, async () => {
+          await Promise.resolve();
+          raw.sql.exec(sql);
+          writer
+            .guardStorage()
+            .sql.exec(
+              "UPDATE match_state_revisions_canonical SET revision = revision + 1",
+            );
+        }),
+      ).rejects.toMatchObject({ status: 503, message });
+      expect(localState(raw)).toEqual(before);
+    });
+  });
+
+  it("accepts matching commits and retains the first outcome after a conflict", async () => {
+    await fixture(async ({ raw, writer, objectId }) => {
+      const result = { ok: true, revision: 1 };
+      await expect(
+        writer.runWriter({ kind: "alarm", request: { objectId } }, () => {
+          writer.recordCommittedOutcome(result);
+          expect(() =>
+            writer.recordCommittedOutcome({ revision: 1, ok: true }),
+          ).not.toThrow();
+          writer.recordCommittedOutcome({ ...result, revision: 2 });
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        message: "timer-handoff-writer-outcome-conflict",
+      });
+      expect(
+        raw.sql
+          .exec(
+            "SELECT status, result_json FROM timer_handoff_writer_outcomes WHERE mutation_id LIKE 'alarm:%'",
+          )
+          .one(),
+      ).toEqual({ status: "committed", result_json: matchWriterJson(result) });
+    });
+  });
+
+  it("records a failed outcome when a committed result rolls back", async () => {
+    await fixture(async ({ raw, writer, objectId }) => {
+      await expect(
+        writer.runWriter({ kind: "alarm", request: { objectId } }, () => {
+          raw.transactionSync(() => {
+            writer.recordCommittedOutcome({ ok: true });
+            throw new Error("rollback");
+          });
+        }),
+      ).rejects.toThrow("rollback");
+      expect(
+        raw.sql
+          .exec(
+            "SELECT status, business_outcome FROM timer_handoff_writer_outcomes WHERE mutation_id LIKE 'alarm:%'",
+          )
+          .one(),
+      ).toEqual({ status: "failed", business_outcome: "unknown" });
+    });
+  });
+
   it.each([0, 1, 64])(
     "reads revision evidence for %i captured alarm matches in at most one query",
     async (count) => {

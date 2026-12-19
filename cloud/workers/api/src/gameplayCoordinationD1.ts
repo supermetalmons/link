@@ -1,9 +1,13 @@
+import { hasExpiredLocks } from "./lockCleanupD1.ts";
+
 export const GAME_SESSION_MUTATION_LOCK_MS = 60_000;
 export const GAME_SESSION_MUTATION_LOCK_SWEEP_LIMIT = 1_000;
 export const GAME_SESSION_MUTATION_LOCK_RELEASE_ATTEMPTS = 3;
 const CURRENT_SESSION_WRITER_SQL = `game_session_mutation_locks.writer_generation = 2
   AND (game_session_mutation_locks.writer_owner_id IS game_session_mutation_locks.owner_id
     OR EXISTS (SELECT 1 FROM automatch_runtime_control WHERE singleton = 1 AND backend = 'd1'))`;
+const EXPIRED_LOCKS_SQL = `SELECT lock_id FROM game_session_mutation_locks
+  WHERE expires_at_ms <= ? AND (${CURRENT_SESSION_WRITER_SQL})`;
 
 export type GameSessionMutationLock = {
   lockId: string;
@@ -87,7 +91,7 @@ function assertLeaseTimestamp(nowMs: number): void {
 }
 
 export function createGameSessionMutationLockStore(
-  db: Pick<D1Database, "prepare">,
+  db: Pick<D1Database, "prepare" | "withSession">,
 ): GameSessionMutationLockStore {
   return {
     async acquire(lock, ownerId, nowMs) {
@@ -198,12 +202,12 @@ export function createGameSessionMutationLockStore(
           nowMs,
           "invalid-game-session-mutation-lock-cleanup-timestamp",
         );
+        if (!(await hasExpiredLocks(db, EXPIRED_LOCKS_SQL, nowMs))) return 0;
         const result = await db
           .prepare(
             `DELETE FROM game_session_mutation_locks
              WHERE lock_id IN (
-               SELECT lock_id FROM game_session_mutation_locks
-               WHERE expires_at_ms <= ? AND (${CURRENT_SESSION_WRITER_SQL})
+               ${EXPIRED_LOCKS_SQL}
                ORDER BY expires_at_ms, lock_id
                LIMIT ?
              )`,

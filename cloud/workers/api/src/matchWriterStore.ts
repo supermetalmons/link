@@ -13,6 +13,12 @@ import {
   matchWriterWriteGuards,
 } from "./matchWriterSql.ts";
 
+type ApplicationRow = {
+  generation: number;
+  data_epoch: number;
+  phase: string;
+};
+
 type ControlRow = {
   revision: number;
   phase: string;
@@ -37,21 +43,27 @@ type Writer = {
 };
 
 type OutcomeRow = {
-  writer_id: string;
-  mutation_id: string;
-  input_digest: string;
-  revision: number;
-  incarnation: string;
   status: "committed" | "completed" | "failed";
-  business_outcome: "committed" | "unknown";
   result_json: string;
-  evidence_json: string;
 };
 
 const writers = new AsyncLocalStorage<Writer>();
 
 function unavailable(message: string): never {
   throw new AuthApiFailure(503, "unavailable", message);
+}
+
+function assertActive(
+  row: ApplicationRow | undefined,
+): asserts row is ApplicationRow {
+  if (
+    !row ||
+    !Number.isSafeInteger(row.generation) ||
+    row.generation < 1 ||
+    row.data_epoch !== 1 ||
+    row.phase !== "active"
+  )
+    unavailable("timer-handoff-application-not-active");
 }
 
 function conflict(message: string): never {
@@ -113,18 +125,11 @@ export class MatchWriterStore {
 
   private active(): void {
     const [row] = this.storage.sql
-      .exec<{ generation: number; data_epoch: number; phase: string }>(
+      .exec<ApplicationRow>(
         "SELECT generation, data_epoch, phase FROM application_data_control WHERE singleton = 1",
       )
       .toArray();
-    if (
-      !row ||
-      !Number.isSafeInteger(row.generation) ||
-      row.generation < 1 ||
-      row.data_epoch !== 1 ||
-      row.phase !== "active"
-    )
-      unavailable("timer-handoff-application-not-active");
+    assertActive(row);
   }
 
   initialize(options: { fresh?: boolean } = {}): void {
@@ -203,35 +208,23 @@ export class MatchWriterStore {
     const writer = writers.getStore();
     if (!writer || writer.store !== this)
       unavailable("timer-handoff-writer-missing");
-    this.active();
-    const row = this.control();
-    const admitted =
-      this.storage.sql
-        .exec(
-          "SELECT 1 FROM timer_handoff_writers WHERE writer_id = ? AND revision = ? AND incarnation = ?",
-          writer.writerId,
-          writer.revision,
-          writer.incarnation,
-        )
-        .toArray().length !== 0;
-    if (
-      !admitted ||
-      row.incarnation !== writer.incarnation ||
-      row.phase !== "open" ||
-      row.revision !== writer.revision
-    )
-      unavailable("timer-handoff-writer-fenced");
-  }
-
-  private outcome(writerId: string): OutcomeRow | null {
-    return (
-      this.storage.sql
-        .exec<OutcomeRow>(
-          "SELECT * FROM timer_handoff_writer_outcomes WHERE writer_id = ?",
-          writerId,
-        )
-        .toArray()[0] ?? null
-    );
+    const [row] = this.storage.sql
+      .exec<ApplicationRow & { admitted: number }>(
+        `SELECT generation, data_epoch, phase, EXISTS (
+           SELECT 1 FROM timer_handoff_control c
+           JOIN timer_handoff_writers w
+             ON w.revision = c.revision AND w.incarnation = c.incarnation
+           WHERE c.singleton = 1 AND c.phase = 'open'
+             AND w.writer_id = ? AND w.revision = ? AND w.incarnation = ?
+         ) AS admitted
+         FROM application_data_control WHERE singleton = 1`,
+        writer.writerId,
+        writer.revision,
+        writer.incarnation,
+      )
+      .toArray();
+    assertActive(row);
+    if (row.admitted !== 1) unavailable("timer-handoff-writer-fenced");
   }
 
   private mutationMatches(mutation: MatchWriterMutation): string[] {
@@ -280,15 +273,7 @@ export class MatchWriterStore {
 
   recordCommittedOutcome(result: unknown): void {
     this.assertWriter();
-    const writer = writers.getStore()!;
-    const existing = this.outcome(writer.writerId);
-    if (
-      existing &&
-      (existing.status !== "committed" ||
-        existing.result_json !== matchWriterJson(result))
-    )
-      conflict("timer-handoff-writer-outcome-conflict");
-    this.recordOutcome(writer, "committed", result);
+    this.recordOutcome(writers.getStore()!, "committed", result);
   }
 
   private recordOutcome(
@@ -296,7 +281,21 @@ export class MatchWriterStore {
     status: OutcomeRow["status"],
     result: unknown,
   ): void {
-    if (this.outcome(writer.writerId)) return;
+    const [existing] = this.storage.sql
+      .exec<OutcomeRow>(
+        "SELECT status, result_json FROM timer_handoff_writer_outcomes WHERE writer_id = ?",
+        writer.writerId,
+      )
+      .toArray();
+    if (existing) {
+      if (
+        status === "committed" &&
+        (existing.status !== "committed" ||
+          existing.result_json !== matchWriterJson(result))
+      )
+        conflict("timer-handoff-writer-outcome-conflict");
+      return;
+    }
     this.storage.sql.exec(
       "INSERT INTO timer_handoff_writer_outcomes(writer_id, mutation_id, input_digest, revision, incarnation, status, business_outcome, result_json, evidence_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       writer.writerId,

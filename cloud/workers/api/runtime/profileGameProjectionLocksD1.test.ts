@@ -19,7 +19,7 @@ const invite: ProfileGameProjectionLock = {
 
 function interceptRuns(
   intercept: (query: string, run: () => Promise<D1Result>) => Promise<D1Result>,
-): Pick<D1Database, "prepare"> {
+): Pick<D1Database, "prepare" | "withSession"> {
   const wrap = (
     statement: D1PreparedStatement,
     query: string,
@@ -36,7 +36,13 @@ function interceptRuns(
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-  return { prepare: (query) => wrap(db.prepare(query), query) };
+  return {
+    prepare: (query) => wrap(db.prepare(query), query),
+    withSession(constraint) {
+      expect(constraint).toBe("first-primary");
+      return db.withSession(constraint);
+    },
+  };
 }
 
 function row(lock = invite) {
@@ -181,6 +187,28 @@ describe("D1 profile game projection locks", () => {
     ).rejects.toThrow("lock-busy");
   });
 
+  it("skips idle cleanup writes and rechecks expiration after a takeover", async () => {
+    const live = createProfileGameProjectionLockStore(db);
+    const deadline = 100 + PROFILE_GAME_PROJECTION_LOCK_MS;
+    let deletes = 0;
+    const cleanup = createProfileGameProjectionLockStore(
+      interceptRuns(async (query, run) => {
+        expect(query).toContain("DELETE FROM profile_game_projection_locks");
+        deletes++;
+        await live.acquire(invite, "successor", deadline);
+        return run();
+      }),
+    );
+    expect(await cleanup.deleteExpired(deadline)).toBe(0);
+    expect(deletes).toBe(0);
+    await live.acquire(invite, "original", 100);
+    expect(await cleanup.deleteExpired(deadline - 1)).toBe(0);
+    expect(deletes).toBe(0);
+    expect(await cleanup.deleteExpired(deadline)).toBe(0);
+    expect(deletes).toBe(1);
+    expect(await row()).toMatchObject({ owner_id: "successor" });
+  });
+
   it("removes at most 1000 expired rows and preserves active leases", async () => {
     await db
       .prepare(
@@ -215,12 +243,24 @@ describe("D1 profile game projection locks", () => {
       "lock-acquire-failed",
     );
     expect(await row()).toBeNull();
+    const offline = new Error("read-failed");
+    await expect(
+      createProfileGameProjectionLockStore({
+        prepare: db.prepare.bind(db),
+        withSession() {
+          throw offline;
+        },
+      }).deleteExpired(100),
+    ).rejects.toMatchObject({ scope: "cleanup", cause: offline });
+    await store.acquire(invite, "owner", 0);
     const unavailable = createProfileGameProjectionLockStore(
       interceptRuns(async () => {
         throw new Error("offline");
       }),
     );
-    await expect(unavailable.deleteExpired(100)).rejects.toMatchObject({
+    await expect(
+      unavailable.deleteExpired(PROFILE_GAME_PROJECTION_LOCK_MS),
+    ).rejects.toMatchObject({
       message: "profile-game-projection-lock-cleanup-failed",
       scope: "cleanup",
     });

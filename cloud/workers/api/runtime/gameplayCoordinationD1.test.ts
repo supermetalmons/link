@@ -20,7 +20,7 @@ const lock: GameSessionMutationLock = {
 
 function interceptRuns(
   intercept: (query: string, run: () => Promise<D1Result>) => Promise<D1Result>,
-): Pick<D1Database, "prepare"> {
+): Pick<D1Database, "prepare" | "withSession"> {
   const wrap = (
     statement: D1PreparedStatement,
     query: string,
@@ -37,7 +37,13 @@ function interceptRuns(
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-  return { prepare: (query) => wrap(db.prepare(query), query) };
+  return {
+    prepare: (query) => wrap(db.prepare(query), query),
+    withSession(constraint) {
+      expect(constraint).toBe("first-primary");
+      return db.withSession(constraint);
+    },
+  };
 }
 
 async function readLock(lockId = lock.lockId) {
@@ -138,7 +144,12 @@ describe("D1 gameplay coordination", () => {
       await expect(
         store.acquire(lock, "next-owner", expiredAt),
       ).rejects.toMatchObject({ operation: "busy" });
-      expect(await store.deleteExpired(expiredAt)).toBe(0);
+      const cleanup = createGameSessionMutationLockStore(
+        interceptRuns(async () => {
+          throw new Error("unexpected-legacy-cleanup-write");
+        }),
+      );
+      expect(await cleanup.deleteExpired(expiredAt)).toBe(0);
       await db
         .prepare(
           "DELETE FROM game_session_mutation_locks WHERE lock_id = ? AND owner_id = ? AND operation_id = ?",
@@ -336,6 +347,28 @@ describe("D1 gameplay coordination", () => {
       expect(await readLock()).not.toBeNull();
     });
 
+    it("skips idle cleanup writes and rechecks expiration after a takeover", async () => {
+      const live = createGameSessionMutationLockStore(db);
+      const deadline = 100 + GAME_SESSION_MUTATION_LOCK_MS;
+      let deletes = 0;
+      const cleanup = createGameSessionMutationLockStore(
+        interceptRuns(async (query, run) => {
+          expect(query).toContain("DELETE FROM game_session_mutation_locks");
+          deletes++;
+          await live.acquire(lock, "successor", deadline);
+          return run();
+        }),
+      );
+      expect(await cleanup.deleteExpired(deadline)).toBe(0);
+      expect(deletes).toBe(0);
+      await live.acquire(lock, "original", 100);
+      expect(await cleanup.deleteExpired(deadline - 1)).toBe(0);
+      expect(deletes).toBe(0);
+      expect(await cleanup.deleteExpired(deadline)).toBe(0);
+      expect(deletes).toBe(1);
+      expect(await readLock()).toMatchObject({ owner_id: "successor" });
+    });
+
     it("removes no more than 1000 expired rows and preserves active leases", async () => {
       await db
         .prepare(
@@ -369,12 +402,24 @@ describe("D1 gameplay coordination", () => {
       await expect(
         store.acquire({ ...lock, lockId: "bad/path" }, "owner", 100),
       ).rejects.toMatchObject({ operation: "acquire" });
+      const offline = new Error("read-failed");
+      await expect(
+        createGameSessionMutationLockStore({
+          prepare: db.prepare.bind(db),
+          withSession() {
+            throw offline;
+          },
+        }).deleteExpired(100),
+      ).rejects.toMatchObject({ operation: "cleanup", cause: offline });
+      await store.acquire(lock, "owner", 0);
       const unavailable = createGameSessionMutationLockStore(
         interceptRuns(async () => {
           throw new Error("offline");
         }),
       );
-      await expect(unavailable.deleteExpired(100)).rejects.toMatchObject({
+      await expect(
+        unavailable.deleteExpired(GAME_SESSION_MUTATION_LOCK_MS),
+      ).rejects.toMatchObject({
         operation: "cleanup",
       });
     });

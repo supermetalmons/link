@@ -7,6 +7,9 @@ import {
   canonicalRatingInsert,
 } from "./canonicalRatingFixture.ts";
 import { runApplicationOperation } from "../src/applicationExecution.ts";
+import { fenceApplicationDatabase } from "../src/applicationD1.ts";
+import { createGameSessionMutationLockStore } from "../src/gameplayCoordinationD1.ts";
+import { createProfileGameProjectionLockStore } from "../src/profileGameProjectionLocksD1.ts";
 import type { D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -400,6 +403,38 @@ beforeAll(async () => {
 }, 30_000);
 
 afterEach(() => vi.restoreAllMocks());
+
+it("checks idle lock sweeps with one indexed primary read each and no write context", async () => {
+  const observed = observeDatabase(testEnv.PROFILE_GAMES_DB, () => {});
+  const db = fenceApplicationDatabase(observed.database, () => {
+    throw new Error("unexpected-idle-cleanup-write");
+  });
+  expect(
+    await createGameSessionMutationLockStore(db).deleteExpired(nowMs),
+  ).toBe(0);
+  expect(
+    await createProfileGameProjectionLockStore(db).deleteExpired(nowMs),
+  ).toBe(0);
+  expect(observed.sessions).toEqual(["first-primary", "first-primary"]);
+  expect(observed.summary()).toMatchObject({
+    bindingCalls: 2,
+    sqlStatements: 2,
+  });
+  const plans = await testEnv.PROFILE_GAMES_DB.batch<{ detail: string }>(
+    observed.executions.map(({ queries }) =>
+      testEnv.PROFILE_GAMES_DB.prepare(`EXPLAIN QUERY PLAN ${queries[0]}`).bind(
+        nowMs,
+      ),
+    ),
+  );
+  const details = plans.map((plan) =>
+    plan.results.map(({ detail }) => detail).join("\n"),
+  );
+  expect(details[0]).toMatch(/SEARCH .*idx_game_session_mutation_locks_expiry/);
+  expect(details[1]).toMatch(
+    /SEARCH .*idx_profile_game_projection_locks_expiry/,
+  );
+});
 
 it("bounds failed scheduled workflows and announcement-heavy background recovery alongside saturated cron lanes", async () => {
   vi.spyOn(Date, "now").mockReturnValue(nowMs);
