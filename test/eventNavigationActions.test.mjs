@@ -236,7 +236,7 @@ const mergedEvent = () =>
     },
   });
 
-test("a full bracket and distinct creator resolve in one request and refresh", async () => {
+function fullRoster() {
   const h = eventProfileIdsHarness();
   const event = mergedEvent();
   event.participants = Object.fromEntries(
@@ -257,11 +257,16 @@ test("a full bracket and distinct creator resolve in one request and refresh", a
   };
   const render = (value = event) =>
     h.render(value, "spectator", "spectator-login", modal);
-  assert.equal(render().pending, true);
   const ids = [
     event.createdByProfileId,
     ...Object.keys(event.participants),
   ].sort();
+  return { h, event, ids, render };
+}
+
+test("a full bracket and distinct creator resolve in one request and refresh", async () => {
+  const { h, event, ids, render } = fullRoster();
+  assert.equal(render().pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [ids],
@@ -283,6 +288,71 @@ test("a full bracket and distinct creator resolve in one request and refresh", a
   };
   assert.equal(render(reordered).profileIds, resolved.profileIds);
   assert.equal(h.calls.length, 1);
+});
+
+test("corrupt roster splits and isolated retries stay within four active requests", async () => {
+  const { h, ids, render } = fullRoster();
+  render();
+  let completed = 0;
+  const isolated = [];
+  while (completed < h.calls.length) {
+    const active = h.calls.slice(completed);
+    assert.ok(active.length <= 4);
+    completed += active.length;
+    assert.ok(completed <= ids.length * 2 - 1);
+    for (const call of active) {
+      if (call.ids.length === 1) {
+        isolated.push(...call.ids);
+        call.reject(new Error("Unresolvable profile"));
+      } else call.reject(unresolvableBatch());
+    }
+    await h.settle();
+  }
+  assert.deepEqual(isolated.sort(), ids);
+  h.advance(2000);
+  assert.equal(h.calls.length - completed, 4);
+  while (completed < h.calls.length) {
+    const active = h.calls.slice(completed);
+    assert.ok(active.length <= 4);
+    completed += active.length;
+    for (const call of active) call.resolve(call.ids);
+    await h.settle();
+  }
+  assert.equal(render().pending, false);
+  assert.equal(h.timers.size, 0);
+});
+
+test("queued lookups skip departed players and stop on dismissal", async () => {
+  const { h, event, render } = fullRoster();
+  render();
+  let completed = 0;
+  for (const width of [1, 2, 4]) {
+    const active = h.calls.slice(completed);
+    assert.equal(active.length, width);
+    completed += width;
+    for (const call of active) call.reject(unresolvableBatch());
+    await h.settle();
+  }
+  const active = h.calls.slice(completed);
+  assert.equal(active.length, 4);
+  delete event.participants["player-23"];
+  render();
+  assert.equal(h.calls.length, completed + 4);
+  const fast = required(active[1]);
+  fast.resolve(fast.ids);
+  await h.settle();
+  assert.equal(h.calls.length, completed + 5);
+  assert.deepEqual(required(h.calls[completed + 4]).ids, [
+    "player-24",
+    "player-25",
+    "player-26",
+  ]);
+  assert.equal(render().profileIds[required(fast.ids[0])], fast.ids[0]);
+  h.unmount();
+  for (const call of h.calls.slice(completed)) call.reject(unresolvableBatch());
+  await h.settle();
+  assert.equal(h.calls.length, completed + 5);
+  assert.equal(h.timers.size, 0);
 });
 
 test("canonical membership survives creator lookup failures and unchanged event polling", async () => {
@@ -381,7 +451,7 @@ test("canonical membership recovers after a transient lookup failure", async () 
   assert.equal(h.timers.size, 0);
 });
 
-test("roster changes preserve split deadlines and drop departed players before retry", async () => {
+test("roster changes preserve the service retry deadline and drop departed players", async () => {
   const h = eventProfileIdsHarness();
   const event = mergedEvent();
   const modal = {
@@ -397,7 +467,9 @@ test("roster changes preserve split deadlines and drop departed players before r
     event.participants[id] = activeParticipant({ profileId: id, loginUid: id });
   }
   render();
-  required(h.calls[0]).reject(unresolvableBatch());
+  required(h.calls[0]).reject(
+    new ProfileApiError("unavailable", "profile-service-unavailable"),
+  );
   await h.settle();
   delete event.participants.departing;
   for (let i = 1; i <= 3; i++) {
@@ -413,13 +485,56 @@ test("roster changes preserve split deadlines and drop departed players before r
   h.advance(500);
   assert.deepEqual(
     h.calls.slice(4).map((call) => call.ids),
-    [["creator-profile", "retired-profile"], ["unrelated"]],
+    [["creator-profile", "retired-profile", "unrelated"]],
   );
-  required(h.calls[4]).resolve(["creator-profile", "canonical-profile"]);
+  required(h.calls[4]).resolve(["creator-profile", "canonical-profile", null]);
   await h.settle();
   assert.equal(render().pending, false);
+  assert.equal(h.timers.size, 0);
+});
+
+test("confirmed profile corruption splits immediately after reaching maximum service backoff", async () => {
+  const h = eventProfileIdsHarness();
+  const event = mergedEvent();
+  event.participants.unrelated = activeParticipant({
+    profileId: "unrelated",
+    loginUid: "unrelated-login",
+  });
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const render = () =>
+    h.render(event, "canonical-profile", "alternate-login", modal);
+  render();
+  for (const delay of [2000, 4000, 8000, 16000]) {
+    required(h.calls.at(-1)).reject(
+      new ProfileApiError("unavailable", "profile-service-unavailable"),
+    );
+    await h.settle();
+    h.advance(delay);
+  }
+  assert.equal(h.calls.length, 5);
+  required(h.calls[4]).reject(unresolvableBatch());
+  await h.settle();
+  assert.deepEqual(
+    h.calls.slice(5).map((call) => call.ids),
+    [["creator-profile", "retired-profile"], ["unrelated"]],
+  );
+  assert.equal(h.timers.size, 0);
+  delete event.participants.unrelated;
+  assert.equal(render().pending, true);
+  assert.equal(h.calls.length, 7);
+  required(h.calls[5]).resolve(["creator-profile", "canonical-profile"]);
+  await h.settle();
+  const member = render();
+  assert.equal(member.pending, false);
+  assert.equal(member.profileIds["retired-profile"], "canonical-profile");
   h.unmount();
-  required(h.calls[5]).reject(new Error("Late failure"));
+  required(h.calls[6]).reject(new Error("Late failure"));
   await h.settle();
   assert.equal(h.timers.size, 0);
 });
@@ -614,7 +729,6 @@ test("canonical membership resolves independently of slow or failed unrelated lo
   render();
   required(h.calls[0]).reject(unresolvableBatch());
   await h.settle();
-  h.advance(2000);
   required(h.calls[1]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
   assert.equal(render().pending, false);
@@ -734,7 +848,6 @@ test("failed groups split independently and each retry stops after success or di
   render();
   required(h.calls[0]).reject(unresolvableBatch());
   await h.settle();
-  h.advance(2000);
   assert.deepEqual(
     h.calls.slice(1).map((call) => call.ids),
     [
@@ -744,9 +857,7 @@ test("failed groups split independently and each retry stops after success or di
   );
   for (const call of h.calls.slice(1)) call.reject(unresolvableBatch());
   await h.settle();
-  h.advance(3999);
-  assert.equal(h.calls.length, 3);
-  h.advance(1);
+  assert.equal(h.timers.size, 0);
   assert.deepEqual(
     h.calls.slice(3).map((call) => call.ids),
     [["bad-a"], ["bad-z"], ["creator-profile"], ["retired-profile"]],
@@ -757,7 +868,9 @@ test("failed groups split independently and each retry stops after success or di
   required(h.calls[6]).resolve(["canonical-profile"]);
   await h.settle();
   assert.equal(render().pending, false);
-  h.advance(8000);
+  h.advance(1999);
+  assert.equal(h.calls.length, 7);
+  h.advance(1);
   assert.deepEqual(
     h.calls.slice(7).map((call) => call.ids),
     [["bad-a"], ["bad-z"]],

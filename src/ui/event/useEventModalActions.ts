@@ -1,6 +1,12 @@
 import type { EventPrizeConfig } from "@mons/shared/event-prizes";
 import { EVENT_POSTPONE_OPTIONS_MINUTES } from "@mons/shared/events";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { connection } from "../../connection/connection";
 import type {
   EventParticipant,
@@ -19,6 +25,7 @@ import {
   PENDING_JOIN_POLL_TIMEOUT_MS,
   canLeaveEvent,
   getActivePendingMatches,
+  getEventParticipant,
   getMatchSideLabel,
   canSelectEventPrize as isEventPrizeSelectionAvailable,
   isLocalEventCreator,
@@ -69,7 +76,29 @@ export function useEventModalActions({
     "idle" | "pending" | "refreshing"
   >("idle");
   const isJoining = joinStatus !== "idle";
-  const [hasAttemptedJoin, setHasAttemptedJoin] = useState(false);
+  const [joinSucceeded, setJoinSucceeded] = useState(false);
+  const [rosterBeforeJoin, setRosterBeforeJoin] = useState<
+    EventRecord["participants"] | null
+  >(null);
+  const latestEvent = useRef(eventRecord);
+  useLayoutEffect(() => {
+    latestEvent.current = eventRecord;
+  }, [eventRecord]);
+  const participant =
+    rosterBeforeJoin && isJoined && !isJoining && !joinSucceeded
+      ? getEventParticipant(
+          eventRecord,
+          currentProfileId,
+          storage.getLoginId(""),
+          eventProfileIds,
+        )
+      : null;
+  const suppressLeave =
+    isJoining ||
+    joinSucceeded ||
+    (participant !== null &&
+      rosterBeforeJoin?.[participant.profileId]?.joinedAtMs !==
+        participant.joinedAtMs);
   const activeJoinRequestRef = useRef<object | null>(null);
   const [leaveStatus, setLeaveStatus] = useState<
     "idle" | "pending" | "refreshing"
@@ -92,7 +121,8 @@ export function useEventModalActions({
   const resetParticipationRequests = useCallback(() => {
     activeJoinRequestRef.current = null;
     setJoinStatus("idle");
-    setHasAttemptedJoin(false);
+    setJoinSucceeded(false);
+    setRosterBeforeJoin(null);
     activeLeaveRequestRef.current = null;
     setLeaveStatus("idle");
   }, []);
@@ -144,15 +174,17 @@ export function useEventModalActions({
   }, []);
 
   const submitJoin = useCallback((eventId: string) => {
-    if (activeJoinRequestRef.current) return;
+    const event = latestEvent.current;
+    if (activeJoinRequestRef.current || event?.eventId !== eventId) return;
     const request = {};
     activeJoinRequestRef.current = request;
-    setHasAttemptedJoin(true);
+    setRosterBeforeJoin((previous) => previous ?? event.participants);
     setJoinStatus("pending");
     void connection
       .joinEvent(eventId)
       .then(() => {
         if (activeJoinRequestRef.current === request) {
+          setJoinSucceeded(true);
           setJoinStatus("refreshing");
         }
       })
@@ -328,6 +360,7 @@ export function useEventModalActions({
     const profileId = storage.getProfileId("");
     const loginUid = storage.getLoginId("");
     if (
+      suppressLeave ||
       !modalState.eventId ||
       !modalState.isOpen ||
       getEventModalState() !== modalState ||
@@ -345,6 +378,10 @@ export function useEventModalActions({
       )
     ) {
       return;
+    }
+    if (rosterBeforeJoin !== null) {
+      if (!window.confirm("Leave this event?")) return;
+      if (Date.now() >= eventRecord.startAtMs) return;
     }
     const request = {};
     activeLeaveRequestRef.current = request;
@@ -383,6 +420,8 @@ export function useEventModalActions({
     isLoading,
     isPrizeSelectionPending,
     modalState,
+    rosterBeforeJoin,
+    suppressLeave,
   ]);
 
   const openMatch = useCallback(async (inviteId: string) => {
@@ -584,7 +623,7 @@ export function useEventModalActions({
     participation: {
       isJoining,
       isLeaving,
-      hasAttemptedJoin,
+      suppressLeave,
       join: handleJoinClick,
       leave: handleLeaveClick,
       selectPrize: handlePrizeSelectionClick,

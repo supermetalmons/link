@@ -13,8 +13,10 @@ import {
 } from "./eventState";
 
 const EMPTY_PROFILE_IDS: EventProfileIds = {};
+const INITIAL_RETRY_DELAY_MS = 2_000;
+const MAX_CONCURRENT_PROFILE_BATCHES = 4;
 
-type ProfileRetry = { ids: string[]; isolated: boolean; delayMs: number };
+type ProfileBatch = { ids: string[]; isolated: boolean; delayMs: number };
 
 function readProfileLookupIds(serialized: string): string[] {
   const value: unknown = JSON.parse(serialized);
@@ -55,8 +57,9 @@ export function useEventProfileIds(
       key,
       modalState,
       active: new Set<string>(),
-      inFlight: new Set<string>(),
-      retries: new Map<ReturnType<typeof setTimeout>, ProfileRetry>(),
+      inFlight: new Set<string[]>(),
+      queue: [] as ProfileBatch[],
+      retries: new Map<ReturnType<typeof setTimeout>, ProfileBatch>(),
       profileIds: new Map<string, string>(),
     }),
     [key, modalState],
@@ -66,6 +69,7 @@ export function useEventProfileIds(
   useEffect(
     () => () => {
       cache.active.clear();
+      cache.queue.length = 0;
       for (const timer of cache.retries.keys()) clearTimeout(timer);
       cache.retries.clear();
     },
@@ -75,7 +79,11 @@ export function useEventProfileIds(
   useEffect(() => {
     cache.active = new Set(ids);
     const isActive = (id: string) => cache.active.has(id);
-    const pending = new Set(cache.inFlight);
+    const pending = new Set([...cache.inFlight].flat());
+    cache.queue = cache.queue.filter((batch) => batch.ids.some(isActive));
+    for (const batch of cache.queue) {
+      for (const id of batch.ids) pending.add(id);
+    }
     for (const [timer, retry] of cache.retries) {
       if (!retry.ids.some(isActive)) {
         clearTimeout(timer);
@@ -85,69 +93,90 @@ export function useEventProfileIds(
       for (const id of retry.ids) pending.add(id);
     }
 
-    const request = async (
+    const drain = () => {
+      while (
+        cache.inFlight.size < MAX_CONCURRENT_PROFILE_BATCHES &&
+        cache.queue.length
+      ) {
+        const batch = cache.queue.shift()!;
+        const group = batch.ids.filter(isActive);
+        if (group.length) void request(group, batch.delayMs, batch.isolated);
+      }
+    };
+    const enqueue = (
       group: string[],
-      retryDelayMs = 2_000,
+      retryDelayMs = INITIAL_RETRY_DELAY_MS,
       isolated = false,
     ) => {
       if (!group.length) return;
-      for (const id of group) cache.inFlight.add(id);
+      cache.queue.push({ ids: group, delayMs: retryDelayMs, isolated });
+      drain();
+    };
+    const request = async (
+      group: string[],
+      retryDelayMs: number,
+      isolated: boolean,
+    ) => {
+      cache.inFlight.add(group);
       let resolved;
+      let failure: unknown;
       try {
         resolved = await connection.resolveProfileIds(group);
       } catch (error) {
-        const failed = group.filter(isActive);
-        if (!failed.length) return;
-        const split = group.length > 1 && isUnresolvableProfileBatch(error);
-        const delay = split && cache.profileIds.size > 0 ? 2_000 : retryDelayMs;
-        if (!split && !isolated) {
-          for (const [timer, retry] of cache.retries) {
-            if (retry.isolated) continue;
-            if (retry.delayMs >= delay) {
-              retry.ids.push(...failed);
-              return;
-            }
-            clearTimeout(timer);
-            cache.retries.delete(timer);
-            failed.push(...retry.ids);
-            break;
-          }
-        }
-        const timer = setTimeout(() => {
-          cache.retries.delete(timer);
-          const remaining = failed.filter(isActive);
-          const nextDelay = Math.min(delay * 2, 30_000);
-          if (!split) {
-            for (const batch of profileIdBatches(remaining)) {
-              void request(batch, nextDelay, isolated);
-            }
-            return;
-          }
-          const middle = Math.ceil(remaining.length / 2);
-          void request(remaining.slice(0, middle), nextDelay, true);
-          void request(remaining.slice(middle), nextDelay, true);
-        }, delay);
-        cache.retries.set(timer, {
-          ids: failed,
-          isolated: split || isolated,
-          delayMs: delay,
-        });
-        return;
+        failure = error;
       } finally {
-        for (const id of group) cache.inFlight.delete(id);
+        cache.inFlight.delete(group);
+        drain();
       }
       if (!group.some(isActive)) return;
-      const next = new Map(cache.profileIds);
-      group.forEach((id, index) => {
-        if (isActive(id)) next.set(id, resolved[index] ?? "");
+      if (resolved) {
+        const next = new Map(cache.profileIds);
+        group.forEach((id, index) => {
+          if (isActive(id)) next.set(id, resolved[index] ?? "");
+        });
+        cache.profileIds = next;
+        refresh((value) => value + 1);
+        return;
+      }
+
+      const failed = group.filter(isActive);
+      if (group.length > 1 && isUnresolvableProfileBatch(failure)) {
+        const middle = Math.ceil(failed.length / 2);
+        enqueue(failed.slice(0, middle), INITIAL_RETRY_DELAY_MS, true);
+        enqueue(failed.slice(middle), INITIAL_RETRY_DELAY_MS, true);
+        return;
+      }
+      if (!isolated) {
+        for (const [timer, retry] of cache.retries) {
+          if (retry.isolated) continue;
+          if (retry.delayMs >= retryDelayMs) {
+            retry.ids.push(...failed);
+            return;
+          }
+          clearTimeout(timer);
+          cache.retries.delete(timer);
+          failed.push(...retry.ids);
+          break;
+        }
+      }
+      const timer = setTimeout(() => {
+        cache.retries.delete(timer);
+        const remaining = failed.filter(isActive);
+        const nextDelay = Math.min(retryDelayMs * 2, 30_000);
+        for (const batch of profileIdBatches(remaining)) {
+          enqueue(batch, nextDelay, isolated);
+        }
+      }, retryDelayMs);
+      cache.retries.set(timer, {
+        ids: failed,
+        isolated,
+        delayMs: retryDelayMs,
       });
-      cache.profileIds = next;
-      refresh((value) => value + 1);
     };
     const missing = ids.filter(
       (id) => !pending.has(id) && !cache.profileIds.has(id),
     );
-    for (const group of profileIdBatches(missing)) void request(group);
+    for (const group of profileIdBatches(missing)) enqueue(group);
   }, [cache, ids]);
 
   const resolved = cache.profileIds;

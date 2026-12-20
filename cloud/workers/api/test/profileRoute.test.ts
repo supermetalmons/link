@@ -212,11 +212,18 @@ test("canonical ID reads require authentication and a valid profile ID", async (
   }
 });
 
-test("routes canonical ID reads while frozen and preserves missing results", async () => {
-  for (const resolved of ["canonical-profile", null]) {
+test("preserves scalar and singleton batch shapes for canonical ID reads while frozen", async () => {
+  const profileId = " retired-profile ";
+  const canonical = "canonical-profile";
+  for (const [body, resolved, expected] of [
+    [{ profileId }, canonical, { profileId: canonical }],
+    [{ profileId }, null, { profileId: null }],
+    [{ profileIds: [profileId] }, canonical, { profileIds: [canonical] }],
+    [{ profileIds: [profileId] }, null, { profileIds: [null] }],
+  ] as const) {
     const calls: string[] = [];
     const response = await handleRequest(
-      request("/profiles/canonical-id", { profileId: " retired-profile " }),
+      request("/profiles/canonical-id", body),
       withProfileControl(TELEGRAM_TEST_ENV, "frozen"),
       {
         profile: {
@@ -233,10 +240,7 @@ test("routes canonical ID reads while frozen and preserves missing results", asy
     );
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("Cache-Control"), "no-store");
-    assert.deepEqual(await responseJson(response), {
-      ok: true,
-      profileId: resolved,
-    });
+    assert.deepEqual(await responseJson(response), { ok: true, ...expected });
     assert.deepEqual(calls, ["retired-profile"]);
   }
 });

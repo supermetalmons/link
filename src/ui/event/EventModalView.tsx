@@ -171,7 +171,7 @@ const EventModal: React.FC = () => {
   const {
     isJoining,
     isLeaving,
-    hasAttemptedJoin,
+    suppressLeave,
     join: handleJoinClick,
     leave: handleLeaveClick,
     selectPrize: handlePrizeSelectionClick,
@@ -1345,7 +1345,7 @@ const EventModal: React.FC = () => {
               </BottomPillButton>
             )}
 
-            {!hasAttemptedJoin &&
+            {!suppressLeave &&
               canLeaveEvent(
                 eventRecord,
                 currentProfileId,

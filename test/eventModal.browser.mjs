@@ -401,6 +401,7 @@ mounted(
   "leaving immediately uses the sharing colors while freshness and profiles resolve",
   async (page) => {
     for (const colorScheme of /** @type {const} */ (["light", "dark"])) {
+      await page.mouse.move(0, 0);
       await page.emulateMedia({ colorScheme });
       await call(page, "mount", {
         mode: "view",
@@ -581,6 +582,13 @@ mounted(
       assert.equal(await join.count(), 0);
       assert.equal(await leave.count(), 0);
       assert.deepEqual(await calls(page, "join"), [["event-a"]]);
+      await call(page, "receive", "event-a", { participants });
+      await join.click();
+      if (snapshotFirst) await call(page, "receive", "event-a");
+      await call(page, "complete", "join", 1, "reject");
+      if (!snapshotFirst) await call(page, "receive", "event-a");
+      assert.equal(await join.count(), 0);
+      assert.equal(await leave.count(), 0);
       await call(page, "close");
       await openEvent(page, "event-a");
       assert.equal(await leave.isEnabled(), true);
@@ -632,8 +640,158 @@ mounted(
   },
 );
 
+for (const order of ["before", "after"]) {
+  mounted(
+    `a lost Join response ${order} the new roster cannot turn a repeated click into Leave`,
+    async (page) => {
+      await call(page, "mount", { mode: "view" });
+      const p1 = await call(page, "participant", "p1");
+      await call(page, "receive", "event-a", { participants: { p1 } });
+      const join = page.getByRole("button", { name: "Join", exact: true });
+      const leave = page.getByRole("button", { name: "Leave", exact: true });
+      const box = required(await join.boundingBox());
+      const clickJoinPosition = () =>
+        page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await clickJoinPosition();
+      assert.deepEqual(await calls(page, "join"), [["event-a"]]);
+      const p2 = {
+        ...(await call(page, "participant", "p2")),
+        joinedAtMs: 1_000_000,
+      };
+      const receiveMember = () =>
+        call(page, "receive", "event-a", { participants: { p1, p2 } });
+      if (order === "after") await receiveMember();
+      await call(page, "complete", "join", 0, "reject", "Request timed out");
+      if (order === "before") await receiveMember();
+      await clickJoinPosition();
+      assert.deepEqual(await calls(page, "leave"), []);
+      assert.equal(await join.count(), 0);
+      assert.equal(await leave.count(), 0);
+      await call(page, "close");
+      await openEvent(page, "event-a", { participants: { p1, p2 } });
+      assert.equal(await leave.isEnabled(), true);
+    },
+  );
+
+  mounted(
+    `a merged member can leave when Join fails ${order} membership resolves`,
+    async (page) => {
+      await call(page, "mount", {
+        mode: "view",
+        profileId: "p2",
+        loginUid: "another-login",
+        deferredCanonicalIds: true,
+      });
+      const participants = await page.evaluate(() => ({
+        p1: window.eventHarness.participant("p1"),
+        "retired-profile": window.eventHarness.participant("retired-profile"),
+      }));
+      await call(page, "receive", "event-a", { participants });
+      const join = page.getByRole("button", { name: "Join", exact: true });
+      const leave = page.getByRole("button", { name: "Leave", exact: true });
+      await join.click();
+      assert.deepEqual(await calls(page, "join"), [["event-a"]]);
+      const rejectJoin = () => call(page, "complete", "join", 0, "reject");
+      const resolveMember = () =>
+        call(page, "complete", "canonical", 0, "resolve", ["p1", "p2"]);
+      if (order === "before") {
+        await rejectJoin();
+        assert.equal(await join.isEnabled(), true);
+        await resolveMember();
+      } else {
+        await resolveMember();
+        assert.equal(await leave.count(), 0);
+        await rejectJoin();
+      }
+      assert.equal(await join.count(), 0);
+      assert.equal(await leave.isVisible(), true);
+      await call(page, "responses", [], [true]);
+      await leave.click();
+      assert.deepEqual((await snapshot(page)).confirmations, [
+        "Leave this event?",
+      ]);
+      assert.deepEqual(await calls(page, "leave"), [["event-a"]]);
+      await call(page, "complete", "leave");
+    },
+  );
+
+  mounted(
+    `a lost Join response ${order} a stale membership lookup cannot turn a repeated click into Leave`,
+    async (page) => {
+      await call(page, "mount", {
+        mode: "view",
+        fresh: false,
+        loginUid: "another-login",
+        deferredCanonicalIds: true,
+      });
+      const p1 = await call(page, "participant", "p1");
+      const previous = await call(page, "participant", "retired-profile");
+      await call(page, "receive", "event-a", {
+        participants: { p1, "retired-profile": previous },
+      });
+      const join = page.getByRole("button", { name: "Join", exact: true });
+      const leave = page.getByRole("button", { name: "Leave", exact: true });
+      const box = required(await join.boundingBox());
+      const clickJoinPosition = () =>
+        page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await clickJoinPosition();
+      const resolveMember = () =>
+        call(page, "complete", "canonical", 0, "resolve", ["p1", "p2"]);
+      if (order === "after") await resolveMember();
+      await call(page, "complete", "join", 0, "reject", "Request timed out");
+      if (order === "before") await resolveMember();
+      await call(page, "responses", [], [false]);
+      await clickJoinPosition();
+      assert.deepEqual(await calls(page, "leave"), []);
+      assert.deepEqual((await snapshot(page)).confirmations, [
+        "Leave this event?",
+      ]);
+      assert.equal(await leave.isEnabled(), true);
+      const p2 = {
+        ...(await call(page, "participant", "p2")),
+        joinedAtMs: 1_000_000,
+      };
+      await call(page, "receive", "event-a", { participants: { p1, p2 } });
+      await call(page, "fresh", "event-a", true);
+      assert.equal(await leave.count(), 0);
+    },
+  );
+}
+
 mounted(
-  "a new arrival preserves the retry deadline for a merged member's failed batch",
+  "a new join time for the same merged profile keeps Leave hidden after a lost response",
+  async (page) => {
+    await call(page, "mount", {
+      mode: "view",
+      loginUid: "another-login",
+      deferredCanonicalIds: true,
+    });
+    const p1 = await call(page, "participant", "p1");
+    const previous = await call(page, "participant", "retired-profile");
+    await call(page, "receive", "event-a", {
+      participants: { p1, "retired-profile": previous },
+    });
+    const join = page.getByRole("button", { name: "Join", exact: true });
+    const leave = page.getByRole("button", { name: "Leave", exact: true });
+    await join.click();
+    await call(page, "complete", "join", 0, "reject", "Request timed out");
+    const participants = {
+      p1,
+      "retired-profile": { ...previous, joinedAtMs: 1_000_000 },
+    };
+    await call(page, "receive", "event-a", { participants });
+    await call(page, "complete", "canonical", 0, "resolve", ["p1", "p2"]);
+    assert.equal(await join.count(), 0);
+    assert.equal(await leave.count(), 0);
+    await call(page, "close");
+    await openEvent(page, "event-a", { participants });
+    await call(page, "complete", "canonical", 1, "resolve", ["p1", "p2"]);
+    assert.equal(await leave.isEnabled(), true);
+  },
+);
+
+mounted(
+  "a corrupt roster splits immediately and a new arrival reuses pending lookups",
   async (page) => {
     await call(page, "mount", {
       mode: "view",
@@ -657,35 +815,46 @@ mounted(
       "reject",
       "profile-id-batch-unresolvable",
     );
-    await call(page, "advance", 1500);
+    const split = [[roster], [["p1", "retired-profile"]], [["unrelated"]]];
+    assert.deepEqual(await calls(page, "canonical"), split);
     const arrival = await call(page, "participant", "arrival");
     await call(page, "receive", "event-a", {
       participants: { ...participants, arrival },
     });
-    await call(page, "advance", 499);
-    assert.deepEqual(await calls(page, "canonical"), [[roster], [["arrival"]]]);
-    await call(page, "complete", "canonical", 1, "resolve", ["arrival"]);
-    await call(page, "advance", 1);
-    assert.deepEqual(await calls(page, "canonical"), [
-      [roster],
-      [["arrival"]],
-      [["p1", "retired-profile"]],
-      [["unrelated"]],
-    ]);
-    await call(page, "complete", "canonical", 2, "resolve", ["p1", "p2"]);
+    assert.deepEqual(await calls(page, "canonical"), [...split, [["arrival"]]]);
+    await call(page, "complete", "canonical", 3, "resolve", ["arrival"]);
+    await call(page, "complete", "canonical", 1, "resolve", ["p1", "p2"]);
     const leave = page.getByRole("button", { name: "Leave", exact: true });
     const join = page.getByRole("button", { name: "Join", exact: true });
     assert.equal(await leave.isVisible(), true);
     assert.equal(await join.count(), 0);
-    await call(page, "complete", "canonical", 3, "reject");
-    await call(page, "advance", 4000);
+    await call(page, "complete", "canonical", 2, "reject");
+    await call(page, "advance", 1999);
+    assert.equal((await calls(page, "canonical")).length, 4);
+    await call(page, "advance", 1);
     const retries = (await calls(page, "canonical")).slice(4);
     assert.deepEqual(retries, [[["unrelated"]]]);
     assert.equal(await leave.isVisible(), true);
     assert.equal(await join.count(), 0);
     await leave.click();
     assert.deepEqual(await calls(page, "leave"), [["event-a"]]);
-    await call(page, "complete", "leave");
+    const error = "profile-ownership-unavailable";
+    await call(page, "complete", "leave", 0, "reject", error);
+    assert.deepEqual((await snapshot(page)).alerts, [error]);
+    assert.equal(await leave.isEnabled(), true);
+    await call(page, "complete", "canonical", 4, "resolve", ["unrelated"]);
+    await leave.click();
+    assert.deepEqual(await calls(page, "leave"), [["event-a"], ["event-a"]]);
+    await call(page, "complete", "leave", 1);
+    await call(page, "receive", "event-a", {
+      participants: {
+        p1: participants.p1,
+        unrelated: participants.unrelated,
+        arrival,
+      },
+    });
+    assert.equal(await leave.count(), 0);
+    assert.equal(await join.isEnabled(), true);
   },
 );
 
@@ -801,7 +970,7 @@ mounted(
     await call(page, "receive", "event-a");
     await call(page, "invoke", "join");
     assert.deepEqual((await snapshot(page)).popups, ["signin"]);
-    assert.equal((await snapshot(page)).hasAttemptedJoin, false);
+    assert.equal((await snapshot(page)).suppressLeave, false);
     await openEvent(page, "event-b");
     await call(page, "open", "event-a");
     await call(page, "fail", "event-a");
@@ -816,7 +985,7 @@ mounted(
     assert.equal((await snapshot(page)).intervals, 1);
     await call(page, "advance", 350);
     assert.deepEqual(await calls(page, "join"), [["event-a"]]);
-    assert.equal((await snapshot(page)).hasAttemptedJoin, true);
+    assert.equal((await snapshot(page)).suppressLeave, true);
   },
 );
 
@@ -881,6 +1050,7 @@ mounted(
       await call(page, "invoke", "join");
       await call(page, "complete", "join", 0, outcome);
       assert.equal((await snapshot(page)).joinDisabled, true);
+      assert.equal((await snapshot(page)).suppressLeave, true);
       await call(page, "invoke", "join");
       assert.deepEqual(await calls(page, "join"), [["event-a"], ["event-b"]]);
       await call(page, "complete", "join", 1);

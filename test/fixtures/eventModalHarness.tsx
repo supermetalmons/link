@@ -547,7 +547,7 @@ export const harness = {
       })),
       modalState: getEventModalState(),
       isJoining: value.isJoining,
-      hasAttemptedJoin: value.hasAttemptedJoin,
+      suppressLeave: value.suppressLeave,
       isLeaving: value.isLeaving,
       isDisqualifying: value.isDisqualifying,
       isPostponing: value.isPostponing,

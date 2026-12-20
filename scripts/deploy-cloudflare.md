@@ -125,6 +125,8 @@ Keep existing request, connection, and smoke-command timeouts that detect stalle
 
 Event read bookmarks are scoped by `EVENT_DB_BOOKMARK_EPOCH`, which must equal the configured `EVENT_DB` UUID. Legacy or foreign bookmarks restart from the primary and receive a current scoped bookmark, including on `304` responses. Rollback candidates must retain the current ENAM bindings and scoped bookmark support.
 
+Before rolling back the API, verify that the candidate still accepts both `{ profileId }` and `{ profileIds }` at `POST /profiles/canonical-id`. Open tabs can keep sending batches after a frontend rollback, even for a single ID. Preserve ordered results, `null` for missing profiles, and the `profile-id-batch-unresolvable` error for corrupt multi-ID lookups. If an older version lacks this support, carry the compatible handler into the rollback build. Check both request formats with `cloud/workers/api/test/profileRoute.test.ts` before promotion and verify authenticated reads afterward.
+
 When Workflow code or its dependencies change, publish the affected owned definitions after promoting the exact Worker version and before uploading another candidate. The helper preserves current Workflow settings and schedules, checks that the selected Worker is both the latest upload and the version serving 100% of traffic, and records the resulting distinct Workflow version IDs. Cloudflare's Workflow publication API has no atomic Worker-version pin, so do not run concurrent Worker uploads or promotions during this command. The helper rechecks both conditions around publication and fails closed on a mismatch. Its dry-run makes read-only provider requests. Omit `--workflow` to select both configured definitions when their shared dependencies change:
 
 ```sh
