@@ -8,7 +8,12 @@ import {
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Game } from "mons-rules";
-import type { SubmitMoveRequest } from "@mons/shared/game-sessions";
+import {
+  compactMove,
+  isMoveCommand,
+  isSocketMoveCommand,
+  type SubmitMoveRequest,
+} from "@mons/shared/game-sessions";
 import {
   MAX_MATCH_FEN_BYTES,
   MAX_MATCH_HISTORY_BYTES,
@@ -457,4 +462,79 @@ test("move decisions reject missing and malformed stored records", () => {
     { fen: "fen", flatMovesString: 1 },
   ])
     assert.throws(() => decideMatchStateMove(value, request), /match-invalid/);
+});
+
+test("compact commands match cumulative semantics through overlapping sends, takebacks and late replies", async () => {
+  const full = cumulativeMove();
+  const command = await compactMove(full, "fen");
+  assert.deepEqual(command.actions, [
+    ["a", "after-a"],
+    ["z", "fen"],
+    ["next", "after-next"],
+  ]);
+  assert.ok(isSocketMoveCommand({ type: "move", id: "m1", command }));
+  for (const [flatMovesString, fen] of [
+    ["moves", "fen"],
+    ["moves-a", "after-a"],
+    ["moves-a-z", "fen"],
+    ["moves-a-z-next", "after-next"],
+    ["moves-a-z-next-next", "later"],
+  ] as const) {
+    const value = matchDocumentFixture({ flatMovesString, fen });
+    assert.deepEqual(
+      decideMatchStateMove(value, command),
+      decideMatchStateMove(value, full),
+    );
+  }
+  for (const [flatMovesString, fen] of [
+    ["moves", "wrong"],
+    ["moves-a", "wrong"],
+    ["other-a-z", "fen"],
+    ["moves-x-z", "fen"],
+    ["", "fen"],
+  ] as const) {
+    assert.throws(
+      () =>
+        decideMatchStateMove(
+          matchDocumentFixture({ flatMovesString, fen }),
+          command,
+        ),
+      /move-chain-conflict/,
+    );
+  }
+  for (const patch of [
+    { v: 1 },
+    { proof: "" },
+    { base: -1 },
+    { base: 2048 },
+    { actions: [] },
+    { actions: [["a-b", "fen"]] },
+    { actions: [["a", ""]] },
+    { actions: Array(65).fill(["a", "b"]) },
+    { flatMovesString: "a" },
+  ]) {
+    assert.equal(isMoveCommand({ ...command, ...patch }), false);
+  }
+});
+
+test("compact commands bind long prefixes without transmitting them or exceeding the history cap", async () => {
+  const history = "m".repeat(MAX_MATCH_HISTORY_BYTES - 2);
+  const input = {
+    ...request,
+    previousFlatMovesString: history,
+    flatMovesString: history + "-a",
+    previousStates: [{ moveCount: 1, fen: "initial" }],
+  };
+  const command = await compactMove(input, "initial");
+  assert.ok(JSON.stringify(command).length < 300);
+  const state = matchDocumentFixture({
+    flatMovesString: history,
+    fen: "initial",
+  });
+  assert.equal(decideMatchStateMove(state, command).outcome, "applied");
+  assert.throws(
+    () =>
+      decideMatchStateMove(state, { ...command, actions: [["ab", "next"]] }),
+    /invalid-request/,
+  );
 });

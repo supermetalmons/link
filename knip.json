@@ -16,6 +16,7 @@
         "scripts/smoke-cloudflare-wagers.ts!",
         "scripts/smoke-cloudflare-invite-metadata.ts!",
         "scripts/smoke-cloudflare-invite-lifecycle.ts!",
+        "scripts/benchmark-multiplayer.ts!",
         "scripts/manage-wager-reservations.ts!",
         "scripts/manage-events.ts!",
         "scripts/manage-match-state.ts!",

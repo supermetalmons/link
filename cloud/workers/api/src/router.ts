@@ -1,3 +1,4 @@
+import { requireMoveProtocolV2 } from "./moveProtocol.ts";
 import {
   MATCH_MOVE_PATH,
   MATCH_SNAPSHOT_PATH,
@@ -5,6 +6,8 @@ import {
 import {
   APPLICATION_DATA_EPOCH,
   APPLICATION_RELEASE_PATH,
+  GAME_PROTOCOL_ACCEPT,
+  usesGameProtocol,
 } from "@mons/shared/data-contract";
 import {
   ApplicationDataUnavailable,
@@ -286,7 +289,8 @@ async function dispatchRequest(
   overrides: RequestDependencies,
   ctx?: WorkerExecutionContext,
 ): Promise<Response> {
-  const pathname = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const pathname = url.pathname;
   const route = routes.find(
     (candidate) =>
       (entrypoint === "fetch" || !candidate.fetchOnly) &&
@@ -303,6 +307,14 @@ async function dispatchRequest(
     move?: MoveAdmission,
   ) => {
     if (!route) return jsonResponse({ ok: false, error: "not-found" }, 404);
+    if (
+      request.method !== "OPTIONS" &&
+      pathname !== MATCH_MOVE_PATH &&
+      usesGameProtocol(url) &&
+      requireMoveProtocolV2(admittedEnv) &&
+      request.headers.get("Accept") !== GAME_PROTOCOL_ACCEPT
+    )
+      return applicationContractResponse(request, "update-required");
     if (route.needsContext) {
       if (!admittedContext)
         return jsonResponse({ ok: false, error: "unavailable" }, 503);

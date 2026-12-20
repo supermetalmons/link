@@ -26,6 +26,7 @@ import {
   isProposeRematchResponse,
   isSurrenderMatchResponse,
   isSubmitMoveResponse,
+  compactMove,
   isReadMatchSnapshotResponse,
   MATCH_MOVE_PATH,
   countMoveHistory,
@@ -48,7 +49,8 @@ import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   MATCH_SYNC_SOCKET_PROTOCOL,
-  isMatchSyncMessage,
+  isMatchSyncUpdate,
+  applyMatchSyncDelta,
   isReadMatchSyncResponse,
   type MatchSyncSnapshot,
 } from "@mons/shared/match-sync";
@@ -242,7 +244,7 @@ async function requestJson(
     try {
       response = await dependencies.fetch(url, {
         ...init,
-        headers: applicationDataHeaders(init.headers),
+        headers: applicationDataHeaders(init.headers, new URL(url)),
         redirect: "error",
         cache: "no-store",
         signal: controller.signal,
@@ -424,6 +426,7 @@ function openMatchChannel(
   let failure: SmokeFailure | null = null;
   let closed = false;
   let heartbeatReceived = false;
+  let revisionReceived = false;
   const waiting = new Set<() => void>();
   const notify = () => {
     for (const check of waiting) check();
@@ -474,22 +477,36 @@ function openMatchChannel(
         return;
       }
       const payload: unknown = JSON.parse(text);
+      if (!isMatchSyncUpdate(payload)) throw new Error();
+      if (payload.type === "revision") {
+        if (
+          !current ||
+          payload.inviteId !== inviteId ||
+          payload.matchId !== matchId ||
+          payload.revision !== current.revision
+        )
+          throw new Error();
+        revisionReceived = true;
+        notify();
+        return;
+      }
+      const next =
+        payload.type === "snapshot"
+          ? payload.snapshot
+          : current && applyMatchSyncDelta(current, payload);
+      const baseline = current ?? previous;
       if (
-        !isMatchSyncMessage(payload) ||
-        payload.snapshot.inviteId !== inviteId ||
-        payload.snapshot.matchId !== matchId ||
-        payload.snapshot.revision < minimumRevision ||
-        (previous &&
-          (payload.snapshot.revision < previous.revision ||
-            (payload.snapshot.revision === previous.revision &&
-              !isDeepStrictEqual(payload.snapshot, previous)))) ||
-        (current &&
-          (payload.snapshot.revision < current.revision ||
-            (payload.snapshot.revision === current.revision &&
-              !isDeepStrictEqual(payload.snapshot, current))))
+        !next ||
+        next.inviteId !== inviteId ||
+        next.matchId !== matchId ||
+        next.revision < minimumRevision ||
+        (baseline &&
+          (next.revision < baseline.revision ||
+            (next.revision === baseline.revision &&
+              !isDeepStrictEqual(next, baseline))))
       )
         throw new Error();
-      current = payload.snapshot;
+      current = next;
       notify();
     } catch {
       fail("Lifecycle match socket received an invalid snapshot.");
@@ -566,7 +583,11 @@ function openMatchChannel(
     async heartbeat(): Promise<void> {
       await waitFor(() => current !== null, "initial snapshot");
       heartbeatReceived = false;
-      const pending = waitFor(() => heartbeatReceived, "heartbeat");
+      revisionReceived = false;
+      const pending = waitFor(
+        () => heartbeatReceived && revisionReceived,
+        "heartbeat",
+      );
       try {
         socket.send(REACTION_HEARTBEAT_REQUEST);
       } catch {
@@ -1164,7 +1185,7 @@ async function verifyLiveMatch(
       options,
       MATCH_MOVE_PATH,
       mover,
-      request,
+      await compactMove(request, current.value.fen),
       dependencies,
     );
     if (
@@ -1201,22 +1222,25 @@ async function verifyLiveMatch(
       dependencies,
     );
   }
-  const legacyMatch = nextLegalMatch(cumulativeMatch);
-  const legacy = {
-    inviteId,
-    matchId,
-    playerId: mover.uid,
-    previousFlatMovesString: latest.flatMovesString,
-    flatMovesString: legacyMatch.flatMovesString,
-    fen: legacyMatch.fen,
-    gameVariant: legacyMatch.gameVariant,
-  };
+  const nextMatch = nextLegalMatch(cumulativeMatch);
+  const nextCommand = await compactMove(
+    {
+      inviteId,
+      matchId,
+      playerId: mover.uid,
+      previousFlatMovesString: latest.flatMovesString,
+      flatMovesString: nextMatch.flatMovesString,
+      fen: nextMatch.fen,
+      gameVariant: nextMatch.gameVariant,
+    },
+    latest.fen,
+  );
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await apiRequest(
       options,
       MATCH_MOVE_PATH,
       mover,
-      legacy,
+      nextCommand,
       dependencies,
     );
     if (
@@ -1228,16 +1252,16 @@ async function verifyLiveMatch(
       (attempt === 1 && result.outcome !== "already-applied")
     )
       throw new SmokeFailure(
-        "Lifecycle legacy API move returned an unexpected acknowledgement.",
+        "Lifecycle compact API move returned an unexpected acknowledgement.",
       );
     if (
       !isDeepStrictEqual(
         (await readMatch(mover.uid, matchId, dependencies, options)).value,
-        legacyMatch,
+        nextMatch,
       )
     )
       throw new SmokeFailure(
-        "Lifecycle legacy API move changed unexpected match state.",
+        "Lifecycle compact API move changed unexpected match state.",
       );
     await verifyMatchChannels(
       options,

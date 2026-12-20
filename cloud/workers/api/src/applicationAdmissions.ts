@@ -7,6 +7,7 @@ import {
   type ApplicationDataControl,
   type ApplicationWriteContext,
 } from "./applicationDataControl.ts";
+import { prepareGuardedInviteRead } from "./automatchReadD1.ts";
 import { classifyD1Failure } from "./d1Failure.ts";
 import {
   MatchStateD1Failure,
@@ -20,11 +21,13 @@ export type ApplicationAdmissionKind =
 export type ApplicationOperation =
   | ApplicationAdmissionKind
   | { kind: "http"; control: ApplicationDataControl }
-  | { kind: "http"; move: true };
+  | { kind: "http"; move: true }
+  | { kind: "socket"; move: true; inviteId: string };
 
 export type MoveAdmission = {
-  timing: ReturnType<typeof createRequestTiming>;
+  timing?: ReturnType<typeof createRequestTiming>;
   result: D1Result | undefined;
+  inviteResults?: D1Result[];
 };
 
 export type ApplicationAdmission = ApplicationWriteContext & {
@@ -101,29 +104,35 @@ export async function beginApplicationAdmission(
             parent?.generation ?? null,
           ),
       ];
+      const moveRequest = typeof operation !== "string" && operation.move;
       const timing =
-        typeof operation !== "string" && operation.move
+        moveRequest && operation.kind === "http"
           ? createRequestTiming({ now: Date.now, repeated: "replace" })
           : undefined;
-      if (timing) {
+      if (moveRequest) {
         readingMove = true;
         statements.push(prepareMatchStateControlRead(session, true));
+        if (operation.kind === "socket")
+          statements.push(
+            ...prepareGuardedInviteRead(session, operation.inviteId),
+          );
       }
       const results = timing
         ? await timing.measure("match", () => session.batch(statements))
         : await session.batch(statements);
       readingMove = false;
-      if (!Array.isArray(results) || (!timing && results.length !== 2))
+      if (!Array.isArray(results) || (!moveRequest && results.length !== 2))
         throw new ApplicationDataUnavailable();
       control = parseApplicationControlResult(results[0]);
       // Only simple migration IDs can be admitted before full identifier validation.
       admitted =
         control.migrationId === null || /^[!-~]+$/.test(control.migrationId);
       assertAdmissionInsert(results[1], admitted ? 1 : 0);
-      if (timing)
+      if (moveRequest)
         move = {
-          timing,
-          result: results.length === 3 ? results[2] : undefined,
+          ...(timing && { timing }),
+          result: results.length === statements.length ? results[2] : undefined,
+          ...(kind === "socket" && { inviteResults: results.slice(3) }),
         };
     } catch (error) {
       if (readingMove) {

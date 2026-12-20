@@ -588,7 +588,7 @@ test("the actual session auth callback tears down participant and spectator reso
       required(captured.socket).protocols,
       canWrite || shared
         ? [
-            shared ? "mons-game-v1" : "mons-reactions-v2",
+            shared ? "mons-game-v2" : "mons-reactions-v2",
             "bearer.header.payload.signature",
             "mons-data-v1",
           ]

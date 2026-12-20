@@ -2,6 +2,7 @@ import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
+  MoveInput,
   SubmitMoveRequest,
   SubmitMoveResponse,
 } from "@mons/shared/game-sessions";
@@ -34,7 +35,7 @@ function harness({
   onRead?: () => void;
 } = {}) {
   const steps: string[] = [];
-  const calls: SubmitMoveRequest[] = [];
+  const calls: MoveInput[] = [];
   const repository: Parameters<typeof submitMove>[2] = {
     async readInviteMetadata(inviteId, signal) {
       assert.equal(inviteId, "invite");

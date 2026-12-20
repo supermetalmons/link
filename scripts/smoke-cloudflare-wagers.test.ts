@@ -213,6 +213,11 @@ function model({ fresh = false, failFirstResolve = false } = {}) {
       const url = new URL(String(input));
       const method = init?.method || "GET";
       const headers = new Headers(init?.headers);
+      if (
+        url.pathname === "/invites/create" ||
+        url.pathname === "/invites/join"
+      )
+        assert.equal(headers.get("Accept"), "application/json; mons-game=2");
       const rawBody = typeof init?.body === "string" ? init.body : "";
       const body =
         rawBody &&

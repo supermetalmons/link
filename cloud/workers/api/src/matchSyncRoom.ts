@@ -2,14 +2,15 @@ import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import {
   MATCH_SYNC_REFRESH_MS,
   MATCH_SYNC_SOCKET_PROTOCOL,
-  type MatchSyncMessage,
+  MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
   type MatchSyncSnapshot,
 } from "@mons/shared/match-sync";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import type { InviteMetadataReadResult } from "./inviteMetadata.ts";
 import {
-  assertMatchSyncEnvelope,
+  createMatchSyncDelta,
   createMatchSyncSnapshot,
+  encodeMatchSyncSnapshot,
   isRegisteredSyncMatch,
   type MatchSyncMetadata,
   type MatchSyncReadResult,
@@ -22,6 +23,7 @@ import {
   socketAttachmentInviteKey,
   socketAttachmentMatchKey,
   socketAttachmentMatches,
+  socketAttachmentV2,
   untrimmedSocketMatchKey,
   type InviteSocketAccessPolicy,
   type MatchSocketAttachment,
@@ -70,6 +72,7 @@ type MatchReadState = {
 };
 
 type MatchRoomDependencies = {
+  snapshotsOnly: boolean;
   pinInvite: (inviteId: SocketInviteKey) => asserts inviteId is string;
   readMetadata: (inviteId: string) => Promise<InviteMetadataReadResult>;
   inviteGeneration: () => number;
@@ -174,29 +177,36 @@ export class MatchSyncRoom {
   private apply(
     snapshot: MatchSyncSnapshot,
     metadata: MatchSyncMetadata,
+    previous = this.snapshots.read(snapshot.matchId)?.snapshot,
   ): MatchSyncSnapshot {
-    const stored = this.snapshots.read(snapshot.matchId);
-    const previousRevision = stored?.revision ?? 0;
-    const comparison = { ...snapshot, revision: previousRevision };
-    const changed = JSON.stringify(comparison) !== stored?.snapshot_json;
-    if (changed && previousRevision >= Number.MAX_SAFE_INTEGER)
-      throw new Error("match-sync-revision-exhausted");
-    const next = {
-      ...comparison,
-      revision: changed ? previousRevision + 1 : previousRevision,
-    };
-    assertMatchSyncEnvelope(next);
-    if (changed) {
-      this.snapshots.write(next.matchId, JSON.stringify(next), next.revision);
+    const previousRevision = previous?.revision ?? 0;
+    const next = { ...snapshot, revision: previousRevision + 1 };
+    const delta =
+      !this.dependencies.snapshotsOnly &&
+      previous &&
+      createMatchSyncDelta(previous, next);
+    if (
+      previous &&
+      !delta &&
+      JSON.stringify({ ...snapshot, revision: previousRevision }) ===
+        JSON.stringify(previous)
+    ) {
+      this.updateSubscribers(snapshot.matchId, metadata, null);
+      return previous;
     }
-    const message = changed
-      ? JSON.stringify({
-          schemaVersion: 1,
-          type: "snapshot",
-          snapshot: next,
-        } satisfies MatchSyncMessage)
-      : null;
-    this.updateSubscribers(next.matchId, metadata, message);
+    if (previousRevision >= Number.MAX_SAFE_INTEGER)
+      throw new Error("match-sync-revision-exhausted");
+    const encoded = encodeMatchSyncSnapshot(next);
+    const patch = delta ? JSON.stringify(delta) : null;
+    this.snapshots.write(next.matchId, encoded.snapshotJson, next.revision);
+    this.updateSubscribers(
+      next.matchId,
+      metadata,
+      encoded.message,
+      patch && new TextEncoder().encode(patch).byteLength < encoded.bytes
+        ? patch
+        : null,
+    );
     return next;
   }
 
@@ -204,8 +214,10 @@ export class MatchSyncRoom {
     matchId: string,
     metadata: MatchSyncMetadata,
     message: string | null,
+    patch: string | null = null,
   ): void {
     const payload = channelPayload("matches", message);
+    const delta = patch === null ? null : channelPayload("matches", patch);
     this.dependencies.socketSessions.broadcast(
       this.ctx.getWebSockets(channelSocketTag("matches")),
       (socket, attachment) => {
@@ -215,7 +227,9 @@ export class MatchSyncRoom {
         )
           return null;
         if (this.dependencies.canReceive(attachment, metadata))
-          return payload(attachment);
+          return delta && socketAttachmentV2(attachment)
+            ? delta(attachment)
+            : payload(attachment);
         socket.close(1008, "Invite access changed");
         return null;
       },
@@ -364,6 +378,7 @@ export class MatchSyncRoom {
                 pair.opponentMatch,
               ),
               metadata,
+              reusable?.snapshot,
             );
             state.projection = {
               sourceEpoch: pair.epoch,
@@ -571,9 +586,15 @@ export class MatchSyncRoom {
         >,
       });
     }
+    const protocol =
+      !this.dependencies.socketSessions.requireV2 &&
+      request.headers.get("Sec-WebSocket-Protocol") ===
+        MATCH_SYNC_LEGACY_SOCKET_PROTOCOL
+        ? MATCH_SYNC_LEGACY_SOCKET_PROTOCOL
+        : MATCH_SYNC_SOCKET_PROTOCOL;
     const parsed = readSocketAdmission(request, {
       headerPrefix: "Match",
-      protocol: MATCH_SYNC_SOCKET_PROTOCOL,
+      protocol,
       actorUid,
     });
     if (parsed.status === "invalid")
@@ -634,7 +655,7 @@ export class MatchSyncRoom {
         });
       const attachment: MatchSocketAttachment = {
         channel: "matches",
-        schemaVersion: 1,
+        schemaVersion: protocol === MATCH_SYNC_SOCKET_PROTOCOL ? 2 : 1,
         inviteId,
         matchId,
         role,
@@ -667,7 +688,7 @@ export class MatchSyncRoom {
           type: "snapshot",
           snapshot: latest.snapshot,
         },
-        MATCH_SYNC_SOCKET_PROTOCOL,
+        protocol,
       );
     } catch {
       if (acceptedSocket) {

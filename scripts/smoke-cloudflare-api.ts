@@ -612,7 +612,7 @@ async function request(
   expectedStatus: number | readonly number[],
   dependencies: Dependencies,
 ): Promise<{ response: Response; body: string }> {
-  const headers = applicationDataHeaders(init.headers);
+  const headers = applicationDataHeaders(init.headers, new URL(url));
   const session = dependencies.session;
   if (
     session &&

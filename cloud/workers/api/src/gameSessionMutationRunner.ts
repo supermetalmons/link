@@ -69,7 +69,12 @@ async function mutationFingerprint(
 ): Promise<string> {
   const presentation =
     "emojiId" in request ? [request.emojiId, request.aura] : [null, null];
-  const matchId = "matchId" in request ? request.matchId : null;
+  const matchId =
+    "matchId" in request
+      ? request.matchId
+      : "pendingMatchId" in request
+        ? request.pendingMatchId
+        : null;
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(

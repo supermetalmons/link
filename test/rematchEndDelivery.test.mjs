@@ -70,7 +70,7 @@ function harness(options = {}) {
       return options.submit?.(value);
     },
     onError: (error) => errors.push(error),
-    onConfirmed: (value) => confirmed.push(value),
+    onSettled: (value) => confirmed.push(value),
     setTimer: (callback, delayMs) => {
       const id = ++nextTimer;
       timers.set(id, { callback, delayMs });
@@ -315,6 +315,38 @@ test("late completion cannot clear a newer intent", async () => {
   assert.deepEqual(h.confirmed, [record, nextRecord]);
 });
 
+test("classifying a legacy cancellation cannot overwrite a newer saved end", () => {
+  const h = harness({ online: false });
+  h.delivery.accept(record);
+  const newer = JSON.stringify({ version: 1, record: nextRecord });
+  h.entries.set(key, newer);
+  h.delivery.rememberCancellation(record.operationId);
+  assert.equal(h.delivery.pending?.cancelPending, true);
+  assert.equal(h.entries.get(key), newer);
+  h.delivery.confirm();
+  assert.equal(h.entries.get(key), newer);
+});
+
+test("a failed cancellation upgrade keeps the intent in memory and removes the ambiguous saved end", async () => {
+  const entries = new Map([[key, JSON.stringify({ version: 1, record })]]);
+  const quota = new DOMException("storage full", "QuotaExceededError");
+  const h = harness({
+    storage: {
+      getItem: (key) => entries.get(key) ?? null,
+      setItem: () => {
+        throw quota;
+      },
+      removeItem: (key) => entries.delete(key),
+    },
+  });
+  h.delivery.rememberCancellation(record.operationId);
+  assert.deepEqual(h.errors, [quota]);
+  assert.equal(harness({ entries }).delivery.pending, null);
+  h.delivery.refresh();
+  await settle();
+  assert.deepEqual(h.calls, [{ ...record, cancelPending: true }]);
+});
+
 test("unavailable persistence keeps the end in memory through retries", async () => {
   for (const storage of [
     null,
@@ -363,6 +395,14 @@ test("invalid or mismatched stored records never submit", () => {
     JSON.stringify({ version: 1, record: { ...record, loginUid: "other" } }),
     JSON.stringify({ version: 1, record: { ...record, matchId: "other1" } }),
     JSON.stringify({ version: 1, record: { ...record, actorUid: "../other" } }),
+    JSON.stringify({
+      version: 1,
+      record: { ...record, cancelPending: "true" },
+    }),
+    JSON.stringify({
+      version: 1,
+      record: { ...record, matchId: record.inviteId, cancelPending: true },
+    }),
   ]) {
     const h = harness({ entries: new Map([[key, value]]) });
     h.delivery.refresh();

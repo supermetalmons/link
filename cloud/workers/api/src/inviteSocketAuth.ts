@@ -6,6 +6,21 @@ import {
 import { AuthApiFailure } from "./authErrors.ts";
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
 
+export function selectMatchSocketProtocol(
+  request: Request,
+  current: string,
+  legacy: string,
+  requireV2: boolean,
+): string {
+  return !requireV2 &&
+    request.headers
+      .get("Sec-WebSocket-Protocol")
+      ?.split(",")
+      .some((value) => value.trim() === legacy)
+    ? legacy
+    : current;
+}
+
 export function readInviteSocketToken(
   request: Request,
   protocol: string,

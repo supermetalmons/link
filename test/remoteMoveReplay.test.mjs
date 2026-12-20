@@ -1,4 +1,5 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
+import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -11,6 +12,8 @@ registerTypeScriptTestHooks();
 
 const { createRemoteMoveSyncController } =
   await import("../src/game/remoteMoveSyncController.ts");
+const { getTrustedGameFromMatchPair } =
+  await import("../src/game/historicalMatchModels.ts");
 
 const source = ts.createSourceFile(
   "gameController.ts",
@@ -22,8 +25,11 @@ const source = ts.createSourceFile(
   true,
 );
 const functionNames = [
+  "clearBoardViewInputs",
   "didReceiveMatchUpdates",
   "didReceiveMatchUpdate",
+  "canEndOnlineMatch",
+  "syncOnlineRematchControls",
   "installInitialGameHydration",
   "installTrustedGameForMatch",
   "bindVerifiedGameToMatch",
@@ -71,13 +77,14 @@ const { outputText } = ts.transpileModule(
  * @typedef {import("@mons/shared/game-sessions").GameSessionMatch} Match
  * @typedef {Extract<import("mons-rules").InputResolution, {kind: "complete"}>} CompleteOutput
  * @typedef {{gameModel: Game; whiteMovesCount: number; blackMovesCount: number}} TrustedGame
- * @typedef {{receive(match: Match, id?: string): void; receiveBatch(matches: Match[], id?: string, isActive?: () => boolean): void; game(): Game; counts(): {white: number; black: number}; initialized(): boolean; install(game: Game): void}} ReplayApi
+ * @typedef {{receive(match: Match, id?: string): void; receiveBatch(matches: Match[], id?: string, isActive?: () => boolean, ownAdvance?: Match): void; recordProcessedMove(color: Match["color"]): void; game(): Game; counts(): {white: number; black: number}; initialized(): boolean; install(game: Game): void}} ReplayApi
  * @typedef {ReplayApi & {invalidate(matchId?: string): void; installFresh(): void}} ReplayControl
- * @param {{historical?: boolean; connected?: boolean; onOutput?: (output: CompleteOutput, api: ReplayControl) => void; trustedGame?: TrustedGame}} [options]
+ * @param {{historical?: boolean; connected?: boolean; isWatchOnly?: boolean; onOutput?: (output: CompleteOutput, api: ReplayControl) => void; trustedGame?: TrustedGame}} [options]
  */
 function harness({
   historical = false,
   connected = true,
+  isWatchOnly = true,
   onOutput,
   trustedGame,
 } = {}) {
@@ -114,15 +121,23 @@ function harness({
     createRemoteMoveSyncController,
     connection: {
       getActiveMatchId: () => activeMatchId,
+      getRematchSeriesDescriptor: () => ({
+        matches: [{ isActiveMatch: true, isPendingResponse: false }],
+      }),
       rematchSeriesEndIsIndicated: () => false,
+      isCurrentInviteEventOwned: () => false,
     },
     getSessionGuard: () => {
       const captured = sessionVersion;
       return () => captured === sessionVersion;
     },
-    isWatchOnly: true,
-    isMoveHistoryPopupOpen: false,
+    isWatchOnly,
+    isMoveHistoryPopupOpen: () => false,
+    getHistoricalWinnerByTimerColor: noop,
+    getHistoricalResignedColor: noop,
     Board: {
+      removeHighlights: noop,
+      hideItemSelectionOrConfirmationOverlay: noop,
       setupPlayerId: noop,
       updateEmojiAndAuraIfNeeded: noop,
       stopMonsBoardAsDisplayAnimations: noop,
@@ -144,6 +159,7 @@ function harness({
     syncWagerOutcome: noop,
     triggerMoveHistoryPopupReload: () => popupReloads++,
     matchTimers: {
+      setStash: noop,
       update: (
         /** @type {boolean} */ _onConnect,
         /** @type {Match} */ match,
@@ -197,7 +213,8 @@ function harness({
       `${outputText}
     return {
       receive: (match, id = "match") => didReceiveMatchUpdate(match, match.color, id),
-      receiveBatch: (matches, id = "match", isActive = () => true) => didReceiveMatchUpdates(new Map(matches.map(match => [match.color, match])), id, isActive),
+      receiveBatch: (matches, id = "match", isActive = () => true, ownAdvance) => didReceiveMatchUpdates(new Map(matches.map(match => [match.color, match])), id, isActive, ownAdvance && {match: ownAdvance, movesAdvanced: true}),
+      recordProcessedMove: remoteMoveSync.recordProcessedMove,
       game: () => game,
       counts: () => ({ white: remoteMoveSync.getProcessedCount("white"), black: remoteMoveSync.getProcessedCount("black") }),
       initialized: () => remoteMoveSync.hasInitializedBothSides(),
@@ -212,6 +229,7 @@ function harness({
     surrendered,
     timers,
     contentReady,
+    isGameOver: () => session.isGameOver,
     popupReloads: () => popupReloads,
     invalidate: (matchId = activeMatchId) => {
       activeMatchId = matchId;
@@ -373,6 +391,37 @@ test("cumulative snapshots drain both colors across three turns in either arriva
   }
 });
 
+test("a combined update replays only the suffix after local play from either side", () => {
+  const { game, ordered, snapshots } = threeTurns();
+  for (const actor of /** @type {const} */ (["white", "black"])) {
+    const opponent = actor === "white" ? "black" : "white";
+    for (const historical of [true, false]) {
+      const h = harness({ historical, isWatchOnly: false });
+      const local = h.game();
+      if (local.activeColor !== actor) h.receive(snapshots[opponent]);
+      assert.equal(local.activeColor, actor);
+      const move = required(ordered[h.played.length]);
+      assert.equal(local.playFen(move).kind, "complete");
+      h.recordProcessedMove(actor);
+      const remaining = ordered.slice(h.played.length);
+      const reloads = h.popupReloads();
+      h.played.length = 0;
+      h.rendered.length = 0;
+      h.receiveBatch(
+        [snapshots[opponent]],
+        "match",
+        () => true,
+        snapshots[actor],
+      );
+      h.receive(snapshots[opponent]);
+      assert.deepEqual(h.played, remaining);
+      assert.deepEqual(h.rendered, historical ? [] : remaining);
+      assert.equal(h.popupReloads(), reloads + 1);
+      assert.equal(h.game().toFen(), game.toFen());
+    }
+  }
+});
+
 test("batched moves and takebacks replay every input even when the final FEN is unchanged", () => {
   const game = new Game();
   const originalFen = game.toFen();
@@ -519,6 +568,34 @@ test("trusted hydration seeds both move counts and never replays the verified sn
   assert.deepEqual(h.played, []);
   assert.deepEqual(h.counts(), { white: 12, black: 6 });
   assert.equal(h.initialized(), true);
+});
+
+test("restoring a scored game sets its result without replaying the winning move", () => {
+  for (const completed of [true, false]) {
+    const pair = canonicalScoreMatchPair({ completed });
+    const trustedGame = required(
+      getTrustedGameFromMatchPair(
+        {
+          matchId: "match",
+          hostPlayerId: "host",
+          guestPlayerId: "guest",
+          ...pair,
+        },
+        (fen) => (typeof fen === "string" ? (Game.fromFen(fen) ?? null) : null),
+      ),
+    );
+    for (const isWatchOnly of [true, false]) {
+      const h = harness({ connected: false, trustedGame, isWatchOnly });
+      h.receiveBatch([pair.hostMatch, pair.guestMatch]);
+      assert.equal(h.isGameOver(), completed);
+      assert.equal(
+        required(h.contentReady[0]).canPlay,
+        !completed && !isWatchOnly,
+      );
+      assert.deepEqual(h.played, []);
+      assert.deepEqual(h.rendered, []);
+    }
+  }
 });
 
 test("trusted hydration initializes both sides even when their histories are empty", () => {

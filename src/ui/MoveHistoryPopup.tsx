@@ -19,11 +19,9 @@ import type {
 import { colors } from "../content/boardStyles";
 import { emojis } from "../content/emojis";
 import {
-  getMoveHistoryPopupFollowingLatest,
-  setMoveHistoryPopupFollowingLatest,
-  setMoveHistoryPopupState,
+  getMoveHistorySelection,
+  setMoveHistorySelection,
   subscribeMoveHistoryPopupReload,
-  subscribeMoveHistoryPopupSelectionReset,
 } from "./controls/moveHistoryPopupStore";
 
 const ITEM_HEIGHT = 24;
@@ -298,24 +296,28 @@ const EventText = styled.span`
   line-height: 1;
 `;
 
+function readHistory(): MoveHistoryEntry[] {
+  try {
+    return getVerboseTrackingEntities();
+  } catch {
+    return [{ segments: [] }];
+  }
+}
+
+function selectedMoveIndex(latest: number): number {
+  const selected = getMoveHistorySelection();
+  return typeof selected === "number" ? Math.min(selected, latest) : latest;
+}
+
 const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const { assets } = useGameAssets();
-  const [version, setVersion] = React.useState(0);
-  const items = React.useMemo<MoveHistoryEntry[]>(() => {
-    void version;
-    try {
-      return getVerboseTrackingEntities();
-    } catch {
-      return [{ segments: [] }];
-    }
-  }, [version]);
+  const [items, setItems] = React.useState(readHistory);
   const [selectedIndex, setSelectedIndex] = React.useState(items.length - 1);
-  const selectedIndexRef = React.useRef(selectedIndex);
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const isDraggingRef = React.useRef(false);
   const startYRef = React.useRef(0);
   const startScrollTopRef = React.useRef(0);
-  const pendingScrollIndexRef = React.useRef<number | null>(items.length - 1);
+  const resumeLatestRef = React.useRef(false);
   const [isAtTop, setIsAtTop] = React.useState(false);
 
   React.useLayoutEffect(() => {
@@ -323,14 +325,15 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
     if (!el) {
       return;
     }
-    if (pendingScrollIndexRef.current !== null) {
-      const target = pendingScrollIndexRef.current;
-      pendingScrollIndexRef.current = null;
-      el.scrollTop = target * ITEM_HEIGHT;
+    const latest = items.length - 1;
+    el.scrollTop = selectedMoveIndex(latest) * ITEM_HEIGHT;
+    setIsAtTop(el.scrollTop <= 1);
+    if (resumeLatestRef.current) {
+      resumeLatestRef.current = false;
+      if (getMoveHistorySelection() === "latest")
+        didSelectVerboseTrackingEntity(latest);
     }
-    const atTop = el.scrollTop <= 1;
-    setIsAtTop((prev) => (prev === atTop ? prev : atTop));
-  }, [items.length, selectedIndex, version]);
+  }, [items]);
 
   const handleScroll = React.useCallback(() => {
     const el = scrollRef.current;
@@ -339,9 +342,10 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
     setIsAtTop((prev) => (prev === atTop ? prev : atTop));
     const newIndex = Math.round(el.scrollTop / ITEM_HEIGHT);
     const clamped = Math.max(0, Math.min(items.length - 1, newIndex));
-    if (clamped !== selectedIndexRef.current) {
-      selectedIndexRef.current = clamped;
-      setMoveHistoryPopupFollowingLatest(clamped >= items.length - 1);
+    if (clamped !== selectedMoveIndex(items.length - 1)) {
+      setMoveHistorySelection(
+        clamped === items.length - 1 ? "latest" : clamped,
+      );
       setSelectedIndex(clamped);
       setSnapshotIndex(null);
       didSelectVerboseTrackingEntity(clamped);
@@ -402,9 +406,9 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const handleFlipBoard = React.useCallback(
     (e: React.MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      didToggleMoveHistoryBoardFlip(selectedIndexRef.current);
+      didToggleMoveHistoryBoardFlip(selectedIndex);
     },
-    [],
+    [selectedIndex],
   );
 
   const handleItemClick = React.useCallback(
@@ -434,8 +438,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
         return;
       }
 
-      selectedIndexRef.current = index;
-      setMoveHistoryPopupFollowingLatest(index >= items.length - 1);
+      setMoveHistorySelection(index === items.length - 1 ? "latest" : index);
       setSelectedIndex(index);
       const el = scrollRef.current;
       if (el) {
@@ -447,63 +450,24 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   );
 
   React.useEffect(() => {
-    setMoveHistoryPopupState(true, true);
     try {
       didOpenMoveHistoryPopup();
     } catch {}
 
     const unsubscribe = subscribeMoveHistoryPopupReload(() => {
-      let newItems: MoveHistoryEntry[];
-      try {
-        newItems = getVerboseTrackingEntities();
-      } catch {
-        newItems = [{ segments: [] }];
-      }
-      const newLatest = Math.max(0, newItems.length - 1);
-      const currentSel = selectedIndexRef.current;
-      const wasFollowing = getMoveHistoryPopupFollowingLatest();
-
-      let newSelection: number;
-      if (wasFollowing || currentSel >= newLatest) {
-        newSelection = newLatest;
-        setMoveHistoryPopupFollowingLatest(true);
-      } else {
-        newSelection = Math.min(currentSel, newLatest);
-        setMoveHistoryPopupFollowingLatest(newSelection >= newLatest);
-      }
-
-      selectedIndexRef.current = newSelection;
-      pendingScrollIndexRef.current = newSelection;
-      setSelectedIndex(newSelection);
+      const nextItems = readHistory();
+      const latest = nextItems.length - 1;
+      const index = selectedMoveIndex(latest);
+      if (typeof getMoveHistorySelection() === "number" && index === latest)
+        resumeLatestRef.current = true;
+      setMoveHistorySelection(index === latest ? "latest" : index);
+      setSelectedIndex(index);
       setSnapshotIndex(null);
-      setVersion((v) => v + 1);
-
-      if (getMoveHistoryPopupFollowingLatest() && !wasFollowing) {
-        queueMicrotask(() => didSelectVerboseTrackingEntity(newSelection));
-      }
+      setItems(nextItems);
     });
-
-    const unsubscribeSelectionReset = subscribeMoveHistoryPopupSelectionReset(
-      () => {
-        let newItems: MoveHistoryEntry[];
-        try {
-          newItems = getVerboseTrackingEntities();
-        } catch {
-          newItems = [{ segments: [] }];
-        }
-        const newLatest = Math.max(0, newItems.length - 1);
-        setMoveHistoryPopupFollowingLatest(true);
-        selectedIndexRef.current = newLatest;
-        pendingScrollIndexRef.current = newLatest;
-        setSelectedIndex(newLatest);
-        setVersion((v) => v + 1);
-      },
-    );
 
     return () => {
       unsubscribe();
-      unsubscribeSelectionReset();
-      setMoveHistoryPopupState(false, false);
       try {
         didDismissMoveHistoryPopup();
       } catch {}
@@ -665,6 +629,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
           {items.map((entry, index) => (
             <WheelItem
               key={index}
+              aria-current={index === selectedIndex ? "step" : undefined}
               $isSelected={index === selectedIndex}
               $distance={getDistance(index)}
               onClick={() => handleItemClick(index)}

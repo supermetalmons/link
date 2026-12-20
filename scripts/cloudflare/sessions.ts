@@ -16,12 +16,20 @@ export type ToolSession = SessionTokenResponse & {
 
 export class SessionRequestError extends Error {
   readonly retryable: boolean;
+  readonly retryAfterMs: number | undefined;
 
-  constructor(message: string, retryable: boolean) {
+  constructor(message: string, retryable: boolean, retryAfterMs?: number) {
     super(message);
     this.name = "SessionRequestError";
     this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+function logoutRetryAfterMs(headers: Headers): number {
+  const value = headers.get("Retry-After") ?? "";
+  const seconds = /^\d+$/.test(value) ? Number(value) : 60;
+  return Math.min(seconds, 60) * 1000;
 }
 
 export function createSessionRequest(): SessionCreateRequest {
@@ -60,15 +68,15 @@ async function sessionRequest(
       true,
     );
   }
-  if (path === "logout" && response.status === 204) {
-    await response.body?.cancel();
-    return null;
-  }
   if (path === "logout" || response.status !== 200 || !response.body) {
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => undefined);
+    if (path === "logout" && response.status === 204) return null;
     throw new SessionRequestError(
       `Cloudflare session ${path} returned ${response.status}.`,
       response.status >= 500,
+      path === "logout" && response.status === 429
+        ? logoutRetryAfterMs(response.headers)
+        : undefined,
     );
   }
   const reader = response.body.getReader();
@@ -76,7 +84,12 @@ async function sessionRequest(
   let size = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch(() => {
+        throw new SessionRequestError(
+          `Cloudflare session ${path} response was interrupted.`,
+          true,
+        );
+      });
       if (done) break;
       size += value.byteLength;
       if (size > 16_384) throw new Error("Oversized session response.");
@@ -85,8 +98,9 @@ async function sessionRequest(
     return JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
     ) as unknown;
-  } catch {
-    await reader.cancel().catch(() => undefined);
+  } catch (error) {
+    void reader.cancel().catch(() => undefined);
+    if (error instanceof SessionRequestError) throw error;
     throw new Error("Cloudflare session response was invalid.");
   } finally {
     reader.releaseLock();

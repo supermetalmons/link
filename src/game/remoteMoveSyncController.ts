@@ -60,6 +60,9 @@ export const createRemoteMoveSyncController = (
     }
   };
 
+  const recordProcessedMove = (color: string): void =>
+    setProcessedCount(color, getProcessedCount(color) + 1);
+
   const setProcessedCounts = (
     whiteMovesCount: number,
     blackMovesCount: number,
@@ -193,7 +196,7 @@ export const createRemoteMoveSyncController = (
       if (output.kind !== "complete") {
         break;
       }
-      setProcessedCount(color, processedMovesCount + 1);
+      recordProcessedMove(color);
       didMutate = true;
       if (shouldRenderLiveBoard) {
         deps.onReplayOutput(output);
@@ -207,6 +210,7 @@ export const createRemoteMoveSyncController = (
     resetProgress,
     getProcessedCount,
     setProcessedCount,
+    recordProcessedMove,
     setProcessedCounts,
     hasInitializedBothSides,
     bindVerifiedGame,

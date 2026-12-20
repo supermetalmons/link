@@ -1,6 +1,6 @@
 import {
-  isSubmitMoveRequest,
-  type SubmitMoveRequest,
+  isMoveInput,
+  type MoveInput,
   type SubmitMoveResponse,
 } from "@mons/shared/game-sessions";
 import { AuthApiFailure } from "./authErrors.ts";
@@ -13,7 +13,7 @@ import {
 import type { RequestIdentity } from "./requestIdentity.ts";
 
 export type SubmitMoveDependencies = MatchMutationAdmissionDependencies & {
-  submitCanonical: (request: SubmitMoveRequest) => Promise<SubmitMoveResponse>;
+  submitCanonical: (request: MoveInput) => Promise<SubmitMoveResponse>;
 };
 
 export async function enforceMatchMoveRateLimit(
@@ -29,11 +29,11 @@ export async function enforceMatchMoveRateLimit(
 
 export async function submitMove(
   identity: RequestIdentity,
-  request: SubmitMoveRequest,
+  request: MoveInput,
   repository: MatchMutationRepository,
   dependencies: SubmitMoveDependencies,
 ): Promise<SubmitMoveResponse> {
-  if (!isSubmitMoveRequest(request)) {
+  if (!isMoveInput(request)) {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
   }
   await authorizeMatchMutation(identity, request, repository, dependencies);

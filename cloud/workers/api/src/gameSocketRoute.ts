@@ -1,5 +1,8 @@
 import type { ApiParameters } from "@mons/shared/api-contracts";
-import { GAME_SOCKET_PROTOCOL } from "@mons/shared/game-socket";
+import {
+  GAME_SOCKET_PROTOCOL,
+  GAME_SOCKET_LEGACY_PROTOCOL,
+} from "@mons/shared/game-socket";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import {
   authJsonResponse,
@@ -15,7 +18,11 @@ import {
   type InviteReadRouteDependencies,
   resolveInviteReadRole,
 } from "./inviteReadRoute.ts";
-import { readInviteSocketToken } from "./inviteSocketAuth.ts";
+import { requireMoveProtocolV2 } from "./moveProtocol.ts";
+import {
+  readInviteSocketToken,
+  selectMatchSocketProtocol,
+} from "./inviteSocketAuth.ts";
 import { isPresentationMatchId } from "./matchPresentationAccess.ts";
 import { isRegisteredSyncMatch } from "./matchSync.ts";
 import { enforceRateLimit } from "./rateLimit.ts";
@@ -104,11 +111,13 @@ export async function handleGameSocketRoute(
     const ip = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
     if (ip.length > 64)
       throw new AuthApiFailure(400, "invalid-argument", "invalid-ip");
-    const token = readInviteSocketToken(
+    const protocol = selectMatchSocketProtocol(
       request,
       GAME_SOCKET_PROTOCOL,
-      "invalid-game-auth",
+      GAME_SOCKET_LEGACY_PROTOCOL,
+      requireMoveProtocolV2(env),
     );
+    const token = readInviteSocketToken(request, protocol, "invalid-game-auth");
     const identity = token
       ? await (dependencies.verifyIdentity || verifySessionRequest)(
           new Request(request.url, {
@@ -157,7 +166,7 @@ export async function handleGameSocketRoute(
       new Request("https://room.internal/game/socket", {
         headers: {
           Upgrade: "websocket",
-          "Sec-WebSocket-Protocol": GAME_SOCKET_PROTOCOL,
+          "Sec-WebSocket-Protocol": protocol,
           "X-Mons-Game-Invite": encodeURIComponent(inviteId),
           "X-Mons-Game-Match": encodeURIComponent(matchId),
           "X-Mons-Game-Host": encodeURIComponent(hostId),
@@ -167,6 +176,9 @@ export async function handleGameSocketRoute(
           "X-Mons-Game-Authenticated": identity ? "1" : "0",
           ...(actorUid
             ? { "X-Mons-Game-Actor": encodeURIComponent(actorUid) }
+            : {}),
+          ...(protocol === GAME_SOCKET_PROTOCOL && actorUid && identity
+            ? { "X-Mons-Game-Login": encodeURIComponent(identity.uid) }
             : {}),
           ...socketSessionHeaders(identity),
         },

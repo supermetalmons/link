@@ -11,6 +11,7 @@ import {
   moveDeliveryStorageKey,
 } from "../src/connection/moveDelivery.ts";
 import {
+  isUnconditionalRematchEnd,
   RematchEndDelivery,
   rematchEndDeliveryStorageKey,
   REMATCH_END_STORAGE_PREFIX,
@@ -73,7 +74,7 @@ const methods = names.map((name) => {
   return method.getText(source);
 });
 const { outputText } = ts.transpileModule(
-  `class Connection { ${methods.join("\n")} }`.replaceAll(
+  `class Connection { maybeRefreshContextAfterRematchMetadata() {} ${methods.join("\n")} }`.replaceAll(
     "import.meta.env.DEV",
     "false",
   ),
@@ -112,7 +113,7 @@ const scope = {
  * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
  * @typedef {import("../src/services/authApi.ts").AuthTokenProvider} TokenProvider
  * @typedef {import("@mons/shared/game-sessions").SubmitMoveResponse} MoveResponse
- * @typedef {import("@mons/shared/game-sessions").SubmitMoveRequest} MoveRequest
+ * @typedef {Parameters<GameplayApi["submitMoveViaApi"]>[0]} MoveRequest
  * @typedef {{fen: string; status?: string; timer?: string; emojiId?: number; flatMovesString?: string; gameVariant?: string}} LocalMatchProbe
  * @typedef {{inviteId: string; matchId?: string; playerId?: string; opponentId?: string; operationId?: string}} TerminalRequest
  * @typedef {"surrender" | "timer" | "claim" | "rating" | "wager" | "end" | "rematch"} TerminalKind
@@ -208,6 +209,7 @@ function harness({ token, records = new Map(), onTerminal, onReconnect } = {}) {
     isCompletedMatchPair,
     MoveDelivery,
     moveDeliveryStorageKey,
+    isUnconditionalRematchEnd,
     RematchEndDelivery,
     rematchEndDeliveryStorageKey,
     REMATCH_END_STORAGE_PREFIX,

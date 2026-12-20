@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { GAME_SOCKET_PROTOCOL } from "@mons/shared/game-socket";
+import {
+  GAME_SOCKET_PROTOCOL,
+  GAME_SOCKET_LEGACY_PROTOCOL,
+} from "@mons/shared/game-socket";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import { GameSessionTransitionFailure } from "../src/gameSessionCodec.ts";
 import { assertNoGameSessionResourceTransition } from "../src/gameSessionTransitions.ts";
@@ -116,6 +119,7 @@ test("participant upgrades perform one guarded invite read and forward only trus
           : {}),
         "X-Mons-Game-Role": "spectator",
         "X-Mons-Game-Actor": "other",
+        "X-Mons-Game-Login": "other",
         "X-Mons-Session-Id": "other",
         Cookie: "foo=bar",
       }),
@@ -144,6 +148,7 @@ test("participant upgrades perform one guarded invite read and forward only trus
       "x-mons-game-guest": "guest%2Blogin",
       "x-mons-game-role": role,
       "x-mons-game-actor": encodeURIComponent(uid),
+      "x-mons-game-login": encodeURIComponent(uid),
       "x-mons-game-ip": ip,
       "x-mons-game-authenticated": "1",
       "x-mons-session-id": identity.sid,
@@ -183,6 +188,7 @@ test("linked logins share the participant actor and connect limit", async () => 
     calls.sockets[0]!.headers.get("X-Mons-Game-Actor"),
     "host%2Blogin",
   );
+  assert.equal(calls.sockets[0]!.headers.get("X-Mons-Game-Login"), "linked");
   assert.deepEqual(calls.rates, [
     ...limits("identity:linked"),
     "reactions:connect:participant:host+login",
@@ -216,6 +222,7 @@ test("paired spectators share IP limits, never acquire an actor, and preserve ve
     const headers = calls.sockets[0]!.headers;
     assert.equal(headers.get("X-Mons-Game-Role"), "spectator");
     assert.equal(headers.has("X-Mons-Game-Actor"), false);
+    assert.equal(headers.has("X-Mons-Game-Login"), false);
     assert.equal(
       headers.get("X-Mons-Game-Authenticated"),
       authenticated ? "1" : "0",
@@ -372,4 +379,26 @@ test("storage failures close admission and room conflicts are never retried", as
   assert.equal((await handle()).status, 503);
   assert.equal(calls.failures, 1);
   assert.equal(calls.sockets.length, 1);
+});
+
+test("legacy game upgrades are read-only during rollout and rejected before authentication at cutover", async () => {
+  const { calls, handle, env } = setup();
+  const legacy = () =>
+    request({
+      "Sec-WebSocket-Protocol": `${GAME_SOCKET_LEGACY_PROTOCOL}, bearer.${token}`,
+      "X-Mons-Game-Login": "spoofed",
+    });
+  env.MOVE_PROTOCOL = "transition";
+  assert.equal((await handle(legacy())).status, 200);
+  const headers = calls.sockets[0]!.headers;
+  assert.equal(
+    headers.get("Sec-WebSocket-Protocol"),
+    GAME_SOCKET_LEGACY_PROTOCOL,
+  );
+  assert.equal(headers.has("X-Mons-Game-Login"), false);
+  env.MOVE_PROTOCOL = "v2";
+  assert.equal((await handle(legacy())).status, 400);
+  assert.equal(calls.verified.length, 1);
+  assert.equal(calls.sockets.length, 1);
+  assert.equal((await handle()).status, 200);
 });

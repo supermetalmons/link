@@ -1,3 +1,4 @@
+import { enableLegacyMatchSockets } from "./gameSocketFixture.ts";
 import { publicMatchFixture } from "../test/matchRecordFixture.ts";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import {
@@ -14,8 +15,11 @@ import { env as nativeEnv } from "cloudflare:workers";
 import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   MATCH_SYNC_REFRESH_MS,
+  MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
   MATCH_SYNC_SOCKET_PROTOCOL,
-  type MatchSyncMessage,
+  applyMatchSyncDelta,
+  isMatchSyncUpdate,
+  type MatchSyncSnapshot,
 } from "@mons/shared/match-sync";
 import { INVITE_METADATA_SOCKET_PROTOCOL } from "@mons/shared/invite-metadata";
 import { INVITE_WAGERS_SOCKET_PROTOCOL } from "@mons/shared/invite-wagers";
@@ -87,8 +91,7 @@ function trackSnapshotSerialization(matchId: string) {
   const stringify = vi.spyOn(JSON, "stringify");
   return () =>
     stringify.mock.calls.filter(
-      ([value]) =>
-        value?.type === "snapshot" && value?.snapshot?.matchId === matchId,
+      ([value]) => value?.matchId === matchId && "hostMatch" in value,
     ).length;
 }
 
@@ -198,12 +201,21 @@ function accept(response: Response) {
     messages.length
       ? Promise.resolve(messages.shift()!)
       : new Promise<string>((resolve) => readers.push(resolve));
+  let latest: MatchSyncSnapshot | null = null;
   return {
     socket,
     messages,
     read,
-    snapshot: async () =>
-      (JSON.parse(await read()) as MatchSyncMessage).snapshot,
+    snapshot: async () => {
+      const value: unknown = JSON.parse(await read());
+      if (!isMatchSyncUpdate(value)) throw new Error("invalid-match-update");
+      if (value.type === "snapshot") latest = value.snapshot;
+      else if (value.type === "delta" && latest)
+        latest = applyMatchSyncDelta(latest, value);
+      else throw new Error("unexpected-match-update");
+      if (!latest) throw new Error("invalid-match-delta");
+      return latest;
+    },
   };
 }
 
@@ -1436,6 +1448,62 @@ describe("live match snapshots", () => {
     ).toBeNull();
   });
 
+  it("publishes both appended histories while legacy listeners receive the complete pair", async () => {
+    const { room, inviteId, source } = await fixture();
+    await enableLegacyMatchSockets(room);
+    const modern = await connect(room, inviteId);
+    const legacy = await connect(room, inviteId, inviteId, {
+      "Sec-WebSocket-Protocol": MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
+    });
+    const first = await modern.snapshot();
+    expect(await legacy.snapshot()).toEqual(first);
+    setMatch(source, `host-login/${inviteId}`, {
+      ...match,
+      fen: "advanced",
+      flatMovesString: "x-y",
+    });
+    setMatch(source, `guest-login/${inviteId}`, {
+      ...match,
+      color: "black",
+      fen: "replied",
+      flatMovesString: "z",
+    });
+    await runInDurableObject(room, async (instance, state) => {
+      const { matchSync } = instance as unknown as { matchSync: MatchSyncRoom };
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      try {
+        await matchSync.publishMove(inviteId, inviteId);
+        expect(
+          exec.mock.calls.some(([sql]) =>
+            /^SELECT (?:\*|.*snapshot_json) FROM match_sync_snapshots_canonical/.test(
+              sql,
+            ),
+          ),
+        ).toBe(false);
+      } finally {
+        exec.mockRestore();
+      }
+    });
+    const patch: unknown = JSON.parse(await modern.read());
+    if (!isMatchSyncUpdate(patch) || patch.type !== "delta")
+      throw new Error("expected-match-delta");
+    expect(patch).toMatchObject({
+      host: { from: 0, append: "x-y" },
+      guest: { from: 0, append: "z" },
+    });
+    const current = applyMatchSyncDelta(first, patch);
+    expect(current).not.toBeNull();
+    expect(JSON.parse(await legacy.read())).toEqual({
+      type: "snapshot",
+      schemaVersion: 1,
+      snapshot: current,
+    });
+    expect(await room.readMatches(inviteId, inviteId)).toMatchObject({
+      status: "ok",
+      snapshot: current,
+    });
+  });
+
   it("delivers guest creation, moves, timer and status updates and supports read-only heartbeat", async () => {
     const { room, inviteId, source } = await fixture(false);
     const channel = await connect(room, inviteId);
@@ -1472,6 +1540,13 @@ describe("live match snapshots", () => {
     });
     channel.socket.send(REACTION_HEARTBEAT_REQUEST);
     expect(await channel.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
+    expect(JSON.parse(await channel.read())).toEqual({
+      schemaVersion: 2,
+      type: "revision",
+      inviteId,
+      matchId: inviteId,
+      revision: 3,
+    });
     const closed = new Promise<CloseEvent>((resolve) =>
       channel.socket.addEventListener("close", resolve, { once: true }),
     );

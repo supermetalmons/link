@@ -100,6 +100,17 @@ export async function gameSocketFixture({ guestId = "guest-login" } = {}) {
   return { env, room, invite, inviteId, matchId, rpc };
 }
 
+export async function enableLegacyMatchSockets(
+  room: DurableObjectStub<InviteReactions>,
+) {
+  await runInCanonicalMatchRoom(room, (instance) => {
+    const { socketSessions } = instance as unknown as {
+      socketSessions: { requireV2: boolean };
+    };
+    socketSessions.requireV2 = false;
+  });
+}
+
 export function gameRoomRequest(
   { inviteId, matchId, invite }: Awaited<ReturnType<typeof gameSocketFixture>>,
   overrides: Record<string, string | null> = {},
@@ -113,6 +124,7 @@ export function gameRoomRequest(
     "X-Mons-Game-Guest": encodeURIComponent(invite.guestId!),
     "X-Mons-Game-Role": "host",
     "X-Mons-Game-Actor": encodeURIComponent(invite.hostId),
+    "X-Mons-Game-Login": encodeURIComponent(invite.hostId),
     "X-Mons-Game-IP": "192.0.2.1",
     "X-Mons-Game-Authenticated": "1",
     ...socketTestSessionHeaders(),

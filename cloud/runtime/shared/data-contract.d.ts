@@ -27,4 +27,9 @@ export declare function isApplicationReleaseStatus(
 ): value is ApplicationReleaseStatus;
 export declare function hasApplicationDataEpoch(headers: Headers): boolean;
 export declare function hasApplicationSocketEpoch(headers: Headers): boolean;
-export declare function applicationDataHeaders(headers?: HeadersInit): Headers;
+export declare const GAME_PROTOCOL_ACCEPT = "application/json; mons-game=2";
+export declare function usesGameProtocol(url: URL): boolean;
+export declare function applicationDataHeaders(
+  headers?: HeadersInit,
+  url?: URL,
+): Headers;

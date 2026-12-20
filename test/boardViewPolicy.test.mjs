@@ -8,8 +8,7 @@ const context = {
   isOnlineGame: false,
   isWatchOnly: false,
   isGameWithBot: false,
-  isGameOver: false,
-  isWaitingForRematchResponse: false,
+  canEndMatch: false,
   isSeriesEnded: false,
 };
 
@@ -58,48 +57,26 @@ test("live views preserve end controls and local reaction state", () => {
   }
 });
 
-test("waiting keeps end available without changing confirmation", () => {
-  for (const isOnlineGame of [false, true]) {
-    for (const isWatchOnly of [false, true]) {
-      assert.deepEqual(
-        controls({
-          mode: "waitingLive",
-          isOnlineGame,
-          isWatchOnly,
-          isGameWithBot: true,
-          isSeriesEnded: true,
-        }),
-        {
-          endMatchVisible: true,
-          endMatchConfirmed: null,
-          voiceReactionVisible: isOnlineGame && !isWatchOnly,
-          ...waitingGameControls,
-        },
-      );
+test("waiting and historical views only show End Match when the participant can end the series", () => {
+  for (const mode of /** @type {const} */ (["waitingLive", "historicalView"])) {
+    for (const canEndMatch of [false, true]) {
+      assert.deepEqual(controls({ mode, isOnlineGame: true, canEndMatch }), {
+        endMatchVisible: canEndMatch,
+        endMatchConfirmed: null,
+        voiceReactionVisible: true,
+        ...(mode === "waitingLive"
+          ? waitingGameControls
+          : historicalGameControls),
+      });
     }
   }
 });
 
-test("historical participant controls follow terminal and pending state", () => {
-  /** @type {Partial<Parameters<typeof deriveBoardViewControls>[0]>} */
-  const historical = { mode: "historicalView", isOnlineGame: true };
-  assert.deepEqual(controls(historical), {
-    endMatchVisible: false,
-    endMatchConfirmed: null,
-    voiceReactionVisible: true,
-    ...historicalGameControls,
+test("the ended series stays confirmed in history", () => {
+  const historical = /** @type {const} */ ({
+    mode: "historicalView",
+    isOnlineGame: true,
   });
-  for (const terminal of [
-    { isGameOver: true },
-    { isWaitingForRematchResponse: true },
-  ]) {
-    assert.deepEqual(controls({ ...historical, ...terminal }), {
-      endMatchVisible: true,
-      endMatchConfirmed: null,
-      voiceReactionVisible: true,
-      ...historicalGameControls,
-    });
-  }
   assert.deepEqual(controls({ ...historical, isSeriesEnded: true }), {
     endMatchVisible: true,
     endMatchConfirmed: true,
@@ -117,8 +94,7 @@ test("historical spectators and local games do not inherit online end controls",
       controls({
         mode: "historicalView",
         ...role,
-        isGameOver: true,
-        isWaitingForRematchResponse: true,
+        canEndMatch: true,
         isSeriesEnded: true,
       }),
       {

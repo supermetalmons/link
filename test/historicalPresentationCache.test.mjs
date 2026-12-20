@@ -124,6 +124,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
       contexts.push(context);
     },
     isWatchOnly: false,
+    isMoveHistoryPopupOpen: () => false,
     isGameWithBot: false,
     puzzleMode: false,
     session: Object.assign(createTestSession(), { boardRenderSessionId: 1 }),
@@ -196,6 +197,21 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     },
   };
 }
+
+test("a late archive cannot replace a newer selection", async () => {
+  for (const result of [pair(), null]) {
+    const pending = deferred();
+    const newer = { ...pair(), matchId: "invite1" };
+    const h = harness(async (id) =>
+      id === "invite" ? pending.promise : newer,
+    );
+    const restored = h.navigate("invite");
+    assert.equal(await h.navigate(newer.matchId), true);
+    pending.resolve(result);
+    assert.equal(await restored, false);
+    assert.equal(h.displayed(), newer);
+  }
+});
 
 /** @returns {Pair} */
 function takebackPair() {

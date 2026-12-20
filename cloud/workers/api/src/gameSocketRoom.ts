@@ -1,6 +1,7 @@
 import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import {
   GAME_SOCKET_PROTOCOL,
+  GAME_SOCKET_LEGACY_PROTOCOL,
   hasGameSocketAppearances,
   type GameSocketMessage,
 } from "@mons/shared/game-socket";
@@ -55,12 +56,15 @@ function reject(status: ApiTransportStatus<GameEndpoint, "text">): Response {
 
 function readAdmission(
   request: Request,
+  requireV2: boolean,
 ): Response | { attachment: GameSocketAttachment; ip: string } {
   const header = (field: string) => request.headers.get(`X-Mons-Game-${field}`);
   const authenticated = header("Authenticated");
   const ip = header("IP");
+  const protocol = request.headers.get("Sec-WebSocket-Protocol");
+  const modern = protocol === GAME_SOCKET_PROTOCOL;
   if (
-    request.headers.get("Sec-WebSocket-Protocol") !== GAME_SOCKET_PROTOCOL ||
+    (!modern && (requireV2 || protocol !== GAME_SOCKET_LEGACY_PROTOCOL)) ||
     (authenticated !== "1" && authenticated !== "0") ||
     !ip ||
     ip.length > 64
@@ -70,9 +74,13 @@ function readAdmission(
   if (!session) return reject(401);
   try {
     const actor = header("Actor");
+    const login = header("Login");
     const attachment = decodeSocketAttachment({
       channel: "game",
-      schemaVersion: 1,
+      schemaVersion: modern ? 2 : 1,
+      ...(modern
+        ? { loginUid: login === null ? null : decodeURIComponent(login) }
+        : {}),
       inviteId: decodeURIComponent(header("Invite") ?? ""),
       matchId: decodeURIComponent(header("Match") ?? ""),
       hostId: decodeURIComponent(header("Host") ?? ""),
@@ -129,7 +137,12 @@ function upgrade(
     return new Response(null, {
       status: 101 satisfies ApiTransportStatus<GameEndpoint, "websocket">,
       webSocket: client,
-      headers: { "Sec-WebSocket-Protocol": GAME_SOCKET_PROTOCOL },
+      headers: {
+        "Sec-WebSocket-Protocol":
+          attachment.schemaVersion === 2
+            ? GAME_SOCKET_PROTOCOL
+            : GAME_SOCKET_LEGACY_PROTOCOL,
+      },
     });
   } catch (error) {
     server.close(1011, "Game admission failed");
@@ -144,8 +157,9 @@ export async function acceptGameSocket(
   matches: MatchSyncRoom,
   reactions: ReactionChannel,
   matchRoomFull: (role: SocketRole, ip: string) => boolean,
+  requireV2: boolean,
 ): Promise<Response> {
-  const admission = readAdmission(request);
+  const admission = readAdmission(request, requireV2);
   if (admission instanceof Response) return admission;
   const { attachment, ip } = admission;
   const { inviteId, matchId, hostId, guestId, role } = attachment;

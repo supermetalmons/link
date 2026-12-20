@@ -64,8 +64,28 @@ export function hasApplicationSocketEpoch(headers: Headers): boolean {
     .some((protocol) => protocol.trim() === APPLICATION_DATA_SOCKET_PROTOCOL);
 }
 
-export function applicationDataHeaders(headers?: HeadersInit): Headers {
+export const GAME_PROTOCOL_ACCEPT = "application/json; mons-game=2";
+
+export function usesGameProtocol(url: URL): boolean {
+  const path = url.pathname;
+  return (
+    path.startsWith("/matches/") ||
+    path.startsWith("/rematches/") ||
+    path === "/automatch/start" ||
+    path === "/invites/create" ||
+    path === "/invites/join" ||
+    path === "/invites/role/read" ||
+    /^\/invites\/[^/]+\/(?:bootstrap|matches\/[^/]+\/snapshot)$/.test(path) ||
+    url.searchParams.has("bootstrapInviteId")
+  );
+}
+
+export function applicationDataHeaders(
+  headers?: HeadersInit,
+  url?: URL,
+): Headers {
   const result = new Headers(headers);
   result.set(APPLICATION_DATA_HEADER, String(APPLICATION_DATA_EPOCH));
+  if (url && usesGameProtocol(url)) result.set("Accept", GAME_PROTOCOL_ACCEPT);
   return result;
 }

@@ -4,6 +4,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.GAME_SOCKET_MAX_MESSAGE_BYTES =
   exports.GameSocketHandshake =
   exports.GAME_SOCKET_PROTOCOL =
+  exports.GAME_SOCKET_LEGACY_PROTOCOL =
     void 0;
 exports.hasGameSocketAppearances = hasGameSocketAppearances;
 exports.isGameSocketMessage = isGameSocketMessage;
@@ -13,7 +14,8 @@ const match_presentation_js_1 = require("./match-presentation.js");
 const match_sync_js_1 = require("./match-sync.js");
 const reactions_js_1 = require("./reactions.js");
 const rematches_js_1 = require("./rematches.js");
-exports.GAME_SOCKET_PROTOCOL = "mons-game-v1";
+exports.GAME_SOCKET_LEGACY_PROTOCOL = "mons-game-v1";
+exports.GAME_SOCKET_PROTOCOL = "mons-game-v2";
 function hasGameSocketAppearances(metadata, match, index, players) {
   const { hostId, guestId } = metadata;
   return (
@@ -84,6 +86,13 @@ class GameSocketHandshake {
         break;
       }
       case "matches": {
+        if (frame.message.type !== "snapshot") {
+          return (
+            this.complete &&
+            frame.message.inviteId === this.inviteId &&
+            frame.message.matchId === this.matchId
+          );
+        }
         const { snapshot } = frame.message;
         if (
           snapshot.inviteId !== this.inviteId ||
@@ -162,7 +171,7 @@ exports.GameSocketHandshake = GameSocketHandshake;
 const channels = {
   matches: {
     limit: match_sync_js_1.MATCH_SYNC_MAX_MESSAGE_BYTES,
-    validate: match_sync_js_1.isMatchSyncMessage,
+    validate: match_sync_js_1.isMatchSyncUpdate,
   },
   metadata: {
     limit: invite_metadata_js_1.INVITE_METADATA_MAX_MESSAGE_BYTES,

@@ -36,6 +36,7 @@ describe("match sync snapshot storage", () => {
       expect(store.read(matchId)).toEqual({
         match_id: matchId,
         snapshot_json: first,
+        snapshot: JSON.parse(first),
         revision: 0,
         next_at_ms: null,
       });
@@ -44,6 +45,7 @@ describe("match sync snapshot storage", () => {
       expect(store.read(matchId)).toEqual({
         match_id: matchId,
         snapshot_json: next,
+        snapshot: JSON.parse(next),
         revision: 7,
         next_at_ms: 100,
       });
@@ -51,6 +53,7 @@ describe("match sync snapshot storage", () => {
       expect(store.read(matchId)).toEqual({
         match_id: matchId,
         snapshot_json: next,
+        snapshot: JSON.parse(next),
         revision: 7,
         next_at_ms: null,
       });
@@ -92,6 +95,7 @@ describe("match sync snapshot storage", () => {
       expect(store.read("second")).toEqual({
         match_id: "second",
         snapshot_json: snapshot("second", 3),
+        snapshot: JSON.parse(snapshot("second", 3)),
         revision: 3,
         next_at_ms: 200,
       });

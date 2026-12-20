@@ -9,6 +9,7 @@ type Overrides = NonNullable<Parameters<typeof handleRequest>[2]>;
 
 const env = new Proxy(TELEGRAM_TEST_ENV, {
   get(_target, property) {
+    if (property === "MOVE_PROTOCOL") return "transition";
     if (property === "PROFILE_GAMES_DB")
       return TELEGRAM_TEST_ENV.PROFILE_GAMES_DB;
     return assert.fail(`Unexpected binding: ${String(property)}`);
@@ -320,5 +321,35 @@ test("matched invite paths preserve leaf validation of encoded identities and qu
         message: "invalid-invite-id",
       });
     }
+  }
+});
+
+test("strict games require an upgrade before reading a board, starting a match or acting on a timer", async () => {
+  const strict: Env = { ...TELEGRAM_TEST_ENV, MOVE_PROTOCOL: "v2" };
+  for (const path of [
+    "/matches/snapshot",
+    "/invites/game/matches/game/snapshot",
+    "/invites/game/bootstrap",
+    "/matches/timer/claim",
+    "/matches/surrender",
+    "/rematches/propose",
+    "/invites/join",
+    "/automatch/start",
+  ]) {
+    const get = path.endsWith("snapshot") || path.endsWith("bootstrap");
+    const incoming = request(path, get ? "GET" : "POST");
+    const old = await handleFetch(incoming, strict, ctx);
+    assert.equal(old.status, 426, path);
+    assert.equal(incoming.bodyUsed, false);
+    assert.equal(old.headers.get("X-Mons-Data-Status"), "update-required");
+    assert.equal(
+      old.headers.get("Access-Control-Allow-Origin"),
+      "https://mons.link",
+    );
+    assert.equal(
+      (await handleFetch(request(path), strict, ctx)).status,
+      204,
+      path,
+    );
   }
 });

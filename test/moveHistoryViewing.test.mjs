@@ -17,6 +17,7 @@ const source = ts.createSourceFile(
   true,
 );
 const declarations = [
+  "clearBoardViewInputs",
   "hasMoveHistoryFlipOverrideForCurrentSession",
   "clearMoveHistoryFlipOverrideForCurrentSession",
   "nextBoardRenderSession",
@@ -25,9 +26,11 @@ const declarations = [
   "canTrackLocalRematchSeries",
   "getLocalRematchSeriesDescriptor",
   "getActiveRematchSeriesDescriptor",
-  "getRematchIndexByMatchId",
   "getViewedMatchBoardFlipped",
   "getMoveHistorySourceGame",
+  "canHandleLiveBoardInput",
+  "canHandleUndo",
+  "updateUndoButtonBasedOnGameState",
   "getRematchSeriesNavigatorItems",
   "didToggleMoveHistoryBoardFlip",
   "didSelectVerboseTrackingEntity",
@@ -125,10 +128,17 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
   /** @typedef {{state(): Pick<typeof session, "boardViewMode" | "currentInputs" | "flashbackMode" | "moveHistoryFlipOverrideEnabled" | "moveHistoryFlipOverrideBaseBoardFlipped"> & {isMoveHistoryPopupOpen: boolean; flashbackStateGame: MonsRules.Game | null; selection: ReturnType<typeof viewer.getSelection>}; setPlayerSideColor(color: MonsRules.Color): void; flip: typeof import("../src/game/gameController.ts").didToggleMoveHistoryBoardFlip; dismiss: typeof import("../src/game/gameController.ts").didDismissMoveHistoryPopup; selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity; open: typeof import("../src/game/gameController.ts").didOpenMoveHistoryPopup; orientation(matchId: string, pair: import("@mons/shared/game-sessions").HistoricalMatchPair): boolean; navigator: typeof import("../src/game/gameController.ts").getRematchSeriesNavigatorItems; refreshArchive(): void; nextRender(): void}} HistoryApi */
   /** @type {HistoryApi} */
   let api;
+  /** @type {ReturnType<typeof import("../src/ui/controls/moveHistoryPopupStore.ts").getMoveHistorySelection>} */
+  let selectedMove = 0;
   const dependencies = {
     session,
     playerSideColor: MonsRules.Color.White,
-    isMoveHistoryPopupOpen: true,
+    isMoveHistoryPopupOpen: () => selectedMove !== null,
+    setMoveHistorySelection: (
+      /** @type {number | "latest" | null} */ value,
+    ) => {
+      selectedMove = value;
+    },
     flashbackStateGame: earlierGame,
     game: liveGame,
     isOnlineGame: online,
@@ -139,10 +149,10 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     Board: board,
     rematchViewing: viewer,
     connection: {
-      getActiveMatchId: () => "match-2",
       getRematchSeriesDescriptor: () => ({
         inviteId: "invite",
         activeMatchId: "match-2",
+        activeMatchIndex: 2,
         hasSeries: true,
         matches: [0, 1, 2].map((index) => ({
           matchId: `match-${index}`,
@@ -153,6 +163,9 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
       }),
     },
     isCreateInviteRoute: () => true,
+    isTransitionInProgress: () => false,
+    setUndoEnabled: (/** @type {boolean} */ enabled) =>
+      events.push(["undo", enabled]),
     getViewedMatchPlayerColor: () => "black",
     setNewBoard: (/** @type {boolean} */ flashback) =>
       events.push(["board", flashback, api.state().flashbackStateGame]),
@@ -170,7 +183,7 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
   const { outputText } = ts.transpileModule(
     `${declarations.join("\n")}
     return {
-      state: () => ({ ...session, isMoveHistoryPopupOpen, flashbackStateGame, selection: rematchViewing.getSelection() }),
+      state: () => ({ ...session, isMoveHistoryPopupOpen: isMoveHistoryPopupOpen(), flashbackStateGame, selection: rematchViewing.getSelection() }),
       setPlayerSideColor: (color) => { playerSideColor = color; },
       flip: didToggleMoveHistoryBoardFlip,
       dismiss: didDismissMoveHistoryPopup,
@@ -236,9 +249,21 @@ test("dismissing live flashback restores live orientation and board without ente
   assert.equal(h.board.isFlipped, false);
   assert.deepEqual(
     h.events.map(([name]) => name),
-    ["flip", "board", "wager", "inviteBot"],
+    ["flip", "board", "undo", "wager", "inviteBot"],
   );
   assert.equal(required(h.events[1])[1], false);
+  assert.deepEqual(h.events[2], ["undo", true]);
+});
+
+test("selecting the latest live position restores Undo after another tab takes back a move", () => {
+  const h = harness({ historical: false });
+  assert.equal(h.liveGame.playFen("z").kind, "complete");
+  h.selectMove(h.liveGame.trackingEntries.length - 1);
+  assert.equal(h.state().flashbackMode, false);
+  assert.deepEqual(
+    h.events.find(([name]) => name === "undo"),
+    ["undo", true],
+  );
 });
 
 test("flip toggles restore the original orientation and metadata while retaining a scrubbed game", () => {

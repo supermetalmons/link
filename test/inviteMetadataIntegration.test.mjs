@@ -17,14 +17,18 @@ import {
   moveDeliveryStorageKey,
 } from "../src/connection/moveDelivery.ts";
 import {
+  isUnconditionalRematchEnd,
   RematchEndDelivery,
   rematchEndDeliveryStorageKey,
   REMATCH_END_STORAGE_PREFIX,
 } from "../src/connection/rematchEndDelivery.ts";
 import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
 import {
+  getApprovedRematchIndices,
+  parseInviteMatchIndex,
   getLatestApprovedRematchIndex,
   getNextRematchProposalIndex,
+  isPendingRematchForActor,
   rematchSeriesEnded,
   selectInviteMatch,
 } from "../cloud/runtime/shared/rematches.js";
@@ -36,6 +40,7 @@ const { batchGameControlsUpdates } =
   await import("../src/game/gameControlsStore.ts");
 const { GameBootstrapApiError } =
   await import("../src/services/gameBootstrapApi.ts");
+const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
 
 /** @typedef {typeof import("../src/connection/connection.ts").connection} ConnectionContract */
 /**
@@ -54,7 +59,7 @@ const { GameBootstrapApiError } =
  * @property {ConnectionContract["cleanupObserverContext"]} cleanupObserverContext
  * @property {ConnectionContract["clearActiveContext"]} clearActiveContext
  * @property {ConnectionContract["clearAllObserverContexts"]} clearAllObserverContexts
- * @property {ConnectionContract["confirmRematchEndFromMetadata"]} confirmRematchEndFromMetadata
+ * @property {ConnectionContract["reconcileRematchEnd"]} reconcileRematchEnd
  * @property {ConnectionContract["confirmedSurrenders"]} confirmedSurrenders
  * @property {ConnectionContract["pendingSurrenders"]} pendingSurrenders
  * @property {ConnectionContract["pendingMatchCompletions"]} pendingMatchCompletions
@@ -110,7 +115,6 @@ const { GameBootstrapApiError } =
  * @property {ConnectionContract["registerObserverCleanup"]} registerObserverCleanup
  * @property {ConnectionContract["rematchEndDeliveries"]} rematchEndDeliveries
  * @property {ConnectionContract["rematchSeriesEndIsIndicated"]} rematchSeriesEndIsIndicated
- * @property {ConnectionContract["rematchSeriesEndIsIndicatedForInvite"]} rematchSeriesEndIsIndicatedForInvite
  * @property {ConnectionContract["requireWritableContext"]} requireWritableContext
  * @property {ConnectionContract["sameProfilePlayerUid"]} sameProfilePlayerUid
  * @property {ConnectionContract["sendEndMatchIndicator"]} sendEndMatchIndicator
@@ -247,8 +251,12 @@ const names = [
   "cleanupInviteMetadataObserver",
   "cleanupInviteReactionObserver",
   "stopObservingAllMatches",
-  "rematchSeriesEndIsIndicatedForInvite",
   "getLatestMatchIdForActor",
+  "rematchTarget",
+  "getRematchSeriesDescriptor",
+  "pendingRematchIndexForCurrentPlayer",
+  "rematchIndexFromMatchId",
+  "getSameProfilePlayerUid",
   "maybeRefreshContextAfterRematchMetadata",
   "tryNavigateWatchOnlyToLatestApprovedMatch",
   "sendRematchProposal",
@@ -257,7 +265,7 @@ const names = [
   "isRematchEndPending",
   "refreshRematchEndDeliveries",
   "submitRematchEnd",
-  "confirmRematchEndFromMetadata",
+  "reconcileRematchEnd",
   "rematchSeriesEndIsIndicated",
   "subscribeToAuthChanges",
   "signIn",
@@ -290,39 +298,57 @@ const controllerSource = ts.createSourceFile(
   ts.ScriptTarget.Latest,
   true,
 );
-const endMatchHandler = controllerSource.statements.find(
-  (node) =>
-    ts.isFunctionDeclaration(node) &&
-    node.name?.text === "didClickEndMatchButton",
-);
-assert.ok(endMatchHandler && ts.isFunctionDeclaration(endMatchHandler));
-const { outputText: endMatchHandlerOutput } = ts.transpileModule(
-  required(endMatchHandler)
+const endMatchHandlers = [
+  "canEndOnlineMatch",
+  "syncOnlineRematchControls",
+  "didClickEndMatchButton",
+  "didReceiveRematchesSeriesEndIndicator",
+].map((name) => {
+  const handler = controllerSource.statements.find(
+    (node) => ts.isFunctionDeclaration(node) && node.name?.text === name,
+  );
+  return required(handler)
     .getText(controllerSource)
-    .replace(/^export /, ""),
+    .replace(/^export /, "");
+});
+const { outputText: endMatchHandlerOutput } = ts.transpileModule(
+  endMatchHandlers.join("\n"),
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 );
 
-/** @param {ReturnType<typeof harness>} h */
-function clickEndMatch(h) {
+/**
+ * @param {ReturnType<typeof harness>} h
+ * @param {{reconnecting?: boolean; waiting?: boolean; historical?: boolean}} [options]
+ */
+function clickEndMatch(
+  h,
+  { reconnecting = false, waiting = false, historical = false } = {},
+) {
   const session = createTestSession();
-  session.didConnect = true;
-  session.boardViewMode = "waitingLive";
+  session.isGameOver = !waiting;
+  session.isReconnect = reconnecting;
+  session.didConnect = !reconnecting;
+  session.boardViewMode = historical
+    ? "historicalView"
+    : waiting
+      ? "waitingLive"
+      : "activeLive";
   const dependencies = {
     batchGameControlsUpdates,
     connection: h.instance,
     session,
-    isWaitingForRematchResponse: true,
+    isWatchOnly: false,
+    isWaitingForRematchResponse: waiting,
     PrimaryActionType: { None: "none" },
     showPrimaryAction: () => h.events.ui.push("hide-primary"),
     setEndMatchConfirmed: () => {
       assert.ok(h.instance.rematchSeriesEndIsIndicated());
       h.events.ui.push("optimistic-ended");
     },
-    showWaitingStateText: () => {},
-    Board: { stopMonsBoardAsDisplayAnimations: () => {} },
-    navigateFromWaitingLiveToLastCompletedMatch: () =>
-      h.events.ui.push("return-to-completed"),
+    publishGameControlsContext: () => {},
+    setEndMatchVisible: () => {},
+    applyBoardUiForCurrentView: () => {},
+
     triggerMoveHistoryPopupReload: () => {},
   };
   return new Function(
@@ -386,6 +412,7 @@ function harness({
   records = new Map(),
 } = {}) {
   class InviteMetadataChannel {
+    scheduledRefreshes = 0;
     /** @param {MetadataChannelOptions} dependencies */
     constructor(dependencies) {
       this.dependencies = dependencies;
@@ -401,6 +428,9 @@ function harness({
     }
     requestRefresh() {
       this.refreshes++;
+    }
+    scheduleRefresh() {
+      this.scheduledRefreshes++;
     }
     /** @param {Metadata} value @param {Viewer} [viewer] */
     emit(value, viewer) {
@@ -486,6 +516,7 @@ function harness({
   const noop = () => undefined;
   const dependencies = {
     navigator: { onLine: true },
+    isUnconditionalRematchEnd,
     RematchEndDelivery,
     rematchEndDeliveryStorageKey,
     REMATCH_END_STORAGE_PREFIX,
@@ -512,8 +543,12 @@ function harness({
     isAutoInviteId,
     /** @type {(value: WagerState | null) => WagerState | null} */
     summarizeWagerState: (value) => value,
+    getApprovedRematchIndices,
+    parseInviteMatchIndex,
     getLatestApprovedRematchIndex,
     getNextRematchProposalIndex,
+    isPendingRematchForActor,
+    GameplayApiError,
     rematchSeriesEnded,
     storage: {
       /** @type {typeof import("../src/utils/storage.ts").storage.getPendingAutomatchOperation} */
@@ -672,6 +707,21 @@ function harness({
           : match,
       };
     },
+    /** @type {typeof import("../src/services/matchSyncApi.ts").readMatchSyncViaApi} */
+    readMatchSyncViaApi: async (inviteId, matchId) => ({
+      ok: true,
+      snapshot: {
+        inviteId,
+        matchId,
+        revision: 1,
+        hostPlayerId: "host",
+        guestPlayerId: "guest",
+        hostMatch: readMatch
+          ? await readMatch(1, { playerId: "host", matchId }, {})
+          : match,
+        guestMatch: { ...match, color: "black" },
+      },
+    }),
     /** @type {GameplayApi["ensureMatchViaApi"]} */
     ensureMatchViaApi: async (input, provider) => {
       events.ensuredMatches.push(input);
@@ -1421,6 +1471,52 @@ test("newer accepted rematch metadata forces a fresh matching bootstrap before h
   h.instance.detachFromMatchSession();
 });
 
+for (const failure of [
+  new GameBootstrapApiError("http-503", 503),
+  new GameBootstrapApiError("http-429", 429, 60_000),
+  new GameBootstrapApiError("timeout"),
+  new TypeError("network unavailable"),
+]) {
+  test(`unchanged rematch metadata retries once after ${failure.message} without restarting a pending load`, async () => {
+    const approved = snapshot({
+      revision: 2,
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: [1] },
+    });
+    const retry = deferred();
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 1) return response();
+        if (attempt === 2) throw failure;
+        await retry.promise;
+        return response(approved);
+      },
+    });
+    await h.connect();
+    const channel = required(h.channel());
+    channel.emit(approved);
+    await settle();
+    assert.equal(loggedError(h.events.errors[0]), failure);
+    assert.equal(h.instance.activeContext?.matchId, "invite");
+    assert.equal(channel.stops, 0);
+    assert.equal(channel.scheduledRefreshes, 1);
+    assert.equal(channel.dependencies.needsHttpRefresh?.(), true);
+
+    channel.emit(approved, response(approved).viewer);
+    await settle();
+    channel.emit({ ...approved, revision: 3 });
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 3);
+    assert.equal(h.events.metadata.length, 1);
+    retry.resolve();
+    await settle();
+    assert.equal(h.instance.activeContext?.matchId, "invite1");
+    assert.equal(channel.stops, 1);
+    assert.equal(h.events.errors.length, 1);
+    h.instance.detachFromMatchSession();
+  });
+}
+
 test("reconnect ensures a participant match only after a successful missing Worker snapshot", async () => {
   const ensuredMatch = { ...match, fen: "ensured-fen" };
   const h = harness({
@@ -1800,6 +1896,29 @@ test("a player with a pending proposal cannot propose again", async () => {
   h.instance.detachFromMatchSession();
 });
 
+test("Play Again adopts a rematch approved while the previous move is flushing", async () => {
+  const h = harness();
+  await h.connect();
+  const move = deferred();
+  h.instance.flushPendingMoves = () => move.promise;
+  assert.equal(h.instance.sendRematchProposal(), true);
+  const approved = snapshot({
+    revision: 2,
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [1] },
+  });
+  h.setResponse(response(approved));
+  required(h.channel()).emit(approved);
+  assert.equal(h.instance.activeContext?.matchId, "invite");
+  move.resolve();
+  await settle();
+  assert.ok(!h.events.ui.includes("proposal-request"));
+  assert.ok(!h.events.ui.includes("proposal-failed"));
+  assert.equal(h.instance.activeContext?.matchId, "invite1");
+  assert.deepEqual(h.events.errors, []);
+  h.instance.detachFromMatchSession();
+});
+
 test("a pending local proposal defers context rotation and preserves a committed response against stale metadata", async () => {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ProposeRematchResponse>} */
   const pending = deferred();
@@ -1807,6 +1926,8 @@ test("a pending local proposal defers context rotation and preserves a committed
   await h.connect();
   const previous = h.instance.activeContext;
   h.instance.sendRematchProposal();
+  await settle();
+  assert.ok(h.events.ui.includes("proposal-request"));
   required(h.channel()).emit(
     snapshot({
       revision: 2,
@@ -1835,6 +1956,137 @@ test("a pending local proposal defers context rotation and preserves a committed
     indices: [1],
   });
   assert.ok(h.events.ui.includes("proposal-created"));
+  h.instance.detachFromMatchSession();
+});
+
+test("End Match waits for an ordinary reconnect but can cancel a pending proposal before the opponent connects", async () => {
+  const reconnecting = harness();
+  await reconnecting.connect();
+  assert.equal(
+    clickEndMatch(reconnecting, { reconnecting: true, waiting: false }),
+    false,
+  );
+  assert.equal(reconnecting.records.size, 0);
+  reconnecting.instance.detachFromMatchSession();
+
+  for (const historical of [false, true]) {
+    const h = harness({
+      initial: response(
+        snapshot({ hostRematches: { state: "open", indices: [1] } }),
+      ),
+    });
+    await h.connect();
+    assert.equal(
+      clickEndMatch(h, { reconnecting: true, waiting: true, historical }),
+      true,
+    );
+    const delivery = h.instance.getRematchEndDelivery("login", "invite");
+    assert.equal(delivery.pending?.matchId, "invite1");
+    assert.equal(h.records.size, 1);
+    assert.equal(h.events.bootstrapReads.length, 1);
+    assert.equal(h.events.ui.includes("optimistic-ended"), false);
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
+    await settle();
+    assert.equal(delivery.pending, null);
+    assert.equal(h.records.size, 0);
+    assert.equal(h.instance.latestInvite?.hostRematches.state, "ended");
+    assert.equal(h.instance.activeContext?.matchId, "invite");
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.equal(h.events.bootstrapReads.at(-1)?.selection, "approved");
+    h.instance.detachFromMatchSession();
+  }
+});
+
+test("a queued cancellation cannot end a rematch approved before reload", async () => {
+  const records = new Map();
+  const initial = harness({
+    records,
+    initial: response(
+      snapshot({ hostRematches: { state: "open", indices: [1] } }),
+    ),
+    end: (request) => {
+      assert.equal(request.pendingMatchId, "invite1");
+      throw new GameplayApiError("aborted", "invite-busy");
+    },
+  });
+  await initial.connect();
+  assert.equal(
+    clickEndMatch(initial, { waiting: true, reconnecting: true }),
+    true,
+  );
+  await settle();
+  assert.equal(
+    initial.instance.getRematchEndDelivery("login", "invite").pending
+      ?.cancelPending,
+    true,
+  );
+  assert.equal(loggedError(initial.events.errors[0]).message, "invite-busy");
+  initial.pauseEnds();
+  initial.instance.detachFromMatchSession();
+
+  let sends = 0;
+  const reloaded = harness({
+    records,
+    initial: response(
+      snapshot({
+        revision: 2,
+        hostRematches: { state: "open", indices: [1] },
+        guestRematches: { state: "open", indices: [1] },
+      }),
+    ),
+    end: () => {
+      sends++;
+      throw new Error("unexpected series end");
+    },
+  });
+  await reloaded.connect();
+  await settle();
+  assert.equal(sends, 0);
+  assert.equal(records.size, 0);
+  assert.equal(reloaded.instance.activeContext?.matchId, "invite1");
+  assert.equal(reloaded.instance.rematchSeriesEndIsIndicated(), false);
+  reloaded.instance.detachFromMatchSession();
+});
+
+test("approval retires a delayed cancellation before a later end of the completed game", async () => {
+  const hostRematches = { state: /** @type {const} */ ("open"), indices: [1] };
+  /** @type {Parameters<GameplayApi["endRematchViaApi"]>[0][]} */
+  const sent = [];
+  const h = harness({
+    initial: response(snapshot({ hostRematches })),
+    end: (request) => {
+      sent.push(request);
+      if (request.pendingMatchId)
+        throw new GameplayApiError("aborted", "invite-busy");
+      return {
+        ok: true,
+        inviteId: "invite",
+        actorUid: "host",
+        rematches: { state: "ended", indices: [1] },
+      };
+    },
+  });
+  await h.connect();
+  assert.equal(clickEndMatch(h, { waiting: true, reconnecting: true }), true);
+  await settle();
+  assert.equal(h.records.size, 1);
+  const approved = snapshot({
+    revision: 2,
+    hostRematches,
+    guestRematches: hostRematches,
+  });
+  h.setResponse(response(approved));
+  required(h.channel()).emit(approved);
+  assert.equal(h.records.size, 0);
+  assert.equal(h.events.bootstrapReads.length, 1);
+  assert.equal(clickEndMatch(h), true);
+  await settle();
+  assert.deepEqual(
+    sent.map((request) => request.pendingMatchId),
+    ["invite1", undefined],
+  );
+  assert.notEqual(required(sent[0]).operationId, required(sent[1]).operationId);
+  assert.equal(h.instance.latestInvite?.hostRematches.state, "ended");
   h.instance.detachFromMatchSession();
 });
 
@@ -2055,6 +2307,8 @@ for (const rejected of [false, true]) {
     await h.connect();
     const context = h.instance.activeContext;
     h.instance.sendRematchProposal();
+    await settle();
+    assert.ok(h.events.ui.includes("proposal-request"));
     assert.equal(clickEndMatch(h), true);
     await settle();
     if (rejected) required(proposal.reject)(new Error("proposal-unavailable"));
@@ -2086,7 +2340,7 @@ for (const rejected of [false, true]) {
   });
 }
 
-test("reload restores Finished on the completed board while flushing the original pending-rematch scope", async () => {
+test("reload keeps the pending rematch until cancellation is confirmed", async () => {
   const record = {
     loginUid: "login",
     inviteId: "invite",
@@ -2110,9 +2364,9 @@ test("reload restores Finished on the completed board while flushing the origina
     end: () => ending.promise,
   });
   await h.connect();
-  assert.equal(required(h.instance.activeContext).matchId, "invite");
-  assert.ok(h.events.ui.includes("ended"));
-  assert.equal(h.events.ui.includes("pending-rematch"), false);
+  assert.equal(required(h.instance.activeContext).matchId, "invite1");
+  assert.equal(h.events.ui.includes("ended"), false);
+  assert.ok(h.events.ui.includes("pending-rematch"));
   assert.ok(h.events.matchReads.some((value) => value.matchId === "invite1"));
   required(ending.resolve)({
     ok: true,
@@ -2122,8 +2376,160 @@ test("reload restores Finished on the completed board while flushing the origina
   });
   await settle();
   assert.equal(records.size, 0);
+  assert.equal(required(h.instance.activeContext).matchId, "invite");
+  assert.ok(h.events.ui.includes("ended"));
   h.instance.detachFromMatchSession();
 });
+
+for (const resume of ["retry", "reload"]) {
+  test(`a legacy cancellation stays conditional on ${resume} after approval and immediate surrender`, async () => {
+    const record = {
+      loginUid: "login",
+      inviteId: "invite",
+      actorUid: "host",
+      matchId: "invite1",
+      operationId: crypto.randomUUID(),
+    };
+    const key = rematchEndDeliveryStorageKey(record);
+    const records = new Map([[key, JSON.stringify({ version: 1, record })]]);
+    /** @type {Parameters<GameplayApi["endRematchViaApi"]>[0][]} */
+    const sends = [];
+    let approved = false;
+    const createClient = () =>
+      harness({
+        records,
+        read: () =>
+          response(
+            snapshot({
+              revision: approved ? 2 : 1,
+              hostRematches: { state: "open", indices: [1] },
+              guestRematches: { state: "open", indices: approved ? [1] : [] },
+            }),
+          ),
+        readMatch: () =>
+          approved ? { ...match, status: "surrendered" } : match,
+        end: (request) => {
+          sends.push(request);
+          throw new GameplayApiError("aborted", "invite-busy");
+        },
+      });
+    const initial = createClient();
+    initial.instance.refreshRematchEndDeliveries();
+    await settle();
+    initial.pauseEnds();
+    assert.deepEqual(sends, [
+      {
+        inviteId: record.inviteId,
+        operationId: record.operationId,
+        pendingMatchId: record.matchId,
+      },
+    ]);
+    assert.equal(loggedError(initial.events.errors[0]).message, "invite-busy");
+    const cancellation = { ...record, cancelPending: true };
+    assert.deepEqual(
+      initial.instance.getRematchEndDelivery("login", "invite").pending,
+      cancellation,
+    );
+    assert.deepEqual(
+      JSON.parse(required(records.get(key))).record,
+      cancellation,
+    );
+
+    approved = true;
+    const resumed = resume === "reload" ? createClient() : initial;
+    resumed.instance.refreshRematchEndDeliveries();
+    await settle();
+    resumed.pauseEnds();
+    assert.equal(sends.length, 1);
+    assert.equal(records.size, 0);
+    assert.equal(
+      resumed.instance.getRematchEndDelivery("login", "invite").pending,
+      null,
+    );
+  });
+}
+
+for (const outcome of ["playing", "completed", "superseded"]) {
+  test(`a legacy end blocks proposals while verifying the previous rematch (${outcome})`, async () => {
+    const record = {
+      loginUid: "login",
+      inviteId: "invite",
+      actorUid: "host",
+      matchId: "invite1",
+      operationId: crypto.randomUUID(),
+    };
+    const records = new Map([
+      [
+        rematchEndDeliveryStorageKey(record),
+        JSON.stringify({ version: 1, record }),
+      ],
+    ]);
+    /** @type {Parameters<GameplayApi["endRematchViaApi"]>[0][]} */
+    const sends = [];
+    const verification = deferred();
+    let reads = 0;
+    const h = harness({
+      records,
+      initial: response(
+        snapshot({
+          hostRematches: { state: "open", indices: [1] },
+          guestRematches: { state: "open", indices: [1] },
+        }),
+      ),
+      readMatch: async (_, { matchId }) => {
+        if (matchId !== record.matchId) return match;
+        if (++reads === 2) await verification.promise;
+        return outcome === "playing"
+          ? match
+          : { ...match, status: "surrendered" };
+      },
+      end: (request) => {
+        sends.push(request);
+        return {
+          ok: true,
+          inviteId: record.inviteId,
+          actorUid: record.actorUid,
+          rematches: { state: "ended", indices: [1] },
+        };
+      },
+    });
+    await h.connect();
+    assert.equal(reads, 2);
+    assert.equal(
+      h.instance.sendRematchProposal(() =>
+        assert.fail("unexpected waiting UI"),
+      ),
+      false,
+    );
+    assert.ok(!h.events.ui.includes("proposal-request"));
+    if (outcome === "superseded") {
+      const next = snapshot({
+        revision: 2,
+        hostRematches: { state: "open", indices: [1, 2] },
+        guestRematches: { state: "open", indices: [1, 2] },
+      });
+      h.setResponse(response(next));
+      required(h.channel()).emit(next);
+      await settle();
+      assert.equal(h.instance.activeContext?.matchId, "invite2");
+    }
+    verification.resolve();
+    await settle();
+    assert.deepEqual(
+      sends,
+      outcome === "completed"
+        ? [{ inviteId: record.inviteId, operationId: record.operationId }]
+        : [],
+    );
+    assert.equal(records.size, 0);
+    assert.equal(
+      h.instance.rematchSeriesEndIsIndicated(),
+      outcome === "completed",
+    );
+    assert.deepEqual(h.events.errors, []);
+    h.instance.detachFromMatchSession();
+  });
+}
 
 test("an authenticated wake resumes a stored end even without reopening that invite", async () => {
   const record = {
@@ -2214,7 +2620,10 @@ test("saved end metadata cannot discard the original move barrier after reload o
   };
   h.instance.refreshRematchEndDeliveries();
   await settle();
-  h.instance.confirmRematchEndFromMetadata("login", "invite");
+  h.instance.reconcileRematchEnd(
+    "login",
+    snapshot({ hostRematches: { state: "ended", indices: [1] } }),
+  );
   assert.equal(records.size, 1);
   moves.hasPendingMoves = false;
   required(barrier.resolve)();

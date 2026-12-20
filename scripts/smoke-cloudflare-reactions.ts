@@ -112,11 +112,26 @@ function parseArgs(argv: string[]): Options {
 
 function snapshotTracker({ inviteId, matchId }: Options, live: boolean) {
   const handshake = live ? new GameSocketHandshake(inviteId, matchId) : null;
+  let revision: number | null = null;
   let receivedSnapshot = false;
-  return (value: unknown, bytes: number): "invalid" | "pending" | "ready" => {
+  return (
+    value: unknown,
+    bytes: number,
+  ): "invalid" | "pending" | "ready" | "revision" => {
     if (handshake) {
       if (!isGameSocketMessage(value, bytes) || !handshake.accept(value))
         return "invalid";
+      if (value.channel === "matches") {
+        const update = value.message;
+        if (update.type === "revision")
+          return revision === update.revision ? "revision" : "invalid";
+        if (update.type === "delta" && revision !== update.baseRevision)
+          return "invalid";
+        revision =
+          update.type === "snapshot"
+            ? update.snapshot.revision
+            : update.revision;
+      }
       return handshake.complete ? "ready" : "pending";
     }
     if (
@@ -184,6 +199,7 @@ async function smokeConnection(
     }
     let settled = false;
     let heartbeatSent = false;
+    let heartbeatReceived = false;
     const finish = (error?: Error) => {
       if (settled) {
         return;
@@ -228,7 +244,8 @@ async function smokeConnection(
       }
       const text = bytes.toString("utf8");
       if (text === REACTION_HEARTBEAT_RESPONSE && heartbeatSent) {
-        finish();
+        heartbeatReceived = true;
+        if (!live) finish();
         return;
       }
       let state: ReturnType<typeof track>;
@@ -237,7 +254,11 @@ async function smokeConnection(
       } catch {
         state = "invalid";
       }
-      if (state === "invalid") {
+      if (state === "revision" && heartbeatReceived) {
+        finish();
+        return;
+      }
+      if (state === "invalid" || state === "revision") {
         finish(new Error(`${label} received an invalid message.`));
         return;
       }

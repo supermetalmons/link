@@ -2,6 +2,7 @@ const assert: typeof import("node:assert/strict") = require("node:assert/strict"
 const { EventEmitter }: typeof import("node:events") = require("node:events");
 const test: typeof import("node:test") = require("node:test");
 const {
+  GAME_SOCKET_PROTOCOL,
   GAME_SOCKET_MAX_MESSAGE_BYTES,
 }: typeof import("@mons/shared/game-socket") = require("@mons/shared/game-socket");
 type Options = {
@@ -51,13 +52,22 @@ class FakeSocket extends EventEmitter {
   sent: string[] = [];
   terminated = 0;
   respond = true;
+  revisionHint: unknown;
   sendError: Error | undefined;
 
   send(message: string, callback: (error?: Error) => void): void {
     this.sent.push(message);
     callback(this.sendError);
     if (this.respond && !this.sendError) {
-      queueMicrotask(() => this.emit("message", Buffer.from("pong"), false));
+      queueMicrotask(() => {
+        this.emit("message", Buffer.from("pong"), false);
+        if (this.revisionHint)
+          this.emit(
+            "message",
+            Buffer.from(JSON.stringify(this.revisionHint)),
+            false,
+          );
+      });
     }
   }
 
@@ -542,9 +552,24 @@ const MATCH = {
 
 function liveHarness(opened: (socket: FakeSocket) => void, room = ROOM) {
   return harness((socket) => {
-    if (socket.protocol === "mons-game-v1") opened(socket);
-    else socket.emit("message", Buffer.from(JSON.stringify(room)), false);
+    if (socket.protocol === GAME_SOCKET_PROTOCOL) {
+      socket.revisionHint = revisionFrame(room.presentation.matchId);
+      opened(socket);
+    } else socket.emit("message", Buffer.from(JSON.stringify(room)), false);
   });
+}
+
+function revisionFrame(matchId: string, revision = 1) {
+  return {
+    channel: "matches",
+    message: {
+      schemaVersion: 2,
+      type: "revision",
+      inviteId: LIVE.inviteId,
+      matchId,
+      revision,
+    },
+  };
 }
 
 function frame(channel: string, snapshot: unknown) {
@@ -570,6 +595,7 @@ test("--live preserves both legacy checks and verifies one paired rematch socket
   assert.throws(() => parseArgs([...args, "--live"]), /Usage:/);
   assert.throws(() => parseArgs([...args, "false"]), /Usage:/);
   const state = liveHarness((socket) => {
+    socket.revisionHint = revisionFrame(LIVE.matchId, 2);
     for (const value of [
       REACTION_FRAME,
       frame("matches", MATCH),
@@ -586,7 +612,7 @@ test("--live preserves both legacy checks and verifies one paired rematch socket
   assert.equal(state.requests.length, 3);
   assert.deepEqual(state.requests[2], {
     url: "wss://api.mons.link/invites/invite1/matches/invite11/live",
-    protocol: ["mons-game-v1", "mons-data-v1"],
+    protocol: ["mons-game-v2", "mons-data-v1"],
     options: {
       origin: "https://mons.link",
       followRedirects: false,
@@ -601,6 +627,24 @@ test("--live preserves both legacy checks and verifies one paired rematch socket
   }
   assert.equal(state.timers.size, 0);
   assert.match(state.logs[1]!, /four live game snapshots and heartbeat/);
+});
+
+test("--live rejects a heartbeat that exposes a missed update", async () => {
+  const state = liveHarness((socket) => {
+    socket.revisionHint = revisionFrame(LIVE.matchId, 2);
+    for (const value of [
+      frame("matches", MATCH),
+      WAGERS_FRAME,
+      REACTION_FRAME,
+      frame("metadata", METADATA),
+    ])
+      socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+  });
+  await assert.rejects(
+    smokeReactions(LIVE, state.dependencies),
+    /received an invalid message/,
+  );
+  assert.equal(state.timers.size, 0);
 });
 
 test("--live accepts the base match and requires the requested rematch on at least one side", async () => {

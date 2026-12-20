@@ -60,9 +60,10 @@ const deferred = () => {
  *   receive(value: unknown): void; fail(): void;
  * }} HarnessSocket
  */
-/** @param {Partial<Pick<ConstructorParameters<typeof InviteMetadataChannel>[0], "initialSnapshot" | "getProtocols" | "readMetadata" | "onSnapshot">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean; wakeOnSubscribe?: boolean}} [options] */
+/** @param {Partial<Pick<ConstructorParameters<typeof InviteMetadataChannel>[0], "initialSnapshot" | "getProtocols" | "readMetadata" | "onSnapshot" | "needsHttpRefresh">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean; wakeOnSubscribe?: boolean}} [options] */
 function harness({
   initialSnapshot,
+  needsHttpRefresh,
   getProtocols,
   readMetadata = async () => response(),
   createError = false,
@@ -129,6 +130,7 @@ function harness({
       return socket;
     },
     ...(getProtocols === undefined ? {} : { getProtocols }),
+    ...(needsHttpRefresh && { needsHttpRefresh }),
     readMetadata(signal) {
       reads.push({ now, signal });
       return readMetadata(signal);
@@ -269,6 +271,41 @@ test("seeded metadata refreshes when the socket stays silent or the page wakes",
   await flush();
   assert.equal(h.reads.length, 2);
   h.channel.stop();
+});
+
+test("a pending switch survives a duplicate frame and a failed refresh on a healthy socket", async () => {
+  let switching = false;
+  let reads = 0;
+  const h = harness({
+    initialSnapshot: snapshot(),
+    needsHttpRefresh: () => switching,
+    readMetadata: async () => {
+      if (++reads === 1) throw new InviteMetadataApiError("http-503", 503);
+      return response();
+    },
+    onSnapshot: () => {
+      switching = false;
+    },
+  });
+  await h.tick();
+  required(h.sockets[0]).receive(frame());
+  switching = true;
+  h.channel.scheduleRefresh(7_000);
+  required(h.sockets[0]).receive(frame());
+  h.wake();
+  await h.tick(6_999);
+  assert.equal(h.reads.length, 0);
+  await h.tick(1);
+  assert.equal(h.reads.length, 1);
+  await h.tick(5_000);
+  assert.equal(h.reads.length, 2);
+  assert.deepEqual(required(h.snapshots[0]).viewer, response().viewer);
+  await h.tick(5_000);
+  assert.equal(h.reads.length, 2);
+  h.channel.scheduleRefresh();
+  h.channel.stop();
+  await h.tick(5_000);
+  assert.equal(h.reads.length, 2);
 });
 
 test("coalesces reads while retaining a refresh requested during a read", async () => {

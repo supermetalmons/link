@@ -1,3 +1,4 @@
+import { compactMove } from "@mons/shared/game-sessions";
 import { inviteDocumentFixture } from "../cloud/workers/api/test/inviteDocumentFixture.ts";
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
@@ -86,32 +87,37 @@ function harness() {
       throw new Error("Unexpected linked identity lookup");
     },
   };
-  /** @param {Parameters<typeof submitMove>[1]} request */
-  const service = (request) =>
-    submitMove({ uid: scope.loginUid }, request, repository, {
-      submitCanonical: async (input) => {
-        const decision = decideMatchStateMove(structuredClone(stored), input);
-        if (decision.outcome === "applied") {
-          stored = structuredClone(decision.value);
-          revision++;
-        }
-        return {
-          ok: true,
-          inviteId: input.inviteId,
-          matchId: input.matchId,
-          actorUid: input.playerId,
-          ...(decision.outcome === "superseded"
-            ? {
-                outcome: decision.outcome,
-                fen: stored.fen,
-                flatMovesString: stored.flatMovesString,
-              }
-            : { outcome: decision.outcome }),
-        };
+  /** @param {import("../src/connection/moveDelivery.ts").MoveDeliveryRequest} request */
+  const service = async (request) =>
+    submitMove(
+      { uid: scope.loginUid },
+      await compactMove(request, request.previousStates[0].fen),
+      repository,
+      {
+        submitCanonical: async (input) => {
+          const decision = decideMatchStateMove(structuredClone(stored), input);
+          if (decision.outcome === "applied") {
+            stored = structuredClone(decision.value);
+            revision++;
+          }
+          return {
+            ok: true,
+            inviteId: input.inviteId,
+            matchId: input.matchId,
+            actorUid: input.playerId,
+            ...(decision.outcome === "superseded"
+              ? {
+                  outcome: decision.outcome,
+                  fen: stored.fen,
+                  flatMovesString: stored.flatMovesString,
+                }
+              : { outcome: decision.outcome }),
+          };
+        },
       },
-    });
+    );
   function delivery() {
-    /** @type {Array<{request: Parameters<typeof submitMove>[1], resolve: (value: Awaited<ReturnType<typeof submitMove>>) => void, reject: (error: Error) => void}>} */
+    /** @type {Array<{request: import("../src/connection/moveDelivery.ts").MoveDeliveryRequest, resolve: (value: Awaited<ReturnType<typeof submitMove>>) => void, reject: (error: Error) => void}>} */
     const requests = [];
     /** @type {Array<{error: Error, kind: "storage" | "paused" | "conflict"}>} */
     const failures = [];
@@ -215,6 +221,51 @@ test("actual outbox and API recover missing predecessors and ignore a stale supe
   }
 });
 
+test("a second tab's takeback reaches a board that cancelled its first request", async (t) => {
+  const h = harness();
+  const a = h.delivery();
+  t.after(() => a.outbox.pause());
+  enqueueSequence(a.outbox, h.outputs.slice(0, 2));
+  const displayed = a.outbox.latest;
+  const first = required(a.requests[0]);
+  const second = required(a.requests[1]);
+  second.resolve(await h.service(second.request));
+  await a.outbox.flush();
+  assert.equal(a.outbox.acceptLiveAdvance(displayed, h.stored()), false);
+
+  const b = h.delivery();
+  t.after(() => b.outbox.pause());
+  enqueueSequence(b.outbox, h.outputs.slice(2, 3));
+  const takeback = required(b.requests[0]);
+  takeback.resolve(await h.service(takeback.request));
+  await b.outbox.flush();
+  const delayed = await h.service(first.request);
+  assert.equal(delayed.outcome, "superseded");
+  first.resolve(delayed);
+  await settled();
+  assert.deepEqual(a.outbox.latest, displayed);
+  assert.equal(a.outbox.acceptLiveAdvance(displayed, h.stored()), true);
+  assert.deepEqual(a.outbox.latest, b.outbox.latest);
+  assert.equal(
+    a.outbox.latest.flatMovesString,
+    displayed.flatMovesString + "-z",
+  );
+  assert.equal(a.outbox.latest.fen, required(h.outputs[2]).fen);
+  assert.deepEqual(a.advances, []);
+
+  enqueueSequence(a.outbox, h.outputs.slice(3));
+  const next = required(a.requests[2]);
+  assert.equal(
+    next.request.previousFlatMovesString,
+    h.stored().flatMovesString,
+  );
+  next.resolve(await h.service(next.request));
+  await a.outbox.flush();
+  assertFinalGame(h);
+  assert.deepEqual(a.failures, []);
+  assert.equal(h.records.size, 0);
+});
+
 test("reload after a committed response is lost resumes the remaining move and takeback suffix", async () => {
   const h = harness();
   const firstClient = h.delivery();
@@ -234,10 +285,7 @@ test("reload after a committed response is lost resumes the remaining move and t
     await settled();
     assert.equal(secondClient.requests.length, 1);
     const resumed = required(secondClient.requests[0]);
-    assert.equal(
-      required(required(resumed.request.previousStates)[0]).moveCount,
-      2,
-    );
+    assert.equal(resumed.request.previousStates[0].moveCount, 2);
     resumed.resolve(await h.service(resumed.request));
     await completed;
     assert.equal(secondClient.failures.length, 0);

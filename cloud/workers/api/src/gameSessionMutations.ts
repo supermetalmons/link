@@ -541,6 +541,9 @@ export async function endRematchSeries(
         invite,
         inviteId: request.inviteId,
         actor: participant,
+        ...(request.pendingMatchId !== undefined && {
+          pendingMatchId: request.pendingMatchId,
+        }),
       });
       return completeRematchOutcome(plan, () =>
         (dependencies.now || Date.now)(),

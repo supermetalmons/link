@@ -1,8 +1,15 @@
 import {
   socketMatchKeyBinding,
+  type GameSocketAttachment,
+  type MatchSocketAttachment,
   type SocketMatchKey,
 } from "./socketAttachmentRecords.ts";
-import { isMatchSyncSnapshot } from "@mons/shared/match-sync";
+import {
+  isMatchSyncSnapshot,
+  type MatchSyncSnapshot,
+  type MatchSyncRevision,
+} from "@mons/shared/match-sync";
+import { channelPayload } from "./socketUpgrade.ts";
 
 type StoredMatch = {
   match_id: string;
@@ -15,7 +22,7 @@ function validateSnapshot(
   matchId: string,
   json: string,
   revision: number,
-): void {
+): MatchSyncSnapshot {
   const value: unknown = JSON.parse(json);
   if (
     !isMatchSyncSnapshot(value) ||
@@ -23,6 +30,30 @@ function validateSnapshot(
     value.revision !== revision
   )
     throw new TypeError("invalid-stored-match-snapshot");
+  return value;
+}
+
+export function matchRevisionPayload(
+  storage: DurableObjectStorage,
+  attachment: GameSocketAttachment | MatchSocketAttachment,
+): string | null {
+  const { inviteId, matchId } = attachment;
+  const row = storage.sql
+    .exec<{ revision: number }>(
+      "SELECT revision FROM match_sync_snapshots_canonical WHERE match_id = ? AND schema_version = 1",
+      matchId,
+    )
+    .toArray()[0];
+  if (!row || !Number.isSafeInteger(row.revision) || row.revision < 0)
+    return null;
+  const message = JSON.stringify({
+    schemaVersion: 2,
+    type: "revision",
+    inviteId,
+    matchId,
+    revision: row.revision,
+  } satisfies MatchSyncRevision);
+  return channelPayload("matches", message)(attachment);
 }
 
 export function createMatchSyncSnapshotStore(sql: Pick<SqlStorage, "exec">) {
@@ -36,7 +67,9 @@ export function createMatchSyncSnapshotStore(sql: Pick<SqlStorage, "exec">) {
 
   return {
     hasDeadline,
-    read(matchId: string): StoredMatch | undefined {
+    read(
+      matchId: string,
+    ): (StoredMatch & { snapshot: MatchSyncSnapshot }) | undefined {
       const row = sql
         .exec<StoredMatch & { schema_version: number }>(
           "SELECT * FROM match_sync_snapshots_canonical WHERE match_id = ?",
@@ -46,8 +79,13 @@ export function createMatchSyncSnapshotStore(sql: Pick<SqlStorage, "exec">) {
       if (!row) return undefined;
       if (row.schema_version !== 1)
         throw new TypeError("invalid-stored-match-snapshot");
-      validateSnapshot(row.match_id, row.snapshot_json, row.revision);
+      const snapshot = validateSnapshot(
+        row.match_id,
+        row.snapshot_json,
+        row.revision,
+      );
       return {
+        snapshot,
         match_id: row.match_id,
         snapshot_json: row.snapshot_json,
         revision: row.revision,

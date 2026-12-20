@@ -13,6 +13,7 @@ import {
 import { unwrapMatchStateWireFixture } from "../test/matchRecordFixture.ts";
 import { commitEventCompatibilityFixture } from "../test/eventCompatibilityFixture.ts";
 import {
+  compactMove,
   normalizeMatchSnapshot,
   type ReadMatchSnapshotResponse,
 } from "@mons/shared/game-sessions";
@@ -373,14 +374,21 @@ describe("gameplay with canonical Durable Object storage", () => {
       (await post(host, "/navigation/games/read", { limit: 10, cursor: null }))
         .items,
     ).toEqual(expect.arrayContaining([expect.objectContaining({ inviteId })]));
-    await post(host, "/matches/move", {
-      inviteId,
-      matchId: inviteId,
-      playerId: host,
-      previousFlatMovesString: "",
-      flatMovesString: "l0,0;l0,1",
-      fen: "later-gameplay-source",
-    });
+    await post(
+      host,
+      "/matches/move",
+      await compactMove(
+        {
+          inviteId,
+          matchId: inviteId,
+          playerId: host,
+          previousFlatMovesString: "",
+          flatMovesString: "l0,0;l0,1",
+          fen: "later-gameplay-source",
+        },
+        normalizeMatchSnapshot(finished.playerMatch)!.fen,
+      ),
+    );
     expect(await snapshot(workerEnv, host, inviteId)).toMatchObject({
       fen: "later-gameplay-source",
     });
@@ -474,23 +482,28 @@ describe("gameplay with canonical Durable Object storage", () => {
       flatMovesString: `${move.flatMovesString}-l0,1;l0,2`,
       fen: "second",
     };
+    const command = await compactMove(
+      move,
+      (await snapshot(workerEnv, host, inviteId))!.fen,
+    );
+    const nextCommand = await compactMove(next, move.fen);
     const unavailable = vi.fn(() => {
       throw new Error("profile-unavailable");
     });
     workerEnv.PROFILE_DB = new Proxy(env.PROFILE_DB, { get: unavailable });
-    expect(await post(host, "/matches/move", move)).toMatchObject({
+    expect(await post(host, "/matches/move", command)).toMatchObject({
       outcome: "applied",
     });
     expect(unavailable).not.toHaveBeenCalled();
-    expect(await post(alias, "/matches/move", next, 503)).toMatchObject({
+    expect(await post(alias, "/matches/move", nextCommand, 503)).toMatchObject({
       message: "profile-ownership-unavailable",
     });
     workerEnv.PROFILE_DB = env.PROFILE_DB;
-    await post(guest, "/matches/move", next, 403);
+    await post(guest, "/matches/move", nextCommand, 403);
     expect(await snapshot(workerEnv, host, inviteId)).toMatchObject({
       fen: move.fen,
     });
-    expect(await post(alias, "/matches/move", next)).toMatchObject({
+    expect(await post(alias, "/matches/move", nextCommand)).toMatchObject({
       outcome: "applied",
       actorUid: host,
     });
@@ -503,7 +516,7 @@ describe("gameplay with canonical Durable Object storage", () => {
     const { workerEnv, post } = runtime();
     const { inviteId, host } = await series(post);
     const before = await snapshot(workerEnv, host, inviteId);
-    const move = firstMove(inviteId, host);
+    const move = await compactMove(firstMove(inviteId, host), before!.fen);
     try {
       const freeze = () => setMoveWriteControl(db, "frozen");
       expect(
@@ -553,10 +566,14 @@ describe("gameplay with canonical Durable Object storage", () => {
       kind: "durable",
     });
     const move = firstMove(inviteId, host);
-    expect(await post(host, "/matches/move", move)).toMatchObject({
+    const command = await compactMove(
+      move,
+      normalizeMatchSnapshot(initial.playerMatch)!.fen,
+    );
+    expect(await post(host, "/matches/move", command)).toMatchObject({
       outcome: "applied",
     });
-    expect(await post(host, "/matches/move", move)).toMatchObject({
+    expect(await post(host, "/matches/move", command)).toMatchObject({
       outcome: "already-applied",
     });
     expect(

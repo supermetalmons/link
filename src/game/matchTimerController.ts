@@ -274,15 +274,28 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     deps.hideCountdown();
   };
 
-  const fallback = (nextMatchId: string) => {
+  const fallback = (nextMatchId: string, timer: MatchTimer | null = null) => {
     const context = deps.getContext();
-    if (context.isGameOver || context.hasWinner || context.hasTimerWinner) {
+    if (
+      context.isGameOver ||
+      context.hasWinner ||
+      context.hasTimerWinner ||
+      context.isWatchOnly ||
+      context.isPlayerSideTurn
+    ) {
       hide();
-    } else if (!context.isWatchOnly && !context.isPlayerSideTurn) {
-      restoreCooldown(nextMatchId);
-    } else {
-      hide();
+      return;
     }
+    if (timer !== null && timer.state !== "idle") {
+      const previous = parseMatchTimer(timer);
+      if (!previous || previous.turnNumber >= context.turnNumber) {
+        hide();
+        return;
+      }
+      cancelVictoryClaim();
+      deps.hideCountdown();
+    }
+    restoreCooldown(nextMatchId);
   };
 
   const update = (
@@ -311,11 +324,7 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     }
     pendingResolutionOnRestore = null;
     if (!showCountdown(onConnect, state.timer, state.color)) {
-      if (state.timer !== null && state.timer.state !== "idle") {
-        hide();
-      } else {
-        fallback(nextMatchId);
-      }
+      fallback(nextMatchId, state.timer);
     }
   };
 

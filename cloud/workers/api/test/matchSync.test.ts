@@ -3,13 +3,17 @@ import { publicMatchFixture } from "./matchRecordFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  applyMatchSyncDelta,
+  isMatchSyncUpdate,
   isMatchSyncMessage,
   isMatchSyncSnapshot,
   isReadMatchSyncResponse,
   MATCH_SYNC_MAX_MESSAGE_BYTES,
 } from "../../../runtime/shared/match-sync.js";
 import {
+  createMatchSyncDelta,
   createMatchSyncSnapshot,
+  encodeMatchSyncSnapshot,
   isRegisteredSyncMatch,
   type MatchSyncMetadata,
 } from "../src/matchSync.ts";
@@ -178,8 +182,144 @@ test("pair envelope supports the largest escaped records allowed by the existing
     snapshot,
   });
   assert.equal(isMatchSyncMessage(JSON.parse(message)), true);
+  assert.equal(encodeMatchSyncSnapshot(snapshot).message, message);
   assert.ok(
     new TextEncoder().encode(message).byteLength <=
       MATCH_SYNC_MAX_MESSAGE_BYTES,
   );
+});
+
+test("a published revision can append both histories without resending the pair", () => {
+  const first = createMatchSyncSnapshot(
+    metadata(),
+    "invite-10",
+    { ...match, flatMovesString: "x-y" },
+    { ...match, color: "black" },
+  );
+  const second = {
+    ...first,
+    revision: 1,
+    hostMatch: { ...first.hostMatch!, flatMovesString: "x-y-z", fen: "host" },
+    guestMatch: { ...first.guestMatch!, flatMovesString: "a-b", fen: "guest" },
+  };
+  const delta = createMatchSyncDelta(first, second);
+  assert.ok(delta);
+  assert.equal(isMatchSyncUpdate(delta), true);
+  assert.deepEqual(delta.host, {
+    playerId: "host-login",
+    from: 3,
+    append: "z",
+    fen: "host",
+  });
+  assert.deepEqual(delta.guest, {
+    playerId: "guest-login",
+    from: 0,
+    append: "a-b",
+    fen: "guest",
+  });
+  assert.ok(
+    JSON.stringify(delta).length < encodeMatchSyncSnapshot(second).bytes,
+  );
+  assert.deepEqual(applyMatchSyncDelta(first, delta), second);
+  assert.equal(first.hostMatch!.flatMovesString, "x-y");
+  assert.equal(first.guestMatch!.flatMovesString, "");
+  for (const wrong of [
+    { ...first, revision: 1 },
+    { ...first, guestPlayerId: "other" },
+    { ...first, hostMatch: null },
+    { ...first, hostMatch: match },
+    { ...first, matchId: "invite-101" },
+  ])
+    assert.equal(applyMatchSyncDelta(wrong, delta), null);
+});
+
+test("owner, record, timer, status and non-append changes require full snapshots", () => {
+  const first = createMatchSyncSnapshot(
+    metadata(),
+    "invite-10",
+    { ...match, flatMovesString: "x-y" },
+    null,
+  );
+  const hostMatch = { ...match, flatMovesString: "x-y-z", fen: "later" };
+  const second = { ...first, hostMatch, revision: 1 };
+  for (const wrong of [
+    { ...second, inviteId: "other" },
+    { ...second, revision: 2 },
+    { ...second, hostPlayerId: "other" },
+    { ...second, guestMatch: match },
+    { ...second, hostMatch: null },
+    { ...second, hostMatch: { ...hostMatch, version: 1 } },
+    { ...second, hostMatch: { ...hostMatch, gameVariant: "other" } },
+    {
+      ...second,
+      hostMatch: { ...hostMatch, timer: { state: "finished" as const } },
+    },
+    { ...second, hostMatch: { ...hostMatch, status: "surrendered" as const } },
+    ...["x-y", "x", "x-ya", "x-y--z", "x-y-z-", "x-y-a--b"].map(
+      (flatMovesString) => ({
+        ...second,
+        hostMatch: { ...hostMatch, flatMovesString },
+      }),
+    ),
+  ])
+    assert.equal(createMatchSyncDelta(first, wrong), null);
+});
+
+test("match update parsing rejects invalid targets, revisions, tails and fields", () => {
+  const revision = {
+    schemaVersion: 2,
+    type: "revision",
+    inviteId: "invite-10",
+    matchId: "invite-10",
+    revision: 1,
+  };
+  const host = { playerId: "host-login", from: 0, append: "a", fen: "later" };
+  const delta = {
+    ...revision,
+    type: "delta",
+    baseRevision: 0,
+    host,
+    guest: null,
+  };
+  assert.equal(isMatchSyncUpdate(revision), true);
+  assert.equal(isMatchSyncUpdate(delta), true);
+  for (const bad of [
+    { ...revision, schemaVersion: 1 },
+    { ...revision, matchId: "other" },
+    { ...revision, revision: -1 },
+    { ...revision, revision: Number.MAX_SAFE_INTEGER + 1 },
+    { ...revision, extra: "unexpected" },
+    { ...delta, baseRevision: 1 },
+    { ...delta, revision: 3 },
+    { ...delta, host: null },
+    { ...delta, guest: host },
+    ...[
+      { playerId: "bad/id" },
+      { from: -1 },
+      { from: 1.5 },
+      { from: 65_536 },
+      { fen: "" },
+      { fen: "x".repeat(16_385) },
+      { sessionCreation: true },
+      ...[
+        "",
+        "-a",
+        "a-",
+        "a--b",
+        "x".repeat(65_537),
+        "a-".repeat(2048) + "a",
+      ].map((append) => ({ append })),
+    ].map((change) => ({ ...delta, host: { ...host, ...change } })),
+  ])
+    assert.equal(isMatchSyncUpdate(bad), false);
+  const first = createMatchSyncSnapshot(metadata(), "invite-10", match, null);
+  for (const flatMovesString of ["x".repeat(65_535), "a-".repeat(2047) + "a"]) {
+    const previous = { ...first, hostMatch: { ...match, flatMovesString } };
+    const update = {
+      ...delta,
+      host: { ...host, from: flatMovesString.length },
+    };
+    assert.ok(isMatchSyncUpdate(update) && update.type === "delta");
+    assert.equal(applyMatchSyncDelta(previous, update), null);
+  }
 });

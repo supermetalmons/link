@@ -858,10 +858,12 @@ test("pending rematch-end selection uses the same validated persisted record as 
     actorUid: scope.loginUid,
     operationId: crypto.randomUUID(),
   };
+  /** @type {import("../src/connection/rematchEndDelivery.ts").PendingRematchEnd} */
+  let saved = record;
   const persistence = {
     getItem(/** @type {string} */ key) {
       assert.equal(key, rematchEndDeliveryStorageKey(scope));
-      return JSON.stringify({ version: 1, record });
+      return JSON.stringify({ version: 1, record: saved });
     },
   };
   assert.deepEqual(readPendingRematchEnd(scope, persistence), record);
@@ -879,10 +881,15 @@ test("pending rematch-end selection uses the same validated persisted record as 
     },
   });
   try {
-    assert.equal(
-      getInitialGameBootstrapSelection(scope.inviteId, { uid: scope.loginUid }),
-      "approved",
-    );
+    const selection = () =>
+      getInitialGameBootstrapSelection(scope.inviteId, { uid: scope.loginUid });
+    assert.equal(selection(), "current");
+    saved = { ...record, cancelPending: true };
+    assert.equal(selection(), "current");
+    saved = { ...record, cancelPending: false };
+    assert.equal(selection(), "approved");
+    saved = { ...record, matchId: scope.inviteId };
+    assert.equal(selection(), "approved");
   } finally {
     if (previousWindow)
       Object.defineProperty(globalThis, "window", previousWindow);

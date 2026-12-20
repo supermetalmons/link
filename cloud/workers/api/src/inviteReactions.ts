@@ -38,6 +38,7 @@ import {
   readApplicationAdmissionHeader,
   readApplicationRpcAdmission,
 } from "./applicationRoomRpc.ts";
+import { requireMoveProtocolV2 } from "./moveProtocol.ts";
 import { acceptGameSocket } from "./gameSocketRoom.ts";
 import { canReceiveInvite, InviteChannelsRoom } from "./inviteChannelsRoom.ts";
 import type { InviteMetadataReadResult } from "./inviteMetadata.ts";
@@ -61,7 +62,11 @@ import {
   type MatchPresentationSeedRegistration,
   type RegisteredMatchPresentationSnapshot,
 } from "./matchPresentationRegistry.ts";
-import { captureMatchStateRpc } from "./matchStateRpc.ts";
+import {
+  captureMatchStateRpc,
+  decodeMatchMoveResponse,
+  unwrapMatchStateRpc,
+} from "./matchStateRpc.ts";
 import { MatchStateStore } from "./matchStateStore.ts";
 import type {
   MatchStateClaimTimerRequest,
@@ -80,6 +85,7 @@ import {
   type InviteReactionPublishResult,
 } from "./reactionChannel.ts";
 import { socketCapacityFull } from "./socketCapacity.ts";
+import { handleSocketMove } from "./socketMove.ts";
 import { closeOnMaintenance, SocketSessions } from "./socketSession.ts";
 import {
   PARTICIPANT_SOCKET_TAGS,
@@ -118,7 +124,10 @@ export class InviteReactions extends DurableObject<Env> {
   private initialization: Promise<void> | null = null;
   private matchSync!: MatchSyncRoom;
   private matchState!: MatchStateStore;
-  private readonly socketSessions = new SocketSessions(this.ctx);
+  private readonly socketSessions = new SocketSessions(
+    this.ctx,
+    requireMoveProtocolV2(this.env),
+  );
   private matchEffects!: MatchEffectsDispatcher;
   private inviteReader!: (inviteId: string) => Promise<InviteDocument | null>;
   private wagerReader!: (inviteId: string) => Promise<WagerStateSnapshot[]>;
@@ -264,6 +273,7 @@ export class InviteReactions extends DurableObject<Env> {
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
     });
     this.matchSync = new MatchSyncRoom(ctx, {
+      snapshotsOnly: env.MOVE_PROTOCOL === "v2-snapshots",
       pinInvite: (inviteId) => {
         this.inviteChannels.pinInvite(inviteId);
       },
@@ -301,6 +311,7 @@ export class InviteReactions extends DurableObject<Env> {
             this.matchSync,
             this.reactions,
             (role, ip) => this.matchRoomFull(role, ip),
+            this.socketSessions.requireV2,
           );
         if (pathname === "/matches/socket")
           return this.matchSync.fetch(request);
@@ -442,14 +453,19 @@ export class InviteReactions extends DurableObject<Env> {
   ) {
     return this.withApplicationOperation(
       "rpc",
-      async () => {
-        return this.mutateCanonicalMatch(
-          { kind: "move", request: input },
-          () => this.matchState.move(input),
-          () => [input.matchId],
-        );
-      },
+      () => this.commitMove(input),
       readApplicationRpcAdmission(parent),
+    );
+  }
+
+  private commitMove(input: MatchStateMoveRequest, checkSession?: () => void) {
+    return this.mutateCanonicalMatch(
+      { kind: "move", request: input },
+      () => {
+        checkSession?.();
+        return this.matchState.move(input);
+      },
+      () => [input.matchId],
     );
   }
 
@@ -784,6 +800,30 @@ export class InviteReactions extends DurableObject<Env> {
         (await this.socketSessions.heartbeat(socket, this.env.PROFILE_GAMES_DB))
       )
         return;
+      if (!heartbeat) {
+        const attachment = this.socketSessions.activeAttachment(socket);
+        if (
+          attachment?.channel === "game" &&
+          attachment.schemaVersion === 2 &&
+          attachment.role !== "spectator"
+        ) {
+          await handleSocketMove(
+            socket,
+            attachment,
+            message,
+            this.env,
+            this.ctx,
+            this.socketSessions,
+            () => this.ensureRuntime(),
+            async (input, checkSession) =>
+              unwrapMatchStateRpc(
+                await this.commitMove(input, checkSession),
+                decodeMatchMoveResponse,
+              ),
+          );
+          return;
+        }
+      }
       await this.withApplicationOperation("socket", async () => {
         if (!heartbeat && this.socketSessions.active(socket))
           socket.close(1008, "Reaction sockets are receive-only");

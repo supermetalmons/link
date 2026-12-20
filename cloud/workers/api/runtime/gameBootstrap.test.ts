@@ -1,4 +1,5 @@
 import {
+  GAME_PROTOCOL_ACCEPT,
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_EPOCH,
 } from "@mons/shared/data-contract";
@@ -115,6 +116,7 @@ async function bootstrap(
   const response = await handleGameBootstrapRoute(
     new Request(`https://api.mons.link/invites/${state.inviteId}/bootstrap`, {
       headers: {
+        Accept: GAME_PROTOCOL_ACCEPT,
         [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
         Origin: "https://mons.link",
         Authorization: "Bearer fixture",
@@ -155,6 +157,7 @@ describe("game bootstrap Worker and canonical room", () => {
       new Request(url, {
         method: "OPTIONS",
         headers: {
+          Accept: GAME_PROTOCOL_ACCEPT,
           [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
           Origin: "https://mons.link",
         },
@@ -164,6 +167,7 @@ describe("game bootstrap Worker and canonical room", () => {
     const anonymous = await exports.default.fetch(
       new Request(url, {
         headers: {
+          Accept: GAME_PROTOCOL_ACCEPT,
           [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
           Origin: "https://mons.link",
         },

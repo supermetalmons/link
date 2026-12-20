@@ -1,3 +1,5 @@
+import { requireMoveProtocolV2 } from "./moveProtocol.ts";
+import { applicationContractResponse } from "./applicationDataHttp.ts";
 import type { GameplayPath } from "@mons/shared/api-contracts";
 import { MATCH_MOVE_PATH } from "@mons/shared/game-sessions";
 import type { MoveAdmission } from "./applicationAdmissions.ts";
@@ -209,6 +211,12 @@ async function handleGameplayRequest(
       }
       await boundRoute.beforeBody?.();
       const prepared = await prepareGameplayRoute(request, boundRoute);
+      if (
+        pathname === MATCH_MOVE_PATH &&
+        requireMoveProtocolV2(env) &&
+        !("v" in prepared.body && prepared.body.v === 2)
+      )
+        return applicationContractResponse(request, "update-required");
       const response = await prepared.execute();
       return authJsonResponse<`POST ${GameplayPath}`, 200>(
         response,

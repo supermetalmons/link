@@ -146,8 +146,7 @@ test("waiting and historical policy retain explicit confirmation and local live 
       isOnlineGame: false,
       isWatchOnly: false,
       isGameWithBot: false,
-      isGameOver: false,
-      isWaitingForRematchResponse: false,
+      canEndMatch: false,
       isSeriesEnded: false,
       ...context,
     });

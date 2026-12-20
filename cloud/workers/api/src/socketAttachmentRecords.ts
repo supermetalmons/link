@@ -6,15 +6,16 @@ import { isParticipantSocketTag, type SocketRole } from "./socketTags.ts";
 
 export type InviteChannel = "metadata" | "wagers";
 type InviteAttachment = {
-  schemaVersion: 1;
   inviteId: string;
   role: SocketRole;
   actorUid: string | null;
 } & SocketSession;
 export type InviteSocketAttachment = InviteAttachment & {
+  schemaVersion: 1;
   channel: InviteChannel;
 };
 export type MatchSocketAttachment = InviteAttachment & {
+  schemaVersion: 1 | 2;
   channel: "matches";
   matchId: string;
 };
@@ -23,7 +24,7 @@ export type GameSocketAttachment = InviteAttachment & {
   matchId: string;
   hostId: string;
   guestId: string;
-};
+} & ({ schemaVersion: 1 } | { schemaVersion: 2; loginUid: string | null });
 type ReactionSocketAttachment = {
   channel: "reaction";
   schemaVersion: 2;
@@ -80,7 +81,12 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
             "actorUid",
             ...sessionKeys,
             ...(row.channel === "game"
-              ? ["matchId", "hostId", "guestId"]
+              ? [
+                  "matchId",
+                  "hostId",
+                  "guestId",
+                  ...(row.schemaVersion === 2 ? ["loginUid"] : []),
+                ]
               : row.channel === "matches"
                 ? ["matchId"]
                 : []),
@@ -118,7 +124,9 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
       row.channel !== "matches" &&
       row.channel !== "metadata" &&
       row.channel !== "wagers") ||
-    row.schemaVersion !== 1 ||
+    (row.schemaVersion !== 1 &&
+      (row.schemaVersion !== 2 ||
+        (row.channel !== "game" && row.channel !== "matches"))) ||
     !isSafeRecordKey(row.inviteId) ||
     (row.role !== "host" && row.role !== "guest" && row.role !== "spectator") ||
     (row.role === "spectator"
@@ -140,9 +148,21 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
       (row.role === "guest" && actorUid !== row.guestId)
     )
       return null;
+    if (
+      row.schemaVersion === 2 &&
+      (row.role === "spectator"
+        ? row.loginUid !== null
+        : !isCanonicalLoginUid(row.loginUid))
+    )
+      return null;
     return {
       channel: row.channel,
-      schemaVersion: 1,
+      ...(row.schemaVersion === 2
+        ? {
+            schemaVersion: 2 as const,
+            loginUid: typeof row.loginUid === "string" ? row.loginUid : null,
+          }
+        : { schemaVersion: 1 as const }),
       inviteId: row.inviteId,
       matchId: row.matchId,
       hostId: row.hostId,
@@ -156,7 +176,7 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
     return isSafeRecordKey(row.matchId)
       ? {
           channel: row.channel,
-          schemaVersion: 1,
+          schemaVersion: row.schemaVersion,
           inviteId: row.inviteId,
           matchId: row.matchId,
           role: row.role,
@@ -191,6 +211,16 @@ export function socketAttachmentChannel(
   value: SocketAttachment,
 ): RoomSocketAttachment["channel"] | null {
   return value?.channel ?? null;
+}
+export function socketAttachmentV2(value: SocketAttachment): value is (
+  GameSocketAttachment | MatchSocketAttachment
+) & {
+  schemaVersion: 2;
+} {
+  return (
+    (value?.channel === "matches" || value?.channel === "game") &&
+    value.schemaVersion === 2
+  );
 }
 export function isMatchAttachment(value: SocketAttachment): boolean {
   return value?.channel === "matches" || value?.channel === "game";

@@ -16,7 +16,7 @@ import {
   decodeMatchTimerClaimResponse,
 } from "./matchStateRpc.ts";
 import type {
-  SubmitMoveRequest,
+  MoveInput,
   SurrenderMatchRequest,
 } from "@mons/shared/game-sessions";
 import type {
@@ -40,7 +40,7 @@ export async function canonicalMatchOperations(
   };
   return {
     submitCanonical: async (
-      request: SubmitMoveRequest,
+      request: MoveInput,
       override?: SubmitMoveDependencies["submitCanonical"],
     ) => {
       const control = await requireActiveDurableMatchState(

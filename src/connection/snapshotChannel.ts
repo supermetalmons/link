@@ -19,21 +19,22 @@ export type SnapshotChannelContext<TSnapshot = never> =
 export type SnapshotChannelDependencies<
   TSnapshot,
   TResponse extends { snapshot: TSnapshot },
-> = SnapshotChannelContext<TSnapshot> & {
+  TMessage = TSnapshot,
+> = SnapshotChannelContext<TMessage> & {
   socketUrl: string;
   socketProtocol: string;
   maxMessageBytes: number;
   refreshMs: number;
   readSnapshot?: (signal: AbortSignal) => Promise<TResponse>;
-  parseMessage: (value: unknown) => TSnapshot | null;
+  parseMessage: (value: unknown, first: boolean) => TMessage | null;
   captureGeneration?: () => number;
-  needsHttpRefresh?: () => boolean;
+  needsHttpRefresh?: (reading?: boolean) => boolean;
   initialSnapshotAccepted?: boolean;
   retryAfterMs: (error: unknown) => number;
   readError: (error: unknown) => unknown;
   channelError: () => unknown;
   onSnapshot: (
-    snapshot: TSnapshot,
+    snapshot: TSnapshot | TMessage,
     response: TResponse | undefined,
     delivery: SnapshotDelivery,
   ) => void;
@@ -42,10 +43,12 @@ export type SnapshotChannelDependencies<
 export class SnapshotChannel<
   TSnapshot,
   TResponse extends { snapshot: TSnapshot },
-> extends SocketChannel<TSnapshot> {
+  TMessage = TSnapshot,
+> extends SocketChannel<TMessage> {
   private readonly dependencies: SnapshotChannelDependencies<
     TSnapshot,
-    TResponse
+    TResponse,
+    TMessage
   >;
   private httpTimer: ReturnType<typeof setTimeout> | null = null;
   private httpFailures = 0;
@@ -53,16 +56,21 @@ export class SnapshotChannel<
   private reading = false;
   private refreshAgain = false;
 
-  constructor(dependencies: SnapshotChannelDependencies<TSnapshot, TResponse>) {
+  constructor(
+    dependencies: SnapshotChannelDependencies<TSnapshot, TResponse, TMessage>,
+  ) {
     super({
       ...dependencies,
       onMessage: (snapshot) => {
-        this.clearHttpTimer();
+        const retryPending =
+          this.httpTimer !== null && dependencies.needsHttpRefresh?.();
         dependencies.onSnapshot(snapshot, undefined, {
           source: "socket",
           requestGeneration: dependencies.captureGeneration?.() ?? 0,
         });
-        if (dependencies.needsHttpRefresh?.()) this.requestRefresh();
+        if (!dependencies.needsHttpRefresh?.(this.reading))
+          this.clearHttpTimer();
+        else if (!retryPending) this.requestRefresh();
       },
       onReconnect: (reason) => {
         if (reason === "renewal" || dependencies.isVisible())
@@ -101,6 +109,10 @@ export class SnapshotChannel<
     this.requestRefresh();
   }
 
+  get retryDelayMs(): number {
+    return Math.max(0, this.nextHttpAt - this.now());
+  }
+
   requestRefresh(): void {
     if (
       !this.dependencies.readSnapshot ||
@@ -113,7 +125,7 @@ export class SnapshotChannel<
       return;
     }
     this.clearHttpTimer();
-    const delay = this.nextHttpAt - this.now();
+    const delay = this.retryDelayMs;
     if (delay > 0) {
       this.scheduleHttp(delay);
       return;
@@ -123,6 +135,12 @@ export class SnapshotChannel<
     void Promise.resolve().then(() => {
       if (this.isActive()) return this.read();
     });
+  }
+
+  scheduleRefresh(retryAfterMs = 0): void {
+    if (retryAfterMs > 0)
+      this.nextHttpAt = Math.max(this.nextHttpAt, this.now() + retryAfterMs);
+    this.scheduleHttp(Math.max(this.dependencies.refreshMs, this.retryDelayMs));
   }
 
   private clearHttpTimer(): void {
@@ -177,9 +195,7 @@ export class SnapshotChannel<
           this.refreshAgain = false;
           this.requestRefresh();
         } else if (!this.healthy || this.dependencies.needsHttpRefresh?.()) {
-          this.scheduleHttp(
-            Math.max(this.dependencies.refreshMs, this.nextHttpAt - this.now()),
-          );
+          this.scheduleRefresh();
         }
       }
     }

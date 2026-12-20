@@ -224,13 +224,13 @@ export type ApiEndpoints = {
   "GET /invites/:inviteId/matches/:matchId/socket": Endpoint<
     undefined,
     never,
-    ApiSocket<Sync.MatchSyncMessage>,
+    ApiSocket<Sync.MatchSyncUpdate>,
     MatchParameters
   >;
   "GET /invites/:inviteId/matches/:matchId/live": Endpoint<
     undefined,
     never,
-    ApiSocket<GameSocketMessage>,
+    ApiSocket<GameSocketMessage | Sessions.SocketMoveReply>,
     MatchParameters
   >;
   "GET /invites/:inviteId/wagers": Endpoint<
@@ -381,7 +381,7 @@ export type ApiEndpoints = {
     Sessions.EndRematchResponse
   >;
   "POST /matches/move": Endpoint<
-    Sessions.SubmitMoveRequest,
+    Sessions.MoveInput,
     Sessions.SubmitMoveResponse
   >;
   "POST /matches/surrender": Endpoint<

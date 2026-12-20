@@ -12,8 +12,8 @@ import {
 import { PRESENTATION_MAX_MESSAGE_BYTES } from "./match-presentation.js";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
-  isMatchSyncMessage,
-  type MatchSyncMessage,
+  isMatchSyncUpdate,
+  type MatchSyncUpdate,
   type MatchSyncSnapshot,
 } from "./match-sync.js";
 import {
@@ -25,12 +25,13 @@ import {
 import { registeredInviteMatchIndex } from "./rematches.js";
 
 export type GameSocketMessage =
-  | { channel: "matches"; message: MatchSyncMessage }
+  | { channel: "matches"; message: MatchSyncUpdate }
   | { channel: "metadata"; message: InviteMetadataMessage }
   | { channel: "wagers"; message: InviteWagersMessage }
   | { channel: "reaction"; message: InviteRoomMessage };
 
-export const GAME_SOCKET_PROTOCOL = "mons-game-v1";
+export const GAME_SOCKET_LEGACY_PROTOCOL = "mons-game-v1";
+export const GAME_SOCKET_PROTOCOL = "mons-game-v2";
 
 export function hasGameSocketAppearances(
   metadata: InviteMetadataSnapshot,
@@ -118,6 +119,13 @@ export class GameSocketHandshake {
         break;
       }
       case "matches": {
+        if (frame.message.type !== "snapshot") {
+          return (
+            this.complete &&
+            frame.message.inviteId === this.inviteId &&
+            frame.message.matchId === this.matchId
+          );
+        }
         const { snapshot } = frame.message;
         if (
           snapshot.inviteId !== this.inviteId ||
@@ -190,7 +198,7 @@ export class GameSocketHandshake {
 const channels = {
   matches: {
     limit: MATCH_SYNC_MAX_MESSAGE_BYTES,
-    validate: isMatchSyncMessage,
+    validate: isMatchSyncUpdate,
   },
   metadata: {
     limit: INVITE_METADATA_MAX_MESSAGE_BYTES,

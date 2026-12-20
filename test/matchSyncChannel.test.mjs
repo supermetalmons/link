@@ -218,7 +218,7 @@ test("hydrates one pair through Cloudflare and polls each second until a socket 
     "wss://api.mons.link/invites/invite/matches/invite/socket",
   );
   assert.deepEqual(required(h.sockets[0]).protocols, [
-    "mons-match-sync-v1",
+    "mons-match-sync-v2",
     "mons-data-v1",
   ]);
   assert.deepEqual(h.snapshots[0], snapshot());
@@ -257,6 +257,17 @@ test("seeded matches retain HTTP fallback for missing records, silent sockets, a
   await missing.tick();
   assert.equal(missing.reads.length, 1);
   missing.channel.stop();
+
+  const lostGuest = harness({
+    initialSnapshot: snapshot(),
+    readMatches: async () => response(2),
+  });
+  await lostGuest.tick();
+  required(lostGuest.sockets[0]).receive(frame(2, { guestMatch: null }));
+  await lostGuest.tick();
+  assert.equal(lostGuest.reads.length, 1);
+  assert.deepEqual(lostGuest.snapshots.at(-1), snapshot(2));
+  lostGuest.channel.stop();
 
   const silent = harness({ initialSnapshot: snapshot() });
   await silent.tick(999);
@@ -416,7 +427,7 @@ test("refreshes socket authentication on reconnect and recovers if a heartbeat e
     getProtocols: async (force) => {
       refreshes.push(force);
       return [
-        "mons-match-sync-v1",
+        "mons-match-sync-v2",
         "bearer.header.payload.signature",
         "mons-data-v1",
       ];
@@ -496,4 +507,358 @@ test("navigation inside pair delivery cannot revive timers or accept a late HTTP
   assert.equal(h.snapshots.length, 1);
   assert.equal(h.timers.size, 0);
   assert.equal(h.channel.signal.aborted, true);
+});
+
+const hint = (revision = 2) => ({
+  schemaVersion: 2,
+  type: "revision",
+  inviteId: "invite",
+  matchId: "invite",
+  revision,
+});
+const delta = (revision = 2) => ({
+  ...hint(revision),
+  type: "delta",
+  baseRevision: revision - 1,
+  host: { playerId: "host", from: 0, append: "a-b", fen: "next" },
+  guest: null,
+});
+
+test("a socket requires a full match welcome even with a bootstrap pair", async () => {
+  for (const update of [hint(), delta()]) {
+    const h = harness({ initialSnapshot: snapshot() });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(update);
+    await h.tick();
+    assert.equal(socket.closes, 1);
+    assert.equal(h.reads.length, 1);
+    h.channel.stop();
+  }
+});
+
+test("applies consecutive host and guest tails once, preserving earlier snapshots", async () => {
+  const initialSnapshot = snapshot();
+  const h = harness({ initialSnapshot });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  socket.receive(delta());
+  socket.receive(delta());
+  socket.receive({
+    ...delta(3),
+    host: { playerId: "host", from: 3, append: "c", fen: "later" },
+    guest: { playerId: "guest", from: 0, append: "x", fen: "reply" },
+  });
+  socket.receive(hint(3));
+  socket.receive(delta());
+  socket.receive(frame(2));
+  await h.tick(2_000);
+  assert.deepEqual(initialSnapshot, snapshot());
+  assert.deepEqual(h.snapshots, [
+    snapshot(2, {
+      hostMatch: match("white", { flatMovesString: "a-b", fen: "next" }),
+    }),
+    snapshot(3, {
+      hostMatch: match("white", { flatMovesString: "a-b-c", fen: "later" }),
+      guestMatch: match("black", { flatMovesString: "x", fen: "reply" }),
+    }),
+  ]);
+  assert.equal(h.reads.length, 0);
+  assert.equal(socket.closes, 0);
+  h.channel.stop();
+});
+
+test("coalesces gaps, ignores stale repairs and retries until the highest revision arrives", async () => {
+  const first = deferred();
+  let calls = 0;
+  const h = harness({
+    initialSnapshot: snapshot(),
+    readMatches: () =>
+      ++calls === 1 ? first.promise : Promise.resolve(response(6)),
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  socket.receive(delta(4));
+  await h.tick();
+  socket.receive(delta(5));
+  socket.receive(hint(6));
+  socket.receive(delta(2));
+  socket.receive(frame(4));
+  await h.tick(1_000);
+  assert.equal(calls, 1);
+  first.resolve(response(5));
+  await h.tick(999);
+  assert.deepEqual(h.snapshots, []);
+  assert.equal(calls, 1);
+  await h.tick(1);
+  socket.receive(hint(6));
+  await h.tick(5_000);
+  assert.deepEqual(h.snapshots, [snapshot(6)]);
+  assert.equal(calls, 2);
+  assert.equal(socket.closes, 0);
+  h.channel.stop();
+});
+
+test("recovers a lost final update or a mismatched append from a full read", async () => {
+  for (const update of [
+    hint(),
+    { ...delta(), host: { ...delta().host, playerId: "other" } },
+    { ...delta(), host: { ...delta().host, from: 1 } },
+  ]) {
+    const repair = deferred();
+    const h = harness({
+      initialSnapshot: snapshot(),
+      readMatches: () => repair.promise,
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(frame());
+    socket.receive(update);
+    await h.tick();
+    assert.deepEqual(h.snapshots, []);
+    assert.equal(h.reads.length, 1);
+    repair.resolve(response(2));
+    await h.tick(5_000);
+    assert.deepEqual(h.snapshots, [snapshot(2)]);
+    assert.equal(socket.closes, 0);
+    assert.equal(h.reads.length, 1);
+    h.channel.stop();
+  }
+});
+
+test("a live repair overtaking its HTTP read delivers a revision once", async () => {
+  const repair = deferred();
+  const h = harness({
+    initialSnapshot: snapshot(),
+    readMatches: () => repair.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  socket.receive(hint(2));
+  await h.tick();
+  assert.equal(h.reads.length, 1);
+  socket.receive(delta());
+  const hostMatch = match("white", { flatMovesString: "a-b", fen: "next" });
+  repair.resolve(response(2, { hostMatch }));
+  await h.tick(2_000);
+  assert.deepEqual(h.snapshots, [snapshot(2, { hostMatch })]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+const hostAt = (revision = 1) =>
+  match("white", {
+    flatMovesString: Array(revision - 1)
+      .fill("a")
+      .join("-"),
+    fen: `position-${revision}`,
+  });
+const move = (revision = 2) => ({
+  ...delta(revision),
+  host: {
+    playerId: "host",
+    from: hostAt(revision - 1).flatMovesString.length,
+    append: "a",
+    fen: hostAt(revision).fen,
+  },
+});
+
+async function gapHarness() {
+  const repairs = [deferred(), deferred(), deferred()];
+  let reads = 0;
+  const h = harness({
+    initialSnapshot: snapshot(),
+    readMatches: () => required(repairs[reads++]).promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  socket.receive(move(3));
+  await h.tick();
+  return { ...h, socket, repairs };
+}
+
+test("a hidden match buffers a gap until one wake read can replay the missing moves", async () => {
+  let current = response();
+  const h = harness({
+    initialSnapshot: snapshot(),
+    readMatches: async () => current,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  h.setVisible(false);
+  h.wake();
+  for (let revision = 3; revision <= 12; revision++) {
+    socket.receive(move(revision));
+    await h.tick(80);
+  }
+  assert.equal(h.reads.length, 0);
+  assert.deepEqual(h.snapshots, []);
+
+  current = response(2, { hostMatch: hostAt(2) });
+  h.setVisible(true);
+  h.wake();
+  await h.tick();
+  assert.deepEqual(h.snapshots, [snapshot(12, { hostMatch: hostAt(12) })]);
+  await h.tick(2_000);
+  assert.equal(h.reads.length, 1);
+  assert.equal(socket.closes, 0);
+  h.channel.stop();
+});
+
+test("a stale repair finishing while hidden waits for visibility and connectivity before retrying", async () => {
+  const h = await gapHarness();
+  h.setVisible(false);
+  h.wake();
+  required(h.repairs[0]).resolve(response());
+  await h.tick();
+  h.socket.receive(hint(5));
+  h.socket.receive(move(4));
+  await h.tick(2_000);
+  assert.deepEqual(h.snapshots, []);
+  assert.equal(h.reads.length, 1);
+
+  h.setOnline(false);
+  h.wake();
+  h.setVisible(true);
+  h.wake();
+  await h.tick();
+  assert.equal(h.reads.length, 1);
+  h.setOnline(true);
+  h.wake();
+  await h.tick();
+  assert.equal(h.reads.length, 2);
+  required(h.repairs[1]).resolve(response(5, { hostMatch: hostAt(5) }));
+  await h.tick();
+  assert.deepEqual(h.snapshots, [snapshot(5, { hostMatch: hostAt(5) })]);
+  h.channel.stop();
+});
+
+test("a hidden match still applies live moves and honors explicit reads", async () => {
+  const h = harness({
+    initialSnapshot: snapshot(),
+    readMatches: async () => response(5, { hostMatch: hostAt(5) }),
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  h.setVisible(false);
+  h.wake();
+  socket.receive(move(3));
+  socket.receive(move(2));
+  socket.receive(move(4));
+  await h.tick();
+  assert.deepEqual(h.snapshots, [
+    snapshot(3, { hostMatch: hostAt(3) }),
+    snapshot(4, { hostMatch: hostAt(4) }),
+  ]);
+  assert.equal(h.reads.length, 0);
+  h.channel.requestRefresh();
+  await h.tick();
+  assert.equal(h.reads.length, 1);
+  assert.deepEqual(h.snapshots.at(-1), snapshot(5, { hostMatch: hostAt(5) }));
+  h.channel.stop();
+});
+
+test("a trailing HTTP repair catches continuous moves after a lost delta in one delivery", async () => {
+  const h = await gapHarness();
+  for (let revision = 4; revision <= 40; revision++) {
+    h.socket.receive(move(revision));
+    await h.tick(10);
+  }
+  assert.deepEqual(h.snapshots, []);
+  const base = response(2, { hostMatch: hostAt(2) });
+  required(h.repairs[0]).resolve(base);
+  await h.tick();
+  assert.deepEqual(base.snapshot, snapshot(2, { hostMatch: hostAt(2) }));
+  assert.deepEqual(h.snapshots, [snapshot(40, { hostMatch: hostAt(40) })]);
+  for (let revision = 41; revision <= 80; revision++) {
+    h.socket.receive(move(revision));
+    await h.tick(10);
+  }
+  await h.tick(2_000);
+  assert.equal(h.snapshots.length, 41);
+  assert.deepEqual(h.snapshots.at(-1), snapshot(80, { hostMatch: hostAt(80) }));
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("a late delta fills a gap below a newer hint and replays out-of-order moves once", async () => {
+  const h = await gapHarness();
+  h.socket.receive(hint(6));
+  h.socket.receive(move(6));
+  h.socket.receive(move(4));
+  h.socket.receive(move(4));
+  required(h.repairs[0]).resolve(response(2, { hostMatch: hostAt(2) }));
+  await h.tick();
+  assert.deepEqual(h.snapshots, []);
+  h.socket.receive(move(5));
+  h.socket.receive(move(5));
+  h.socket.receive(frame(4));
+  await h.tick(2_000);
+  assert.deepEqual(h.snapshots, [snapshot(6, { hostMatch: hostAt(6) })]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("a delayed base delta beats the in-flight repair without a duplicate delivery", async () => {
+  const h = await gapHarness();
+  h.socket.receive(move(4));
+  h.socket.receive({ ...move(3), host: { ...move(3).host, from: 0 } });
+  h.socket.receive(move(2));
+  required(h.repairs[0]).resolve(response(4));
+  await h.tick(2_000);
+  assert.deepEqual(h.snapshots, [snapshot(4, { hostMatch: hostAt(4) })]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("an invalid buffered append stops replay until a full socket snapshot covers it", async () => {
+  const h = await gapHarness();
+  h.socket.receive({ ...move(4), host: { ...move(4).host, from: 0 } });
+  h.socket.receive(move(5));
+  required(h.repairs[0]).resolve(response(2, { hostMatch: hostAt(2) }));
+  await h.tick();
+  assert.deepEqual(h.snapshots, []);
+  h.socket.receive(frame(4, { hostMatch: hostAt(4) }));
+  await h.tick(2_000);
+  assert.deepEqual(h.snapshots, [snapshot(5, { hostMatch: hostAt(5) })]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("continuous bursts larger than the buffer still advance through trailing HTTP repairs", async () => {
+  const h = await gapHarness();
+  for (let revision = 4; revision <= 128; revision++)
+    h.socket.receive(move(revision));
+  required(h.repairs[0]).resolve(response(2, { hostMatch: hostAt(2) }));
+  await h.tick();
+  for (let revision = 129; revision <= 228; revision++) {
+    h.socket.receive(move(revision));
+    await h.tick(10);
+  }
+  assert.deepEqual(
+    h.reads.map((read) => read.now),
+    [0, 1_000],
+  );
+  for (let revision = 229; revision <= 256; revision++)
+    h.socket.receive(move(revision));
+  required(h.repairs[1]).resolve(response(128, { hostMatch: hostAt(128) }));
+  await h.tick(1_000);
+  assert.deepEqual(h.snapshots, [snapshot(128, { hostMatch: hostAt(128) })]);
+  h.socket.receive(move(257));
+  h.socket.receive(move(258));
+  required(h.repairs[2]).resolve(response(256, { hostMatch: hostAt(256) }));
+  await h.tick(2_000);
+  assert.deepEqual(
+    h.snapshots.at(-1),
+    snapshot(258, { hostMatch: hostAt(258) }),
+  );
+  assert.equal(h.snapshots.length, 2);
+  assert.equal(h.reads.length, 3);
+  h.channel.stop();
 });

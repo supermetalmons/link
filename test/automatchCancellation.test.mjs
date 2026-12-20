@@ -284,9 +284,9 @@ function harness(invite, onMatchRead = () => {}) {
       required(instance.wagerClient).bindContext(context);
     },
     observeInviteReactions: noop,
-    rematchSeriesEndIsIndicatedForInvite: () => false,
     isRematchEndPending: () => false,
     getRematchEndDelivery: () => ({ confirm: noop, refresh: noop }),
+    reconcileRematchEnd: noop,
     refreshRematchEndDeliveries: noop,
     maybeRefreshContextAfterRematchMetadata: noop,
     ensureMatchSyncSubscription: noop,

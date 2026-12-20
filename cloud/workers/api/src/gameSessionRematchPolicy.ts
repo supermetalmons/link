@@ -15,6 +15,7 @@ import {
   getLatestApprovedRematchIndex,
   getLatestRematchIndex,
   getNextRematchProposalIndex,
+  isPendingRematchForActor,
   parseRematchIndices,
   rematchSeriesEnded,
   type RematchSeries,
@@ -200,10 +201,12 @@ export function planRematchEnd({
   invite,
   inviteId,
   actor,
+  pendingMatchId,
 }: {
   invite: InviteDocument;
   inviteId: string;
   actor: RematchActor;
+  pendingMatchId?: string;
 }): RematchPlan<EndRematchResponse> {
   const field = actor.role === "host" ? "hostRematches" : "guestRematches";
   const current = inviteRematchState(invite)[field];
@@ -216,6 +219,12 @@ export function planRematchEnd({
         rematches: { ...current, state: "ended" },
       },
     };
+  }
+  if (
+    pendingMatchId !== undefined &&
+    !isPendingRematchForActor(invite, actor.actorUid, inviteId, pendingMatchId)
+  ) {
+    throw failedPrecondition("rematch-no-longer-pending");
   }
   const rematches: RematchSeries = { ...current, state: "ended" };
   const latestApprovedIndex = getLatestApprovedRematchIndex(

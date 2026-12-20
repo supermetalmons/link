@@ -209,3 +209,34 @@ test("stored reaction snapshots accept only canonical reaction records", () => {
     );
   assert.throws(() => decodeStoredReaction("{"), SyntaxError);
 });
+
+test("retained game attachments bind authenticated logins separately from linked actors", () => {
+  const legacy = {
+    schemaVersion: 1,
+    channel: "game",
+    inviteId: "invite",
+    matchId: "invite",
+    hostId: "host",
+    guestId: "guest",
+    role: "host",
+    actorUid: "host",
+    ...session,
+  };
+  const current = { ...legacy, schemaVersion: 2, loginUid: "linked" };
+  assert.deepEqual(decodeSocketAttachment(legacy), legacy);
+  assert.deepEqual(decodeSocketAttachment(current), current);
+  const spectator = { ...current, role: "spectator", actorUid: null };
+  assert.deepEqual(decodeSocketAttachment({ ...spectator, loginUid: null }), {
+    ...spectator,
+    loginUid: null,
+  });
+  for (const invalid of [
+    { ...legacy, loginUid: "host" },
+    { ...legacy, schemaVersion: 2 },
+    { ...current, loginUid: null },
+    { ...current, loginUid: " " },
+    spectator,
+    { ...current, actorUid: "guest" },
+  ])
+    assert.equal(decodeSocketAttachment(invalid), null);
+});

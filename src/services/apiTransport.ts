@@ -25,10 +25,14 @@ export type ApiErrorPolicy = {
   timeoutCode?: string;
 };
 
+export type JsonDelivery<T> = {
+  createRequestInit: () => Omit<RequestInit, "cache" | "signal">;
+  tryLive?: (signal: AbortSignal, remainingMs: number) => Promise<T | null>;
+};
+
 type AuthenticatedJsonRequest<T> = {
   url: string;
   cache?: "default" | "no-store";
-  createRequestInit: () => Omit<RequestInit, "cache" | "signal">;
   tokenProvider: AuthTokenProvider;
   validate: (value: unknown) => value is T;
   timeoutMs: number;
@@ -42,7 +46,7 @@ type AuthenticatedJsonRequest<T> = {
   ) => Promise<unknown>;
   assertCurrentUser?: () => void;
   errors: ApiErrorPolicy;
-};
+} & (JsonDelivery<T> | { prepare: () => Promise<JsonDelivery<T>> });
 
 type SnapshotJsonRead<T> = {
   url: string;
@@ -233,24 +237,27 @@ export async function readSnapshotJson<T>({
   }
 }
 
-export async function authenticatedJsonRequest<T>({
-  url,
-  cache = "no-store",
-  createRequestInit,
-  tokenProvider,
-  validate,
-  timeoutMs,
-  maxResponseBytes,
-  fetcher,
-  signal,
-  readJson,
-  assertCurrentUser,
-  errors,
-}: AuthenticatedJsonRequest<T>): Promise<T> {
+export async function authenticatedJsonRequest<T>(
+  request: AuthenticatedJsonRequest<T>,
+): Promise<T> {
+  const {
+    url,
+    cache = "no-store",
+    tokenProvider,
+    validate,
+    timeoutMs,
+    maxResponseBytes,
+    fetcher,
+    signal,
+    readJson,
+    assertCurrentUser,
+    errors,
+  } = request;
   if (signal?.aborted) {
     throw errors.createError("aborted", "request-aborted");
   }
   const controller = new AbortController();
+  const deadlineAt = performance.now() + timeoutMs;
   const unavailableError = () =>
     errors.createError("unavailable", errors.unavailableMessage);
   const timeoutError = () =>
@@ -272,14 +279,38 @@ export async function authenticatedJsonRequest<T>({
     }, timeoutMs);
   });
   signal?.addEventListener("abort", handleCallerAbort, { once: true });
+  const remainingMs = () => {
+    const ms = deadlineAt - performance.now();
+    if (controller.signal.aborted || ms <= 0) throw timeoutError();
+    return ms;
+  };
+  const assertActive = () => {
+    const ms = remainingMs();
+    assertCurrentUser?.();
+    return ms;
+  };
   const run = async (): Promise<T> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const token = await tokenProvider(attempt === 1);
-        if (controller.signal.aborted) {
-          throw timeoutError();
+    try {
+      const { createRequestInit, tryLive } =
+        "prepare" in request ? await request.prepare() : request;
+      remainingMs();
+      if (tryLive) {
+        await tokenProvider(false);
+        const budget = assertActive();
+        let reply: T | null;
+        try {
+          reply = await tryLive(controller.signal, budget);
+        } finally {
+          assertActive();
         }
-        assertCurrentUser?.();
+        if (reply !== null) {
+          if (!validate(reply)) throw unavailableError();
+          return reply;
+        }
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const token = await tokenProvider(attempt === 1);
+        assertActive();
         const init = createRequestInit();
         const headers = new Headers(init.headers);
         headers.set("Accept", "application/json");
@@ -311,16 +342,17 @@ export async function authenticatedJsonRequest<T>({
               errors.normalizeResponseError,
             ));
         if (!response.ok) {
+          assertActive();
           throw responseError(payload, response.status, errors);
         }
         if (!validate(payload)) {
           throw unavailableError();
         }
-        assertCurrentUser?.();
+        assertActive();
         return payload;
-      } catch (error) {
-        throw errors.normalizeError(error) ?? unavailableError();
       }
+    } catch (error) {
+      throw errors.normalizeError(error) ?? unavailableError();
     }
     throw errors.createError("unauthenticated", "authentication-required");
   };

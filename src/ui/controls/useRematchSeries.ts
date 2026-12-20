@@ -5,10 +5,7 @@ import {
   preloadRematchSeriesScores,
   type RematchSeriesNavigatorItem,
 } from "../../game/gameController";
-import {
-  subscribeMoveHistoryPopupReload,
-  triggerMoveHistoryPopupSelectionReset,
-} from "./moveHistoryPopupStore";
+import { subscribeMoveHistoryPopupReload } from "./moveHistoryPopupStore";
 
 type RematchSeriesOptions = {
   setMatchScopedTimeout: (callback: () => void, delay: number) => number;
@@ -89,8 +86,7 @@ export function useRematchSeries({
     selectionLockRef.current = true;
     setIsSelecting(true);
     try {
-      const didSwitch = await didSelectRematchSeriesMatch(matchId);
-      if (didSwitch) triggerMoveHistoryPopupSelectionReset();
+      await didSelectRematchSeriesMatch(matchId);
     } finally {
       selectionLockRef.current = false;
       setIsSelecting(false);

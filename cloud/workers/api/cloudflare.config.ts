@@ -94,6 +94,9 @@ export default defineConfig({
     ...apiWorker,
     env: {
       APPLE_AUDIENCES: bindings.text("link.mons"),
+      MOVE_PROTOCOL: bindings.text(
+        "v2" as "transition" | "v2" | "v2-snapshots",
+      ),
       AUTH_MUTATIONS_DISABLED: bindings.text("false"),
       EVENT_DB_BOOKMARK_EPOCH: bindings.text(
         "446cba4b-31c0-4c5e-8daa-af7d235fbe0f",

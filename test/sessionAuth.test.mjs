@@ -23,6 +23,7 @@ const {
 } = await import("../src/session/sessionStore.ts");
 const { createUserBoundAuthTokenProvider } =
   await import("../src/services/authApi.ts");
+const { submitMoveViaApi } = await import("../src/services/gameplayApi.ts");
 const { isLogoutRecoveryRequired, setLogoutRecoveryRequired } =
   await import("../src/session/logoutRecovery.ts");
 
@@ -1131,6 +1132,84 @@ test("a missed logout broadcast is discovered before cached-token reuse", async 
   await first.signOut();
   await assert.rejects(required(user).getIdToken(), /authentication-changed/);
   assert.equal(readCurrentUser(second), null);
+});
+
+test("a live move checks persistent session changes even without a tab notification", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    assert.fail("unexpected HTTP fallback"),
+  );
+  for (const change of [
+    "logout",
+    "cleared",
+    "generation",
+    "intent",
+    "fallback",
+  ]) {
+    const h = harness();
+    const first = h.make();
+    await first.signInAnonymously();
+    const second = h.make();
+    await second.authStateReady();
+    const user = required(readCurrentUser(second));
+    const provider = createUserBoundAuthTokenProvider(
+      user,
+      () => second.currentUser,
+    );
+    await provider(false);
+    const refreshes = h.refreshes.length;
+    const updates = t.mock.method(h.store, "update");
+    let sent = 0;
+    const move = () =>
+      submitMoveViaApi(
+        {
+          inviteId: "invite",
+          matchId: "invite",
+          playerId: user.uid,
+          previousFlatMovesString: "",
+          flatMovesString: "a",
+          fen: "after",
+          previousStates: [{ moveCount: 0, fen: "initial" }],
+        },
+        provider,
+        {
+          signal: new AbortController().signal,
+          socket: {
+            async submitMove(command) {
+              sent++;
+              if (change === "fallback" && sent === 2) {
+                await first.signOut();
+                return null;
+              }
+              return {
+                ok: true,
+                inviteId: command.inviteId,
+                matchId: command.matchId,
+                actorUid: command.playerId,
+                outcome: "applied",
+              };
+            },
+          },
+        },
+      );
+    await move();
+    assert.equal(sent, 1);
+    assert.equal(updates.mock.callCount(), 1);
+    assert.equal(h.refreshes.length, refreshes);
+    if (change === "logout") await first.signOut();
+    if (change === "cleared")
+      await h.store.update(() => createEmptySessionState());
+    if (change === "intent") h.logoutIntents.add(user.generation);
+    if (change === "generation")
+      await h.store.update((state) => ({
+        ...state,
+        generation: crypto.randomUUID(),
+        revision: state.revision + 1,
+      }));
+
+    await assert.rejects(move(), /authentication-changed/, change);
+    assert.equal(sent, change === "fallback" ? 2 : 1, change);
+    assert.notEqual(second.currentUser, user, change);
+  }
 });
 
 test("cleared storage retires old handles and explicit sign-in initializes a reloadable replacement", async () => {

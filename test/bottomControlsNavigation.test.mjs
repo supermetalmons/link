@@ -45,13 +45,11 @@ const {
   rewindOutsideTapDismissedAtForReset,
 } = await import("../src/ui/controls/controlTiming.ts");
 const {
-  isMoveHistoryPopupFollowingLatest,
-  setMoveHistoryPopupFollowingLatest,
-  setMoveHistoryPopupState,
+  getMoveHistorySelection,
+  isMoveHistoryPopupOpen,
+  setMoveHistorySelection,
   subscribeMoveHistoryPopupReload,
-  subscribeMoveHistoryPopupSelectionReset,
   triggerMoveHistoryPopupReload,
-  triggerMoveHistoryPopupSelectionReset,
 } = await import("../src/ui/controls/moveHistoryPopupStore.ts");
 const {
   clearNavigationGamesRuntimeCacheScope,
@@ -360,29 +358,24 @@ test("control deadlines retain exact timer, cancellation, and outside-tap timing
 
 test("move-history state follows the latest entry only while its popup is open", () => {
   let reloads = 0;
-  let resets = 0;
   const unsubscribeReload = subscribeMoveHistoryPopupReload(() => {
     reloads += 1;
   });
-  const unsubscribeReset = subscribeMoveHistoryPopupSelectionReset(() => {
-    resets += 1;
-  });
-
-  setMoveHistoryPopupState(true, true);
-  assert.equal(isMoveHistoryPopupFollowingLatest(), true);
-  setMoveHistoryPopupFollowingLatest(false);
-  assert.equal(isMoveHistoryPopupFollowingLatest(), false);
+  setMoveHistorySelection("latest");
+  assert.equal(isMoveHistoryPopupOpen(), true);
+  assert.equal(getMoveHistorySelection(), "latest");
+  setMoveHistorySelection(0);
+  assert.equal(isMoveHistoryPopupOpen(), true);
+  assert.equal(getMoveHistorySelection(), 0);
   triggerMoveHistoryPopupReload();
-  triggerMoveHistoryPopupSelectionReset();
-  assert.deepEqual([reloads, resets], [1, 1]);
+  assert.equal(reloads, 1);
 
   unsubscribeReload();
-  unsubscribeReset();
   triggerMoveHistoryPopupReload();
-  triggerMoveHistoryPopupSelectionReset();
-  assert.deepEqual([reloads, resets], [1, 1]);
-  setMoveHistoryPopupState(false, true);
-  assert.equal(isMoveHistoryPopupFollowingLatest(), false);
+  assert.equal(reloads, 1);
+  setMoveHistorySelection(null);
+  assert.equal(isMoveHistoryPopupOpen(), false);
+  assert.equal(getMoveHistorySelection(), null);
 });
 
 test("navigation cache stays profile-scoped, sanitized, cloned, and bounded", () => {

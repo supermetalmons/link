@@ -1,6 +1,9 @@
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
 import { parseStartAutomatchApiResponse } from "@mons/shared/navigation";
-import { readPendingRematchEnd } from "../connection/rematchEndDelivery";
+import {
+  isUnconditionalRematchEnd,
+  readPendingRematchEnd,
+} from "../connection/rematchEndDelivery";
 import { subscribeToNavigationState } from "../navigation/appNavigation";
 import {
   getCurrentRouteState,
@@ -297,9 +300,11 @@ export function getInitialGameBootstrapSelection(
   user: Pick<SessionUser, "uid">,
 ): Selection {
   try {
-    return readPendingRematchEnd(
-      { inviteId, loginUid: user.uid },
-      window.sessionStorage,
+    return isUnconditionalRematchEnd(
+      readPendingRematchEnd(
+        { inviteId, loginUid: user.uid },
+        window.sessionStorage,
+      ),
     )
       ? "approved"
       : "current";

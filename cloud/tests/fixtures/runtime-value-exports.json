@@ -400,10 +400,12 @@
     "APPLICATION_DATA_SOCKET_PROTOCOL",
     "APPLICATION_DATA_STATUS_HEADER",
     "APPLICATION_RELEASE_PATH",
+    "GAME_PROTOCOL_ACCEPT",
     "applicationDataHeaders",
     "hasApplicationDataEpoch",
     "hasApplicationSocketEpoch",
-    "isApplicationReleaseStatus"
+    "isApplicationReleaseStatus",
+    "usesGameProtocol"
   ],
   "shared/event-prizes.js": [
     "AAHNGEEZ_PRIZES_EVENT_ID",
@@ -547,6 +549,8 @@
     "MAX_GAME_SESSION_TIMER_BYTES",
     "MAX_MATCH_MOVE_PREVIOUS_STATES",
     "MAX_MATCH_MOVE_REQUEST_BYTES",
+    "MOVE_SOCKET_MAX_BYTES",
+    "compactMove",
     "countMoveHistory",
     "isCreateInviteRequest",
     "isCreateInviteResponse",
@@ -558,7 +562,10 @@
     "isHistoricalMatchPair",
     "isJoinInviteRequest",
     "isJoinInviteResponse",
+    "isMoveCommand",
+    "isMoveFen",
     "isMoveHistoryPrefix",
+    "isMoveInput",
     "isProposeRematchRequest",
     "isProposeRematchResponse",
     "isReadHistoricalMatchRequest",
@@ -567,6 +574,8 @@
     "isReadMatchSnapshotResponse",
     "isResolveInviteRoleRequest",
     "isResolveInviteRoleResponse",
+    "isSocketMoveCommand",
+    "isSocketMoveReply",
     "isSubmitMoveRequest",
     "isSubmitMoveResponse",
     "isSurrenderMatchRequest",
@@ -575,6 +584,7 @@
     "normalizeMatchSnapshot"
   ],
   "shared/game-socket.js": [
+    "GAME_SOCKET_LEGACY_PROTOCOL",
     "GAME_SOCKET_MAX_MESSAGE_BYTES",
     "GAME_SOCKET_PROTOCOL",
     "GameSocketHandshake",
@@ -672,11 +682,14 @@
     "selectLaterGame"
   ],
   "shared/match-sync.js": [
+    "MATCH_SYNC_LEGACY_SOCKET_PROTOCOL",
     "MATCH_SYNC_MAX_MESSAGE_BYTES",
     "MATCH_SYNC_REFRESH_MS",
     "MATCH_SYNC_SOCKET_PROTOCOL",
+    "applyMatchSyncDelta",
     "isMatchSyncMessage",
     "isMatchSyncSnapshot",
+    "isMatchSyncUpdate",
     "isReadMatchSyncResponse"
   ],
   "shared/mining.js": [
@@ -798,6 +811,7 @@
     "getLatestRematchIndex",
     "getNextRematchProposalIndex",
     "inviteMatchesPlayers",
+    "isPendingRematchForActor",
     "isRematchSeries",
     "parseInviteMatchIndex",
     "parseRematchIndices",

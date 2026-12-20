@@ -230,8 +230,42 @@ for (const [
   });
 }
 
-test("malformed and wrong-turn payloads hide controls instead of starting fallback cooldown", () => {
-  for (const payload of ["malformed", "4;not-a-time", timer(3)]) {
+test("an earlier timer leaves the new opponent turn's cooldown available during play and after history", () => {
+  const h = createMatchTimerHarness({ turnNumber: 2 });
+  const previous = timer(2);
+  h.controller.update(false, { color: "white", timer: previous }, "match");
+  assert.equal(h.timers.size, 1);
+  h.events.length = 0;
+  h.context.turnNumber = 4;
+  h.controller.setStash("match", "white", previous);
+  h.controller.startCooldown("match");
+  h.advance(1_500);
+  const opponent = /** @type {const} */ ({
+    color: "black",
+    timer: { state: "idle" },
+  });
+  h.controller.update(false, opponent, "match");
+  assert.equal(h.timers.size, 0);
+  assert.deepEqual(h.events, [
+    ["hideCountdown"],
+    ["progress", 1.5, MATCH_TIMER_DURATION_SECONDS, true],
+  ]);
+
+  h.events.length = 0;
+  h.context.boardViewMode = "historicalView";
+  h.advance(2_000);
+  h.controller.update(false, opponent, "match");
+  assert.deepEqual(h.events, []);
+  h.context.boardViewMode = "activeLive";
+  assert.equal(h.controller.restore(), false);
+  h.controller.restoreCooldown("match");
+  assert.deepEqual(h.events, [
+    ["progress", 3.5, MATCH_TIMER_DURATION_SECONDS, true],
+  ]);
+});
+
+test("malformed and future timers hide controls instead of starting fallback cooldown", () => {
+  for (const payload of ["malformed", "4;not-a-time", timer(5)]) {
     const h = createMatchTimerHarness();
     h.controller.showCountdown(false, timer(), "white");
     h.events.length = 0;

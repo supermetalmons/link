@@ -61,7 +61,6 @@ type FixtureEnvironment = {
   rematchItems: RematchSeriesNavigatorItem[];
   rematchPreloads: PromiseWithResolvers<boolean>[];
   rematchSelections: (PromiseWithResolvers<boolean> & { matchId: string })[];
-  historySelectionResets: number;
   wagerEligible: boolean;
   wagerSendGate: PromiseWithResolvers<void> | null;
   inviteRequests: ((ok: boolean, inviteId?: string) => void)[];

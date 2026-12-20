@@ -15,6 +15,8 @@ import {
 } from "./rematches.js";
 import {
   CONTROLLER_VERSION,
+  MAX_MATCH_HISTORY_BYTES,
+  MAX_MATCH_HISTORY_ENTRIES,
   isMatchFenWithinLimit,
   isMatchHistoryWithinLimits,
 } from "./match-protocol.js";
@@ -117,7 +119,9 @@ export type ProposeRematchResponse = {
   match: GameSessionMatch;
 };
 
-export type EndRematchRequest = GameSessionOperation;
+export type EndRematchRequest = GameSessionOperation & {
+  pendingMatchId?: string;
+};
 
 export type EndRematchResponse = {
   ok: true;
@@ -241,7 +245,11 @@ const isProposeRematchRequest: (
 ) => value is ProposeRematchRequest = isJoinInviteRequest;
 
 const isEndRematchRequest = (value: unknown): value is EndRematchRequest =>
-  isBaseRequest(value, ["operationId", "inviteId"]);
+  isBaseRequest(value, ["operationId", "inviteId"]) ||
+  (isBaseRequest(value, ["operationId", "inviteId", "pendingMatchId"]) &&
+    typeof value.pendingMatchId === "string" &&
+    isSafeRecordKey(value.pendingMatchId) &&
+    (parseInviteMatchIndex(value.inviteId, value.pendingMatchId) ?? 0) > 0);
 
 const isEnsureMatchRequest = (value: unknown): value is EnsureMatchRequest =>
   isBaseRequest(value, [
@@ -287,6 +295,9 @@ const countMoveHistory = (history: string): number =>
 const isMoveHistoryPrefix = (prefix: string, history: string): boolean =>
   prefix === "" || prefix === history || history.startsWith(`${prefix}-`);
 
+const isMoveFen = (value: unknown): value is string =>
+  isMatchFenWithinLimit(value) && value.trim() !== "";
+
 const isSubmitMoveRequest = (value: unknown): value is SubmitMoveRequest => {
   if (!isRecord(value)) return false;
   const keys = [
@@ -306,8 +317,7 @@ const isSubmitMoveRequest = (value: unknown): value is SubmitMoveRequest => {
       matchId: value.matchId,
       playerId: value.playerId,
     }) ||
-    !isMatchFenWithinLimit(value.fen) ||
-    value.fen === "" ||
+    !isMoveFen(value.fen) ||
     !isMatchHistoryWithinLimits(value.previousFlatMovesString) ||
     !isMatchHistoryWithinLimits(value.flatMovesString) ||
     (Object.hasOwn(value, "gameVariant") &&
@@ -343,8 +353,7 @@ const isSubmitMoveRequest = (value: unknown): value is SubmitMoveRequest => {
         hasExactKeys(state, ["moveCount", "fen"]) &&
         Number.isSafeInteger(state.moveCount) &&
         state.moveCount === baseCount + index &&
-        isMatchFenWithinLimit(state.fen) &&
-        state.fen !== "",
+        isMoveFen(state.fen),
     ) &&
     new TextEncoder().encode(JSON.stringify(value)).byteLength <=
       MAX_MATCH_MOVE_REQUEST_BYTES
@@ -366,8 +375,7 @@ const isSubmitMoveResponse = (value: unknown): value is SubmitMoveResponse => {
   if (value.outcome === "superseded") {
     return (
       hasExactKeys(value, [...keys, "fen", "flatMovesString"]) &&
-      isMatchFenWithinLimit(value.fen) &&
-      value.fen !== "" &&
+      isMoveFen(value.fen) &&
       isMatchHistoryWithinLimits(value.flatMovesString) &&
       value.flatMovesString !== ""
     );
@@ -377,6 +385,179 @@ const isSubmitMoveResponse = (value: unknown): value is SubmitMoveResponse => {
     (value.outcome === "applied" || value.outcome === "already-applied")
   );
 };
+
+export type MoveCommand = SurrenderMatchRequest & {
+  v: 2;
+  base: number;
+  proof: string;
+  actions: [moveFen: string, fen: string][];
+  gameVariant?: string;
+};
+
+export type MoveInput = SubmitMoveRequest | MoveCommand;
+export type SocketMoveCommand = {
+  type: "move";
+  id: string;
+  command: MoveCommand;
+};
+export type SocketMoveReply = {
+  type: "move-result";
+  id: string;
+  result: SubmitMoveResponse | { ok: false; error: string; message: string };
+};
+export const MOVE_SOCKET_MAX_BYTES = MAX_MATCH_MOVE_REQUEST_BYTES + 256;
+
+export function isMoveCommand(value: unknown): value is MoveCommand {
+  if (!isRecord(value) || value.v !== 2) return false;
+  const keys = [
+    "v",
+    "inviteId",
+    "matchId",
+    "playerId",
+    "base",
+    "proof",
+    "actions",
+  ];
+  if (Object.hasOwn(value, "gameVariant")) {
+    if (
+      !isBoundedString(
+        value.gameVariant,
+        MAX_GAME_SESSION_GAME_VARIANT_BYTES,
+      ) ||
+      !value.gameVariant
+    )
+      return false;
+    keys.push("gameVariant");
+  }
+  if (
+    !hasExactKeys(value, keys) ||
+    !isSurrenderMatchRequest({
+      inviteId: value.inviteId,
+      matchId: value.matchId,
+      playerId: value.playerId,
+    }) ||
+    typeof value.base !== "number" ||
+    !Number.isSafeInteger(value.base) ||
+    value.base < 0 ||
+    typeof value.proof !== "string" ||
+    !/^[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(value.proof) ||
+    !Array.isArray(value.actions) ||
+    value.actions.length < 1 ||
+    value.actions.length > MAX_MATCH_MOVE_PREVIOUS_STATES ||
+    value.base + value.actions.length > MAX_MATCH_HISTORY_ENTRIES
+  )
+    return false;
+  let length = 0;
+  for (const action of value.actions) {
+    if (
+      !Array.isArray(action) ||
+      action.length !== 2 ||
+      typeof action[0] !== "string" ||
+      !action[0] ||
+      action[0].includes("-") ||
+      !isMoveFen(action[1])
+    )
+      return false;
+    length += action[0].length + (length ? 1 : 0);
+    if (length > MAX_MATCH_HISTORY_BYTES) return false;
+  }
+  return (
+    isMatchHistoryWithinLimits(value.actions.map(([move]) => move).join("-")) &&
+    isBoundedString(JSON.stringify(value), MAX_MATCH_MOVE_REQUEST_BYTES)
+  );
+}
+
+export function isMoveInput(value: unknown): value is MoveInput {
+  return isMoveCommand(value) || isSubmitMoveRequest(value);
+}
+
+const isMoveId = (id: unknown): id is string =>
+  typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+
+export function isSocketMoveCommand(
+  value: unknown,
+): value is SocketMoveCommand {
+  return (
+    isRecord(value) &&
+    value.type === "move" &&
+    hasExactKeys(value, ["type", "id", "command"]) &&
+    isMoveId(value.id) &&
+    isMoveCommand(value.command)
+  );
+}
+
+export function isSocketMoveReply(value: unknown): value is SocketMoveReply {
+  if (
+    !isRecord(value) ||
+    value.type !== "move-result" ||
+    !hasExactKeys(value, ["type", "id", "result"]) ||
+    !isMoveId(value.id)
+  )
+    return false;
+  const result = value.result;
+  return (
+    isSubmitMoveResponse(result) ||
+    (isRecord(result) &&
+      hasExactKeys(result, ["ok", "error", "message"]) &&
+      result.ok === false &&
+      isBoundedString(result.error, 128) &&
+      !!result.error &&
+      isBoundedString(result.message, 1024) &&
+      !!result.message)
+  );
+}
+
+async function moveDigest(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .slice(0, -1);
+}
+
+export async function compactMove(
+  request: SubmitMoveRequest,
+  baseFen: string,
+): Promise<MoveCommand> {
+  const {
+    inviteId,
+    matchId,
+    playerId,
+    previousFlatMovesString: history,
+    previousStates,
+    gameVariant,
+  } = request;
+  const suffix = request.flatMovesString
+    .slice(history ? history.length + 1 : 0)
+    .split("-");
+  if (
+    !isSubmitMoveRequest(request) ||
+    !isMoveFen(baseFen) ||
+    (!previousStates && suffix.length !== 1) ||
+    (previousStates && previousStates[0]?.fen !== baseFen)
+  )
+    throw new TypeError("invalid-move-input");
+  const actions: MoveCommand["actions"] = suffix.map((move, i) => [
+    move,
+    previousStates?.[i + 1]?.fen ?? request.fen,
+  ]);
+  const proof = (
+    await Promise.all([moveDigest(history), moveDigest(baseFen)])
+  ).join(".");
+  const command: MoveCommand = {
+    v: 2,
+    inviteId,
+    matchId,
+    playerId,
+    base: countMoveHistory(history),
+    proof,
+    actions,
+    ...(gameVariant && { gameVariant }),
+  };
+  if (!isMoveCommand(command)) throw new TypeError("invalid-move-command");
+  return command;
+}
 
 const MATCH_RECORD_KEYS = [
   "schemaVersion",
@@ -642,6 +823,7 @@ export {
   isSubmitMoveRequest,
   isSubmitMoveResponse,
   countMoveHistory,
+  isMoveFen,
   isMoveHistoryPrefix,
   isMatchRecord as isGameSessionMatch,
   isHistoricalMatchPair,

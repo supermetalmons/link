@@ -14,13 +14,14 @@ export async function fetchApplicationData(
   fetcher: typeof fetch = fetch,
   gate: ApplicationDataGate = applicationDataGate,
 ): Promise<Response> {
-  if (new URL(input).origin !== "https://api.mons.link") {
+  const url = new URL(input);
+  if (url.origin !== "https://api.mons.link") {
     throw new Error("invalid-application-api-origin");
   }
   gate.assertAvailable();
   const response = await fetcher(input, {
     ...init,
-    headers: applicationDataHeaders(init.headers),
+    headers: applicationDataHeaders(init.headers, url),
   });
   const state = response.headers.get(APPLICATION_DATA_STATUS_HEADER);
   if (state === "maintenance" || state === "update-required") gate.block(state);

@@ -1,7 +1,6 @@
 const reloadListeners = new Set<() => void>();
-const selectionResetListeners = new Set<() => void>();
-let popupIsOpen = false;
-let popupIsFollowingLatest = false;
+type HistorySelection = number | "latest" | null;
+let selection: HistorySelection = null;
 
 export const triggerMoveHistoryPopupReload = (): void => {
   reloadListeners.forEach((listener) => listener());
@@ -14,33 +13,10 @@ export const subscribeMoveHistoryPopupReload = (
   return () => reloadListeners.delete(listener);
 };
 
-export const triggerMoveHistoryPopupSelectionReset = (): void => {
-  selectionResetListeners.forEach((listener) => listener());
+export const setMoveHistorySelection = (next: HistorySelection): void => {
+  selection = next;
 };
 
-export const subscribeMoveHistoryPopupSelectionReset = (
-  listener: () => void,
-): (() => void) => {
-  selectionResetListeners.add(listener);
-  return () => selectionResetListeners.delete(listener);
-};
+export const getMoveHistorySelection = (): HistorySelection => selection;
 
-export const setMoveHistoryPopupState = (
-  isOpen: boolean,
-  isFollowingLatest: boolean,
-): void => {
-  popupIsOpen = isOpen;
-  popupIsFollowingLatest = isFollowingLatest;
-};
-
-export const setMoveHistoryPopupFollowingLatest = (
-  following: boolean,
-): void => {
-  popupIsFollowingLatest = following;
-};
-
-export const getMoveHistoryPopupFollowingLatest = (): boolean =>
-  popupIsFollowingLatest;
-
-export const isMoveHistoryPopupFollowingLatest = (): boolean =>
-  popupIsOpen && popupIsFollowingLatest;
+export const isMoveHistoryPopupOpen = (): boolean => selection !== null;

@@ -2,6 +2,7 @@ import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
+import { GAME_PROTOCOL_ACCEPT } from "@mons/shared/data-contract";
 import { MATCH_SYNC_MAX_MESSAGE_BYTES } from "@mons/shared/match-sync";
 
 registerTypeScriptTestHooks();
@@ -67,7 +68,7 @@ test.afterEach(() => {
 
 test("uses match sync and application socket protocols and keeps validated JWTs out of URLs", () => {
   assert.deepEqual(createMatchSyncSocketProtocols("header.payload.signature"), [
-    "mons-match-sync-v1",
+    "mons-match-sync-v2",
     "bearer.header.payload.signature",
     "mons-data-v1",
   ]);
@@ -109,6 +110,11 @@ test("reads a bounded authenticated snapshot and permits public spectator reads"
     value(),
   );
   await readMatchSyncViaApi("invite", "invite");
+  for (const { options } of calls)
+    assert.equal(
+      new Headers(options?.headers).get("Accept"),
+      GAME_PROTOCOL_ACCEPT,
+    );
   assert.equal(
     required(calls[0]).url,
     "https://api.mons.link/invites/invite/matches/invite/snapshot",

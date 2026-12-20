@@ -22,22 +22,27 @@ const source = ts.createSourceFile(
   true,
 );
 const names = [
+  "clearBoardViewInputs",
   "publishGameControlsContext",
   "setWatchOnlyState",
   "resetMatchConnectionFlags",
+  "resetForOnlineRematch",
   "didSelectPuzzle",
   "playSameCompletedPuzzleAgain",
   "resetToTheStartOfThePuzzle",
   "didJustCreateRematchProposalSuccessfully",
   "didDiscoverExistingRematchProposalWaitingForResponse",
   "failedToCreateRematchProposal",
-  "tryRestoreLiveViewAfterRematchAcceptance",
+  "canEndOnlineMatch",
+  "syncOnlineRematchControls",
   "didUpdateRematchSeriesMetadata",
   "didReceiveRematchesSeriesEndIndicator",
   "didRecoverMyMatch",
   "didClickConfirmResignButton",
+  "didClickClaimVictoryByTimerButton",
+  "handleVictoryByTimer",
   "handleResignStatus",
-  "renderResignation",
+  "renderMatchResult",
   "didReceiveMatchUpdate",
   "didReceiveMatchUpdates",
   "didFailToLoadGame",
@@ -63,8 +68,8 @@ const declarations = names.map((name) => {
  * @typedef {Game & {id: string}} FixtureGame
  * @typedef {typeof import("../src/game/gameController.ts")} Controller
  * @typedef {Pick<Controller, "isOnlineGame" | "isWatchOnly" | "isGameWithBot" | "isWaitingForRematchResponse" | "puzzleMode"> & {playerSideColor: Color; game: FixtureGame}} ControllerState
- * @typedef {ControllerState & Pick<ReturnType<typeof createTestSession>, "pendingRematchNavigationToLiveBoard" | "selectedProblem" | "isGameOver" | "isReconnect" | "didConnect" | "isWaitingForInviteToGetAccepted" | "boardViewMode" | "flashbackMode" | "currentInputs" | "resignedColor" | "winnerByTimerColor" | "wagerOutcomeAnimationAllowed">} ResetState
- * @typedef {Pick<Controller, "didSelectPuzzle" | "playSameCompletedPuzzleAgain" | "didJustCreateRematchProposalSuccessfully" | "didDiscoverExistingRematchProposalWaitingForResponse" | "failedToCreateRematchProposal" | "didUpdateRematchSeriesMetadata" | "didReceiveRematchesSeriesEndIndicator" | "didRecoverMyMatch" | "didClickConfirmResignButton" | "didReceiveMatchUpdate" | "didReceiveMatchUpdates" | "didFailToLoadGame"> & {resetToTheStartOfThePuzzle(): void; publishGameControlsContext(): void; state(): ResetState; installGame(value: FixtureGame): void; markOnline(): void; onReady?: () => void}} ResetApi
+ * @typedef {ControllerState & Pick<ReturnType<typeof createTestSession>, "selectedProblem" | "isGameOver" | "isReconnect" | "didConnect" | "isWaitingForInviteToGetAccepted" | "boardViewMode" | "flashbackMode" | "currentInputs" | "resignedColor" | "winnerByTimerColor" | "wagerOutcomeAnimationAllowed">} ResetState
+ * @typedef {Pick<Controller, "didSelectPuzzle" | "playSameCompletedPuzzleAgain" | "didJustCreateRematchProposalSuccessfully" | "didDiscoverExistingRematchProposalWaitingForResponse" | "failedToCreateRematchProposal" | "didUpdateRematchSeriesMetadata" | "didReceiveRematchesSeriesEndIndicator" | "didRecoverMyMatch" | "didClickConfirmResignButton" | "didClickClaimVictoryByTimerButton" | "didReceiveMatchUpdate" | "didReceiveMatchUpdates" | "didFailToLoadGame"> & {handleVictoryByTimer(onConnect: boolean, color: Color): void; handleResignStatus(onConnect: boolean, sender: Color | "self"): void; resetToTheStartOfThePuzzle(): void; publishGameControlsContext(): void; state(): ResetState; installGame(value: FixtureGame): void; markOnline(): void; onReady?: () => void}} ResetApi
  */
 /** @type {Problem} */
 const problem = {
@@ -180,8 +185,12 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
   };
   const connection = {
     getActiveMatchId: () => "live",
+    getRematchSeriesDescriptor: () => ({
+      matches: [{ isActiveMatch: true, isPendingResponse: true }],
+    }),
+    claimVictoryByTimer: async () => ({ ok: true }),
     rematchSeriesEndIsIndicated: () => false,
-    signInIfNeededAndConnectToGame: effect("connect"),
+    isCurrentInviteEventOwned: () => false,
     tryNavigateWatchOnlyToLatestApprovedMatch: () => true,
   };
   const dependencies = {
@@ -307,15 +316,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     nextBoardRenderSession: effect("next-render-session"),
     activeBoardShouldBeFlipped: () => false,
     applyBoardUiForCurrentView: effect("apply-view-controls"),
-    getActiveRematchSeriesDescriptor: () => ({
-      activeMatchId: "live",
-      matches: [{ matchId: "live", isPendingResponse: false }],
-    }),
-    didSelectRematchSeriesMatch: async (/** @type {string} */ id) => {
-      record("select-rematch", id);
-      return true;
-    },
-    navigateFromWaitingLiveToLastCompletedMatch: effect("navigate-completed"),
+    prepareLiveBoardView: () => changeView("activeLive", "prepare-live"),
     markMainGameWaiting: effect("mark-waiting"),
     markMainGameError: effect("mark-error"),
     ensureBoardViewInvariants: effect("check-view"),
@@ -484,17 +485,19 @@ for (const historical of [false, true]) {
       guestMatch: match("recovered", "black"),
     };
     h.didJustCreateRematchProposalSuccessfully(
-      "invite",
+      "live",
       match("invalid", "black"),
       "previous",
       pair,
     );
     assertFinalNotification(h);
     const state = h.state();
-    assert.equal(state.isReconnect, false);
+    assert.equal(state.isReconnect, true);
     assert.equal(state.didConnect, false);
     assert.equal(state.isWaitingForInviteToGetAccepted, false);
     assert.equal(state.isWaitingForRematchResponse, true);
+    assert.equal(h.store.getSnapshot().presentation.endMatchVisible, true);
+    assert.equal(h.store.getSnapshot().presentation.endMatchConfirmed, false);
     assert.equal(state.resignedColor, undefined);
     assert.equal(state.winnerByTimerColor, undefined);
     assert.equal(state.game.id, "Classic");
@@ -505,9 +508,11 @@ for (const historical of [false, true]) {
     );
     assert.equal(h.selection(), selection);
     assert.equal(state.flashbackMode, historical);
-    const connect = h.events.find(({ name }) => name === "connect");
-    assert.equal(required(connect).snapshot.context.isGameOver, false);
-    assert.equal(required(connect).state.isWaitingForRematchResponse, true);
+    assert.equal(state.isGameOver, false);
+    assert.deepEqual(
+      required(h.events.find(({ name }) => name === "reset-wager")).args,
+      ["live"],
+    );
     assert.deepEqual(
       h.events
         .filter(({ name }) =>
@@ -516,7 +521,7 @@ for (const historical of [false, true]) {
             "archive-score",
             "reset-progress",
             "reset-timer",
-            "connect",
+            "mark-waiting",
           ].includes(name),
         )
         .map(({ name }) => name),
@@ -525,7 +530,7 @@ for (const historical of [false, true]) {
         "archive-score",
         "reset-progress",
         "reset-timer",
-        "connect",
+        "mark-waiting",
       ],
     );
   });
@@ -542,7 +547,12 @@ test("existing rematch discovery preserves historical viewing without emitting a
   assert.deepEqual(h.notifications, []);
   assert.deepEqual(
     h.events.map(({ name }) => name),
-    ["history-reload"],
+    [
+      "setPrimaryAction",
+      "endMatchVisible",
+      "endMatchConfirmed",
+      "history-reload",
+    ],
   );
 
   const live = harness();
@@ -550,7 +560,14 @@ test("existing rematch discovery preserves historical viewing without emitting a
   assertFinalNotification(live);
   assert.deepEqual(
     live.events.map(({ name }) => name),
-    ["enter-waiting", "mark-waiting", "history-reload"],
+    [
+      "setPrimaryAction",
+      "endMatchVisible",
+      "endMatchConfirmed",
+      "enter-waiting",
+      "mark-waiting",
+      "history-reload",
+    ],
   );
 });
 
@@ -558,71 +575,57 @@ test("failed rematch clears pending navigation and publishes the restored action
   const h = harness({
     boardViewMode: "waitingLive",
     isWaitingForRematchResponse: true,
-    pendingRematchNavigationToLiveBoard: true,
+  });
+  h.connection.getRematchSeriesDescriptor = () => ({
+    matches: [{ isActiveMatch: true, isPendingResponse: false }],
   });
   h.failedToCreateRematchProposal();
   assertFinalNotification(h);
   assert.equal(h.state().isWaitingForRematchResponse, false);
-  assert.equal(h.state().pendingRematchNavigationToLiveBoard, false);
   assert.equal(h.store.getSnapshot().context.boardViewMode, "activeLive");
   assert.equal(
     h.store.getSnapshot().presentation.gameControls.primaryAction,
     "rematch",
   );
   assert.equal(
-    required(h.events.find(({ name }) => name === "render")).snapshot.context
-      .boardViewMode,
+    required(h.events.find(({ name }) => name === "restore-live")).snapshot
+      .context.boardViewMode,
     "activeLive",
   );
 });
 
-test("rematch acceptance clears waiting but leaves historical selection until navigation commits", () => {
-  const h = harness({
-    boardViewMode: "historicalView",
-    flashbackMode: true,
-    isWaitingForRematchResponse: true,
-    pendingRematchNavigationToLiveBoard: true,
+for (const historical of [false, true]) {
+  test(`rematch acceptance waits for the approved board before leaving ${historical ? "history" : "the waiting screen"}`, () => {
+    const h = harness({
+      boardViewMode: historical ? "historicalView" : "waitingLive",
+      isGameOver: false,
+      didConnect: false,
+      flashbackMode: historical,
+      isWaitingForRematchResponse: true,
+    });
+    const selection = h.selection();
+    h.connection.getRematchSeriesDescriptor = () => ({
+      matches: [{ isActiveMatch: true, isPendingResponse: false }],
+    });
+    h.didUpdateRematchSeriesMetadata();
+    assert.equal(h.store.getSnapshot().presentation.endMatchVisible, false);
+    assert.equal(h.state().isWaitingForRematchResponse, true);
+    assert.equal(h.selection(), selection);
+    h.didReceiveMatchUpdate(match("approved", "black"), "guest", "live");
+    assert.equal(h.state().isWaitingForRematchResponse, false);
+    assert.equal(h.selection(), null);
+    assert.equal(h.store.getSnapshot().presentation.endMatchVisible, false);
+    assert.equal(h.state().game.id, "approved");
   });
-  const selection = h.selection();
-  h.didUpdateRematchSeriesMetadata();
-  assertFinalNotification(h);
-  assert.equal(h.state().isWaitingForRematchResponse, false);
-  assert.equal(h.state().pendingRematchNavigationToLiveBoard, false);
-  assert.equal(h.selection(), selection);
-  assert.equal(h.state().boardViewMode, "historicalView");
-  assert.equal(
-    h.events.some(({ name }) => name === "restore-live"),
-    false,
-  );
-  assert.deepEqual(
-    required(h.events.find(({ name }) => name === "select-rematch")).args,
-    ["live"],
-  );
-});
-
-test("accepted waiting rematch restores live controls in the same notification", () => {
-  const h = harness({
-    boardViewMode: "waitingLive",
-    isWaitingForRematchResponse: true,
-  });
-  h.didUpdateRematchSeriesMetadata();
-  assertFinalNotification(h);
-  assert.equal(h.state().isWaitingForRematchResponse, false);
-  assert.equal(h.store.getSnapshot().context.boardViewMode, "activeLive");
-  assert.equal(h.store.getSnapshot().presentation.endMatchVisible, false);
-  assert.equal(
-    h.events.some(({ name }) => name === "select-rematch"),
-    false,
-  );
-});
+}
 
 for (const spectator of [false, true]) {
-  test(`series end publishes confirmation while preserving the ${spectator ? "spectator early return" : "waiting participant navigation"}`, () => {
+  test(`series end confirms without changing the displayed board for a ${spectator ? "spectator" : "participant"}`, () => {
     const h = harness({
       isWatchOnly: spectator,
       boardViewMode: "waitingLive",
-      isWaitingForRematchResponse: true,
-      pendingRematchNavigationToLiveBoard: true,
+      isGameOver: false,
+      isWaitingForRematchResponse: !spectator,
     });
     h.connection.rematchSeriesEndIsIndicated = () => true;
     h.didReceiveRematchesSeriesEndIndicator();
@@ -630,16 +633,8 @@ for (const spectator of [false, true]) {
     const snapshot = h.store.getSnapshot();
     assert.equal(snapshot.context.isSeriesEnded, true);
     assert.equal(snapshot.presentation.endMatchConfirmed, true);
-    assert.equal(h.state().isWaitingForRematchResponse, spectator);
-    assert.equal(h.state().pendingRematchNavigationToLiveBoard, spectator);
-    assert.equal(
-      h.events.some(({ name }) => name === "navigate-completed"),
-      !spectator,
-    );
-    assert.equal(
-      h.events.some(({ name }) => name === "history-reload"),
-      !spectator,
-    );
+    assert.equal(h.state().isWaitingForRematchResponse, false);
+    assert.equal(h.state().boardViewMode, "waitingLive");
   });
 }
 
@@ -673,7 +668,7 @@ test("own-match recovery preserves historical selection and synchronously publis
     isGameOver: false,
   });
   const selection = h.selection();
-  h.didRecoverMyMatch(match(), "live");
+  h.didRecoverMyMatch(match(), "live", null);
   assertFinalNotification(h);
   assert.equal(h.selection(), selection);
   assert.equal(h.state().boardViewMode, "historicalView");
@@ -725,6 +720,7 @@ test("recovered resignations update the live result without replaying feedback o
       h.didRecoverMyMatch(
         { ...match("recovered", "black"), status: "surrendered" },
         "live",
+        "live",
       );
       assert.equal(h.state().resignedColor, Color.Black);
       assert.equal(h.state().wagerOutcomeAnimationAllowed, false);
@@ -771,9 +767,182 @@ test("local resignation uses the active side for pass-and-play and the player si
   }
 });
 
+test("live timer results follow the winner's color once and hydration stays silent", () => {
+  for (const playerSideColor of [Color.White, Color.Black]) {
+    for (const winner of [Color.White, Color.Black]) {
+      for (const mode of ["live", "reconnect", "watch"]) {
+        const h = harness({
+          playerSideColor,
+          isWatchOnly: mode === "watch",
+          isGameOver: false,
+          winnerByTimerColor: undefined,
+          resignedColor: undefined,
+        });
+        h.handleVictoryByTimer(mode === "reconnect", winner);
+        h.handleVictoryByTimer(false, winner);
+        assert.equal(h.state().winnerByTimerColor, winner);
+        const won = playerSideColor === winner;
+        const feedback = h.events.filter(
+          ({ name }) => name === "sounds" || name === "ratings",
+        );
+        assert.deepEqual(
+          feedback.map(({ args }) => args),
+          mode === "live" ? [[[won ? "victory" : "defeat"]], [won]] : [],
+        );
+      }
+    }
+  }
+});
+
+test("live results finish the game without repainting the selected earlier move", () => {
+  for (const ending of ["timer", "surrender"]) {
+    const h = harness({
+      isGameOver: false,
+      flashbackMode: true,
+      resignedColor: undefined,
+      winnerByTimerColor: undefined,
+    });
+    if (ending === "timer") h.handleVictoryByTimer(false, Color.White);
+    else h.handleResignStatus(false, "self");
+    assert.equal(h.state().isGameOver, true);
+    assert.equal(h.state().flashbackMode, true);
+    assert.ok(h.events.some(({ name }) => name === "rematch"));
+    assert.deepEqual(
+      h.events.filter(({ name }) => name === "ratings").map(({ args }) => args),
+      [[ending === "timer"]],
+    );
+    assert.deepEqual(
+      h.events.filter(({ name }) =>
+        ["updateScore", "move-statuses", "wager-outcome"].includes(name),
+      ),
+      [],
+    );
+  }
+});
+
+test("a timer claim only finishes the match that requested it", async () => {
+  for (const rematch of [false, true]) {
+    const h = harness({
+      isGameOver: false,
+      winnerByTimerColor: undefined,
+      resignedColor: undefined,
+    });
+    h.didClickClaimVictoryByTimerButton();
+    if (rematch) h.connection.getActiveMatchId = () => "live1";
+    await Promise.resolve();
+    assert.equal(h.state().isGameOver, !rematch);
+    assert.equal(
+      h.state().winnerByTimerColor,
+      rematch ? undefined : Color.White,
+    );
+  }
+});
+
+function finishedMatchHarness(historical = false) {
+  const h = harness({
+    boardViewMode: historical ? "historicalView" : "activeLive",
+    flashbackMode: true,
+  });
+  h.store.dispatchGameControls({ type: "setPrimaryAction", action: "rematch" });
+  h.notifications.length = 0;
+  return h;
+}
+
+test("a new writable match drops the old result and replay state while preserving an archived view", () => {
+  for (const historical of [false, true]) {
+    const h = finishedMatchHarness(historical);
+    const selection = h.selection();
+    h.didRecoverMyMatch(match("new"), "live", "previous");
+    const state = h.state();
+    assert.equal(state.isGameOver, false);
+    assert.equal(h.store.getSnapshot().context.isGameOver, false);
+    const { presentation } = h.store.getSnapshot();
+    assert.equal(presentation.gameControls.primaryAction, "none");
+    assert.equal(presentation.endMatchVisible, false);
+    assert.equal(presentation.endMatchConfirmed, false);
+    assert.equal(state.resignedColor, undefined);
+    assert.equal(state.winnerByTimerColor, undefined);
+    assert.equal(state.didConnect, false);
+    assert.equal(state.isReconnect, true);
+    assert.equal(state.flashbackMode, historical);
+    assert.equal(h.selection(), selection);
+    assert.deepEqual(
+      h.events
+        .filter(({ name }) =>
+          [
+            "reset-progress",
+            "reset-timer",
+            "install-game",
+            "update-timer",
+          ].includes(name),
+        )
+        .map(({ name }) => name),
+      ["reset-progress", "reset-timer", "install-game", "update-timer"],
+    );
+    assertFinalNotification(h);
+    h.didReceiveMatchUpdate(match("other", "black"), "guest", "live");
+    assert.equal(h.selection(), selection);
+    const hydrated = h.store.getSnapshot().presentation;
+    assert.equal(hydrated.gameControls.primaryAction, "none");
+    assert.equal(hydrated.endMatchVisible, false);
+  }
+});
+
+test("pending rematches keep End Match until acceptance, including while viewing an archive", () => {
+  for (const historical of [false, true]) {
+    const h = finishedMatchHarness(historical);
+    const selection = h.selection();
+    h.didRecoverMyMatch(match("new"), "live", "previous");
+    h.didDiscoverExistingRematchProposalWaitingForResponse();
+    assert.equal(h.selection(), selection);
+    const pending = h.store.getSnapshot().presentation;
+    assert.equal(pending.gameControls.primaryAction, "none");
+    assert.equal(pending.endMatchVisible, true);
+    assert.equal(pending.endMatchConfirmed, false);
+    h.didReceiveMatchUpdate(match("accepted", "black"), "guest", "live");
+    h.didUpdateRematchSeriesMetadata();
+    const accepted = h.store.getSnapshot().presentation;
+    assert.equal(accepted.gameControls.primaryAction, "none");
+    assert.equal(accepted.endMatchVisible, false);
+  }
+});
+
+test("same-match recovery preserves a finished match's actions while viewing an earlier move or game", () => {
+  for (const historical of [false, true]) {
+    const h = finishedMatchHarness(historical);
+    h.connection.getRematchSeriesDescriptor = () => ({
+      matches: [{ isActiveMatch: true, isPendingResponse: false }],
+    });
+    h.didRecoverMyMatch(match(), "live", "live");
+    h.didReceiveMatchUpdate(match("other", "black"), "guest", "live");
+    const { presentation } = h.store.getSnapshot();
+    assert.equal(presentation.gameControls.primaryAction, "rematch");
+    assert.equal(presentation.endMatchVisible, true);
+    assert.equal(h.state().isGameOver, true);
+  }
+});
+
+test("returning from a pending proposal to an ended series keeps the confirmation visible", () => {
+  for (const historical of [false, true]) {
+    const h = harness({
+      boardViewMode: historical ? "historicalView" : "waitingLive",
+      flashbackMode: historical,
+      isWaitingForRematchResponse: true,
+    });
+    h.connection.rematchSeriesEndIsIndicated = () => true;
+    h.didReceiveRematchesSeriesEndIndicator();
+    h.didRecoverMyMatch(match("last"), "live", "proposal");
+    h.didReceiveMatchUpdate(match("other", "black"), "guest", "live");
+    const { presentation } = h.store.getSnapshot();
+    assert.equal(presentation.gameControls.primaryAction, "none");
+    assert.equal(presentation.endMatchVisible, true);
+    assert.equal(presentation.endMatchConfirmed, true);
+  }
+});
+
 test("a recovered surrender cannot replace a timer victory", () => {
   const h = harness({ isGameOver: false, winnerByTimerColor: Color.Black });
-  h.didRecoverMyMatch({ ...match(), status: "surrendered" }, "live");
+  h.didRecoverMyMatch({ ...match(), status: "surrendered" }, "live", "live");
   assert.equal(h.state().isGameOver, true);
   assert.equal(h.state().winnerByTimerColor, Color.Black);
   assert.equal(h.state().resignedColor, undefined);
@@ -783,16 +952,17 @@ test("a recovered surrender cannot replace a timer victory", () => {
 test("stale recovery is a no-op and invalid recovery retains the role change completed before parsing", () => {
   const stale = harness({ isWatchOnly: true });
   const before = stale.store.getSnapshot();
-  stale.didRecoverMyMatch(match(), "old-match");
+  stale.didRecoverMyMatch(match(), "old-match", "live");
   assert.equal(stale.store.getSnapshot(), before);
   assert.deepEqual(stale.notifications, []);
   assert.deepEqual(stale.events, []);
 
   const invalid = harness({ isWatchOnly: true });
   const game = invalid.state().game;
-  invalid.didRecoverMyMatch(match("invalid"), "live");
+  invalid.didRecoverMyMatch(match("invalid"), "live", "previous");
   assertFinalNotification(invalid);
   assert.equal(invalid.state().game, game);
+  assert.equal(invalid.state().isGameOver, true);
   assert.equal(invalid.state().isWatchOnly, false);
   assert.equal(invalid.state().isReconnect, true);
   assert.equal(invalid.state().didConnect, false);

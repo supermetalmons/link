@@ -16,6 +16,7 @@ exports.deriveLatestMatchId =
     void 0;
 exports.isRematchSeries = isRematchSeries;
 exports.registeredInviteMatchIndex = registeredInviteMatchIndex;
+exports.isPendingRematchForActor = isPendingRematchForActor;
 function isRematchSeries(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     return false;
@@ -179,6 +180,17 @@ const getNextRematchProposalIndex = (inviteData, role) => {
     : null;
 };
 exports.getNextRematchProposalIndex = getNextRematchProposalIndex;
+function isPendingRematchForActor(invite, actorUid, inviteId, matchId) {
+  const index = parseInviteMatchIndex(inviteId, matchId);
+  if (!index || !invite.guestId) return false;
+  const host = actorUid === invite.hostId;
+  if (!host && actorUid !== invite.guestId) return false;
+  const own = host ? invite.hostRematches : invite.guestRematches;
+  return (
+    own.indices.at(-1) === index &&
+    getNextRematchProposalIndex(invite, host ? "guest" : "host") === index
+  );
+}
 const selectInviteMatch = (inviteId, inviteData, actorUid, options = {}) => {
   const hostIndices = parseRematchIndices(inviteData?.hostRematches);
   const guestIndices = parseRematchIndices(inviteData?.guestRematches);

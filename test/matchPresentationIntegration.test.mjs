@@ -14,6 +14,7 @@ import { createTestSession } from "./fixtures/gameSession.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 import { MatchPresentationState } from "../src/connection/matchPresentationState.ts";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
+import { matchTimersEqual } from "@mons/shared/timers";
 import { isCompletedMatchPair } from "../src/connection/matchCompletion.ts";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 
@@ -69,7 +70,7 @@ const { batchGameControlsUpdates } =
  * latestInvite?: Pick<import("@mons/shared/invite-metadata").InviteMetadataSnapshot, "hostId" | "guestId"> | null;
  * matchPresentations: Map<string, Presentation>; confirmedSurrenders: Set<string>; pendingSurrenders: Map<string, Promise<void>>; pendingMatchCompletions: ConnectionContract["pendingMatchCompletions"]; reconcilingMoveKeys: Set<string>;
  * eventClient: Pick<ConnectionContract["eventClient"], "syncEventStateAfterMatch">;
- * moveRecoveryTimers: ConnectionContract["moveRecoveryTimers"]; observedMatchSnapshots?: Map<string, LocalMatchProbe>;
+ * moveDeliveries: ConnectionContract["moveDeliveries"]; moveRecoveryTimers: ConnectionContract["moveRecoveryTimers"]; observedMatchSnapshots?: Map<string, LocalMatchProbe>;
  * sessionEpoch: number; moveReconnectCooldownMs: number; moveReconnectLastAttemptAt: number; moveReconnectInFlight: boolean;
  * inviteReactionSubscription: {contextId: number; channel: {signal: AbortSignal; stop(): void}; presentation: MatchPresentationState; stop(): void} | null;
  * }} FixtureConnection */
@@ -215,6 +216,7 @@ function connectionHarness({ paired = true } = {}) {
       {
         MatchPresentationState,
         moveDeliveryStorageKey,
+        matchTimersEqual,
         isCompletedMatchPair,
         InviteReactionChannel: Channel,
         readMatchPresentationViaApi: (
@@ -479,6 +481,7 @@ function surrenderHarness() {
       pendingSurrenders: new Map(),
       pendingMatchCompletions: new Map(),
       reconcilingMoveKeys: new Set(),
+      moveDeliveries: new Map(),
       moveRecoveryTimers: new Map(),
       observedMatchSnapshots: new Map(),
       latestInvite: { hostId: "actor", guestId: "opponent" },
@@ -1657,6 +1660,7 @@ function historyAppearanceHarness({
           "restoreLiveBoardView",
           "prepareLiveBoardView",
           "clearBoardViewInputs",
+          "canEndOnlineMatch",
           "didConfirmRematchProposal",
         ]),
         {
@@ -1696,6 +1700,9 @@ function historyAppearanceHarness({
           Board: board,
           connection: {
             getActiveMatchId: () => (active ? "current-match" : null),
+            getRematchSeriesDescriptor: () => ({
+              matches: [{ isActiveMatch: active, isPendingResponse: false }],
+            }),
             getMatchPresentation: (
               /** @type {string} */ _matchId,
               /** @type {string} */ uid,
@@ -1717,6 +1724,7 @@ function historyAppearanceHarness({
           activeBoardShouldBeFlipped: () => false,
           applyBoardUiForCurrentView: () =>
             board.runMonsBoardAsDisplayWaitingAnimation(),
+          isMoveHistoryPopupOpen: () => false,
           triggerMoveHistoryPopupReload: noop,
           setEndMatchVisible: noop,
           setNewBoard: noop,

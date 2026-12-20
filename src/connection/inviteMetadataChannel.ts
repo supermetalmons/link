@@ -19,6 +19,7 @@ type InviteMetadataChannelDependencies =
   SnapshotChannelContext<InviteMetadataSnapshot> & {
     inviteId: string;
     initialSnapshot?: InviteMetadataSnapshot;
+    needsHttpRefresh?: () => boolean;
     readMetadata: (signal: AbortSignal) => Promise<ReadInviteMetadataResponse>;
     onSnapshot: (
       snapshot: InviteMetadataSnapshot,

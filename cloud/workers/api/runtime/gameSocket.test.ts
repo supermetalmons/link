@@ -9,7 +9,10 @@ import {
   INVITE_WAGERS_REFRESH_MS,
   INVITE_WAGERS_SOCKET_PROTOCOL,
 } from "@mons/shared/invite-wagers";
-import { MATCH_SYNC_SOCKET_PROTOCOL } from "@mons/shared/match-sync";
+import {
+  MATCH_SYNC_SOCKET_PROTOCOL,
+  applyMatchSyncDelta,
+} from "@mons/shared/match-sync";
 import { MATCH_TIMER_TERMINAL } from "@mons/shared/timers";
 import {
   REACTION_HEARTBEAT_REQUEST,
@@ -205,11 +208,25 @@ it("admits a participant and both kinds of spectators on one socket each, with i
     await expect
       .poll(() => client.raw.includes(REACTION_HEARTBEAT_RESPONSE))
       .toBe(true);
-    expect(client.frames).toHaveLength(5);
+    await expect.poll(() => client.frames.length).toBe(6);
     expect(client.frames[4]).toMatchObject({
       channel: "matches",
       message: {
-        snapshot: { hostMatch: { fen: "moved", flatMovesString: "a" } },
+        type: "delta",
+        baseRevision: 1,
+        revision: 2,
+        host: { playerId: "host-login", from: 0, append: "a", fen: "moved" },
+        guest: null,
+      },
+    });
+    expect(client.frames[5]).toEqual({
+      channel: "matches",
+      message: {
+        type: "revision",
+        schemaVersion: 2,
+        inviteId: game.inviteId,
+        matchId: game.matchId,
+        revision: 2,
       },
     });
   }
@@ -565,7 +582,17 @@ it("delivers the same live updates as all four legacy sockets and restores curre
 
   live.socket.close(1000, "Reconnect");
   const reconnected = await openGame(game);
-  for (const channel of ["matches", "metadata", "wagers"] as const)
+  const [first, move] = live.frames
+    .filter((frame) => frame.channel === "matches")
+    .map((frame) => frame.message);
+  if (first?.type !== "snapshot" || move?.type !== "delta")
+    throw new Error("unexpected-match-frames");
+  expect(messages(reconnected.frames, "matches")[0]).toEqual({
+    schemaVersion: 1,
+    type: "snapshot",
+    snapshot: applyMatchSyncDelta(first.snapshot, move),
+  });
+  for (const channel of ["metadata", "wagers"] as const)
     expect(messages(reconnected.frames, channel)[0]).toEqual(
       messages(live.frames, channel).at(-1),
     );

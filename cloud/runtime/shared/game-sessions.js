@@ -16,6 +16,7 @@ exports.isProposeRematchResponse =
   exports.isHistoricalMatchPair =
   exports.isGameSessionMatch =
   exports.isMoveHistoryPrefix =
+  exports.isMoveFen =
   exports.countMoveHistory =
   exports.isSubmitMoveResponse =
   exports.isSubmitMoveRequest =
@@ -37,7 +38,13 @@ exports.isProposeRematchResponse =
   exports.MAX_GAME_SESSION_RESPONSE_BYTES =
   exports.MANUAL_INVITE_ID_PATTERN =
   exports.GAME_SESSION_OPERATION_ID_PATTERN =
+  exports.MOVE_SOCKET_MAX_BYTES =
     void 0;
+exports.isMoveCommand = isMoveCommand;
+exports.isMoveInput = isMoveInput;
+exports.isSocketMoveCommand = isSocketMoveCommand;
+exports.isSocketMoveReply = isSocketMoveReply;
+exports.compactMove = compactMove;
 const reactions_js_1 = require("./reactions.js");
 const timers_js_1 = require("./timers.js");
 const appearance_js_1 = require("./appearance.js");
@@ -112,7 +119,14 @@ exports.isResolveInviteRoleRequest = isResolveInviteRoleRequest;
 const isProposeRematchRequest = isJoinInviteRequest;
 exports.isProposeRematchRequest = isProposeRematchRequest;
 const isEndRematchRequest = (value) =>
-  isBaseRequest(value, ["operationId", "inviteId"]);
+  isBaseRequest(value, ["operationId", "inviteId"]) ||
+  (isBaseRequest(value, ["operationId", "inviteId", "pendingMatchId"]) &&
+    typeof value.pendingMatchId === "string" &&
+    (0, ids_js_1.isSafeRecordKey)(value.pendingMatchId) &&
+    ((0, rematches_js_1.parseInviteMatchIndex)(
+      value.inviteId,
+      value.pendingMatchId,
+    ) ?? 0) > 0);
 exports.isEndRematchRequest = isEndRematchRequest;
 const isEnsureMatchRequest = (value) =>
   isBaseRequest(value, [
@@ -156,6 +170,9 @@ exports.countMoveHistory = countMoveHistory;
 const isMoveHistoryPrefix = (prefix, history) =>
   prefix === "" || prefix === history || history.startsWith(`${prefix}-`);
 exports.isMoveHistoryPrefix = isMoveHistoryPrefix;
+const isMoveFen = (value) =>
+  (0, match_protocol_js_1.isMatchFenWithinLimit)(value) && value.trim() !== "";
+exports.isMoveFen = isMoveFen;
 const isSubmitMoveRequest = (value) => {
   if (!isRecord(value)) return false;
   const keys = [
@@ -175,8 +192,7 @@ const isSubmitMoveRequest = (value) => {
       matchId: value.matchId,
       playerId: value.playerId,
     }) ||
-    !(0, match_protocol_js_1.isMatchFenWithinLimit)(value.fen) ||
-    value.fen === "" ||
+    !isMoveFen(value.fen) ||
     !(0, match_protocol_js_1.isMatchHistoryWithinLimits)(
       value.previousFlatMovesString,
     ) ||
@@ -216,8 +232,7 @@ const isSubmitMoveRequest = (value) => {
         hasExactKeys(state, ["moveCount", "fen"]) &&
         Number.isSafeInteger(state.moveCount) &&
         state.moveCount === baseCount + index &&
-        (0, match_protocol_js_1.isMatchFenWithinLimit)(state.fen) &&
-        state.fen !== "",
+        isMoveFen(state.fen),
     ) &&
     new TextEncoder().encode(JSON.stringify(value)).byteLength <=
       MAX_MATCH_MOVE_REQUEST_BYTES
@@ -239,8 +254,7 @@ const isSubmitMoveResponse = (value) => {
   if (value.outcome === "superseded") {
     return (
       hasExactKeys(value, [...keys, "fen", "flatMovesString"]) &&
-      (0, match_protocol_js_1.isMatchFenWithinLimit)(value.fen) &&
-      value.fen !== "" &&
+      isMoveFen(value.fen) &&
       (0, match_protocol_js_1.isMatchHistoryWithinLimits)(
         value.flatMovesString,
       ) &&
@@ -253,6 +267,149 @@ const isSubmitMoveResponse = (value) => {
   );
 };
 exports.isSubmitMoveResponse = isSubmitMoveResponse;
+exports.MOVE_SOCKET_MAX_BYTES = MAX_MATCH_MOVE_REQUEST_BYTES + 256;
+function isMoveCommand(value) {
+  if (!isRecord(value) || value.v !== 2) return false;
+  const keys = [
+    "v",
+    "inviteId",
+    "matchId",
+    "playerId",
+    "base",
+    "proof",
+    "actions",
+  ];
+  if (Object.hasOwn(value, "gameVariant")) {
+    if (
+      !isBoundedString(
+        value.gameVariant,
+        MAX_GAME_SESSION_GAME_VARIANT_BYTES,
+      ) ||
+      !value.gameVariant
+    )
+      return false;
+    keys.push("gameVariant");
+  }
+  if (
+    !hasExactKeys(value, keys) ||
+    !isSurrenderMatchRequest({
+      inviteId: value.inviteId,
+      matchId: value.matchId,
+      playerId: value.playerId,
+    }) ||
+    typeof value.base !== "number" ||
+    !Number.isSafeInteger(value.base) ||
+    value.base < 0 ||
+    typeof value.proof !== "string" ||
+    !/^[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(value.proof) ||
+    !Array.isArray(value.actions) ||
+    value.actions.length < 1 ||
+    value.actions.length > MAX_MATCH_MOVE_PREVIOUS_STATES ||
+    value.base + value.actions.length >
+      match_protocol_js_1.MAX_MATCH_HISTORY_ENTRIES
+  )
+    return false;
+  let length = 0;
+  for (const action of value.actions) {
+    if (
+      !Array.isArray(action) ||
+      action.length !== 2 ||
+      typeof action[0] !== "string" ||
+      !action[0] ||
+      action[0].includes("-") ||
+      !isMoveFen(action[1])
+    )
+      return false;
+    length += action[0].length + (length ? 1 : 0);
+    if (length > match_protocol_js_1.MAX_MATCH_HISTORY_BYTES) return false;
+  }
+  return (
+    (0, match_protocol_js_1.isMatchHistoryWithinLimits)(
+      value.actions.map(([move]) => move).join("-"),
+    ) && isBoundedString(JSON.stringify(value), MAX_MATCH_MOVE_REQUEST_BYTES)
+  );
+}
+function isMoveInput(value) {
+  return isMoveCommand(value) || isSubmitMoveRequest(value);
+}
+const isMoveId = (id) =>
+  typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+function isSocketMoveCommand(value) {
+  return (
+    isRecord(value) &&
+    value.type === "move" &&
+    hasExactKeys(value, ["type", "id", "command"]) &&
+    isMoveId(value.id) &&
+    isMoveCommand(value.command)
+  );
+}
+function isSocketMoveReply(value) {
+  if (
+    !isRecord(value) ||
+    value.type !== "move-result" ||
+    !hasExactKeys(value, ["type", "id", "result"]) ||
+    !isMoveId(value.id)
+  )
+    return false;
+  const result = value.result;
+  return (
+    isSubmitMoveResponse(result) ||
+    (isRecord(result) &&
+      hasExactKeys(result, ["ok", "error", "message"]) &&
+      result.ok === false &&
+      isBoundedString(result.error, 128) &&
+      !!result.error &&
+      isBoundedString(result.message, 1024) &&
+      !!result.message)
+  );
+}
+async function moveDigest(value) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .slice(0, -1);
+}
+async function compactMove(request, baseFen) {
+  const {
+    inviteId,
+    matchId,
+    playerId,
+    previousFlatMovesString: history,
+    previousStates,
+    gameVariant,
+  } = request;
+  const suffix = request.flatMovesString
+    .slice(history ? history.length + 1 : 0)
+    .split("-");
+  if (
+    !isSubmitMoveRequest(request) ||
+    !isMoveFen(baseFen) ||
+    (!previousStates && suffix.length !== 1) ||
+    (previousStates && previousStates[0]?.fen !== baseFen)
+  )
+    throw new TypeError("invalid-move-input");
+  const actions = suffix.map((move, i) => [
+    move,
+    previousStates?.[i + 1]?.fen ?? request.fen,
+  ]);
+  const proof = (
+    await Promise.all([moveDigest(history), moveDigest(baseFen)])
+  ).join(".");
+  const command = {
+    v: 2,
+    inviteId,
+    matchId,
+    playerId,
+    base: countMoveHistory(history),
+    proof,
+    actions,
+    ...(gameVariant && { gameVariant }),
+  };
+  if (!isMoveCommand(command)) throw new TypeError("invalid-move-command");
+  return command;
+}
 const MATCH_RECORD_KEYS = [
   "schemaVersion",
   "version",

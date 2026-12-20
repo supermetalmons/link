@@ -148,6 +148,7 @@ test("API Cloudflare configuration preserves its route, secrets, and bindings", 
     "APPLE_AUDIENCES",
     "AUTH_MUTATIONS_DISABLED",
     "EVENT_DB_BOOKMARK_EPOCH",
+    "MOVE_PROTOCOL",
   ]);
   assert.equal(
     config.vars?.EVENT_DB_BOOKMARK_EPOCH,

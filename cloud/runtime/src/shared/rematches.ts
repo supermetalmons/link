@@ -200,6 +200,23 @@ const getNextRematchProposalIndex = (
     : null;
 };
 
+export function isPendingRematchForActor(
+  invite: RematchInviteData & { hostId: string; guestId: string | null },
+  actorUid: string,
+  inviteId: string,
+  matchId: string,
+): boolean {
+  const index = parseInviteMatchIndex(inviteId, matchId);
+  if (!index || !invite.guestId) return false;
+  const host = actorUid === invite.hostId;
+  if (!host && actorUid !== invite.guestId) return false;
+  const own = host ? invite.hostRematches : invite.guestRematches;
+  return (
+    own.indices.at(-1) === index &&
+    getNextRematchProposalIndex(invite, host ? "guest" : "host") === index
+  );
+}
+
 const selectInviteMatch = (
   inviteId: string,
   inviteData: RematchInviteData & { hostId: string; guestId: string | null },

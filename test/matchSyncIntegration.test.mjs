@@ -13,9 +13,13 @@ import {
   normalizeHistoricalMatchRecord,
 } from "@mons/shared/game-sessions";
 import { getLatestApprovedRematchIndex } from "@mons/shared/rematches";
+import { matchTimersEqual } from "@mons/shared/timers";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import { ObserverRegistry } from "../src/connection/observerRegistry.ts";
-import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
+import {
+  MoveDelivery,
+  moveDeliveryStorageKey,
+} from "../src/connection/moveDelivery.ts";
 
 registerTypeScriptTestHooks();
 const { GameSocket } = await import("../src/connection/gameSocket.ts");
@@ -70,8 +74,7 @@ const { outputText } = ts.transpileModule(
  * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
  * @typedef {ConstructorParameters<typeof import("../src/connection/matchSyncChannel.ts").MatchSyncChannel>[0]} ChannelDependencies
  * @typedef {{dependencies: ChannelDependencies; signal: AbortSignal; stops: number; refreshes: number; stop(): void; refresh(): void; emit(value: Snapshot): void}} ChannelProbe
- * @typedef {{pending: string[]; confirmationVersion: number}} JournalProbe
- * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; applyMatchSyncSnapshot: SourceConnection["applyMatchSyncSnapshot"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; cleanupObserverContext: SourceConnection["cleanupObserverContext"]; clearAllObserverContexts: SourceConnection["clearAllObserverContexts"]; buildRuntimeContext: SourceConnection["buildRuntimeContext"]; activateContext: SourceConnection["activateContext"]; clearActiveContext: SourceConnection["clearActiveContext"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; detachMatchSession: SourceConnection["detachMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; beginConnectAttempt: SourceConnection["beginConnectAttempt"]; bumpSessionEpoch: SourceConnection["bumpSessionEpoch"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; authUnsubscribers: SourceConnection["authUnsubscribers"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; matchPresentations: SourceConnection["matchPresentations"]; wagerClient: SourceConnection["wagerClient"]; observerRegistry: SourceConnection["observerRegistry"]; auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {inviteId:string; hostId: string; guestId: string | null}) | null; moveDeliveries: Map<string, JournalProbe>; matchSyncSubscription: {contextId: number; channel: ChannelProbe; players: Set<string>; snapshot: Snapshot | null; stop(): void} | null; eventClient: {reset(options?: {preserveSnapshots?: boolean}): void}}} FixtureConnection
+ * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; applyMatchSyncSnapshot: SourceConnection["applyMatchSyncSnapshot"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; cleanupObserverContext: SourceConnection["cleanupObserverContext"]; clearAllObserverContexts: SourceConnection["clearAllObserverContexts"]; buildRuntimeContext: SourceConnection["buildRuntimeContext"]; activateContext: SourceConnection["activateContext"]; clearActiveContext: SourceConnection["clearActiveContext"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; detachMatchSession: SourceConnection["detachMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; beginConnectAttempt: SourceConnection["beginConnectAttempt"]; bumpSessionEpoch: SourceConnection["bumpSessionEpoch"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; authUnsubscribers: SourceConnection["authUnsubscribers"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; matchPresentations: SourceConnection["matchPresentations"]; wagerClient: SourceConnection["wagerClient"]; observerRegistry: SourceConnection["observerRegistry"]; auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {inviteId:string; hostId: string; guestId: string | null}) | null; moveDeliveries: SourceConnection["moveDeliveries"]; matchSyncSubscription: {contextId: number; channel: ChannelProbe; players: Set<string>; snapshot: Snapshot | null; stop(): void} | null; eventClient: {reset(options?: {preserveSnapshots?: boolean}): void}}} FixtureConnection
  */
 /** @param {Match["color"]} color @param {Partial<Match>} [changes] @returns {Match} */
 const match = (color, changes = {}) =>
@@ -96,13 +99,8 @@ const user = (uid) => ({
 });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-/** @param {{participant?: boolean; paired?: boolean; onMatch?: (connection: FixtureConnection, value: Match, playerId: string) => void; profile?: (uid: string) => Promise<Profile | null>}} [options] */
-function harness({
-  participant = false,
-  paired = true,
-  onMatch,
-  profile,
-} = {}) {
+/** @param {{role?: "host" | "guest" | "watch"; paired?: boolean; onMatch?: (connection: FixtureConnection, value: Match, playerId: string) => void; profile?: (uid: string) => Promise<Profile | null>}} [options] */
+function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
   /** @type {FixtureConnection} */
   let connection;
   /** @type {((user: SessionUser | null) => void) | undefined} */
@@ -119,7 +117,8 @@ function harness({
   const reads = [];
   /** @type {Map<string, number>} */
   const counters = new Map();
-  const journal = { pending: ["optimistic-move"], confirmationVersion: 3 };
+  /** @type {import("../src/connection/connectionModels.ts").OwnMatchUpdate[]} */
+  const ownUpdates = [];
   const noop = () => {};
   class Channel {
     /** @param {ChannelDependencies} dependencies */
@@ -147,16 +146,15 @@ function harness({
   }
   const dependencies = {
     getLatestApprovedRematchIndex,
+    matchTimersEqual,
     moveDeliveryStorageKey,
     MatchSyncChannel: Channel,
     GameSocket,
     isHistoricalMatchPair,
     normalizeHistoricalMatchRecord,
-    didReceiveMatchUpdates: (
-      /** @type {Map<string, Match>} */ matches,
-      /** @type {string} */ matchId,
-      /** @type {() => boolean} */ isActive,
-    ) => {
+    /** @type {typeof import("../src/game/gameController.ts").didReceiveMatchUpdates} */
+    didReceiveMatchUpdates: (matches, matchId, isActive, ownUpdate) => {
+      if (ownUpdate) ownUpdates.push(ownUpdate);
       for (const [playerId, value] of matches) {
         if (!isActive()) return;
         deliveries.push({
@@ -178,7 +176,7 @@ function harness({
       return Promise.resolve({ ok: true, snapshot: snapshot() });
     },
     createMatchSyncSocketProtocols: (/** @type {string} */ token) => [
-      "mons-match-sync-v1",
+      "mons-match-sync-v2",
       `bearer.${token}`,
     ],
     incrementLifecycleCounter: (/** @type {string} */ name) =>
@@ -199,11 +197,29 @@ function harness({
     inviteId: "invite",
     matchId: "invite",
     loginUid: "login",
-    actorUid: participant ? "host" : null,
-    role: participant ? "host" : "watch",
-    canWrite: participant,
+    actorUid: role === "watch" ? null : role,
+    role,
+    canWrite: role !== "watch",
     createdAtMs: 0,
   };
+  const scope = {
+    inviteId: context.inviteId,
+    matchId: context.matchId,
+    loginUid: context.loginUid,
+    playerId: context.actorUid ?? "host",
+  };
+  const initial = match(role === "guest" ? "black" : "white");
+  const journal = new MoveDelivery(scope, initial, {
+    storage: { getItem: () => null, setItem: noop, removeItem: noop },
+    isAuthorized: () => true,
+    isOnline: () => false,
+    submit: async () => assert.fail("unexpected submission"),
+    read: async () => assert.fail("unexpected read"),
+    onError: (error) => assert.fail(error),
+    onRemoteAdvance: () => assert.fail("unexpected reconnect"),
+  });
+  journal.enqueue("optimistic", "optimistic");
+  const journalKey = moveDeliveryStorageKey(scope);
   connection = Object.assign(
     new Constructor(),
     /** @satisfies {Partial<FixtureConnection>} */ ({
@@ -230,16 +246,11 @@ function harness({
         hostRematches: { state: "open", indices: [1] },
         guestRematches: { state: "open", indices: [1] },
       },
-      myMatch: participant
-        ? match("white", {
-            fen: "optimistic",
-            flatMovesString: "optimistic-move",
-          })
-        : null,
+      myMatch: context.canWrite ? { ...initial, ...journal.latest } : null,
       observedMatchSnapshots: new Map(),
       pendingMatchCompletions: new Map(),
       matchSyncSubscription: null,
-      moveDeliveries: new Map([["journal", journal]]),
+      moveDeliveries: new Map([[journalKey, journal]]),
       matchPresentations: new Map(),
       setSameProfilePlayerUid: noop,
       getSameProfilePlayerUid() {
@@ -306,6 +317,8 @@ function harness({
     profiles,
     reads,
     journal,
+    journalKey,
+    ownUpdates,
     observerCount: () => counters.get("connectionObservers") ?? 0,
     /**
      * @param {string} uid
@@ -357,7 +370,7 @@ test("spectators share one channel and cache both actor records before the first
   );
   assert.deepEqual(
     await required(required(channel).dependencies.getProtocols)(false),
-    ["mons-match-sync-v1", "bearer.header.payload.signature"],
+    ["mons-match-sync-v2", "bearer.header.payload.signature"],
   );
 });
 
@@ -384,7 +397,7 @@ test("bootstrap hydrates both spectator actors immediately using one seeded subs
 });
 
 test("bootstrap hydrates an opponent with reconciled own moves before any network callback", () => {
-  const h = harness({ participant: true });
+  const h = harness({ role: "host" });
   const own = h.connection.myMatch;
   h.connection.observeMatch("guest", "invite", h.context, snapshot());
   assert.equal(h.deliveries.length, 1);
@@ -417,7 +430,7 @@ test("a superseded bootstrap stops actor delivery and profile work even before t
 });
 
 test("participant pair delivery only observes the opponent and preserves optimistic actor state and journal", () => {
-  const h = harness({ participant: true });
+  const h = harness({ role: "host" });
   const optimistic = h.connection.myMatch;
   h.connection.observeMatch("host", "invite");
   assert.equal(h.channels.length, 0);
@@ -435,8 +448,90 @@ test("participant pair delivery only observes the opponent and preserves optimis
     required(required(h.deliveries[0]).cached).hostMatch,
     optimistic,
   );
-  assert.equal(h.connection.moveDeliveries.get("journal"), h.journal);
-  assert.deepEqual(h.journal.pending, ["optimistic-move"]);
+  assert.equal(h.connection.moveDeliveries.get(h.journalKey), h.journal);
+  assert.equal(h.journal.hasPendingMoves, true);
+});
+
+for (const role of /** @type {const} */ (["host", "guest"])) {
+  test(`a live extension of the ${role}'s own moves recovers both sides in place once`, () => {
+    const h = harness({ role });
+    const opponent = role === "host" ? "guest" : "host";
+    const side = role === "host" ? "hostMatch" : "guestMatch";
+    h.connection.observeMatch(opponent, "invite");
+    const channel = required(h.channels[0]);
+    const own = required(h.connection.myMatch);
+    const advanced = {
+      ...own,
+      flatMovesString: "optimistic-z",
+      fen: "initial",
+    };
+    const update = snapshot({ [side]: advanced, revision: 2 });
+    channel.emit(snapshot({ [side]: { ...own } }));
+    assert.equal(h.journal.hasPendingMoves, true);
+    assert.deepEqual(h.ownUpdates, []);
+    channel.emit(update);
+    channel.emit(update);
+    assert.deepEqual(h.ownUpdates, [{ match: advanced, movesAdvanced: true }]);
+    assert.equal(h.journal.hasPendingMoves, false);
+    assert.deepEqual(h.journal.latest, {
+      fen: advanced.fen,
+      flatMovesString: advanced.flatMovesString,
+    });
+    assert.deepEqual(h.connection.myMatch, advanced);
+    assert.notEqual(h.connection.myMatch, advanced);
+    assert.deepEqual(required(h.deliveries[1]).cached?.[side], advanced);
+    assert.ok(h.deliveries.every(({ playerId }) => playerId === opponent));
+    assert.equal(
+      h.connection.observedMatchSnapshots.has(`invite_${role}`),
+      false,
+    );
+    assert.equal(channel.refreshes, 0);
+    assert.equal(channel.stops, 0);
+    assert.deepEqual(h.reads, []);
+  });
+}
+
+test("actor recovery preserves a local surrender without changing the remote record", () => {
+  const h = harness({ role: "host" });
+  required(h.connection.myMatch).status = "surrendered";
+  h.connection.observeMatch("guest", "invite");
+  const actor = match("white", { flatMovesString: "optimistic-next" });
+  required(h.channels[0]).emit(snapshot({ hostMatch: actor }));
+  assert.equal(required(h.ownUpdates[0]).match.status, "surrendered");
+  assert.equal(actor.status, "active");
+});
+
+test("timer and surrender updates preserve pending moves and do not replay their echoes", () => {
+  for (const role of /** @type {const} */ (["host", "guest"])) {
+    const h = harness({ role });
+    const side = role === "host" ? "hostMatch" : "guestMatch";
+    h.connection.observeMatch(role === "host" ? "guest" : "host", "invite");
+    const channel = required(h.channels[0]);
+    const local = required(h.connection.myMatch);
+    const running = /** @type {const} */ ({
+      state: "running",
+      turnNumber: 2,
+      deadlineAtMs: 1000,
+    });
+    const timer = { ...local, timer: running };
+    channel.emit(snapshot({ [side]: timer, revision: 2 }));
+    channel.emit(snapshot({ [side]: structuredClone(timer), revision: 3 }));
+    const terminal =
+      role === "host"
+        ? { timer: { state: "finished" } }
+        : { status: "surrendered" };
+    const final = { ...timer, ...terminal };
+    channel.emit(snapshot({ [side]: final, revision: 4 }));
+    channel.emit(snapshot({ [side]: structuredClone(final), revision: 5 }));
+    assert.deepEqual(h.ownUpdates, [
+      { match: timer, movesAdvanced: false },
+      { match: final, movesAdvanced: false },
+    ]);
+    assert.deepEqual(h.connection.myMatch, final);
+    assert.equal(h.journal.hasPendingMoves, true);
+    assert.equal(h.journal.confirmationVersion, 0);
+    assert.equal(h.journal.latest.flatMovesString, local.flatMovesString);
+  }
 });
 
 test("null actors remain absent and later records hydrate without inventing moves or resetting a journal", () => {
@@ -459,7 +554,7 @@ test("null actors remain absent and later records hydrate without inventing move
   );
   assert.equal(h.connection.observedMatchSnapshots.size, 0);
   assert.equal(h.deliveries.length, 3);
-  assert.deepEqual(h.journal.pending, ["optimistic-move"]);
+  assert.equal(h.journal.hasPendingMoves, true);
 });
 
 test("a late guest joins the existing spectator channel and requests current HTTP hydration", () => {
@@ -480,7 +575,7 @@ test("a late guest joins the existing spectator channel and requests current HTT
 });
 
 test("a waiting host buffers the paired snapshot until the guest metadata agrees", async () => {
-  const h = harness({ participant: true, paired: false });
+  const h = harness({ role: "host", paired: false });
   h.connection.ensureMatchSyncSubscription(
     h.context,
     [],
@@ -508,7 +603,7 @@ test("a waiting host buffers the paired snapshot until the guest metadata agrees
 });
 
 test("a waiting host retains its socket and recovery read when metadata arrives first", () => {
-  const h = harness({ participant: true, paired: false });
+  const h = harness({ role: "host", paired: false });
   h.connection.ensureMatchSyncSubscription(
     h.context,
     [],
@@ -585,7 +680,7 @@ test("authentication replacement stops the channel and prevents late profile or 
   await flush();
   assert.equal(h.profiles.length, 0);
   assert.equal(h.deliveries.length, 0);
-  assert.equal(h.connection.moveDeliveries.get("journal"), h.journal);
+  assert.equal(h.connection.moveDeliveries.get(h.journalKey), h.journal);
   unsubscribe();
 });
 

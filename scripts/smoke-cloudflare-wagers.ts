@@ -162,15 +162,19 @@ async function readMatchSnapshot(
   dependencies: Dependencies,
 ): Promise<GameSessionMatch> {
   const query = new URLSearchParams({ playerId, matchId });
+  const url = `${API_ROOT}/matches/snapshot?${query}`;
   const payload = await requestJson(
     dependencies,
     "Canonical match snapshot",
-    `${API_ROOT}/matches/snapshot?${query}`,
+    url,
     {
-      headers: applicationDataHeaders({
-        Accept: "application/json",
-        Origin: ORIGIN,
-      }),
+      headers: applicationDataHeaders(
+        {
+          Accept: "application/json",
+          Origin: ORIGIN,
+        },
+        new URL(url),
+      ),
     },
   );
   if (
@@ -496,21 +500,25 @@ async function api(
   allowMissing = false,
 ): Promise<unknown> {
   const token = await accessToken(authentication, dependencies);
+  const url = `${API_ROOT}${path}`;
   return requestJson(
     dependencies,
     `API ${path}`,
-    `${API_ROOT}${path}`,
+    url,
     {
       method: body === undefined ? "GET" : "POST",
-      headers: applicationDataHeaders({
-        Origin: ORIGIN,
-        Accept: "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-        ...(path.startsWith("/wagers/")
-          ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
-          : {}),
-      }),
+      headers: applicationDataHeaders(
+        {
+          Origin: ORIGIN,
+          Accept: "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(path.startsWith("/wagers/")
+            ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
+            : {}),
+        },
+        new URL(url),
+      ),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     },
     path.includes("/wagers") ? INVITE_WAGERS_MAX_MESSAGE_BYTES : MAX_HTTP_BYTES,

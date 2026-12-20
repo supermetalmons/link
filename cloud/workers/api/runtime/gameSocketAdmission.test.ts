@@ -50,6 +50,7 @@ afterEach(async () => {
 
 const spectator = {
   "X-Mons-Game-Actor": null,
+  "X-Mons-Game-Login": null,
   "X-Mons-Game-Role": "spectator",
   "X-Mons-Game-Authenticated": "0",
   "X-Mons-Session-Id": null,
@@ -201,7 +202,9 @@ describe("shared game admission", () => {
         const frames = await readInitialFrames(response);
         const match = frames.find((frame) => frame.channel === "matches");
         const reaction = frames.find((frame) => frame.channel === "reaction");
-        expect(match?.message.snapshot.guestMatch).toEqual(
+        if (match?.message.type !== "snapshot")
+          throw new Error("missing match snapshot");
+        expect(match.message.snapshot.guestMatch).toEqual(
           accepted ? expect.objectContaining({ emojiId: 2 }) : null,
         );
         if (reaction?.message.type !== "snapshot")
@@ -229,7 +232,9 @@ describe("shared game admission", () => {
     const matches = () =>
       first.frames
         .filter((frame) => frame.channel === "matches")
-        .map((frame) => frame.message.snapshot);
+        .flatMap(({ message }) =>
+          message.type === "snapshot" ? [message.snapshot] : [],
+        );
     const [baseline] = matches();
     expect(baseline?.guestMatch).toBeNull();
     const reaction = first.frames.find((frame) => frame.channel === "reaction");
@@ -277,7 +282,7 @@ describe("shared game admission", () => {
       );
     };
     await flush();
-    expect(first.frames).toHaveLength(4);
+    expect(matches()).toHaveLength(1);
     await commit(
       guest,
       db.prepare(
@@ -314,6 +319,8 @@ describe("shared game admission", () => {
       [{ "X-Mons-Game-Match": matchId + "1" }, 404],
       [{ "X-Mons-Game-IP": "x".repeat(65) }, 400],
       [{ "X-Mons-Game-Actor": "guest-login" }, 400],
+      [{ "X-Mons-Game-Login": null }, 400],
+      [{ "X-Mons-Game-Login": "%" }, 400],
       [{ "X-Mons-Game-Role": "spectator" }, 400],
       [{ "X-Mons-Game-Authenticated": "0" }, 400],
       [{ "X-Mons-Session-Id": null }, 401],
@@ -782,7 +789,7 @@ describe("shared game admission", () => {
     expect(await expired).toBe(4001);
     watching.socket.send(REACTION_HEARTBEAT_REQUEST);
     await vi.waitFor(() =>
-      expect(watching.raw.at(-1)).toBe(REACTION_HEARTBEAT_RESPONSE),
+      expect(watching.raw).toContain(REACTION_HEARTBEAT_RESPONSE),
     );
   });
 

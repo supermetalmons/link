@@ -19,6 +19,8 @@ import { Game } from "mons-rules";
 import {
   MATCH_MOVE_PATH,
   MAX_MATCH_MOVE_REQUEST_BYTES,
+  compactMove,
+  type MoveInput,
   type SubmitMoveRequest,
 } from "@mons/shared/game-sessions";
 import { AuthApiFailure } from "../src/authErrors.ts";
@@ -2938,7 +2940,7 @@ function moveFixture({
     fen: "next-fen",
     gameVariant: "Classic",
   };
-  const calls: SubmitMoveRequest[] = [];
+  const calls: MoveInput[] = [];
   const dependencies: Parameters<typeof handleGameplayRoute>[3] = {
     repository: matchRouteRepository(inviteValue, ownerByUid),
     move: {
@@ -3106,6 +3108,34 @@ test("moves accept long bounded histories and reject oversized or malformed requ
     assert.equal((await h.call(env, input)).status, 400);
   }
   assert.deepEqual(h.calls, [h.body]);
+});
+
+test("moves reject blank positions before rate limiting or dispatch", async (t) => {
+  const h = moveFixture();
+  const limit = t.mock.fn(async () => ({ success: true }));
+  const command = await compactMove(h.body, "fen");
+  const blank = " \t\n";
+  for (const input of [
+    { ...h.body, fen: blank },
+    {
+      ...h.body,
+      flatMovesString: "moves-first-next",
+      previousStates: [
+        { moveCount: 1, fen: "fen" },
+        { moveCount: 2, fen: blank },
+      ],
+    },
+    { ...command, actions: [["next", blank]] },
+    { ...command, actions: [["first", blank], ...command.actions] },
+  ]) {
+    const response = await h.call(
+      { ...env, MOVE_RATE_LIMITER: { limit } },
+      input,
+    );
+    assert.equal(response.status, 400);
+  }
+  assert.equal(limit.mock.callCount(), 0);
+  assert.deepEqual(h.calls, []);
 });
 
 test("moves preserve canonical conflicts and sanitize unexpected failures", async () => {
@@ -3318,4 +3348,21 @@ test("match mutation routes observe request cancellation before canonical dispat
     });
     assert.deepEqual(calls, [], path);
   }
+});
+
+test("strict move cutover requests a reload without writing and admits compact fallback", async () => {
+  const h = moveFixture();
+  const strict: Env = { ...env, MOVE_PROTOCOL: "v2" };
+  const legacy = await h.call(strict);
+  assert.equal(legacy.status, 426);
+  assert.equal(legacy.headers.get("X-Mons-Data-Status"), "update-required");
+  assert.equal(
+    legacy.headers.get("Access-Control-Expose-Headers"),
+    "X-Mons-Data-Status",
+  );
+  assert.deepEqual(h.calls, []);
+  const command = await compactMove(h.body, "fen");
+  const response = await h.call(strict, command);
+  assert.equal(response.status, 200);
+  assert.deepEqual(h.calls, [command]);
 });

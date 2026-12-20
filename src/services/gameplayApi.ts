@@ -1,3 +1,5 @@
+import type { GameSocket } from "../connection/gameSocket";
+import type { MoveDeliveryRequest } from "../connection/moveDelivery";
 import { fetchApplicationData } from "./applicationTransport.ts";
 import type {
   ApiQuery,
@@ -26,6 +28,7 @@ import {
   isResolveInviteRoleResponse,
   isSurrenderMatchRequest,
   isSurrenderMatchResponse,
+  compactMove,
   isSubmitMoveRequest,
   isSubmitMoveResponse,
   isMoveHistoryPrefix,
@@ -43,7 +46,6 @@ import {
   type ResolveInviteRoleResponse,
   type SurrenderMatchRequest,
   type SurrenderMatchResponse,
-  type SubmitMoveRequest,
   type SubmitMoveResponse,
 } from "@mons/shared/game-sessions";
 import {
@@ -124,7 +126,11 @@ import {
   type SyncEventStateResponse,
 } from "@mons/shared/events";
 import { AuthApiError, type AuthTokenProvider } from "./authApi";
-import { authenticatedJsonRequest, type ApiErrorPolicy } from "./apiTransport";
+import {
+  authenticatedJsonRequest,
+  type ApiErrorPolicy,
+  type JsonDelivery,
+} from "./apiTransport";
 import {
   GAMEPLAY_API_ROOT,
   GAMEPLAY_API_TIMEOUT_MS,
@@ -180,44 +186,58 @@ const gameplayErrorPolicy: ApiErrorPolicy = {
 
 type GameplayMutationPath =
   GameplayPath | EventParticipationPath | EventControlPath;
-async function gameplayMutation<const Path extends GameplayMutationPath>(
+type GameplayMutationOptions = {
+  signal?: AbortSignal;
+  maxResponseBytes?: number;
+  decodeResponse?: (value: unknown) => unknown;
+};
+
+type GameplayBody<Path extends GameplayMutationPath> = ApiPathRequest<
+  "POST",
+  Path
+>;
+type GameplayResult<Path extends GameplayMutationPath> = ApiPathResponse<
+  "POST",
+  Path
+>;
+type PreparedMutation<Path extends GameplayMutationPath> = {
+  body: GameplayBody<Path>;
+} & Pick<JsonDelivery<GameplayResult<Path>>, "tryLive">;
+
+function gameplayMutation<const Path extends GameplayMutationPath>(
   path: Path | `${Path}?${string}`,
-  body: ApiPathRequest<"POST", NoInfer<Path>>,
+  input:
+    | GameplayBody<NoInfer<Path>>
+    | (() => Promise<PreparedMutation<NoInfer<Path>>>),
   tokenProvider: AuthTokenProvider,
-  validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
-  timeoutMs?: number,
-  options?: {
-    signal?: AbortSignal;
-    maxResponseBytes?: number;
-    decodeResponse?: (value: unknown) => unknown;
-  },
-): Promise<ApiPathResponse<"POST", Path>>;
-async function gameplayMutation<T>(
-  path: string,
-  body: unknown,
-  tokenProvider: AuthTokenProvider,
-  validate: (value: unknown) => value is T,
+  validate: (value: unknown) => value is GameplayResult<NoInfer<Path>>,
   timeoutMs = GAMEPLAY_API_TIMEOUT_MS,
-  options: {
-    signal?: AbortSignal;
-    maxResponseBytes?: number;
-    decodeResponse?: (value: unknown) => unknown;
-  } = {},
-): Promise<T> {
+  options: GameplayMutationOptions = {},
+): Promise<GameplayResult<Path>> {
+  const post = (body: GameplayBody<Path>) => ({
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(WAGER_WRITE_PATHS.has(path)
+        ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
+        : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const delivery =
+    typeof input === "function"
+      ? {
+          prepare: async () => {
+            const { body, ...live } = await input();
+            return { ...live, createRequestInit: () => post(body) };
+          },
+        }
+      : { createRequestInit: () => post(input) };
   return authenticatedJsonRequest({
     url: `${GAMEPLAY_API_ROOT}${path}`,
     // Chromium can reuse the move preflight while the API keeps responses no-store.
     cache: path === MATCH_MOVE_PATH ? "default" : "no-store",
-    createRequestInit: () => ({
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(WAGER_WRITE_PATHS.has(path)
-          ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
-          : {}),
-      },
-      body: JSON.stringify(body),
-    }),
+    ...delivery,
     tokenProvider,
     validate,
     timeoutMs,
@@ -566,42 +586,58 @@ export function ensureMatchViaApi(
   );
 }
 
-export function submitMoveViaApi(
-  request: SubmitMoveRequest,
+export async function submitMoveViaApi(
+  request: MoveDeliveryRequest,
   tokenProvider: AuthTokenProvider,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    socket?: Pick<GameSocket, "submitMove"> | null;
+  } = {},
 ): Promise<SubmitMoveResponse> {
   const timeoutMs = options.timeoutMs ?? GAMEPLAY_API_TIMEOUT_MS;
   if (
     !isSubmitMoveRequest(request) ||
+    !request.previousStates?.[0] ||
     !Number.isFinite(timeoutMs) ||
     timeoutMs <= 0
   ) {
-    return Promise.reject(
-      new GameplayApiError("invalid-argument", "invalid-move-request"),
-    );
+    throw new GameplayApiError("invalid-argument", "invalid-move-request");
   }
-  const body: SubmitMoveRequest = {
-    ...request,
-    ...(request.previousStates
-      ? {
-          previousStates: request.previousStates.map((state) => ({ ...state })),
-        }
-      : {}),
-  };
+  const body = { ...request };
+  const validate = (value: unknown): value is SubmitMoveResponse =>
+    isSubmitMoveResponse(value) &&
+    value.inviteId === body.inviteId &&
+    value.matchId === body.matchId &&
+    value.actorUid === body.playerId &&
+    (value.outcome !== "superseded" ||
+      (value.flatMovesString !== body.flatMovesString &&
+        isMoveHistoryPrefix(body.flatMovesString, value.flatMovesString)));
+
+  const { fen: baseFen } = request.previousStates[0];
+  const { socket } = options;
   return gameplayMutation(
     MATCH_MOVE_PATH,
-    body,
+    async () => {
+      const command = await compactMove(body, baseFen);
+      if (!socket) return { body: command };
+      return {
+        body: command,
+        tryLive: async (signal, remainingMs) => {
+          const reply = await socket.submitMove(command, signal, remainingMs);
+          if (reply?.ok) return reply;
+          if (
+            !reply ||
+            reply.error === "unauthenticated" ||
+            reply.error === "unavailable"
+          )
+            return null;
+          throw new GameplayApiError(reply.error, reply.message);
+        },
+      };
+    },
     tokenProvider,
-    (value): value is SubmitMoveResponse =>
-      isSubmitMoveResponse(value) &&
-      value.inviteId === body.inviteId &&
-      value.matchId === body.matchId &&
-      value.actorUid === body.playerId &&
-      (value.outcome !== "superseded" ||
-        (body.previousStates !== undefined &&
-          value.flatMovesString !== body.flatMovesString &&
-          isMoveHistoryPrefix(body.flatMovesString, value.flatMovesString))),
+    validate,
     timeoutMs,
     options,
   );

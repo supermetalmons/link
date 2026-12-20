@@ -190,7 +190,7 @@ For changes to gameplay or shared state adapters, run the isolated lifecycle smo
 npm run smoke:invite-lifecycle -- --base-url https://api.mons.link --output /secure/unique-gameplay-report.json
 ```
 
-It creates temporary anonymous participants and a manual invite, checks two-player and spectator snapshots, cumulative moves, takebacks, exact replay, timer deadlines, surrender, rematches, and reconnects. It ends the series, closes sockets, and revokes sessions. All reads and writes use the Cloudflare API. The real browser check also verifies reload persistence and live two-player/spectator delivery.
+It creates temporary anonymous participants and a manual invite. It checks participant and spectator snapshots, applies move deltas, verifies heartbeat revisions, and compares each board with the HTTP snapshot. It exercises compact HTTP fallback with cumulative moves, takebacks, exact replay, timer deadlines, surrender, rematches and reconnects. It ends the series, closes sockets and revokes sessions.
 
 Use explicit existing paired invite IDs for read-only delivery checks:
 
@@ -201,11 +201,56 @@ npm run smoke:invite-metadata -- --base-url https://api.mons.link --invite-id <e
 
 Reaction checks require the match ID for v2 appearance delivery and publish no reaction. Metadata and reaction checks verify HTTP or socket snapshots, heartbeat, and reconnect behavior while preserving canonical data.
 
-For shared game socket changes, promote the API first and add `--live` to the reaction check above. This also checks all four initial snapshots and one heartbeat on a single public `mons-game-v1` connection. For a rematch, the requested index must appear in at least one player's rematch list. The initial appearance snapshot must include each player who has a match record or registered that rematch. After frontend promotion, verify that a paired game opens one `/live` socket and receives live moves. Individual endpoints remain available for fallback and older clients.
+For shared game socket changes, promote the API first and add `--live` to the reaction check above. This checks all four initial snapshots, the heartbeat and the current match revision on a single public `mons-game-v2` connection. For a rematch, the requested index must appear in at least one player's rematch list. The initial appearance snapshot must include each player who has a match record or registered that rematch. Individual endpoints support fallback. Gameplay HTTP requests use `applicationDataHeaders(headers, url)` to negotiate v2.
 
 If clients fall back to individual sockets, check `game_socket_admission_failed` in the API logs. Its `stage` identifies where the room failed. A `wagers-unavailable` reason at `invite-read` or `finalize` means the room could not read, prepare or store the wager snapshot and returned 503. Invalid data still returns 409. Normal access denials, capacity limits and pending game transitions do not emit this event.
 
 `smoke:wagers` supports read-only snapshots and a separate isolated mutation lifecycle using dedicated profiles and their own mined dust. Keep its protected fixture across retries and use only the fixture-owned games and balances. Match validation and surrender preparation read `/matches/snapshot`.
+
+### Browser delivery benchmark
+
+After the API supports the candidate protocol, run the prepared frontend against the live API before frontend promotion. Repeat with `--production` after promotion. Both modes create an unlisted manual invite and three temporary anonymous sessions, then clean up the series and sessions. Anyone with the link can watch once both players join. The candidate uses the frontend dry-run receipt and serves the matching local assets only inside Playwright on the production origin.
+
+```sh
+node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/benchmark-multiplayer.ts --candidate
+node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/benchmark-multiplayer.ts --production
+```
+
+Each run plays 105 legal actions in three isolated Chromium contexts on one machine. The players alternate turns with drainer and mana moves. Each action waits for the expected piece on all three boards and for the sender to clear the saved move after a matching acknowledgement. The benchmark checks the command against the saved action and verifies the player, invite and match on both transports. Socket replies must also match the outgoing request ID. HTTP fallback must reuse the original command.
+
+The primary latency is the trusted final click to the opponent's first animation frame with that SVG piece in place, measured using `performance.timeOrigin + performance.now()`. This approximates visibility before display scanout. Compare nearest-rank p50 and p95, command bytes upstream and match update bytes per viewer downstream. JSON byte counts exclude headers, compression, heartbeats and startup snapshots. `jsonBytes.socketReplies` counts all received move replies, including unrelated replies and the acknowledgement withheld from the app by `--drop-ack`.
+
+Measurement starts once each viewer has received and validated all four welcome snapshots on the same game socket. For each action, the sender, opponent and spectator must receive exactly one identical match delta at the next revision. Only then does the benchmark report the common byte count per viewer. A full snapshot, missing or extra update, reconnect or scheduled socket renewal invalidates the latency sample. The benchmark checks each viewer’s cumulative WebSocket and HTTP move counts and upload bytes against the expected sends after every action and at the end of the run. Extra sends between actions or during reload invalidate the sample. Frames withheld before transmission count as zero bytes and zero sends. The benchmark counts every HTTP request for the game's match sync snapshot after the socket welcome, including failed requests and reads between moves. Any such request invalidates the sample except for the single spectator recovery in `--drop-update`. Use `--actions N` for a shorter check.
+
+Each create, join and end operation allows three sends with the same operation ID. Network failures, interrupted body reads, HTTP 5xx responses and the one permitted retry after a 401 all count toward that limit. For HTTP 409, only an `aborted` response with `invite-busy` or `invite-lease-lost` allows another send within the same limit. The benchmark waits 100 ms after a lease conflict on the first send or 200 ms after one on the second. Refresh requests and individual logouts each have their own three-attempt limit for transient failures.
+
+If a create or join response is lost, the benchmark retries that step. Once it confirms the pair, it ends the series and reports the interrupted setup without starting a measurement. A permanent rejection, invalid receipt or identity mismatch stops setup immediately. The API requires an opponent to end a series, so a refused join can leave an unpaired invite.
+
+Anonymous session creation and logout share a limit of 20 requests per IP per minute. A normal run uses six. Cleanup attempts all temporary logouts concurrently, even if setup failed partway through. A logout that receives HTTP 429 waits for the Worker’s `Retry-After` delay (60 seconds) before its next attempt. This counts toward the same three sends per logout. Successful cleanup preserves the original failure.
+
+For recovery checks, run separately with `--drop-send` to lose the first command or `--drop-ack` to lose its acknowledgement after commit. Each should fall back to HTTP once, apply one move and return to WebSocket submission on the next action. Use `--reload` to interrupt a pending command, reload the sender and verify the saved action reaches both other boards exactly once. Use `--drop-update` to discard the spectator’s final delta. The heartbeat for the dropped revision must trigger exactly one successful HTTP snapshot request and restore the board without a retry, a new move or a reconnect.
+
+The v2 rollout used two baseline runs, two candidate runs and a final production check of 105 actions each on the same machine against the live API. Initial variants and network conditions varied. Each v2 run sent all 105 commands over WebSocket. These historical byte counts used the opponent's updates, which matched the spectator's byte counts. The benchmark now checks the sender as well.
+
+| Frontend             | Opponent p50 / p95 (ms) | Upload (bytes) | Match updates per viewer (bytes) |
+| -------------------- | ----------------------: | -------------: | -------------------------------: |
+| v1 production, run 1 |           334.6 / 428.9 |        118,989 |                          161,249 |
+| v1 production, run 2 |           332.5 / 414.9 |        113,055 |                          155,105 |
+| v2 candidate, run 1  |           231.7 / 265.4 |         50,013 |                           44,248 |
+| v2 candidate, run 2  |           264.1 / 299.7 |         49,515 |                           43,855 |
+| v2 production        |           240.4 / 272.3 |         50,013 |                           44,248 |
+
+### Multiplayer protocol upgrades
+
+`MOVE_PROTOCOL` in the API Worker configuration controls the rollout. Production uses `v2`. A new client requests `mons-game-v2` or `mons-match-sync-v2` on the socket and negotiates the game version on HTTP through `applicationDataHeaders(headers, url)`. The move endpoint checks the command version itself.
+
+1. For the v1 to v2 upgrade, promote the compatible `transition` API first. Verify the lifecycle and live socket checks. Compare the candidate frontend to the baseline before changing public frontend traffic.
+2. Prepare a `v2-snapshots` API version for rollback and a `v2` API version for enforcement. Record both version IDs. Promote the verified frontend and confirm the new assets on `mons.link`.
+3. Promote the `v2` API. Verify that a connected v1 spectator and a player with a saved pending move reload, reconnect and converge on a single confirmed board. Run the production benchmark and the gameplay checks.
+
+The room retires old match sockets when it wakes or processes traffic. Incompatible HTTP requests return 426 with `X-Mons-Data-Status: update-required`. Keep the application data epoch and pending journal format unchanged. The same tab can reconcile saved actions after reload. Timers keep running and unsaved actions may be lost.
+
+For delivery problems, promote the matching `v2-snapshots` version. It accepts compact socket and HTTP commands, enforces the same upgrade and sends full snapshots for every change. Verify the exact replay, heartbeat revision and reconnect checks. Keep the v2 frontend while this mode is active.
 
 ## Canonical profile D1 maintenance
 

@@ -24,7 +24,6 @@ export class GameSessionState {
   isReconnect = false;
   didConnect = false;
   didStartLocalGame = false;
-  pendingRematchNavigationToLiveBoard = false;
   selectedProblem: Problem | null = null;
   isInviteBotIntoLocalGameUnavailable = false;
   didMakeFirstLocalPlayerMoveOnLocalBoard = false;
@@ -103,7 +102,6 @@ export class GameSessionState {
   }
 
   resetMatch() {
-    this.pendingRematchNavigationToLiveBoard = false;
     this.didStartLocalGame = false;
     this.isGameOver = false;
     this.isReconnect = false;

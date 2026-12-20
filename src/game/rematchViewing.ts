@@ -70,6 +70,7 @@ const createLocalRematchSeries = () => {
     return {
       inviteId,
       activeMatchId,
+      activeMatchIndex: matchIds.length - 1,
       hasSeries: matchIds.length > 1,
       matches: matchIds.map((matchId, index) => ({
         index,

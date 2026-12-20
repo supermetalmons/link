@@ -586,12 +586,11 @@ describe("canonical match room integration", () => {
       ),
     ).toMatchObject({ outcome: "applied" });
     expect(await next).toMatchObject({
-      type: "snapshot",
-      snapshot: {
-        revision: initial.snapshot.revision + 1,
-        hostMatch: { fen: "moved", flatMovesString: "a" },
-        guestMatch: { color: "black" },
-      },
+      type: "delta",
+      baseRevision: initial.snapshot.revision,
+      revision: initial.snapshot.revision + 1,
+      host: { fen: "moved", from: 0, append: "a" },
+      guest: null,
     });
     await runInDurableObject(room, async (instance, state) => {
       const { matchSync } = instance as unknown as { matchSync: MatchSyncRoom };
@@ -658,7 +657,10 @@ describe("canonical match room integration", () => {
     await installMetadata(room);
     expect(await runDurableObjectAlarm(room)).toBe(true);
     expect(await next).toMatchObject({
-      snapshot: { revision: 2, hostMatch: { fen: "moved" } },
+      type: "delta",
+      baseRevision: 1,
+      revision: 2,
+      host: { fen: "moved", append: "a" },
     });
   });
 

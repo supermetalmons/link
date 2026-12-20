@@ -6,8 +6,11 @@ const {
   MATCH_MOVE_PATH,
   MAX_MATCH_MOVE_REQUEST_BYTES,
   MAX_MATCH_MOVE_PREVIOUS_STATES,
+  compactMove,
   countMoveHistory,
+  isMoveFen,
   isMoveHistoryPrefix,
+  isSocketMoveReply,
   isSubmitMoveRequest,
   isSubmitMoveResponse,
 } = require("@mons/shared/game-sessions");
@@ -92,6 +95,19 @@ test("move contracts require a nonempty appended move chain", () => {
   }
   assert.equal(isSubmitMoveRequest({ ...request, flatMovesString: "" }), false);
   assert.equal(isSubmitMoveRequest({ ...request, fen: "" }), false);
+});
+
+test("move positions must contain non-whitespace and retain their exact bytes", async () => {
+  const blank = " \t\n\u00a0";
+  assert.equal(isMoveFen(blank), false);
+  assert.equal(isMoveFen(" " + "x".repeat(MAX_MATCH_FEN_BYTES)), false);
+  assert.equal(isSubmitMoveRequest({ ...request, fen: blank }), false);
+  await assert.rejects(compactMove(request, blank), /invalid-move-input/);
+
+  const padded = { ...request, fen: " next-fen " };
+  const command = await compactMove(padded, " base ");
+  assert.deepEqual(command.actions, [["move", padded.fen]]);
+  assert.notEqual(command.proof, (await compactMove(padded, "base")).proof);
 });
 
 test("move contracts enforce UTF-8 byte and history-entry limits", () => {
@@ -269,6 +285,7 @@ test("checkpoint states reject extra fields, invalid counts, empty FEN and overs
     { moveCount: NaN, fen: "base" },
     { moveCount: Infinity, fen: "base" },
     { moveCount: 0, fen: "" },
+    { moveCount: 0, fen: " \t" },
     { moveCount: 0, fen: "é".repeat(MAX_MATCH_FEN_BYTES / 2 + 1) },
   ])
     assert.equal(
@@ -346,8 +363,11 @@ test("superseded acknowledgements require only bounded current FEN and history",
     flatMovesString: "move-next",
   };
   assert.equal(isSubmitMoveResponse(superseded), true);
+  const reply = { type: "move-result", id: "m1", result: superseded };
+  assert.equal(isSocketMoveReply(reply), true);
   for (const value of [
     { ...superseded, fen: "" },
+    { ...superseded, fen: "\n " },
     { ...superseded, flatMovesString: "" },
     { ...superseded, fen: "x".repeat(MAX_MATCH_FEN_BYTES + 1) },
     { ...superseded, flatMovesString: "x".repeat(MAX_MATCH_HISTORY_BYTES + 1) },
@@ -360,8 +380,10 @@ test("superseded acknowledgements require only bounded current FEN and history",
     { ...superseded, outcome: "applied" },
     { ...superseded, outcome: "already-applied" },
     { ...superseded, extra: true },
-  ])
+  ]) {
     assert.equal(isSubmitMoveResponse(value), false);
+    assert.equal(isSocketMoveReply({ ...reply, result: value }), false);
+  }
   for (const field of Object.keys(superseded)) {
     /** @type {Record<string, unknown>} */
     const missing = { ...superseded };

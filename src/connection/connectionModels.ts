@@ -30,6 +30,7 @@ import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 export type { Reaction, InviteReaction } from "@mons/shared/reactions";
 
 export type Match = GameSessionMatch;
+export type OwnMatchUpdate = { match: Match; movesAdvanced: boolean };
 
 export interface Invite extends Omit<
   InviteMetadataSnapshot,
@@ -48,6 +49,7 @@ export interface RematchSeriesMatchDescriptor {
 export interface RematchSeriesDescriptor {
   inviteId: string;
   activeMatchId: string | null;
+  activeMatchIndex: number | null;
   hasSeries: boolean;
   matches: RematchSeriesMatchDescriptor[];
 }

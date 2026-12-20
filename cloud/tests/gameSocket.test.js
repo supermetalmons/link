@@ -70,7 +70,7 @@ const channels = {
 };
 
 test("game sockets accept only the versioned message for each channel", () => {
-  assert.equal(GAME_SOCKET_PROTOCOL, "mons-game-v1");
+  assert.equal(GAME_SOCKET_PROTOCOL, "mons-game-v2");
   for (const channel of Object.keys(channels)) {
     for (const [key, { message }] of Object.entries(channels))
       assert.equal(isGameSocketMessage({ channel, message }), channel === key);
@@ -120,6 +120,58 @@ test("game sockets reject unwrapped messages, heartbeats and unsupported fields"
     { ...frame, message: { ...message, viewer: {} } },
   ])
     assert.equal(isGameSocketMessage(value), false);
+});
+
+test("match updates require all four welcomes and the admitted match", () => {
+  const revision = {
+    type: "revision",
+    schemaVersion: 2,
+    inviteId: "invite",
+    matchId: "invite",
+    revision: 2,
+  };
+  const delta = {
+    ...revision,
+    type: "delta",
+    baseRevision: 1,
+    host: { playerId: "host", from: 0, append: "x", fen: "after" },
+    guest: null,
+  };
+  const handshake = new GameSocketHandshake("invite", "invite");
+  const accept = (/** @type {unknown} */ frame) => {
+    assert.ok(isGameSocketMessage(frame));
+    return handshake.accept(frame);
+  };
+  for (const [channel, { message }] of Object.entries(channels))
+    if (channel !== "reaction") assert.ok(accept({ channel, message }));
+  for (const message of [revision, delta])
+    assert.equal(accept({ channel: "matches", message }), false);
+  const player = {
+    actorUid: "host",
+    matchId: "invite",
+    revision: 0,
+    emojiId: 1,
+    aura: "none",
+  };
+  assert.ok(
+    accept({
+      channel: "reaction",
+      message: {
+        ...channels.reaction.message,
+        presentation: { matchId: "invite", players: { host: player } },
+      },
+    }),
+  );
+  for (const message of [revision, delta]) {
+    assert.ok(accept({ channel: "matches", message }));
+    assert.equal(
+      accept({
+        channel: "matches",
+        message: { ...message, matchId: "invite1" },
+      }),
+      false,
+    );
+  }
 });
 
 test("initial appearance coverage is independent of the four frames' arrival order", () => {

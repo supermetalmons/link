@@ -8,11 +8,11 @@ export type PendingRematchEnd = RematchEndScope & {
   matchId: string;
   actorUid: string;
   operationId: string;
+  cancelPending?: boolean;
 };
 
 type StoredRematchEnd = { version: 1; record: PendingRematchEnd };
 type RematchEndFields = { [Key in keyof PendingRematchEnd]?: unknown };
-type StoredRematchEndFields = { version?: unknown; record?: unknown };
 
 type Timer = ReturnType<typeof setTimeout> | number;
 type Dependencies = {
@@ -21,7 +21,7 @@ type Dependencies = {
   isOnline: () => boolean;
   submit: (record: PendingRematchEnd) => Promise<void>;
   onError: (error: Error) => void;
-  onConfirmed: (record: PendingRematchEnd) => void;
+  onSettled: (record: PendingRematchEnd) => void;
   setTimer?: (callback: () => void, delayMs: number) => Timer;
   clearTimer?: (timer: Timer) => void;
 };
@@ -29,6 +29,15 @@ type Dependencies = {
 export const REMATCH_END_STORAGE_PREFIX = applicationStorageKey(
   "pending-rematch-ends:",
 );
+
+export function isUnconditionalRematchEnd(
+  record: PendingRematchEnd | null,
+): boolean {
+  return (
+    record !== null &&
+    (record.cancelPending === false || record.matchId === record.inviteId)
+  );
+}
 
 export function rematchEndDeliveryStorageKey(scope: RematchEndScope): string {
   return `${REMATCH_END_STORAGE_PREFIX}${JSON.stringify([
@@ -52,23 +61,21 @@ function hasRematchEndIdentifiers(
 }
 
 function isPendingRematchEnd(value: unknown): value is PendingRematchEnd {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    Object.keys(value).length !== 5
-  )
-    return false;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as RematchEndFields;
+  const hasIntent = Object.hasOwn(record, "cancelPending");
   return (
+    Object.keys(record).length === (hasIntent ? 6 : 5) &&
+    (!hasIntent || typeof record.cancelPending === "boolean") &&
     hasRematchEndIdentifiers(record) &&
     parseInviteMatchIndex(record.inviteId, record.matchId) !== null &&
+    (!record.cancelPending || record.matchId !== record.inviteId) &&
     typeof record.operationId === "string" &&
     GAME_SESSION_OPERATION_ID_PATTERN.test(record.operationId)
   );
 }
 
-function storedRematchEndOperationId(text: string): string | null {
+function parseStoredRematchEnd(text: string): PendingRematchEnd | null {
   const parsed: unknown = JSON.parse(text);
   return parsed &&
     typeof parsed === "object" &&
@@ -78,8 +85,12 @@ function storedRematchEndOperationId(text: string): string | null {
     parsed.version === 1 &&
     "record" in parsed &&
     isPendingRematchEnd(parsed.record)
-    ? parsed.record.operationId
+    ? parsed.record
     : null;
+}
+
+function storedRematchEndOperationId(text: string | null): string | null {
+  return text ? (parseStoredRematchEnd(text)?.operationId ?? null) : null;
 }
 
 export function readPendingRematchEnd(
@@ -89,24 +100,11 @@ export function readPendingRematchEnd(
   const key = rematchEndDeliveryStorageKey(scope);
   const text = persistence?.getItem(key);
   if (!text) return null;
-  const parsed: unknown = JSON.parse(text);
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    Array.isArray(parsed) ||
-    Object.keys(parsed).length !== 2
-  ) {
+  const record = parseStoredRematchEnd(text);
+  if (!record || rematchEndDeliveryStorageKey(record) !== key) {
     throw new Error("invalid-stored-rematch-end");
   }
-  const stored = parsed as StoredRematchEndFields | null | undefined;
-  if (
-    stored?.version !== 1 ||
-    !isPendingRematchEnd(stored.record) ||
-    rematchEndDeliveryStorageKey(stored.record) !== key
-  ) {
-    throw new Error("invalid-stored-rematch-end");
-  }
-  return { ...stored.record };
+  return record;
 }
 
 function codeOf(error: unknown): string {
@@ -190,21 +188,43 @@ export class RematchEndDelivery {
       this.refresh();
       return true;
     }
-    try {
-      if (!this.dependencies.storage) {
-        throw new Error("rematch-end-storage-unavailable");
-      }
-      this.dependencies.storage.setItem(
-        this.key,
-        JSON.stringify({ version: 1, record } satisfies StoredRematchEnd),
-      );
-    } catch (error) {
-      this.report(error);
-    }
+    this.persist(record);
     this.record = { ...record };
     this.failures = 0;
     this.refresh();
     return true;
+  }
+
+  rememberCancellation(operationId: string): void {
+    const record = this.record;
+    if (
+      !record ||
+      record.operationId !== operationId ||
+      record.cancelPending !== undefined
+    )
+      return;
+    record.cancelPending = true;
+    this.persist(record, true);
+  }
+
+  private persist(record: PendingRematchEnd, updating = false): void {
+    try {
+      const { storage } = this.dependencies;
+      if (!storage) throw new Error("rematch-end-storage-unavailable");
+      if (
+        updating &&
+        storedRematchEndOperationId(storage.getItem(this.key)) !==
+          record.operationId
+      )
+        return;
+      storage.setItem(
+        this.key,
+        JSON.stringify({ version: 1, record } satisfies StoredRematchEnd),
+      );
+    } catch (error) {
+      if (updating) this.removeStored(record.operationId);
+      this.report(error);
+    }
   }
 
   refresh(): void {
@@ -223,15 +243,22 @@ export class RematchEndDelivery {
     this.record = null;
     this.clearRetryTimer();
     this.failures = 0;
+    this.removeStored(record.operationId);
+    this.dependencies.onSettled({ ...record });
+  }
+
+  private removeStored(operationId: string): void {
     try {
-      const text = this.dependencies.storage?.getItem(this.key);
-      if (text && storedRematchEndOperationId(text) === record.operationId) {
-        this.dependencies.storage?.removeItem(this.key);
+      const { storage } = this.dependencies;
+      if (
+        storage &&
+        storedRematchEndOperationId(storage.getItem(this.key)) === operationId
+      ) {
+        storage.removeItem(this.key);
       }
     } catch (error) {
       this.report(error);
     }
-    this.dependencies.onConfirmed({ ...record });
   }
 
   private pump(): void {

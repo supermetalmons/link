@@ -1,7 +1,8 @@
 // Generated from src/shared/data-contract.ts. Run npm run generate:runtime.
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.APPLICATION_RELEASE_PATH =
+exports.GAME_PROTOCOL_ACCEPT =
+  exports.APPLICATION_RELEASE_PATH =
   exports.APPLICATION_DATA_SOCKET_PROTOCOL =
   exports.APPLICATION_DATA_STATUS_HEADER =
   exports.APPLICATION_DATA_HEADER =
@@ -10,6 +11,7 @@ exports.APPLICATION_RELEASE_PATH =
 exports.isApplicationReleaseStatus = isApplicationReleaseStatus;
 exports.hasApplicationDataEpoch = hasApplicationDataEpoch;
 exports.hasApplicationSocketEpoch = hasApplicationSocketEpoch;
+exports.usesGameProtocol = usesGameProtocol;
 exports.applicationDataHeaders = applicationDataHeaders;
 exports.APPLICATION_DATA_EPOCH = 1;
 exports.APPLICATION_DATA_HEADER = "X-Mons-Data-Epoch";
@@ -54,11 +56,27 @@ function hasApplicationSocketEpoch(headers) {
         protocol.trim() === exports.APPLICATION_DATA_SOCKET_PROTOCOL,
     );
 }
-function applicationDataHeaders(headers) {
+exports.GAME_PROTOCOL_ACCEPT = "application/json; mons-game=2";
+function usesGameProtocol(url) {
+  const path = url.pathname;
+  return (
+    path.startsWith("/matches/") ||
+    path.startsWith("/rematches/") ||
+    path === "/automatch/start" ||
+    path === "/invites/create" ||
+    path === "/invites/join" ||
+    path === "/invites/role/read" ||
+    /^\/invites\/[^/]+\/(?:bootstrap|matches\/[^/]+\/snapshot)$/.test(path) ||
+    url.searchParams.has("bootstrapInviteId")
+  );
+}
+function applicationDataHeaders(headers, url) {
   const result = new Headers(headers);
   result.set(
     exports.APPLICATION_DATA_HEADER,
     String(exports.APPLICATION_DATA_EPOCH),
   );
+  if (url && usesGameProtocol(url))
+    result.set("Accept", exports.GAME_PROTOCOL_ACCEPT);
   return result;
 }

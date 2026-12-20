@@ -53,6 +53,15 @@ declare const getNextRematchProposalIndex: (
   inviteData: RematchInviteData,
   role: "guest" | "host",
 ) => number | null;
+export declare function isPendingRematchForActor(
+  invite: RematchInviteData & {
+    hostId: string;
+    guestId: string | null;
+  },
+  actorUid: string,
+  inviteId: string,
+  matchId: string,
+): boolean;
 declare const selectInviteMatch: (
   inviteId: string,
   inviteData: RematchInviteData & {

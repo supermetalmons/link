@@ -1,5 +1,6 @@
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import {
+  GAME_PROTOCOL_ACCEPT,
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_EPOCH,
 } from "@mons/shared/data-contract";
@@ -240,6 +241,7 @@ describe("composed session Worker with canonical D1 and Durable Object state", (
         {
           method: "POST",
           headers: {
+            Accept: GAME_PROTOCOL_ACCEPT,
             [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
             Origin: "https://mons.link",
             ...(endpoint === "anonymous"
@@ -296,6 +298,7 @@ describe("composed session Worker with canonical D1 and Durable Object state", (
         {
           method: "POST",
           headers: {
+            Accept: GAME_PROTOCOL_ACCEPT,
             [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
             Origin: "https://mons.link",
             "Content-Type": "application/json",

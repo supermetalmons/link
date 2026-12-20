@@ -84,7 +84,9 @@ export type ProposeRematchResponse = {
   rematches: RematchSeries;
   match: GameSessionMatch;
 };
-export type EndRematchRequest = GameSessionOperation;
+export type EndRematchRequest = GameSessionOperation & {
+  pendingMatchId?: string;
+};
 export type EndRematchResponse = {
   ok: true;
   inviteId: string;
@@ -172,12 +174,50 @@ declare const isSurrenderMatchResponse: (
 ) => value is SurrenderMatchResponse;
 declare const countMoveHistory: (history: string) => number;
 declare const isMoveHistoryPrefix: (prefix: string, history: string) => boolean;
+declare const isMoveFen: (value: unknown) => value is string;
 declare const isSubmitMoveRequest: (
   value: unknown,
 ) => value is SubmitMoveRequest;
 declare const isSubmitMoveResponse: (
   value: unknown,
 ) => value is SubmitMoveResponse;
+export type MoveCommand = SurrenderMatchRequest & {
+  v: 2;
+  base: number;
+  proof: string;
+  actions: [moveFen: string, fen: string][];
+  gameVariant?: string;
+};
+export type MoveInput = SubmitMoveRequest | MoveCommand;
+export type SocketMoveCommand = {
+  type: "move";
+  id: string;
+  command: MoveCommand;
+};
+export type SocketMoveReply = {
+  type: "move-result";
+  id: string;
+  result:
+    | SubmitMoveResponse
+    | {
+        ok: false;
+        error: string;
+        message: string;
+      };
+};
+export declare const MOVE_SOCKET_MAX_BYTES: number;
+export declare function isMoveCommand(value: unknown): value is MoveCommand;
+export declare function isMoveInput(value: unknown): value is MoveInput;
+export declare function isSocketMoveCommand(
+  value: unknown,
+): value is SocketMoveCommand;
+export declare function isSocketMoveReply(
+  value: unknown,
+): value is SocketMoveReply;
+export declare function compactMove(
+  request: SubmitMoveRequest,
+  baseFen: string,
+): Promise<MoveCommand>;
 declare const isMatchRecord: (value: unknown) => value is GameSessionMatch;
 declare const normalizeHistoricalMatchRecord: (
   value: unknown,
@@ -240,6 +280,7 @@ export {
   isSubmitMoveRequest,
   isSubmitMoveResponse,
   countMoveHistory,
+  isMoveFen,
   isMoveHistoryPrefix,
   isMatchRecord as isGameSessionMatch,
   isHistoricalMatchPair,

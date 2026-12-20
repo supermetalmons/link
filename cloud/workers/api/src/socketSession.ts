@@ -5,12 +5,15 @@ import {
   ApplicationDataUnavailable,
   readApplicationDataControl,
 } from "./applicationDataControl.ts";
+import { matchRevisionPayload } from "./matchSyncSnapshotStore.ts";
 import { readApplicationObjectControl } from "./applicationObjectStorage.ts";
 import type { SessionIdentity } from "./sessionAuth.ts";
 import {
   nextSocketAttachmentExpiry,
   readSocketAttachment,
   socketAttachmentRequiresSession,
+  socketAttachmentV2,
+  isMatchAttachment,
   socketAttachmentSessionCurrent,
   unsupportedReactionAttachment,
   type RoomSocketAttachment,
@@ -86,7 +89,10 @@ export class SocketSessions {
   private checkedExpiry = false;
   private readonly pendingExpiries = new Set<{ atMs: number }>();
 
-  constructor(ctx: DurableObjectState) {
+  readonly requireV2: boolean;
+
+  constructor(ctx: DurableObjectState, requireV2 = false) {
+    this.requireV2 = requireV2;
     this.ctx = ctx;
   }
 
@@ -104,6 +110,14 @@ export class SocketSessions {
     if (socket.readyState !== WebSocket.OPEN) return null;
     const attachment = readSocketAttachment(socket);
     if (include && !include(attachment)) return null;
+    if (
+      this.requireV2 &&
+      isMatchAttachment(attachment) &&
+      !socketAttachmentV2(attachment)
+    ) {
+      closeSocket(socket, 1012, "Game update required");
+      return null;
+    }
     if (unsupportedReactionAttachment(attachment)) {
       closeSocket(socket, 1008, "Unsupported reaction protocol");
       return null;
@@ -161,8 +175,17 @@ export class SocketSessions {
     )
       throw new ApplicationDataUnavailable();
     if (!this.checkedExpiry) this.nextExpiry(socket);
-    if (!this.active(socket)) return false;
+    const attachment = this.activeAttachment(socket);
+    if (!attachment) return false;
     sendMessage(socket, REACTION_HEARTBEAT_RESPONSE);
+    if (socketAttachmentV2(attachment)) {
+      const payload = matchRevisionPayload(this.ctx.storage, attachment);
+      if (payload === null) {
+        closeSocket(socket, 1011, "Match revision unavailable");
+        return false;
+      }
+      sendMessage(socket, payload);
+    }
     return true;
   }
 

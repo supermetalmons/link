@@ -5,7 +5,10 @@ import {
   type InviteMetadataSnapshot,
 } from "@mons/shared/invite-metadata";
 import { INVITE_WAGERS_SOCKET_PROTOCOL } from "@mons/shared/invite-wagers";
-import { MATCH_SYNC_SOCKET_PROTOCOL } from "@mons/shared/match-sync";
+import {
+  MATCH_SYNC_SOCKET_PROTOCOL,
+  MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
+} from "@mons/shared/match-sync";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import {
   authJsonResponse,
@@ -20,7 +23,11 @@ import { createInviteReadRepository } from "./inviteReadRepository.ts";
 import type { InviteAccessRepository } from "./gameplayContracts.ts";
 import type { ProfileOwnershipReader } from "./profileOwnership.ts";
 import type { InviteReactions } from "./inviteReactions.ts";
-import { readInviteSocketToken } from "./inviteSocketAuth.ts";
+import { requireMoveProtocolV2 } from "./moveProtocol.ts";
+import {
+  readInviteSocketToken,
+  selectMatchSocketProtocol,
+} from "./inviteSocketAuth.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import {
   verifySessionRequest,
@@ -173,7 +180,7 @@ export async function handleInviteReadRoute<
     prepare,
   }: InviteReadRouteOptions<Channel, Room, Target>,
 ): Promise<Response> {
-  const { protocol, headerPrefix } = channels[channel];
+  const { headerPrefix } = channels[channel];
   const unavailable =
     channel === "matches"
       ? "match-sync-unavailable"
@@ -190,6 +197,15 @@ export async function handleInviteReadRoute<
     if (request.method !== "GET") {
       throw new AuthApiFailure(405, "method-not-allowed", "method-not-allowed");
     }
+    const protocol =
+      socket && channel === "matches"
+        ? selectMatchSocketProtocol(
+            request,
+            MATCH_SYNC_SOCKET_PROTOCOL,
+            MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
+            requireMoveProtocolV2(env),
+          )
+        : channels[channel].protocol;
     let identityRequest: Request | null = request.headers.has("Authorization")
       ? request
       : null;

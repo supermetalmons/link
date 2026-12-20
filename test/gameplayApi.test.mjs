@@ -51,7 +51,7 @@ const { createPollingAuthTokenProvider } =
 const {
   MAX_GAME_SESSION_RESPONSE_BYTES,
   MAX_GAME_SESSION_STATUS_BYTES,
-  isSubmitMoveRequest,
+  compactMove,
   isCreateInviteRequest,
   isCreateInviteResponse,
   isEndRematchRequest,
@@ -1703,6 +1703,20 @@ test("sends exact structural game-session mutations with stable operation IDs", 
     operationId: required(operationIds[3]),
     inviteId: "abcdefghijk",
   };
+  assert.equal(
+    isEndRematchRequest({ ...endRequest, pendingMatchId: "abcdefghijk1" }),
+    true,
+  );
+  for (const pendingMatchId of [
+    "abcdefghijk",
+    "abcdefghijk0",
+    "abcdefghijk01",
+    "other1",
+    1,
+    null,
+  ]) {
+    assert.equal(isEndRematchRequest({ ...endRequest, pendingMatchId }), false);
+  }
   const ensureRequest = {
     ...createRequest,
     operationId: required(operationIds[4]),
@@ -1814,7 +1828,9 @@ test("sends exact structural game-session mutations with stable operation IDs", 
   assert.equal(isEnsureMatchRequest({ ...ensureRequest, aura: null }), false);
 });
 
+/** @type {Parameters<typeof submitMoveViaApi>[0]} */
 const submitMoveRequest = {
+  previousStates: [{ moveCount: 1, fen: "base-fen" }],
   inviteId: "abcdefghijk",
   matchId: "abcdefghijk1",
   playerId: "original-player",
@@ -1853,7 +1869,7 @@ test("submits authenticated move fields and accepts applied and replay acknowled
     assert.equal(required(init).cache, "default");
     assert.deepEqual(
       JSON.parse(String(required(init).body)),
-      submitMoveRequest,
+      await compactMove(submitMoveRequest, "base-fen"),
     );
     assert.equal(headers.get(WAGER_STORAGE_VERSION_HEADER), null);
   }
@@ -1865,16 +1881,26 @@ test("invalid move requests and deadlines fail before authentication or transpor
     authenticated = true;
     return "token";
   };
+  const { previousStates, ...noCheckpoints } = submitMoveRequest;
   for (const request of [
+    noCheckpoints,
+    { ...submitMoveRequest, previousStates: [] },
+    { ...submitMoveRequest, previousStates: [{ moveCount: 1, fen: "   " }] },
+    {
+      ...submitMoveRequest,
+      previousStates: [...previousStates, { moveCount: 2, fen: "\t" }],
+      flatMovesString: "first-second-third",
+    },
     { ...submitMoveRequest, status: "surrendered" },
     { ...submitMoveRequest, timer: { state: "idle" } },
     { ...submitMoveRequest, playerId: "" },
     { ...submitMoveRequest, fen: "" },
+    { ...submitMoveRequest, fen: " \n" },
     { ...submitMoveRequest, flatMovesString: "first" },
     { ...submitMoveRequest, flatMovesString: "unrelated-second" },
   ]) {
     await assert.rejects(
-      submitMoveViaApi(request, token),
+      Reflect.apply(submitMoveViaApi, undefined, [request, token]),
       (error) =>
         error instanceof GameplayApiError && error.code === "invalid-argument",
     );
@@ -1912,14 +1938,12 @@ test("move authentication refresh retains a snapshot of the original append", as
     submitMoveResponse,
   );
   assert.deepEqual(refreshes, [false, true]);
-  assert.deepEqual(calls, [submitMoveRequest, submitMoveRequest]);
+  const command = await compactMove(submitMoveRequest, "base-fen");
+  assert.deepEqual(calls, [command, command]);
 });
 
 test("move checkpoints are copied before pending authentication can mutate the caller's array", async () => {
-  const request = {
-    ...submitMoveRequest,
-    previousStates: [{ moveCount: 1, fen: "base-fen" }],
-  };
+  const request = structuredClone(submitMoveRequest);
 
   /** @type {PromiseWithResolvers<string>} */
   const { promise: token, resolve: resolveToken } = Promise.withResolvers();
@@ -1929,22 +1953,17 @@ test("move checkpoints are copied before pending authentication can mutate the c
     calls.push(JSON.parse(String(required(init).body)));
     return jsonResponse(submitMoveResponse);
   };
+  const expected = await compactMove(request, "base-fen");
   const submitted = submitMoveViaApi(request, () => token);
-  required(request.previousStates[0]).fen = "changed-checkpoint";
+  request.previousStates[0].fen = "changed-checkpoint";
   request.previousStates.push({ moveCount: 2, fen: "extra" });
   required(resolveToken)("token");
   await submitted;
-  assert.ok(isSubmitMoveRequest(calls[0]));
-  assert.deepEqual(calls[0].previousStates, [
-    { moveCount: 1, fen: "base-fen" },
-  ]);
+  assert.deepEqual(calls[0], expected);
 });
 
-test("superseded acknowledgements require checkpoint opt-in and a strict complete history extension", async () => {
-  const request = {
-    ...submitMoveRequest,
-    previousStates: [{ moveCount: 1, fen: "base-fen" }],
-  };
+test("superseded acknowledgements require a strict complete history extension", async () => {
+  const request = submitMoveRequest;
   const superseded = {
     ...submitMoveResponse,
     outcome: "superseded",
@@ -1955,11 +1974,6 @@ test("superseded acknowledgements require checkpoint opt-in and a strict complet
   assert.deepEqual(
     await submitMoveViaApi(request, async () => "token"),
     superseded,
-  );
-  await assert.rejects(
-    submitMoveViaApi(submitMoveRequest, async () => "token"),
-    (error) =>
-      error instanceof GameplayApiError && error.code === "unavailable",
   );
   for (const history of [
     "first-second",
@@ -2061,6 +2075,64 @@ test("move transport is bound to the original auth user across token, refresh, a
   }
 });
 
+test("move preparation is bounded and cannot dispatch after cancellation or timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gate = Promise.withResolvers();
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  /** @type {typeof digest} */
+  const delayed = async (algorithm, data) => {
+    await gate.promise;
+    return digest(algorithm, data);
+  };
+  const preparation = t.mock.method(crypto.subtle, "digest", delayed);
+  let checks = 0;
+  let sends = 0;
+  const submit = (signal = new AbortController().signal) =>
+    submitMoveViaApi(
+      submitMoveRequest,
+      async () => {
+        checks++;
+        return "cached";
+      },
+      {
+        timeoutMs: 800,
+        signal,
+        socket: {
+          async submitMove() {
+            sends++;
+            return null;
+          },
+        },
+      },
+    );
+  globalThis.fetch = async () => {
+    sends++;
+    return jsonResponse(submitMoveResponse);
+  };
+  const controller = new AbortController();
+  const cancelled = assert.rejects(submit(controller.signal), {
+    code: "aborted",
+    message: "request-aborted",
+  });
+  const expired = assert.rejects(submit(), {
+    code: "unavailable",
+    message: "Gameplay request timed out.",
+  });
+  assert.ok(preparation.mock.callCount() > 0);
+  controller.abort();
+  t.mock.timers.tick(800);
+  const settled = await Promise.race([
+    Promise.all([cancelled, expired]).then(() => true),
+    new Promise((resolve) => setImmediate(() => resolve(false))),
+  ]);
+  gate.resolve(null);
+  await Promise.all(preparation.mock.calls.map(({ result }) => result));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, true);
+  assert.equal(checks, 0);
+  assert.equal(sends, 0);
+});
+
 test("move deadlines cover authentication and a pending response, and abort local transport", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
@@ -2072,10 +2144,19 @@ test("move deadlines cover authentication and a pending response, and abort loca
     return new Promise(() => {});
   };
   for (const provider of [() => new Promise(() => {}), async () => "token"]) {
-    const sent = submitMoveViaApi(submitMoveRequest, provider, {
-      timeoutMs: 800,
-    });
+    const started = Promise.withResolvers();
+    const sent = submitMoveViaApi(
+      submitMoveRequest,
+      () => {
+        started.resolve(null);
+        return provider();
+      },
+      {
+        timeoutMs: 800,
+      },
+    );
     const rejected = assert.rejects(sent, /Gameplay request timed out/);
+    await started.promise;
     await Promise.resolve();
     t.mock.timers.tick(800);
     await rejected;
@@ -3037,7 +3118,12 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
     assert.equal(required(call.init).cache, "no-store");
     assert.ok(required(call.init).signal instanceof AbortSignal);
     const headers = new Headers(required(call.init).headers);
-    assert.equal(headers.get("Accept"), "application/json");
+    assert.equal(
+      headers.get("Accept"),
+      /\/(automatch\/start|matches\/timer)/.test(String(call.input))
+        ? "application/json; mons-game=2"
+        : "application/json",
+    );
     assert.equal(headers.get("Authorization"), "Bearer session-token");
     assert.equal(headers.get("Content-Type"), "application/json");
     assert.equal(
@@ -3747,4 +3833,145 @@ test("applies one deadline to token acquisition and response reading", async (t)
   t.mock.timers.runAll();
   await bodyRejection;
   assert.equal(required(signal.value).aborted, true);
+});
+
+test("ready sockets confirm the captured move without an HTTP request and recheck the login", async () => {
+  const signal = new AbortController().signal;
+  const expected = await compactMove(submitMoveRequest, "base-fen");
+  /** @type {string[]} */
+  const order = [];
+  const user = {
+    uid: "login",
+    async getIdToken() {
+      order.push("check");
+      return "cached";
+    },
+  };
+  let current = user;
+  const provider = createUserBoundAuthTokenProvider(user, () => current);
+  globalThis.fetch = async () => assert.fail("unexpected HTTP request");
+  for (const response of ["applied", "late-success", "late-rejection"]) {
+    current = user;
+    const pending = submitMoveViaApi(submitMoveRequest, provider, {
+      signal,
+      socket: {
+        async submitMove(command, currentSignal) {
+          assert.deepEqual(command, expected);
+          assert.equal(currentSignal.aborted, false);
+          order.push("send");
+          if (response !== "applied") current = { ...user };
+          if (response === "late-rejection")
+            return {
+              ok: false,
+              error: "failed-precondition",
+              message: "match-move-finished",
+            };
+          return { ...submitMoveResponse, ok: true, outcome: "applied" };
+        },
+      },
+    });
+    if (response !== "applied")
+      await assert.rejects(pending, /authentication-changed/);
+    else assert.deepEqual(await pending, submitMoveResponse);
+  }
+  assert.deepEqual(order, ["check", "send", "check", "send", "check", "send"]);
+});
+
+test("HTTP fallback only accepts a terminal move rejection for the session that sent it", async () => {
+  const user = { uid: "login", getIdToken: async () => "cached" };
+  let current = user;
+  const provider = createUserBoundAuthTokenProvider(user, () => current);
+  const rejection = {
+    error: "failed-precondition",
+    message: "match-move-finished",
+  };
+  for (const replace of [false, true]) {
+    globalThis.fetch = async () => {
+      if (replace) current = { ...user };
+      return jsonResponse(rejection, 409);
+    };
+    await assert.rejects(
+      submitMoveViaApi(submitMoveRequest, provider, {
+        socket: { submitMove: async () => null },
+      }),
+      replace
+        ? { code: "unauthenticated", message: "authentication-changed" }
+        : { code: rejection.error, message: rejection.message },
+    );
+  }
+});
+
+test("a cancelled or expired session check cannot later dispatch a socket move or fall back", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let sends = 0;
+  globalThis.fetch = async () => {
+    sends++;
+    return jsonResponse(submitMoveResponse);
+  };
+  for (const cancel of [true, false]) {
+    const started = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<string>} */
+    const auth = Promise.withResolvers();
+    const controller = new AbortController();
+    const pending = submitMoveViaApi(
+      submitMoveRequest,
+      () => {
+        started.resolve(null);
+        return auth.promise;
+      },
+      {
+        signal: controller.signal,
+        timeoutMs: 800,
+        socket: {
+          async submitMove() {
+            sends++;
+            return null;
+          },
+        },
+      },
+    );
+    const rejected = assert.rejects(
+      pending,
+      cancel ? /request-aborted/ : /Gameplay request timed out/,
+    );
+    await started.promise;
+    if (cancel) controller.abort();
+    else t.mock.timers.tick(800);
+    await rejected;
+    auth.resolve("cached");
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(sends, 0);
+});
+
+test("a lost socket reply retries the exact compact command over HTTP, while rejections are final", async () => {
+  const signal = new AbortController().signal;
+  const expected = await compactMove(submitMoveRequest, "base-fen");
+  let calls = 0;
+  const replay = { ...submitMoveResponse, outcome: "already-applied" };
+  globalThis.fetch = async (_url, init) => {
+    calls++;
+    assert.deepEqual(JSON.parse(String(required(init).body)), expected);
+    return jsonResponse(replay);
+  };
+  for (const error of [
+    null,
+    "unavailable",
+    "unauthenticated",
+    "permission-denied",
+  ]) {
+    const pending = submitMoveViaApi(submitMoveRequest, async () => "token", {
+      signal,
+      socket: {
+        async submitMove(command) {
+          assert.deepEqual(command, expected);
+          return error ? { ok: false, error, message: error } : null;
+        },
+      },
+    });
+    if (error === "permission-denied")
+      await assert.rejects(pending, /permission-denied/);
+    else assert.deepEqual(await pending, replay);
+  }
+  assert.equal(calls, 3);
 });

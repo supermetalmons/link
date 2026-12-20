@@ -279,14 +279,27 @@ describe("socket session lifetime", () => {
         ]);
         expect(exec.mock.calls.map(([query]) => query)).toEqual([
           expect.stringMatching(/^SELECT .* FROM application_data_control/),
+          expect.stringMatching(
+            /^SELECT revision FROM match_sync_snapshots_canonical/,
+          ),
           expect.stringMatching(/^SELECT .* FROM application_data_control/),
+          expect.stringMatching(
+            /^SELECT revision FROM match_sync_snapshots_canonical/,
+          ),
         ]);
       } finally {
         exec.mockRestore();
       }
     });
-    expect(await client.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
-    expect(await client.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
+    for (let i = 0; i < 2; i++) {
+      expect(await client.read()).toBe(REACTION_HEARTBEAT_RESPONSE);
+      expect(JSON.parse(await client.read())).toMatchObject({
+        schemaVersion: 2,
+        type: "revision",
+        inviteId,
+        matchId: inviteId,
+      });
+    }
   });
 
   it.each(["global", "local", "epoch", "generation"])(
@@ -527,7 +540,7 @@ describe("socket session lifetime", () => {
               }
             : {
                 channel,
-                schemaVersion: 1,
+                schemaVersion: channel === "matches" ? 2 : 1,
                 inviteId,
                 ...(channel === "matches" ? { matchId: inviteId } : {}),
                 role,

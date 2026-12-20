@@ -2,7 +2,7 @@ import {
   MATCH_MOVE_PATH,
   MAX_MATCH_MOVE_REQUEST_BYTES,
   isSurrenderMatchRequest,
-  isSubmitMoveRequest,
+  isMoveInput,
 } from "@mons/shared/game-sessions";
 import {
   isClaimMatchVictoryByTimerRequest,
@@ -42,7 +42,7 @@ export const matchRoutes = [
     readOnly: false,
     maxBodyBytes: MAX_MATCH_MOVE_REQUEST_BYTES,
     runtime: createMatchRuntime,
-    parse: (body) => validateBody(body, isSubmitMoveRequest),
+    parse: (body) => validateBody(body, isMoveInput),
     handle: async (body, runtime) => {
       const { canonical, dependencies, measureMove } = runtime;
       await enforceMatchMoveRateLimit(

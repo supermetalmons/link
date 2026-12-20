@@ -192,6 +192,30 @@ test("score prefetch shares identical requests and limits work to two concurrent
   assert.equal(h.reads.length, 3);
 });
 
+test("a selection shares a pending score read only within its session", async () => {
+  const first = deferred();
+  const second = deferred();
+  let next = first;
+  const h = harness(() => next.promise);
+  const prefetch = h.history.prefetchScores("live", ["match"], assert.fail);
+  const oldSelection = h.history.load("match");
+  assert.deepEqual(h.reads, ["match"]);
+
+  h.invalidateSession();
+  next = second;
+  const current = h.history.load("match");
+  first.resolve(pair());
+  assert.equal(await prefetch, false);
+  assert.equal(await oldSelection, null);
+  const repeated = h.history.load("match");
+  assert.deepEqual(h.reads, ["match", "match"]);
+  const archived = pair("match", 7);
+  second.resolve(archived);
+  assert.equal(await current, archived);
+  assert.equal(await repeated, archived);
+  assert.equal(h.history.getCachedPair("match"), archived);
+});
+
 test("a previous prefetch finishing cannot release a newer request's deduplication", async () => {
   const older = deferred();
   const newer = deferred();

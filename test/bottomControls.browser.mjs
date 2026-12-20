@@ -54,7 +54,6 @@ export const environment = {
   rematchItems: [],
   rematchPreloads: [],
   rematchSelections: [],
-  historySelectionResets: 0,
 };
 export const pendingGame = (inviteId) => ({
   id: inviteId, inviteId, entityType: 'game', kind: 'auto',
@@ -252,7 +251,7 @@ import BottomControls from '/src/ui/BottomControls.tsx';
 import * as port from '/src/ui/controls/bottomControlsPort.ts';
 import * as controlsStore from '/src/game/gameControlsStore.ts';
 import { applyRouteControlsPreset, applyDisposedControlsPreset, applyGameplayControlsPreset } from '/src/game/sessionControls.ts';
-import { triggerMoveHistoryPopupReload, subscribeMoveHistoryPopupSelectionReset } from '/src/ui/controls/moveHistoryPopupStore.ts';
+import { triggerMoveHistoryPopupReload } from '/src/ui/controls/moveHistoryPopupStore.ts';
 import { getLifecycleCounters } from '/src/lifecycle/lifecycleDiagnostics.ts';
 import { resolveNavigationGamesCacheScope, writeNavigationGamesRuntimeCache } from '/src/services/navigationGamesCache.ts';
 import { environment, pendingGame } from 'bottom-environment';
@@ -260,7 +259,6 @@ import { setOnlineGame } from 'bottom-controller';
 import { setRoute } from 'bottom-app-navigation';
 import { openEventModal, closeEventModal, openEventModalPendingCreate } from 'bottom-event-modal';
 let root = createRoot(document.getElementById('root'));
-subscribeMoveHistoryPopupSelectionReset(() => environment.historySelectionResets++);
 const run = callback => flushSync(callback);
 const settle = async callback => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -1273,7 +1271,7 @@ test(
 );
 
 test(
-  "rematch selection locks simultaneous clicks and resets move history only after a successful switch",
+  "rematch selection locks simultaneous clicks and only changes the active indicator on success",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
@@ -1328,12 +1326,7 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondRematchSelection(0, true),
       );
-      assert.equal(
-        await page.evaluate(
-          () => window.bottomControlsHarness.environment.historySelectionResets,
-        ),
-        1,
-      );
+
       assert.deepEqual(
         await rematchButtons(page).evaluateAll(
           /** @param {HTMLButtonElement[]} elements */ (elements) =>
@@ -1359,12 +1352,7 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondRematchSelection(1, false),
       );
-      assert.equal(
-        await page.evaluate(
-          () => window.bottomControlsHarness.environment.historySelectionResets,
-        ),
-        1,
-      );
+
       assert.equal(await rematchButtons(page).nth(0).isDisabled(), false);
       await rematchButtons(page)
         .nth(1)
@@ -1375,11 +1363,14 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondRematchSelection(2, true),
       );
-      assert.equal(
-        await page.evaluate(
-          () => window.bottomControlsHarness.environment.historySelectionResets,
+      assert.deepEqual(
+        await rematchButtons(page).evaluateAll(
+          /** @param {HTMLButtonElement[]} elements */ (elements) =>
+            elements.map(
+              (element) => getComputedStyle(element, "::before").display,
+            ),
         ),
-        2,
+        ["none", "block"],
       );
     });
   },

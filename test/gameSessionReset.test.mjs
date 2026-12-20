@@ -85,7 +85,6 @@ function harness({
       initialWagersMatchId: "old",
       cancelRematchScoresPreload: () =>
         events.push(["preload-cancel", session.initialWagersMatchId]),
-      pendingRematchNavigationToLiveBoard: true,
       selectedProblem: oldProblem,
       didStartLocalGame: true,
       isGameOver: true,
@@ -495,7 +494,6 @@ for (const action of /** @type {const} */ (["go", "disposeGameSession"])) {
       "isOnlineGame",
       "isGameWithBot",
       "isWaitingForRematchResponse",
-      "pendingRematchNavigationToLiveBoard",
       "puzzleMode",
       "didStartLocalGame",
       "isGameOver",

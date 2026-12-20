@@ -34,6 +34,7 @@ const declarations = [
   "nextBoardRenderSession",
   "isBoardRenderSessionActive",
   "applyBoardViewGameControlPolicy",
+  "canEndOnlineMatch",
   "applyBoardUiForCurrentView",
   "clearBoardViewInputs",
   "prepareLiveBoardView",
@@ -203,6 +204,7 @@ function harness(
     connection: {
       setWagerViewMatchId: record("wagerView"),
       rematchSeriesEndIsIndicated: () => true,
+      getRematchSeriesDescriptor: () => null,
     },
     activeBoardShouldBeFlipped: () => false,
     getViewedMatchBoardFlipped: () => true,
@@ -216,6 +218,7 @@ function harness(
     refreshDisplayedMatchPresentation: record(
       "refreshDisplayedMatchPresentation",
     ),
+    isMoveHistoryPopupOpen: () => false,
     triggerMoveHistoryPopupReload: record("triggerMoveHistoryPopupReload"),
     setNewBoard: record("setNewBoard"),
     applyWagerState: record("applyWagerState"),

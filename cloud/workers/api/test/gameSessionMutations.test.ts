@@ -789,13 +789,14 @@ test("surfaces release failure after successful leased work", async () => {
   });
 });
 
-test("ending waits for a competing invite mutation and reads its committed rematches", async () => {
+test("approval while waiting for the invite lock blocks cancellation but allows an ordinary end", async () => {
   const inviteId = "abcdefghijk";
   const invite = {
     version: 2,
     hostId: identity.uid,
     guestId: "guest-login",
     hostColor: "white",
+    hostRematches: { state: "open", indices: [1] },
   };
   const state = repository({ [`invites/${inviteId}`]: invite });
   const stores = coordination(state.repository);
@@ -818,7 +819,6 @@ test("ending waits for a competing invite mutation and reads its committed remat
       if (waits.length === 2) {
         state.values.set(`invites/${inviteId}`, {
           ...invite,
-          hostRematches: { state: "open", indices: [1] },
           guestRematches: { state: "open", indices: [1] },
         });
         await stores.mutationLocks.release(
@@ -828,13 +828,31 @@ test("ending waits for a competing invite mutation and reads its committed remat
       }
     },
   };
+  for (const pendingMatchId of [`${inviteId}1`, `${inviteId}2`]) {
+    await assert.rejects(
+      endRematchSeries(
+        identity,
+        { ...request, pendingMatchId },
+        state.repository,
+        dependencies,
+      ),
+      (error: unknown) =>
+        error instanceof AuthApiFailure &&
+        error.status === 409 &&
+        error.code === "failed-precondition" &&
+        error.message === "rematch-no-longer-pending",
+    );
+  }
+  assert.deepEqual(waits, [100, 200]);
+  assert.equal(state.patches.length, 0);
+  assert.equal(stores.lockRows.size, 0);
+
   const response = await endRematchSeries(
     identity,
     request,
     state.repository,
     dependencies,
   );
-  assert.deepEqual(waits, [100, 200]);
   assert.deepEqual(response.rematches, { state: "ended", indices: [1] });
   assert.deepEqual(state.patches[0]![`invites/${inviteId}/hostRematches`], {
     state: "ended",
@@ -1479,7 +1497,7 @@ test("proposes and ends rematches through participant-owned writes", async () =>
   });
   const hostEnd = await endRematchSeries(
     identity,
-    endRequest,
+    { ...endRequest, pendingMatchId: "abcdefghijk1" },
     endedByGuest.repository,
     { createOwnerId: () => "owner", now: () => 1_000 },
   );
@@ -1513,6 +1531,57 @@ test("proposes and ends rematches through participant-owned writes", async () =>
       "profileGameProjectionOutbox/automatch/abcdefghijk/historicalMatches/abcdefghijk1"
     ],
   );
+});
+
+test("only the proposer can cancel the exact pending rematch", async () => {
+  const inviteId = "abcdefghijk";
+  const guest = { uid: "guest-login" };
+  const state = repository({
+    [`invites/${inviteId}`]: {
+      hostId: identity.uid,
+      guestId: guest.uid,
+      hostColor: "white",
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: [1, 2] },
+    },
+  });
+  const end = { operationId: ids.end, inviteId };
+  const cancel = { ...end, pendingMatchId: `${inviteId}2` };
+  const stale = { ...end, pendingMatchId: `${inviteId}1` };
+  for (const [actor, request] of [
+    [identity, cancel],
+    [guest, stale],
+  ] as const) {
+    await assert.rejects(
+      endRematchSeries(actor, request, state.repository),
+      (error: unknown) =>
+        error instanceof AuthApiFailure &&
+        error.status === 409 &&
+        error.code === "failed-precondition" &&
+        error.message === "rematch-no-longer-pending",
+    );
+  }
+  assert.equal(state.patches.length, 0);
+
+  const response = await endRematchSeries(guest, cancel, state.repository);
+  assert.deepEqual(response.rematches, { state: "ended", indices: [1, 2] });
+  assert.deepEqual(
+    state.patches[0]![`invites/${inviteId}/guestRematches`],
+    response.rematches,
+  );
+  assert.deepEqual(
+    await endRematchSeries(guest, cancel, state.repository),
+    response,
+  );
+  for (const request of [end, stale]) {
+    await assert.rejects(
+      endRematchSeries(guest, request, state.repository),
+      (error: unknown) =>
+        error instanceof AuthApiFailure &&
+        error.message === "operation-conflict",
+    );
+  }
+  assert.equal(state.patches.length, 1);
 });
 
 test("batches rematch participants in actor order and replays without reading again", async () => {

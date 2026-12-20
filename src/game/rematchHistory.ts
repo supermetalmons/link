@@ -28,6 +28,10 @@ export const createRematchHistory = (
 ) => {
   const now = dependencies.now ?? Date.now;
   const pairs = new Map<string, HistoricalMatchPair>();
+  const pendingLoads = new Map<
+    string,
+    { isCurrent: () => boolean; promise: Promise<HistoricalMatchPair | null> }
+  >();
   const provisionalIds = new Set<string>();
   const scores = new Map<string, RematchHistoryScore>();
   const missesUntil = new Map<string, number>();
@@ -62,19 +66,11 @@ export const createRematchHistory = (
   const hasRecentMiss = (matchId: string): boolean =>
     (missesUntil.get(matchId) ?? 0) > now();
 
-  const load = async (
+  const readArchive = async (
     matchId: string,
-    options?: { forceRefresh?: boolean },
+    isCurrent: () => boolean,
+    allowProvisional: boolean,
   ): Promise<HistoricalMatchPair | null> => {
-    const forceRefresh = options?.forceRefresh === true;
-    const cachedPair = pairs.get(matchId) ?? null;
-    const provisional = provisionalIds.has(matchId);
-    if (!forceRefresh && cachedPair && !provisional) return cachedPair;
-    if (!forceRefresh) {
-      if (hasRecentMiss(matchId)) return provisional ? cachedPair : null;
-      missesUntil.delete(matchId);
-    }
-    const isCurrent = createGuard();
     let pair: HistoricalMatchPair | null = null;
     try {
       pair = await dependencies.loadMatchPair(matchId);
@@ -92,7 +88,31 @@ export const createRematchHistory = (
     const latestPair = pairs.get(matchId) ?? null;
     if (latestPair && !provisionalIds.has(matchId)) return latestPair;
     missesUntil.set(matchId, now() + HISTORICAL_MATCH_MISS_COOLDOWN_MS);
-    return forceRefresh || provisional ? latestPair : null;
+    return allowProvisional ? latestPair : null;
+  };
+
+  const load = async (
+    matchId: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<HistoricalMatchPair | null> => {
+    if (options?.forceRefresh) return readArchive(matchId, createGuard(), true);
+    const cached = pairs.get(matchId);
+    if (cached && !provisionalIds.has(matchId)) return cached;
+    if (hasRecentMiss(matchId)) return cached ?? null;
+    missesUntil.delete(matchId);
+    if (cached) return readArchive(matchId, createGuard(), true);
+
+    const pending = pendingLoads.get(matchId);
+    if (pending?.isCurrent()) return pending.promise;
+    const isCurrent = createGuard();
+    const promise = readArchive(matchId, isCurrent, false);
+    pendingLoads.set(matchId, { isCurrent, promise });
+    try {
+      return await promise;
+    } finally {
+      if (pendingLoads.get(matchId)?.promise === promise)
+        pendingLoads.delete(matchId);
+    }
   };
 
   const refreshArchive = (
@@ -180,6 +200,7 @@ export const createRematchHistory = (
     reset: (): void => {
       generation += 1;
       pairs.clear();
+      pendingLoads.clear();
       provisionalIds.clear();
       scores.clear();
       missesUntil.clear();

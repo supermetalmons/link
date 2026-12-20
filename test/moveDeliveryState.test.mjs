@@ -226,7 +226,7 @@ function observe(promise) {
   });
 }
 
-test("two in-flight attempts coalesce later inputs and stale acknowledgements cannot reverse progress", async (t) => {
+test("two in-flight attempts coalesce later inputs and cancel the confirmed predecessor", async (t) => {
   const h = harness();
   t.after(() => h.outbox.pause());
   for (const [move, fen] of /** @type {const} */ ([
@@ -246,6 +246,9 @@ test("two in-flight attempts coalesce later inputs and stale acknowledgements ca
   h.acknowledge(1);
   await settle();
   assert.equal(h.requests.length, 3);
+  assert.equal(required(h.requests[0]).signal.aborted, true);
+  assert.equal(required(h.requests[0]).active, false);
+  assert.equal(required(h.requests[1]).signal.aborted, false);
   assert.equal(required(h.requests[2]).request.previousFlatMovesString, "a-b");
   assert.equal(required(h.requests[2]).request.flatMovesString, "a-b-z-c");
   assert.deepEqual(required(h.requests[2]).request.previousStates, [
@@ -254,11 +257,7 @@ test("two in-flight attempts coalesce later inputs and stale acknowledgements ca
   ]);
   h.acknowledge(2);
   await completed.done;
-  const revision = h.outbox.confirmationVersion;
-  h.acknowledge(0);
-  await settle();
   assert.equal(completed.state, "fulfilled");
-  assert.equal(h.outbox.confirmationVersion, revision);
   assert.equal(h.outbox.hasPendingMoves, false);
   assert.deepEqual(h.outbox.latest, {
     fen: "c-fen",
@@ -266,6 +265,175 @@ test("two in-flight attempts coalesce later inputs and stale acknowledgements ca
   });
   assert.equal(h.maximumActive(), 2);
   assert.equal(h.records.size, 0);
+  assert.deepEqual(h.errors, []);
+});
+
+test("a cumulative acknowledgement frees both slots even if an obsolete request ignores cancellation", async (t) => {
+  const h = harness({ ignoreAbort: true });
+  t.after(() => h.outbox.pause());
+  h.outbox.enqueue("a", "a-fen");
+  h.outbox.enqueue("b", "b-fen");
+  const earlier = observe(h.outbox.flush());
+  h.outbox.enqueue("c", "c-fen");
+  h.acknowledge(1, "already-applied");
+  await earlier.done;
+  assert.equal(earlier.state, "fulfilled");
+  const first = required(h.requests[0]);
+  assert.equal(first.signal.aborted, true);
+  const latest = h.outbox.enqueue("d", "d-fen");
+  const later = observe(h.outbox.flush());
+  assert.deepEqual(
+    h.requests.slice(2).map(({ request }) => request.flatMovesString),
+    ["a-b-c", "a-b-c-d"],
+  );
+  const revision = h.outbox.confirmationVersion;
+  first.resolve({
+    ok: true,
+    inviteId: scope.inviteId,
+    matchId: scope.matchId,
+    actorUid: scope.playerId,
+    outcome: "superseded",
+    fen: "other-fen",
+    flatMovesString: "a-other",
+  });
+  await settle();
+  assert.equal(h.outbox.confirmationVersion, revision);
+  assert.deepEqual(h.outbox.latest, latest);
+  assert.equal(later.state, "pending");
+  assert.equal(required(h.requests[2]).signal.aborted, false);
+  assert.equal(required(h.requests[3]).signal.aborted, false);
+  h.acknowledge(3);
+  await later.done;
+  assert.equal(later.state, "fulfilled");
+  assert.equal(required(h.requests[2]).signal.aborted, true);
+  required(h.requests[2]).reject(new MoveDeliveryError("match-move-finished"));
+  await settle();
+  assert.deepEqual(h.errors, []);
+  assert.deepEqual(h.advances, []);
+  assert.equal(h.records.size, 0);
+  assert.equal(h.clock.timers.size, 0);
+});
+
+test("live echoes preserve pending moves until an authorized extension covers the whole local history", async (t) => {
+  const h = harness({ ignoreAbort: true });
+  t.after(() => h.outbox.pause());
+  const first = h.outbox.enqueue("a", "a-fen");
+  const displayed = h.outbox.enqueue("b", "b-fen");
+  const flushed = observe(h.outbox.flush());
+  const remote = { fen: "a-fen", flatMovesString: "a-b-z" };
+  const stored = h.stored();
+  for (const incoming of [
+    initial,
+    first,
+    displayed,
+    { ...displayed, fen: "other" },
+    { ...remote, fen: " " },
+    { ...remote, flatMovesString: "a-bb-z" },
+  ]) {
+    assert.equal(h.outbox.acceptLiveAdvance(displayed, incoming), false);
+  }
+  assert.equal(h.outbox.acceptLiveAdvance(first, displayed), false);
+  assert.equal(
+    h.outbox.acceptLiveAdvance(first, {
+      ...remote,
+      flatMovesString: "a-other",
+    }),
+    false,
+  );
+  h.setLogin("other");
+  assert.equal(h.outbox.acceptLiveAdvance(displayed, remote), false);
+  h.setLogin(scope.loginUid);
+  assert.deepEqual(h.stored(), stored);
+  assert.equal(h.outbox.confirmationVersion, 0);
+  assert.equal(flushed.state, "pending");
+  assert.ok(h.requests.every(({ signal }) => !signal.aborted));
+
+  const refreshing = h.outbox.refresh();
+  assert.equal(h.outbox.acceptLiveAdvance(displayed, remote), true);
+  await flushed.done;
+  assert.equal(flushed.state, "fulfilled");
+  assert.ok(h.requests.every(({ signal }) => signal.aborted));
+  assert.equal(h.records.size, 0);
+  assert.equal(h.outbox.acceptLiveAdvance(remote, remote), false);
+  assert.equal(h.outbox.confirmationVersion, 1);
+  assert.deepEqual(h.outbox.latest, remote);
+
+  h.outbox.enqueue("c", "c-fen");
+  required(h.reads[0]).reject(new Error("late read failed"));
+  await refreshing;
+  h.acknowledge(0);
+  h.acknowledge(1);
+  await settle();
+  assert.equal(
+    required(h.requests[2]).request.previousFlatMovesString,
+    "a-b-z",
+  );
+  assert.equal(required(h.requests[2]).signal.aborted, false);
+  h.acknowledge(2);
+  await h.outbox.flush();
+  assert.deepEqual(h.errors, []);
+  assert.deepEqual(h.advances, []);
+});
+
+test("a matching live snapshot can restore a board already superseded by a receipt", async (t) => {
+  const h = harness();
+  t.after(() => h.outbox.pause());
+  const displayed = h.outbox.enqueue("a", "a-fen");
+  const remote = { flatMovesString: "a-b", fen: "b-fen" };
+  required(h.requests[0]).resolve({
+    ok: true,
+    inviteId: scope.inviteId,
+    matchId: scope.matchId,
+    actorUid: scope.playerId,
+    outcome: "superseded",
+    ...remote,
+  });
+  await h.outbox.flush();
+  assert.equal(h.outbox.acceptLiveAdvance(displayed, remote), true);
+  assert.equal(h.outbox.acceptLiveAdvance(remote, remote), false);
+  assert.equal(h.outbox.confirmationVersion, 1);
+  assert.deepEqual(h.advances, [true]);
+});
+
+test("snapshots release only covered attempts and send the queued suffix immediately", async (t) => {
+  const h = harness({ ignoreAbort: true });
+  t.after(() => h.outbox.pause());
+  const first = h.outbox.enqueue("a", "a-fen");
+  const earlier = observe(h.outbox.flush());
+  h.outbox.enqueue("b", "b-fen");
+  const latest = h.outbox.enqueue("c", "c-fen");
+  const later = observe(h.outbox.flush());
+  assert.deepEqual(h.outbox.reconcile(first), latest);
+  assert.equal(required(h.requests[0]).signal.aborted, true);
+  assert.equal(required(h.requests[1]).signal.aborted, false);
+  assert.equal(required(h.requests[2]).request.previousFlatMovesString, "a");
+  assert.equal(required(h.requests[2]).request.flatMovesString, "a-b-c");
+  await earlier.done;
+  assert.equal(earlier.state, "fulfilled");
+  assert.equal(later.state, "pending");
+  assert.deepEqual(h.outbox.reconcile(latest), latest);
+  assert.equal(required(h.requests[1]).signal.aborted, true);
+  assert.equal(required(h.requests[2]).signal.aborted, true);
+  await later.done;
+  assert.equal(later.state, "fulfilled");
+  assert.equal(h.records.size, 0);
+  const revision = h.outbox.confirmationVersion;
+  h.outbox.enqueue("d", "d-fen");
+  h.outbox.enqueue("e", "e-fen");
+  assert.equal(h.requests.length, 5);
+  assert.equal(
+    required(h.requests[4]).request.previousFlatMovesString,
+    "a-b-c",
+  );
+  h.acknowledge(0);
+  h.acknowledge(1);
+  h.acknowledge(2);
+  await settle();
+  assert.equal(h.outbox.confirmationVersion, revision);
+  assert.equal(h.requests.length, 5);
+  h.acknowledge(4);
+  await settle();
+  assert.equal(h.outbox.hasPendingMoves, false);
   assert.deepEqual(h.errors, []);
 });
 
@@ -280,7 +448,7 @@ test("offline journals split at 64 checkpoints and drain the remaining suffix", 
   h.setOnline(true);
   h.outbox.resume();
   assert.equal(
-    required(required(h.requests[0]).request.previousStates).length,
+    required(h.requests[0]).request.previousStates.length,
     MAX_MATCH_MOVE_PREVIOUS_STATES,
   );
   assert.equal(
@@ -290,15 +458,8 @@ test("offline journals split at 64 checkpoints and drain the remaining suffix", 
   h.acknowledge(0);
   await settle();
   assert.equal(h.requests.length, 2);
-  assert.equal(
-    required(required(h.requests[1]).request.previousStates).length,
-    6,
-  );
-  assert.equal(
-    required(required(required(h.requests[1]).request.previousStates)[0])
-      .moveCount,
-    64,
-  );
+  assert.equal(required(h.requests[1]).request.previousStates.length, 6);
+  assert.equal(required(h.requests[1]).request.previousStates[0].moveCount, 64);
   assert.equal(
     countMoveHistory(required(h.requests[1]).request.flatMovesString),
     70,
@@ -326,7 +487,7 @@ test("large escaped FEN checkpoints split below the complete 1 MiB envelope", as
   for (let index = 0; h.outbox.hasPendingMoves; index++) {
     assert.ok(index < 20);
     const { request } = required(h.requests[index]);
-    assert.ok(required(request.previousStates).length < 20);
+    assert.ok(request.previousStates.length < 20);
     assert.ok(
       Buffer.byteLength(JSON.stringify(request)) <=
         MAX_MATCH_MOVE_REQUEST_BYTES,
@@ -725,7 +886,17 @@ test("a confirmed finished match archives undelivered actions and survives reloa
   assert.equal(restored.requests.length, 0);
 });
 
-test("restoration accepts canonical journals and rejects extensions without rewriting malformed bytes", () => {
+test("blank positions never enter the move queue or the journal", () => {
+  const h = harness();
+  for (const fen of ["", " ", "\t\n", "\u00a0"]) {
+    assert.throws(() => h.outbox.enqueue("a", fen), /invalid-move-output/);
+  }
+  assert.deepEqual(h.outbox.latest, initial);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.records.size, 0);
+});
+
+test("restoration accepts canonical journals and rejects malformed data without rewriting it", () => {
   const key = moveDeliveryStorageKey(scope);
   const stored = {
     version: 1,
@@ -748,6 +919,15 @@ test("restoration accepts canonical journals and rejects extensions without rewr
     null,
     { ...stored, scope: { ...scope, loginUid: "other" } },
     { ...stored, pending: [{ moveFen: "a-b", fen: "next-fen" }] },
+    { ...stored, confirmed: { ...initial, fen: "  " } },
+    { ...stored, pending: [{ moveFen: "a", fen: " \t" }] },
+    {
+      ...stored,
+      pending: [
+        { moveFen: "a", fen: "\n" },
+        { moveFen: "b", fen: "last-fen" },
+      ],
+    },
     { ...stored, confirmed: { ...initial, retained: true } },
     { ...stored, pending: [{ moveFen: "a", fen: "next-fen", retained: true }] },
     { ...stored, finished: false },

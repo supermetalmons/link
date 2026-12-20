@@ -1,3 +1,4 @@
+import { compactMove, isSocketMoveCommand } from "@mons/shared/game-sessions";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
@@ -8,6 +9,8 @@ import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 registerTypeScriptTestHooks();
 
 const { GameSocket } = await import("../src/connection/gameSocket.ts");
+const { MoveDelivery } = await import("../src/connection/moveDelivery.ts");
+const { submitMoveViaApi } = await import("../src/services/gameplayApi.ts");
 const { InviteWagersChannel } =
   await import("../src/connection/inviteWagersChannel.ts");
 const { InviteMetadataChannel } =
@@ -108,7 +111,7 @@ function harness({
   tokenLifetimeMs = 90_000,
   stallMatchRead = false,
   stallMatchRenewal = false,
-  protocol = "mons-game-v1",
+  protocol = "mons-game-v2",
 } = {}) {
   let now = 0;
   let active = true;
@@ -129,6 +132,7 @@ function harness({
   const shared = {
     inviteId,
     matchId,
+    canActAs: (playerId) => playerId === "host",
     createSocket(url, protocols) {
       /** @type {TestSocket} */
       const socket = {
@@ -295,6 +299,7 @@ function harness({
     }),
   ];
   return {
+    game,
     sockets,
     channels,
     subscribeMatches,
@@ -335,7 +340,7 @@ test("a paired match starts with one socket, no extra reads, and independent rev
     "wss://api.mons.link/invites/invite/matches/invite1/live",
   );
   assert.deepEqual(socket.protocols, [
-    "mons-game-v1",
+    "mons-game-v2",
     "bearer.header.payload.signature",
     APPLICATION_DATA_SOCKET_PROTOCOL,
   ]);
@@ -766,7 +771,7 @@ test("an anonymous observer reconnects after offline and discards stale frames",
   await h.advance();
   const socket = required(h.sockets[0]);
   assert.deepEqual(socket.protocols, [
-    "mons-game-v1",
+    "mons-game-v2",
     APPLICATION_DATA_SOCKET_PROTOCOL,
   ]);
   const stale = required(socket.onmessage);
@@ -785,5 +790,210 @@ test("an anonymous observer reconnects after offline and discards stale frames",
   assert.deepEqual(h.deliveries, []);
   current.receive(welcome);
   assert.deepEqual(h.deliveries, ["presentation", "initial"]);
+  h.stop();
+});
+
+test("shared match updates use the same revision recovery as the individual socket", async () => {
+  const h = harness();
+  await h.advance();
+  const socket = required(h.sockets[0]);
+  for (const value of initial) socket.receive(value);
+  const revision = {
+    schemaVersion: 2,
+    type: "revision",
+    inviteId,
+    matchId,
+    revision: 2,
+  };
+  const delta = {
+    channel: "matches",
+    message: {
+      ...revision,
+      type: "delta",
+      baseRevision: 1,
+      host: { playerId: "host", from: 0, append: "a", fen: "later" },
+      guest: null,
+    },
+  };
+  socket.receive(delta);
+  socket.receive(delta);
+  socket.receive({ channel: "matches", message: revision });
+  await h.advance();
+  assert.deepEqual(h.reads, []);
+  assert.equal(h.deliveries.at(-1), "matches2");
+  assert.equal(h.deliveries.filter((value) => value === "matches2").length, 1);
+  socket.receive({ channel: "matches", message: { ...revision, revision: 3 } });
+  await h.advance();
+  assert.deepEqual(h.reads, ["matches"]);
+  socket.receive(frame("matches", { ...matches, revision: 3 }));
+  await h.advance(2_000);
+  assert.equal(h.deliveries.at(-1), "matches3");
+  assert.deepEqual(h.reads, ["matches"]);
+  assert.equal(socket.closed, false);
+  h.stop();
+});
+
+const makeCommand = () =>
+  compactMove(
+    {
+      inviteId,
+      matchId,
+      playerId: "host",
+      previousFlatMovesString: "",
+      flatMovesString: "a",
+      fen: "fen-a",
+    },
+    "start",
+  );
+
+test("only a ready authenticated game socket accepts its players' commands and correlates reordered replies", async () => {
+  const command = await makeCommand();
+  const signal = new AbortController().signal;
+  for (const authenticated of [false, true]) {
+    const h = harness({ authenticated });
+    await h.advance();
+    const socket = required(h.sockets[0]);
+    const send = (input = command) => h.game.submitMove(input, signal, 5000);
+    assert.equal(await send(), null);
+    for (const value of initial) socket.receive(value);
+    assert.equal(await send({ ...command, playerId: "spectator" }), null);
+    assert.equal(await send({ ...command, playerId: "guest" }), null);
+    assert.equal(await send({ ...command, matchId: "other" }), null);
+    if (!authenticated) {
+      assert.equal(await send(), null);
+      assert.equal(socket.sent.length, 0);
+      h.stop();
+      continue;
+    }
+    const first = send();
+    const second = send({
+      ...command,
+      actions: [...command.actions, ["b", "fen-b"]],
+    });
+    assert.equal(await send(), null);
+    const frames = socket.sent.map((text) => {
+      const value = /** @type {unknown} */ (JSON.parse(String(text)));
+      assert.ok(isSocketMoveCommand(value));
+      return value;
+    });
+    assert.equal(frames.length, 2);
+    assert.deepEqual(required(frames[0]).command, command);
+    const a = required(frames[0]).id;
+    const b = required(frames[1]).id;
+    assert.notEqual(a, b);
+    const accepted = {
+      ok: true,
+      inviteId,
+      matchId,
+      actorUid: "host",
+      outcome: "applied",
+    };
+    const conflict = {
+      ok: false,
+      error: "aborted",
+      message: "move-chain-conflict",
+    };
+    socket.receive({ type: "move-result", id: b, result: accepted });
+    socket.receive({ type: "move-result", id: b, result: conflict });
+    socket.receive({ type: "move-result", id: a, result: conflict });
+    assert.deepEqual(await first, conflict);
+    assert.deepEqual(await second, accepted);
+    h.stop();
+  }
+});
+
+test("a cumulative socket reply cancels the earlier command before its HTTP fallback", async (t) => {
+  const h = harness();
+  t.after(() => h.stop());
+  await h.advance();
+  const socket = required(h.sockets[0]);
+  for (const value of initial) socket.receive(value);
+  const fallback = t.mock.method(globalThis, "fetch", async () =>
+    assert.fail("unexpected HTTP retry"),
+  );
+  const bothSent = Promise.withResolvers();
+  socket.send = (data) => {
+    socket.sent.push(data);
+    if (socket.sent.length === 2) bothSent.resolve(null);
+  };
+  const outbox = new MoveDelivery(
+    { inviteId, matchId, loginUid: "host", playerId: "host" },
+    { fen: "start", flatMovesString: "" },
+    {
+      storage: { getItem: () => null, setItem() {}, removeItem() {} },
+      isAuthorized: () => true,
+      isOnline: () => true,
+      submit: (request, options) =>
+        submitMoveViaApi(request, async () => "token", {
+          ...options,
+          socket: h.game,
+        }),
+      read: async () => assert.fail("unexpected snapshot"),
+      onError: (error, kind) => {
+        if (kind !== "paused") assert.fail(error);
+      },
+      onRemoteAdvance: () => assert.fail("unexpected advance"),
+    },
+  );
+  t.after(() => outbox.pause());
+  outbox.enqueue("a", "next");
+  outbox.enqueue("b", "end");
+  const confirmed = outbox.flush();
+  await bothSent.promise;
+  const commands = socket.sent.map((data) => {
+    const frame = /** @type {unknown} */ (JSON.parse(String(data)));
+    assert.ok(isSocketMoveCommand(frame));
+    return frame;
+  });
+  const cumulative = required(
+    commands.find(({ command }) => command.actions.length === 2),
+  );
+  socket.receive({
+    type: "move-result",
+    id: cumulative.id,
+    result: {
+      ok: true,
+      inviteId,
+      matchId,
+      actorUid: "host",
+      outcome: "applied",
+    },
+  });
+  await confirmed;
+  await h.advance(1500);
+  assert.equal(fallback.mock.callCount(), 0);
+  assert.equal(outbox.hasPendingMoves, false);
+  assert.deepEqual(outbox.latest, { fen: "end", flatMovesString: "a-b" });
+});
+
+test("lost replies, cancellation and disconnect release pending commands exactly once", async () => {
+  const command = await makeCommand();
+  const h = harness();
+  await h.advance();
+  const socket = required(h.sockets[0]);
+  for (const value of initial) socket.receive(value);
+  const cancel = new AbortController();
+  const signal = new AbortController().signal;
+  const timedOut = h.game.submitMove(command, signal, 5000);
+  const cancelled = h.game.submitMove(command, cancel.signal, 5000);
+  cancel.abort();
+  assert.equal(await cancelled, null);
+  await h.advance(1500);
+  assert.equal(await timedOut, null);
+  const disconnected = h.game.submitMove(command, signal, 5000);
+  socket.receive({
+    type: "move-result",
+    id: "1",
+    result: {
+      ok: true,
+      inviteId,
+      matchId,
+      actorUid: "host",
+      outcome: "applied",
+    },
+  });
+  socket.fail();
+  assert.equal(await disconnected, null);
+  assert.equal(socket.sent.length, 3);
   h.stop();
 });

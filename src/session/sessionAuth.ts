@@ -281,7 +281,7 @@ export class SessionAuth {
     }
     const state = await this.updateStore((current) => current);
     this.applyState(state);
-    void this.flushRevocations();
+    if (state.revocations.length) void this.flushRevocations();
   }
 
   prepareInitialGame(

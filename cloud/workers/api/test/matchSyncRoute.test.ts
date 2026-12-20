@@ -5,6 +5,7 @@ import { socketTestIdentity } from "./socketTestSession.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
   MATCH_SYNC_SOCKET_PROTOCOL,
   isReadMatchSyncResponse,
   type MatchSyncSnapshot,
@@ -512,4 +513,28 @@ test("missing, invalid and oversized or mismatched snapshots fail closed", async
     throw new Error("upstream-unavailable");
   };
   assert.equal((await state.handle()).status, 503);
+});
+
+test("match upgrades only accept the legacy protocol during rollout", async () => {
+  const { env, calls, handle } = setup();
+  const legacy = () =>
+    request({
+      socket: true,
+      headers: {
+        "Sec-WebSocket-Protocol": `${MATCH_SYNC_LEGACY_SOCKET_PROTOCOL}, bearer.${token}`,
+      },
+    });
+  env.MOVE_PROTOCOL = "transition";
+  assert.equal((await handle(legacy())).status, 200);
+  assert.equal(
+    calls.sockets[0]!.headers.get("Sec-WebSocket-Protocol"),
+    MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
+  );
+  env.MOVE_PROTOCOL = "v2";
+  assert.equal((await handle(legacy())).status, 400);
+  assert.equal(calls.sockets.length, 1);
+  assert.equal(
+    (await handle(request({ socket: true, authenticated: true }))).status,
+    200,
+  );
 });

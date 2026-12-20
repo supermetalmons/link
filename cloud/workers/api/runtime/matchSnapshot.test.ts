@@ -1,5 +1,6 @@
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import {
+  GAME_PROTOCOL_ACCEPT,
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_EPOCH,
 } from "@mons/shared/data-contract";
@@ -28,7 +29,10 @@ describe("public match snapshot Worker runtime", () => {
     expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe("*");
     const invalid = await exports.default.fetch(
       new Request("https://api.mons.link/matches/snapshot?playerId=player-1", {
-        headers: { [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH) },
+        headers: {
+          Accept: GAME_PROTOCOL_ACCEPT,
+          [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
+        },
       }),
     );
     expect(invalid.status).toBe(400);
@@ -66,6 +70,7 @@ describe("public canonical match routing", () => {
         `https://api.mons.link/matches/snapshot?${new URLSearchParams({ playerId, matchId })}`,
         {
           headers: {
+            Accept: GAME_PROTOCOL_ACCEPT,
             [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
           },
         },

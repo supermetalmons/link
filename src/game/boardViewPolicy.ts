@@ -5,8 +5,7 @@ export type BoardViewUiContext = {
   isOnlineGame: boolean;
   isWatchOnly: boolean;
   isGameWithBot: boolean;
-  isGameOver: boolean;
-  isWaitingForRematchResponse: boolean;
+  canEndMatch: boolean;
   isSeriesEnded: boolean;
 };
 
@@ -26,16 +25,14 @@ export const deriveBoardViewControls = ({
   isOnlineGame,
   isWatchOnly,
   isGameWithBot,
-  isGameOver,
-  isWaitingForRematchResponse,
+  canEndMatch,
   isSeriesEnded,
 }: BoardViewUiContext): BoardViewControls => {
   const isOnlineParticipant = isOnlineGame && !isWatchOnly;
+  const endMatchVisible = isOnlineParticipant && (isSeriesEnded || canEndMatch);
   if (mode === "historicalView") {
     return {
-      endMatchVisible:
-        isOnlineParticipant &&
-        (isSeriesEnded || isGameOver || isWaitingForRematchResponse),
+      endMatchVisible,
       endMatchConfirmed: isOnlineParticipant && isSeriesEnded ? true : null,
       voiceReactionVisible: isGameWithBot || isOnlineParticipant,
       hideGameControls: true,
@@ -47,7 +44,7 @@ export const deriveBoardViewControls = ({
   }
   if (mode === "waitingLive") {
     return {
-      endMatchVisible: true,
+      endMatchVisible,
       endMatchConfirmed: null,
       voiceReactionVisible: isOnlineParticipant,
       hideGameControls: false,

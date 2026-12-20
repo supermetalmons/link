@@ -4,7 +4,7 @@ import {
   type InviteMetadataSnapshot,
 } from "./invite-metadata.js";
 import { type InviteWagersMessage } from "./invite-wagers.js";
-import { type MatchSyncMessage, type MatchSyncSnapshot } from "./match-sync.js";
+import { type MatchSyncUpdate, type MatchSyncSnapshot } from "./match-sync.js";
 import {
   type InviteRoomMessage,
   type InviteRoomSnapshot,
@@ -12,7 +12,7 @@ import {
 export type GameSocketMessage =
   | {
       channel: "matches";
-      message: MatchSyncMessage;
+      message: MatchSyncUpdate;
     }
   | {
       channel: "metadata";
@@ -26,7 +26,8 @@ export type GameSocketMessage =
       channel: "reaction";
       message: InviteRoomMessage;
     };
-export declare const GAME_SOCKET_PROTOCOL = "mons-game-v1";
+export declare const GAME_SOCKET_LEGACY_PROTOCOL = "mons-game-v1";
+export declare const GAME_SOCKET_PROTOCOL = "mons-game-v2";
 export declare function hasGameSocketAppearances(
   metadata: InviteMetadataSnapshot,
   match: MatchSyncSnapshot,

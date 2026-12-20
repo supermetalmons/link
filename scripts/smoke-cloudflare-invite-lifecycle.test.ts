@@ -23,7 +23,7 @@ import {
   isJoinInviteRequest,
   isMoveHistoryPrefix,
   isProposeRematchRequest,
-  isSubmitMoveRequest,
+  isMoveCommand,
   normalizeMatchSnapshot,
 } from "@mons/shared/game-sessions";
 import {
@@ -94,6 +94,7 @@ type Match = GameSessionMatch & { sessionCreation: string; reaction: null };
 
 class FakeSocket extends EventEmitter implements SmokeSocket {
   terminated = false;
+  revision = 0;
   sent: string[] = [];
   readonly protocol: string;
   readonly matchId: string | null;
@@ -113,9 +114,22 @@ class FakeSocket extends EventEmitter implements SmokeSocket {
     assert.equal(this.protocol, MATCH_SYNC_SOCKET_PROTOCOL);
     this.sent.push(data);
     if (!this.suppressHeartbeat)
-      queueMicrotask(() =>
-        this.emit("message", Buffer.from(REACTION_HEARTBEAT_RESPONSE), false),
-      );
+      queueMicrotask(() => {
+        this.emit("message", Buffer.from(REACTION_HEARTBEAT_RESPONSE), false);
+        this.emit(
+          "message",
+          Buffer.from(
+            JSON.stringify({
+              schemaVersion: 2,
+              type: "revision",
+              inviteId: INVITE,
+              matchId: this.matchId,
+              revision: this.revision,
+            }),
+          ),
+          false,
+        );
+      });
   }
   terminate() {
     this.terminated = true;
@@ -161,7 +175,7 @@ function harness(
   const sessionExpiries = new Map<string, number>();
   const socketExpiries = new Map<FakeSocket, number>();
   let expiredSockets = 0;
-  let delayedMatchFrames = 0;
+  const delayedMatchFrame = Promise.withResolvers<void>();
   const receipts = new Map<
     string,
     { path: string; body: unknown; payload: unknown }
@@ -216,6 +230,7 @@ function harness(
         continue;
       const snapshot = syncSnapshot(socket.matchId);
       const deliver = () => {
+        socket.revision = snapshot.revision;
         if (!socket.terminated)
           socket.emit(
             "message",
@@ -233,7 +248,7 @@ function harness(
             match !== null && countMoveHistory(match.flatMovesString) === 5,
         )
       ) {
-        delayedMatchFrames++;
+        delayedMatchFrame.resolve();
         if (options.delayFinalRematchUpdateMs !== "forever")
           setTimeout(deliver, options.delayFinalRematchUpdateMs);
       } else queueMicrotask(deliver);
@@ -382,6 +397,8 @@ function harness(
     ).exec(url.pathname);
     if (syncPath) {
       assert.equal(method, "GET");
+      assert.equal(url.search, "");
+      assert.equal(headers.get("Accept"), "application/json; mons-game=2");
       return json({ ok: true, snapshot: syncSnapshot(syncPath[1]!) });
     }
     assert.equal(method, "POST");
@@ -413,79 +430,52 @@ function harness(
       });
     }
     if (url.pathname === "/matches/move") {
-      assert.ok(isSubmitMoveRequest(body));
+      assert.equal(headers.get("Accept"), "application/json; mons-game=2");
+      assert.ok(isMoveCommand(body));
       assert.equal(body.playerId, uid);
       assert.equal(body.inviteId, INVITE);
       const match = matches.get(`${uid}/${body.matchId}`)!;
       assert.ok(match);
-      if (
-        body.previousStates &&
-        match.value.flatMovesString !== body.flatMovesString &&
-        isMoveHistoryPrefix(body.flatMovesString, match.value.flatMovesString)
-      ) {
-        return json({
-          ok: true,
-          inviteId: INVITE,
-          matchId: body.matchId,
-          actorUid: uid,
-          outcome: "superseded",
-          fen: match.value.fen,
-          flatMovesString: match.value.flatMovesString,
-        });
+      const history = match.value.flatMovesString;
+      assert.ok(body.base <= countMoveHistory(history));
+      const prefix = history ? history.split("-").slice(0, body.base) : [];
+      const target = [...prefix, ...body.actions.map(([move]) => move)].join(
+        "-",
+      );
+      const game = new Game();
+      for (const move of prefix)
+        assert.equal(game.playFen(move).kind, "complete");
+      for (const [move, fen] of body.actions) {
+        assert.equal(game.activeColor, match.value.color);
+        assert.equal(game.playFen(move).kind, "complete");
+        assert.equal(fen, game.toFen());
       }
-      let outcome = "already-applied";
-      if (
-        match.value.fen !== body.fen ||
-        match.value.flatMovesString !== body.flatMovesString
-      ) {
-        if (body.previousStates) {
-          assert.ok(
-            isMoveHistoryPrefix(
-              body.previousFlatMovesString,
-              match.value.flatMovesString,
-            ),
-          );
-          assert.ok(
-            isMoveHistoryPrefix(
-              match.value.flatMovesString,
-              body.flatMovesString,
-            ),
-          );
-          assert.equal(
-            body.previousStates.find(
-              (state) =>
-                state.moveCount ===
-                countMoveHistory(match.value.flatMovesString),
-            )?.fen,
-            match.value.fen,
-          );
-        } else
-          assert.equal(
-            match.value.flatMovesString,
-            body.previousFlatMovesString,
-          );
-        const game = new Game();
-        for (const move of body.flatMovesString.split("-")) {
-          assert.equal(game.activeColor, match.value.color);
-          assert.equal(game.playFen(move).kind, "complete");
-        }
-        assert.equal(body.fen, game.toFen());
-        match.value = {
-          ...match.value,
-          fen: body.fen,
-          flatMovesString: body.flatMovesString,
-        };
-        match.revision++;
-        outcome = "applied";
-        broadcastMatches(body.matchId);
-      }
-      return json({
+      const response = {
         ok: true,
         inviteId: INVITE,
         matchId: body.matchId,
         actorUid: uid,
-        outcome,
-      });
+      };
+      if (history !== target && isMoveHistoryPrefix(target, history)) {
+        return json({
+          ...response,
+          outcome: "superseded",
+          fen: match.value.fen,
+          flatMovesString: history,
+        });
+      }
+      assert.ok(isMoveHistoryPrefix(history, target));
+      const outcome = history === target ? "already-applied" : "applied";
+      if (outcome === "applied") {
+        match.value = {
+          ...match.value,
+          fen: game.toFen(),
+          flatMovesString: target,
+        };
+        match.revision++;
+        broadcastMatches(body.matchId);
+      }
+      return json({ ...response, outcome });
     }
     if (url.pathname === "/matches/surrender") {
       assert.ok(body && typeof body === "object" && "matchId" in body);
@@ -707,6 +697,7 @@ function harness(
         const snapshot = matchId ? syncSnapshot(matchId) : null;
         if (snapshot && reconnect && options.reconnectMatchRevision)
           snapshot.revision = options.reconnectMatchRevision(snapshot.revision);
+        if (snapshot) socket.revision = snapshot.revision;
         socket.emit(
           "message",
           Buffer.from(
@@ -765,7 +756,7 @@ function harness(
       now += milliseconds;
     },
     expiredSockets: () => expiredSockets,
-    delayedMatchFrames: () => delayedMatchFrames,
+    delayedMatchFrame: delayedMatchFrame.promise,
   };
 }
 
@@ -1449,13 +1440,8 @@ test("accepts the final rematch update after sixteen simulated seconds without r
       return { error };
     },
   );
-  for (
-    let attempt = 0;
-    attempt < 20 && state.delayedMatchFrames() === 0 && !settled;
-    attempt++
-  )
-    await flushSmoke();
-  assert.ok(state.delayedMatchFrames() > 0);
+  await Promise.race([state.delayedMatchFrame, pending]);
+  assert.equal(settled, false);
   await flushSmoke();
   t.mock.timers.tick(15_000);
   state.advance(15_000);
@@ -1500,13 +1486,8 @@ test("bounds a permanently withheld final update at thirty simulated seconds and
       return error;
     },
   );
-  for (
-    let attempt = 0;
-    attempt < 20 && state.delayedMatchFrames() === 0 && !settled;
-    attempt++
-  )
-    await flushSmoke();
-  assert.ok(state.delayedMatchFrames() > 0);
+  await Promise.race([state.delayedMatchFrame, pending]);
+  assert.equal(settled, false);
   await flushSmoke();
   t.mock.timers.tick(29_999);
   state.advance(29_999);
@@ -1574,6 +1555,40 @@ test("renews an authenticated match channel with twenty seconds remaining before
   assert.equal(state.expiredSockets(), 0);
   assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
   assert.equal(state.timers.size, 0);
+});
+
+test("reconstructs cumulative move deltas and rejects a mismatched prefix", async () => {
+  for (const from of [0, 1]) {
+    let deltas = 0;
+    const state = harness({
+      matchSocketFrame: (snapshot) => {
+        const match = snapshot.hostMatch;
+        if (!match || countMoveHistory(match.flatMovesString) !== 4) return;
+        deltas++;
+        return {
+          schemaVersion: 2,
+          type: "delta",
+          inviteId: INVITE,
+          matchId: snapshot.matchId,
+          baseRevision: snapshot.revision - 1,
+          revision: snapshot.revision,
+          host: {
+            playerId: HOST,
+            from,
+            append: match.flatMovesString,
+            fen: match.fen,
+          },
+          guest: null,
+        };
+      },
+    });
+    const result = runSmoke({ baseUrl: API }, state.dependencies);
+    if (from)
+      await assert.rejects(result, /match socket received an invalid snapshot/);
+    else await result;
+    assert.ok(deltas > 0);
+    assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
+  }
 });
 
 test("rejects arbitrary status payloads without exposing them", async () => {
@@ -2000,10 +2015,7 @@ test("retries a transient API move failure with the identical move payload", asy
         !conflicted &&
         request.url.pathname === "/matches/move" &&
         request.method === "POST" &&
-        request.body &&
-        typeof request.body === "object" &&
-        "flatMovesString" in request.body &&
-        request.body.flatMovesString
+        isMoveCommand(request.body)
       ) {
         conflicted = true;
         return json({ ok: false, error: "unavailable" }, 503);

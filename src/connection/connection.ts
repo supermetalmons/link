@@ -6,7 +6,7 @@ import type {
   StickerMap,
 } from "@mons/shared/appearance";
 import type { Aura } from "@mons/shared/appearance";
-import { sessionAuth } from "../session/sessionAuth";
+import { sessionAuth, type SessionUser } from "../session/sessionAuth";
 import {
   invalidateInitialIdentity,
   peekInitialIdentity,
@@ -37,6 +37,7 @@ import {
 } from "../game/board";
 import {
   Match,
+  type OwnMatchUpdate,
   Invite,
   InviteReaction,
   Reaction,
@@ -63,6 +64,7 @@ import {
   type MoveDeliveryStorage,
 } from "./moveDelivery";
 import {
+  isUnconditionalRematchEnd,
   RematchEndDelivery,
   rematchEndDeliveryStorageKey,
   REMATCH_END_STORAGE_PREFIX,
@@ -151,6 +153,7 @@ import {
   getApprovedRematchIndices,
   getLatestApprovedRematchIndex,
   getNextRematchProposalIndex,
+  isPendingRematchForActor,
   parseInviteMatchIndex,
   rematchSeriesEnded,
   selectInviteMatch,
@@ -182,9 +185,10 @@ import type {
   AuthIntentResponse,
   LinkedAuthMethodsResponse,
 } from "@mons/shared/auth";
-import type {
-  ClaimMatchVictoryByTimerResponse,
-  StartMatchTimerResponse,
+import {
+  matchTimersEqual,
+  type ClaimMatchVictoryByTimerResponse,
+  type StartMatchTimerResponse,
 } from "@mons/shared/timers";
 import {
   isPlayerProfile,
@@ -359,7 +363,6 @@ class Connection {
   } | null = null;
   private pendingRematchProposal: {
     contextId: number;
-    inviteId: string;
     operationId: string;
   } | null = null;
   private readonly rematchEndDeliveries = new Map<string, RematchEndDelivery>();
@@ -503,11 +506,17 @@ class Connection {
   private createGameSocket(context: MatchRuntimeContext): GameSocket | null {
     const invite = this.latestInvite;
     if (invite?.inviteId !== context.inviteId) return null;
+    let socketUser: SessionUser | null = null;
     return new GameSocket({
       inviteId: context.inviteId,
       matchId: context.matchId,
       hostId: invite.hostId,
       guestId: invite.guestId,
+      canActAs: (playerId) =>
+        context.canWrite &&
+        context.actorUid === playerId &&
+        socketUser !== null &&
+        socketUser === this.auth.currentUser,
       createSocket: (url, protocols) => new WebSocket(url, protocols),
       getTokenRemainingMs: (token) => this.auth.getTokenRemainingMs(token),
       getProtocols: async (forceRefresh) => {
@@ -516,6 +525,7 @@ class Connection {
         );
         const token = await tokenProvider(forceRefresh);
         tokenProvider.assertCurrentUser();
+        socketUser = this.auth.currentUser;
         return createGameSocketProtocols(token);
       },
       isActive: () =>
@@ -1613,7 +1623,7 @@ class Connection {
       isOnline: () => typeof navigator === "undefined" || navigator.onLine,
       submit: (record) => this.submitRematchEnd(record),
       onError: (error) => console.error("Error ending rematch series:", error),
-      onConfirmed: () => {
+      onSettled: () => {
         this.notifyNavigationGamesChanged();
         if (
           this.activeContext?.inviteId === inviteId &&
@@ -1635,7 +1645,9 @@ class Connection {
     return (
       !!loginUid &&
       this.isCurrentAuthUser(loginUid) &&
-      !!this.getRematchEndDelivery(loginUid, inviteId).pending
+      isUnconditionalRematchEnd(
+        this.getRematchEndDelivery(loginUid, inviteId).pending,
+      )
     );
   }
 
@@ -1667,13 +1679,33 @@ class Connection {
     }
   }
 
-  private confirmRematchEndFromMetadata(
+  private reconcileRematchEnd(
     loginUid: string,
-    inviteId: string,
+    invite: InviteMetadataSnapshot,
   ): void {
+    const { inviteId } = invite;
     const delivery = this.getRematchEndDelivery(loginUid, inviteId);
     const record = delivery.pending;
     if (!record) return;
+    if (!rematchSeriesEnded(invite)) {
+      if (isUnconditionalRematchEnd(record)) return;
+      if (
+        isPendingRematchForActor(
+          invite,
+          record.actorUid,
+          inviteId,
+          record.matchId,
+        )
+      ) {
+        delivery.rememberCancellation(record.operationId);
+        return;
+      }
+      const target = parseInviteMatchIndex(inviteId, record.matchId);
+      const approved = getLatestApprovedRematchIndex(invite);
+      if (target === null || approved < target) return;
+      if (record.cancelPending) return delivery.confirm();
+      if (approved === target) return;
+    }
     const moves = this.moveDeliveries.get(
       moveDeliveryStorageKey({
         loginUid,
@@ -1729,19 +1761,63 @@ class Connection {
       {},
     );
     tokenProvider.assertCurrentUser();
-    if (rematchSeriesEnded(metadata.snapshot)) {
+    const { inviteId, matchId, actorUid, operationId } = record;
+    const pending =
+      record.cancelPending !== false &&
+      isPendingRematchForActor(metadata.snapshot, actorUid, inviteId, matchId);
+    if (
+      rematchSeriesEnded(metadata.snapshot) ||
+      (record.cancelPending && !pending)
+    ) {
       const context = currentContext();
       if (context)
         this.applyInviteMetadata(context, metadata.snapshot, metadata.viewer);
       return;
     }
-    const response = await endRematchViaApi(
-      {
-        operationId: record.operationId,
-        inviteId: record.inviteId,
-      },
-      tokenProvider,
-    );
+    // Older journals did not distinguish cancellation from ending a completed rematch.
+    if (record.cancelPending === undefined && matchId !== inviteId) {
+      const delivery = this.getRematchEndDelivery(record.loginUid, inviteId);
+      if (pending) {
+        delivery.rememberCancellation(operationId);
+      } else {
+        const latest = selectInviteMatch(inviteId, metadata.snapshot, actorUid);
+        if (latest.matchId !== matchId) return;
+        const { snapshot } = await readMatchSyncViaApi(
+          inviteId,
+          matchId,
+          tokenProvider,
+        );
+        tokenProvider.assertCurrentUser();
+        const current = delivery.pending;
+        if (
+          current?.operationId !== operationId ||
+          current.cancelPending ||
+          !isCompletedMatchPair(snapshot)
+        )
+          return;
+      }
+    }
+    let response;
+    try {
+      response = await endRematchViaApi(
+        {
+          operationId,
+          inviteId,
+          ...(pending && { pendingMatchId: matchId }),
+        },
+        tokenProvider,
+      );
+    } catch (error) {
+      tokenProvider.assertCurrentUser();
+      if (
+        pending &&
+        error instanceof GameplayApiError &&
+        error.code === "failed-precondition" &&
+        error.message === "rematch-no-longer-pending"
+      )
+        return;
+      throw error;
+    }
     tokenProvider.assertCurrentUser();
     const context = currentContext();
     if (context && this.inviteMetadataState) {
@@ -1753,7 +1829,7 @@ class Connection {
     }
   }
 
-  public sendEndMatchIndicator(): boolean {
+  public sendEndMatchIndicator(cancelPending = false): boolean {
     const context = this.requireWritableContext(
       undefined,
       "sendEndMatchIndicator",
@@ -1773,6 +1849,7 @@ class Connection {
       inviteId: context.inviteId,
       matchId: context.matchId,
       actorUid: context.actorUid,
+      cancelPending,
       operationId: crypto.randomUUID(),
     });
   }
@@ -1782,12 +1859,22 @@ class Connection {
       undefined,
       "sendRematchProposal",
     );
-    if (!writableContext || this.pendingRematchProposal) {
+    if (
+      !writableContext ||
+      writableContext.role === "watch" ||
+      this.pendingRematchProposal
+    ) {
       return false;
     }
+    const {
+      inviteId,
+      loginUid,
+      role,
+      matchId: previousMatchId,
+    } = writableContext;
     const sessionGuard = this.createMatchContextGuard(
-      writableContext.inviteId,
-      writableContext.matchId,
+      inviteId,
+      previousMatchId,
     );
     let tokenProvider: AuthTokenProvider & {
       readonly assertCurrentUser: () => void;
@@ -1799,102 +1886,88 @@ class Connection {
     } catch {
       return false;
     }
-    if (
-      !this.latestInvite ||
-      writableContext.role === "watch" ||
-      this.isRematchEndPending(writableContext.inviteId) ||
-      getNextRematchProposalIndex(this.latestInvite, writableContext.role) ===
-        null
-    ) {
-      return false;
-    }
+    const end = this.getRematchEndDelivery(loginUid, inviteId);
+    const nextProposalIndex = () =>
+      this.latestInvite && !end.pending
+        ? getNextRematchProposalIndex(this.latestInvite, role)
+        : null;
+    const targetIndex = nextProposalIndex();
+    if (targetIndex === null) return false;
 
     onAccepted?.();
-    const previousMatchId = writableContext.matchId;
-    const previousMatchPair = previousMatchId
-      ? this.getCachedHistoricalMatchPair(previousMatchId)
-      : null;
-
-    const inviteId = writableContext.inviteId;
-    const operationId = crypto.randomUUID();
-    this.pendingRematchProposal = {
+    const previousMatchPair =
+      this.getCachedHistoricalMatchPair(previousMatchId);
+    const proposal = {
       contextId: writableContext.contextId,
-      inviteId,
-      operationId,
+      operationId: crypto.randomUUID(),
     };
+    this.pendingRematchProposal = proposal;
 
     void (async () => {
       await this.flushPendingMoves(writableContext);
       tokenProvider.assertCurrentUser();
-      const response = await proposeRematchViaApi(
-        {
-          operationId,
-          inviteId,
-          emojiId: getPlayersEmojiId(),
-          aura: storage.getPlayerEmojiAura("none"),
-        },
-        tokenProvider,
-      );
+      if (this.pendingRematchProposal !== proposal) return;
+      if (nextProposalIndex() !== targetIndex) {
+        this.pendingRematchProposal = null;
+        this.maybeRefreshContextAfterRematchMetadata(writableContext);
+        return;
+      }
+      const { match, matchId, actorUid, rematches } =
+        await proposeRematchViaApi(
+          {
+            operationId: proposal.operationId,
+            inviteId,
+            emojiId: getPlayersEmojiId(),
+            aura: storage.getPlayerEmojiAura("none"),
+          },
+          tokenProvider,
+        );
       this.notifyNavigationGamesChanged();
-      if (this.pendingRematchProposal?.operationId === operationId) {
+      if (this.pendingRematchProposal === proposal) {
         this.pendingRematchProposal = null;
       }
       tokenProvider.assertCurrentUser();
-      if (!sessionGuard()) {
-        return;
-      }
+      if (!sessionGuard()) return;
+      const metadata = this.inviteMetadataState;
+      metadata?.confirmRematches(actorUid, rematches);
       if (this.rematchSeriesEndIsIndicated()) {
-        this.inviteMetadataState?.confirmRematches(
-          response.actorUid,
-          response.rematches,
-        );
-        if (this.inviteMetadataState) {
-          this.applyInviteMetadata(
-            writableContext,
-            this.inviteMetadataState.snapshot,
-          );
-        }
+        if (metadata)
+          this.applyInviteMetadata(writableContext, metadata.snapshot);
         this.inviteMetadataSubscription?.channel.requestRefresh();
         return;
       }
-      this.stopObservingAllMatches();
-      this.cleanupInviteMetadataObserver();
-      this.cleanupInviteReactionObserver();
-      this.wagerClient.cleanupWagerObserver();
-      const nextMatch = response.match as Match;
-      this.myMatch = nextMatch;
-      this.inviteMetadataState?.confirmRematches(
-        response.actorUid,
-        response.rematches,
-      );
-      if (this.latestInvite && this.inviteMetadataState) {
-        this.latestInvite = {
-          ...this.inviteMetadataState.snapshot,
-        };
-      }
+      this.beginConnectAttempt();
+      this.myMatch = match;
+      if (metadata) this.latestInvite = metadata.snapshot;
       const rematchContext = this.buildRuntimeContext(
         inviteId,
-        response.matchId,
-        writableContext.loginUid,
-        response.actorUid,
-        writableContext.role,
+        matchId,
+        loginUid,
+        actorUid,
+        role,
         true,
         this.sessionEpoch,
       );
       this.activateContext(rematchContext, "rematch-proposed");
-      this.wagerClient.updateWagerStateForCurrentMatch();
-      this.observeInviteReactions(rematchContext);
-      this.observeInviteMetadata(rematchContext);
-      this.wagerClient.observeWagers(rematchContext);
-      console.log("Successfully updated match and rematches");
+      this.getMoveDelivery(
+        { loginUid, inviteId, matchId, playerId: actorUid },
+        match,
+      );
       didJustCreateRematchProposalSuccessfully(
-        inviteId,
-        nextMatch,
+        matchId,
+        match,
         previousMatchId,
         previousMatchPair,
       );
+      this.ensureMatchSyncSubscription(rematchContext, []);
+      this.maybeRefreshContextAfterRematchMetadata(rematchContext);
+      this.wagerClient.updateWagerStateForCurrentMatch();
+      if (this.wagerClient.hasConfirmedSnapshot()) didReceiveInitialWagers();
+      this.observeInviteReactions(rematchContext);
+      this.observeInviteMetadata(rematchContext);
+      this.wagerClient.observeWagers(rematchContext);
     })().catch((error) => {
-      if (this.pendingRematchProposal?.operationId === operationId) {
+      if (this.pendingRematchProposal === proposal) {
         this.pendingRematchProposal = null;
       }
       if (!sessionGuard()) {
@@ -2002,6 +2075,7 @@ class Connection {
     return {
       inviteId: this.inviteId,
       activeMatchId,
+      activeMatchIndex,
       hasSeries: matches.length > 1,
       matches,
     };
@@ -2992,7 +3066,14 @@ class Connection {
         submitMoveViaApi(
           request,
           this.getUserBoundAuthTokenProvider(scope.loginUid),
-          options,
+          {
+            ...options,
+            socket:
+              this.activeContext?.loginUid === scope.loginUid &&
+              this.gameSocket?.canSubmitMove(scope)
+                ? this.gameSocket
+                : null,
+          },
         ),
       read: async (options) => {
         const response = await readMatchSnapshotViaApi(
@@ -3118,12 +3199,6 @@ class Connection {
     });
   }
 
-  private rematchSeriesEndIsIndicatedForInvite(
-    invite: Invite | null | undefined,
-  ): boolean {
-    return rematchSeriesEnded(invite);
-  }
-
   private getLatestMatchIdForActor(
     inviteId: string,
     invite: Invite,
@@ -3134,41 +3209,48 @@ class Connection {
     });
   }
 
-  private maybeRefreshContextAfterRematchMetadata(
-    context: MatchRuntimeContext,
-  ): void {
-    if (!this.latestInvite) {
-      return;
-    }
-    if (!this.isContextActive(context.contextId, context.sessionEpoch)) {
-      return;
-    }
+  private rematchTarget(context: MatchRuntimeContext) {
     if (
-      this.pendingRematchProposal?.inviteId === context.inviteId &&
-      this.pendingRematchProposal.contextId === context.contextId
-    ) {
-      return;
-    }
-    if (!context.canWrite || !context.actorUid) {
-      return;
-    }
-    if (
-      this.rematchSeriesEndIsIndicatedForInvite(this.latestInvite) ||
-      this.isRematchEndPending(context.inviteId, context.loginUid)
-    ) {
-      return;
-    }
-    const next = this.getLatestMatchIdForActor(
+      !this.latestInvite ||
+      !context.canWrite ||
+      !context.actorUid ||
+      this.pendingRematchProposal?.contextId === context.contextId
+    )
+      return null;
+    const target = this.getLatestMatchIdForActor(
       context.inviteId,
       this.latestInvite,
       context.actorUid,
     );
-    if (next.hasPendingProposal) {
-      didDiscoverExistingRematchProposalWaitingForResponse();
-    }
-    if (next.matchId === context.matchId) {
+    return { ...target, switching: target.matchId !== context.matchId };
+  }
+
+  private maybeRefreshContextAfterRematchMetadata(
+    context: MatchRuntimeContext,
+  ): void {
+    if (!this.isContextActive(context.contextId, context.sessionEpoch)) return;
+    const next = this.rematchTarget(context);
+    if (!next) return;
+    if (!next.switching) {
+      if (
+        !next.hasPendingProposal &&
+        this.latestInvite?.guestId &&
+        this.matchSyncSubscription?.players.size === 0
+      ) {
+        this.observeMatch(
+          this.getOpponentId(context.actorUid),
+          context.matchId,
+          context,
+        );
+      }
       return;
     }
+    if (this.rematchSeriesEndIsIndicated()) this.stopObservingAllMatches();
+    if (
+      this.inviteMetadataBootstrapController ||
+      this.inviteMetadataSubscription?.channel.retryDelayMs
+    )
+      return;
     this.logContextEvent("ctx.write.retry", {
       reason: "rematch-context-rotate",
       inviteId: context.inviteId,
@@ -3276,9 +3358,12 @@ class Connection {
           readRevisions.set(key, delivery.confirmationVersion);
         }
       }
-      const selection = this.isRematchEndPending(inviteId, uid)
-        ? "approved"
-        : "current";
+      const selection =
+        this.isRematchEndPending(inviteId, uid) ||
+        (cachedMetadataState &&
+          rematchSeriesEnded(cachedMetadataState.snapshot))
+          ? "approved"
+          : "current";
       const initial = firstRead
         ? takeInitialGameBootstrap(
             inviteId,
@@ -3408,7 +3493,7 @@ class Connection {
             match,
             selection,
             matchesSelection,
-            actorMatch,
+            actorMatch: actorMatch ? { ...actorMatch } : null,
           };
         };
 
@@ -3439,9 +3524,7 @@ class Connection {
         }
         const { actorUid, role } = current.viewer;
         const { matchId } = current.selection;
-        if (rematchSeriesEnded(current.invite)) {
-          this.confirmRematchEndFromMetadata(uid, inviteId);
-        }
+        this.reconcileRematchEnd(uid, current.invite);
         if (!isConnectActive()) return;
         const canWrite = role !== "watch" && !!actorUid;
         let myMatch: Match | null = null;
@@ -3531,6 +3614,7 @@ class Connection {
           return;
         }
         const { invite: workingInvite, viewer, match } = current;
+        const previousMatchId = this.activeContext?.matchId ?? null;
         const preserveWagerInvite = { inviteId, loginUid: uid };
         this.connectAttemptCleanup = null;
         this.inviteMetadataBootstrapController = null;
@@ -3603,19 +3687,26 @@ class Connection {
           return;
         }
 
-        didRecoverMyMatch(myMatch!, matchId);
+        didRecoverMyMatch(myMatch!, matchId, previousMatchId);
         if (!isConnectActive()) return;
-        if (this.isRematchEndPending(inviteId, uid)) {
-          didReceiveRematchesSeriesEndIndicator();
+        const end = this.getRematchEndDelivery(uid, inviteId);
+        if (end.pending) {
+          if (isUnconditionalRematchEnd(end.pending))
+            didReceiveRematchesSeriesEndIndicator();
           if (!isConnectActive()) return;
-          this.getRematchEndDelivery(uid, inviteId).refresh();
+          end.refresh();
           if (!isConnectActive()) return;
         }
         if (current.selection.hasPendingProposal) {
           didDiscoverExistingRematchProposalWaitingForResponse();
           if (!isConnectActive()) return;
-        }
-        if (role === "host") {
+          this.ensureMatchSyncSubscription(
+            nextContext,
+            [],
+            match,
+            isConnectActive,
+          );
+        } else if (role === "host") {
           if (workingInvite.guestId) {
             this.observeMatch(
               workingInvite.guestId,
@@ -3654,12 +3745,34 @@ class Connection {
         }
         if (isPendingLocalInviteCreation) {
           didFailToLoadPendingInvite();
-        } else if (!this.activeContext) {
+        } else if (
+          !this.activeContext ||
+          (!this.matchSyncSubscription && this.rematchSeriesEndIsIndicated())
+        ) {
           didFailToLoadGame();
+        } else if (
+          this.activeContext.inviteId === inviteId &&
+          this.rematchTarget(this.activeContext)?.switching
+        ) {
+          const channel = this.inviteMetadataSubscription?.channel;
+          if (error instanceof GameBootstrapApiError) {
+            if (
+              error.code === "timeout" ||
+              error.status === 429 ||
+              (error.status ?? 0) >= 500
+            )
+              channel?.scheduleRefresh(error.retryAfterMs);
+          } else if (error instanceof TypeError) channel?.scheduleRefresh();
         }
         console.error("Failed to connect to invite:", error);
       })
-      .finally(releaseDeliveries);
+      .finally(() => {
+        if (this.inviteMetadataBootstrapController === controller) {
+          this.inviteMetadataBootstrapController = null;
+          this.inviteBootstrapLoginUid = null;
+        }
+        releaseDeliveries();
+      });
   }
 
   public tryNavigateWatchOnlyToLatestApprovedMatch(): boolean {
@@ -3751,10 +3864,8 @@ class Connection {
       return;
     }
     if (viewer) this.inviteMetadataViewer = viewer;
-    if (rematchSeriesEnded(snapshot)) {
-      this.confirmRematchEndFromMetadata(context.loginUid, context.inviteId);
-    }
     const next = state.snapshot;
+    this.reconcileRematchEnd(context.loginUid, next);
     this.latestInvite = { ...next };
     this.automatchClient.reconcilePendingRequest(
       context.loginUid,
@@ -3787,17 +3898,12 @@ class Connection {
     const rematchesChanged =
       !rematchSeriesEqual(previous.hostRematches, next.hostRematches) ||
       !rematchSeriesEqual(previous.guestRematches, next.guestRematches);
-    if (!rematchesChanged && !notifyInitially) return;
-    if (this.rematchSeriesEndIsIndicatedForInvite(next)) {
-      if (
-        notifyInitially ||
-        !this.rematchSeriesEndIsIndicatedForInvite(previous)
-      ) {
+    if (rematchSeriesEnded(next)) {
+      if (notifyInitially || !rematchSeriesEnded(previous))
         didReceiveRematchesSeriesEndIndicator();
-      }
     } else if (
-      next.hostRematches.indices.length > 0 ||
-      next.guestRematches.indices.length > 0
+      (rematchesChanged || notifyInitially) &&
+      (next.hostRematches.indices.length || next.guestRematches.indices.length)
     ) {
       didUpdateRematchSeriesMetadata();
     }
@@ -3822,6 +3928,9 @@ class Connection {
     const channel = new InviteMetadataChannel({
       feed: this.gameSocket?.feed("metadata"),
       inviteId: context.inviteId,
+      needsHttpRefresh: () =>
+        !this.inviteMetadataBootstrapController &&
+        !!this.rematchTarget(context)?.switching,
       ...(initialSnapshot === undefined ? {} : { initialSnapshot }),
       createSocket: (url, protocols) => new WebSocket(url, protocols),
       getTokenRemainingMs: (token) => this.auth.getTokenRemainingMs(token),
@@ -4218,27 +4327,16 @@ class Connection {
       snapshot.guestPlayerId !== (this.latestInvite?.guestId ?? null)
     )
       return;
-    if (context.canWrite && context.actorUid) {
-      this.pendingMatchCompletions
-        .get(
-          moveDeliveryStorageKey({
-            loginUid: context.loginUid,
-            inviteId: context.inviteId,
-            matchId: context.matchId,
-            playerId: context.actorUid,
-          }),
-        )
-        ?.observe(snapshot);
-    }
+    const matchFor = (playerId: string) =>
+      playerId === snapshot.hostPlayerId
+        ? snapshot.hostMatch
+        : playerId === snapshot.guestPlayerId
+          ? snapshot.guestMatch
+          : null;
     const matches = new Map<string, Match>();
     for (const playerId of players) {
       if (context.canWrite && context.actorUid === playerId) continue;
-      const match =
-        playerId === snapshot.hostPlayerId
-          ? snapshot.hostMatch
-          : playerId === snapshot.guestPlayerId
-            ? snapshot.guestMatch
-            : null;
+      const match = matchFor(playerId);
       const key = `${context.matchId}_${playerId}`;
       if (match) {
         this.observedMatchSnapshots.set(key, match);
@@ -4247,7 +4345,36 @@ class Connection {
         this.observedMatchSnapshots.delete(key);
       }
     }
-    didReceiveMatchUpdates(matches, context.matchId, isActive);
+    let ownUpdate: OwnMatchUpdate | undefined;
+    if (context.canWrite && context.actorUid) {
+      const key = moveDeliveryStorageKey({
+        loginUid: context.loginUid,
+        inviteId: context.inviteId,
+        matchId: context.matchId,
+        playerId: context.actorUid,
+      });
+      this.pendingMatchCompletions.get(key)?.observe(snapshot);
+      const actor = matchFor(context.actorUid);
+      const local = this.myMatch;
+      if (actor && local && actor.color === local.color) {
+        const movesAdvanced =
+          this.moveDeliveries.get(key)?.acceptLiveAdvance(local, actor) ??
+          false;
+        const status =
+          local.status === "surrendered" ? local.status : actor.status;
+        const timer =
+          local.timer.state === "finished" ? local.timer : actor.timer;
+        if (
+          movesAdvanced ||
+          status !== local.status ||
+          !matchTimersEqual(timer, local.timer)
+        ) {
+          this.myMatch = { ...(movesAdvanced ? actor : local), status, timer };
+          ownUpdate = { match: this.myMatch, movesAdvanced };
+        }
+      }
+    }
+    didReceiveMatchUpdates(matches, context.matchId, isActive, ownUpdate);
   }
 
   private stopObservingAllMatches(): void {

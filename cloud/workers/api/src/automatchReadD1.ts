@@ -87,25 +87,24 @@ export async function readAutomatchResourceSnapshot<Root extends AutomatchRoot>(
   return { mode, pending, value };
 }
 
-export async function readGuardedInvite(
-  db: D1Database,
+export function prepareGuardedInviteRead(
+  session: D1DatabaseSession,
+  inviteId: string,
+): D1PreparedStatement[] {
+  return [
+    prepareAutomatchRuntimeControlRead(session),
+    prepareInviteSourceControlRead(session),
+    prepareGameSessionResourceTransitionRead(session, inviteId),
+    prepareInviteSourceSnapshotRead(session, inviteId),
+  ];
+}
+
+export function parseGuardedInviteRead(
   inviteId: string,
   kind: "metadata" | "room" | "withEntry",
-  signal?: AbortSignal,
+  results: D1Result[],
 ) {
-  signal?.throwIfAborted();
-  const session = db.withSession("first-primary");
-  const [modeRows, controlRows, pendingRows, sourceRows, entryRows] =
-    await session.batch([
-      prepareAutomatchRuntimeControlRead(session),
-      prepareInviteSourceControlRead(session),
-      prepareGameSessionResourceTransitionRead(session, inviteId),
-      prepareInviteSourceSnapshotRead(session, inviteId),
-      ...(kind === "withEntry"
-        ? [prepareRecordRead(session, "automatch", inviteId)]
-        : []),
-    ]);
-  signal?.throwIfAborted();
+  const [modeRows, controlRows, pendingRows, sourceRows, entryRows] = results;
   const mode = parseAutomatchRuntimeControlRow(modeRows!.results[0]);
   const control = parseInviteSourceControlRow(controlRows!.results[0]);
   if (kind === "room") {
@@ -124,6 +123,22 @@ export async function readGuardedInvite(
     entry: entry ? decodeSnapshot("automatch", entry as RecordRow).value : null,
     invite: decodeInviteSourceSnapshot(inviteId, sourceRows!.results[0]).value,
   };
+}
+
+export async function readGuardedInvite(
+  db: D1Database,
+  inviteId: string,
+  kind: "metadata" | "room" | "withEntry",
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const session = db.withSession("first-primary");
+  const statements = prepareGuardedInviteRead(session, inviteId);
+  if (kind === "withEntry")
+    statements.push(prepareRecordRead(session, "automatch", inviteId));
+  const results = await session.batch(statements);
+  signal?.throwIfAborted();
+  return parseGuardedInviteRead(inviteId, kind, results);
 }
 
 export async function readInviteMetadata(

@@ -416,15 +416,24 @@ test("structural game-session mutations stay behind the gameplay API", () => {
     connectionSource.indexOf("public sendRematchProposal"),
     connectionSource.indexOf("public rematchSeriesEndIsIndicated"),
   );
-  assert.ok(
-    rematchSource.indexOf("proposeRematchViaApi") <
-      rematchSource.indexOf("stopObservingAllMatches"),
-  );
+  const proposalIndex = rematchSource.indexOf("await proposeRematchViaApi(");
+  assert.ok(proposalIndex >= 0);
+  assert.ok(proposalIndex < rematchSource.indexOf("this.activateContext("));
+  assert.doesNotMatch(rematchSource, /this\.stopObservingAllMatches\(/);
   assert.match(
     rematchSource,
     /getUserBoundAuthTokenProvider\(\s*writableContext\.loginUid,?\s*\)/,
   );
   assert.match(rematchSource, /pendingRematchProposal/);
+
+  const activateContextSource = connectionSource.slice(
+    connectionSource.indexOf("private activateContext("),
+    connectionSource.indexOf("private clearActiveContext("),
+  );
+  assert.match(
+    activateContextSource,
+    /this\.stopObservingAllMatches\(\)[\s\S]*this\.activeContext\s*=/,
+  );
 
   const createInviteSource = connectionSource.slice(
     connectionSource.indexOf("public async createInvite"),

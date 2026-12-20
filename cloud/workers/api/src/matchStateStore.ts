@@ -35,7 +35,7 @@ import type {
   MatchStateEventEffectsWireRequest,
 } from "./matchStateWire.ts";
 import {
-  isSubmitMoveRequest,
+  isMoveInput,
   isSurrenderMatchRequest,
   type SubmitMoveResponse,
   type SurrenderMatchResponse,
@@ -495,7 +495,7 @@ export class MatchStateStore {
     this.options.assertTimerWriter?.();
     const { epoch, ...request } = input;
     validEpoch(epoch);
-    if (!isSubmitMoveRequest(request)) {
+    if (!isMoveInput(request)) {
       throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
     }
     return this.storage.transactionSync(() => {

@@ -1,5 +1,5 @@
 import type {
-  SubmitMoveRequest,
+  MoveInput,
   SurrenderMatchRequest,
 } from "@mons/shared/game-sessions";
 import type {
@@ -88,7 +88,7 @@ export type MatchStateCreateResult = {
   changedMatchIds: string[];
 };
 
-export type MatchStateMoveRequest = SubmitMoveRequest & { epoch: number };
+export type MatchStateMoveRequest = MoveInput & { epoch: number };
 export type MatchStateSurrenderRequest = SurrenderMatchRequest & {
   epoch: number;
 };

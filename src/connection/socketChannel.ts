@@ -23,7 +23,7 @@ type ChannelSocket = Pick<
   | "send"
   | "close"
 > &
-  Partial<Pick<WebSocket, "protocol">>;
+  Partial<Pick<WebSocket, "protocol" | "bufferedAmount">>;
 
 type ReconnectReason = "failure" | "renewal";
 
@@ -148,6 +148,27 @@ export class SocketChannel<TMessage> {
     return (
       this.feedCurrent?.() ?? (this.socket !== null && this.handshake === null)
     );
+  }
+
+  sendIfReady(payload: string): boolean {
+    const socket = this.socket;
+    if (
+      !socket ||
+      !this.isCurrent(socket) ||
+      !this.healthy ||
+      !this.canConnect() ||
+      socket.readyState !== 1 ||
+      (socket.bufferedAmount ?? 0) > 64 * 1024 ||
+      (this.authRefreshAt !== null && this.now() >= this.authRefreshAt)
+    )
+      return false;
+    try {
+      socket.send(payload);
+      return true;
+    } catch {
+      this.fail(socket);
+      return false;
+    }
   }
 
   stop(): void {
