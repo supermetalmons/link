@@ -4,6 +4,7 @@ import {
   beginApplicationAdmission,
   blockApplicationAdmission,
   completeApplicationAdmission,
+  type AdmittedRoomInvite,
   type ApplicationAdmission,
   type ApplicationOperation,
   type MoveAdmission,
@@ -19,6 +20,7 @@ import { propagateApplicationRoomAdmission } from "./applicationRoomRpc.ts";
 type BackgroundContext = Pick<ExecutionContext, "waitUntil">;
 const operationScope = new AsyncLocalStorage<{
   admission: ApplicationAdmission;
+  roomInvite: AdmittedRoomInvite | undefined;
   tasks: ApplicationAdmissionTasks;
   context: BackgroundContext | undefined;
 }>();
@@ -91,6 +93,14 @@ export function currentApplicationAdmission():
   return operationScope.getStore()?.admission;
 }
 
+export function takeAdmittedRoomInvite(): AdmittedRoomInvite | undefined {
+  const scope = operationScope.getStore();
+  if (!scope?.roomInvite) return;
+  const invite = scope.roomInvite;
+  scope.roomInvite = undefined;
+  return invite;
+}
+
 export function applicationWaitUntil(promise: Promise<unknown>): void {
   const scope = operationScope.getStore();
   if (!scope?.context) throw new ApplicationDataUnavailable();
@@ -158,29 +168,33 @@ export async function runApplicationOperation<
   parent?: ApplicationAdmission,
 ): Promise<T> {
   const database = env.PROFILE_GAMES_DB;
-  const { admission, move } = await beginApplicationAdmission(
+  const started = await beginApplicationAdmission(
     database,
     operation,
     dataEpoch,
     Date.now(),
     parent,
   );
+  const { admission, move, roomInvite } = started;
   const tasks = new ApplicationAdmissionTasks(
-    () => completeApplicationAdmission(database, admission),
+    () => completeApplicationAdmission(database, started),
     () => blockApplicationAdmission(database, admission, "operation-failed"),
   );
   let failed = true;
-  return operationScope.run({ admission, tasks, context: ctx }, async () => {
-    try {
-      const result = await work(
-        applicationExecutionEnv(env, admission),
-        ctx ? trackContext(ctx, tasks) : undefined,
-        move,
-      );
-      failed = false;
-      return result;
-    } finally {
-      await tasks.finish(failed);
-    }
-  });
+  return operationScope.run(
+    { admission, roomInvite, tasks, context: ctx },
+    async () => {
+      try {
+        const result = await work(
+          applicationExecutionEnv(env, admission),
+          ctx ? trackContext(ctx, tasks) : undefined,
+          move,
+        );
+        failed = false;
+        return result;
+      } finally {
+        await tasks.finish(failed);
+      }
+    },
+  );
 }

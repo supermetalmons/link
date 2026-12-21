@@ -1,5 +1,6 @@
 import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import type { InviteDocument } from "@mons/shared/invite-records";
+import type { RoomInviteRead } from "./applicationAdmissions.ts";
 import {
   INVITE_METADATA_REFRESH_MS,
   INVITE_METADATA_SOCKET_PROTOCOL,
@@ -113,7 +114,10 @@ function legacyWagers(read: WagerRead): InviteWagersReadResult {
 }
 
 type InviteChannelsDependencies = {
-  readInvite: (inviteId: string) => Promise<InviteDocument | null>;
+  readInvite: (
+    inviteId: string,
+    read: RoomInviteRead,
+  ) => Promise<InviteDocument | null>;
   readWagerStates: (inviteId: string) => Promise<WagerStateSnapshot[]>;
   scheduleAlarm: (atMs: number) => Promise<void>;
   capacityFull: (role: SocketRole) => boolean;
@@ -198,6 +202,10 @@ export class InviteChannelsRoom {
 
   invalidationGeneration(): number {
     return this.inviteInvalidationGeneration;
+  }
+
+  refreshGeneration(): number {
+    return this.metadataRefreshGeneration;
   }
 
   invalidate(): void {
@@ -382,6 +390,35 @@ export class InviteChannelsRoom {
     );
   }
 
+  private freshMetadata(): MetadataRead | null {
+    return this.metadataResult &&
+      this.metadataCurrent(this.metadataResult) &&
+      Date.now() - this.metadataCheckedAt < INVITE_METADATA_REFRESH_MS
+      ? this.metadataResult
+      : null;
+  }
+
+  private metadataRead(inviteId: string): RoomInviteRead {
+    return {
+      inviteId,
+      refreshGeneration: this.metadataRefreshGeneration,
+      invalidationGeneration: this.inviteInvalidationGeneration,
+    };
+  }
+
+  planMetadataRead(
+    inviteId: string,
+    fresh = false,
+  ): RoomInviteRead | undefined {
+    if (
+      this.queuedMetadataRead ||
+      this.activeMetadataRead ||
+      (!fresh && this.freshMetadata())
+    )
+      return;
+    return this.metadataRead(inviteId);
+  }
+
   private wagersCurrent(result: WagerRead): boolean {
     return (
       this.wagerResult === result &&
@@ -401,9 +438,10 @@ export class InviteChannelsRoom {
     const previous = this.metadataResult;
     this.metadataResult = null;
     for (let attempt = 0; attempt < 3; attempt++) {
+      const read = this.metadataRead(inviteId);
       const generation = ++this.metadataRefreshGeneration;
-      const invalidationGeneration = this.inviteInvalidationGeneration;
-      const value = await this.dependencies.readInvite(inviteId);
+      const { invalidationGeneration } = read;
+      const value = await this.dependencies.readInvite(inviteId, read);
       const source = normalizeInviteMetadata(inviteId, value);
       if (invalidationGeneration !== this.inviteInvalidationGeneration)
         continue;
@@ -539,12 +577,8 @@ export class InviteChannelsRoom {
         const result = await pending;
         if (this.metadataCurrent(result)) return result.metadata;
       }
-      if (
-        this.metadataResult &&
-        this.metadataCurrent(this.metadataResult) &&
-        Date.now() - this.metadataCheckedAt < INVITE_METADATA_REFRESH_MS
-      )
-        return this.metadataResult.metadata;
+      const cached = this.freshMetadata();
+      if (cached) return cached.metadata;
     }
     return (await this.readMetadataSnapshot(inviteId)).metadata;
   }

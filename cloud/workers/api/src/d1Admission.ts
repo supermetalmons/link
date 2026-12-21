@@ -1,4 +1,4 @@
-const ADMISSION_MAX_ATTEMPTS = 3;
+export const ADMISSION_MAX_ATTEMPTS = 3;
 
 type MaybePromise<T> = T | Promise<T>;
 
