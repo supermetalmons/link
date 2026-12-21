@@ -10,6 +10,8 @@ The [data boundary inventory](data-boundaries.md) records persistence and transp
 
 The invite Durable Object owns active match records and timer claims. Gameplay D1 owns actor/match routes, immutable archived records, invite metadata, automatch, session receipts, discovery, projection outboxes, and locks. Events, Telegram delivery, and prize withdrawals have their own D1 databases.
 
+The API router lists the exact HTTP methods and paths eligible for read-only execution. These requests check the primary gameplay database before and after the handler and return maintenance if either check fails, the application is inactive, or the epoch or generation changes. They create no admission rows. Keep handlers that need writes, room calls, Queues, Workflows or background tasks on the regular admission path.
+
 Current timer starts live in the invite object's `match_state_timer_starts_canonical` table. Preserve verified local-layout metadata, writer guards, receipts, and retained outcomes. [Canonical timer storage](../scripts/deploy-cloudflare.md#canonical-timer-storage) defines initialization, replay, and release requirements.
 
 Worker and portable-runtime callers use typed domain repositories for matches, sessions, wagers, events, leases, Telegram delivery, and prize withdrawals. Event and session plans preserve their existing guarded commit stages. Compatibility codecs retain the exact persisted path encodings and replay digests; legacy-shaped test adapters live only with the tests.

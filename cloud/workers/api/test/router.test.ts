@@ -164,6 +164,82 @@ test("HTTP admission combines the gate and insert and skips preflight", async ()
   assert.deepEqual(calls, [0, 1, 2, 2]);
 });
 
+test("read handlers cannot write, start background work or invoke other services", async () => {
+  const response = await handleRequest(
+    request("/auth/identity", "GET"),
+    TELEGRAM_TEST_ENV,
+    {
+      auth: {
+        verifyIdentity: async (_, scoped, context) => {
+          const denied = /application-read-only-operation/;
+          assert.throws(() => context.waitUntil(Promise.resolve()), denied);
+          assert.throws(() => scoped.INVITE_REACTIONS, denied);
+          assert.throws(() => scoped.AUTH_RECOVERY_QUEUE, denied);
+          assert.throws(() => scoped.EVENT_PROGRESS_WORKFLOW, denied);
+          assert.throws(
+            () =>
+              scoped.PROFILE_DB.withSession().prepare("DELETE FROM profiles"),
+            denied,
+          );
+          assert.throws(
+            () =>
+              scoped.PROFILE_GAMES_DB.batch([
+                TELEGRAM_TEST_ENV.PROFILE_GAMES_DB.prepare("DELETE FROM games"),
+              ]),
+            denied,
+          );
+          return { uid: "login" };
+        },
+        readIdentity: async () => ({ ok: true, profile: null }),
+      },
+    },
+    ctx,
+  );
+  assert.equal(response.status, 200);
+});
+
+test("either failed primary check suppresses the read response", async () => {
+  for (const failAt of [1, 2]) {
+    const constraints: Array<string | undefined> = [];
+    let reads = 0;
+    const database = TELEGRAM_TEST_ENV.PROFILE_GAMES_DB;
+    const response = await handleRequest(
+      request("/auth/identity", "GET"),
+      {
+        ...TELEGRAM_TEST_ENV,
+        PROFILE_GAMES_DB: {
+          ...database,
+          withSession(constraint) {
+            constraints.push(constraint);
+            if (constraints.length === failAt)
+              throw new Error("D1 unavailable");
+            return database.withSession();
+          },
+        },
+      },
+      {
+        auth: {
+          verifyIdentity: async () => ({ uid: "login" }),
+          readIdentity: async () => {
+            reads++;
+            return { ok: true, profile: null };
+          },
+        },
+      },
+      ctx,
+    );
+    assert.equal(reads, failAt - 1);
+    assert.deepEqual(constraints, Array(failAt).fill("first-primary"));
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("X-Mons-Data-Status"), "maintenance");
+    assert.deepEqual(await response.json(), {
+      ok: false,
+      error: "maintenance",
+      dataEpoch: 1,
+    });
+  }
+});
+
 test("missing context rejects each protected route before method, origin, body, or dependencies", async () => {
   const { overrides, reads } = overridesFor();
   for (const { path } of contextRoutes) {
@@ -328,6 +404,8 @@ test("strict games require an upgrade before reading a board, starting a match o
   const strict: Env = { ...TELEGRAM_TEST_ENV, MOVE_PROTOCOL: "v2" };
   for (const path of [
     "/matches/snapshot",
+    "/matches/history",
+    "/invites/role/read",
     "/invites/game/matches/game/snapshot",
     "/invites/game/bootstrap",
     "/matches/timer/claim",
@@ -336,7 +414,10 @@ test("strict games require an upgrade before reading a board, starting a match o
     "/invites/join",
     "/automatch/start",
   ]) {
-    const get = path.endsWith("snapshot") || path.endsWith("bootstrap");
+    const get =
+      path.endsWith("snapshot") ||
+      path.endsWith("bootstrap") ||
+      path === "/matches/history";
     const incoming = request(path, get ? "GET" : "POST");
     const old = await handleFetch(incoming, strict, ctx);
     assert.equal(old.status, 426, path);

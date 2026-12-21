@@ -1,3 +1,4 @@
+import type { ApiEndpoint } from "@mons/shared/api-contracts";
 import { requireMoveProtocolV2 } from "./moveProtocol.ts";
 import {
   MATCH_MOVE_PATH,
@@ -14,6 +15,7 @@ import {
   readApplicationDataControl,
 } from "./applicationDataControl.ts";
 import { runApplicationOperation } from "./applicationExecution.ts";
+import { readOnlyApplicationEnv } from "./applicationReadOnly.ts";
 import type { MoveAdmission } from "./applicationAdmissions.ts";
 import {
   applicationContractResponse,
@@ -135,6 +137,30 @@ type RouteInput = {
   overrides: RequestDependencies;
   move?: MoveAdmission;
 };
+
+const readOnlyEndpoints = new Set<string>([
+  "GET /auth/identity",
+  "GET /auth/methods",
+  "GET /events/prizes",
+  "GET /events/snapshot",
+  "GET /matches/history",
+  "POST /invites/role/read",
+  "POST /leaderboards/read",
+  "POST /navigation/games/read",
+  "POST /profiles/canonical-id",
+  "POST /profiles/lookup",
+  "POST /wagers/frozen/read",
+] satisfies ApiEndpoint[]);
+
+async function readActiveGeneration(database: D1Database): Promise<number> {
+  const control = await readApplicationDataControl(database).catch(() => null);
+  if (
+    control?.phase !== "active" ||
+    control.dataEpoch !== APPLICATION_DATA_EPOCH
+  )
+    throw new ApplicationDataUnavailable();
+  return control.generation;
+}
 
 type HttpRoute = {
   matches: (pathname: string) => boolean;
@@ -342,6 +368,17 @@ async function dispatchRequest(
     }
   }
   try {
+    if (readOnlyEndpoints.has(`${request.method} ${pathname}`)) {
+      const generation = await readActiveGeneration(env.PROFILE_GAMES_DB);
+      const response = await run(readOnlyApplicationEnv(env), {
+        waitUntil() {
+          throw new Error("application-read-only-operation");
+        },
+      });
+      if ((await readActiveGeneration(env.PROFILE_GAMES_DB)) !== generation)
+        throw new ApplicationDataUnavailable();
+      return response;
+    }
     return await runApplicationOperation(
       env,
       request.method === "POST" && pathname === MATCH_MOVE_PATH
