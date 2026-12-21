@@ -77,6 +77,7 @@ import {
 } from "./matchStateTimerPolicy.ts";
 import { MAX_MATCH_STATE_RECORD_READS } from "./matchStateTypes.ts";
 import type {
+  CommittedMatchMove,
   MatchStateAuthority,
   MatchStateClaimTimerRequest,
   MatchStateCreateResult,
@@ -260,14 +261,18 @@ export class MatchStateStore {
     return row?.revision ?? 0;
   }
 
-  private bump(matchId: string): void {
-    if (this.revision(matchId) >= Number.MAX_SAFE_INTEGER) {
-      fail("match-state-revision-exhausted");
-    }
-    this.storage.sql.exec(
-      "INSERT INTO match_state_revisions_canonical(match_id, revision) VALUES (?, 1) ON CONFLICT(match_id) DO UPDATE SET revision = revision + 1",
-      matchId,
-    );
+  private bump(matchId: string): number {
+    const [row] = this.storage.sql
+      .exec<{ revision: number }>(
+        `INSERT INTO match_state_revisions_canonical(match_id, revision) VALUES (?, 1)
+         ON CONFLICT(match_id) DO UPDATE SET revision = revision + 1
+         WHERE revision < ? RETURNING revision`,
+        matchId,
+        Number.MAX_SAFE_INTEGER,
+      )
+      .toArray();
+    if (!row) fail("match-state-revision-exhausted");
+    return row.revision;
   }
 
   private putRecord(
@@ -491,14 +496,18 @@ export class MatchStateStore {
     );
   }
 
-  move(input: MatchStateMoveRequest): SubmitMoveResponse {
+  move(
+    input: MatchStateMoveRequest,
+    onApplied?: (move: CommittedMatchMove) => void,
+  ): SubmitMoveResponse {
     this.options.assertTimerWriter?.();
     const { epoch, ...request } = input;
     validEpoch(epoch);
     if (!isMoveInput(request)) {
       throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
     }
-    return this.storage.transactionSync(() => {
+    let applied: CommittedMatchMove | undefined;
+    const result = this.storage.transactionSync(() => {
       this.authority(input);
       this.target(input);
       const decision = decideMatchStateMove(
@@ -508,7 +517,14 @@ export class MatchStateStore {
       if (decision.outcome === "applied") {
         this.assertUnfenced(input, "move");
         this.putRecord(input.matchId, input.playerId, decision.value);
-        this.bump(input.matchId);
+        applied = {
+          epoch,
+          inviteId: input.inviteId,
+          matchId: input.matchId,
+          playerId: input.playerId,
+          revision: this.bump(input.matchId),
+          value: decision.value,
+        };
       }
       const base = {
         ok: true as const,
@@ -526,6 +542,8 @@ export class MatchStateStore {
           : { ...base, outcome: decision.outcome },
       );
     });
+    if (applied) onApplied?.(applied);
+    return result;
   }
 
   surrender(input: MatchStateSurrenderRequest): SurrenderMatchResponse {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import {
   MATCH_SYNC_REFRESH_MS,
@@ -46,6 +47,7 @@ import {
 } from "./socketTags.ts";
 import { isPendingTransition } from "./gameSessionIntentRecords.ts";
 import type {
+  CommittedMatchMove,
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
 } from "./matchStateTypes.ts";
@@ -85,6 +87,30 @@ type MatchRoomDependencies = {
   canReceive: InviteSocketAccessPolicy<MatchSyncMetadata>;
   socketSessions: SocketSessions;
 };
+
+function projectMove(
+  projection: NonNullable<MatchReadState["projection"]>,
+  move: CommittedMatchMove,
+) {
+  const { snapshot } = projection;
+  if (
+    move.inviteId !== snapshot.inviteId ||
+    move.matchId !== snapshot.matchId ||
+    move.epoch !== projection.sourceEpoch ||
+    move.revision !== projection.matchRevision + 1
+  )
+    return;
+  const host = move.playerId === snapshot.hostPlayerId && snapshot.hostMatch;
+  const guest = move.playerId === snapshot.guestPlayerId && snapshot.guestMatch;
+  if (!host && !guest) return;
+  return {
+    status: "changed" as const,
+    epoch: move.epoch,
+    revision: move.revision,
+    playerMatch: host ? move.value : snapshot.hostMatch,
+    opponentMatch: guest ? move.value : snapshot.guestMatch,
+  };
+}
 
 export class MatchSyncRoom {
   private readonly states = new Map<string, MatchReadState>();
@@ -185,14 +211,15 @@ export class MatchSyncRoom {
       !this.dependencies.snapshotsOnly &&
       previous &&
       createMatchSyncDelta(previous, next);
-    if (
-      previous &&
-      !delta &&
-      JSON.stringify({ ...snapshot, revision: previousRevision }) ===
-        JSON.stringify(previous)
-    ) {
-      this.updateSubscribers(snapshot.matchId, metadata, null);
-      return previous;
+    if (previous && !delta) {
+      const current = { ...snapshot, revision: previousRevision };
+      if (
+        JSON.stringify(current) === JSON.stringify(previous) ||
+        isDeepStrictEqual(current, previous)
+      ) {
+        this.updateSubscribers(snapshot.matchId, metadata, null);
+        return previous;
+      }
     }
     if (previousRevision >= Number.MAX_SAFE_INTEGER)
       throw new Error("match-sync-revision-exhausted");
@@ -271,6 +298,7 @@ export class MatchSyncRoom {
     state: MatchReadState,
     sourceEpoch: number,
     current: () => boolean,
+    move?: CommittedMatchMove,
   ) {
     const metadata = await this.dependencies.readMetadata(inviteId);
     if (!current()) return;
@@ -289,14 +317,29 @@ export class MatchSyncRoom {
       projection.snapshot.guestPlayerId === metadata.snapshot.guestId
         ? projection
         : undefined;
+    const projected =
+      move &&
+      reusable &&
+      state.inviteGeneration === this.dependencies.inviteGeneration()
+        ? projectMove(reusable, move)
+        : undefined;
     const pair = await this.readSyncState({
       inviteId,
       epoch: sourceEpoch,
       matchId,
       playerId: metadata.snapshot.hostId,
       opponentId: metadata.snapshot.guestId,
-      ...(reusable ? { knownRevision: reusable.matchRevision } : {}),
+      ...(reusable
+        ? { knownRevision: projected?.revision ?? reusable.matchRevision }
+        : {}),
     });
+    if (
+      projected &&
+      pair.status === "unchanged" &&
+      pair.revision === projected.revision &&
+      pair.epoch === projected.epoch
+    )
+      return { status: "ok" as const, metadata, pair: projected, reusable };
     return { status: "ok" as const, metadata, pair, reusable };
   }
 
@@ -304,6 +347,7 @@ export class MatchSyncRoom {
     inviteId: string,
     matchId: string,
     state: MatchReadState,
+    move?: CommittedMatchMove,
   ): Promise<MatchSyncReadResult> {
     try {
       for (let pass = 0; pass < MAX_REFRESH_VERSIONS; pass++) {
@@ -324,6 +368,7 @@ export class MatchSyncRoom {
               state,
               sourceEpoch,
               current,
+              pass === 0 && attempt === 1 ? move : undefined,
             );
             break;
           } catch (error) {
@@ -459,10 +504,11 @@ export class MatchSyncRoom {
     matchId: string,
     state: MatchReadState,
     purpose: RefreshPurpose,
+    move?: CommittedMatchMove,
   ): Promise<MatchSyncReadResult> {
     state.purpose = purpose;
     const pending = Promise.resolve().then(() =>
-      this.refresh(inviteId, matchId, state),
+      this.refresh(inviteId, matchId, state, move),
     );
     state.pending = pending;
     this.pruneStates();
@@ -487,14 +533,18 @@ export class MatchSyncRoom {
     }
   }
 
-  async publishMove(inviteId: string, matchId: string): Promise<void> {
+  async publishMove(
+    inviteId: string,
+    matchId: string,
+    move?: CommittedMatchMove,
+  ): Promise<void> {
     this.dependencies.pinInvite(inviteId);
     this.invalidateMatch(matchId);
     if (!this.hasSubscribers(matchId)) return;
     const state = this.state(matchId);
     try {
       await (state.pending ??
-        this.startRefresh(inviteId, matchId, state, "move"));
+        this.startRefresh(inviteId, matchId, state, "move", move));
     } catch (error) {
       if (!isPendingTransition(error))
         await this.scheduleMatch(matchId, Date.now(), true);

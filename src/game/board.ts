@@ -268,7 +268,7 @@ const opponentMoveStatusItems: SVGElement[] = [];
 const playerMoveStatusItems: SVGElement[] = [];
 const rotatedItemImageCache: Map<ItemKind, string> = new Map();
 const minHorizontalOffset = 0.21;
-let showsItemSelectionOrConfirmationOverlay = false;
+let activeItemOverlay: SVGElement | null = null;
 let dimmingOverlay: SVGElement | undefined;
 let inviteBotButtonContainer: SVGElement | undefined;
 let inviteBotButtonElement: HTMLButtonElement | undefined;
@@ -748,7 +748,7 @@ function setBoardDimmed(dimmed: boolean, color: string = "#00000023") {
 
   itemsLayer?.appendChild(overlay);
 
-  if (showsItemSelectionOrConfirmationOverlay) {
+  if (activeItemOverlay) {
     hideItemSelectionOrConfirmationOverlay();
     gameInputRuntime.cleanupCurrentInputs();
   }
@@ -2310,14 +2310,14 @@ export function updateScore(
 }
 
 export function hideItemSelectionOrConfirmationOverlay() {
-  if (showsItemSelectionOrConfirmationOverlay) {
+  if (activeItemOverlay) {
     closeItemSelectionOrConfirmationOverlay();
     removeHighlights();
   }
 }
 
 function closeItemSelectionOrConfirmationOverlay() {
-  showsItemSelectionOrConfirmationOverlay = false;
+  activeItemOverlay = null;
   setTopBoardOverlayVisible(false, null, false);
 }
 
@@ -2359,7 +2359,7 @@ export function showEndTurnConfirmationOverlay(
     isBlack ? assets.manaB : assets.mana,
     () => onCancel(),
   );
-  showsItemSelectionOrConfirmationOverlay = true;
+  activeItemOverlay = overlay;
 
   setTopBoardOverlayVisible(true, overlay, true, onOk, onCancel);
 }
@@ -2380,9 +2380,6 @@ function createItemButton(
   button.setAttribute("class", "item");
   button.style.overflow = "visible";
 
-  let animationId: number | null = null;
-  let stopWiggle: (() => void) | undefined;
-
   if (wiggle) {
     const wigglePause = 1500;
     const wiggleDuration = 600;
@@ -2394,6 +2391,11 @@ function createItemButton(
     let phaseStartTime: number | null = null;
 
     function animateWiggle(timestamp: number) {
+      if (activeItemOverlay !== overlay) return;
+      if (!button.isConnected) {
+        if (phaseStartTime === null) setManagedBoardRaf(animateWiggle);
+        return;
+      }
       if (phaseStartTime === null) phaseStartTime = timestamp;
       const phaseElapsed = timestamp - phaseStartTime;
 
@@ -2416,19 +2418,10 @@ function createItemButton(
         }
       }
 
-      if (button.parentNode && animationId !== null) {
-        animationId = setManagedBoardRaf(animateWiggle);
-      }
+      setManagedBoardRaf(animateWiggle);
     }
 
-    animationId = setManagedBoardRaf(animateWiggle);
-    stopWiggle = () => {
-      if (animationId !== null) {
-        cancelManagedBoardRaf(animationId);
-        animationId = null;
-      }
-      button.setAttribute("x", originalX.toString());
-    };
+    setManagedBoardRaf(animateWiggle);
   }
 
   const div = document.createElementNS(
@@ -2460,8 +2453,6 @@ function createItemButton(
   touchTarget.addEventListener(defaultInputEventName, (event) => {
     preventTouchstartIfNeeded(event);
     event.stopPropagation();
-    stopWiggle?.();
-
     completion();
     closeItemSelectionOrConfirmationOverlay();
   });
@@ -2487,7 +2478,7 @@ export function showItemSelection(): void {
     closeItemSelectionOrConfirmationOverlay();
   });
 
-  showsItemSelectionOrConfirmationOverlay = true;
+  activeItemOverlay = overlay;
   setTopBoardOverlayVisible(true, overlay, false);
 }
 
@@ -3052,7 +3043,7 @@ export function setupBoard() {
     } else if (
       !target.closest("a, button, select, [data-notification-banner='true']")
     ) {
-      if (showsItemSelectionOrConfirmationOverlay) {
+      if (activeItemOverlay) {
         didDismissSomethingWithOutsideTapJustNow();
         hideItemSelectionOrConfirmationOverlay();
         gameInputRuntime.cleanupCurrentInputs();

@@ -69,6 +69,7 @@ import {
 } from "./matchStateRpc.ts";
 import { MatchStateStore } from "./matchStateStore.ts";
 import type {
+  CommittedMatchMove,
   MatchStateClaimTimerRequest,
   MatchStateMoveRequest,
   MatchStatePairRequest,
@@ -440,7 +441,8 @@ export class InviteReactions extends DurableObject<Env> {
             if (result.changedMatchIds.length) this.inviteChannels.invalidate();
             return matchCreateWireResult(result);
           },
-          (result) => result.changedMatchIds,
+          (result) =>
+            this.matchSync.notify(input.inviteId, result.changedMatchIds),
         );
       },
       readApplicationRpcAdmission(parent),
@@ -459,13 +461,16 @@ export class InviteReactions extends DurableObject<Env> {
   }
 
   private commitMove(input: MatchStateMoveRequest, checkSession?: () => void) {
+    let applied: CommittedMatchMove | undefined;
     return this.mutateCanonicalMatch(
       { kind: "move", request: input },
       () => {
         checkSession?.();
-        return this.matchState.move(input);
+        return this.matchState.move(input, (move) => {
+          applied = move;
+        });
       },
-      () => [input.matchId],
+      () => this.matchSync.publishMove(input.inviteId, input.matchId, applied),
     );
   }
 
@@ -479,7 +484,7 @@ export class InviteReactions extends DurableObject<Env> {
         return this.mutateCanonicalMatch(
           { kind: "surrender", request: input },
           () => this.matchState.surrender(input),
-          () => [input.matchId],
+          () => this.matchSync.notify(input.inviteId, [input.matchId]),
         );
       },
       readApplicationRpcAdmission(parent),
@@ -499,7 +504,7 @@ export class InviteReactions extends DurableObject<Env> {
             this.timerMutations.run(input.matchId, () =>
               this.matchState.startTimer(input),
             ),
-          () => [input.matchId],
+          () => this.matchSync.notify(input.inviteId, [input.matchId]),
         );
       },
       readApplicationRpcAdmission(parent),
@@ -516,7 +521,7 @@ export class InviteReactions extends DurableObject<Env> {
         return this.mutateCanonicalMatch(
           { kind: "claim-timer", request: input },
           () => this.matchState.claimTimer(input),
-          () => [input.matchId],
+          () => this.matchSync.notify(input.inviteId, [input.matchId]),
         );
       },
       readApplicationRpcAdmission(parent),
@@ -538,7 +543,9 @@ export class InviteReactions extends DurableObject<Env> {
               await this.matchState.applyEventEffects(input),
             ),
           (result) =>
-            options.deferNotifications ? null : result.changedMatchIds,
+            options.deferNotifications
+              ? null
+              : this.matchSync.notify(input.inviteId, result.changedMatchIds),
         );
       },
       readApplicationRpcAdmission(parent),
@@ -548,14 +555,12 @@ export class InviteReactions extends DurableObject<Env> {
   private mutateCanonicalMatch<T>(
     mutation: Exclude<MatchWriterMutation, { kind: "alarm" }>,
     mutate: () => T | Promise<T>,
-    changedMatchIds: (result: T) => string[] | null,
+    notify: (result: T) => Promise<void> | null,
   ) {
     return captureMatchStateRpc(async () => {
       const inviteId = mutation.request.inviteId;
       this.inviteChannels.pinInvite(inviteId);
       const result = await this.matchWriter.runWriter(mutation, mutate);
-      const matchIds = changedMatchIds(result);
-      if (matchIds === null) return result;
       const reportFailure = (error: unknown) => {
         console.error({
           event: "canonical_match_notification_failed",
@@ -564,14 +569,12 @@ export class InviteReactions extends DurableObject<Env> {
         });
       };
       try {
+        const delivery = notify(result);
+        if (!delivery) return result;
         if (mutation.kind === "move") {
-          const delivery = this.matchSync.publishMove(
-            inviteId,
-            mutation.request.matchId,
-          );
           applicationWaitUntil(delivery.catch(reportFailure));
         } else {
-          await this.matchSync.notify(inviteId, matchIds);
+          await delivery;
         }
       } catch (error) {
         reportFailure(error);

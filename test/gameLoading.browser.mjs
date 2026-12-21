@@ -1232,10 +1232,8 @@ test(
             "pendingLogoutWipeBootstrap",
             "logoutOrchestrator",
             "sessionAuth",
-            "routeState",
-            "initialEventBootstrap",
-            "initialGameBootstrap",
-            "initialIdentityBootstrap",
+            "initialRequests",
+            "startup",
           ]) {
             assert.ok(
               links.some((href) => href?.startsWith(`/assets/${name}-`)),
@@ -1254,7 +1252,9 @@ test(
           assert.deepEqual(requests, []);
           assert.ok(
             !resources.some((path) =>
-              /^\/assets\/(src-|gameController-|gameAssets)/.test(path),
+              /^\/assets\/(src-|board-|connection-|gameController-|gameAssets)/.test(
+                path,
+              ),
             ),
           );
           assert.equal(
@@ -1281,6 +1281,51 @@ test(
             await release.promise;
             await route.fallback();
           });
+        },
+      },
+    );
+  },
+);
+
+test(
+  "logout synchronization is active while the startup module downloads",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    const startup = deferred();
+    const requested = deferred();
+    await fixture(
+      async ({ page, requests }) => {
+        try {
+          await withinDeadline(requested.promise);
+          await page.waitForFunction(
+            () => performance.getEntriesByName("mons-link-logout-sync").length,
+          );
+          assert.deepEqual(requests, []);
+        } finally {
+          startup.resolve();
+        }
+        await assertBoardAcceptsInput(page);
+      },
+      {
+        beforeNavigate: async (page) => {
+          await page.addInitScript(() => {
+            window.BroadcastChannel = class extends BroadcastChannel {
+              constructor(/** @type {string} */ name) {
+                super(name);
+                queueMicrotask(() => {
+                  if (this.onmessage) performance.mark(name);
+                });
+              }
+            };
+          });
+          await page.route(
+            /\/(?:src\/services\/initialRequests\.ts|assets\/startup-[^/]+\.js)$/,
+            async (route) => {
+              requested.resolve();
+              await startup.promise;
+              await route.fallback();
+            },
+          );
         },
       },
     );

@@ -27,10 +27,7 @@ const bootstrapModules = new Set(
   [
     "session/pendingLogoutWipeBootstrap.ts",
     "session/logoutOrchestrator.ts",
-    "navigation/routeState.ts",
-    "services/initialEventBootstrap.ts",
-    "services/initialGameBootstrap.ts",
-    "services/initialIdentityBootstrap.ts",
+    "services/initialRequests.ts",
   ].map((file) => normalizePath(resolve(import.meta.dirname, "src", file))),
 );
 
@@ -142,6 +139,27 @@ export default defineConfig(({ command, mode, isPreview }) => {
                 name: "react",
                 test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
               },
+              {
+                name: "applicationData",
+                test: /[\\/]session[\\/]applicationData(Lifecycle|Storage)\.ts$|vite\/preload-helper/,
+              },
+              {
+                name: "sessionAuth",
+                test: /[\\/]session[\\/]logoutOrchestrator\.ts$/,
+              },
+              {
+                name: "startup",
+                test: /[\\/]services[\\/]initialRequests\.ts$/,
+              },
+              {
+                name: "rules",
+                test: /[\\/]node_modules[\\/]mons-rules[\\/]/,
+              },
+              {
+                name: "connection",
+                test: /[\\/]connection[\\/]connection\.ts$/,
+              },
+              { name: "board", test: /[\\/]src[\\/]index\.tsx$/ },
             ],
           },
         },

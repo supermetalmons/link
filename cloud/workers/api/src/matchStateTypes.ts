@@ -25,6 +25,11 @@ export type MatchStateRecordRequest = MatchStateAuthority & {
   playerId: string;
 };
 
+export type CommittedMatchMove = MatchStateRecordRequest & {
+  revision: number;
+  value: MatchStateRecord;
+};
+
 export const MAX_MATCH_STATE_RECORD_READS = 8;
 
 export type MatchStateRecordsRequest = MatchStateAuthority & {

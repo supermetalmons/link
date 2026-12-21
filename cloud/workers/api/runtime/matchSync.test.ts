@@ -1171,6 +1171,38 @@ describe("live match snapshots", () => {
     });
   });
 
+  it.each(["invite", "match", "actor", "epoch", "invalidation"] as const)(
+    "reloads the canonical pair when the committed move has a mismatched %s",
+    async (mismatch) => {
+      const { room, inviteId, source } = await fixture();
+      const channel = await connect(room, inviteId);
+      await channel.snapshot();
+      const reads = source.reads.length;
+      setMatch(source, `host-login/${inviteId}`, {
+        ...match,
+        fen: "canonical",
+        flatMovesString: "a",
+      });
+      await runInDurableObject(room, async (instance) => {
+        const { matchSync, inviteChannels } =
+          instance as unknown as RefreshComponents;
+        if (mismatch === "invalidation") inviteChannels.invalidate();
+        await matchSync.publishMove(inviteId, inviteId, {
+          inviteId: mismatch === "invite" ? "other" : inviteId,
+          matchId: mismatch === "match" ? `${inviteId}1` : inviteId,
+          playerId: mismatch === "actor" ? "other-login" : "host-login",
+          epoch: mismatch === "epoch" ? 2 : source.epoch,
+          revision: 1,
+          value: match,
+        });
+      });
+      expect(source.reads).toHaveLength(reads + 2);
+      expect(await channel.snapshot()).toMatchObject({
+        hostMatch: { fen: "canonical", flatMovesString: "a" },
+      });
+    },
+  );
+
   it("rechecks participant access before sending a committed move", async () => {
     const { room, inviteId, source } = await fixture();
     const channel = await connect(room, inviteId);

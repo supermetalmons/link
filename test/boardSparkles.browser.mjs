@@ -2,6 +2,74 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 
+test("the turn confirmation animates after a delayed mount and stops on dismissal", async () => {
+  const server = await createBrowserViteServer();
+  await withBrowser(server, async ({ browser, origin }) => {
+    const page = await browser.newPage();
+    await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+    await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
+    await page.route(`${origin}/confirmation`, (route) =>
+      route.fulfill({ contentType: "text/html", body: "<svg></svg>" }),
+    );
+    await page.goto(`${origin}/confirmation`);
+    const overlay = await page.evaluateHandle(async () => {
+      const board = await import("/src/game/board.ts");
+      const { Location } = await import("/src/utils/gameModels.ts");
+      const { bindBoardUiHandlers } = await import("/src/game/boardUiPort.ts");
+      const { getLifecycleCounters } =
+        await import("/src/lifecycle/lifecycleDiagnostics.ts");
+      const target = document.querySelector("svg");
+      if (!target) throw new Error("missing overlay target");
+      /** @type {SVGElement | null} */
+      let pending = null;
+      bindBoardUiHandlers({
+        updateBoardComponentForBoardStyleChange() {},
+        showRaibowAura() {},
+        updateAuraForAvatarElement() {},
+        updateWagerPlayerUids() {},
+        setBoardPlayerInfoOverlayState() {},
+        setTopBoardOverlayVisible(_, element) {
+          target.replaceChildren();
+          pending = element;
+        },
+      });
+      return {
+        show: () =>
+          board.showEndTurnConfirmationOverlay(
+            false,
+            new Location(4, 4),
+            () => {},
+            () => {},
+          ),
+        mount: () => pending && target.append(pending),
+        hide: board.hideItemSelectionOrConfirmationOverlay,
+        frames: () => getLifecycleCounters().boardRaf,
+      };
+    });
+    await overlay.evaluate((ui) => {
+      ui.show();
+      ui.show();
+    });
+    await page.clock.runFor(64);
+    assert.equal(await overlay.evaluate((ui) => ui.frames()), 1);
+    await overlay.evaluate((ui) => ui.mount());
+    const button = page.locator("foreignObject.item");
+    const start = await button.getAttribute("x");
+    await page.clock.runFor(48);
+    assert.notEqual(await button.getAttribute("x"), start);
+    assert.equal(await overlay.evaluate((ui) => ui.frames()), 1);
+    await overlay.evaluate((ui) => ui.hide());
+    await page.clock.runFor(32);
+    assert.equal(await overlay.evaluate((ui) => ui.frames()), 0);
+    await overlay.evaluate((ui) => {
+      ui.show();
+      ui.hide();
+    });
+    await page.clock.runFor(32);
+    assert.equal(await overlay.evaluate((ui) => ui.frames()), 0);
+  });
+});
+
 test("board sparkles preserve motion and fade without per-frame writes or hidden effects", async () => {
   const server = await createBrowserViteServer();
   await withBrowser(server, async ({ browser, origin }) => {

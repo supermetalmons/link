@@ -33,26 +33,8 @@ void startApplicationData({
   start: async () => {
     const { installLogoutSync } = await import("./session/logoutOrchestrator");
     installLogoutSync();
-    const { getCurrentRouteState } = await import("./navigation/routeState");
-    const initialRoute = getCurrentRouteState();
-    const [
-      { startInitialEventBootstrap },
-      { startInitialGameBootstrap },
-      { startInitialIdentityBootstrap },
-    ] = await Promise.all([
-      import("./services/initialEventBootstrap"),
-      import("./services/initialGameBootstrap"),
-      import("./services/initialIdentityBootstrap"),
-    ]);
-    startInitialEventBootstrap(initialRoute);
-    startInitialGameBootstrap(initialRoute);
-    startInitialIdentityBootstrap();
-    const appearance = document.monsEarlyBoardAppearance;
-    if (appearance) {
-      void import("./assets/gameAssetsLoader")
-        .then(({ loadGameAssets }) => loadGameAssets(appearance.assetsSet))
-        .catch(() => {});
-    }
+    const { startInitialRequests } = await import("./services/initialRequests");
+    startInitialRequests();
     await import("./index");
   },
   onBlocked: showBlocked,

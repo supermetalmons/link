@@ -3,6 +3,7 @@ import {
   runCanonicalMatchAlarm as runDurableObjectAlarm,
 } from "./canonicalMatchTestFixture.ts";
 import { matchEventEffectsFixture } from "./canonicalMatchTestFixture.ts";
+import { seedRetainedMatchState } from "./retainedMatchStateFixture.ts";
 import { admittedApplicationRoom } from "./applicationRoomFixture.ts";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import { canonicalMatchStateJson } from "../src/matchStateLogic.ts";
@@ -320,7 +321,11 @@ describe("canonical match room integration", () => {
         await expect(pending).resolves.toEqual({ ok: true, value });
         if (value === moved) {
           expect(events).toEqual(["pin", "mutation", "publish"]);
-          expect(publish).toHaveBeenCalledExactlyOnceWith(inviteId, inviteId);
+          expect(publish).toHaveBeenCalledExactlyOnceWith(
+            inviteId,
+            inviteId,
+            undefined,
+          );
           expect(notify).not.toHaveBeenCalled();
         } else {
           expect(events).toEqual(["pin", "mutation", "notify"]);
@@ -607,6 +612,171 @@ describe("canonical match room integration", () => {
     });
     expect(messages).toHaveLength(2);
   });
+
+  it("checks the live source and revision without reloading either record for consecutive moves", async () => {
+    const { room, inviteId, input } = await fixture();
+    await createMatches(input);
+    const { initial } = await subscribe(room, inviteId);
+    await runInDurableObject(room, async (instance, state) => {
+      const { matchSync, matchState } = instance as unknown as {
+        matchSync: MatchSyncRoom;
+        matchState: MatchStateStore;
+      };
+      const publish = vi.spyOn(matchSync, "publishMove");
+      const reads = vi.spyOn(matchState, "readSyncState");
+      const exec = vi.spyOn(state.storage.sql, "exec");
+      for (const [playerId, fen] of [
+        ["host-login", "moved"],
+        ["guest-login", "replied"],
+      ] as const) {
+        expect(
+          await instance.submitCanonicalMove({
+            ...move(inviteId),
+            playerId,
+            fen,
+          }),
+        ).toEqual({
+          ok: true,
+          value: {
+            ok: true,
+            inviteId,
+            matchId: inviteId,
+            actorUid: playerId,
+            outcome: "applied",
+          },
+        });
+        await publish.mock.results.at(-1)!.value;
+      }
+      expect(reads.mock.results.map(({ value }) => value)).toEqual([
+        { status: "unchanged", epoch: input.epoch, revision: 2 },
+        { status: "unchanged", epoch: input.epoch, revision: 3 },
+      ]);
+      expect(
+        exec.mock.calls.filter(([sql]) =>
+          /^SELECT .* FROM match_state_records_canonical/.test(sql),
+        ),
+      ).toHaveLength(2);
+      const snapshot = await instance.readMatches(inviteId, inviteId);
+      expect(snapshot).toMatchObject({
+        snapshot: {
+          revision: initial.snapshot.revision + 2,
+          hostMatch: {
+            ...initial.snapshot.hostMatch,
+            fen: "moved",
+            flatMovesString: "a",
+          },
+          guestMatch: {
+            ...initial.snapshot.guestMatch,
+            fen: "replied",
+            flatMovesString: "a",
+          },
+        },
+      });
+      expect(JSON.stringify(snapshot)).not.toContain("sessionCreation");
+    });
+  });
+
+  it.each(["new", "retained"] as const)(
+    "keeps the published move revision after eviction for %s records",
+    async (kind) => {
+      const { room, rpc, inviteId, input } = await fixture();
+      if (kind === "retained") {
+        await runInCanonicalMatchWriterFixture(room, (_, state) => {
+          seedRetainedMatchState(state.storage, {
+            ...input,
+            importId: "retained-match",
+          });
+        });
+      } else {
+        await createMatches(input);
+      }
+      const { initial, next, messages } = await subscribe(room, inviteId);
+      const revision = initial.snapshot.revision + 1;
+      expect(
+        unwrapMatchStateWireFixture(
+          await rpc.submitCanonicalMove(move(inviteId)),
+        ),
+      ).toMatchObject({ outcome: "applied" });
+      expect(await next).toMatchObject({ type: "delta", revision });
+
+      await evictDurableObject(room);
+      await installMetadata(room);
+      expect(
+        await admittedApplicationRoom(room).readMatches(inviteId, inviteId),
+      ).toMatchObject({
+        snapshot: {
+          revision,
+          hostMatch: { fen: "moved", flatMovesString: "a" },
+        },
+      });
+      expect(messages).toHaveLength(2);
+    },
+  );
+
+  it.each(["before", "after"] as const)(
+    "reloads both records when a deferred timer update commits %s the move",
+    async (order) => {
+      const { room, inviteId, input } = await fixture();
+      await createMatches(input);
+      const { next } = await subscribe(room, inviteId);
+      await runInDurableObject(room, async (instance) => {
+        const { matchSync, matchState, inviteChannels } =
+          instance as unknown as {
+            matchSync: MatchSyncRoom;
+            matchState: MatchStateStore;
+            inviteChannels: InviteChannelsRoom;
+          };
+        const publish = vi.spyOn(matchSync, "publishMove");
+        const reads = vi.spyOn(matchState, "readSyncState");
+        const changeTimer = async () =>
+          unwrapMatchStateWireFixture(
+            await instance.applyCanonicalMatchEventEffects(
+              matchEventEffectsFixture({
+                inviteId,
+                epoch: input.epoch,
+                operationId: "missed-timer-update",
+                terminalTimers: [
+                  { matchId: inviteId, playerId: "guest-login" },
+                ],
+              }),
+              { deferNotifications: true },
+            ),
+          );
+        if (order === "before") await changeTimer();
+        else {
+          const read = inviteChannels.readMetadata.bind(inviteChannels);
+          vi.spyOn(inviteChannels, "readMetadata").mockImplementationOnce(
+            async (...args) => {
+              await changeTimer();
+              return read(...args);
+            },
+          );
+        }
+        expect(
+          await instance.submitCanonicalMove(move(inviteId)),
+        ).toMatchObject({
+          ok: true,
+          value: { outcome: "applied" },
+        });
+        await publish.mock.results[0]!.value;
+        expect(reads.mock.calls[0]![0].knownRevision).toBe(
+          order === "before" ? 1 : 2,
+        );
+        expect(reads.mock.results[0]!.value).toMatchObject({
+          status: "changed",
+          revision: 3,
+        });
+      });
+      expect(await next).toMatchObject({
+        type: "snapshot",
+        snapshot: {
+          revision: 2,
+          hostMatch: { fen: "moved" },
+          guestMatch: { timer: MATCH_TIMER_TERMINAL },
+        },
+      });
+    },
+  );
 
   it("returns a committed move while delivery is blocked and repairs a failed push after eviction", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
