@@ -462,21 +462,33 @@ export class MatchSyncRoom {
     }
   }
 
+  private recentResult(state: MatchReadState | undefined) {
+    return state?.result &&
+      Date.now() - state.checkedAt < MATCH_SYNC_REFRESH_MS &&
+      state.inviteGeneration === this.dependencies.inviteGeneration()
+      ? state.result
+      : null;
+  }
+
+  hasPendingOrRecentRead(matchId: string): boolean {
+    const state = this.states.get(matchId);
+    return !!(state?.pending || this.recentResult(state));
+  }
+
   private freshResult(
     state: MatchReadState | undefined,
     metadataRevision?: number,
   ) {
+    if (!state || state.pending) return null;
+    const recent = this.recentResult(state);
     if (
-      !state?.result ||
-      state.pending ||
-      Date.now() - state.checkedAt >= MATCH_SYNC_REFRESH_MS ||
-      state.inviteGeneration !== this.dependencies.inviteGeneration() ||
+      !recent ||
       (metadataRevision !== undefined &&
-        state.result.metadata.snapshot.revision !== metadataRevision) ||
+        recent.metadata.snapshot.revision !== metadataRevision) ||
       state.sourceEpoch !== this.dependencies.sourceEpoch()
     )
       return null;
-    return state.result;
+    return recent;
   }
 
   read(

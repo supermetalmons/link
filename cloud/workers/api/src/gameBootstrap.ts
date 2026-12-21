@@ -15,7 +15,7 @@ import {
   type InviteMetadataReadResult,
 } from "./inviteMetadata.ts";
 import { resolveInviteReadRole } from "./inviteReadRoute.ts";
-import type { MatchSyncReadResult } from "./matchSync.ts";
+import type { MatchSyncReadOptions, MatchSyncReadResult } from "./matchSync.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import type { SessionIdentity } from "./sessionAuth.ts";
 
@@ -35,7 +35,7 @@ export type GameBootstrapDependencies = {
     readMatches(
       inviteId: string,
       matchId: string,
-      options?: { fresh?: boolean },
+      options?: MatchSyncReadOptions,
     ): Promise<MatchSyncReadResult>;
   };
   measure?: GameBootstrapMeasure;
@@ -167,11 +167,15 @@ export async function readAuthenticatedGameBootstrap(
       { preferApproved },
     );
     const read = await measure("match", () =>
-      room.readMatches(inviteId, selected.matchId, { fresh }),
+      room.readMatches(inviteId, selected.matchId, {
+        fresh,
+        metadataOnMissing: true,
+      }),
     );
     if (read.status === "missing") {
       metadata = requireMetadata(
-        await measure("match", () => room.readMetadata(inviteId)),
+        read.latestMetadata ??
+          (await measure("match", () => room.readMetadata(inviteId))),
       );
       role = await resolveRole(metadata);
       fresh = true;

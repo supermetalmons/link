@@ -601,6 +601,44 @@ test("bootstrap rechecks viewer access when room membership or protection change
   assert.equal((await read(state)).status, 403);
 });
 
+test("bootstrap reselects a missing rematch without a separate metadata RPC", async () => {
+  const proposed = metadata({ hostRematches: "1", guestRematches: "1" });
+  const state = setup(proposed);
+  const current = metadata();
+  state.room.readMatches = async (_id, matchId, options) => {
+    state.calls.matches.push(matchId);
+    state.calls.fresh.push(options?.fresh === true);
+    assert.equal(options?.metadataOnMissing, true);
+    if (matchId !== inviteId)
+      return { status: "missing", latestMetadata: current };
+    return {
+      status: "ok",
+      metadata: current,
+      snapshot: createMatchSyncSnapshot(current, matchId, match, null),
+    };
+  };
+  const response = await read(state);
+  assert.equal(response.status, 200);
+  assert.deepEqual(state.calls.matches, [`${inviteId}1`, inviteId]);
+  assert.deepEqual(state.calls.fresh, [false, true]);
+  assert.equal(state.calls.metadata, 0);
+  assert.equal(state.calls.admission, 1);
+});
+
+test("bootstrap rechecks access before retrying with inline metadata", async () => {
+  const state = setup();
+  state.room.readMatches = async () => ({
+    status: "missing",
+    latestMetadata: metadata({
+      hostId: "replacement-host",
+      guestId: null,
+      password: true,
+    }),
+  });
+  assert.equal((await read(state)).status, 403);
+  assert.equal(state.calls.metadata, 0);
+});
+
 test("bootstrap retries missing selections and caps changing metadata at three pair reads", async () => {
   const state = setup();
   state.room.readMatches = async (_id, matchId) => {

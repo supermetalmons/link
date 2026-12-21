@@ -1,7 +1,6 @@
 import { MatchTimerMutationQueue } from "./matchTimerMutationQueue.ts";
 import { MatchWriterStore } from "./matchWriterStore.ts";
 import type { MatchWriterMutation } from "./matchWriterRecords.ts";
-import type { InviteDocument } from "@mons/shared/invite-records";
 import { matchWireValue } from "./matchRecordCodec.ts";
 import {
   matchPairWire,
@@ -21,7 +20,8 @@ import { DurableObject } from "cloudflare:workers";
 import { ApplicationDataUnavailable } from "./applicationDataControl.ts";
 import type {
   ApplicationAdmission,
-  ApplicationAdmissionKind,
+  ApplicationOperation,
+  RoomInviteRead,
 } from "./applicationAdmissions.ts";
 import {
   applicationWaitUntil,
@@ -79,7 +79,7 @@ import type {
   MatchStateSurrenderRequest,
 } from "./matchStateTypes.ts";
 import { MAX_MATCH_STATE_RECORD_READS } from "./matchStateTypes.ts";
-import type { MatchSyncReadResult } from "./matchSync.ts";
+import type { MatchSyncReadOptions, MatchSyncReadResult } from "./matchSync.ts";
 import { MatchSyncRoom } from "./matchSyncRoom.ts";
 import {
   ReactionChannel,
@@ -123,6 +123,7 @@ export class InviteReactions extends DurableObject<Env> {
   private readonly timerMutations = new MatchTimerMutationQueue();
   private matchWriterStore: MatchWriterStore | null = null;
   private initialization: Promise<void> | null = null;
+  private invitePrefetchPending = false;
   private matchSync!: MatchSyncRoom;
   private matchState!: MatchStateStore;
   private readonly socketSessions = new SocketSessions(
@@ -130,7 +131,7 @@ export class InviteReactions extends DurableObject<Env> {
     requireMoveProtocolV2(this.env),
   );
   private matchEffects!: MatchEffectsDispatcher;
-  private inviteReader!: (inviteId: string) => Promise<InviteDocument | null>;
+  private inviteReader!: ReturnType<typeof createInviteSourceReader>;
   private wagerReader!: (inviteId: string) => Promise<WagerStateSnapshot[]>;
   private alarmCoordinator!: InviteAlarmCoordinator;
   private reactions!: ReactionChannel;
@@ -199,13 +200,13 @@ export class InviteReactions extends DurableObject<Env> {
   }
 
   private withApplicationOperation<T>(
-    kind: ApplicationAdmissionKind,
+    operation: ApplicationOperation,
     work: () => Promise<T>,
     parent?: ApplicationAdmission,
   ): Promise<T> {
     return runApplicationOperation(
       this.env,
-      kind,
+      operation,
       1,
       async () => {
         await this.ensureRuntime();
@@ -235,7 +236,7 @@ export class InviteReactions extends DurableObject<Env> {
     this.inviteReader = createInviteSourceReader(env);
     this.wagerReader = createWagerStateD1Store(env.PROFILE_DB).readInvite;
     this.inviteChannels = new InviteChannelsRoom(ctx, {
-      readInvite: (inviteId) => this.inviteReader(inviteId),
+      readInvite: (inviteId, read) => this.inviteReader(inviteId, read),
       readWagerStates: (inviteId) => this.wagerReader(inviteId),
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
       capacityFull: (role) => this.roomCapacityFull(role),
@@ -352,23 +353,64 @@ export class InviteReactions extends DurableObject<Env> {
     );
   }
 
+  private planMatchInviteRead(
+    inviteId: string,
+    matchId: string,
+    fresh = false,
+  ): RoomInviteRead | undefined {
+    if (this.invitePrefetchPending) return;
+    if (this.ctx.id.name && this.ctx.id.name !== inviteId) return;
+    if (!fresh && this.matchSync?.hasPendingOrRecentRead(matchId)) return;
+    return this.inviteChannels
+      ? this.inviteChannels.planMetadataRead(inviteId, fresh)
+      : { inviteId, refreshGeneration: 0, invalidationGeneration: 0 };
+  }
+
   async readMatches(
     inviteId: string,
     matchId: string,
-    options: { fresh?: boolean } = {},
+    options: MatchSyncReadOptions = {},
     parent?: ApplicationAdmission,
   ): Promise<MatchSyncReadResult> {
-    return this.withApplicationOperation(
-      "rpc",
-      async () => {
-        if (options.fresh) {
-          await this.inviteChannels.readMetadata(inviteId);
-          await this.matchSync.notify(inviteId, [matchId]);
-        }
-        return this.matchSync.read(inviteId, matchId, options.fresh);
-      },
-      readApplicationRpcAdmission(parent),
+    const admission = readApplicationRpcAdmission(parent);
+    const roomInvite = this.planMatchInviteRead(
+      inviteId,
+      matchId,
+      options.fresh,
     );
+    if (roomInvite) this.invitePrefetchPending = true;
+    try {
+      return await this.withApplicationOperation(
+        roomInvite ? { kind: "rpc", roomInvite } : "rpc",
+        () => this.readAdmittedMatches(inviteId, matchId, options),
+        admission,
+      );
+    } finally {
+      if (roomInvite) this.invitePrefetchPending = false;
+    }
+  }
+
+  private async readAdmittedMatches(
+    inviteId: string,
+    matchId: string,
+    options: MatchSyncReadOptions,
+  ): Promise<MatchSyncReadResult> {
+    const generation = this.inviteChannels.refreshGeneration();
+    if (options.fresh) {
+      await this.inviteChannels.readMetadata(inviteId);
+      await this.matchSync.notify(inviteId, [matchId]);
+    }
+    const read = await this.matchSync.read(inviteId, matchId, options.fresh);
+    if (read.status === "missing" && options.metadataOnMissing) {
+      return {
+        ...read,
+        latestMetadata: await this.inviteChannels.readMetadata(
+          inviteId,
+          this.inviteChannels.refreshGeneration() !== generation,
+        ),
+      };
+    }
+    return read;
   }
 
   async readCanonicalMatchRecord(

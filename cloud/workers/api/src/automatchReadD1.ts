@@ -99,6 +99,18 @@ export function prepareGuardedInviteRead(
   ];
 }
 
+export function canReuseRoomInviteRead(results: D1Result[]): boolean {
+  const [, , pendingRows] = results;
+  return (
+    results.every(
+      (row) =>
+        row?.success === true &&
+        Array.isArray(row.results) &&
+        row.results.length <= 1,
+    ) && pendingRows?.results.length === 0
+  );
+}
+
 export function parseGuardedInviteRead(
   inviteId: string,
   kind: "metadata" | "room" | "withEntry",
@@ -118,11 +130,12 @@ export function parseGuardedInviteRead(
       throw new InviteSourceFailure("invite-source-backend-retired");
   }
   assertNoGameSessionResourceTransition(pendingRows!.results[0]);
-  const entry = kind === "withEntry" ? entryRows!.results[0] : undefined;
-  return {
-    entry: entry ? decodeSnapshot("automatch", entry as RecordRow).value : null,
-    invite: decodeInviteSourceSnapshot(inviteId, sourceRows!.results[0]).value,
-  };
+  const row = kind === "withEntry" ? entryRows!.results[0] : undefined;
+  const entry = row
+    ? decodeSnapshot("automatch", row as RecordRow).value
+    : null;
+  const source = decodeInviteSourceSnapshot(inviteId, sourceRows!.results[0]);
+  return { entry, invite: source.value, revision: source.revision };
 }
 
 export async function readGuardedInvite(
@@ -138,7 +151,8 @@ export async function readGuardedInvite(
     statements.push(prepareRecordRead(session, "automatch", inviteId));
   const results = await session.batch(statements);
   signal?.throwIfAborted();
-  return parseGuardedInviteRead(inviteId, kind, results);
+  const { invite, entry } = parseGuardedInviteRead(inviteId, kind, results);
+  return { entry, invite };
 }
 
 export async function readInviteMetadata(
