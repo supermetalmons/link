@@ -30,20 +30,17 @@ function generatedRuntime(): Plugin {
     apply: "serve",
     enforce: "pre",
     resolveId(id, importer, options) {
-      if (
-        ("scan" in options && options.scan) ||
-        !importer ||
-        !id.startsWith(".")
-      )
-        return;
+      if (!importer || !id.startsWith(".")) return;
       const file = resolve(dirname(importer), id);
       if (!isGeneratedRuntime(file) || this.environment.mode !== "dev") return;
+      const scanning = "scan" in options && options.scan;
+      if (scanning && isGeneratedRuntime(importer)) return;
       const optimizer = this.environment.depsOptimizer;
       if (!optimizer) return;
       const path = normalizePath(file);
-      return optimizer.getOptimizedDepId(
-        optimizer.registerMissingImport(path, path),
-      );
+      const dependency = optimizer.registerMissingImport(path, path);
+      if (scanning) return;
+      return optimizer.getOptimizedDepId(dependency);
     },
     configureServer(server) {
       server.watcher.add(runtimeDirectory);

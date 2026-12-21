@@ -40,7 +40,7 @@ npm ci --prefix cloud/runtime
 npm start
 ```
 
-Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. The API is an npm workspace installed by the root `npm ci`; run `npm run build:api` to build it. The frontend uses Vite directly because `cf` 1.0 does not build an application at a workspace root. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
+Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. The API is an npm workspace installed by the root `npm ci`; run `npm run build:api` to build it. The frontend uses Vite directly because `cf build` expects a project inside the workspace. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
 
 Edit portable runtime code in `cloud/runtime/src/`, including shared rules in `cloud/runtime/src/shared/`. Run `npm run generate:runtime` after edits and commit the generated JavaScript and declarations alongside the source. For active development, run `npm run watch:runtime` in a second terminal. The existing CommonJS modules and `@mons/shared` import paths remain the consumer interface.
 
