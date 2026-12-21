@@ -19,6 +19,7 @@ import {
   prepareInviteSourceControlRead,
   prepareInviteSourceSnapshotRead,
 } from "./inviteSourceD1.ts";
+import { SIMPLE_MIGRATION_ID } from "./applicationDataControl.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 
@@ -99,26 +100,39 @@ export function prepareGuardedInviteRead(
   ];
 }
 
-export function canReuseRoomInviteRead(results: D1Result[]): boolean {
-  const [, , pendingRows] = results;
-  return (
-    results.every(
-      (row) =>
-        row?.success === true &&
-        Array.isArray(row.results) &&
-        row.results.length <= 1,
-    ) && pendingRows?.results.length === 0
-  );
+export function prepareRoomAdmissionRead(
+  session: D1DatabaseSession,
+  inviteId: string,
+) {
+  if (!isSafeRecordKey(inviteId))
+    throw new TypeError("invalid-invite-source-key");
+  return session
+    .prepare(
+      `SELECT c.singleton, c.generation, c.data_epoch, c.phase, c.migration_id, i.singleton AS prefetch,
+       a.backend, a.state, a.epoch, a.freeze_generation, a.staged_at_ms,
+       a.candidate_version_id, a.imported_at_ms, a.source_digest, a.import_digest, a.activated_at_ms,
+       i.backend AS invite_backend, i.state AS invite_state, i.epoch AS invite_epoch,
+       i.freeze_generation AS invite_freeze_generation, i.candidate_version_id AS invite_candidate_version_id,
+       i.source_digest AS invite_source_digest, i.import_digest AS invite_import_digest,
+       i.verified_at_ms, i.activated_at_ms AS invite_activated_at_ms,
+       r.transition_id IS NOT NULL AS pending, s.source_json, s.revision
+     FROM application_data_control c
+     LEFT JOIN automatch_runtime_control a ON a.singleton = CASE WHEN ${SIMPLE_MIGRATION_ID} THEN 1 END
+     LEFT JOIN invite_source_control i ON i.singleton = a.singleton
+     LEFT JOIN game_session_transition_resources_canonical r ON r.resource_key = CASE WHEN i.singleton = 1 THEN ?1 END
+     LEFT JOIN invite_sources_canonical s ON s.invite_id = CASE WHEN i.singleton = 1 THEN ?1 END
+     WHERE c.singleton = 1`,
+    )
+    .bind(inviteId);
 }
 
-export function parseGuardedInviteRead(
-  inviteId: string,
+function assertInviteControls(
   kind: "metadata" | "room" | "withEntry",
-  results: D1Result[],
+  modeRow: unknown,
+  controlRow: unknown,
 ) {
-  const [modeRows, controlRows, pendingRows, sourceRows, entryRows] = results;
-  const mode = parseAutomatchRuntimeControlRow(modeRows!.results[0]);
-  const control = parseInviteSourceControlRow(controlRows!.results[0]);
+  const mode = parseAutomatchRuntimeControlRow(modeRow);
+  const control = parseInviteSourceControlRow(controlRow);
   if (kind === "room") {
     if (mode.backend !== "d1" && control.backend === "d1")
       throw new InviteSourceFailure("invite-source-session-backend-conflict");
@@ -129,6 +143,36 @@ export function parseGuardedInviteRead(
     if (control.backend !== "d1")
       throw new InviteSourceFailure("invite-source-backend-retired");
   }
+}
+
+export function parseRoomInvite(
+  inviteId: string,
+  row: Record<string, unknown>,
+) {
+  assertInviteControls("room", row, {
+    backend: row.invite_backend,
+    state: row.invite_state,
+    epoch: row.invite_epoch,
+    freeze_generation: row.invite_freeze_generation,
+    candidate_version_id: row.invite_candidate_version_id,
+    source_digest: row.invite_source_digest,
+    import_digest: row.invite_import_digest,
+    verified_at_ms: row.verified_at_ms,
+    activated_at_ms: row.invite_activated_at_ms,
+  });
+  return decodeInviteSourceSnapshot(
+    inviteId,
+    row.source_json === null && row.revision === null ? null : row,
+  );
+}
+
+export function parseGuardedInviteRead(
+  inviteId: string,
+  kind: "metadata" | "room" | "withEntry",
+  results: D1Result[],
+) {
+  const [modeRows, controlRows, pendingRows, sourceRows, entryRows] = results;
+  assertInviteControls(kind, modeRows!.results[0], controlRows!.results[0]);
   assertNoGameSessionResourceTransition(pendingRows!.results[0]);
   const row = kind === "withEntry" ? entryRows!.results[0] : undefined;
   const entry = row

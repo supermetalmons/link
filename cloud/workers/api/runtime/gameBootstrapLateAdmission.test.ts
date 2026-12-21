@@ -41,15 +41,18 @@ async function childrenOf(parentId: string) {
   ).results;
 }
 
-function delayAdmission(retry = false) {
+function delayAdmission(
+  attempt: "original" | "retry" | "deferred" = "original",
+) {
   const first = db.withSession("first-primary");
-  const deferred = retry ? db.withSession("first-primary") : first;
+  const deferred =
+    attempt === "original" ? first : db.withSession("first-primary");
   const batch = deferred.batch.bind(deferred);
   const open = vi.spyOn(db, "withSession").mockReturnValueOnce(first);
   const intercepted = vi.spyOn(deferred, "batch");
-  if (retry) {
+  if (attempt !== "original") open.mockReturnValueOnce(deferred);
+  if (attempt === "retry") {
     vi.spyOn(first, "batch").mockRejectedValueOnce(new Error("batch lost"));
-    open.mockReturnValueOnce(deferred);
     intercepted.mockImplementationOnce((statements) => batch(statements));
   }
   let delayed: D1PreparedStatement[] | undefined;
@@ -70,6 +73,7 @@ it.each([
   ["original", "before"],
   ["original", "after"],
   ["retry", "before"],
+  ["deferred", "before"],
 ] as const)(
   "cannot recreate a completed child when the %s insert arrives %s HTTP cleanup",
   async (attempt, timing) => {
@@ -82,7 +86,13 @@ it.each([
         1,
         async () => {
           const parentId = currentApplicationAdmission()!.operationId;
-          const { deliver } = delayAdmission(attempt === "retry");
+          if (attempt === "deferred")
+            await db
+              .prepare(
+                "UPDATE application_data_control SET migration_id = 'active rollout'",
+              )
+              .run();
+          const { deliver } = delayAdmission(attempt);
           expect(await target.readMatches(inviteId, matchId)).toMatchObject({
             status: "ok",
             snapshot: { inviteId, matchId },
@@ -90,11 +100,15 @@ it.each([
           expect(await childrenOf(parentId)).toEqual([]);
           if (timing === "before") {
             const results = await deliver();
-            expect(results[attempt === "original" ? 1 : 0]?.meta.changes).toBe(
-              0,
-            );
+            expect(results[0]?.meta.changes).toBe(0);
             expect(await childrenOf(parentId)).toEqual([]);
           }
+          if (attempt === "deferred")
+            await db
+              .prepare(
+                "UPDATE application_data_control SET migration_id = NULL",
+              )
+              .run();
           return { parentId, deliver };
         },
       );
@@ -104,12 +118,29 @@ it.each([
           expect(error.message).toContain("application-admission-closed");
           return null;
         });
-        if (results) expect(results[1]?.meta.changes).toBe(0);
+        if (results) expect(results[0]?.meta.changes).toBe(0);
       }
       expect(await childrenOf(parentId)).toEqual([]);
     });
   },
 );
+
+it("prevents a delayed cached read admission from reopening after cleanup", async () => {
+  const { room, inviteId, matchId } = await gameSocketFixture();
+  await runInCanonicalMatchRoom(room, async (_, state) => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const target = admittedLocalMatchRoom(new InviteReactions(state, env));
+    const parentId = currentApplicationAdmission()!.operationId;
+    const cold = await target.readMatches(inviteId, matchId);
+    expect(cold.status).toBe("ok");
+    expect(await receiptCount(parentId)).toBe(0);
+    const { deliver } = delayAdmission();
+    expect(await target.readMatches(inviteId, matchId)).toEqual(cold);
+    expect(await receiptCount(parentId)).toBe(1);
+    expect((await deliver())[1]?.meta.changes).toBe(0);
+    expect(await childrenOf(parentId)).toEqual([]);
+  });
+});
 
 it("prunes receipts only after the parent stops admitting children", async () => {
   const { room, inviteId, matchId } = await gameSocketFixture();
@@ -137,7 +168,7 @@ it("prunes receipts only after the parent stops admitting children", async () =>
         const first = await recover();
         const late = await recover();
         expect(await receiptCount(parentId)).toBe(2);
-        expect((await first())[1]?.meta.changes).toBe(0);
+        expect((await first())[0]?.meta.changes).toBe(0);
         return { parentId, late };
       },
     );
@@ -167,7 +198,7 @@ it("fences late inserts when the final recovery check confirms absence", async (
       "retry timed out",
     );
     expect(await receiptCount(parentId)).toBe(1);
-    expect((await deliver())[1]?.meta.changes).toBe(0);
+    expect((await deliver())[0]?.meta.changes).toBe(0);
     expect(await childrenOf(parentId)).toEqual([]);
   });
 });

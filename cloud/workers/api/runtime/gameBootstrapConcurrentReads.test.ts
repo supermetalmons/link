@@ -4,7 +4,6 @@ import { ApplicationDataUnavailable } from "../src/applicationDataControl.ts";
 import { currentApplicationAdmission } from "../src/applicationExecution.ts";
 import {
   collectD1Telemetry,
-  measureD1Phase,
   type D1TelemetrySummary,
 } from "../src/d1Telemetry.ts";
 import { InviteReactions } from "../src/inviteReactions.ts";
@@ -13,6 +12,7 @@ import {
   admittedLocalMatchRoom,
   runInCanonicalMatchRoom,
 } from "./canonicalMatchTestFixture.ts";
+import { observeRoomPrefetches } from "./gameBootstrapTestUtils.ts";
 import { closeGameSockets, gameSocketFixture } from "./gameSocketFixture.ts";
 
 beforeAll(activateCanonicalApplicationFixture);
@@ -46,7 +46,8 @@ it.each(["cold", "after a denied admission"])(
             ).rejects.toBeInstanceOf(ApplicationDataUnavailable);
           }
           const target = admittedLocalMatchRoom(instance);
-          const results = await measureD1Phase("burst", () =>
+          const measureRead = observeRoomPrefetches(env.PROFILE_GAMES_DB);
+          const results = await measureRead("burst", 1, () =>
             Promise.all(
               Array.from({ length: 8 }, () =>
                 target.readMatches(inviteId, matchId),
@@ -67,8 +68,8 @@ it.each(["cold", "after a denied admission"])(
       callsWithoutMetadata: 1,
       failedCalls: 0,
     });
-    const batched = { calls: 17, metadataResults: 28 };
-    const followerFirst = { calls: 18, metadataResults: 32 };
+    const batched = { calls: 17, metadataResults: 24 };
+    const followerFirst = { calls: 18, metadataResults: 28 };
     expect([batched, followerFirst]).toContainEqual({
       calls: burst.calls,
       metadataResults: burst.metadataResults,

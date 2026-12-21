@@ -381,7 +381,7 @@ export class InviteReactions extends DurableObject<Env> {
     if (roomInvite) this.invitePrefetchPending = true;
     try {
       return await this.withApplicationOperation(
-        roomInvite ? { kind: "rpc", roomInvite } : "rpc",
+        { kind: "rpc", roomInvite },
         () => this.readAdmittedMatches(inviteId, matchId, options),
         admission,
       );

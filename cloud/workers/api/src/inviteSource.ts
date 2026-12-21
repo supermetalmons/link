@@ -2,10 +2,7 @@ import type { InviteDocument } from "@mons/shared/invite-records";
 import { INVITE_METADATA_REFRESH_MS } from "@mons/shared/invite-metadata";
 import { takeAdmittedRoomInvite } from "./applicationExecution.ts";
 import type { RoomInviteRead } from "./applicationAdmissions.ts";
-import {
-  parseGuardedInviteRead,
-  readGuardedInvite,
-} from "./automatchReadD1.ts";
+import { parseRoomInvite, readGuardedInvite } from "./automatchReadD1.ts";
 import {
   assertGameSessionResourceAvailable,
   assertNoGameSessionResourceTransition,
@@ -25,7 +22,7 @@ export function createInviteSourceReader(
       admitted.invalidationGeneration === read.invalidationGeneration &&
       Date.now() - admitted.startedAt < INVITE_METADATA_REFRESH_MS
     ) {
-      const source = parseGuardedInviteRead(inviteId, "room", admitted.results);
+      const source = parseRoomInvite(inviteId, admitted.row);
       const current = await db
         .withSession("first-primary")
         .prepare(
@@ -43,7 +40,7 @@ export function createInviteSourceReader(
         current.revision === source.revision &&
         Date.now() - admitted.startedAt < INVITE_METADATA_REFRESH_MS
       )
-        return source.invite;
+        return source.value;
     }
     const { invite } = await readGuardedInvite(db, inviteId, "room");
     await assertGameSessionResourceAvailable(db, inviteId);

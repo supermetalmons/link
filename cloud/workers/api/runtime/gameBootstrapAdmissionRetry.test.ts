@@ -43,8 +43,12 @@ const failures = [
 function interruptAdmission(
   parentId: string,
   fault: (typeof failures)[number],
+  deferred: boolean,
 ) {
+  const firstWrite = deferred ? 2 : 1;
+  const lostResponse = fault === "lost final response" ? 3 : firstWrite;
   const attempted: string[] = [];
+  const changes: number[] = [];
   const active = new Set<string>();
   const retained: Awaited<ReturnType<typeof childrenOf>> = [];
   let readbacks = 0;
@@ -73,7 +77,7 @@ function interruptAdmission(
     vi.spyOn(session, "batch").mockImplementation(async (statements) => {
       const insert = statements.find((statement) => inserts.has(statement));
       if (!insert) {
-        if (attempted.length > 0 && scope.operationId === parentId) {
+        if (attempted.length >= firstWrite && scope.operationId === parentId) {
           expect(constraint).toBe("first-primary");
           readbacks++;
           if (fault === "readback unavailable")
@@ -84,14 +88,15 @@ function interruptAdmission(
       const admissionId = inserts.get(insert)!;
       attempted.push(admissionId);
       if (
-        fault === "persistent failure" ||
-        (fault === "lost final response" && attempted.length < 3) ||
-        (fault === "before commit" && attempted.length === 1)
+        attempted.length >= firstWrite &&
+        (fault === "persistent failure" ||
+          (fault === "lost final response" && attempted.length < 3) ||
+          (fault === "before commit" && attempted.length === firstWrite))
       )
         throw new Error("admission not executed");
       const result = await batch(statements);
-      if (attempted.length !== 1 && fault !== "lost final response")
-        return result;
+      changes.push(result[statements.indexOf(insert)]!.meta.changes);
+      if (attempted.length !== lostResponse) return result;
       if (fault === "readback unavailable")
         retained.push(...(await childrenOf(parentId)));
       if (fault === "blocked admission" || fault === "mismatched admission") {
@@ -111,20 +116,25 @@ function interruptAdmission(
     });
     return session;
   });
-  return { attempted, active, retained, readbacks: () => readbacks };
+  return { attempted, changes, active, retained, readbacks: () => readbacks };
 }
 
-it.each(failures)(
-  "bounds cold bootstrap recovery and preserves the admission identity (%s)",
-  async (fault) => {
+it.each([
+  ...failures.map((fault) => [fault, false] as const),
+  ...failures.map((fault) => [fault, true] as const),
+] as const)(
+  "bounds cold bootstrap recovery and preserves the admission identity (%s, deferred=%s)",
+  async (fault, deferred) => {
     const { room, inviteId, matchId, invite } = await gameSocketFixture();
     await runInCanonicalMatchRoom(room, async (_, state) => {
       const target = admittedLocalMatchRoom(new InviteReactions(state, env));
       const parentId = currentApplicationAdmission()!.operationId;
-      const { attempted, active, retained, readbacks } = interruptAdmission(
-        parentId,
-        fault,
-      );
+      await db
+        .prepare("UPDATE application_data_control SET migration_id = ?")
+        .bind(deferred ? "cutover 一" : null)
+        .run();
+      const { attempted, changes, active, retained, readbacks } =
+        interruptAdmission(parentId, fault, deferred);
       const response = await handleGameBootstrapRoute(
         new Request(`https://api.mons.link/invites/${inviteId}/bootstrap`, {
           headers: { Origin: "https://mons.link" },
@@ -150,9 +160,10 @@ it.each(failures)(
           viewer: { actorUid: invite.hostId, role: "host" },
         });
         expect([...active]).toEqual([attempted[0]]);
+        expect(changes).toEqual(deferred ? [0, 1] : [1]);
         const attempts = {
-          "after commit": 1,
-          "before commit": 2,
+          "after commit": deferred ? 2 : 1,
+          "before commit": deferred ? 3 : 2,
           "lost final response": 3,
         };
         expect(attempted).toHaveLength(attempts[fault]);
@@ -166,13 +177,42 @@ it.each(failures)(
         ).toEqual([]);
         if (fault === "persistent failure") expect(attempted).toHaveLength(3);
         else {
-          expect(attempted).toHaveLength(1);
+          expect(attempted).toHaveLength(deferred ? 2 : 1);
           expect(retained).toHaveLength(1);
         }
       }
       expect(readbacks()).toBeGreaterThan(0);
-      expect(readbacks()).toBeLessThanOrEqual(3);
+      expect(readbacks()).toBeLessThanOrEqual(deferred ? 2 : 3);
       expect(await childrenOf(parentId)).toEqual(retained);
+    });
+  },
+);
+
+it.each([false, true])(
+  "recovers a lost insert response on a cached match read (deferred=%s)",
+  async (deferred) => {
+    const { room, inviteId, matchId } = await gameSocketFixture();
+    await runInCanonicalMatchRoom(room, async (_, state) => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now());
+      const target = admittedLocalMatchRoom(new InviteReactions(state, env));
+      const parentId = currentApplicationAdmission()!.operationId;
+      const cold = await target.readMatches(inviteId, matchId);
+      expect(cold.status).toBe("ok");
+      await db
+        .prepare("UPDATE application_data_control SET migration_id = ?")
+        .bind(deferred ? "active rollout" : null)
+        .run();
+      const { attempted, changes, active, readbacks } = interruptAdmission(
+        parentId,
+        "after commit",
+        deferred,
+      );
+      expect(await target.readMatches(inviteId, matchId)).toEqual(cold);
+      expect(active.size).toBe(0);
+      expect(changes).toEqual(deferred ? [0, 1] : [1]);
+      expect(new Set(attempted).size).toBe(1);
+      expect(readbacks()).toBe(1);
+      expect(await childrenOf(parentId)).toEqual([]);
     });
   },
 );

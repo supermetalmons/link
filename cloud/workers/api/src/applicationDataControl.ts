@@ -8,6 +8,11 @@ import {
 export { applicationWriteFenceSql } from "../../../runtime/application-fence.js";
 export * from "./applicationDataRecords.ts";
 
+export const SIMPLE_MIGRATION_ID = `(migration_id IS NULL OR (
+  length(migration_id) BETWEEN 1 AND 256 AND instr(migration_id, char(0)) = 0
+  AND migration_id NOT GLOB '*[^!-~]*'
+))`;
+
 export function prepareApplicationControlRead(
   db: Pick<D1Database, "prepare">,
 ): D1PreparedStatement {

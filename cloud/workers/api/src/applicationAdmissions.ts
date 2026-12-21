@@ -1,15 +1,17 @@
 import {
   ApplicationDataUnavailable,
+  SIMPLE_MIGRATION_ID,
   isApplicationIdentifier,
   parseApplicationControlResult,
+  parseApplicationDataControl,
   prepareApplicationControlRead,
   readApplicationDataControl,
   type ApplicationDataControl,
   type ApplicationWriteContext,
 } from "./applicationDataControl.ts";
 import {
-  canReuseRoomInviteRead,
   prepareGuardedInviteRead,
+  prepareRoomAdmissionRead,
 } from "./automatchReadD1.ts";
 import { ADMISSION_MAX_ATTEMPTS } from "./d1Admission.ts";
 import { classifyD1Failure } from "./d1Failure.ts";
@@ -30,14 +32,14 @@ export type RoomInviteRead = {
 
 export type AdmittedRoomInvite = RoomInviteRead & {
   startedAt: number;
-  results: D1Result[];
+  row: Record<string, unknown>;
 };
 
 export type ApplicationOperation =
   | ApplicationAdmissionKind
   | { kind: "http"; control: ApplicationDataControl }
   | { kind: "http"; move: true }
-  | { kind: "rpc"; roomInvite: RoomInviteRead }
+  | { kind: "rpc"; roomInvite: RoomInviteRead | undefined }
   | { kind: "socket"; move: true; inviteId: string };
 
 export type MoveAdmission = {
@@ -67,10 +69,7 @@ const ADMIT_CURRENT = `${INSERT_ADMISSION}
     AND generation BETWEEN 1 AND 9007199254740991
     AND (?6 IS NULL OR generation = ?6)
     AND (phase = 'active' OR (phase = 'closing' AND ?4 IS NOT NULL AND migration_id IS NOT NULL))
-    AND (migration_id IS NULL OR (
-      length(migration_id) BETWEEN 1 AND 256 AND instr(migration_id, char(0)) = 0
-      AND migration_id NOT GLOB '*[^!-~]*'
-    ))`;
+    AND ${SIMPLE_MIGRATION_ID}`;
 
 const NO_ROOM_RECEIPT = `NOT EXISTS (
   SELECT 1 FROM application_room_admission_receipts WHERE operation_id = ?1
@@ -128,13 +127,65 @@ function assertAdmissionInsert(
     throw new ApplicationDataUnavailable();
 }
 
-async function recoverRoomAdmission(
+async function readRoomAdmission(
+  session: D1DatabaseSession,
+  admission: ApplicationAdmission,
+  parentOperationId: string,
+  nowMs: number,
+  finalAttempt: boolean,
+) {
+  const { operationId, generation, dataEpoch } = admission;
+  const statements = [
+    prepareApplicationControlRead(session),
+    session
+      .prepare(
+        `SELECT operation_id, generation, data_epoch, kind, started_at_ms,
+                status, failure_code, parent_operation_id
+         FROM application_data_admissions WHERE operation_id = ?`,
+      )
+      .bind(operationId),
+  ];
+  if (finalAttempt)
+    statements.push(
+      ...roomReceiptStatements(session, operationId, parentOperationId),
+    );
+  const results = await session.batch<Record<string, unknown>>(statements);
+  const control = parseApplicationControlResult(results[0]);
+  const read = results[1];
+  if (
+    control.generation !== generation ||
+    control.dataEpoch !== dataEpoch ||
+    (control.phase !== "active" && control.phase !== "closing") ||
+    results.length !== (finalAttempt ? 4 : 2) ||
+    read?.success !== true ||
+    !Array.isArray(read.results) ||
+    read.results.length > 1
+  )
+    throw new ApplicationDataUnavailable();
+  if (read.results.length) {
+    const row = read.results[0];
+    if (
+      row?.operation_id !== operationId ||
+      row.generation !== generation ||
+      row.data_epoch !== dataEpoch ||
+      row.kind !== "rpc" ||
+      row.started_at_ms !== nowMs ||
+      row.status !== "running" ||
+      row.failure_code !== null ||
+      row.parent_operation_id !== parentOperationId
+    )
+      throw new ApplicationDataUnavailable();
+  }
+  return { control, admitted: read.results.length === 1 };
+}
+
+async function resolveRoomAdmission(
   database: D1Database,
   parent: ApplicationAdmission,
   operationId: string,
   nowMs: number,
-  failure: unknown,
-): Promise<ApplicationAdmission> {
+  initial: { control: ApplicationDataControl } | { failure: unknown },
+): Promise<AdmissionResult> {
   const { generation, dataEpoch } = parent;
   const admission: ApplicationAdmission = {
     kind: "business",
@@ -142,7 +193,11 @@ async function recoverRoomAdmission(
     generation,
     dataEpoch,
   };
-  // The failed batch may have committed. Only a confirmed absence permits another insert.
+  const recoveredRoom = {
+    parentOperationId: parent.operationId,
+    startedAtMs: nowMs,
+  };
+  let failure = "failure" in initial ? initial.failure : undefined;
   for (let attempt = 1; attempt <= ADMISSION_MAX_ATTEMPTS; attempt++) {
     if (
       failure instanceof ApplicationDataUnavailable ||
@@ -150,56 +205,29 @@ async function recoverRoomAdmission(
     )
       throw failure;
     const session = database.withSession("first-primary");
-    const finalAttempt = attempt === ADMISSION_MAX_ATTEMPTS;
-    let results: D1Result<Record<string, unknown>>[];
-    try {
-      const statements = [
-        prepareApplicationControlRead(session),
-        session
-          .prepare(
-            `SELECT operation_id, generation, data_epoch, kind, started_at_ms,
-                  status, failure_code, parent_operation_id
-           FROM application_data_admissions WHERE operation_id = ?`,
-          )
-          .bind(operationId),
-      ];
-      if (finalAttempt)
-        statements.push(
-          ...roomReceiptStatements(session, operationId, parent.operationId),
+    const deferred = attempt === 1 && "control" in initial;
+    let control: ApplicationDataControl;
+    if (deferred) {
+      control = initial.control;
+    } else {
+      const finalAttempt = attempt === ADMISSION_MAX_ATTEMPTS;
+      try {
+        const read = await readRoomAdmission(
+          session,
+          admission,
+          parent.operationId,
+          nowMs,
+          finalAttempt,
         );
-      results = await session.batch(statements);
-    } catch (error) {
-      failure = error;
-      continue;
+        if (read.admitted) return { admission, recoveredRoom };
+        control = read.control;
+      } catch (error) {
+        failure = error;
+        continue;
+      }
+      if (finalAttempt) break;
     }
-    const control = parseApplicationControlResult(results[0]);
-    const read = results[1];
-    if (
-      control.generation !== generation ||
-      control.dataEpoch !== dataEpoch ||
-      (control.phase !== "active" && control.phase !== "closing") ||
-      results.length !== (finalAttempt ? 4 : 2) ||
-      read?.success !== true ||
-      !Array.isArray(read.results) ||
-      read.results.length > 1
-    )
-      throw new ApplicationDataUnavailable();
-    if (read.results.length) {
-      const row = read.results[0];
-      if (
-        row?.operation_id !== operationId ||
-        row.generation !== generation ||
-        row.data_epoch !== dataEpoch ||
-        row.kind !== "rpc" ||
-        row.started_at_ms !== nowMs ||
-        row.status !== "running" ||
-        row.failure_code !== null ||
-        row.parent_operation_id !== parent.operationId
-      )
-        throw new ApplicationDataUnavailable();
-      return admission;
-    }
-    if (finalAttempt) break;
+    let results: D1Result[];
     try {
       results = await session.batch([
         session
@@ -230,9 +258,9 @@ async function recoverRoomAdmission(
       continue;
     }
     assertAdmissionInsert(results[0], 1);
-    return admission;
+    return deferred ? { admission } : { admission, recoveredRoom };
   }
-  throw failure;
+  throw failure ?? new ApplicationDataUnavailable();
 }
 
 export async function beginApplicationAdmission(
@@ -255,6 +283,8 @@ export async function beginApplicationAdmission(
   )
     throw new ApplicationDataUnavailable();
   const operationId = crypto.randomUUID();
+  const roomRead = typeof operation !== "string" && operation.kind === "rpc";
+  const inviteRead = roomRead ? operation.roomInvite : undefined;
   let control: ApplicationDataControl;
   let admitted = false;
   let move: MoveAdmission | undefined;
@@ -265,27 +295,21 @@ export async function beginApplicationAdmission(
     let readingMove = false;
     try {
       const session = database.withSession("first-primary");
-      const inviteRead =
-        typeof operation !== "string" && operation.kind === "rpc"
-          ? operation.roomInvite
-          : undefined;
-      const statements = [
-        prepareApplicationControlRead(session),
-        session
-          .prepare(
-            inviteRead
-              ? `${ADMIT_CURRENT} AND ${NO_ROOM_RECEIPT}`
-              : ADMIT_CURRENT,
-          )
-          .bind(
-            operationId,
-            kind,
-            nowMs,
-            parent?.operationId ?? null,
-            dataEpoch,
-            parent?.generation ?? null,
-          ),
-      ];
+      const insert = session
+        .prepare(
+          roomRead ? `${ADMIT_CURRENT} AND ${NO_ROOM_RECEIPT}` : ADMIT_CURRENT,
+        )
+        .bind(
+          operationId,
+          kind,
+          nowMs,
+          parent?.operationId ?? null,
+          dataEpoch,
+          parent?.generation ?? null,
+        );
+      const statements = inviteRead
+        ? [insert, prepareRoomAdmissionRead(session, inviteRead.inviteId)]
+        : [prepareApplicationControlRead(session), insert];
       const moveRequest = typeof operation !== "string" && "move" in operation;
       const timing =
         moveRequest && operation.kind === "http"
@@ -299,46 +323,48 @@ export async function beginApplicationAdmission(
             ...prepareGuardedInviteRead(session, operation.inviteId),
           );
       }
-      if (inviteRead)
-        statements.push(
-          ...prepareGuardedInviteRead(session, inviteRead.inviteId),
-        );
-      let results: D1Result[];
+      let results: D1Result<Record<string, unknown>>[];
       try {
         results = timing
           ? await timing.measure("match", () => session.batch(statements))
           : await session.batch(statements);
       } catch (error) {
-        if (!inviteRead || !parent) throw error;
-        return {
-          admission: await recoverRoomAdmission(
-            database,
-            parent,
-            operationId,
-            nowMs,
-            error,
-          ),
-          recoveredRoom: {
-            parentOperationId: parent.operationId,
-            startedAtMs: nowMs,
-          },
-        };
+        if (!roomRead || !parent) throw error;
+        return resolveRoomAdmission(database, parent, operationId, nowMs, {
+          failure: error,
+        });
       }
       readingMove = false;
-      if (
-        !Array.isArray(results) ||
-        (!moveRequest && !inviteRead && results.length !== 2)
-      )
+      if (!Array.isArray(results) || (!moveRequest && results.length !== 2))
         throw new ApplicationDataUnavailable();
-      control = parseApplicationControlResult(results[0]);
+      if (inviteRead) {
+        const read = results[1];
+        const row = read?.results?.[0];
+        if (
+          read?.success !== true ||
+          !Array.isArray(read.results) ||
+          read.results.length !== 1 ||
+          !row
+        )
+          throw new ApplicationDataUnavailable();
+        control = parseApplicationDataControl({
+          singleton: row.singleton,
+          generation: row.generation,
+          data_epoch: row.data_epoch,
+          phase: row.phase,
+          migration_id: row.migration_id,
+        });
+      } else {
+        control = parseApplicationControlResult(results[0]);
+      }
       // Only simple migration IDs can be admitted before full identifier validation.
       admitted =
         control.migrationId === null || /^[!-~]+$/.test(control.migrationId);
-      assertAdmissionInsert(results[1], admitted ? 1 : 0);
-      if (admitted && inviteRead && results.length === statements.length) {
-        const rows = results.slice(2);
-        if (canReuseRoomInviteRead(rows))
-          roomInvite = { ...inviteRead, startedAt: nowMs, results: rows };
+      assertAdmissionInsert(results[inviteRead ? 0 : 1], admitted ? 1 : 0);
+      if (admitted && inviteRead) {
+        const row = results[1]!.results[0]!;
+        if (row.pending === 0 && row.prefetch === 1)
+          roomInvite = { ...inviteRead, startedAt: nowMs, row };
       }
       if (moveRequest)
         move = {
@@ -365,6 +391,10 @@ export async function beginApplicationAdmission(
     (parent && parent.generation !== control.generation)
   )
     throw new ApplicationDataUnavailable();
+  if (!admitted && roomRead && parent)
+    return resolveRoomAdmission(database, parent, operationId, nowMs, {
+      control,
+    });
   if (!admitted) {
     const result = await database
       .prepare(`${INSERT_ADMISSION} VALUES (?, ?, ?, ?, ?, 'running', NULL, ?)`)
