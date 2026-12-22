@@ -108,7 +108,7 @@ test("does not retry after lookup cleanup", async () => {
 
 test("browser connection code has no RTDB profile-link dependency", () => {
   const source = readFileSync(
-    new URL("../src/connection/connection.ts", import.meta.url),
+    new URL("../src/connection/connectionRuntime.ts", import.meta.url),
     "utf8",
   );
 
@@ -122,12 +122,12 @@ test("browser connection code has no RTDB profile-link dependency", () => {
     /checkBothPlayerProfiles|resolveLocalProfileId|Number\.POSITIVE_INFINITY/,
   );
   assert.doesNotMatch(source, /loginUid === (?:hostId|guestId)/);
-  const reconnect = source.slice(
-    source.indexOf("public connectToGame("),
-    source.indexOf("public tryNavigateWatchOnlyToLatestApprovedMatch("),
+  const admission = readFileSync(
+    new URL("../src/connection/matchAdmission.ts", import.meta.url),
+    "utf8",
   );
-  assert.match(reconnect, /readGameBootstrapViaApi/);
-  assert.doesNotMatch(reconnect, /await readMatchSnapshotViaApi/);
+  assert.match(admission, /readGameBootstrapViaApi\(/);
+  assert.doesNotMatch(admission, /readMatchSnapshotViaApi|firebase\/database/);
   assert.match(source, /readInviteRoleViaApi/);
 
   const controllerSource = readFileSync(
@@ -145,23 +145,12 @@ test("browser connection code has no RTDB profile-link dependency", () => {
 
 test("browser match snapshots and live subscriptions use Cloudflare", () => {
   const source = readFileSync(
-    new URL("../src/connection/connection.ts", import.meta.url),
+    new URL("../src/connection/connectionRuntime.ts", import.meta.url),
     "utf8",
   );
-  /** @param {string} name @param {string} nextName */
-  const methodSource = (name, nextName) => {
-    const start = source.indexOf(name);
-    const end = source.indexOf(nextName, start);
-    assert.ok(start >= 0 && end > start);
-    return source.slice(start, end);
-  };
-  const reconnect = methodSource(
-    "public connectToGame(",
-    "public tryNavigateWatchOnlyToLatestApprovedMatch(",
-  );
-  assert.match(reconnect, /readGameBootstrapViaApi\(/);
+  assert.match(source, /createMatchAdmission\(\{/);
   const live = source.slice(source.indexOf("private observeMatch("));
-  assert.match(live, /new MatchSyncChannel\(/);
+  assert.match(live, /new this\.services\.MatchSyncChannel\(/);
   assert.match(live, /readMatchSyncViaApi\(/);
   assert.doesNotMatch(source, /firebase\/database|\bonValue\(/);
 });

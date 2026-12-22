@@ -10,6 +10,7 @@ import {
   InviteMetadataApiError,
   getInviteMetadataSocketUrl,
 } from "../services/inviteMetadataApi";
+import { SessionApiError } from "../services/sessionApi";
 import {
   SnapshotChannel,
   type SnapshotChannelContext,
@@ -26,6 +27,9 @@ type InviteMetadataChannelDependencies =
       viewer?: ReadInviteMetadataResponse["viewer"],
     ) => void;
   };
+
+const isReadError = (error: unknown) =>
+  error instanceof InviteMetadataApiError || error instanceof SessionApiError;
 
 export class InviteMetadataChannel extends SnapshotChannel<
   InviteMetadataSnapshot,
@@ -47,9 +51,9 @@ export class InviteMetadataChannel extends SnapshotChannel<
           ? message.snapshot
           : null,
       retryAfterMs: (error) =>
-        error instanceof InviteMetadataApiError ? (error.retryAfterMs ?? 0) : 0,
+        isReadError(error) ? (error.retryAfterMs ?? 0) : 0,
       readError: (error) =>
-        error instanceof InviteMetadataApiError
+        isReadError(error)
           ? error
           : new InviteMetadataApiError("metadata-unavailable"),
       channelError: () =>

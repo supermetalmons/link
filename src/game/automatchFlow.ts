@@ -57,6 +57,7 @@ export function createAutomatchFlow(
       if (response.mode === "pending") onPending?.(response.inviteId);
       if (!current()) return;
       request.inviteId = response.inviteId;
+      session.isWaitingForInviteToGetAccepted = response.mode === "pending";
       connection.connectToAutomatch(response.inviteId);
     });
   }

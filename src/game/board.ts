@@ -1,3 +1,4 @@
+import { createBoardAvatars, createBoardAppearance } from "./boardAppearance";
 import type { Aura } from "@mons/shared/appearance";
 import * as MonsRules from "mons-rules";
 import { cropAddress } from "@mons/shared/profiles";
@@ -90,7 +91,7 @@ import {
   setManagedBoardRaf,
   setManagedBoardTimeout,
 } from "./boardRuntimeScheduler";
-import { createBoardWagerRuntime } from "./boardWagerRuntime";
+import { createBoardAnimationRuntime } from "./boardAnimationRuntime";
 import type { WagerRenderState, WagerSlotLayoutMap } from "./boardWagerModels";
 import type { BotAutomoveMode } from "./botAutomoveMode";
 
@@ -292,12 +293,10 @@ let opponentAvatarPlaceholder: SVGElement | undefined;
 let playerAvatarPlaceholder: SVGElement | undefined;
 let doNotShowPlayerAvatarPlaceholderAgain = false;
 let doNotShowOpponentAvatarPlaceholderAgain = false;
-let localHumanSeriesOpponentEmojiId: EmojiId | null = null;
+
 let talkingDude: SVGElement | null = null;
-let talkingDudeTextDiv: HTMLElement | null;
 let instructionsContainerElement: SVGElement | undefined;
 let instructionsCloudBg: SVGPathElement | null = null;
-let talkingDudeIsTalking = true;
 let suppressBoardInputUntilMs = 0;
 const boardInputSuppressAfterOverlayDismissMs = 180;
 
@@ -360,16 +359,12 @@ type PlayerMetadataDisplaySnapshot = {
   displayName: string | undefined;
 };
 
-const wagerRuntime = createBoardWagerRuntime({
+const boardAnimations = createBoardAnimationRuntime({
   canLayout: () => !!controlsLayer && !!boardBackgroundLayer,
   getAvatarSize,
   getDisplaySlot: (isOpponent) =>
     slotIsOpponentForMetadataSide(isOpponent) ? "opponent" : "player",
   getFallbackRect: getWagerRectForScale,
-  setTimeout: setManagedBoardTimeout,
-  cancelTimeout: cancelManagedBoardTimeout,
-  requestAnimationFrame: setManagedBoardRaf,
-  cancelAnimationFrame: cancelManagedBoardRaf,
   now: () => performance.now(),
   random: () => Math.random(),
   log: (event, payload = {}) => {
@@ -378,6 +373,8 @@ const wagerRuntime = createBoardWagerRuntime({
     }
   },
 });
+
+const { wagers: wagerRuntime, instructions } = boardAnimations;
 
 export function setWagerRenderHandler(
   handler: ((state: WagerRenderState) => void) | null,
@@ -400,16 +397,6 @@ export function setWagerSlotLayouts(
     wagerRuntime.setWagerSlotLayouts(null);
   }
 }
-
-let currentTextAnimation: {
-  isAnimating: boolean;
-  fastForwardCallback: (() => void) | null;
-  timer: number | null;
-} = {
-  isAnimating: false,
-  fastForwardCallback: null,
-  timer: null,
-};
 
 const trackWavesInterval = (intervalId: number) => {
   wavesIntervalIds.add(intervalId);
@@ -507,15 +494,7 @@ const clearSparkleIntervals = () => {
 };
 
 export function fastForwardInstructionsIfNeeded() {
-  if (
-    !currentTextAnimation.isAnimating ||
-    !currentTextAnimation.fastForwardCallback
-  ) {
-    return false;
-  }
-
-  currentTextAnimation.fastForwardCallback();
-  return true;
+  return boardAnimations.fastForwardInstructionsIfNeeded();
 }
 
 function generateCloudPath(x: number, y: number, w: number, h: number): string {
@@ -586,7 +565,7 @@ function generateCloudPath(x: number, y: number, w: number, h: number): string {
 export function showInstructionsText(text: string) {
   showTalkingDude(true);
 
-  if (!talkingDudeTextDiv) {
+  if (!instructions.element) {
     const containerGroup = document.createElementNS(SVG.ns, "g");
 
     const foreignObject = document.createElementNS(SVG.ns, "foreignObject");
@@ -628,11 +607,11 @@ export function showInstructionsText(text: string) {
     containerGroup.appendChild(foreignObject);
 
     controlsLayer?.appendChild(containerGroup);
-    talkingDudeTextDiv = textDiv;
+    instructions.element = textDiv;
     updateLayout();
   }
 
-  startTextAnimation(text);
+  boardAnimations.startTextAnimation(text);
 
   if (opponentAvatar && opponentAvatarPlaceholder) {
     SVG.setHidden(opponentAvatar, true);
@@ -645,68 +624,14 @@ export function showInstructionsText(text: string) {
   setBotStrengthControlVisible(false);
 }
 
-function startTextAnimation(text: string) {
-  if (!talkingDudeTextDiv) return;
-
-  cancelManagedBoardTimeout(currentTextAnimation.timer);
-  currentTextAnimation.timer = null;
-
-  const chars = Array.from(text);
-  let currentIndex = 0;
-  let isFastForwarding = false;
-  talkingDudeTextDiv.textContent = "";
-  currentTextAnimation.isAnimating = true;
-  currentTextAnimation.fastForwardCallback = () => {
-    cancelManagedBoardTimeout(currentTextAnimation.timer);
-    currentTextAnimation.timer = null;
-    isFastForwarding = true;
-    if (talkingDudeTextDiv) {
-      talkingDudeTextDiv.textContent = text;
-    }
-    currentTextAnimation.isAnimating = false;
-    currentTextAnimation.fastForwardCallback = null;
-    toggleFromTalkingToIdle();
-  };
-
-  const animateStep = () => {
-    if (isFastForwarding) return;
-    const visibleText = chars.slice(0, currentIndex).join("");
-    if (talkingDudeTextDiv) {
-      talkingDudeTextDiv.textContent = visibleText;
-    }
-
-    if (currentIndex < chars.length) {
-      const currentChar = chars[currentIndex];
-      const delay = currentChar === " " ? 55 : 23;
-      currentIndex += 1;
-
-      currentTextAnimation.timer = setManagedBoardTimeout(() => {
-        currentTextAnimation.timer = null;
-        animateStep();
-      }, delay);
-    } else {
-      currentTextAnimation.isAnimating = false;
-      currentTextAnimation.fastForwardCallback = null;
-      currentTextAnimation.timer = null;
-      toggleFromTalkingToIdle();
-    }
-  };
-
-  animateStep();
-}
-
-async function toggleFromTalkingToIdle() {
-  talkingDudeIsTalking = false;
-}
-
 async function showTalkingDude(show: boolean) {
   if (show && talkingDude) {
-    talkingDudeIsTalking = true;
+    instructions.talking = true;
     return;
   } else if (!show && talkingDude) {
     removeItemAndCleanUpAnimation(talkingDude);
     talkingDude = null;
-    talkingDudeIsTalking = true;
+    instructions.talking = true;
     return;
   } else if (show) {
     const sprite = instructor;
@@ -1057,7 +982,7 @@ function startAnimation(
             image.getAttribute("data-base-y") || initialY.toString(),
           );
           const x = baseX - currentFrame * frameWidth * 100;
-          const y = isTalkingDude && talkingDudeIsTalking ? baseY - 140 : baseY;
+          const y = isTalkingDude && instructions.talking ? baseY - 140 : baseY;
           image.setAttribute("x", x.toString());
           image.setAttribute("y", y.toString());
 
@@ -1116,25 +1041,79 @@ function initializeBoardElements() {
   boardBackgroundLayer = document.getElementById("boardBackgroundLayer");
 }
 
+const appearance = {
+  gameInputRuntime,
+  storage,
+  emojis,
+  slotIsOpponentForMetadataSide,
+  showRaibowAura,
+};
+const boardAvatars = createBoardAvatars({
+  ...appearance,
+  clearMetadata(opponent) {
+    if (opponent) opponentSideMetadata = newEmptyPlayerMetadata();
+    else playerSideMetadata = newEmptyPlayerMetadata();
+  },
+  preparePlayerInfo() {
+    playerInfoPlayerVisible = true;
+    playerInfoOpponentVisible = true;
+    playerInfoPlayerNameVisible = true;
+    playerInfoOpponentNameVisible = true;
+    renderPlayersNamesLabels();
+    setInviteBotButtonVisible(false);
+    setBotStrengthControlVisible(false);
+  },
+  get playerSideMetadata() {
+    return playerSideMetadata;
+  },
+  get opponentSideMetadata() {
+    return opponentSideMetadata;
+  },
+  get playerAvatar() {
+    return playerAvatar;
+  },
+  get opponentAvatar() {
+    return opponentAvatar;
+  },
+  get playerAvatarPlaceholder() {
+    return playerAvatarPlaceholder;
+  },
+  get opponentAvatarPlaceholder() {
+    return opponentAvatarPlaceholder;
+  },
+  get doNotShowPlayerAvatarPlaceholderAgain() {
+    return doNotShowPlayerAvatarPlaceholderAgain;
+  },
+  get doNotShowOpponentAvatarPlaceholderAgain() {
+    return doNotShowOpponentAvatarPlaceholderAgain;
+  },
+  SVG,
+  updateAuraForAvatarElement,
+});
+const { syncAvatarForCurrentMetadata } = boardAvatars;
+export const { resetLocalHumanSeriesOpponentAvatar } = boardAvatars;
+export const {
+  updateEmojiAndAuraIfNeeded,
+  didGetPlayerProfile,
+  getPlayersEmojiId,
+  setupPlayerId,
+} = createBoardAppearance({
+  ...appearance,
+  get playerSideMetadata() {
+    return playerSideMetadata;
+  },
+  get opponentSideMetadata() {
+    return opponentSideMetadata;
+  },
+  syncAvatarForCurrentMetadata,
+  updatePlayerMetadataWithProfile,
+  recalculateDisplayNames,
+  updateWagerPlayerUids,
+});
+
 export function hideBoardPlayersInfo() {
   clearVoiceReactionState();
-  if (opponentAvatar && playerAvatar) {
-    SVG.setHidden(opponentAvatar, true);
-    SVG.setHidden(playerAvatar, true);
-    try {
-      const opponentUrl =
-        emojis.getEmojiUrl(opponentSideMetadata.emojiId) || "";
-      const playerUrl = emojis.getEmojiUrl(playerSideMetadata.emojiId) || "";
-      showRaibowAura(false, opponentUrl, true);
-      showRaibowAura(false, playerUrl, false);
-    } catch {}
-  }
-
-  if (playerAvatarPlaceholder && opponentAvatarPlaceholder) {
-    SVG.setHidden(playerAvatarPlaceholder, true);
-    SVG.setHidden(opponentAvatarPlaceholder, true);
-  }
-
+  boardAvatars.hide();
   playerScoreDisplayText = "";
   opponentScoreDisplayText = "";
   setEndOfGameMarkers("none", "none");
@@ -1145,200 +1124,13 @@ export function hideBoardPlayersInfo() {
   setBotStrengthControlVisible(false);
 }
 
-function syncAvatarForCurrentMetadata(
-  opponent: boolean,
-  revealIfPossible: boolean = false,
-) {
-  const slotIsOpponent = slotIsOpponentForMetadataSide(opponent);
-  const avatar = slotIsOpponent ? opponentAvatar : playerAvatar;
-  const placeholder = slotIsOpponent
-    ? opponentAvatarPlaceholder
-    : playerAvatarPlaceholder;
-  const metadata = opponent ? opponentSideMetadata : playerSideMetadata;
-  if (!avatar) {
-    return;
-  }
-  const getAvatarHref = (target: SVGElement) => {
-    const hrefByNamespace = target.getAttributeNS(
-      "http://www.w3.org/1999/xlink",
-      "href",
-    );
-    if (hrefByNamespace !== null) {
-      return hrefByNamespace;
-    }
-    return target.getAttribute("href") ?? "";
-  };
-  const setAvatarUrlIfNeeded = (target: SVGElement, url: string) => {
-    if (getAvatarHref(target) === url) {
-      return false;
-    }
-    SVG.setImageUrl(target, url);
-    return true;
-  };
-  const setAvatarBotIfNeeded = (target: SVGElement) => {
-    const nextHref = `data:image/webp;base64,${emojis.pc}`;
-    if (getAvatarHref(target) === nextHref) {
-      return false;
-    }
-    SVG.setImage(target, emojis.pc);
-    return true;
-  };
-  const setHiddenIfNeeded = (
-    target: SVGElement | undefined,
-    hidden: boolean,
-  ) => {
-    if (!target) {
-      return false;
-    }
-    const isHidden = target.getAttribute("display") === "none";
-    if (isHidden === hidden) {
-      return false;
-    }
-    SVG.setHidden(target, hidden);
-    return true;
-  };
-  const setAuraVisibilityIfNeeded = (
-    target: SVGElement,
-    auraVisible: boolean,
-  ) => {
-    const nextValue = auraVisible ? "1" : "0";
-    const currentValue = target.getAttribute("data-aura-visible") ?? "";
-    if (currentValue === nextValue) {
-      return false;
-    }
-    target.setAttribute("data-aura-visible", nextValue);
-    return true;
-  };
-  const avatarIsHidden = avatar.getAttribute("display") === "none";
-  const placeholderIsHidden = placeholder
-    ? placeholder.getAttribute("display") === "none"
-    : true;
-  const keepHiddenState =
-    !revealIfPossible && avatarIsHidden && placeholderIsHidden;
-  if (opponent && gameInputRuntime.isGameWithBot) {
-    const didSetBotImage = setAvatarBotIfNeeded(avatar);
-    let didChangeVisibility = false;
-    if (!keepHiddenState) {
-      didChangeVisibility = setHiddenIfNeeded(avatar, false);
-      if (placeholder) {
-        didChangeVisibility =
-          setHiddenIfNeeded(placeholder, true) || didChangeVisibility;
-      }
-    }
-    const didUpdateAuraVisibility = setAuraVisibilityIfNeeded(avatar, false);
-    showRaibowAura(false, emojis.pc, slotIsOpponent);
-    if (didSetBotImage || didChangeVisibility || didUpdateAuraVisibility) {
-      try {
-        updateAuraForAvatarElement(slotIsOpponent, avatar);
-      } catch {}
-    }
-    return;
-  }
-
-  const presentation = gameInputRuntime.getDisplayedMatchPresentation(
-    metadata.uid,
-  );
-  if (presentation) {
-    metadata.emojiId = presentation.emojiId;
-    metadata.aura = presentation.aura;
-  }
-  let emojiId = metadata.emojiId;
-  let aura =
-    metadata.aura ??
-    (!opponent && !gameInputRuntime.isWatchOnly
-      ? storage.getPlayerEmojiAura("none")
-      : "none");
-  if (!opponent && !gameInputRuntime.isWatchOnly && emojiId === null) {
-    const storedEmojiId = storage.getPlayerEmojiId(null);
-    if (storedEmojiId !== null) {
-      emojiId = storedEmojiId;
-      metadata.emojiId = storedEmojiId;
-    }
-    if (aura === "none") {
-      aura = storage.getPlayerEmojiAura("none");
-      metadata.aura = aura;
-    }
-  }
-  if (
-    opponent &&
-    !gameInputRuntime.isOnlineGame &&
-    !gameInputRuntime.isGameWithBot &&
-    emojiId === null
-  ) {
-    if (localHumanSeriesOpponentEmojiId === null) {
-      const [fallbackEmojiId] = emojis.getRandomEmojiUrlOtherThan(
-        playerSideMetadata.emojiId,
-        true,
-      );
-      localHumanSeriesOpponentEmojiId = fallbackEmojiId;
-    }
-    emojiId = localHumanSeriesOpponentEmojiId;
-    metadata.emojiId = localHumanSeriesOpponentEmojiId;
-  }
-  if (
-    opponent &&
-    !gameInputRuntime.isOnlineGame &&
-    !gameInputRuntime.isGameWithBot &&
-    emojiId !== null
-  ) {
-    localHumanSeriesOpponentEmojiId = emojiId;
-  }
-
-  const emojiUrl = emojiId !== null ? emojis.getEmojiUrl(emojiId) || "" : "";
-  if (emojiUrl !== "") {
-    const didSetEmojiImage = setAvatarUrlIfNeeded(avatar, emojiUrl);
-    let didChangeVisibility = false;
-    if (!keepHiddenState) {
-      didChangeVisibility = setHiddenIfNeeded(avatar, false);
-      if (placeholder) {
-        didChangeVisibility =
-          setHiddenIfNeeded(placeholder, true) || didChangeVisibility;
-      }
-    }
-    const auraVisible = aura === "rainbow" && !keepHiddenState;
-    const didUpdateAuraVisibility = setAuraVisibilityIfNeeded(
-      avatar,
-      auraVisible,
-    );
-    showRaibowAura(auraVisible, emojiUrl, slotIsOpponent);
-    if (didSetEmojiImage || didChangeVisibility || didUpdateAuraVisibility) {
-      try {
-        updateAuraForAvatarElement(slotIsOpponent, avatar);
-      } catch {}
-    }
-    return;
-  }
-
-  const didClearAvatarImage = setAvatarUrlIfNeeded(avatar, "");
-  let didChangeVisibility = false;
-  if (!keepHiddenState) {
-    didChangeVisibility = setHiddenIfNeeded(avatar, true);
-    if (placeholder) {
-      didChangeVisibility =
-        setHiddenIfNeeded(placeholder, false) || didChangeVisibility;
-    }
-  }
-  const didUpdateAuraVisibility = setAuraVisibilityIfNeeded(avatar, false);
-  showRaibowAura(false, "", slotIsOpponent);
-  if (didClearAvatarImage || didChangeVisibility || didUpdateAuraVisibility) {
-    try {
-      updateAuraForAvatarElement(slotIsOpponent, avatar);
-    } catch {}
-  }
-}
-
 export function showBoardPlayersInfo() {
-  syncAvatarForCurrentMetadata(false, true);
-  syncAvatarForCurrentMetadata(true, true);
+  boardAvatars.show();
   playerInfoPlayerVisible = true;
   playerInfoOpponentVisible = true;
   playerInfoPlayerNameVisible = true;
   playerInfoOpponentNameVisible = true;
   renderPlayersNamesLabels();
-}
-
-export function resetLocalHumanSeriesOpponentAvatar() {
-  localHumanSeriesOpponentEmojiId = null;
 }
 
 export function resetPlayersMetadataForSession() {
@@ -1357,85 +1149,10 @@ export function resetPlayersMetadataForSession() {
 export function resetForNewGame() {
   setEndOfGameMarkers("none", "none");
   clearVoiceReactionState();
-  if (gameInputRuntime.isWatchOnly) {
-    playerSideMetadata = newEmptyPlayerMetadata();
-  }
-  opponentSideMetadata = newEmptyPlayerMetadata();
-  playerInfoPlayerVisible = true;
-  playerInfoOpponentVisible = true;
-  playerInfoPlayerNameVisible = true;
-  playerInfoOpponentNameVisible = true;
-  renderPlayersNamesLabels();
-  setInviteBotButtonVisible(false);
-  setBotStrengthControlVisible(false);
-
-  if (opponentAvatar && playerAvatar) {
-    SVG.setHidden(opponentAvatar, false);
-    SVG.setHidden(playerAvatar, false);
-    try {
-      const playerUrl = emojis.getEmojiUrl(playerSideMetadata.emojiId) || "";
-      const opponentUrl =
-        emojis.getEmojiUrl(opponentSideMetadata.emojiId) || "";
-      const playerAuraVisible =
-        (playerSideMetadata.aura ??
-          (!gameInputRuntime.isWatchOnly
-            ? storage.getPlayerEmojiAura("none")
-            : "")) === "rainbow";
-      const opponentAuraVisible =
-        (opponentSideMetadata.aura ?? "none") === "rainbow";
-      showRaibowAura(playerAuraVisible && playerUrl !== "", playerUrl, false);
-      showRaibowAura(
-        opponentAuraVisible && opponentUrl !== "",
-        opponentUrl,
-        true,
-      );
-      updateAuraForAvatarElement(false, playerAvatar);
-      updateAuraForAvatarElement(true, opponentAvatar);
-    } catch {}
-  }
-
-  if (playerAvatarPlaceholder && opponentAvatarPlaceholder) {
-    if (!doNotShowPlayerAvatarPlaceholderAgain) {
-      SVG.setHidden(playerAvatarPlaceholder, false);
-    }
-
-    if (!doNotShowOpponentAvatarPlaceholderAgain) {
-      SVG.setHidden(opponentAvatarPlaceholder, false);
-    }
-  }
-
+  boardAvatars.reset();
   removeHighlights();
   cleanAllPixels();
   clearWagerPilesForNewMatch();
-}
-
-export function updateEmojiAndAuraIfNeeded(
-  newEmojiId: EmojiId,
-  aura: Aura | undefined,
-  isOpponentSide: boolean,
-) {
-  const targetMetadata = isOpponentSide
-    ? opponentSideMetadata
-    : playerSideMetadata;
-  const presentation = gameInputRuntime.getDisplayedMatchPresentation(
-    targetMetadata.uid,
-  );
-  const currentId = targetMetadata.emojiId;
-  const nextId = presentation ? presentation.emojiId : newEmojiId;
-  const newAura =
-    presentation?.aura ??
-    aura ??
-    (!isOpponentSide && !gameInputRuntime.isWatchOnly
-      ? storage.getPlayerEmojiAura("none")
-      : "none");
-  const currentAura = targetMetadata.aura ?? "none";
-  if (currentId === nextId && currentAura === newAura) {
-    syncAvatarForCurrentMetadata(isOpponentSide);
-    return;
-  }
-  targetMetadata.emojiId = nextId;
-  targetMetadata.aura = newAura;
-  syncAvatarForCurrentMetadata(isOpponentSide);
 }
 
 export function showRandomEmojisForLoopMode() {
@@ -1458,10 +1175,6 @@ export function showRandomEmojisForLoopMode() {
 
 export function showOpponentAsBotPlayer() {
   syncAvatarForCurrentMetadata(true, true);
-}
-
-export function getPlayersEmojiId(): number {
-  return playerSideMetadata.emojiId ?? 1;
 }
 
 export function toggleBoardFlipped() {
@@ -1752,33 +1465,6 @@ function cleanAllPixels() {
   }
 }
 
-export function didGetPlayerProfile(
-  profile: PlayerProfile,
-  loginId: string,
-  own: boolean,
-) {
-  updatePlayerMetadataWithProfile(profile, loginId, own, () => {
-    recalculateDisplayNames();
-  });
-  recalculateDisplayNames();
-
-  try {
-    const emojiId = profile.emoji;
-    const aura = profile.aura;
-    if (emojiId !== undefined) {
-      const isOpponent = loginId === opponentSideMetadata.uid;
-      const isPlayer =
-        loginId === playerSideMetadata.uid ||
-        (playerSideMetadata.uid === "" && own);
-      if (isOpponent) {
-        updateEmojiAndAuraIfNeeded(emojiId, aura, true);
-      } else if (isPlayer) {
-        updateEmojiAndAuraIfNeeded(emojiId, aura, false);
-      }
-    }
-  } catch {}
-}
-
 function getPlayerInfoNameTexts(): {
   player: PlayerInfoNameTexts;
   opponent: PlayerInfoNameTexts;
@@ -2055,32 +1741,6 @@ export function showVoiceReactionText(
   setManagedBoardTimeout(() => {
     renderPlayersNamesLabels();
   }, 3000);
-}
-
-export function setupPlayerId(uid: string, opponent: boolean) {
-  const metadata = opponent ? opponentSideMetadata : playerSideMetadata;
-  if (metadata.uid !== uid) {
-    const slotIsOpponent = slotIsOpponentForMetadataSide(opponent);
-    const previousEmojiUrl = emojis.getEmojiUrl(metadata.emojiId) || "";
-    metadata.uid = uid;
-    metadata.displayName = undefined;
-    metadata.username = undefined;
-    metadata.ethAddress = undefined;
-    metadata.solAddress = undefined;
-    metadata.ens = undefined;
-    metadata.voiceReactionText = "";
-    metadata.voiceReactionDate = undefined;
-    metadata.rating = undefined;
-    metadata.profile = null;
-    metadata.emojiId = null;
-    metadata.aura = "none";
-    showRaibowAura(false, previousEmojiUrl, slotIsOpponent);
-  } else {
-    metadata.uid = uid;
-  }
-  recalculateDisplayNames();
-  syncAvatarForCurrentMetadata(opponent);
-  updateWagerPlayerUids(playerSideMetadata.uid, opponentSideMetadata.uid);
 }
 
 function canRedirectToExplorer(opponent: boolean) {
@@ -3086,15 +2746,9 @@ export function disposeBoardRuntime() {
     removeItemAndCleanUpAnimation(talkingDude);
     talkingDude = null;
   }
-  talkingDudeTextDiv = null;
   instructionsContainerElement = undefined;
   instructionsCloudBg = null;
-  talkingDudeIsTalking = true;
-  currentTextAnimation.isAnimating = false;
-  currentTextAnimation.fastForwardCallback = null;
-  cancelManagedBoardTimeout(currentTextAnimation.timer);
-  currentTextAnimation.timer = null;
-  wagerRuntime.dispose();
+  boardAnimations.dispose();
   clearWavesIntervals();
   clearSparkleIntervals();
   clearTrackedBoardTimeouts();

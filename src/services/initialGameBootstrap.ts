@@ -145,7 +145,7 @@ export function createInitialGameBootstrap(dependencies: Dependencies) {
           owner ??= session;
         },
       });
-      let explicitGameError = false;
+      let inlineGameError = false;
       let unsubscribeAuth = () => {};
       let unsubscribeRoute = () => {};
       const cleanup = () => {
@@ -184,7 +184,7 @@ export function createInitialGameBootstrap(dependencies: Dependencies) {
             );
             tokenProvider.assertCurrentUser();
             if (bootstrap && !bootstrap.ok) {
-              explicitGameError = true;
+              inlineGameError = true;
               throw new GameBootstrapApiError(
                 `http-${bootstrap.status}`,
                 bootstrap.status,
@@ -207,7 +207,15 @@ export function createInitialGameBootstrap(dependencies: Dependencies) {
             return result;
           })
           .catch((error: unknown) => {
-            if (!explicitGameError || controller.signal.aborted) abort();
+            const fallbackRateLimited =
+              request.selection !== null &&
+              error instanceof GameBootstrapApiError &&
+              error.status === 429;
+            if (
+              controller.signal.aborted ||
+              (!inlineGameError && !fallbackRateLimited)
+            )
+              abort();
             throw error;
           }),
       };

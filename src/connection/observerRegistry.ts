@@ -8,6 +8,10 @@ export class ObserverRegistry {
     this.onContextDisposed = onContextDisposed;
   }
 
+  get size() {
+    return this.cleanupByContext.size;
+  }
+
   register(contextId: number, key: string, cleanup: () => void): boolean {
     let cleanupByKey = this.cleanupByContext.get(contextId);
     if (!cleanupByKey) {

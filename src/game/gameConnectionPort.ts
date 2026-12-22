@@ -41,6 +41,7 @@ export interface GameConnectionPort {
   sendEndMatchIndicator(cancelPending: boolean): boolean;
   surrender(): boolean;
   updateEmoji(newId: number, matchOnly: boolean, aura: Aura | undefined): void;
+  canSendMove(expectedMatchId: string): boolean;
   sendMove(moveFen: string, newBoardFen: string, expectedMatchId: string): void;
   resolveWagerOutcome(
     isWin?: boolean,
@@ -150,6 +151,10 @@ export const gameConnection: GameConnectionPort = {
   get updateEmoji() {
     const connection = requireGameConnection();
     return connection.updateEmoji.bind(connection);
+  },
+  get canSendMove() {
+    const connection = requireGameConnection();
+    return connection.canSendMove.bind(connection);
   },
   get sendMove() {
     const connection = requireGameConnection();

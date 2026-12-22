@@ -405,6 +405,46 @@ test("honors Retry-After across wake and reconnect then resumes ordinary recover
   h.channel.stop();
 });
 
+for (const failure of [
+  null,
+  new InviteMetadataApiError("http-503", 503),
+  new InviteMetadataApiError("http-429", 429, 75_000),
+]) {
+  test(`a pending metadata read returning ${failure?.code ?? "success"} preserves the longest rematch retry deadline`, async () => {
+    const pending = deferred();
+    let reads = 0;
+    let delayAtDelivery = 0;
+    const h = harness({
+      needsHttpRefresh: () => true,
+      readMetadata: () =>
+        ++reads === 1 ? pending.promise : Promise.resolve(response(2)),
+      onSnapshot: () => {
+        delayAtDelivery = h.channel.retryDelayMs;
+      },
+    });
+    await h.tick();
+    assert.equal(h.reads.length, 1);
+    h.channel.scheduleRefresh(60_000);
+    await h.tick(1_000);
+    h.wake();
+    if (failure) pending.reject(failure);
+    else pending.resolve(response());
+    await h.tick();
+    const remaining = Math.max(59_000, failure?.retryAfterMs ?? 0);
+    assert.equal(h.channel.retryDelayMs, remaining);
+    assert.equal(h.snapshots.length, failure ? 0 : 1);
+    if (failure) assert.equal(h.errors[0], failure);
+    else assert.equal(delayAtDelivery, remaining);
+    await h.tick(remaining - 1);
+    assert.equal(h.reads.length, 1);
+    await h.tick(1);
+    assert.equal(h.reads.length, 2);
+    assert.equal(h.channel.retryDelayMs, 0);
+    assert.equal(required(h.snapshots.at(-1)).snapshot.revision, 2);
+    h.channel.stop();
+  });
+}
+
 test("hidden and offline pages suspend fallback and wake refreshes even a healthy socket", async () => {
   const h = harness();
   await h.tick();

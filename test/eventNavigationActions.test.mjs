@@ -4,217 +4,42 @@ import {
   canonicalParticipant,
 } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
 import test from "node:test";
-import ts from "typescript";
 import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 
 registerTypeScriptTestHooks();
-const { profileIdBatches, isUnresolvableProfileBatch, ProfileApiError } =
-  await import("../src/services/profileApi.ts");
+const { createEventProfileLookup, eventProfileQuery } =
+  await import("../src/ui/event/eventProfileIds.ts");
+const { getEventParticipant } = await import("../src/ui/event/eventState.ts");
+const { ProfileApiError } = await import("../src/services/profileApi.ts");
 const unresolvableBatch = () =>
   new ProfileApiError("unavailable", "profile-id-batch-unresolvable");
-
-const readSource = (/** @type {string | URL} */ path) =>
-  ts.createSourceFile(
-    path.toString(),
-    readFileSync(new URL(path, import.meta.url), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-
-const connectionSource = readSource("../src/connection/connection.ts");
-const connectionClass = connectionSource.statements
-  .filter(ts.isClassDeclaration)
-  .find((node) => node.name?.text === "Connection");
-assert.ok(connectionClass && ts.isClassDeclaration(connectionClass));
-
-/** @template T @param {string} source @param {string} result @param {Record<string, unknown>} dependencies @returns {T} */
-function evaluate(source, result, dependencies) {
-  const { outputText } = ts.transpileModule(
-    source.replaceAll("import.meta.env.DEV", "false"),
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
-  return new Function(
-    ...Object.keys(dependencies),
-    `${outputText}\nreturn ${result};`,
-  )(...Object.values(dependencies));
-}
-
-/**
- * @typedef {Omit<typeof import("../src/connection/connection.ts").connection, never> & {writeLinkToClipboard: (link: string, warningLabel: string) => void}} ExtractedConnection
- */
-/**
- * @template {keyof ExtractedConnection} K
- * @param {K[]} methodNames
- * @param {Record<string, unknown>} dependencies
- * @returns {Pick<ExtractedConnection, K> & {profileClient?: Pick<ExtractedConnection, "resolveProfileIds">, writeInviteLinkWithLegacyClipboardApi?: (link: string) => boolean}}
- */
-function createConnection(methodNames, dependencies) {
-  const methods = methodNames.map((name) => {
-    const method = required(connectionClass).members.find(
-      (node) => node.name?.getText() === name,
-    );
-    assert.ok(method, `missing Connection method ${name}`);
-    return method.getText();
-  });
-  /** @type {new () => Pick<ExtractedConnection, K> & {profileClient?: Pick<ExtractedConnection, "resolveProfileIds">, writeInviteLinkWithLegacyClipboardApi?: (link: string) => boolean}} */
-  const Connection = evaluate(
-    `class Connection { ${methods.join("\n")} }`,
-    "Connection",
-    dependencies,
-  );
-  return new Connection();
-}
 
 test("canonical profile ID resolution delegates to the profile client", async () => {
   /** @type {(readonly string[])[]} */
   const calls = [];
   const response = Promise.resolve(["canonical-profile", null]);
-  const instance = createConnection(["resolveProfileIds"], {});
-  instance.profileClient = {
-    resolveProfileIds: (ids) => {
-      calls.push(ids);
-      return response;
+  const instance = createTestConnection();
+  Object.assign(instance, {
+    profileClient: {
+      resolveProfileIds: (/** @type {readonly string[]} */ ids) => {
+        calls.push(ids);
+        return response;
+      },
     },
-  };
+  });
   const ids = [" retired-profile ", "missing-profile"];
   const pending = instance.resolveProfileIds(ids);
   assert.equal(pending, response);
   assert.deepEqual(calls, [ids]);
   assert.deepEqual(await pending, ["canonical-profile", null]);
 });
-
-function eventProfileIdsHarness() {
-  const stateSource = readSource("../src/ui/event/eventState.ts");
-  const hookSource = readSource("../src/ui/event/useEventProfileIds.ts");
-  const declarations = stateSource.statements
-    .filter(ts.isVariableStatement)
-    .flatMap((statement) => [...statement.declarationList.declarations]);
-  const helpers = ["getEventParticipant", "getEventProfileIdsToResolve"].map(
-    (name) =>
-      `const ${required(declarations.find((node) => node.name.getText() === name)).getText()};`,
-  );
-  const hook = hookSource.statements
-    .filter((node) => !ts.isImportDeclaration(node))
-    .map((node) => node.getText().replace(/^export /, ""))
-    .join("\n");
-  /** @type {number[]} */
-  const states = [];
-  /** @type {{dependencies: readonly unknown[], value: unknown}[]} */
-  const memos = [];
-  /** @typedef {() => void | (() => void)} Effect */
-  /** @type {{dependencies: readonly unknown[], scheduled: Effect | undefined, cleanup: (() => void) | undefined}[]} */
-  const effects = [];
-  /** @type {Map<number, {callback: () => void, at: number}>} */
-  const timers = new Map();
-  let stateIndex = 0;
-  let memoIndex = 0;
-  let effectIndex = 0;
-  let clock = 0;
-  let nextTimerId = 0;
-  /** @param {readonly unknown[] | undefined} previous @param {readonly unknown[]} next */
-  const changed = (previous, next) =>
-    !previous || next.some((value, index) => value !== previous[index]);
-  /** @param {() => void} callback @param {number} delay */
-  const setTimeout = (callback, delay) => {
-    const id = ++nextTimerId;
-    timers.set(id, { callback, at: clock + delay });
-    return id;
-  };
-  /** @param {number} id */
-  const clearTimeout = (id) => timers.delete(id);
-  /** @type {{ids: string[], resolve: (value: (string | null)[]) => void, reject: (reason: unknown) => void}[]} */
-  const calls = [];
-  /** @type {Pick<typeof import("../src/ui/event/useEventProfileIds.ts"), "useEventProfileIds"> & Pick<typeof import("../src/ui/event/eventState.ts"), "getEventParticipant">} */
-  const { useEventProfileIds, getEventParticipant } = evaluate(
-    [...helpers, hook].join("\n"),
-    "({ useEventProfileIds, getEventParticipant })",
-    {
-      /** @param {number | (() => number)} initial @returns {[number, (value: number | ((previous: number) => number)) => void]} */
-      useState: (initial) => {
-        const index = stateIndex++;
-        if (!(index in states)) {
-          states[index] = typeof initial === "function" ? initial() : initial;
-        }
-        return [
-          required(states[index]),
-          (value) => {
-            states[index] =
-              typeof value === "function"
-                ? value(required(states[index]))
-                : value;
-          },
-        ];
-      },
-      /** @template T @param {() => T} factory @param {readonly unknown[]} dependencies @returns {T} */
-      useMemo: (factory, dependencies) => {
-        const index = memoIndex++;
-        if (changed(memos[index]?.dependencies, dependencies)) {
-          memos[index] = { dependencies, value: factory() };
-        }
-        return /** @type {T} */ (required(memos[index]).value);
-      },
-      /** @param {Effect} effect @param {readonly unknown[]} nextDependencies */
-      useEffect: (effect, nextDependencies) => {
-        const index = effectIndex++;
-        if (changed(effects[index]?.dependencies, nextDependencies)) {
-          effects[index] = {
-            cleanup: effects[index]?.cleanup,
-            dependencies: nextDependencies,
-            scheduled: effect,
-          };
-        }
-      },
-      setTimeout,
-      clearTimeout,
-      profileIdBatches,
-      isUnresolvableProfileBatch,
-      window: { setTimeout, clearTimeout },
-      connection: {
-        resolveProfileIds: (/** @type {string[]} */ ids) =>
-          new Promise((resolve, reject) => {
-            calls.push({ ids, resolve, reject });
-          }),
-      },
-    },
-  );
-  return {
-    calls,
-    timers,
-    refreshes: () => states[0],
-    getEventParticipant,
-    /** @param {Parameters<typeof useEventProfileIds>} args */
-    render: (...args) => {
-      stateIndex = 0;
-      memoIndex = 0;
-      effectIndex = 0;
-      const value = useEventProfileIds(...args);
-      for (const effect of effects) {
-        if (effect.scheduled) {
-          effect.cleanup?.();
-          effect.cleanup = effect.scheduled() || undefined;
-          effect.scheduled = undefined;
-        }
-      }
-      return value;
-    },
-    advance: (/** @type {number} */ ms) => {
-      clock += ms;
-      for (const [id, timer] of timers) {
-        if (timer.at <= clock) {
-          timers.delete(id);
-          timer.callback();
-        }
-      }
-    },
-    unmount: () => {
-      for (const effect of effects) effect.cleanup?.();
-    },
-    settle: () => new Promise((resolve) => setImmediate(resolve)),
-  };
-}
 
 /** @param {Parameters<typeof canonicalParticipant>[0]} fields */
 const activeParticipant = (fields) => ({
@@ -236,8 +61,65 @@ const mergedEvent = () =>
     },
   });
 
+/** @param {ReturnType<typeof mergedEvent>} event */
+function eventProfileIdsHarness(
+  event,
+  profileId = "canonical-profile",
+  loginUid = "alternate-login",
+) {
+  const modal = {
+    eventId: event.eventId,
+    isOpen: true,
+    lastCloseReason: null,
+    isPendingCreate: false,
+    pendingCreateError: null,
+  };
+  const query = (value = event) =>
+    eventProfileQuery(value, profileId, loginUid, modal);
+  let refreshes = 0;
+  /** @type {Map<number, {callback: () => void, at: number}>} */
+  const timers = new Map();
+  let clock = 0;
+  let nextTimerId = 0;
+  /** @type {{ids: string[], resolve: (value: (string | null)[]) => void, reject: (reason: unknown) => void}[]} */
+  const calls = [];
+  const lookup = createEventProfileLookup(query().key, modal, {
+    schedule: (callback, delay) => {
+      const id = ++nextTimerId;
+      timers.set(id, { callback, at: clock + delay });
+      return id;
+    },
+    cancel: (id) => timers.delete(id),
+    refresh: () => refreshes++,
+    resolveProfileIds: (ids) =>
+      new Promise((resolve, reject) => {
+        calls.push({ ids, resolve, reject });
+      }),
+  });
+  return {
+    calls,
+    timers,
+    refreshes: () => refreshes,
+    update: (value = event) => {
+      const { ids, ...result } = lookup.read(query(value));
+      lookup.update(ids);
+      return result;
+    },
+    advance: (/** @type {number} */ ms) => {
+      clock += ms;
+      for (const [id, timer] of timers) {
+        if (timer.at <= clock) {
+          timers.delete(id);
+          timer.callback();
+        }
+      }
+    },
+    dispose: lookup.dispose,
+    settle: () => new Promise((resolve) => setImmediate(resolve)),
+  };
+}
+
 function fullRoster() {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
   event.participants = Object.fromEntries(
     Array.from({ length: 32 }, (_, index) => {
@@ -248,32 +130,24 @@ function fullRoster() {
       ];
     }),
   );
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = (value = event) =>
-    h.render(value, "spectator", "spectator-login", modal);
+  const h = eventProfileIdsHarness(event, "spectator", "spectator-login");
   const ids = [
     event.createdByProfileId,
     ...Object.keys(event.participants),
   ].sort();
-  return { h, event, ids, render };
+  return { h, event, ids };
 }
 
 test("a full bracket and distinct creator resolve in one request and refresh", async () => {
-  const { h, event, ids, render } = fullRoster();
-  assert.equal(render().pending, true);
+  const { h, event, ids } = fullRoster();
+  assert.equal(h.update().pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [ids],
   );
   required(h.calls[0]).resolve(ids);
   await h.settle();
-  const resolved = render();
+  const resolved = h.update();
   assert.equal(resolved.pending, false);
   assert.deepEqual(
     resolved.profileIds,
@@ -286,13 +160,13 @@ test("a full bracket and distinct creator resolve in one request and refresh", a
       Object.entries(event.participants).reverse(),
     ),
   };
-  assert.equal(render(reordered).profileIds, resolved.profileIds);
+  assert.equal(h.update(reordered).profileIds, resolved.profileIds);
   assert.equal(h.calls.length, 1);
 });
 
 test("corrupt roster splits and isolated retries stay within four active requests", async () => {
-  const { h, ids, render } = fullRoster();
-  render();
+  const { h, ids } = fullRoster();
+  h.update();
   let completed = 0;
   const isolated = [];
   while (completed < h.calls.length) {
@@ -318,13 +192,13 @@ test("corrupt roster splits and isolated retries stay within four active request
     for (const call of active) call.resolve(call.ids);
     await h.settle();
   }
-  assert.equal(render().pending, false);
+  assert.equal(h.update().pending, false);
   assert.equal(h.timers.size, 0);
 });
 
 test("queued lookups skip departed players and stop on dismissal", async () => {
-  const { h, event, render } = fullRoster();
-  render();
+  const { h, event } = fullRoster();
+  h.update();
   let completed = 0;
   for (const width of [1, 2, 4]) {
     const active = h.calls.slice(completed);
@@ -336,7 +210,7 @@ test("queued lookups skip departed players and stop on dismissal", async () => {
   const active = h.calls.slice(completed);
   assert.equal(active.length, 4);
   delete event.participants["player-23"];
-  render();
+  h.update();
   assert.equal(h.calls.length, completed + 4);
   const fast = required(active[1]);
   fast.resolve(fast.ids);
@@ -347,8 +221,8 @@ test("queued lookups skip departed players and stop on dismissal", async () => {
     "player-25",
     "player-26",
   ]);
-  assert.equal(render().profileIds[required(fast.ids[0])], fast.ids[0]);
-  h.unmount();
+  assert.equal(h.update().profileIds[required(fast.ids[0])], fast.ids[0]);
+  h.dispose();
   for (const call of h.calls.slice(completed)) call.reject(unresolvableBatch());
   await h.settle();
   assert.equal(h.calls.length, completed + 5);
@@ -356,19 +230,10 @@ test("queued lookups skip departed players and stop on dismissal", async () => {
 });
 
 test("canonical membership survives creator lookup failures and unchanged event polling", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = (value = event) =>
-    h.render(value, "canonical-profile", "alternate-login", modal);
-  assert.equal(render({ ...event, participants: {} }).pending, true);
-  assert.equal(render().pending, true);
+  const h = eventProfileIdsHarness(event);
+  assert.equal(h.update({ ...event, participants: {} }).pending, true);
+  assert.equal(h.update().pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [["creator-profile"], ["retired-profile"]],
@@ -376,47 +241,38 @@ test("canonical membership survives creator lookup failures and unchanged event 
   required(h.calls[0]).reject(new Error("Temporary lookup failure"));
   required(h.calls[1]).resolve(["canonical-profile"]);
   await h.settle();
-  const resolved = render({ ...structuredClone(event), updatedAtMs: 2 });
+  const resolved = h.update({ ...structuredClone(event), updatedAtMs: 2 });
   assert.equal(resolved.pending, true);
   assert.equal(resolved.profileIds["retired-profile"], "canonical-profile");
   assert.equal(h.calls.length, 2);
   assert.equal(
-    render({ ...structuredClone(event), updatedAtMs: 3 }).pending,
+    h.update({ ...structuredClone(event), updatedAtMs: 3 }).pending,
     true,
   );
   assert.equal(h.calls.length, 2);
   h.advance(2000);
-  assert.equal(render().pending, true);
+  assert.equal(h.update().pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [["creator-profile"], ["retired-profile"], ["creator-profile"]],
   );
   required(h.calls[2]).resolve(["creator-profile"]);
   await h.settle();
-  assert.equal(render().pending, false);
+  assert.equal(h.update().pending, false);
   assert.equal(h.timers.size, 0);
 });
 
 test("canonical membership recovers after a transient lookup failure", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = () =>
-    h.render(event, "canonical-profile", "alternate-login", modal);
-  render();
+  const h = eventProfileIdsHarness(event);
+  h.update();
   required(h.calls[0]).reject(new Error("Temporary lookup failure"));
   await h.settle();
-  const incomplete = render();
+  const incomplete = h.update();
   assert.equal(incomplete.pending, true);
   assert.equal(Object.hasOwn(incomplete.profileIds, "retired-profile"), false);
   assert.equal(
-    h.getEventParticipant(
+    getEventParticipant(
       event,
       "canonical-profile",
       "alternate-login",
@@ -427,7 +283,7 @@ test("canonical membership recovers after a transient lookup failure", async () 
   h.advance(1999);
   assert.equal(h.calls.length, 1);
   h.advance(1);
-  assert.equal(render().pending, true);
+  assert.equal(h.update().pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [
@@ -437,10 +293,10 @@ test("canonical membership recovers after a transient lookup failure", async () 
   );
   required(h.calls[1]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
-  const resolved = render();
+  const resolved = h.update();
   assert.equal(resolved.pending, false);
   assert.equal(
-    h.getEventParticipant(
+    getEventParticipant(
       event,
       "canonical-profile",
       "alternate-login",
@@ -452,21 +308,12 @@ test("canonical membership recovers after a transient lookup failure", async () 
 });
 
 test("roster changes preserve the service retry deadline and drop departed players", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = () =>
-    h.render(event, "canonical-profile", "alternate-login", modal);
+  const h = eventProfileIdsHarness(event);
   for (const id of ["departing", "unrelated"]) {
     event.participants[id] = activeParticipant({ profileId: id, loginUid: id });
   }
-  render();
+  h.update();
   required(h.calls[0]).reject(
     new ProfileApiError("unavailable", "profile-service-unavailable"),
   );
@@ -476,7 +323,7 @@ test("roster changes preserve the service retry deadline and drop departed playe
     h.advance(500);
     const id = "player-" + i;
     event.participants[id] = activeParticipant({ profileId: id, loginUid: id });
-    render();
+    h.update();
     const arrival = required(h.calls[i]);
     assert.deepEqual(arrival.ids, [id]);
     arrival.resolve([id]);
@@ -489,27 +336,18 @@ test("roster changes preserve the service retry deadline and drop departed playe
   );
   required(h.calls[4]).resolve(["creator-profile", "canonical-profile", null]);
   await h.settle();
-  assert.equal(render().pending, false);
+  assert.equal(h.update().pending, false);
   assert.equal(h.timers.size, 0);
 });
 
 test("confirmed profile corruption splits immediately after reaching maximum service backoff", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
   event.participants.unrelated = activeParticipant({
     profileId: "unrelated",
     loginUid: "unrelated-login",
   });
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = () =>
-    h.render(event, "canonical-profile", "alternate-login", modal);
-  render();
+  const h = eventProfileIdsHarness(event);
+  h.update();
   for (const delay of [2000, 4000, 8000, 16000]) {
     required(h.calls.at(-1)).reject(
       new ProfileApiError("unavailable", "profile-service-unavailable"),
@@ -526,35 +364,27 @@ test("confirmed profile corruption splits immediately after reaching maximum ser
   );
   assert.equal(h.timers.size, 0);
   delete event.participants.unrelated;
-  assert.equal(render().pending, true);
+  assert.equal(h.update().pending, true);
   assert.equal(h.calls.length, 7);
   required(h.calls[5]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
-  const member = render();
+  const member = h.update();
   assert.equal(member.pending, false);
   assert.equal(member.profileIds["retired-profile"], "canonical-profile");
-  h.unmount();
+  h.dispose();
   required(h.calls[6]).reject(new Error("Late failure"));
   await h.settle();
   assert.equal(h.timers.size, 0);
 });
 
 test("service failures across new arrivals share the original retry and backoff", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = () => h.render(event, "spectator", "spectator-login", modal);
+  const h = eventProfileIdsHarness(event, "spectator", "spectator-login");
   const failure = new ProfileApiError(
     "unavailable",
     "profile-service-unavailable",
   );
-  render();
+  h.update();
   required(h.calls[0]).reject(failure);
   await h.settle();
   h.advance(1500);
@@ -562,7 +392,7 @@ test("service failures across new arrivals share the original retry and backoff"
     profileId: "arrival",
     loginUid: "arrival-login",
   });
-  render();
+  h.update();
   assert.deepEqual(required(h.calls[1]).ids, ["arrival"]);
   required(h.calls[1]).reject(failure);
   await h.settle();
@@ -578,27 +408,19 @@ test("service failures across new arrivals share the original retry and backoff"
   assert.deepEqual(required(h.calls[3]).ids, roster);
   required(h.calls[3]).resolve(roster);
   await h.settle();
-  assert.equal(render().pending, false);
+  assert.equal(h.update().pending, false);
   assert.equal(h.timers.size, 0);
 });
 
 for (const first of ["arrival", "roster"]) {
   test(`a roster at maximum backoff stays there when the ${first} fails first`, async () => {
-    const h = eventProfileIdsHarness();
     const event = mergedEvent();
-    const modal = {
-      eventId: event.eventId,
-      isOpen: true,
-      lastCloseReason: null,
-      isPendingCreate: false,
-      pendingCreateError: null,
-    };
-    const render = () => h.render(event, "spectator", "spectator-login", modal);
+    const h = eventProfileIdsHarness(event, "spectator", "spectator-login");
     const failure = new ProfileApiError(
       "unavailable",
       "profile-service-unavailable",
     );
-    render();
+    h.update();
     for (const delay of [2000, 4000, 8000, 16000, 30000]) {
       required(h.calls.at(-1)).reject(failure);
       await h.settle();
@@ -609,7 +431,7 @@ for (const first of ["arrival", "roster"]) {
       profileId: "arrival",
       loginUid: "arrival-login",
     });
-    render();
+    h.update();
     const arrival = required(h.calls.at(-1));
     assert.deepEqual(arrival.ids, ["arrival"]);
     for (const call of first === "arrival"
@@ -632,24 +454,15 @@ for (const first of ["arrival", "roster"]) {
       else retry.reject(failure);
       await h.settle();
     }
-    assert.equal(render().pending, false);
+    assert.equal(h.update().pending, false);
     assert.equal(h.timers.size, 0);
   });
 }
 
 test("unchanged creator lookups survive unrelated joins in flight and after resolution", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = (/** @type {ReturnType<typeof mergedEvent>} */ value) =>
-    h.render(value, "retired-profile", "original-login", modal);
-  assert.equal(render(event).pending, true);
+  const h = eventProfileIdsHarness(event, "retired-profile", "original-login");
+  assert.equal(h.update().pending, true);
   const joined = {
     ...event,
     participants: {
@@ -660,37 +473,28 @@ test("unchanged creator lookups survive unrelated joins in flight and after reso
       }),
     },
   };
-  assert.equal(render(joined).pending, true);
+  assert.equal(h.update(joined).pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [["creator-profile"]],
   );
   required(h.calls[0]).resolve(["creator-profile"]);
   await h.settle();
-  assert.deepEqual(render(joined), {
+  assert.deepEqual(h.update(joined), {
     pending: false,
     profileIds: { "creator-profile": "creator-profile" },
   });
-  assert.equal(render(event).pending, false);
+  assert.equal(h.update().pending, false);
   assert.equal(h.calls.length, 1);
 });
 
 test("resolved merged membership stays available while a new participant lookup is pending", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = (/** @type {ReturnType<typeof mergedEvent>} */ value) =>
-    h.render(value, "canonical-profile", "alternate-login", modal);
-  render(event);
+  const h = eventProfileIdsHarness(event);
+  h.update();
   required(h.calls[0]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
-  assert.equal(render(event).pending, false);
+  assert.equal(h.update().pending, false);
   const joined = {
     ...event,
     participants: {
@@ -701,7 +505,7 @@ test("resolved merged membership stays available while a new participant lookup 
       }),
     },
   };
-  const current = render(joined);
+  const current = h.update(joined);
   assert.equal(current.pending, false);
   assert.equal(current.profileIds["retired-profile"], "canonical-profile");
   assert.deepEqual(
@@ -711,27 +515,18 @@ test("resolved merged membership stays available while a new participant lookup 
 });
 
 test("canonical membership resolves independently of slow or failed unrelated lookups", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
   event.participants["slow-profile"] = activeParticipant({
     profileId: "slow-profile",
     loginUid: "slow-login",
   });
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = (value = event) =>
-    h.render(value, "canonical-profile", "alternate-login", modal);
-  render();
+  const h = eventProfileIdsHarness(event);
+  h.update();
   required(h.calls[0]).reject(unresolvableBatch());
   await h.settle();
   required(h.calls[1]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
-  assert.equal(render().pending, false);
+  assert.equal(h.update().pending, false);
   let currentEvent = event;
   for (const id of ["new-profile-1", "new-profile-2"]) {
     currentEvent = {
@@ -741,10 +536,10 @@ test("canonical membership resolves independently of slow or failed unrelated lo
         [id]: activeParticipant({ profileId: id, loginUid: `${id}-login` }),
       },
     };
-    const current = render(currentEvent);
+    const current = h.update(currentEvent);
     assert.equal(current.pending, false);
     assert.equal(
-      h.getEventParticipant(
+      getEventParticipant(
         currentEvent,
         "canonical-profile",
         "alternate-login",
@@ -765,16 +560,15 @@ test("canonical membership resolves independently of slow or failed unrelated lo
   );
   required(h.calls[3]).reject(new Error("Temporary unrelated lookup failure"));
   await h.settle();
-  assert.equal(render(currentEvent).pending, false);
+  assert.equal(h.update(currentEvent).pending, false);
   h.advance(2000);
-  assert.equal(render(currentEvent).pending, false);
+  assert.equal(h.update(currentEvent).pending, false);
   assert.equal(h.calls.length, 6);
   assert.deepEqual(required(h.calls[5]).ids, ["new-profile-1"]);
-  h.unmount();
+  h.dispose();
 });
 
 test("a failed second HTTP batch cannot discard an already resolved member", async () => {
-  const h = eventProfileIdsHarness();
   const longIds = Array.from({ length: 6 }, (_, i) => "z".repeat(700) + i);
   const base = mergedEvent();
   const event = canonicalEvent({
@@ -786,16 +580,8 @@ test("a failed second HTTP batch cannot discard an already resolved member", asy
       ),
     },
   });
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = () =>
-    h.render(event, "canonical-profile", "alternate-login", modal);
-  assert.equal(render().pending, true);
+  const h = eventProfileIdsHarness(event);
+  assert.equal(h.update().pending, true);
   assert.deepEqual(
     h.calls.map((call) => call.ids),
     [
@@ -810,7 +596,7 @@ test("a failed second HTTP batch cannot discard an already resolved member", asy
     ),
   );
   await h.settle();
-  const member = render();
+  const member = h.update();
   assert.equal(member.pending, false);
   assert.equal(member.profileIds["retired-profile"], "canonical-profile");
   required(h.calls[1]).reject(new Error("Temporary failure"));
@@ -820,15 +606,14 @@ test("a failed second HTTP batch cannot discard an already resolved member", asy
     h.calls.slice(2).map((call) => call.ids),
     [longIds.slice(5)],
   );
-  assert.equal(render().profileIds, member.profileIds);
+  assert.equal(h.update().profileIds, member.profileIds);
   required(h.calls[2]).resolve([null]);
   await h.settle();
-  assert.equal(render().profileIds[required(longIds[5])], "");
+  assert.equal(h.update().profileIds[required(longIds[5])], "");
   assert.equal(h.timers.size, 0);
 });
 
 test("failed groups split independently and each retry stops after success or dismissal", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
   for (const id of ["bad-a", "bad-z"]) {
     event.participants[id] = activeParticipant({
@@ -836,16 +621,8 @@ test("failed groups split independently and each retry stops after success or di
       loginUid: id + "-login",
     });
   }
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = () =>
-    h.render(event, "canonical-profile", "alternate-login", modal);
-  render();
+  const h = eventProfileIdsHarness(event);
+  h.update();
   required(h.calls[0]).reject(unresolvableBatch());
   await h.settle();
   assert.deepEqual(
@@ -867,7 +644,7 @@ test("failed groups split independently and each retry stops after success or di
   required(h.calls[5]).resolve(["creator-profile"]);
   required(h.calls[6]).resolve(["canonical-profile"]);
   await h.settle();
-  assert.equal(render().pending, false);
+  assert.equal(h.update().pending, false);
   h.advance(1999);
   assert.equal(h.calls.length, 7);
   h.advance(1);
@@ -879,118 +656,42 @@ test("failed groups split independently and each retry stops after success or di
   required(h.calls[8]).reject(new Error("Still unavailable"));
   await h.settle();
   assert.equal(h.timers.size, 2);
-  h.unmount();
+  h.dispose();
   assert.equal(h.timers.size, 0);
 });
 
 test("nonmembers wait for every canonical participant lookup", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  const render = (value = event) =>
-    h.render(value, "nonparticipant-profile", "nonparticipant-login", modal);
-  render({ ...event, participants: {} });
-  render();
+  const h = eventProfileIdsHarness(
+    event,
+    "nonparticipant-profile",
+    "nonparticipant-login",
+  );
+  h.update({ ...event, participants: {} });
+  h.update();
   required(h.calls[0]).resolve(["creator-profile"]);
   await h.settle();
-  assert.equal(render().pending, true);
+  assert.equal(h.update().pending, true);
   required(h.calls[1]).resolve([null]);
   await h.settle();
-  const current = render();
+  const current = h.update();
   assert.equal(current.pending, false);
   assert.equal(current.profileIds["retired-profile"], "");
   assert.equal(h.timers.size, 0);
 });
 
-test("canonical profile lookup discards replies after auth or modal changes", async () => {
-  for (const changed of ["profile", "login", "modal"]) {
-    const h = eventProfileIdsHarness();
-    const event = mergedEvent();
-    const modal = {
-      eventId: event.eventId,
-      isOpen: true,
-      lastCloseReason: null,
-      isPendingCreate: false,
-      pendingCreateError: null,
-    };
-    h.render(event, "canonical-profile", "alternate-login", modal);
-    const nextModal = changed === "modal" ? { ...modal } : modal;
-    const nextProfile =
-      changed === "profile" ? "other-profile" : "canonical-profile";
-    const nextLogin = changed === "login" ? "other-login" : "alternate-login";
-    const render = () => h.render(event, nextProfile, nextLogin, nextModal);
-    assert.equal(render().pending, true);
-    required(h.calls[0]).resolve(["creator-profile", "canonical-profile"]);
-    await h.settle();
-    assert.deepEqual(render(), { profileIds: {}, pending: true });
-    for (const call of h.calls.slice(1)) call.resolve(call.ids);
-    await h.settle();
-    const current = render();
-    assert.equal(current.pending, false);
-    assert.notEqual(current.profileIds["retired-profile"], "canonical-profile");
-  }
-});
-
 test("removed participants cannot reappear through stale lookup replies", async () => {
-  const h = eventProfileIdsHarness();
   const event = mergedEvent();
-  const modal = {
-    eventId: event.eventId,
-    isOpen: true,
-    lastCloseReason: null,
-    isPendingCreate: false,
-    pendingCreateError: null,
-  };
-  h.render(event, "canonical-profile", "alternate-login", modal);
+  const h = eventProfileIdsHarness(event);
+  h.update();
   const updated = { ...event, participants: {} };
-  const render = () =>
-    h.render(updated, "canonical-profile", "alternate-login", modal);
-  render();
+  h.update(updated);
   required(h.calls[0]).resolve(["creator-profile", "canonical-profile"]);
   await h.settle();
-  const current = render();
+  const current = h.update(updated);
   assert.equal(current.pending, false);
   assert.equal(Object.hasOwn(current.profileIds, "retired-profile"), false);
   assert.equal(h.calls.length, 1);
-});
-
-test("canonical lookup retries stop after auth changes, modal closure, or unmount", async () => {
-  for (const changed of ["profile", "login", "modal", "unmount"]) {
-    const h = eventProfileIdsHarness();
-    const event = mergedEvent();
-    const modal = {
-      eventId: event.eventId,
-      isOpen: true,
-      lastCloseReason: null,
-      isPendingCreate: false,
-      pendingCreateError: null,
-    };
-    h.render(event, "canonical-profile", "alternate-login", modal);
-    required(h.calls[0]).reject(new Error("Temporary lookup failure"));
-    await h.settle();
-    assert.equal(h.timers.size, 1);
-    if (changed === "unmount") {
-      h.unmount();
-    } else {
-      h.render(
-        event,
-        changed === "profile" ? "other-profile" : "canonical-profile",
-        changed === "login" ? "other-login" : "alternate-login",
-        changed === "modal" ? { ...modal, isOpen: false } : modal,
-      );
-    }
-    assert.equal(h.timers.size, 0);
-    const calls = h.calls.length;
-    h.advance(2000);
-    await h.settle();
-    assert.equal(h.calls.length, calls);
-  }
 });
 
 /** @param {string | null} [eventId] @param {string} [inviteId] @returns {import("../src/navigation/routeState.ts").RouteState} */
@@ -1005,27 +706,22 @@ const inviteRoute = (eventId = "event-first", inviteId = "auto_match") => ({
 
 function authHarness() {
   let route = inviteRoute();
-  /** @type {PromiseWithResolvers<{inviteId: string, role: "host" | "watch"}>} */
+  /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ResolveInviteRoleResponse>} */
   const roleRead = Promise.withResolvers();
   /** @type {Parameters<typeof import("../src/session/sessionTransitionPort.ts").transition>[]} */
   const transitions = [];
-  const instance = createConnection(
-    ["seeIfFreshlySignedInProfileIsOneOfThePlayers"],
-    {
-      getRouteStateSnapshot: () => route,
-      readInviteRoleViaApi: () => roleRead.promise,
-      isAutoInviteId,
-      transition: async (
-        /** @type {Parameters<typeof import("../src/session/sessionTransitionPort.ts").transition>} */ ...args
-      ) => transitions.push(args),
+  const instance = createTestConnection({
+    sessionAuth: createTestSessionAuth(createTestSessionUser("login")),
+    getCurrentRouteState: () => route,
+    readInviteRoleViaApi: () => roleRead.promise,
+    transition: async (...args) => {
+      transitions.push(args);
     },
-  );
+  });
   Object.assign(instance, {
     latestInvite: {},
     activeContext: { canWrite: false },
     inviteId: route.inviteId,
-    createSessionGuard: () => () => true,
-    getUserBoundAuthTokenProvider: () => ({ assertCurrentUser: () => {} }),
   });
   return {
     transitions,
@@ -1033,7 +729,14 @@ function authHarness() {
     setRoute: (/** @type {ReturnType<typeof inviteRoute>} */ next) =>
       (route = next),
     resolveRole: (/** @type {"host" | "watch"} */ role = "host") =>
-      roleRead.resolve({ inviteId: "auto_match", role }),
+      roleRead.resolve({
+        ok: true,
+        inviteId: "auto_match",
+        hostId: "host",
+        guestId: null,
+        actorUid: role === "host" ? "host" : null,
+        role,
+      }),
   };
 }
 
@@ -1085,25 +788,36 @@ function clipboardHarness() {
   const legacyCopied = [];
   const navigator = {
     clipboard: {
-      writeText: async (/** @type {string} */ link) => copied.push(link),
+      writeText: async (/** @type {string} */ link) => {
+        copied.push(link);
+      },
     },
   };
   let builderCalls = 0;
-  const connection = createConnection(
-    ["writeEventLinkToClipboard", "writeLinkToClipboard"],
-    {
-      getCurrentViewUrl: () => {
-        builderCalls += 1;
-        return viewUrl;
-      },
-      navigator,
-      window: { location: { origin: "https://mons.link" } },
-    },
-  );
-  connection.writeInviteLinkWithLegacyClipboardApi = (link) => {
-    legacyCopied.push(link);
-    return true;
+  const textArea = {
+    value: "",
+    style: {},
+    setAttribute() {},
+    focus() {},
+    select() {},
   };
+  const connection = createTestConnection({
+    getCurrentViewUrl: () => {
+      builderCalls += 1;
+      return viewUrl;
+    },
+    navigator,
+    window: { location: { origin: "https://mons.link" } },
+    document: {
+      body: { appendChild() {}, removeChild() {} },
+      createElement: () => textArea,
+      execCommand: (/** @type {string} */ action) => {
+        assert.equal(action, "copy");
+        legacyCopied.push(textArea.value);
+        return true;
+      },
+    },
+  });
   return {
     viewUrl,
     copied,

@@ -389,6 +389,13 @@ export const harness = {
   async open(id: string) {
     await settle(() => openEventModal(id));
   },
+  async reopen() {
+    const id = requireValue(getEventModalState().eventId);
+    await settle(() => {
+      void closeEventModal();
+      openEventModal(id);
+    });
+  },
   async close() {
     await settle(() => {
       void closeEventModal();

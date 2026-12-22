@@ -1,25 +1,11 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { createReactionActions } from "../src/ui/controls/reactionActions.ts";
 import test from "node:test";
-import ts from "typescript";
 import { STICKER_ID_WHITELIST } from "@mons/shared/reactions";
 
-const { outputText } = ts.transpileModule(
-  readFileSync(
-    new URL("../src/ui/controls/useReactionActions.ts", import.meta.url),
-    "utf8",
-  ),
-  {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-    },
-  },
-);
-
 /**
- * @typedef {{ kind: string, uuid: number, variation?: number }} TraceReaction
+ * @typedef {import("@mons/shared/reactions").Reaction} TraceReaction
  * @typedef {["guard" | "random" | "dismiss"] | ["send" | "createVoice" | "createSticker" | "voice", TraceReaction] | ["sounds", string[]] | ["sticker", boolean, number] | ["text", string, boolean] | ["entitlement" | "schedule", number] | ["disabled", boolean]} TraceEvent
  */
 
@@ -38,104 +24,64 @@ function fixture({ isVisible = true, allowed = true } = {}) {
   };
   let now = 0;
   let nextReaction = 0;
-  const modules = {
-    react: {
-      /** @template Callback @param {Callback} callback @returns {Callback} */
-      useCallback: (callback) => callback,
+  const actions = createReactionActions(
+    {
+      isVisible,
+      canSendSticker(id) {
+        events.push(["entitlement", id]);
+        if (state.entitlementError) throw state.entitlementError;
+        return allowed;
+      },
+      dismissPicker: () => events.push(["dismiss"]),
+      setDisabled: (disabled) => events.push(["disabled", disabled]),
+      setMatchScopedTimeout(callback, delay) {
+        events.push(["schedule", delay]);
+        timers.push({ callback, at: now + delay });
+        return timers.length;
+      },
     },
-    "@mons/shared/reactions": { STICKER_ID_WHITELIST },
-    "../../connection/connection": {
+    {
       connection: {
         createSessionGuard() {
           events.push(["guard"]);
           const epoch = state.epoch;
           return () => epoch === state.epoch;
         },
-        /** @param {TraceReaction} reaction */
         sendVoiceReaction(reaction) {
           events.push(["send", reaction]);
           if (state.sendError) throw state.sendError;
         },
       },
-    },
-    "../../content/sounds": {
-      /** @param {string} kind @returns {TraceReaction} */
+      getContext: () => state.context,
       newReactionOfKind(kind) {
-        const reaction = { kind, uuid: ++nextReaction };
+        const reaction = { kind, uuid: String(++nextReaction), variation: 1 };
         events.push(["createVoice", reaction]);
         return reaction;
       },
-      /** @param {number} id @returns {TraceReaction} */
       newStickerReaction(id) {
         const reaction = {
           kind: "sticker",
           variation: id,
-          uuid: ++nextReaction,
+          uuid: String(++nextReaction),
         };
         events.push(["createSticker", reaction]);
         return reaction;
       },
-      playReaction: (/** @type {TraceReaction} */ reaction) =>
-        events.push(["voice", reaction]),
-      playSounds: (/** @type {string[]} */ sounds) =>
-        events.push(["sounds", sounds]),
+      playReaction: (reaction) => events.push(["voice", reaction]),
+      playSentSound: () => events.push(["sounds", ["sent"]]),
+      playReceivedSound: () => events.push(["sounds", ["received"]]),
+      isMetadataSideDisplayedAtOpponentSlot: (opponent) =>
+        state.flipped ? !opponent : opponent,
+      showVideoReaction: (opponent, id) =>
+        events.push(["sticker", opponent, id]),
+      showVoiceReactionText: (reaction, opponent) =>
+        events.push(["text", reaction, opponent]),
+      random() {
+        events.push(["random"]);
+        return 0.5;
+      },
     },
-    "../../game/gameControlsStore": {
-      getGameControlsSnapshot: () => ({ context: state.context }),
-    },
-    "../../utils/gameModels": {
-      Sound: { EmoteSent: "sent", EmoteReceived: "received" },
-    },
-    "./boardReactionPort": {
-      isMetadataSideDisplayedAtOpponentSlot: (
-        /** @type {boolean} */ opponent,
-      ) => (state.flipped ? !opponent : opponent),
-      showVideoReaction: (
-        /** @type {boolean} */ opponent,
-        /** @type {number} */ id,
-      ) => events.push(["sticker", opponent, id]),
-      showVoiceReactionText: (
-        /** @type {string} */ reaction,
-        /** @type {boolean} */ opponent,
-      ) => events.push(["text", reaction, opponent]),
-    },
-  };
-  const exports = {};
-  /** @type {Math} */
-  const math = Object.create(Math);
-  math.random = () => {
-    events.push(["random"]);
-    return 0.5;
-  };
-  new Function("exports", "require", "Math", outputText)(
-    exports,
-    (/** @type {string} */ specifier) => {
-      /** @param {string} name @returns {name is keyof typeof modules} */
-      const knownModule = (name) => Object.hasOwn(modules, name);
-      assert.ok(knownModule(specifier), specifier);
-      return modules[specifier];
-    },
-    math,
   );
-  const module =
-    /** @type {typeof import("../src/ui/controls/useReactionActions.ts")} */ (
-      exports
-    );
-  const actions = module.useReactionActions({
-    isVisible,
-    canSendSticker(id) {
-      events.push(["entitlement", id]);
-      if (state.entitlementError) throw state.entitlementError;
-      return allowed;
-    },
-    dismissPicker: () => events.push(["dismiss"]),
-    setDisabled: (disabled) => events.push(["disabled", disabled]),
-    setMatchScopedTimeout(callback, delay) {
-      events.push(["schedule", delay]);
-      timers.push({ callback, at: now + delay });
-      return timers.length;
-    },
-  });
   return {
     ...actions,
     state,
@@ -176,7 +122,7 @@ test("network stickers preserve presentation order and the 9999ms cooldown", () 
   const h = fixture();
   h.state.flipped = true;
   h.handleStickerSelect(1);
-  const reaction = { kind: "sticker", variation: 1, uuid: 1 };
+  const reaction = { kind: "sticker", variation: 1, uuid: "1" };
   assert.deepEqual(h.events, [
     ["entitlement", 1],
     ["dismiss"],
@@ -196,7 +142,7 @@ test("network stickers preserve presentation order and the 9999ms cooldown", () 
 test("network voice reactions send the same object that was played locally", () => {
   const h = fixture();
   h.handleReactionSelect("yo");
-  const reaction = { kind: "yo", uuid: 1 };
+  const reaction = { kind: "yo", uuid: "1", variation: 1 };
   assert.deepEqual(h.events, [
     ["dismiss"],
     ["createVoice", reaction],
@@ -220,8 +166,8 @@ test("current puzzle mode keeps both reaction kinds local without generating a s
     ["sticker", false, 1],
     ["sounds", ["sent"]],
     ["dismiss"],
-    ["createVoice", { kind: "yo", uuid: 1 }],
-    ["voice", { kind: "yo", uuid: 1 }],
+    ["createVoice", { kind: "yo", uuid: "1", variation: 1 }],
+    ["voice", { kind: "yo", uuid: "1", variation: 1 }],
     ["text", "yo", false],
   ]);
 });
@@ -260,11 +206,11 @@ test("bot voice replies create their own variation before scheduling and play af
   h.handleReactionSelect("yo");
   assert.deepEqual(h.events, [
     ["dismiss"],
-    ["createVoice", { kind: "yo", uuid: 1 }],
-    ["voice", { kind: "yo", uuid: 1 }],
+    ["createVoice", { kind: "yo", uuid: "1", variation: 1 }],
+    ["voice", { kind: "yo", uuid: "1", variation: 1 }],
     ["text", "yo", false],
     ["guard"],
-    ["createVoice", { kind: "yo", uuid: 2 }],
+    ["createVoice", { kind: "yo", uuid: "2", variation: 1 }],
     ["schedule", 2000],
   ]);
   const reply = required(h.events[5])[1];

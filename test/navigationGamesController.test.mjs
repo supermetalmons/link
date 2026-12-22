@@ -50,7 +50,7 @@ const game = (id, overrides = {}) => ({
   isPendingAutomatch: false,
   ...overrides,
 });
-/** @param {import("@mons/shared/navigation").NavigationItem[]} items @param {boolean} [hasMore] @param {import("@mons/shared/navigation").NavigationGamesCursor | null} [nextCursor] @returns {NavigationPage} */
+/** @param {import("@mons/shared/navigation").NavigationItem[]} items @param {boolean} [hasMore] @param {import("../src/connection/connection.ts").NavigationGamesPageCursor} [nextCursor] @returns {NavigationPage} */
 const page = (items, hasMore = false, nextCursor = null) => ({
   items,
   hasMore,
@@ -167,7 +167,7 @@ const createHarness = (t, initial = {}) => {
     invalidateSession: () => {
       sessionEpoch += 1;
     },
-    /** @param {import("@mons/shared/navigation").NavigationItem[]} items @param {import("@mons/shared/navigation").NavigationGamesCursor | null} [nextCursor] */
+    /** @param {import("@mons/shared/navigation").NavigationItem[]} items @param {import("../src/connection/connection.ts").NavigationGamesPageCursor} [nextCursor] */
     emit: (items, nextCursor = null, hasMore = false) => {
       const subscription = subscriptions.at(-1);
       assert.ok(subscription);

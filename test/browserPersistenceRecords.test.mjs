@@ -1,52 +1,18 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
+import { parsePendingAppleIntentRecordsFromStorage } from "../src/connection/appleConnection.ts";
 import {
   clearNavigationGamesRuntimeCacheScope,
   readNavigationGamesCacheSnapshot,
   resolveNavigationGamesCacheScope,
 } from "../src/services/navigationGamesCache.ts";
 
-/**
- * @typedef {{parseLogoutSignal(value: unknown): {id: string; generation: string; cleanupMode?: "fast" | "thorough"} | null;
- * parseSignInSignal(value: unknown): {id: string; tabId: string; profileId: string; loginId: string; generation: string} | null;
- * parsePendingLogoutWipeMarker(value: unknown): {id: string; generation: string; createdAtMs: number; cleanupMode: "fast" | "thorough"} | null}} LogoutParsers
- * @typedef {{APPLE_PENDING_INTENTS_STORAGE_KEY: string; APPLE_PENDING_INTENT_MAX_AGE_MS: number;
- * parsePendingAppleIntentRecordsFromStorage(store: Pick<Storage, "getItem">): Array<{state: string; intentId: string; consentSource: string; createdAtMs: number; expiresAtMs: number}>}} AppleParsers
- */
-/** @overload @param {"src/session/logoutOrchestrator.ts"} file @param {Array<keyof LogoutParsers>} names @returns {LogoutParsers} */
-/** @overload @param {"src/connection/appleConnection.ts"} file @param {Array<keyof AppleParsers>} names @returns {AppleParsers} */
-/** @param {string} file @param {string[]} names @returns {LogoutParsers | AppleParsers} */
-function declarations(file, names) {
-  const source = ts.createSourceFile(
-    file,
-    readFileSync(new URL(`../${file}`, import.meta.url), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-  const selected = names.map((name) => {
-    const variable = source.statements
-      .filter(ts.isVariableStatement)
-      .flatMap((statement) => statement.declarationList.declarations)
-      .find((declaration) => declaration.name.getText(source) === name);
-    assert.ok(variable, name);
-    return `const ${variable.getText(source)};`;
-  });
-  const compiled = ts.transpileModule(selected.join("\n"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const load =
-    /** @type {(key: typeof applicationStorageKey) => LogoutParsers | AppleParsers} */ (
-      new Function(
-        "applicationStorageKey",
-        `${compiled}\nreturn { ${names.join(", ")} };`,
-      )
-    );
-  return load(applicationStorageKey);
-}
+registerTypeScriptTestHooks();
+const { parseLogoutSignal, parseSignInSignal, parsePendingLogoutWipeMarker } =
+  await import("../src/session/logoutOrchestrator.ts");
 
 test("navigation persistence keeps canonical rows at TTL boundaries and rejects legacy item shapes", (t) => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -141,11 +107,6 @@ test("navigation persistence keeps canonical rows at TTL boundaries and rejects 
 });
 
 test("logout readers retain legacy timestamp coercion, field spelling, and their distinct cleanup defaults", () => {
-  const api = declarations("src/session/logoutOrchestrator.ts", [
-    "parseLogoutSignal",
-    "parseSignInSignal",
-    "parsePendingLogoutWipeMarker",
-  ]);
   for (const value of [
     undefined,
     null,
@@ -158,9 +119,14 @@ test("logout readers retain legacy timestamp coercion, field spelling, and their
     "[]",
     "{}",
   ])
-    for (const parse of Object.values(api)) assert.equal(parse(value), null);
+    for (const parse of [
+      parseLogoutSignal,
+      parseSignInSignal,
+      parsePendingLogoutWipeMarker,
+    ])
+      assert.equal(parse(value), null);
   assert.deepEqual(
-    api.parseLogoutSignal(
+    parseLogoutSignal(
       JSON.stringify({
         id: " id ",
         generation: " generation ",
@@ -170,7 +136,7 @@ test("logout readers retain legacy timestamp coercion, field spelling, and their
     { id: " id ", generation: " generation " },
   );
   assert.deepEqual(
-    api.parseSignInSignal(
+    parseSignInSignal(
       JSON.stringify({
         id: "id",
         tabId: "tab",
@@ -195,7 +161,7 @@ test("logout readers retain legacy timestamp coercion, field spelling, and their
     [-1.2, -2],
   ]) {
     assert.deepEqual(
-      api.parsePendingLogoutWipeMarker(
+      parsePendingLogoutWipeMarker(
         JSON.stringify({
           id: "id",
           generation: "generation",
@@ -212,7 +178,7 @@ test("logout readers retain legacy timestamp coercion, field spelling, and their
     );
   }
   assert.equal(
-    api.parsePendingLogoutWipeMarker(
+    parsePendingLogoutWipeMarker(
       JSON.stringify({
         id: "id",
         generation: "generation",
@@ -224,11 +190,6 @@ test("logout readers retain legacy timestamp coercion, field spelling, and their
 });
 
 test("Apple pending-intent parsing accepts exact timestamps and rejects numeric strings and missing fields", (t) => {
-  const api = declarations("src/connection/appleConnection.ts", [
-    "APPLE_PENDING_INTENTS_STORAGE_KEY",
-    "APPLE_PENDING_INTENT_MAX_AGE_MS",
-    "parsePendingAppleIntentRecordsFromStorage",
-  ]);
   const now = 1_800_000_000_000;
   t.mock.method(Date, "now", () => now);
   const age = 15 * 60 * 1000;
@@ -256,7 +217,7 @@ test("Apple pending-intent parsing accepts exact timestamps and rejects numeric 
       return raw;
     },
   };
-  assert.deepEqual(api.parsePendingAppleIntentRecordsFromStorage(storage), [
+  assert.deepEqual(parsePendingAppleIntentRecordsFromStorage(storage), [
     {
       state: " state ",
       intentId: " intent ",
@@ -268,11 +229,11 @@ test("Apple pending-intent parsing accepts exact timestamps and rejects numeric 
   assert.equal(reads, 1);
   for (const value of ["null", "{}", "broken JSON"])
     assert.deepEqual(
-      api.parsePendingAppleIntentRecordsFromStorage({ getItem: () => value }),
+      parsePendingAppleIntentRecordsFromStorage({ getItem: () => value }),
       [],
     );
   assert.deepEqual(
-    api.parsePendingAppleIntentRecordsFromStorage({
+    parsePendingAppleIntentRecordsFromStorage({
       getItem() {
         throw new Error("blocked");
       },

@@ -49,9 +49,7 @@ type LogoutCleanupMode = "fast" | "thorough";
 let logoutBroadcastChannel: BroadcastChannel | null = null;
 let signInBroadcastChannel: BroadcastChannel | null = null;
 let didInstallListeners = false;
-let lastHandledSignalId = "";
 let lastHandledSignInSignalId = "";
-let isHandlingSignal = false;
 
 const createSignalId = (): string => {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
@@ -67,7 +65,7 @@ const serializeSignInSignal = (signal: SignInSignal): string => {
   return JSON.stringify(signal);
 };
 
-const parseLogoutSignal = (value: unknown): LogoutSignal | null => {
+export const parseLogoutSignal = (value: unknown): LogoutSignal | null => {
   if (typeof value !== "string" || value === "") {
     return null;
   }
@@ -103,7 +101,7 @@ const parseLogoutSignal = (value: unknown): LogoutSignal | null => {
   }
 };
 
-const parseSignInSignal = (value: unknown): SignInSignal | null => {
+export const parseSignInSignal = (value: unknown): SignInSignal | null => {
   if (typeof value !== "string" || value === "") {
     return null;
   }
@@ -143,7 +141,7 @@ const parseSignInSignal = (value: unknown): SignInSignal | null => {
   }
 };
 
-const parsePendingLogoutWipeMarker = (
+export const parsePendingLogoutWipeMarker = (
   value: unknown,
 ): PendingLogoutWipeMarker | null => {
   if (typeof value !== "string" || value === "") {
@@ -471,41 +469,6 @@ export const reloadAfterLogout = () => {
   }, SAFARI_RELOAD_FALLBACK_DELAY_MS);
 };
 
-const handleLogoutSignal = (
-  signal: LogoutSignal,
-  options?: { source?: "logout-signal" | "pending-wipe-marker" },
-) => {
-  if (!signal.id || signal.id === lastHandledSignalId || isHandlingSignal) {
-    return;
-  }
-  isHandlingSignal = true;
-  lastHandledSignalId = signal.id;
-  const cleanupMode = signal.cleanupMode ?? "fast";
-  void (async () => {
-    let superseded = false;
-    try {
-      superseded =
-        !(await sessionAuth.isLogoutRelevant(signal.generation)) ||
-        !(await sessionAuth.signOut(signal.generation));
-      if (superseded) return;
-      if (options?.source !== "pending-wipe-marker") {
-        armPendingLogoutWipe(signal.id, cleanupMode, signal.generation);
-      }
-      await clearClientPersistenceForLogout(cleanupMode, signal.generation);
-    } catch (error) {
-      if (sessionAuth.isStoppedForLogout && !sessionAuth.canReloadAfterLogout)
-        setLogoutRecoveryRequired(true);
-      throw error;
-    } finally {
-      if (superseded || sessionAuth.canReloadAfterLogout) reloadAfterLogout();
-    }
-  })()
-    .catch(() => undefined)
-    .finally(() => {
-      isHandlingSignal = false;
-    });
-};
-
 const handleSignInSignal = (signal: SignInSignal) => {
   if (
     !signal.id ||
@@ -655,31 +618,105 @@ export const installLogoutSync = () => {
   }
 };
 
-export const performLogoutCleanupAndReload = async (options?: {
-  cleanupMode?: LogoutCleanupMode;
-}) => {
-  const cleanupMode = options?.cleanupMode ?? "fast";
-  const generation = sessionAuth.logoutGeneration ?? sessionAuth.generation;
-  if (!generation) return;
-  let superseded = false;
-  try {
-    superseded =
-      !(await sessionAuth.isLogoutRelevant(generation)) ||
-      !(await sessionAuth.signOut(generation));
-    if (superseded) return;
-    const signalId = createSignalId();
-    lastHandledSignalId = signalId;
-    armPendingLogoutWipe(signalId, cleanupMode, generation);
-    broadcastLogoutSignal(signalId, cleanupMode, generation);
-    await clearClientPersistenceForLogout(cleanupMode, generation);
-  } catch (error) {
-    if (sessionAuth.isStoppedForLogout && !sessionAuth.canReloadAfterLogout)
-      setLogoutRecoveryRequired(true);
-    throw error;
-  } finally {
-    if (superseded || sessionAuth.canReloadAfterLogout) reloadAfterLogout();
-  }
+type LogoutActionsDependencies = {
+  sessionAuth: Pick<
+    typeof sessionAuth,
+    | "generation"
+    | "logoutGeneration"
+    | "isLogoutRelevant"
+    | "signOut"
+    | "isStoppedForLogout"
+    | "canReloadAfterLogout"
+  >;
+  createSignalId: typeof createSignalId;
+  armPendingLogoutWipe: typeof armPendingLogoutWipe;
+  broadcastLogoutSignal: typeof broadcastLogoutSignal;
+  clearClientPersistenceForLogout: (
+    mode: LogoutCleanupMode,
+    generation: string,
+  ) => Promise<unknown>;
+  reloadAfterLogout: typeof reloadAfterLogout;
 };
+
+export function createLogoutActions({
+  sessionAuth,
+  createSignalId,
+  armPendingLogoutWipe,
+  broadcastLogoutSignal,
+  clearClientPersistenceForLogout,
+  reloadAfterLogout,
+}: LogoutActionsDependencies) {
+  let lastHandledSignalId = "";
+  let isHandlingSignal = false;
+
+  const finishLogout = async (
+    generation: string,
+    cleanupMode: LogoutCleanupMode,
+    prepareCleanup: () => void,
+  ) => {
+    let superseded = false;
+    try {
+      superseded =
+        !(await sessionAuth.isLogoutRelevant(generation)) ||
+        !(await sessionAuth.signOut(generation));
+      if (superseded) return;
+      prepareCleanup();
+      await clearClientPersistenceForLogout(cleanupMode, generation);
+    } catch (error) {
+      if (sessionAuth.isStoppedForLogout && !sessionAuth.canReloadAfterLogout)
+        setLogoutRecoveryRequired(true);
+      throw error;
+    } finally {
+      if (superseded || sessionAuth.canReloadAfterLogout) reloadAfterLogout();
+    }
+  };
+
+  const handleLogoutSignal = (
+    signal: LogoutSignal,
+    options?: { source?: "logout-signal" | "pending-wipe-marker" },
+  ) => {
+    if (!signal.id || signal.id === lastHandledSignalId || isHandlingSignal)
+      return;
+    isHandlingSignal = true;
+    lastHandledSignalId = signal.id;
+    const cleanupMode = signal.cleanupMode ?? "fast";
+    void finishLogout(signal.generation, cleanupMode, () => {
+      if (options?.source !== "pending-wipe-marker")
+        armPendingLogoutWipe(signal.id, cleanupMode, signal.generation);
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        isHandlingSignal = false;
+      });
+  };
+
+  const performLogoutCleanupAndReload = async (options?: {
+    cleanupMode?: LogoutCleanupMode;
+  }) => {
+    const cleanupMode = options?.cleanupMode ?? "fast";
+    const generation = sessionAuth.logoutGeneration ?? sessionAuth.generation;
+    if (!generation) return;
+    await finishLogout(generation, cleanupMode, () => {
+      const signalId = createSignalId();
+      lastHandledSignalId = signalId;
+      armPendingLogoutWipe(signalId, cleanupMode, generation);
+      broadcastLogoutSignal(signalId, cleanupMode, generation);
+    });
+  };
+
+  return { handleLogoutSignal, performLogoutCleanupAndReload };
+}
+
+const { handleLogoutSignal, performLogoutCleanupAndReload } =
+  createLogoutActions({
+    sessionAuth,
+    createSignalId,
+    armPendingLogoutWipe,
+    broadcastLogoutSignal,
+    clearClientPersistenceForLogout,
+    reloadAfterLogout,
+  });
+export { performLogoutCleanupAndReload };
 
 export const notifyOtherTabsAboutSignIn = (
   profileId: string,

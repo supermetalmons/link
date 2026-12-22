@@ -339,13 +339,23 @@ test("validates identifiers before abort without starting token lookup or fetch"
 });
 
 test("preserves raw token and network failures without retrying", async () => {
-  for (const stage of ["token", "fetch"]) {
+  for (const stage of ["token", "fetch", "body"]) {
     const failure = new TypeError(`${stage} unavailable`);
     let tokens = 0;
     let fetches = 0;
     globalThis.fetch = async () => {
       fetches++;
-      throw failure;
+      if (stage !== "body") throw failure;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"ok":true,'));
+          },
+          pull(controller) {
+            controller.error(failure);
+          },
+        }),
+      );
     };
     await assert.rejects(
       readGameBootstrapViaApi("invite", async () => {
@@ -356,6 +366,6 @@ test("preserves raw token and network failures without retrying", async () => {
       (error) => error === failure,
     );
     assert.equal(tokens, 1);
-    assert.equal(fetches, stage === "fetch" ? 1 : 0);
+    assert.equal(fetches, stage === "token" ? 0 : 1);
   }
 });

@@ -193,6 +193,21 @@ test("a slower earlier navigation cannot load or commit over the latest selectio
   assert.equal(required(h.viewer.getSelection()).matchId, "b");
 });
 
+test("canceling a pending selection leaves the displayed archive intact", async () => {
+  const pending = deferred();
+  const h = harness({
+    load: async (matchId) =>
+      matchId === "a" ? pair(matchId) : pending.promise,
+  });
+  assert.equal(await h.select("a"), true);
+  const displayed = required(h.viewer.getSelection());
+  const loading = h.select("b");
+  h.viewer.cancelPendingSelection();
+  pending.resolve(pair("b"));
+  assert.equal(await loading, null);
+  assert.equal(h.viewer.getSelection(), displayed);
+});
+
 test("session, render, and explicit selection clearing reject a prepared commit", async (t) => {
   for (const invalidate of [
     (/** @type {ReturnType<typeof harness>} */ h) => h.invalidateSession(),

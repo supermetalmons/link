@@ -383,10 +383,31 @@ test("client mixed graph includes no-substitution template imports", () => {
 });
 
 test("structural game-session mutations stay behind the gameplay API", () => {
-  const connectionSource = readFileSync(
-    resolve(sourceRoot, "connection/connection.ts"),
+  const path = resolve(sourceRoot, "connection/connectionRuntime.ts");
+  const connectionSource = readFileSync(path, "utf8");
+  const sourceFile = typescript.createSourceFile(
+    path,
+    connectionSource,
+    typescript.ScriptTarget.Latest,
+  );
+  const connection = sourceFile.statements
+    .filter(typescript.isClassDeclaration)
+    .find((node) => node.name?.text === "Connection");
+  assert.ok(connection);
+  const methods = connection.members.filter(typescript.isMethodDeclaration);
+  const methodBody = (name: string) => {
+    const method = methods.find(
+      (node) => node.name.getText(sourceFile) === name,
+    );
+    assert.ok(method?.body, `Missing Connection.${name}`);
+    return method.body.getText(sourceFile);
+  };
+
+  const admission = readFileSync(
+    resolve(sourceRoot, "connection/matchAdmission.ts"),
     "utf8",
   );
+  const sources = [connectionSource, admission].join("\n");
   for (const api of [
     "createInviteViaApi",
     "joinInviteViaApi",
@@ -394,29 +415,24 @@ test("structural game-session mutations stay behind the gameplay API", () => {
     "endRematchViaApi",
     "ensureMatchViaApi",
   ]) {
-    assert.match(connectionSource, new RegExp(`\\b${api}\\b`));
+    assert.match(sources, new RegExp(`\\b${api}\\b`));
   }
-  assert.doesNotMatch(connectionSource, /await update\(ref\(this\.db\)/);
-  assert.doesNotMatch(connectionSource, /createGuestMatchFromHost/);
-  assert.doesNotMatch(connectionSource, /runTransaction\(\s*guestIdRef/);
+  assert.doesNotMatch(sources, /await update\(ref\(this\.db\)/);
+  assert.doesNotMatch(sources, /createGuestMatchFromHost/);
+  assert.doesNotMatch(sources, /runTransaction\(\s*guestIdRef/);
+  assert.match(
+    admission,
+    /await fetchInviteWithPendingCreation\(\)[\s\S]*await joinAsGuest\(\)/,
+  );
+  assert.match(
+    methodBody("connectToGame"),
+    /tokenProvider\s*=\s*this\.getUserBoundAuthTokenProvider\(\s*uid,?\s*\)[\s\S]*createMatchAdmission\(\{/,
+  );
 
-  const connectSource = connectionSource.slice(
-    connectionSource.indexOf("public connectToGame"),
-    connectionSource.indexOf(
-      "public tryNavigateWatchOnlyToLatestApprovedMatch",
-    ),
+  const rematchSource = methodBody("sendRematchProposal");
+  const proposalIndex = rematchSource.indexOf(
+    "await this.services.proposeRematchViaApi(",
   );
-  assert.ok(
-    connectSource.indexOf("fetchInviteWithPendingCreation") <
-      connectSource.indexOf("joinInviteViaApi"),
-  );
-  assert.match(connectSource, /getUserBoundAuthTokenProvider\(uid\)/);
-
-  const rematchSource = connectionSource.slice(
-    connectionSource.indexOf("public sendRematchProposal"),
-    connectionSource.indexOf("public rematchSeriesEndIsIndicated"),
-  );
-  const proposalIndex = rematchSource.indexOf("await proposeRematchViaApi(");
   assert.ok(proposalIndex >= 0);
   assert.ok(proposalIndex < rematchSource.indexOf("this.activateContext("));
   assert.doesNotMatch(rematchSource, /this\.stopObservingAllMatches\(/);
@@ -426,25 +442,20 @@ test("structural game-session mutations stay behind the gameplay API", () => {
   );
   assert.match(rematchSource, /pendingRematchProposal/);
 
-  const activateContextSource = connectionSource.slice(
-    connectionSource.indexOf("private activateContext("),
-    connectionSource.indexOf("private clearActiveContext("),
-  );
   assert.match(
-    activateContextSource,
+    methodBody("activateContext"),
     /this\.stopObservingAllMatches\(\)[\s\S]*this\.activeContext\s*=/,
   );
 
-  const createInviteSource = connectionSource.slice(
-    connectionSource.indexOf("public async createInvite"),
-    connectionSource.indexOf("private observeRematchOrEndMatchIndicators"),
+  assert.match(
+    methodBody("createInvite"),
+    /getUserBoundAuthTokenProvider\(uid\)/,
   );
-  assert.match(createInviteSource, /getUserBoundAuthTokenProvider\(uid\)/);
 });
 
 test("navigation history stays on the profile-scoped gameplay API", () => {
   const connectionSource = readFileSync(
-    resolve(sourceRoot, "connection/connection.ts"),
+    resolve(sourceRoot, "connection/connectionRuntime.ts"),
     "utf8",
   );
   const bottomControlsSource = readFileSync(

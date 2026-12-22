@@ -1,100 +1,99 @@
-import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
+import { restoreSessionRedirects } from "../src/connection/sessionRedirects.ts";
 
-const source = ts.createSourceFile(
-  "authentication.ts",
-  readFileSync(
-    new URL("../src/connection/authentication.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const hook = source.statements.find(
-  (node) =>
-    ts.isFunctionDeclaration(node) && node.name?.text === "useAuthStatus",
-);
-assert.ok(hook && ts.isFunctionDeclaration(hook) && hook.body);
-const effects = hook.body.statements.flatMap((node) =>
-  ts.isExpressionStatement(node) &&
-  ts.isCallExpression(node.expression) &&
-  node.expression.expression.getText(source) === "useEffect"
-    ? [required(node.expression.arguments[0])]
-    : [],
-);
-
-for (const provider of ["Apple", "X"]) {
-  const effect = effects.find((node) =>
-    node.getText(source).includes(`complete${provider}RedirectSignInIfNeeded`),
-  );
-  assert.ok(effect);
-  const { outputText } = ts.transpileModule(
-    `const run = ${effect.getText(source)};`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
-
-  test(`${provider} callback from before cutoff is discarded even after a new guest finishes creation`, async () => {
-    let cleared = 0;
-    let consumed = 0;
-    const dependencies = {
-      sessionAuth: {
-        authStateReady: async () => {},
-        currentUser: { sessionId: "new-session" },
-        restoredSessionId: null,
-      },
-      [`clear${provider}SignInTransientState`]: () => {
-        cleared++;
-      },
-      [`consume${provider}RedirectResult`]: () => {
-        consumed++;
-        return null;
-      },
-      console,
-    };
-    const load =
-      /** @type {(...values: unknown[]) => Parameters<typeof import("react").useEffect>[0]} */ (
-        new Function(...Object.keys(dependencies), `${outputText}\nreturn run;`)
-      );
-    const run = load(...Object.values(dependencies));
-    const cleanup = run();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(cleared, 1);
-    assert.equal(consumed, 0);
-    assert.ok(typeof cleanup === "function");
-    cleanup();
+/** @param {string | null} restoredSessionId @param {string} currentSessionId */
+function redirects(restoredSessionId, currentSessionId) {
+  /** @type {string[]} */
+  const events = [];
+  const cleanup = restoreSessionRedirects({
+    sessionAuth: {
+      authStateReady: async () => {},
+      currentUser: { sessionId: currentSessionId },
+      restoredSessionId,
+    },
+    clearAppleSignInTransientState: () => events.push("clear Apple"),
+    clearXSignInTransientState: () => events.push("clear X"),
+    consumeAppleRedirectResult: () => {
+      events.push("consume Apple");
+      return null;
+    },
+    consumeXRedirectResult: () => {
+      events.push("consume X");
+      return null;
+    },
+    completeApple: async () => assert.fail("unexpected Apple verification"),
+    completeX: async () => assert.fail("unexpected X verification"),
   });
+  return { events, cleanup };
+}
 
-  test(`${provider} redirect restoration accepts the persisted current session`, async () => {
-    let cleared = 0;
-    let consumed = 0;
-    const dependencies = {
-      sessionAuth: {
-        authStateReady: async () => {},
-        currentUser: { sessionId: "existing-session" },
-        restoredSessionId: "existing-session",
-      },
-      [`clear${provider}SignInTransientState`]: () => {
-        cleared++;
-      },
-      [`consume${provider}RedirectResult`]: () => {
-        consumed++;
-        return null;
-      },
-      console,
-    };
-    const load =
-      /** @type {(...values: unknown[]) => Parameters<typeof import("react").useEffect>[0]} */ (
-        new Function(...Object.keys(dependencies), `${outputText}\nreturn run;`)
-      );
-    const run = load(...Object.values(dependencies));
-    const cleanup = run();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(cleared, 0);
-    assert.equal(consumed, 1);
-    assert.ok(typeof cleanup === "function");
+for (const [label, restoredId, currentId] of /** @type {const} */ ([
+  ["new guest", null, "new-session"],
+  ["replacement session", "old-session", "new-session"],
+])) {
+  test(`Apple and X callbacks from before cutoff are discarded after a ${label}`, async () => {
+    const { events, cleanup } = redirects(restoredId, currentId);
+    await new Promise(setImmediate);
+    assert.deepEqual(events, ["clear Apple", "clear X"]);
     cleanup();
   });
 }
+
+test("Apple and X redirect restoration accept the persisted current session", async () => {
+  const { events, cleanup } = redirects("existing-session", "existing-session");
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ["consume Apple", "consume X"]);
+  cleanup();
+});
+
+test("cancellation before session readiness leaves both callbacks untouched", async () => {
+  const { events, cleanup } = redirects("existing-session", "existing-session");
+  cleanup();
+  await new Promise(setImmediate);
+  assert.deepEqual(events, []);
+});
+
+test("active Apple and X redirects retain separate results and observe cleanup during verification", async () => {
+  const { promise, resolve } = /** @type {PromiseWithResolvers<void>} */ (
+    Promise.withResolvers()
+  );
+  /** @type {string[]} */
+  const events = [];
+  const cleanup = restoreSessionRedirects({
+    sessionAuth: {
+      authStateReady: async () => {},
+      currentUser: { sessionId: "restored" },
+      restoredSessionId: "restored",
+    },
+    clearAppleSignInTransientState: () => events.push("clear Apple"),
+    clearXSignInTransientState: () => events.push("clear X"),
+    consumeAppleRedirectResult: () => ({
+      idToken: "token",
+      intentId: "intent",
+      consentSource: "signin",
+    }),
+    consumeXRedirectResult: () => ({
+      flowId: "flow",
+      status: "ready",
+      consentSource: "settings",
+      errorCode: "",
+    }),
+    completeApple: async (result, cancelled) => {
+      events.push(result.intentId);
+      await promise;
+      if (!cancelled()) events.push("Apple verified");
+    },
+    completeX: async (result, cancelled) => {
+      events.push(result.flowId);
+      await promise;
+      if (!cancelled()) events.push("X verified");
+    },
+  });
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ["intent", "flow"]);
+  cleanup();
+  resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ["intent", "flow"]);
+});

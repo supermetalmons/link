@@ -118,6 +118,7 @@ function codeOf(error: unknown): string {
     case "http-403":
       return "permission-denied";
     case "http-404":
+    case "invite-not-found":
       return "not-found";
     case "http-429":
       return "resource-exhausted";
@@ -146,6 +147,7 @@ function shouldPause(error: unknown): boolean {
     "not-found",
     "failed-precondition",
     "move-authentication-changed",
+    "move-snapshot-unavailable",
     "move-delivery-conflict",
     "move-delivery-baseline-conflict",
   ].includes(codeOf(error));

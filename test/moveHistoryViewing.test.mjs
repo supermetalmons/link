@@ -1,49 +1,19 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as MonsRules from "mons-rules";
-import ts from "typescript";
+import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const declarations = [
-  "clearBoardViewInputs",
-  "hasMoveHistoryFlipOverrideForCurrentSession",
-  "clearMoveHistoryFlipOverrideForCurrentSession",
-  "nextBoardRenderSession",
-  "baseBoardShouldBeFlipped",
-  "activeBoardShouldBeFlipped",
-  "canTrackLocalRematchSeries",
-  "getLocalRematchSeriesDescriptor",
-  "getActiveRematchSeriesDescriptor",
-  "getViewedMatchBoardFlipped",
-  "getMoveHistorySourceGame",
-  "canHandleLiveBoardInput",
-  "canHandleUndo",
-  "updateUndoButtonBasedOnGameState",
-  "getRematchSeriesNavigatorItems",
-  "didToggleMoveHistoryBoardFlip",
-  "didSelectVerboseTrackingEntity",
-  "didOpenMoveHistoryPopup",
-  "didDismissMoveHistoryPopup",
-  "scheduleHistoricalMatchArchiveRefresh",
-].map((name) => {
-  const declaration = source.statements.find(
-    (node) => ts.isFunctionDeclaration(node) && node.name?.text === name,
-  );
-  assert.ok(declaration, name);
-  return declaration.getText(source).replace(/^export /, "");
-});
+registerTypeScriptTestHooks();
+
+const { createBoardInput, createBoardOrientation } =
+  await import("../src/game/boardOrientation.ts");
+const { createArchiveRefresh } =
+  await import("../src/game/rematchNavigation.ts");
+const { createHistorySelection, createMoveHistoryViewing } =
+  await import("../src/game/moveHistoryViewing.ts");
 
 function gameWithMoves() {
   const game = new MonsRules.Game();
@@ -132,7 +102,7 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
   let selectedMove = 0;
   const dependencies = {
     session,
-    playerSideColor: MonsRules.Color.White,
+    playerSideColor: /** @type {MonsRules.Color} */ (MonsRules.Color.White),
     isMoveHistoryPopupOpen: () => selectedMove !== null,
     setMoveHistorySelection: (
       /** @type {number | "latest" | null} */ value,
@@ -145,7 +115,6 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     isWatchOnly: false,
     puzzleMode: false,
     isGameWithBot: false,
-    MonsRules,
     Board: board,
     rematchViewing: viewer,
     connection: {
@@ -166,7 +135,7 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     isTransitionInProgress: () => false,
     setUndoEnabled: (/** @type {boolean} */ enabled) =>
       events.push(["undo", enabled]),
-    getViewedMatchPlayerColor: () => "black",
+    getViewedMatchPlayerColor: () => /** @type {const} */ ("black"),
     setNewBoard: (/** @type {boolean} */ flashback) =>
       events.push(["board", flashback, api.state().flashbackStateGame]),
     updateWagerDisplayForMoveNavigation: (
@@ -180,27 +149,32 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     refreshDisplayedMatchPresentation: () =>
       events.push(["appearance", required(viewer.getSelection()).pair]),
   };
-  const { outputText } = ts.transpileModule(
-    `${declarations.join("\n")}
-    return {
-      state: () => ({ ...session, isMoveHistoryPopupOpen: isMoveHistoryPopupOpen(), flashbackStateGame, selection: rematchViewing.getSelection() }),
-      setPlayerSideColor: (color) => { playerSideColor = color; },
-      flip: didToggleMoveHistoryBoardFlip,
-      dismiss: didDismissMoveHistoryPopup,
-      selectMove: didSelectVerboseTrackingEntity,
-      open: didOpenMoveHistoryPopup,
-      orientation: getViewedMatchBoardFlipped,
-      navigator: getRematchSeriesNavigatorItems,
-      refreshArchive: scheduleHistoricalMatchArchiveRefresh,
-      nextRender: nextBoardRenderSession,
-    };`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  const context = Object.assign(
+    dependencies,
+    createBoardInput(dependencies),
+    createBoardOrientation(dependencies),
+    createArchiveRefresh(dependencies),
   );
-  api = /** @type {HistoryApi} */ (
-    new Function(...Object.keys(dependencies), outputText)(
-      ...Object.values(dependencies),
-    )
-  );
+  const history = createMoveHistoryViewing(context);
+  api = {
+    state: () => ({
+      ...session,
+      isMoveHistoryPopupOpen: context.isMoveHistoryPopupOpen(),
+      flashbackStateGame: context.flashbackStateGame,
+      selection: viewer.getSelection(),
+    }),
+    setPlayerSideColor: (color) => {
+      context.playerSideColor = color;
+    },
+    flip: history.didToggleMoveHistoryBoardFlip,
+    dismiss: history.didDismissMoveHistoryPopup,
+    selectMove: createHistorySelection(context).didSelectVerboseTrackingEntity,
+    open: history.didOpenMoveHistoryPopup,
+    orientation: context.getViewedMatchBoardFlipped,
+    navigator: context.getRematchSeriesNavigatorItems,
+    refreshArchive: context.scheduleHistoricalMatchArchiveRefresh,
+    nextRender: context.nextBoardRenderSession,
+  };
   return {
     ...api,
     viewer,

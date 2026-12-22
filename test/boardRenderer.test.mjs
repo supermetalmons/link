@@ -3,18 +3,7 @@ import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
-registerTypeScriptTestHooks({
-  load(url, context, nextLoad) {
-    const result = nextLoad(url, context);
-    if (url.endsWith("/src/lifecycle/lifecycleDiagnostics.ts")) {
-      return {
-        ...result,
-        source: String(result.source).replace("import.meta.env.DEV", "false"),
-      };
-    }
-    return result;
-  },
-});
+registerTypeScriptTestHooks();
 
 const {
   bindBoardUiHandlers,

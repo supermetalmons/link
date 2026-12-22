@@ -1,76 +1,13 @@
+import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
 import { createConnectionWagerClientHarness } from "./wagerClientHarness.mjs";
 import { createAutomatchObservationClient } from "./automatchClientHarness.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
-import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
-import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
-import { rematchSeriesEnded } from "../cloud/runtime/shared/rematches.js";
-import {
-  InviteMetadataState,
-  rematchSeriesEqual,
-} from "../src/connection/inviteMetadataState.ts";
-
-const readClass = (
-  /** @type {string | URL} */ path,
-  /** @type {string | undefined} */ name,
-) => {
-  const source = ts.createSourceFile(
-    path.toString(),
-    readFileSync(new URL(path, import.meta.url), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-  const declaration = source.statements.find(
-    (node) => ts.isClassDeclaration(node) && node.name?.text === name,
-  );
-  assert.ok(declaration && ts.isClassDeclaration(declaration));
-  assert.ok(declaration, `missing class ${name}`);
-  return declaration;
-};
-
-const connection = readClass("../src/connection/connection.ts", "Connection");
-const methods = [
-  "beginConnectAttempt",
-  "isConnectAttemptActive",
-  "isContextActive",
-  "isSessionEpochActive",
-  "isCurrentAuthUser",
-  "registerObserverCleanup",
-  "unregisterObserverCleanup",
-  "observeInviteMetadata",
-  "cleanupInviteMetadataObserver",
-  "applyInviteMetadata",
-  "buildRuntimeContext",
-  "connectToGame",
-].map((name) => {
-  const method = connection.members.find(
-    (node) => node.name?.getText() === name,
-  );
-  assert.ok(method, `missing method ${name}`);
-  return method.getText();
-});
-const registrySource = readClass(
-  "../src/connection/observerRegistry.ts",
-  "ObserverRegistry",
-)
-  .getText()
-  .replace("export class", "class");
-
-/** @template T @param {string} source @param {string} className @param {Record<string, unknown>} dependencies @returns {T} */
-function instantiate(source, className, dependencies) {
-  const { outputText } = ts.transpileModule(
-    source.replaceAll("import.meta.env.DEV", "false"),
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
-  const Constructor = new Function(
-    ...Object.keys(dependencies),
-    `${outputText}\nreturn ${className};`,
-  )(...Object.values(dependencies));
-  return Constructor;
-}
 
 const UID = "login-uid";
 const INVITE_ID = "auto_canceled";
@@ -96,7 +33,7 @@ const canceledInvite = { ...pendingInvite, automatchStateHint: "canceled" };
 
 /**
  * @typedef {typeof import("../src/connection/connection.ts").connection} Connection
- * @typedef {Parameters<typeof createConnectionWagerClientHarness>[0] & {connectToGame: Connection["connectToGame"], observerRegistry?: import("../src/connection/observerRegistry.ts").ObserverRegistry, wagerClient?: import("../src/connection/wagerClient.ts").WagerClient, automatchClient?: import("../src/connection/automatchClient.ts").AutomatchClient}} FixtureConnection
+ * @typedef {Parameters<typeof createConnectionWagerClientHarness>[0] & {connectToGame: Connection["connectToGame"], wagerClient?: import("../src/connection/wagerClient.ts").WagerClient, automatchClient?: import("../src/connection/automatchClient.ts").AutomatchClient}} FixtureConnection
  * @param {InviteFixture} invite
  * @param {() => void} [onMatchRead]
  */
@@ -115,7 +52,8 @@ function harness(invite, onMatchRead = () => {}) {
       if (operation) operations.set(uid, operation);
       else operations.delete(uid);
     },
-    getPlayerEmojiAura: () => "",
+    /** @type {typeof import("../src/utils/storage.ts").storage.getPlayerEmojiAura} */
+    getPlayerEmojiAura: () => "none",
   };
   const noop = () => {};
   let currentInvite = invite;
@@ -141,8 +79,6 @@ function harness(invite, onMatchRead = () => {}) {
       automatchOperationId: value.automatchOperationIds?.[UID] ?? null,
     },
   });
-  /** @type {typeof import("../src/connection/observerRegistry.ts").ObserverRegistry} */
-  const Registry = instantiate(registrySource, "ObserverRegistry", {});
   /** @type {FixtureConnection} */
   let instance;
   const dependenciesReadMatch = async () => {
@@ -151,100 +87,23 @@ function harness(invite, onMatchRead = () => {}) {
       match: canonicalMatch(),
     };
   };
-  /** @type {new () => Pick<Connection, "connectToGame">} */
-  const Connection = instantiate(
-    `class Connection { ${methods.join("\n")} }`,
-    "Connection",
-    {
-      moveDeliveryStorageKey,
-      storage,
-      InviteMetadataState,
-      rematchSeriesEqual,
-      InviteMetadataChannel: class {
-        /** @param {ConstructorParameters<typeof import("../src/connection/inviteMetadataChannel.ts").InviteMetadataChannel>[0]} dependencies */
-        constructor(dependencies) {
-          callbacks.set(dependencies.inviteId, dependencies.onSnapshot);
-          queueMicrotask(() => {
-            const response = metadata(currentInvite);
-            dependencies.onSnapshot(response.snapshot, response.viewer);
-          });
-        }
-        stop() {}
-      },
-      isAutoInviteId,
-      rematchSeriesEnded,
-      ref: (/** @type {unknown} */ _db, /** @type {string} */ path) => path,
-      /** @param {{playerId: string, matchId: string}} request @param {{signal: AbortSignal}} options */
-      readMatchSnapshotViaApi: async ({ playerId, matchId }, options) => {
-        assert.equal(playerId, UID);
-        assert.equal(matchId, INVITE_ID);
-        assert.ok(options.signal instanceof AbortSignal);
-        onMatchRead();
-        return {
-          ok: true,
-          playerId,
-          matchId,
-          match: canonicalMatch(),
-        };
-      },
-      readInviteWagersViaApi: async (/** @type {string} */ inviteId) => ({
-        ok: true,
-        snapshot: { inviteId, revision: 1, wagers: {} },
-      }),
-      getPlayersEmojiId: () => 1,
-      transitionToHome: async (
-        /** @type {Parameters<typeof import("../src/session/sessionTransitionPort.ts").transitionToHome>[0]} */ options,
-      ) => {
-        events.home.push(options);
-        instance.sessionEpoch += 1;
-        instance.activeContext = null;
-      },
-      didFindYourOwnInviteThatNobodyJoined: (
-        /** @type {boolean} */ isAutomatch,
-      ) => events.waiting.push(isAutomatch),
-      didRecoverInviteReactions: noop,
-      didRecoverMyMatch: noop,
-      didDiscoverExistingRematchProposalWaitingForResponse: noop,
-      didFailToLoadPendingInvite: noop,
-      didFailToLoadGame: noop,
-      incrementLifecycleCounter: noop,
-      decrementLifecycleCounter: noop,
-      console: {
-        log: noop,
-        error: (/** @type {unknown[]} */ ...args) => events.errors.push(args),
-      },
+  /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
+  const services = {
+    sessionAuth: createTestSessionAuth(createTestSessionUser(UID)),
+    storage,
+    InviteMetadataChannel: class {
+      /** @param {ConstructorParameters<typeof import("../src/connection/inviteMetadataChannel.ts").InviteMetadataChannel>[0]} dependencies */
+      constructor(dependencies) {
+        callbacks.set(dependencies.inviteId, dependencies.onSnapshot);
+        queueMicrotask(() => {
+          const response = metadata(currentInvite);
+          dependencies.onSnapshot(response.snapshot, response.viewer);
+        });
+      }
+      stop() {}
     },
-  );
-  instance = Object.assign(new Connection(), {
-    sessionEpoch: 1,
-    connectAttemptId: 0,
-    nextContextId: 1,
-    activeContext: null,
-    moveDeliveries: new Map(),
-    confirmedSurrenders: new Set(),
-    reconcilingMoveKeys: new Set(),
-    getMoveDelivery: (
-      /** @type {unknown} */ _scope,
-      /** @type {import("@mons/shared/game-sessions").GameSessionMatch} */ match,
-    ) => ({
-      reconcile: () => match,
-      resume: noop,
-      suspend: noop,
-    }),
-    auth: {
-      currentUser: {
-        uid: UID,
-        sessionId: "session",
-        generation: "generation",
-        getIdToken: async () => "token",
-      },
-      getTokenRemainingMs: () => 60_000,
-    },
-    flushPendingMoves: async () => assert.fail("unexpected pending moves"),
-    db: {},
-    getUserBoundAuthTokenProvider: () =>
-      Object.assign(async () => "token", { assertCurrentUser: noop }),
-    fetchInviteWithPendingCreation: async () => {
+    takeInitialGameBootstrap: () => null,
+    readGameBootstrapViaApi: async () => {
       const value = metadata(invite);
       const actor = await dependenciesReadMatch();
       return {
@@ -266,33 +125,72 @@ function harness(invite, onMatchRead = () => {}) {
         },
       };
     },
-    getLatestMatchIdForActor: () => ({
-      matchId: INVITE_ID,
-      hasPendingProposal: false,
-    }),
-    detachFromMatchSession: () => required(instance.wagerClient).resetMatch(),
-    detachMatchSession: (
-      /** @type {import("../src/connection/wagerClient.ts").WagerOwner | undefined} */ preserveInvite,
-    ) =>
-      required(instance.wagerClient).resetMatch(
-        preserveInvite ? { preserveInvite } : {},
-      ),
-    activateContext: (
-      /** @type {import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} */ context,
+    getPlayersEmojiId: () => 1,
+    transitionToHome: async (
+      /** @type {Parameters<typeof import("../src/session/sessionTransitionPort.ts").transitionToHome>[0]} */ options,
     ) => {
-      instance.activeContext = context;
-      required(instance.wagerClient).bindContext(context);
+      events.home.push(options);
+      instance.sessionEpoch += 1;
+      instance.activeContext = null;
     },
-    observeInviteReactions: noop,
-    isRematchEndPending: () => false,
-    getRematchEndDelivery: () => ({ confirm: noop, refresh: noop }),
-    reconcileRematchEnd: noop,
-    refreshRematchEndDeliveries: noop,
-    maybeRefreshContextAfterRematchMetadata: noop,
-    ensureMatchSyncSubscription: noop,
-    observeMatch: (/** @type {string} */ uid) => events.matches.push(uid),
-  });
-  instance.observerRegistry = new Registry(noop);
+    didFindYourOwnInviteThatNobodyJoined: (
+      /** @type {boolean} */ isAutomatch,
+    ) => events.waiting.push(isAutomatch),
+    didRecoverInviteReactions: noop,
+    didRecoverMyMatch: noop,
+    didDiscoverExistingRematchProposalWaitingForResponse: noop,
+    setGameLoadStatus: noop,
+    incrementLifecycleCounter: noop,
+    decrementLifecycleCounter: noop,
+    console: {
+      log: noop,
+      error: (/** @type {unknown[]} */ ...args) => events.errors.push(args),
+    },
+  };
+  instance = Object.assign(
+    /** @type {FixtureConnection} */ (
+      /** @type {unknown} */ (createTestConnection(services))
+    ),
+    {
+      sessionEpoch: 1,
+      activeContext: null,
+      getMoveDelivery: (
+        /** @type {unknown} */ _scope,
+        /** @type {import("@mons/shared/game-sessions").GameSessionMatch} */ match,
+      ) => ({
+        reconcile: () => match,
+        resume: noop,
+        suspend: noop,
+      }),
+      flushPendingMoves: async () => assert.fail("unexpected pending moves"),
+      getLatestMatchIdForActor: () => ({
+        matchId: INVITE_ID,
+        hasPendingProposal: false,
+      }),
+      detachFromMatchSession: () => required(instance.wagerClient).resetMatch(),
+      detachMatchSession: (
+        /** @type {import("../src/connection/wagerClient.ts").WagerOwner | undefined} */ preserveInvite,
+      ) =>
+        required(instance.wagerClient).resetMatch(
+          preserveInvite ? { preserveInvite } : {},
+        ),
+      activateContext: (
+        /** @type {import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} */ context,
+      ) => {
+        instance.activeContext = context;
+        required(instance.wagerClient).bindContext(context);
+      },
+      observeInviteReactions: noop,
+      isRematchEndPending: () => false,
+      getRematchEndDelivery: () => ({ confirm: noop, refresh: noop }),
+      reconcileRematchEnd: noop,
+      refreshRematchEndDeliveries: noop,
+      maybeRefreshContextAfterRematchMetadata: noop,
+      ensureMatchSyncSubscription: noop,
+      observeMatch: (/** @type {string} */ uid) => events.matches.push(uid),
+    },
+  );
+
   instance.wagerClient = createConnectionWagerClientHarness(instance).client;
   instance.automatchClient = createAutomatchObservationClient(storage);
   const settle = async () => {

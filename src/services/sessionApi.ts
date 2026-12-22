@@ -1,4 +1,5 @@
 import { fetchApplicationData } from "./applicationTransport.ts";
+import { retryAfterMs } from "./apiTransport.ts";
 import type {
   ApiQuery,
   ApiRequest,
@@ -53,11 +54,24 @@ const hasNumericTokenTimestamps = (
 export class SessionApiError extends Error {
   readonly code: string;
   readonly status: number | undefined;
-  constructor(code: string, message: string, status?: number) {
+  readonly retryAfterMs: number | undefined;
+  constructor(
+    code: string,
+    message: string,
+    status?: number,
+    retryAfterMs?: number,
+  ) {
     super(message);
     this.name = "SessionApiError";
     this.code = code;
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export class SessionNetworkError extends SessionApiError {
+  constructor() {
+    super("unavailable", "Session service is unavailable. Try again.");
   }
 }
 
@@ -99,11 +113,14 @@ async function request<const Path extends SessionPath>(
           ? "Your session has ended. Sign in again."
           : "Session service is unavailable. Try again.",
         response.status,
+        retryAfterMs(response),
       );
     }
     return response;
   } catch (error) {
     if (error instanceof SessionApiError) throw error;
+    if (error instanceof TypeError || (signal ?? controller.signal).aborted)
+      throw new SessionNetworkError();
     throw new SessionApiError(
       "unavailable",
       "Session service is unavailable. Try again.",
@@ -122,6 +139,7 @@ async function tokenResponse(
   deadline?: number,
   includeIdentity = false,
 ): Promise<SessionTokenReadResult> {
+  let readingChunk = false;
   try {
     const tokenAndRouteBytes = target
       ? "eventId" in target
@@ -131,12 +149,14 @@ async function tokenResponse(
     const maxBytes =
       tokenAndRouteBytes +
       (includeIdentity ? SESSION_IDENTITY_BOOTSTRAP_MAX_RESPONSE_BYTES : 0);
+    let timedOut = false;
     const assertActive = () => {
       if (
+        timedOut ||
         signal?.aborted ||
         (deadline !== undefined && performance.now() >= deadline)
       )
-        throw new Error();
+        throw new SessionNetworkError();
     };
     assertActive();
     if (
@@ -153,12 +173,19 @@ async function tokenResponse(
     const cancel = () => {
       void reader.cancel().catch(() => undefined);
     };
-    const timer = signal ? null : setTimeout(cancel, 15_000);
+    const timer = signal
+      ? null
+      : setTimeout(() => {
+          timedOut = true;
+          cancel();
+        }, 15_000);
     signal?.addEventListener("abort", cancel, { once: true });
     try {
       while (true) {
         assertActive();
+        readingChunk = true;
         const { done, value } = await reader.read();
+        readingChunk = false;
         assertActive();
         if (done) break;
         bytes += value.byteLength;
@@ -250,8 +277,11 @@ async function tokenResponse(
       cancel();
       reader.releaseLock();
     }
-  } catch {
+  } catch (error) {
     void response.body?.cancel().catch(() => undefined);
+    if (error instanceof SessionNetworkError) throw error;
+    if (readingChunk && error instanceof TypeError)
+      throw new SessionNetworkError();
     throw new SessionApiError(
       "unavailable",
       "Invalid session response. Try again.",
@@ -303,12 +333,7 @@ async function requestToken<
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(
-        new SessionApiError(
-          "unavailable",
-          "Session service is unavailable. Try again.",
-        ),
-      );
+      reject(new SessionNetworkError());
     }, SESSION_BOOTSTRAP_REQUEST_TIMEOUT_MS);
   });
   const run = async () => {
@@ -319,10 +344,7 @@ async function requestToken<
     );
     if (controller.signal.aborted || performance.now() >= deadline) {
       void response.body?.cancel().catch(() => undefined);
-      throw new SessionApiError(
-        "unavailable",
-        "Session service is unavailable. Try again.",
-      );
+      throw new SessionNetworkError();
     }
     return tokenResponse(
       response,

@@ -174,7 +174,6 @@ export class SnapshotChannel<
       const response = await readSnapshot(this.signal);
       if (!this.isActive()) return;
       this.httpFailures = 0;
-      this.nextHttpAt = 0;
       this.dependencies.onSnapshot(response.snapshot, response, {
         source: "http",
         requestGeneration,
@@ -186,7 +185,10 @@ export class SnapshotChannel<
           Math.min(this.httpFailures++, HTTP_ERROR_DELAYS_MS.length - 1)
         ]!;
       const retryAfter = this.dependencies.retryAfterMs(error);
-      this.nextHttpAt = this.now() + Math.max(retryDelay, retryAfter);
+      this.nextHttpAt = Math.max(
+        this.nextHttpAt,
+        this.now() + Math.max(retryDelay, retryAfter),
+      );
       this.dependencies.onError(this.dependencies.readError(error));
     } finally {
       this.reading = false;

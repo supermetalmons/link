@@ -11,7 +11,7 @@ type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ?
 type Assert<T extends true> = T;
 export type UsernameResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.editUsername>>, import("@mons/shared/usernames").UsernameEditResponse>>;
 export type CancelResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.cancelAutomatch>>, import("@mons/shared/navigation").CancelAutomatchResponse>>;
-export type RemoveResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.removeWaitingNavigationGame>>, RemoveWaitingNavigationGameResult>>;
+export type RemoveResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.removeWaitingNavigationGame>>, import("./connectionModels").RemoveWaitingNavigationGameResult>>;
 declare const removed: Awaited<ReturnType<typeof connection.removeWaitingNavigationGame>>;
 if (!removed.ok) {
   removed.reason satisfies "invalid-invite-id";

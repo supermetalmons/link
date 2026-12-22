@@ -6,12 +6,12 @@ import {
 const timeoutIds = new Set<number>();
 const rafIds = new Set<number>();
 
-export const trackBoardTimeout = (timeoutId: number): void => {
+const trackBoardTimeout = (timeoutId: number): void => {
   timeoutIds.add(timeoutId);
   incrementLifecycleCounter("boardTimeouts");
 };
 
-export const releaseTrackedBoardTimeout = (timeoutId: number): void => {
+const releaseTrackedBoardTimeout = (timeoutId: number): void => {
   if (!timeoutIds.has(timeoutId)) {
     return;
   }

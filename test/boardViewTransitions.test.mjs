@@ -1,13 +1,10 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
 import { Game } from "mons-rules";
 import { PrimaryActionType } from "../src/ui/controls/primaryAction.ts";
-import { deriveBoardViewControls } from "../src/game/boardViewPolicy.ts";
 import { MATCH_TIMER_TERMINAL } from "@mons/shared/timers";
 import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
@@ -20,38 +17,17 @@ const { createGameControlsState } =
   await import("../src/ui/controls/bottomControlsState.ts");
 const timerConfig = { duration: 60, progress: 15, requestDate: 1000 };
 
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const declarations = [
-  "publishGameControlsContext",
-  "nextBoardRenderSession",
-  "isBoardRenderSessionActive",
-  "applyBoardViewGameControlPolicy",
-  "canEndOnlineMatch",
-  "applyBoardUiForCurrentView",
-  "clearBoardViewInputs",
-  "prepareLiveBoardView",
-  "enterWaitingLiveView",
-  "restoreLiveBoardView",
-  "prepareForNewLocalLiveMatch",
-  "enterHistoricalView",
-  "ensureBoardViewInvariants",
-  "didSelectVerboseTrackingEntity",
-].map((name) => {
-  const declaration = source.statements.find(
-    (node) => ts.isFunctionDeclaration(node) && node.name?.text === name,
-  );
-  assert.ok(declaration && ts.isFunctionDeclaration(declaration));
-  assert.ok(declaration, name);
-  return declaration.getText(source).replace(/^export /, "");
-});
+const { createGameSessionContext } =
+  await import("../src/game/gameplaySession.ts");
+const { createBoardInput } = await import("../src/game/boardOrientation.ts");
+const { createBoardViewControls, createLiveBoardView } =
+  await import("../src/game/boardViewController.ts");
+const { createOnlineRematchControls } =
+  await import("../src/game/onlineRematchControls.ts");
+const { createRematchNavigation } =
+  await import("../src/game/rematchNavigation.ts");
+const { createHistorySelection } =
+  await import("../src/game/moveHistoryViewing.ts");
 
 /**
  * @typedef {import("../src/game/boardViewPolicy.ts").BoardViewMode} ViewMode
@@ -59,7 +35,7 @@ const declarations = [
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
  * @typedef {import("../src/ui/controls/bottomControlsState.ts").GameControlsState} ControlsState
  * @typedef {{ boardViewMode: ViewMode, isOnlineGame: boolean, isWatchOnly: boolean, isWaitingForRematchResponse: boolean, flashbackMode: boolean }} ViewOptions
- * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "flashbackMode" | "currentInputs" | "moveHistoryFlipOverrideEnabled"> & { flashbackStateGame: Game | {fen: string} | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
+ * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "flashbackMode" | "currentInputs" | "moveHistoryFlipOverrideEnabled"> & { flashbackStateGame: Game | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
  * @typedef {{ state(): HarnessState, setWaiting(value: boolean): void, wait(): void, restore(): void, prepareLocal(): void, history(matchId: string, pair: MatchPair, game: Game, sessionId: number): boolean, applyUi(): void, selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity }} HarnessApi
  * @typedef {{ name: string, args: unknown[], state: HarnessState, snapshot: ControlsSnapshot, notifications: number }} RecordedEvent
  */
@@ -153,7 +129,12 @@ function harness(
     "live",
   );
   seedingTimer = false;
+  const historyGame = new Game();
+  for (const move of ["l10,5;l9,4", "l9,4;l8,5"]) {
+    assert.equal(historyGame.playFen(move).kind, "complete");
+  }
   const board = {
+    playerSideMetadata: { uid: "host" },
     setBoardMetadataDisplaySwapped: record("setBoardMetadataDisplaySwapped"),
     setBoardFlipped: record("setBoardFlipped"),
     removeHighlights: record("removeHighlights"),
@@ -199,19 +180,29 @@ function harness(
     boardViewDebugLogsEnabled: false,
     flashbackStateGame: labelledGame("old"),
     game: new Game(),
-    deriveBoardViewControls,
+    watchOnlyListeners: new Set(),
+    showPrimaryAction: record("showPrimaryAction"),
+    showResignButton: record("showResignButton"),
+    showMoveHistoryButton: record("showMoveHistoryButton"),
+    showTimerButtonProgressing: record("showTimerButtonProgressing"),
+    setAutomoveActionEnabled: record("setAutomoveActionEnabled"),
+    setMoveHistorySelection: record("setMoveHistorySelection"),
+    isPlayerSideTurn: () => false,
+    getActiveRematchSeriesDescriptor: () => null,
+    hasMoveHistoryFlipOverrideForCurrentSession: () => false,
+    clearMoveHistoryFlipOverrideForCurrentSession: () => false,
+    restoreLiveBoardView: () => required(api).restore(),
     Board: board,
     connection: {
+      sendEndMatchIndicator: () => false,
+      isCurrentInviteEventOwned: () => false,
       setWagerViewMatchId: record("wagerView"),
       rematchSeriesEndIsIndicated: () => true,
       getRematchSeriesDescriptor: () => null,
     },
     activeBoardShouldBeFlipped: () => false,
     getViewedMatchBoardFlipped: () => true,
-    MonsRules: { Game: { fromFen: (/** @type {string} */ fen) => ({ fen }) } },
-    getMoveHistorySourceGame: () => ({
-      trackingEntries: [{ fen: "earlier" }, { fen: "latest" }],
-    }),
+    getMoveHistorySourceGame: () => historyGame,
     syncInviteBotIntoLocalGameButton: record(
       "syncInviteBotIntoLocalGameButton",
     ),
@@ -282,34 +273,41 @@ function harness(
     },
   };
 
-  const { outputText } = ts.transpileModule(
-    `${declarations.join("\n")}
-    return {
-      state: () => ({
-        ...session, isOnlineGame, isWatchOnly, isGameWithBot, puzzleMode,
-        isWaitingForRematchResponse, game, flashbackStateGame,
-        selection: rematchViewing.getSelection(),
-      }),
-      setWaiting: (value) => { isWaitingForRematchResponse = value; },
-      wait: enterWaitingLiveView,
-      restore: restoreLiveBoardView,
-      prepareLocal: prepareForNewLocalLiveMatch,
-      history: (matchId, pair, game, sessionId) => enterHistoricalView(
+  const context = Object.assign(
+    dependencies,
+    createGameSessionContext(dependencies),
+    createBoardInput(dependencies),
+  );
+  const rematch = Object.assign(context, createOnlineRematchControls(context));
+  const controls = Object.assign(rematch, createBoardViewControls(rematch));
+  const live = createLiveBoardView(controls);
+  const navigation = createRematchNavigation(controls);
+  api = {
+    state: () => ({
+      ...session,
+      flashbackStateGame: controls.flashbackStateGame,
+      selection: rematchViewing.getSelection(),
+    }),
+    setWaiting: (value) => {
+      controls.isWaitingForRematchResponse = value;
+    },
+    wait: live.enterWaitingLiveView,
+    restore: live.restoreLiveBoardView,
+    prepareLocal: live.prepareForNewLocalLiveMatch,
+    history: (matchId, pair, game, sessionId) =>
+      navigation.enterHistoricalView(
         { matchId, pair, game },
-        rematchViewing.beginSelection(() => isBoardRenderSessionActive(sessionId)),
+        rematchViewing.beginSelection(() =>
+          controls.isBoardRenderSessionActive(sessionId),
+        ),
       ),
-      applyUi: applyBoardUiForCurrentView,
-      selectMove: didSelectVerboseTrackingEntity,
-    };`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
-  api = /** @type {HarnessApi} */ (
-    new Function(...Object.keys(dependencies), outputText)(
-      ...Object.values(dependencies),
-    )
-  );
+    applyUi: controls.applyBoardUiForCurrentView,
+    selectMove: createHistorySelection(controls).didSelectVerboseTrackingEntity,
+  };
   return {
     ...api,
+    historyGame,
+    endSeries: controls.didReceiveRematchesSeriesEndIndicator,
     controlsStore,
     observedSnapshots,
     contexts,
@@ -419,6 +417,24 @@ test("pending restoration stays waiting without restoring a live board or consum
     required(h.events.find(({ name }) => name === "restoreTimer")).args,
     [true, "white"],
   );
+});
+
+test("ending a pending rematch restores the live view and timer in a single controls update", () => {
+  const h = harness({ isWaitingForRematchResponse: true });
+  h.wait();
+  assert.equal(h.state().boardViewMode, "waitingLive");
+  h.events.length = 0;
+  h.observedSnapshots.length = 0;
+  h.endSeries();
+  assert.equal(h.state().boardViewMode, "activeLive");
+  assert.equal(h.state().selection, null);
+  assert.equal(
+    h.controlsStore.getSnapshot().presentation.endMatchConfirmed,
+    true,
+  );
+  assert.equal(h.names().filter((name) => name === "restoreTimer").length, 1);
+  assert.ok(h.events.every(({ notifications }) => notifications === 0));
+  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
 });
 
 test("new local preparation stops after base UI without restoring the previous game's timer or appearance", () => {
@@ -597,8 +613,11 @@ test("scrubbing a live match changes flashback without entering historical view"
   h.selectMove(0);
   assert.equal(h.state().boardViewMode, "activeLive");
   assert.equal(h.state().flashbackMode, true);
-  assert.deepEqual(h.state().flashbackStateGame, { fen: "earlier" });
-  h.selectMove(1);
+  assert.equal(
+    required(h.state().flashbackStateGame).toFen(),
+    required(h.historyGame.trackingEntries[0]).fen,
+  );
+  h.selectMove(h.historyGame.trackingEntries.length - 1);
   assert.equal(h.state().boardViewMode, "activeLive");
   assert.equal(h.state().flashbackMode, false);
 });

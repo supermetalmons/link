@@ -3,18 +3,7 @@ import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
-registerTypeScriptTestHooks({
-  load(url, context, nextLoad) {
-    const result = nextLoad(url, context);
-    if (url.endsWith("/src/lifecycle/lifecycleDiagnostics.ts")) {
-      return {
-        ...result,
-        source: String(result.source).replace("import.meta.env.DEV", "false"),
-      };
-    }
-    return result;
-  },
-});
+registerTypeScriptTestHooks();
 
 const MonsRules = await import("mons-rules");
 const { MATCH_TIMER_TERMINAL } = await import("@mons/shared/timers");
@@ -89,6 +78,9 @@ test("requires explicit game connection binding and forwards with receiver conte
       assert.fail("unexpected sendEndMatchIndicator"),
     surrender: () => assert.fail("unexpected surrender"),
     updateEmoji: () => assert.fail("unexpected updateEmoji"),
+    canSendMove(matchId) {
+      return matchId === this.activeMatchId;
+    },
     sendMove: () => assert.fail("unexpected sendMove"),
     resolveWagerOutcome: () => assert.fail("unexpected resolveWagerOutcome"),
     isAutomatch: () => assert.fail("unexpected isAutomatch"),
@@ -118,6 +110,8 @@ test("requires explicit game connection binding and forwards with receiver conte
 
   assert.equal(isGameConnectionBound(), true);
   assert.equal(gameConnection.getActiveMatchId(), "match-7");
+  assert.equal(gameConnection.canSendMove("match-7"), true);
+  assert.equal(gameConnection.canSendMove("match-8"), false);
 });
 
 test("normalizes legacy bot modes and cycles in display order", () => {

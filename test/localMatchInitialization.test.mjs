@@ -1,12 +1,10 @@
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import * as MonsRules from "mons-rules";
 import { createGameVariantHelpers } from "@mons/shared/game-variants";
-import ts from "typescript";
 import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 
@@ -27,48 +25,14 @@ const randomVariant = required(
 );
 assert.ok(randomVariant);
 
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const declarations = [
-  "publishGameControlsContext",
-  "resetMatchConnectionFlags",
-  "initializeLocalMatch",
-  "startFreshLocalMatch",
-  "startBotMatch",
-  "didClickStartBotGameButton",
-  "didConfirmRematchProposal",
-  "prepareForNewLocalLiveMatch",
-  "prepareLiveBoardView",
-  "clearBoardViewInputs",
-  "nextBoardRenderSession",
-  "hasMoveHistoryFlipOverrideForCurrentSession",
-  "baseBoardShouldBeFlipped",
-  "activeBoardShouldBeFlipped",
-  "canTrackLocalRematchSeries",
-  "ensureLocalRematchSeriesInitialized",
-  "localColorFromMonsColor",
-  "advanceLocalRematchSeriesToNextMatch",
-  "setCurrentVariant",
-  "applyGameSeedToCurrentGame",
-].map((name) => {
-  const declaration = source.statements.find(
-    (node) =>
-      (ts.isFunctionDeclaration(node) && node.name?.text === name) ||
-      (ts.isVariableStatement(node) &&
-        node.declarationList.declarations.some(
-          (item) => item.name.getText(source) === name,
-        )),
-  );
-  assert.ok(declaration, name);
-  return declaration.getText(source).replace(/^export /, "");
-});
+const { createGameSessionContext, createGameModelController } =
+  await import("../src/game/gameplaySession.ts");
+const { createBoardInput, createBoardOrientation } =
+  await import("../src/game/boardOrientation.ts");
+const { createLiveBoardView } =
+  await import("../src/game/boardViewController.ts");
+const { createLocalMatch, createRematchAction } =
+  await import("../src/game/localMatchController.ts");
 
 function harness({ bot = false, reconnecting = false } = {}) {
   const originalGame = variants.createGameModelForStoredVariant(randomVariant);
@@ -131,8 +95,8 @@ function harness({ bot = false, reconnecting = false } = {}) {
     ...session,
     botScoreReactionPlayedTurnCount: session.botScoreReactionPlayedTurns.size,
   });
-  /** @typedef {typeof initial & ReturnType<typeof sessionSnapshot> & {whiteProcessedMovesCount: number, blackProcessedMovesCount: number, remoteMovesInitialized: boolean, hasPendingRemoteMoves: boolean, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]>, localSeries: ReturnType<ReturnType<typeof createRematchViewingHarness>["getLocalSeriesDescriptor"]>}} ExtractedState */
-  /** @typedef {ExtractedState & {timerMatchId: string | null, ui: UiState, renderCount: number, snapshot: ReturnType<typeof controlsStore.getSnapshot>, notifications: number}} Capture */
+  /** @typedef {typeof initial & ReturnType<typeof sessionSnapshot> & {whiteProcessedMovesCount: number, blackProcessedMovesCount: number, remoteMovesInitialized: boolean, hasPendingRemoteMoves: boolean, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]>, localSeries: ReturnType<ReturnType<typeof createRematchViewingHarness>["getLocalSeriesDescriptor"]>}} LocalState */
+  /** @typedef {LocalState & {timerMatchId: string | null, ui: UiState, renderCount: number, snapshot: ReturnType<typeof controlsStore.getSnapshot>, notifications: number}} Capture */
   /** @type {Capture[]} */
   const renders = [];
   /** @type {Capture[]} */
@@ -155,7 +119,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
     },
   });
   rematchViewing.ensureLocalSeries();
-  /** @type {{state: () => ExtractedState, startBot: () => void, rematch: () => boolean} | undefined} */
+  /** @type {{state: () => LocalState, startBot: () => void, rematch: () => boolean} | undefined} */
   let api;
   const remoteMoveSync = createRemoteMoveSyncController({
     getGame: () => api?.state().game ?? initial.game,
@@ -279,8 +243,21 @@ function harness({ bot = false, reconnecting = false } = {}) {
     },
     ...initial,
     session,
-    sessionSnapshot,
-    MonsRules,
+    watchOnlyListeners: new Set(),
+    isTransitionInProgress: () => false,
+    getViewedMatchPlayerColor: () => null,
+    isMoveHistoryPopupOpen: () => false,
+    boardViewDebugLogsEnabled: false,
+    isPlayerSideTurn: () => false,
+    showTimerButtonProgressing: noop,
+    setMoveHistorySelection: noop,
+    refreshDisplayedMatchPresentation: noop,
+    applyWagerState: noop,
+    markKnownWagerInitialStateReceived: noop,
+    canEndOnlineMatch: () => false,
+    getNextProblem: () => null,
+    showNextProblem: noop,
+    transitionToHome: noop,
     ...variants,
     ...commands,
     buildRandomGameSeed: () => {
@@ -296,6 +273,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
     },
     isCreateInviteRoute: () => true,
     Board: {
+      isFlipped: false,
       setBoardMetadataDisplaySwapped: (/** @type {boolean} */ value) =>
         (ui.metadataSwapped = value),
       setBoardFlipped: (/** @type {boolean} */ value) => (ui.flipped = value),
@@ -305,6 +283,9 @@ function harness({ bot = false, reconnecting = false } = {}) {
       resetForNewGame: () => (ui.reset = true),
     },
     connection: {
+      rematchSeriesEndIsIndicated: () => false,
+      getRematchSeriesDescriptor: () => null,
+      sendRematchProposal: () => false,
       setWagerViewMatchId: (/** @type {string | null} */ value) =>
         (ui.wagerMatch = value),
     },
@@ -378,25 +359,44 @@ function harness({ bot = false, reconnecting = false } = {}) {
   );
   Object.assign(dependencies, commands);
   const presenter = createSessionControlsPresenter(dependencies);
-  Object.assign(dependencies, presenter);
-  const { outputText } = ts.transpileModule(
-    `${declarations.join("\n")}
-    function state() { return {
+  const context = Object.assign(
+    dependencies,
+    presenter,
+    createGameSessionContext(dependencies),
+    createGameModelController(dependencies),
+  );
+  const orientation = createBoardOrientation(context);
+  const view = Object.assign(context, createBoardInput(context), {
+    activeBoardShouldBeFlipped: orientation.activeBoardShouldBeFlipped,
+    baseBoardShouldBeFlipped: orientation.baseBoardShouldBeFlipped,
+    canTrackLocalRematchSeries: orientation.canTrackLocalRematchSeries,
+    ensureLocalRematchSeriesInitialized:
+      orientation.ensureLocalRematchSeriesInitialized,
+  });
+  const live = Object.assign(view, createLiveBoardView(view));
+  const local = Object.assign(live, createLocalMatch(live));
+  api = {
+    state: () => ({
       ...sessionSnapshot(),
-      ${Object.keys(initial).join(", ")},
+      game: local.game,
+      currentGameVariant: local.currentGameVariant,
+      isOnlineGame: local.isOnlineGame,
+      isWatchOnly: local.isWatchOnly,
+      puzzleMode: local.puzzleMode,
+      isGameWithBot: local.isGameWithBot,
+      isWaitingForRematchResponse: local.isWaitingForRematchResponse,
+      playerSideColor: local.playerSideColor,
+      botPlayerColor: local.botPlayerColor,
       whiteProcessedMovesCount: remoteMoveSync.getProcessedCount("white"),
       blackProcessedMovesCount: remoteMoveSync.getProcessedCount("black"),
       remoteMovesInitialized: remoteMoveSync.hasInitializedBothSides(),
       hasPendingRemoteMoves: remoteMoveSync.hasPendingMoves(),
       selection: rematchViewing.getSelection(),
       localSeries: rematchViewing.getLocalSeriesDescriptor(),
-    }; }
-    return { state, startBot: didClickStartBotGameButton, rematch: didConfirmRematchProposal };`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
-  api = new Function(...Object.keys(dependencies), outputText)(
-    ...Object.values(dependencies),
-  );
+    }),
+    startBot: local.didClickStartBotGameButton,
+    rematch: createRematchAction(local).didConfirmRematchProposal,
+  };
   return {
     ...required(api),
     state: () => ({

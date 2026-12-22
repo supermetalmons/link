@@ -71,7 +71,7 @@ async function readBoundedJson(
   maxResponseBytes: number,
   signal: AbortSignal,
   unavailableError: () => Error,
-  normalizeError?: (error: unknown) => Error | undefined,
+  normalizeError?: (error: unknown, readingChunk: boolean) => Error | undefined,
 ): Promise<unknown> {
   const contentLength = Number(response.headers.get("Content-Length"));
   if (contentLength > maxResponseBytes) {
@@ -89,12 +89,15 @@ async function readBoundedJson(
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const chunks: string[] = [];
   let bytesRead = 0;
+  let readingChunk = false;
   try {
     if (signal.aborted) {
       throw unavailableError();
     }
     while (true) {
+      readingChunk = true;
       const { done, value } = await reader.read();
+      readingChunk = false;
       if (done) break;
       bytesRead += value.byteLength;
       if (bytesRead > maxResponseBytes) {
@@ -106,7 +109,7 @@ async function readBoundedJson(
     return JSON.parse(chunks.join("")) as unknown;
   } catch (error) {
     cancel();
-    throw normalizeError?.(error) ?? unavailableError();
+    throw normalizeError?.(error, readingChunk) ?? unavailableError();
   } finally {
     signal.removeEventListener("abort", cancel);
     reader.releaseLock();
@@ -143,7 +146,7 @@ function responseError(
   }
 }
 
-function retryAfterMs(response: Response): number | undefined {
+export function retryAfterMs(response: Response): number | undefined {
   const value = response.headers.get("Retry-After");
   if (!value) return undefined;
   const seconds = Number(value);
@@ -222,6 +225,8 @@ export async function readSnapshotJson<T>({
         maxResponseBytes,
         controller.signal,
         () => createError("invalid-response"),
+        (error, readingChunk) =>
+          readingChunk && error instanceof TypeError ? error : undefined,
       );
       assertCurrent();
       if (!validate(payload)) throw createError("invalid-response");

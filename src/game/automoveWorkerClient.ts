@@ -22,7 +22,7 @@ const pendingRequestPromisesByFen = new Map<
   string,
   PendingRequestPromiseEntry
 >();
-const isAutomoveWorkerClientDebugLoggingEnabled = import.meta.env.DEV;
+const isAutomoveWorkerClientDebugLoggingEnabled = import.meta.env?.DEV;
 const debugAutomoveWorkerClient = (
   message: string,
   details?: Record<string, unknown>,

@@ -861,7 +861,7 @@ test("profile synchronization uses only the canonical Worker route", () => {
 test("browser customization and prize selection mutations use Worker routes", () => {
   const gameplayApi = readText("src/services/gameplayApi.ts");
   const profileApi = readText("src/services/profileApi.ts");
-  const connection = readText("src/connection/connection.ts");
+  const connection = readText("src/connection/connectionRuntime.ts");
   const profileClient = readText("src/connection/profileClient.ts");
   const profileSource = `${connection}\n${profileClient}`;
   const eventClient = readText("src/connection/eventClient.ts");
@@ -884,7 +884,7 @@ test("browser customization and prize selection mutations use Worker routes", ()
 });
 
 test("browser event subscriptions use Worker polling without Firebase event paths", () => {
-  const connection = readText("src/connection/connection.ts");
+  const connection = readText("src/connection/connectionRuntime.ts");
   const eventClient = readText("src/connection/eventClient.ts");
   const gameplayApi = readText("src/services/gameplayApi.ts");
   const eventReadApi = readText("src/services/eventReadApi.ts");
@@ -930,7 +930,7 @@ test("provider verification and auth mutations use Worker routes", () => {
 
 test("client prize withdrawal uses only the Worker API", () => {
   const clientSource = [
-    readText("src/connection/connection.ts"),
+    readText("src/connection/connectionRuntime.ts"),
     readText("src/connection/eventClient.ts"),
   ].join("\n");
   const callableNames = Array.from(

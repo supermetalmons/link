@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
 import { required } from "./fixtures/canonicalData.mjs";
 
 /**
@@ -26,6 +24,9 @@ const { createUserBoundAuthTokenProvider } =
 const { submitMoveViaApi } = await import("../src/services/gameplayApi.ts");
 const { isLogoutRecoveryRequired, setLogoutRecoveryRequired } =
   await import("../src/session/logoutRecovery.ts");
+
+const { createLogoutActions } =
+  await import("../src/session/logoutOrchestrator.ts");
 
 test.afterEach(() => setLogoutRecoveryRequired(false));
 
@@ -162,39 +163,18 @@ function harness() {
 }
 
 /**
- * @param {string} name
- * @param {{ sessionAuth: InstanceType<typeof SessionAuth>; reloadAfterLogout: () => unknown;
- *   clearClientPersistenceForLogout?: (mode: "fast" | "thorough", generation: string) => Promise<unknown>;
- *   createSignalId?: () => string; armPendingLogoutWipe?: () => void;
- *   broadcastLogoutSignal?: () => void; setLogoutRecoveryRequired?: typeof setLogoutRecoveryRequired;
- * }} dependencies
- * @returns {(signal?: {id: string; generation: string}) => Promise<void> | void}
+ * @typedef {Parameters<typeof createLogoutActions>[0]} LogoutDependencies
+ * @param {Pick<LogoutDependencies, "sessionAuth" | "reloadAfterLogout"> & Partial<LogoutDependencies>} dependencies
  */
-function logoutFunction(name, dependencies) {
-  dependencies = { setLogoutRecoveryRequired, ...dependencies };
-  const source = ts.createSourceFile(
-    "logoutOrchestrator.ts",
-    readFileSync(
-      new URL("../src/session/logoutOrchestrator.ts", import.meta.url),
-      "utf8",
-    ),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-  const declaration = source.statements
-    .filter(ts.isVariableStatement)
-    .flatMap((statement) => statement.declarationList.declarations)
-    .find((node) => node.name.getText(source) === name);
-  assert.ok(declaration?.initializer);
-  const { outputText } = ts.transpileModule(
-    `let lastHandledSignalId = ""; let isHandlingSignal = false; const run = ${declaration.initializer.getText(source)};`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  );
-  const load =
-    /** @type {(...values: unknown[]) => (signal?: {id: string; generation: string}) => Promise<void> | void} */ (
-      new Function(...Object.keys(dependencies), `${outputText}\nreturn run;`)
-    );
-  return load(...Object.values(dependencies));
+function logoutActions(dependencies) {
+  const unexpected = () => assert.fail("unexpected logout side effect");
+  return createLogoutActions({
+    createSignalId: unexpected,
+    armPendingLogoutWipe: unexpected,
+    broadcastLogoutSignal: unexpected,
+    clearClientPersistenceForLogout: unexpected,
+    ...dependencies,
+  });
 }
 
 /** @param {InstanceType<typeof SessionAuth>} auth @param {string} key @returns {unknown} */
@@ -1358,6 +1338,55 @@ test("delayed storage completion cannot overwrite a subsequently observed sessio
   ]);
 });
 
+for (const source of ["local", "logout-signal", "pending-wipe-marker"]) {
+  test(`${source} logout cleans once and ignores a repeated signal`, async () => {
+    const auth = harness().make();
+    await auth.signInAnonymously();
+    const generation = required(auth.generation);
+    const signal = {
+      id: "logout",
+      generation,
+      cleanupMode: /** @type {const} */ ("thorough"),
+    };
+    /** @type {unknown[][]} */
+    const events = [];
+    const actions = logoutActions({
+      sessionAuth: auth,
+      createSignalId: () => signal.id,
+      armPendingLogoutWipe: (...args) => events.push(["arm", ...args]),
+      broadcastLogoutSignal: (...args) => events.push(["broadcast", ...args]),
+      clearClientPersistenceForLogout: async (...args) => {
+        events.push(["cleanup", ...args]);
+        return true;
+      },
+      reloadAfterLogout: () => events.push(["reload"]),
+    });
+    if (source === "local") {
+      await actions.performLogoutCleanupAndReload({
+        cleanupMode: signal.cleanupMode,
+      });
+    } else {
+      actions.handleLogoutSignal(
+        signal,
+        source === "pending-wipe-marker" ? { source } : undefined,
+      );
+      await flush();
+    }
+    actions.handleLogoutSignal(signal);
+    await flush();
+    assert.deepEqual(events, [
+      ...(source !== "pending-wipe-marker"
+        ? [["arm", "logout", "thorough", generation]]
+        : []),
+      ...(source === "local"
+        ? [["broadcast", "logout", "thorough", generation]]
+        : []),
+      ["cleanup", "thorough", generation],
+      ["reload"],
+    ]);
+  });
+}
+
 test("a superseded local logout finalizer reloads a stopped tab without clearing the replacement", async () => {
   const h = harness();
   const auth = h.make();
@@ -1368,7 +1397,7 @@ test("a superseded local logout finalizer reloads a stopped tab without clearing
   const session = h.store.read().session;
   let reloads = 0;
   let cleanups = 0;
-  const finalize = logoutFunction("performLogoutCleanupAndReload", {
+  const { performLogoutCleanupAndReload } = logoutActions({
     sessionAuth: auth,
     clearClientPersistenceForLogout: async () => {
       cleanups++;
@@ -1377,7 +1406,7 @@ test("a superseded local logout finalizer reloads a stopped tab without clearing
       reloads++;
     },
   });
-  await finalize();
+  await performLogoutCleanupAndReload();
   assert.equal(reloads, 1);
   assert.equal(cleanups, 0);
   assert.deepEqual(h.store.read().session, session);
@@ -1412,16 +1441,14 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
       };
       let reloads = 0;
       let cleanups = 0;
-      const run = logoutFunction(name, {
+      const actions = logoutActions({
         sessionAuth: auth,
         reloadAfterLogout: () => reloads++,
         clearClientPersistenceForLogout: async () => cleanups++,
       });
-      await run(
-        name === "handleLogoutSignal"
-          ? { id: "old-logout", generation }
-          : undefined,
-      );
+      if (name === "handleLogoutSignal")
+        actions.handleLogoutSignal({ id: "old-logout", generation });
+      else await actions.performLogoutCleanupAndReload();
       await flush();
       assert.equal(reloads, 1);
       assert.equal(cleanups, 0);
@@ -1452,7 +1479,7 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
       const replacement = h.make();
       const reloaded = deferred();
       let cleaned = false;
-      const run = logoutFunction(name, {
+      const actions = logoutActions({
         sessionAuth: auth,
         createSignalId: () => "logout-id",
         armPendingLogoutWipe: () => {},
@@ -1465,11 +1492,9 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
         },
         reloadAfterLogout: () => reloaded.resolve(),
       });
-      await run(
-        name === "handleLogoutSignal"
-          ? { id: "logout-id", generation }
-          : undefined,
-      );
+      if (name === "handleLogoutSignal")
+        actions.handleLogoutSignal({ id: "logout-id", generation });
+      else await actions.performLogoutCleanupAndReload();
       await reloaded.promise;
       assert.equal(cleaned, false);
       assert.equal(
@@ -1517,16 +1542,19 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
       };
       await assert.rejects(auth.signOut(), SessionStorageError);
       let reloads = 0;
-      const run = logoutFunction(name, {
+      const actions = logoutActions({
         sessionAuth: auth,
         reloadAfterLogout: () => reloads++,
       });
       if (name === "handleLogoutSignal") {
-        run({ id: "failed-logout", generation: required(user).generation });
+        actions.handleLogoutSignal({
+          id: "failed-logout",
+          generation: required(user).generation,
+        });
         await flush();
       } else {
         await assert.rejects(async () => {
-          await run();
+          await actions.performLogoutCleanupAndReload();
         }, SessionStorageError);
       }
       assert.equal(reloads, 1);
@@ -1565,16 +1593,16 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
     h.store.update = () => Promise.reject(new SessionStorageError());
     await assert.rejects(auth.signOut(), SessionStorageError);
     let reloads = 0;
-    const run = logoutFunction(name, {
+    const actions = logoutActions({
       sessionAuth: auth,
       reloadAfterLogout: () => reloads++,
     });
     if (name === "handleLogoutSignal") {
-      run({ id: "failed-logout", generation });
+      actions.handleLogoutSignal({ id: "failed-logout", generation });
       await flush();
     } else {
       await assert.rejects(async () => {
-        await run();
+        await actions.performLogoutCleanupAndReload();
       }, SessionStorageError);
     }
     assert.equal(reloads, 0);
@@ -1598,17 +1626,17 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
       };
       let reloads = 0;
       let cleanups = 0;
-      const run = logoutFunction(name, {
+      const actions = logoutActions({
         sessionAuth: auth,
         clearClientPersistenceForLogout: async () => cleanups++,
         reloadAfterLogout: () => reloads++,
       });
       if (name === "handleLogoutSignal") {
-        run({ id: "logout-failed-storage", generation });
+        actions.handleLogoutSignal({ id: "logout-failed-storage", generation });
         await flush();
       } else {
         await assert.rejects(async () => {
-          await run();
+          await actions.performLogoutCleanupAndReload();
         }, /Session storage is unavailable/);
       }
       assert.equal(reloads, 1);
@@ -1626,16 +1654,19 @@ for (const name of ["performLogoutCleanupAndReload", "handleLogoutSignal"]) {
     const user = readCurrentUser(auth);
     h.store.update = () => Promise.reject(new SessionStorageError());
     let reloads = 0;
-    const run = logoutFunction(name, {
+    const actions = logoutActions({
       sessionAuth: auth,
       reloadAfterLogout: () => reloads++,
     });
     if (name === "handleLogoutSignal") {
-      run({ id: "old-logout", generation: crypto.randomUUID() });
+      actions.handleLogoutSignal({
+        id: "old-logout",
+        generation: crypto.randomUUID(),
+      });
       await flush();
     } else {
       await assert.rejects(async () => {
-        await run();
+        await actions.performLogoutCleanupAndReload();
       }, /Session storage is unavailable/);
     }
     assert.equal(reloads, 0);

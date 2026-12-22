@@ -619,6 +619,7 @@ for (const [action, pendingAutomatch] of /** @type {const} */ ([
     h.mode.isWatchOnly = true;
     Object.assign(h.session, {
       pendingAutomatch: pendingAutomatch ? resolvedAutomatch : null,
+      isWaitingForInviteToGetAccepted: pendingAutomatch,
       flashbackMode: true,
       currentInputs: [oldSelection],
       selectedProblem: oldProblem,
@@ -724,6 +725,17 @@ test("automatch waiting survives disposal and is consumed by startup once", asyn
     h.events.filter(([name]) => name === "waiting-animation").length,
     animationStarts,
   );
+});
+
+test("an immediate match keeps the loading animation and clears queue controls", async () => {
+  const h = harness({ pendingAutomatch: resolvedAutomatch, waiting: true });
+  h.session.isWaitingForInviteToGetAccepted = false;
+  h.disposeGameSession(automatchTarget);
+  assert.equal(h.ui.preserveAnimation, true);
+  assert.equal(h.session.pendingAutomatch, null);
+  await h.go(automatchTarget);
+  assert.equal(h.ui.setAutomatchWaitingState, false);
+  assert.equal(h.ui.setAutomatchVisible, false);
 });
 
 test("unrelated routes drop automatch waiting even when the request has resolved", async () => {
@@ -1101,6 +1113,7 @@ for (const preserve of [false, true]) {
     await h.go(home);
     for (let iteration = 0; iteration < 2; iteration += 1) {
       h.session.pendingAutomatch = preserve ? resolvedAutomatch : null;
+      h.session.isWaitingForInviteToGetAccepted = preserve;
       h.mode.isWatchOnly = true;
       Object.assign(h.ui, {
         setAutomatchVisible: true,

@@ -2,63 +2,26 @@ import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import { Game, Color } from "mons-rules";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
-import { resolveResignation } from "../src/game/resignation.ts";
 
 registerTypeScriptTestHooks();
 
 const { createGameControlsStore } =
   await import("../src/game/gameControlsStore.ts");
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const names = [
-  "clearBoardViewInputs",
-  "publishGameControlsContext",
-  "setWatchOnlyState",
-  "resetMatchConnectionFlags",
-  "resetForOnlineRematch",
-  "didSelectPuzzle",
-  "playSameCompletedPuzzleAgain",
-  "resetToTheStartOfThePuzzle",
-  "didJustCreateRematchProposalSuccessfully",
-  "didDiscoverExistingRematchProposalWaitingForResponse",
-  "failedToCreateRematchProposal",
-  "canEndOnlineMatch",
-  "syncOnlineRematchControls",
-  "didUpdateRematchSeriesMetadata",
-  "didReceiveRematchesSeriesEndIndicator",
-  "didRecoverMyMatch",
-  "didClickConfirmResignButton",
-  "didClickClaimVictoryByTimerButton",
-  "handleVictoryByTimer",
-  "handleResignStatus",
-  "renderMatchResult",
-  "didReceiveMatchUpdate",
-  "didReceiveMatchUpdates",
-  "didFailToLoadGame",
-];
-const declarations = names.map((name) => {
-  const declaration = source.statements.find(
-    (node) =>
-      (ts.isFunctionDeclaration(node) && node.name?.text === name) ||
-      (ts.isVariableStatement(node) &&
-        node.declarationList.declarations.some(
-          (item) => item.name.getText(source) === name,
-        )),
-  );
-  assert.ok(declaration, name);
-  return declaration.getText(source).replace(/^export /, "");
-});
+const { createGameSessionContext } =
+  await import("../src/game/gameplaySession.ts");
+const { createBoardInput } = await import("../src/game/boardOrientation.ts");
+const { createOnlineRematchControls } =
+  await import("../src/game/onlineRematchControls.ts");
+const { createOnlineRematch } = await import("../src/game/onlineRematch.ts");
+const { createMatchResults, createResignAction } =
+  await import("../src/game/matchResults.ts");
+const { createMatchRecovery } = await import("../src/game/matchRecovery.ts");
+const { createMatchUpdates } = await import("../src/game/matchUpdates.ts");
+const { createPuzzleActions } = await import("../src/game/puzzleActions.ts");
+const { buildGameSeedForStoredVariant } =
+  await import("../src/game/gameVariants.ts");
 
 /**
  * @typedef {import("../src/content/problems.ts").Problem} Problem
@@ -69,7 +32,7 @@ const declarations = names.map((name) => {
  * @typedef {typeof import("../src/game/gameController.ts")} Controller
  * @typedef {Pick<Controller, "isOnlineGame" | "isWatchOnly" | "isGameWithBot" | "isWaitingForRematchResponse" | "puzzleMode"> & {playerSideColor: Color; game: FixtureGame}} ControllerState
  * @typedef {ControllerState & Pick<ReturnType<typeof createTestSession>, "selectedProblem" | "isGameOver" | "isReconnect" | "didConnect" | "isWaitingForInviteToGetAccepted" | "boardViewMode" | "flashbackMode" | "currentInputs" | "resignedColor" | "winnerByTimerColor" | "wagerOutcomeAnimationAllowed">} ResetState
- * @typedef {Pick<Controller, "didSelectPuzzle" | "playSameCompletedPuzzleAgain" | "didJustCreateRematchProposalSuccessfully" | "didDiscoverExistingRematchProposalWaitingForResponse" | "failedToCreateRematchProposal" | "didUpdateRematchSeriesMetadata" | "didReceiveRematchesSeriesEndIndicator" | "didRecoverMyMatch" | "didClickConfirmResignButton" | "didClickClaimVictoryByTimerButton" | "didReceiveMatchUpdate" | "didReceiveMatchUpdates" | "didFailToLoadGame"> & {handleVictoryByTimer(onConnect: boolean, color: Color): void; handleResignStatus(onConnect: boolean, sender: Color | "self"): void; resetToTheStartOfThePuzzle(): void; publishGameControlsContext(): void; state(): ResetState; installGame(value: FixtureGame): void; markOnline(): void; onReady?: () => void}} ResetApi
+ * @typedef {Pick<Controller, "didSelectPuzzle" | "playSameCompletedPuzzleAgain" | "didJustCreateRematchProposalSuccessfully" | "didDiscoverExistingRematchProposalWaitingForResponse" | "failedToCreateRematchProposal" | "didUpdateRematchSeriesMetadata" | "didReceiveRematchesSeriesEndIndicator" | "didRecoverMyMatch" | "didClickConfirmResignButton" | "didClickClaimVictoryByTimerButton" | "didReceiveMatchUpdate" | "didReceiveMatchUpdates" | "setGameLoadStatus"> & {handleVictoryByTimer(onConnect: boolean, color: Color): void; handleResignStatus(onConnect: boolean, sender: Color | "self"): void; resetToTheStartOfThePuzzle(): void; publishGameControlsContext(): void; state(): ResetState; installGame(value: FixtureGame): void; markOnline(): void; onReady?: () => void}} ResetApi
  */
 /** @type {Problem} */
 const problem = {
@@ -185,6 +148,8 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
   };
   const connection = {
     getActiveMatchId: () => "live",
+    surrender: () => true,
+    sendEndMatchIndicator: () => false,
     getRematchSeriesDescriptor: () => ({
       matches: [{ isActiveMatch: true, isPendingResponse: true }],
     }),
@@ -208,26 +173,21 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     getCurrentSessionId: () => 9,
     isGameConnectionBound: () => true,
     connection,
-    MonsRules: { Color: { White: "white", Black: "black" } },
-    PrimaryActionType: { None: "none", Rematch: "rematch" },
-    Sound: {
-      Undo: "undo",
-      DidConnect: "connected",
-      Victory: "victory",
-      Defeat: "defeat",
-    },
-    Board: Object.fromEntries(
-      [
-        "removeHighlights",
+    Board: {
+      removeHighlights: effect("removeHighlights"),
+      hideItemSelectionOrConfirmationOverlay: effect(
         "hideItemSelectionOrConfirmationOverlay",
-        "setBoardFlipped",
+      ),
+      setBoardFlipped: effect("setBoardFlipped"),
+      setBoardMetadataDisplaySwapped: effect("setBoardMetadataDisplaySwapped"),
+      stopMonsBoardAsDisplayAnimations: effect(
         "stopMonsBoardAsDisplayAnimations",
-        "hideTimerCountdownDigits",
-        "updateScore",
-        "updateEmojiAndAuraIfNeeded",
-        "setupPlayerId",
-      ].map((name) => [name, effect(name)]),
-    ),
+      ),
+      hideTimerCountdownDigits: effect("hideTimerCountdownDigits"),
+      updateScore: effect("updateScore"),
+      updateEmojiAndAuraIfNeeded: effect("updateEmojiAndAuraIfNeeded"),
+      setupPlayerId: effect("setupPlayerId"),
+    },
     showPrimaryAction: (
       /** @type {Parameters<typeof import("../src/ui/controls/bottomControlsPort.ts").showPrimaryAction>[0]} */ action,
     ) => {
@@ -238,6 +198,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     setEndMatchVisible: setPresentation("endMatchVisible"),
     setEndMatchConfirmed: setPresentation("endMatchConfirmed"),
     setWatchOnlyVisible: setPresentation("watchOnlyVisible"),
+    showVoiceReactionButton: setPresentation("voiceReactionVisible"),
     showWaitingStateText: setPresentation("waitingText"),
     setHomeVisible: setPresentation("homeVisible"),
     showMoveHistoryButton: setPresentation("moveHistoryVisible"),
@@ -253,6 +214,8 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       record("setAutomoveEnabled", enabled);
     },
     setAutomatchVisible: effect("automatch-visible"),
+    setAutomatchWaitingState: effect("automatch-waiting"),
+    hideTimerButtons: () => store.dispatchGameControls({ type: "hideTimers" }),
     disableAndHideUndoResignAndTimerControls: () =>
       store.dispatchGameControls({ type: "hideGameControls" }),
     applyGameplayControlsPreset: (
@@ -268,14 +231,18 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       record("update-undo");
     },
     dismissNotificationBannerIfNeeded: effect("dismiss-banner"),
-    clearMoveHistoryFlipOverrideForCurrentSession: effect(
-      "clear-flip-override",
-    ),
+    clearMoveHistoryFlipOverrideForCurrentSession: () => {
+      record("clear-flip-override");
+      return false;
+    },
     closeNavigationAndAppearancePopupIfAny: effect("close-popups"),
     setNewBoard: effect("render"),
     showPuzzleInstructions: effect("instructions"),
     triggerMoveHistoryPopupReload: effect("history-reload"),
-    playSounds: effect("sounds"),
+    playUndoSound: () => record("sounds", ["undo"]),
+    playResultSound: (/** @type {boolean} */ won) =>
+      record("sounds", [won ? "victory" : "defeat"]),
+    playConnectionSound: () => record("sounds", ["connected"]),
     loadCurrentGameFromFen: (/** @type {string} */ fen) => {
       const next = readGame(fen);
       if (!next) return false;
@@ -284,12 +251,12 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     },
     gameModelFromFen: readGame,
     installCurrentGameModel: setGame,
-    buildGameSeedForStoredVariant: (/** @type {string} */ variant) => ({
-      gameVariant: variant,
-    }),
+    buildGameSeedForStoredVariant,
     applyGameSeedToCurrentGame: (/** @type {{gameVariant: string}} */ seed) =>
       setGame(makeGame(seed.gameVariant)),
     remoteMoveSync: {
+      drain: () => false,
+      getSurrenderedMatchWhenDrained: () => undefined,
       hasInitializedBothSides: () => hydration,
       resetProgress: effect("reset-progress"),
       setProcessedCount: effect("processed-count"),
@@ -299,21 +266,29 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
       },
     },
     rematchViewing: {
+      cancelPendingSelection: effect("cancel-pending-selection"),
       clearSelection: () => {
         historicalSelection = null;
         record("clear-selection");
       },
       seedProvisional: effect("archive-pair"),
-      setScore: effect("archive-score"),
+      setScore: (/** @type {unknown[]} */ ...args) => {
+        record("archive-score", ...args);
+        return true;
+      },
     },
     matchTimers: {
+      setStash: effect("stash"),
       clearCooldown: effect("clear-cooldown"),
       reset: effect("reset-timer"),
       update: effect("update-timer"),
     },
     enterWaitingLiveView: () => changeView("waitingLive", "enter-waiting"),
     restoreLiveBoardView: () => changeView("activeLive", "restore-live"),
-    nextBoardRenderSession: effect("next-render-session"),
+    nextBoardRenderSession: () => {
+      record("next-render-session");
+      return session.boardRenderSessionId;
+    },
     activeBoardShouldBeFlipped: () => false,
     applyBoardUiForCurrentView: effect("apply-view-controls"),
     prepareLiveBoardView: () => changeView("activeLive", "prepare-live"),
@@ -328,7 +303,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     applyWagerState: effect("apply-wager"),
     markKnownWagerInitialStateReceived: effect("initial-wager"),
     preloadRematchScoresAfterGameLoaded: effect("preload-scores"),
-    resolveResignation,
+    isObservedMatchOpponentSide: () => true,
     canHandleLiveBoardInput: () => true,
     syncInviteBotIntoLocalGameButton: effect("sync-invite-bot"),
     updateRatings: effect("ratings"),
@@ -341,41 +316,66 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     },
     prepareInitialGameHydration: (/** @type {Match} */ value) =>
       hydration
-        ? { kind: "provisional", gameModel: makeGame(value.fen) }
+        ? {
+            kind: /** @type {const} */ ("provisional"),
+            gameModel: makeGame(value.fen),
+          }
         : null,
     didConnectTo: (
       /** @type {Match} */ _match,
       /** @type {string} */ _playerId,
       /** @type {string} */ _matchId,
-      /** @type {{kind: "provisional"; gameModel: FixtureGame}} */ prepared,
+      /** @type {import("../src/game/matchHydration.ts").InitialGameHydration} */ prepared,
     ) => {
-      setGame(prepared.gameModel);
+      assert.equal(prepared.kind, "provisional");
+      setGame(/** @type {FixtureGame} */ (prepared.gameModel));
       api.markOnline();
       api.publishGameControlsContext();
       record("hydrate");
     },
-    movesCountOfMatch: () => 0,
     markMainGameContentReady: (/** @type {unknown[]} */ ...args) => {
       record("content-ready", ...args);
       api.onReady?.();
     },
   };
-  const { outputText } = ts.transpileModule(
-    `${declarations.join("\n")}
-     return {
-       ${names.join(",")},
-       state: () => ({ ...session, isOnlineGame, isWatchOnly, isGameWithBot,
-         isWaitingForRematchResponse, puzzleMode, playerSideColor, game }),
-       installGame: (next) => { game = next; },
-       markOnline: () => { isOnlineGame = true; },
-     };`,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  const context = Object.assign(
+    dependencies,
+    createGameSessionContext(dependencies),
+    {
+      clearBoardViewInputs: createBoardInput(dependencies).clearBoardViewInputs,
+    },
   );
-  api = /** @type {ResetApi} */ (
-    new Function(...Object.keys(dependencies), outputText)(
-      ...Object.values(dependencies),
-    )
-  );
+  const outcome = createMatchResults(context);
+  const controls = createOnlineRematchControls(context);
+  const results = Object.assign(context, outcome, controls);
+  const proposals = createOnlineRematch(results);
+  const rematch = Object.assign(results, proposals);
+  api = {
+    ...createPuzzleActions(context),
+    ...createResignAction(results),
+    ...createMatchRecovery(rematch),
+    ...createMatchUpdates(rematch),
+    ...outcome,
+    ...controls,
+    ...proposals,
+    publishGameControlsContext: context.publishGameControlsContext,
+    state: () => ({
+      ...session,
+      isOnlineGame: context.isOnlineGame,
+      isWatchOnly: context.isWatchOnly,
+      isGameWithBot: context.isGameWithBot,
+      isWaitingForRematchResponse: context.isWaitingForRematchResponse,
+      puzzleMode: context.puzzleMode,
+      playerSideColor: context.playerSideColor,
+      game: context.game,
+    }),
+    installGame: (next) => {
+      context.game = next;
+    },
+    markOnline: () => {
+      context.isOnlineGame = true;
+    },
+  };
   api.publishGameControlsContext();
   store.subscribe(() => notifications.push(store.getSnapshot()));
   return Object.assign(api, {
@@ -1035,17 +1035,128 @@ test("session invalidation during first hydration prevents the next match callba
   assert.equal(h.state().game.id, "initial");
 });
 
-test("load failure publishes its error controls after resetting connection flags", () => {
-  const h = harness();
-  h.didFailToLoadGame(true);
-  assertFinalNotification(h);
-  assert.equal(h.state().isWaitingForInviteToGetAccepted, false);
-  assert.equal(h.state().isReconnect, true);
-  assert.equal(h.state().didConnect, false);
-  const error = h.events.find(({ name }) => name === "mark-error");
-  assert.equal(
-    required(error).snapshot.presentation.waitingText,
-    "Game not found.",
+for (const missing of [false, true]) {
+  const status = missing ? "not-found" : "unavailable";
+  test(`${status} hides gameplay controls and preserves history and navigation`, () => {
+    const h = harness(
+      { isGameOver: false },
+      {
+        presentation: {
+          inviteLinkVisible: true,
+          moveHistoryVisible: true,
+          navigationVisible: true,
+          voiceReactionVisible: true,
+        },
+      },
+    );
+    const dispatch = h.store.dispatchGameControls;
+    dispatch({ type: "showResign" });
+    if (missing) {
+      dispatch({ type: "setUndoVisible", visible: true });
+      dispatch({ type: "setUndoEnabled", enabled: true });
+      dispatch({ type: "setAutomoveVisible", visible: true });
+    } else {
+      dispatch({ type: "showVictoryClaim" });
+    }
+    dispatch({
+      type: "setConfirmation",
+      confirmation: missing ? "resign" : "claim",
+    });
+    h.notifications.length = 0;
+    h.setGameLoadStatus(status);
+    assertFinalNotification(h);
+    assert.ok(h.events.some(({ name }) => name === "cancel-pending-selection"));
+    assert.deepEqual(h.state().currentInputs, []);
+    assert.ok(h.events.some(({ name }) => name === "removeHighlights"));
+    assert.ok(
+      h.events.some(
+        ({ name }) => name === "hideItemSelectionOrConfirmationOverlay",
+      ),
+    );
+    assert.equal(h.state().isWaitingForInviteToGetAccepted, false);
+    assert.equal(h.state().isReconnect, true);
+    assert.equal(h.state().didConnect, false);
+    const error = h.events.find(({ name }) => name === "mark-error");
+    const { presentation } = required(error).snapshot;
+    assert.equal(
+      presentation.waitingText,
+      missing
+        ? "Game not found."
+        : "Couldn't load this game. Reload to try again.",
+    );
+    assert.equal(presentation.homeVisible, true);
+    assert.equal(presentation.inviteLinkVisible, !missing);
+    for (const control of ["automatch-visible", "automatch-waiting"]) {
+      assert.deepEqual(
+        h.events
+          .filter(({ name }) => name === control)
+          .map(({ args }) => args[0]),
+        missing ? [false] : [],
+      );
+    }
+    assert.equal(presentation.moveHistoryVisible, true);
+    assert.equal(presentation.navigationVisible, true);
+    assert.equal(presentation.endMatchVisible, false);
+    assert.equal(presentation.voiceReactionVisible, false);
+    const { gameControls } = presentation;
+    assert.deepEqual(gameControls.undo, { visible: false, enabled: false });
+    assert.equal(gameControls.automove.visible, false);
+    assert.equal(gameControls.resignVisible, false);
+    assert.equal(gameControls.timer.mode, "hidden");
+    assert.equal(gameControls.confirmation, "none");
+    assert.ok(h.events.some(({ name }) => name === "hideTimerCountdownDigits"));
+  });
+}
+
+test("a missing game hides Watching and keeps the selected archive read-only", () => {
+  const h = harness({
+    boardViewMode: "historicalView",
+    flashbackMode: true,
+    isWatchOnly: true,
+  });
+  const selection = required(h.selection());
+  h.setGameLoadStatus("not-found");
+  assert.equal(h.store.getSnapshot().presentation.watchOnlyVisible, false);
+  assert.equal(h.state().isWatchOnly, true);
+  assert.equal(h.selection(), selection);
+  assert.equal(h.state().boardViewMode, "historicalView");
+});
+
+test("temporary recovery preserves the selection and leaves Undo available", () => {
+  const h = harness({ isGameOver: false });
+  h.store.dispatchGameControls({ type: "setUndoVisible", visible: true });
+  h.store.dispatchGameControls({ type: "setUndoEnabled", enabled: true });
+  h.setGameLoadStatus("retrying");
+  assert.equal(h.state().currentInputs.length, 1);
+  assert.equal(h.store.getSnapshot().presentation.waitingText, "");
+  assert.ok(
+    !h.events.some(({ name }) => name === "stopMonsBoardAsDisplayAnimations"),
   );
-  assert.equal(required(error).snapshot.presentation.homeVisible, true);
+  assert.ok(!h.events.some(({ name }) => name === "removeHighlights"));
+  assert.deepEqual(h.store.getSnapshot().presentation.gameControls.undo, {
+    visible: true,
+    enabled: true,
+  });
+});
+
+test("a scheduled game retry stays silent and preserves the archive", () => {
+  const h = harness(
+    { boardViewMode: "historicalView", flashbackMode: true },
+    { presentation: { moveHistoryVisible: true } },
+  );
+  const selection = h.selection();
+  h.connection.rematchSeriesEndIsIndicated = () => true;
+  h.setGameLoadStatus("retrying");
+  assertFinalNotification(h);
+  assert.ok(!h.events.some(({ name }) => name === "cancel-pending-selection"));
+  assert.equal(h.store.getSnapshot().presentation.waitingText, "");
+  h.setGameLoadStatus("ready");
+  h.didRecoverMyMatch(match("last"), "live", "proposal");
+  h.didReceiveMatchUpdate(match("other", "black"), "guest", "live");
+  const { presentation } = h.store.getSnapshot();
+  assert.equal(presentation.waitingText, "");
+  assert.equal(presentation.endMatchConfirmed, true);
+  assert.equal(presentation.moveHistoryVisible, true);
+  assert.equal(h.selection(), selection);
+  assert.equal(h.state().flashbackMode, true);
 });

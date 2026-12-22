@@ -2426,6 +2426,45 @@ test("accepts the largest valid ensured match response", async () => {
   );
 });
 
+for (const action of ["join", "ensure"]) {
+  test(`canceling ${action} during retry backoff stops the next write immediately`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const controller = new AbortController();
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return jsonResponse({ error: "aborted", message: "invite-busy" }, 409);
+    };
+    const request = {
+      operationId: AUTOMATCH_OPERATION_ID,
+      inviteId: "abcdefghijk",
+      emojiId: 1,
+      aura: /** @type {const} */ ("none"),
+    };
+    const token = async () => "token";
+    const options = { signal: controller.signal };
+    const pending =
+      action === "join"
+        ? joinInviteViaApi(request, token, options)
+        : ensureMatchViaApi(
+            { ...request, matchId: request.inviteId },
+            token,
+            options,
+          );
+    const rejection = assert.rejects(pending, {
+      code: "aborted",
+      message: "request-aborted",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+    controller.abort();
+    await rejection;
+    t.mock.timers.runAll();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+  });
+}
+
 test("retries busy and ambiguous failures with the same operation ID", async () => {
   /** @type {unknown[]} */
   const bodies = [];

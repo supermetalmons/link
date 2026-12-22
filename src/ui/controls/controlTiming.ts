@@ -15,6 +15,25 @@ export const rewindOutsideTapDismissedAtForReset = (
   mobile: boolean,
 ): number => (mobile ? dismissedAtMs : dismissedAtMs - 1000);
 
+export function createOutsideTapState(mobile: boolean, now = () => Date.now()) {
+  let dismissedAt: number | null = null;
+  return {
+    didDismissSomethingWithOutsideTapJustNow() {
+      dismissedAt = now();
+    },
+    resetOutsideTapDismissTimeout() {
+      if (dismissedAt !== null)
+        dismissedAt = rewindOutsideTapDismissedAtForReset(dismissedAt, mobile);
+    },
+    didNotDismissAnythingWithOutsideTapJustNow() {
+      return (
+        dismissedAt === null ||
+        didOutsideTapDismissWindowPass(dismissedAt, now(), mobile)
+      );
+    },
+  };
+}
+
 export const getTimerEnableDelayMs = (
   currentProgress: number,
   target: number,

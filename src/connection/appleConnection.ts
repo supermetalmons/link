@@ -24,7 +24,7 @@ let appleScriptPromise: Promise<void> | null = null;
 
 const APPLE_SCRIPT_SRC =
   "https://appleid.cdn-apple.com/appleauth/static/jsapi/appleid/1/en_US/appleid.auth.js";
-const configuredAppleClientId: unknown = import.meta.env.VITE_APPLE_CLIENT_ID;
+const configuredAppleClientId: unknown = import.meta.env?.VITE_APPLE_CLIENT_ID;
 const APPLE_CLIENT_ID = (
   typeof configuredAppleClientId === "string" && configuredAppleClientId
     ? configuredAppleClientId
@@ -199,8 +199,8 @@ const getPendingAppleIntentStores = (): Storage[] => {
   return stores;
 };
 
-const parsePendingAppleIntentRecordsFromStorage = (
-  store: Storage,
+export const parsePendingAppleIntentRecordsFromStorage = (
+  store: Pick<Storage, "getItem">,
 ): ApplePendingIntentRecord[] => {
   try {
     const raw = store.getItem(APPLE_PENDING_INTENTS_STORAGE_KEY);
@@ -543,7 +543,7 @@ export const clearAppleSignInTransientState = (): void => {
   writePendingAppleIntentRecords([]);
 };
 
-const extractApplePopupSignals = (
+export const extractApplePopupSignals = (
   value: unknown,
 ): {
   idToken: string;
@@ -607,7 +607,7 @@ const isCompleteApplePopupResult = (
   return getApplePopupSignalScore(value, expectedStates) === 3;
 };
 
-const waitForApplePopupResult = (
+export const waitForApplePopupResult = (
   expectedStates: string[],
 ): Promise<unknown> => {
   const INCOMPLETE_RESULT_GRACE_MS = 1500;

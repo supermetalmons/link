@@ -1,6 +1,6 @@
 import { applicationStorageKey } from "../session/applicationDataStorage.ts";
 import type { PlayerProfile } from "../connection/connectionModels";
-import { storage } from "./storage";
+import { storage as browserStorage } from "./storage.ts";
 
 type ProfileCosmetics = Pick<
   PlayerProfile,
@@ -11,29 +11,42 @@ type ProfileCosmetics = Pick<
   | "profileMons"
 >;
 
+type CosmeticStorage = Pick<
+  typeof browserStorage,
+  | "setCardBackgroundId"
+  | "setCardStickers"
+  | "setCardSubtitleId"
+  | "setProfileCounter"
+  | "setProfileMons"
+>;
+
+const readCosmetic = (key: keyof ProfileCosmetics) =>
+  localStorage.getItem(applicationStorageKey(key));
+
 export function createProfileCosmeticWrites(
   profile: ProfileCosmetics,
+  storage: CosmeticStorage = browserStorage,
+  read: typeof readCosmetic = readCosmetic,
 ): Array<{ read(): string | null; write(): void }> {
   return [
     {
-      read: () =>
-        localStorage.getItem(applicationStorageKey("cardBackgroundId")),
+      read: () => read("cardBackgroundId"),
       write: () => storage.setCardBackgroundId(profile.cardBackgroundId),
     },
     {
-      read: () => localStorage.getItem(applicationStorageKey("cardStickers")),
+      read: () => read("cardStickers"),
       write: () => storage.setCardStickers(profile.cardStickers),
     },
     {
-      read: () => localStorage.getItem(applicationStorageKey("cardSubtitleId")),
+      read: () => read("cardSubtitleId"),
       write: () => storage.setCardSubtitleId(profile.cardSubtitleId),
     },
     {
-      read: () => localStorage.getItem(applicationStorageKey("profileCounter")),
+      read: () => read("profileCounter"),
       write: () => storage.setProfileCounter(profile.profileCounter),
     },
     {
-      read: () => localStorage.getItem(applicationStorageKey("profileMons")),
+      read: () => read("profileMons"),
       write: () => storage.setProfileMons(profile.profileMons),
     },
   ];

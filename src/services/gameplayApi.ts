@@ -416,13 +416,28 @@ export async function readHistoricalMatchPairViaApi(
   }
 }
 
+function waitForSessionRetry(delayMs: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, delayMs);
+    function cancel() {
+      clearTimeout(timer);
+      reject(new GameplayApiError("aborted", "request-aborted"));
+    }
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 async function retryGameSessionMutation<const Path extends GameplayPath>(
   path: Path | `${Path}?${string}`,
   body: ApiPathRequest<"POST", NoInfer<Path>>,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
   retryUnavailable: boolean,
-  maxResponseBytes?: number,
+  options: Pick<GameplayMutationOptions, "signal" | "maxResponseBytes"> = {},
 ): Promise<ApiPathResponse<"POST", Path>> {
   const deadlineAt = Date.now() + GAMEPLAY_API_TIMEOUT_MS;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -437,7 +452,7 @@ async function retryGameSessionMutation<const Path extends GameplayPath>(
         tokenProvider,
         validate,
         remainingMs,
-        maxResponseBytes === undefined ? {} : { maxResponseBytes },
+        options,
       );
     } catch (error) {
       const busy =
@@ -459,7 +474,7 @@ async function retryGameSessionMutation<const Path extends GameplayPath>(
           "Gameplay request timed out.",
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await waitForSessionRetry(delayMs, options.signal);
     }
   }
   throw new GameplayApiError("unavailable", "Gameplay service is unavailable.");
@@ -494,7 +509,7 @@ export async function startAutomatchViaApi(
     (value): value is StartAutomatchApiResponse =>
       parseStartAutomatchApiResponse(value) !== null,
     false,
-    AUTOMATCH_API_MAX_RESPONSE_BYTES,
+    { maxResponseBytes: AUTOMATCH_API_MAX_RESPONSE_BYTES },
   );
   const parsed = parseStartAutomatchApiResponse(response)!;
   if (
@@ -525,6 +540,7 @@ export function createInviteViaApi(
 export function joinInviteViaApi(
   request: JoinInviteRequest,
   tokenProvider: AuthTokenProvider,
+  options: { signal?: AbortSignal } = {},
 ): Promise<JoinInviteResponse> {
   return retryGameSessionMutation(
     "/invites/join",
@@ -532,6 +548,7 @@ export function joinInviteViaApi(
     tokenProvider,
     isJoinInviteResponse,
     true,
+    options,
   );
 }
 
@@ -576,6 +593,7 @@ export function endRematchViaApi(
 export function ensureMatchViaApi(
   request: EnsureMatchRequest,
   tokenProvider: AuthTokenProvider,
+  options: { signal?: AbortSignal } = {},
 ): Promise<EnsureMatchResponse> {
   return retryGameSessionMutation(
     "/matches/ensure",
@@ -583,6 +601,7 @@ export function ensureMatchViaApi(
     tokenProvider,
     isEnsureMatchResponse,
     true,
+    options,
   );
 }
 

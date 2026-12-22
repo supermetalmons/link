@@ -208,7 +208,9 @@ export function createGameSessionLifecycle(
     effects.batch(() => {
       session.cancelPreload();
       moves.clearHistories();
-      const automatch = session.isAutomatchTarget(next);
+      const automatchTarget = session.isAutomatchTarget(next);
+      const automatch =
+        automatchTarget && session.isWaitingForInviteToGetAccepted;
       if (!automatch) session.pendingAutomatch = null;
       const waiting = board.hasMonsBoardDisplayAnimationRunning();
       const { mode } = session.activeRouteState;
@@ -219,7 +221,7 @@ export function createGameSessionLifecycle(
         !next.autojoin &&
         !!next.inviteId &&
         connection.hasPendingInviteCreationFor(next.inviteId);
-      const preserveAnimation = automatch || manual;
+      const preserveAnimation = automatchTarget || manual;
 
       resetBoard(automatch);
       unsubscribe?.();

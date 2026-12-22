@@ -11,7 +11,10 @@ const fields = {
   startsInMinutes: "5",
   scheduledDate: "2026-09-23",
   scheduledTime: "16:30",
-  scheduledTimezone: "local",
+  scheduledTimezone:
+    /** @satisfies {import("../src/connection/connection.ts").EventScheduleTimezone} */ (
+      "local"
+    ),
 };
 
 test("event scheduling retains minute rounding and server-side upper-bound validation", () => {
@@ -60,12 +63,13 @@ test("datetime validation preserves messages and includes the IANA zone only for
   });
   assert.deepEqual(validateEventCreateSchedule(datetime, "Europe/Istanbul"), {
     ok: true,
-    schedule: {
-      scheduledDate: "2026-09-23",
-      scheduledTime: "16:30",
-      scheduledTimezone: "local",
-      localTimezoneIana: "Europe/Istanbul",
-    },
+    schedule:
+      /** @satisfies {import("../src/connection/connection.ts").EventCreateDateTimePayload} */ ({
+        scheduledDate: "2026-09-23",
+        scheduledTime: "16:30",
+        scheduledTimezone: "local",
+        localTimezoneIana: "Europe/Istanbul",
+      }),
   });
   assert.deepEqual(
     validateEventCreateSchedule(

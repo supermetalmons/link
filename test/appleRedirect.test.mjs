@@ -1,25 +1,21 @@
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
+import { preserveGlobals } from "./support/browserGlobals.mjs";
 
-const source = readFileSync(
-  new URL("../src/connection/appleConnection.ts", import.meta.url),
-  "utf8",
-).replace("import.meta.env.VITE_APPLE_CLIENT_ID", '"link.mons"');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.CommonJS,
-  },
+test.beforeEach((t) => {
+  if (!("mock" in t)) return;
+  preserveGlobals(t, ["window", "document"]);
+  t.mock.method(console, "log", async () => {});
 });
+
+let callbackId = 0;
 
 /**
  * @param {string} state
  * @param {{ pending?: unknown[], hash?: boolean }} [options]
  */
-function callback(state, { pending = [], hash = false } = {}) {
+async function callback(state, { pending = [], hash = false } = {}) {
   const data = new Map([
     [applicationStorageKey("appleIntentByStateV1"), JSON.stringify(pending)],
   ]);
@@ -46,39 +42,20 @@ function callback(state, { pending = [], hash = false } = {}) {
       },
     },
   };
-  const exports = {};
-  new Function(
-    "exports",
-    "require",
-    "window",
-    "document",
-    "console",
-    outputText,
-  )(
-    exports,
-    (/** @type {string} */ name) => {
-      assert.equal(name, "../session/applicationDataStorage.ts");
-      return { applicationStorageKey };
-    },
-    window,
-    { title: "Mons" },
-    { log: () => {} },
+  Object.assign(globalThis, { window, document: { title: "Mons" } });
+  /** @type {typeof import("../src/connection/appleConnection.ts")} */
+  const api = await import(
+    `../src/connection/appleConnection.ts?callback=${++callbackId}`
   );
-  return {
-    api: /** @type {typeof import("../src/connection/appleConnection.ts")} */ (
-      exports
-    ),
-    window,
-    data,
-  };
+  return { api, window, data };
 }
 
 const compactState = (expiresAtMs = Date.now() + 60_000) =>
   `apple.v1.state-token.intent-id.${expiresAtMs.toString(36)}.settings.account`;
 
 for (const hash of [false, true]) {
-  test(`old Apple envelopes cannot restore without a current intent from ${hash ? "hash" : "query"}`, () => {
-    const h = callback(compactState(), { hash });
+  test(`old Apple envelopes cannot restore without a current intent from ${hash ? "hash" : "query"}`, async () => {
+    const h = await callback(compactState(), { hash });
     assert.throws(() => h.api.consumeAppleRedirectResult(), /session expired/);
     assert.equal(h.api.consumeAppleRedirectResult(), null);
     assert.equal(
@@ -88,8 +65,8 @@ for (const hash of [false, true]) {
   });
 }
 
-test("Apple callbacks retain pending intent recovery and consume its stored record", () => {
-  const h = callback("pending-state", {
+test("Apple callbacks retain pending intent recovery and consume its stored record", async () => {
+  const h = await callback("pending-state", {
     pending: [
       {
         state: "pending-state",
@@ -111,7 +88,7 @@ test("Apple callbacks retain pending intent recovery and consume its stored reco
   );
 });
 
-test("expired, malformed and retired JSON Apple envelopes cannot restore without a pending intent", () => {
+test("expired, malformed and retired JSON Apple envelopes cannot restore without a pending intent", async () => {
   const retiredEnvelope = Buffer.from(
     JSON.stringify({
       state: "old-state",
@@ -126,7 +103,7 @@ test("expired, malformed and retired JSON Apple envelopes cannot restore without
     "apple.v1.incomplete",
     `apple.v1.${retiredEnvelope}`,
   ]) {
-    const h = callback(state);
+    const h = await callback(state);
     assert.throws(() => h.api.consumeAppleRedirectResult(), /session expired/);
     assert.equal(h.window.location.search, "?event=summer");
   }

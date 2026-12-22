@@ -232,3 +232,81 @@ test("board sparkles preserve motion and fade without per-frame writes or hidden
     });
   });
 });
+
+test("board disposal detaches tutorial text and cancels wager timers before remount", async () => {
+  const server = await createBrowserViteServer();
+  await withBrowser(server, async ({ browser, origin }) => {
+    const page = await browser.newPage();
+    await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+    await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
+    await page.route(`${origin}/tutorial`, (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: '<svg id="monsboard"><g id="boardBackgroundLayer"/><g id="controlsLayer"/><g id="itemsLayer"/></svg>',
+      }),
+    );
+    await page.goto(`${origin}/tutorial`);
+    const tutorial = await page.evaluateHandle(async () => {
+      const board = await import("/src/game/board.ts");
+      const { bindGameInputRuntime } =
+        await import("/src/game/gameInputPort.ts");
+      const { getLifecycleCounters } =
+        await import("/src/lifecycle/lifecycleDiagnostics.ts");
+      bindGameInputRuntime({
+        isOnlineGame: false,
+        isWatchOnly: false,
+        isGameWithBot: false,
+        isWaitingForRematchResponse: false,
+        didClickSquare() {},
+        didClickOutsideBoard() {},
+        didSelectInputModifier() {},
+        canChangeEmoji: () => false,
+        sendPlayerEmojiUpdate() {},
+        getDisplayedMatchPresentation: () => null,
+        showItemsAfterChangingAssetsStyle() {},
+        cleanupCurrentInputs() {},
+        didClickInviteBotIntoLocalGameButton() {},
+        restoreBoardVariantAfterWaitingAnimation() {},
+        showNextWaitingAnimationBoardVariant() {},
+      });
+      board.setupBoard();
+      board.showInstructionsText("Z🪨");
+      const text = document.querySelector("#controlsLayer g foreignObject div");
+      if (!text) throw new Error("missing tutorial text");
+      board.setWagerRenderHandler(() => {});
+      const pile = { material: /** @type {const} */ ("dust"), count: 1 };
+      board.setWagerPiles({ player: pile, opponent: pile });
+      board.markWagerInitialStateReceived();
+      board.setWagerPiles({});
+      return {
+        text: () => text.textContent,
+        counters: getLifecycleCounters,
+        dispose: board.disposeBoardRuntime,
+        fastForward: board.fastForwardInstructionsIfNeeded,
+        remount() {
+          board.setupBoard();
+          board.showInstructionsText("B");
+        },
+      };
+    });
+    assert.equal(
+      await tutorial.evaluate((ui) => ui.counters().boardTimeouts),
+      3,
+    );
+    await page.clock.runFor(23);
+    assert.equal(await tutorial.evaluate((ui) => ui.text()), "Z");
+    await tutorial.evaluate((ui) => ui.dispose());
+    const counters = await tutorial.evaluate((ui) => ui.counters());
+    assert.equal(counters.boardTimeouts, 0);
+    assert.equal(counters.boardRaf, 0);
+    assert.equal(await tutorial.evaluate((ui) => ui.fastForward()), false);
+    await tutorial.evaluate((ui) => ui.remount());
+    await page.clock.runFor(300);
+    assert.equal(await tutorial.evaluate((ui) => ui.text()), "Z");
+    assert.equal(
+      await page.locator("#controlsLayer g foreignObject div").textContent(),
+      "B",
+    );
+    await tutorial.evaluate((ui) => ui.dispose());
+  });
+});

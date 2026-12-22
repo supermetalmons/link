@@ -50,7 +50,9 @@ const isEIP1193Provider = (value: unknown): value is EIP1193Provider => {
   );
 };
 
-const readAnnouncedWallet = (event: Event): EIP6963ProviderDetail | null => {
+export const readAnnouncedWallet = (
+  event: Event,
+): EIP6963ProviderDetail | null => {
   const detail = (event as CustomEvent<unknown>).detail;
   if (!detail || typeof detail !== "object") {
     return null;

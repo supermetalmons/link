@@ -11,6 +11,8 @@ registerTypeScriptTestHooks();
 
 const { createInitialGameBootstrap, getInitialGameBootstrapSelection } =
   await import("../src/services/initialGameBootstrap.ts");
+const { GameBootstrapApiError } =
+  await import("../src/services/gameBootstrapApi.ts");
 const { SessionAuth } = await import("../src/session/sessionAuth.ts");
 const { readPendingRematchEnd, rematchEndDeliveryStorageKey } =
   await import("../src/connection/rematchEndDelivery.ts");
@@ -739,6 +741,55 @@ test("explicit combined game failures remain adoptable before and after session 
   }
 });
 
+test("a fallback GET rate limit is adopted exactly once before or after the response", async () => {
+  for (const completedFirst of [false, true]) {
+    const h = fixture();
+    h.start();
+    await flush();
+    const failure = new GameBootstrapApiError("http-429", 429, 60_000);
+    if (completedFirst) {
+      h.response.reject(failure);
+      await flush();
+    }
+    const taken = h.bootstrap.take("match-a", h.user);
+    assert.ok(taken);
+    const rejected = assert.rejects(
+      taken.promise,
+      (error) => error === failure,
+    );
+    if (!completedFirst) h.response.reject(failure);
+    await rejected;
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.bootstrap.take("match-a", h.user), null);
+    assert.equal(h.routeListeners.size, 0);
+    assert.equal(h.authListeners.size, 0);
+  }
+});
+
+test("a fallback rate limit cannot cross navigation, session or selection changes", async () => {
+  for (const change of ["route", "session", "selection"]) {
+    const h = fixture();
+    h.start();
+    await flush();
+    h.response.reject(new GameBootstrapApiError("http-429", 429, 60_000));
+    await flush();
+    if (change === "route") {
+      h.navigate(invite("match-b"));
+      h.navigate(invite());
+    } else if (change === "session") {
+      h.changeUser({ ...h.user, generation: "replacement" });
+    } else h.setSelection("approved");
+    const selection = change === "selection" ? "approved" : "current";
+    assert.equal(
+      h.bootstrap.take("match-a", required(h.auth.currentUser), selection),
+      null,
+    );
+    assert.equal(required(h.preparations[0]).options.signal.aborted, true);
+    assert.equal(h.routeListeners.size, 0);
+    assert.equal(h.authListeners.size, 0);
+  }
+});
+
 test("navigation discards a combined failure before it can be adopted", async () => {
   const h = fixture({ combined: true });
   h.start();
@@ -824,14 +875,20 @@ test("caller abort owns an adopted request, and early failures release listeners
     automatchBootstrap({ inviteId: "match-a", hostId: h.user.uid }),
   );
   await assert.rejects(required(taken).promise, /canceled/);
-  const failure = fixture();
-  failure.start();
-  await flush();
-  failure.response.reject(new Error("unavailable"));
-  await flush();
-  assert.equal(failure.routeListeners.size, 0);
-  assert.equal(failure.authListeners.size, 0);
-  assert.equal(failure.bootstrap.take("match-a", failure.user), null);
+  for (const error of [
+    new Error("unavailable"),
+    new GameBootstrapApiError("http-503", 503),
+    new GameBootstrapApiError("timeout"),
+  ]) {
+    const failure = fixture();
+    failure.start();
+    await flush();
+    failure.response.reject(error);
+    await flush();
+    assert.equal(failure.routeListeners.size, 0);
+    assert.equal(failure.authListeners.size, 0);
+    assert.equal(failure.bootstrap.take("match-a", failure.user), null);
+  }
 });
 
 test("local, bots, snapshot, and event modes warm the shared session without reading a game", async () => {

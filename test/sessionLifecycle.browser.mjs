@@ -57,12 +57,17 @@ async function fixture(run) {
         if (!client || typeof client !== "object")
           throw new Error("fixture-wager-client-missing");
         /** @type {unknown} */
-        const metadata = Reflect.get(connection, "inviteMetadataSubscription");
+        const live = Reflect.get(connection, "live");
+        if (
+          !live ||
+          typeof live !== "object" ||
+          !("metadata" in live) ||
+          !("matches" in live)
+        )
+          throw new Error("fixture-live-session-missing");
         /** @type {unknown} */
         const wagers = Reflect.get(client, "inviteWagersSubscription");
-        /** @type {unknown} */
-        const match = Reflect.get(connection, "matchSyncSubscription");
-        return { metadata, wagers, match };
+        return { metadata: live.metadata, wagers, match: live.matches };
       };
       globalThis.failSessionStorage = (once = false) => {
         const open = indexedDB.open;

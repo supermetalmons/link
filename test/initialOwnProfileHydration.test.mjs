@@ -1,30 +1,13 @@
+import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
 import { canonicalAppearance } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
-import { isPlayerProfile } from "@mons/shared/profiles";
 
-const source = ts.createSourceFile(
-  "connection.ts",
-  readFileSync(
-    new URL("../src/connection/connection.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const connectionClass = source.statements
-  .filter(ts.isClassDeclaration)
-  .find((node) => node.name?.text === "Connection");
-const method = required(connectionClass).members.find(
-  (node) => node.name?.getText(source) === "hydrateSameProfilePlayer",
-);
-const { outputText } = ts.transpileModule(
-  `class Connection { ${required(method).getText(source)} }`,
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
 /** @type {import("@mons/shared/profiles").CompletePlayerProfile} */
 const profile = {
   ...canonicalAppearance(),
@@ -48,12 +31,12 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
  * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
  * @typedef {typeof import("../src/connection/connection.ts").connection} ConnectionContract
  * @typedef {{hydrateSameProfilePlayer: ConnectionContract["hydrateSameProfilePlayer"];
- * auth: {currentUser: SessionUser | null}; sessionEpoch: number; sameProfilePlayerUid: string | null;
+ * sessionEpoch: number; sameProfilePlayerUid: string | null;
  * sameProfileHydrationRequest: ConnectionContract["sameProfileHydrationRequest"]; activeContext: {inviteId: string};
  * isSessionEpochActive: ConnectionContract["isSessionEpochActive"]; getLocalProfileId: ConnectionContract["getLocalProfileId"];
  * getPlayerProfileWithRetry: ConnectionContract["getPlayerProfileWithRetry"]}} HydrationConnection
  */
-/** @param {{pending?: Promise<InitialRead> | null; stashed?: unknown; consumed?: boolean; freshProfile?: import("@mons/shared/profiles").PlayerProfile | null}} [options] */
+/** @param {{pending?: Promise<InitialRead> | null; stashed?: import("@mons/shared/profiles").PlayerProfile; consumed?: boolean; freshProfile?: import("@mons/shared/profiles").PlayerProfile | null}} [options] */
 function harness({
   pending = null,
   stashed,
@@ -65,16 +48,13 @@ function harness({
   /** @type {Array<{value: import("@mons/shared/profiles").PlayerProfile; uid: string}>} */
   const applied = [];
   const state = { consumed, profileId: "profile" };
-  /** @type {Record<string, unknown>} */
-  const profiles = { login: stashed };
-  /** @type {SessionUser} */
-  const user = {
-    uid: "login",
-    sessionId: "session",
-    generation: "generation",
-    getIdToken: async () => "token",
-  };
+  /** @type {Record<string, import("@mons/shared/profiles").PlayerProfile>} */
+  const profiles = stashed ? { login: stashed } : {};
+  const user = createTestSessionUser("login");
+  const sessionAuth = createTestSessionAuth(user);
+  /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
   const dependencies = {
+    sessionAuth,
     setupPlayerId: () => {},
     peekInitialIdentity: (/** @type {SessionUser} */ owner) => {
       assert.equal(owner, user);
@@ -82,25 +62,17 @@ function harness({
     },
     wasInitialIdentityConsumed: () => state.consumed,
     profilesForUids: profiles,
-    isPlayerProfile,
     didGetPlayerProfile: (
       /** @type {import("@mons/shared/profiles").PlayerProfile} */ value,
       /** @type {string} */ uid,
     ) => applied.push({ value, uid }),
   };
-  const load =
-    /** @type {(...values: unknown[]) => new () => HydrationConnection} */ (
-      new Function(
-        ...Object.keys(dependencies),
-        `${outputText}\nreturn Connection;`,
-      )
-    );
-  const Constructor = load(...Object.values(dependencies));
-  const instance = new Constructor();
+  const instance = /** @type {HydrationConnection} */ (
+    /** @type {unknown} */ (createTestConnection(dependencies))
+  );
   Object.assign(
     instance,
     /** @satisfies {Partial<HydrationConnection>} */ ({
-      auth: { currentUser: user },
       sessionEpoch: 1,
       sameProfilePlayerUid: "login",
       sameProfileHydrationRequest: null,
@@ -113,7 +85,7 @@ function harness({
       },
     }),
   );
-  return { instance, user, reads, applied, state, profiles };
+  return { instance, sessionAuth, user, reads, applied, state, profiles };
 }
 
 test("first initial own invite hydration joins identity; subsequent hydration reads fresh data", async () => {
@@ -162,7 +134,15 @@ test("later first hydration reads fresh inventory instead of the consumed startu
 test("alias actors, invalidated identities and foreign stashes keep normal profile reads", async () => {
   for (const options of [
     { stashed: { ...profile, id: "other-profile" } },
-    { stashed: { id: "profile", username: "Partial" } },
+    {
+      stashed: {
+        ...canonicalAppearance(),
+        id: "profile",
+        username: "Partial",
+        eth: null,
+        sol: null,
+      },
+    },
     { stashed: profile, consumed: false },
   ]) {
     const h = harness(options);
@@ -182,7 +162,7 @@ test("a delayed startup hydration cannot apply after same-UID session replacemen
   const { promise, resolve } = Promise.withResolvers();
   const h = harness({ pending: promise });
   h.instance.hydrateSameProfilePlayer("login", true);
-  h.instance.auth.currentUser = { ...h.user, generation: "replacement" };
+  h.sessionAuth.emit({ ...h.user, generation: "replacement" });
   required(resolve)({ user: h.user, read: () => ({ ok: true, profile }) });
   await flush();
   assert.deepEqual(h.applied, []);
@@ -219,7 +199,7 @@ test("a mutation after reading the pending identity preserves newer name and min
   });
   await flush();
   assert.throws(() => result.read(), /authentication-changed/);
-  assert.equal(h.instance.auth.currentUser, h.user);
+  assert.equal(h.sessionAuth.currentUser, h.user);
   assert.equal(h.instance.sessionEpoch, 1);
   assert.deepEqual(h.applied, [{ value: newerProfile, uid: "login" }]);
   assert.deepEqual(h.reads, []);
@@ -240,7 +220,7 @@ for (const change of [
     });
     h.instance.hydrateSameProfilePlayer("login", true);
     await flush();
-    assert.equal(h.instance.auth.currentUser, h.user);
+    assert.equal(h.sessionAuth.currentUser, h.user);
     assert.equal(h.instance.sessionEpoch, 1);
     assert.deepEqual(h.applied, [{ value: newerProfile, uid: "login" }]);
     assert.deepEqual(h.reads, []);

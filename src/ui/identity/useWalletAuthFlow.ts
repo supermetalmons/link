@@ -29,7 +29,7 @@ export const useWalletAuthFlow = ({
             if (method === "sol") {
               const { connectToSolana } =
                 await import("../../connection/solanaConnection");
-              return { method, ...(await connectToSolana()) };
+              return { method, ...(await connectToSolana(connection)) };
             }
             const choice = await requestWalletSelection();
             if (choice.status === "cancelled") return null;

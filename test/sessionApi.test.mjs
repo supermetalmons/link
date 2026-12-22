@@ -5,7 +5,7 @@ import test from "node:test";
 
 registerTypeScriptTestHooks();
 
-const { sessionApi, SessionApiError } =
+const { sessionApi, SessionApiError, SessionNetworkError } =
   await import("../src/services/sessionApi.ts");
 const {
   SESSION_BOOTSTRAP_MAX_RESPONSE_BYTES,
@@ -363,7 +363,7 @@ test("combined response size is bounded and its single deadline spans network an
     Promise.withResolvers();
   globalThis.fetch = () => networkResponse;
   const pending = sessionApi.refresh(session, target);
-  const rejected = assert.rejects(pending, { code: "unavailable" });
+  const rejected = assert.rejects(pending, SessionNetworkError);
   t.mock.timers.tick(20_000);
   required(resolveNetwork)(
     new Response(
@@ -412,6 +412,73 @@ test("revocation is distinguished from unavailable service and errors never echo
       error instanceof SessionApiError &&
       error.code === "unavailable" &&
       !error.message.includes(session.refreshSecret),
+  );
+});
+
+test("session refresh preserves Retry-After without exposing the response body", async () => {
+  globalThis.fetch = async () =>
+    new Response(session.refreshSecret, {
+      status: 429,
+      headers: { "Retry-After": "60" },
+    });
+  await assert.rejects(sessionApi.refresh(session), (error) => {
+    assert.ok(error instanceof SessionApiError);
+    assert.equal(error.status, 429);
+    assert.equal(error.retryAfterMs, 60_000);
+    assert.ok(!error.message.includes(session.refreshSecret));
+    return true;
+  });
+});
+
+test("a session body deadline rejects unfinished transfers even with valid JSON", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const body of ['{"ok":', JSON.stringify(response())]) {
+    let canceled = false;
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode(body));
+          },
+          cancel() {
+            canceled = true;
+          },
+        }),
+      );
+    const rejected = assert.rejects(
+      sessionApi.refresh(session),
+      SessionNetworkError,
+    );
+    await new Promise(setImmediate);
+    t.mock.timers.tick(15_000);
+    await rejected;
+    assert.equal(canceled, true);
+  }
+});
+
+test("session refresh distinguishes interrupted transfers from invalid data", async () => {
+  const interrupted = new TypeError(session.refreshSecret);
+  globalThis.fetch = async () => {
+    throw interrupted;
+  };
+  await assert.rejects(sessionApi.refresh(session), (error) => {
+    assert.ok(error instanceof SessionNetworkError);
+    assert.equal(error.code, "unavailable");
+    assert.ok(!error.message.includes(session.refreshSecret));
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+  globalThis.fetch = async () =>
+    new Response(
+      new ReadableStream({ start: (stream) => stream.error(interrupted) }),
+    );
+  await assert.rejects(sessionApi.refresh(session), SessionNetworkError);
+  globalThis.fetch = async () => new Response(new Uint8Array([0xff]));
+  await assert.rejects(
+    sessionApi.refresh(session),
+    (error) =>
+      error instanceof SessionApiError &&
+      !(error instanceof SessionNetworkError),
   );
 });
 

@@ -905,6 +905,67 @@ mounted(
 );
 
 mounted(
+  "replacing the account or modal cancels canonical retries and discards late replies",
+  async (page) => {
+    for (const change of ["profile", "login", "event", "reopen"]) {
+      await call(page, "mount", {
+        profileId: "spectator",
+        loginUid: "spectator-login",
+        deferredCanonicalIds: true,
+      });
+      await call(page, "receive", "event-a", { participants: {} });
+      await call(page, "receive", "event-a");
+      await call(page, "complete", "canonical", 0, "reject");
+      const hasRetry = async () =>
+        (await snapshot(page)).timers.some((timer) => timer.delay === 2000);
+      assert.equal(await hasRetry(), true, change);
+      if (change === "event") await openEvent(page, "event-b");
+      else if (change === "reopen") await call(page, "reopen");
+      else {
+        await call(
+          page,
+          "auth",
+          change === "profile" ? "other-profile" : "spectator",
+          change === "login" ? "other-login" : "spectator-login",
+        );
+        await call(page, "receive", "event-a");
+      }
+      assert.equal(await hasRetry(), false, change);
+      const expected = [[["p1"]], [["p2"]], [["p1", "p2"]]];
+      assert.deepEqual(await calls(page, "canonical"), expected, change);
+      await call(page, "complete", "canonical", 1, "resolve", ["spectator"]);
+      const pending = await snapshot(page);
+      assert.deepEqual(pending.profileIds, {}, change);
+      assert.equal(pending.resolvingProfiles, true, change);
+      await call(page, "complete", "canonical", 2, "resolve", ["p1", "p2"]);
+      await call(page, "advance", 2000);
+      assert.deepEqual(await calls(page, "canonical"), expected, change);
+      const current = await snapshot(page);
+      assert.equal(current.resolvingProfiles, false, change);
+      assert.deepEqual(current.profileIds, { p1: "p1", p2: "p2" }, change);
+    }
+  },
+);
+
+mounted(
+  "closing or unmounting the modal cancels pending canonical retries",
+  async (page) => {
+    for (const action of /** @type {const} */ (["close", "unmount"])) {
+      await call(page, "mount", { deferredCanonicalIds: true });
+      await call(page, "receive", "event-a");
+      await call(page, "complete", "canonical", 0, "reject");
+      assert.ok(
+        (await snapshot(page)).timers.some((timer) => timer.delay === 2000),
+      );
+      await call(page, action);
+      assert.deepEqual((await snapshot(page)).timers, [], action);
+      await call(page, "advance", 2000);
+      assert.deepEqual(await calls(page, "canonical"), [[["p1"]]], action);
+    }
+  },
+);
+
+mounted(
   "successful joins wait for fresh canonical membership and allow a resolved nonmember to retry",
   async (page) => {
     for (const canonicalId of /** @type {const} */ ([

@@ -2,76 +2,23 @@ import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { Game } from "mons-rules";
-import ts from "typescript";
+import { Game, Color } from "mons-rules";
 
 registerTypeScriptTestHooks();
 
-const { createRemoteMoveSyncController } =
-  await import("../src/game/remoteMoveSyncController.ts");
 const { getTrustedGameFromMatchPair } =
   await import("../src/game/historicalMatchModels.ts");
 
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const functionNames = [
-  "clearBoardViewInputs",
-  "didReceiveMatchUpdates",
-  "didReceiveMatchUpdate",
-  "canEndOnlineMatch",
-  "syncOnlineRematchControls",
-  "installInitialGameHydration",
-  "installTrustedGameForMatch",
-  "bindVerifiedGameToMatch",
-  "showVerifiedMoveHistory",
-  "movesCountOfMatch",
-];
-const functions = functionNames.map((name) => {
-  const declaration = source.statements.find(
-    (statement) =>
-      ts.isFunctionDeclaration(statement) && statement.name?.text === name,
-  );
-  assert.ok(declaration, name);
-  return declaration.getText(source).replace(/^export /, "");
-});
-const variableNames = ["remoteMoveSync", "installCurrentGameModel"];
-const variables = variableNames.map((name) => {
-  const statement = source.statements.find(
-    (statement) =>
-      ts.isVariableStatement(statement) &&
-      statement.declarationList.declarations.some(
-        (declaration) => declaration.name.getText(source) === name,
-      ),
-  );
-  assert.ok(statement, name);
-  return statement.getText(source);
-});
-const { outputText } = ts.transpileModule(
-  `
-  let game = initialGame;
-  let isWaitingForRematchResponse = false;
-  function handleResignStatus(_onConnect, color, shouldRenderLiveBoard) {
-    session.isGameOver = true;
-    onSurrender(color, game.toFen(), shouldRenderLiveBoard);
-  }
-  function didConnectTo(_match, _uid, id, hydration) {
-    installInitialGameHydration(id, hydration);
-  }
-  ${variables.join("\n")}
-  ${functions.join("\n")}
-`,
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
+const { createGameModelController } =
+  await import("../src/game/gameplaySession.ts");
+const { createBoardInput } = await import("../src/game/boardOrientation.ts");
+const { createOnlineRematchControls } =
+  await import("../src/game/onlineRematchControls.ts");
+const { createMatchHydration } = await import("../src/game/matchHydration.ts");
+const { createMatchReplay, createMatchUpdates } =
+  await import("../src/game/matchUpdates.ts");
 
 /**
  * @typedef {import("@mons/shared/game-sessions").GameSessionMatch} Match
@@ -97,7 +44,7 @@ function harness({
   const rendered = [];
   /** @type {Array<{color: Match["color"]; fen: string}>} */
   const surrendered = [];
-  /** @type {Array<{match: Match; id: string}>} */
+  /** @type {Array<{match: Pick<Match, "timer"|"color">; id: string}>} */
   const timers = [];
   /** @type {Array<{canPlay: boolean; fen: string}>} */
   const contentReady = [];
@@ -114,13 +61,20 @@ function harness({
   session.didConnect = connected;
   session.boardViewMode = historical ? "historicalView" : "activeLive";
   const dependencies = {
-    batchGameControlsUpdates: (/** @type {() => void} */ callback) =>
-      callback(),
-    initialGame: spy(new Game()),
+    /** @template T @param {() => T} work */
+    batchGameControlsUpdates: (work) => work(),
+    game: spy(new Game()),
+    currentGameVariant: new Game().variant,
+    playerSideColor: Color.White,
     session,
-    createRemoteMoveSyncController,
+    isWaitingForRematchResponse: false,
+    publishGameControlsContext: noop,
+    restoreLiveBoardView: noop,
+    prepareLiveBoardView: noop,
+    playConnectionSound: noop,
     connection: {
       getActiveMatchId: () => activeMatchId,
+      sendEndMatchIndicator: () => false,
       getRematchSeriesDescriptor: () => ({
         matches: [{ isActiveMatch: true, isPendingResponse: false }],
       }),
@@ -133,26 +87,16 @@ function harness({
     },
     isWatchOnly,
     isMoveHistoryPopupOpen: () => false,
-    getHistoricalWinnerByTimerColor: noop,
-    getHistoricalResignedColor: noop,
+    getHistoricalWinnerByTimerColor: () => undefined,
+    getHistoricalResignedColor: () => undefined,
     Board: {
+      setBoardMetadataDisplaySwapped: noop,
       removeHighlights: noop,
       hideItemSelectionOrConfirmationOverlay: noop,
       setupPlayerId: noop,
       updateEmojiAndAuraIfNeeded: noop,
       stopMonsBoardAsDisplayAnimations: noop,
     },
-    applyOutput: (
-      /** @type {readonly string[]} */ _inputs,
-      /** @type {string} */ _fen,
-      /** @type {CompleteOutput} */ output,
-      /** @type {boolean} */ remote,
-    ) => {
-      assert.equal(remote, true);
-      rendered.push(output.inputFen);
-      onOutput?.(output, control);
-    },
-    AssistedInputKind: { None: 0 },
     ensureBoardViewInvariants: noop,
     isObservedMatchOpponentSide: () => true,
     applyWagerState: noop,
@@ -162,23 +106,35 @@ function harness({
       setStash: noop,
       update: (
         /** @type {boolean} */ _onConnect,
-        /** @type {Match} */ match,
+        /** @type {Pick<Match, "timer"|"color">} */ match,
         /** @type {string} */ id,
       ) => timers.push({ match, id }),
     },
-    setCurrentVariant: noop,
-    onSurrender: (
-      /** @type {Match["color"]} */ color,
-      /** @type {string} */ fen,
-      /** @type {boolean} */ shouldRenderLiveBoard,
+    handleResignStatus: (
+      /** @type {boolean} */ onConnect,
+      /** @type {Match["color"] | "self"} */ color,
+      shouldRenderLiveBoard = true,
     ) => {
+      assert.equal(onConnect, false);
       assert.equal(shouldRenderLiveBoard, !historical);
-      surrendered.push({ color, fen });
+      session.isGameOver = true;
+      surrendered.push({
+        color: color === "self" ? dependencies.playerSideColor : color,
+        fen: dependencies.game.toFen(),
+      });
     },
+    /** @returns {import("../src/game/matchHydration.ts").InitialGameHydration} */
     prepareInitialGameHydration: (/** @type {{ fen: string; }} */ match) =>
       trustedGame
         ? {
             kind: "trusted",
+            pair: {
+              matchId: activeMatchId,
+              hostPlayerId: "white",
+              guestPlayerId: "black",
+              hostMatch: null,
+              guestMatch: null,
+            },
             trustedGame: {
               ...trustedGame,
               gameModel: spy(trustedGame.gameModel),
@@ -199,30 +155,67 @@ function harness({
     setBotGameOptionVisible: noop,
     setNavigationListButtonVisible: noop,
     showPrimaryAction: noop,
-    PrimaryActionType: { None: 0 },
-    applyBoardUiForCurrentView: noop,
     updateUndoButtonBasedOnGameState: noop,
     setAutomoveActionEnabled: noop,
     setEndMatchConfirmed: noop,
-    playSounds: noop,
-    Sound: { DidConnect: "connected" },
   };
-  const api = /** @type {ReplayApi} */ (
-    new Function(
-      ...Object.keys(dependencies),
-      `${outputText}
-    return {
-      receive: (match, id = "match") => didReceiveMatchUpdate(match, match.color, id),
-      receiveBatch: (matches, id = "match", isActive = () => true, ownAdvance) => didReceiveMatchUpdates(new Map(matches.map(match => [match.color, match])), id, isActive, ownAdvance && {match: ownAdvance, movesAdvanced: true}),
-      recordProcessedMove: remoteMoveSync.recordProcessedMove,
-      game: () => game,
-      counts: () => ({ white: remoteMoveSync.getProcessedCount("white"), black: remoteMoveSync.getProcessedCount("black") }),
-      initialized: () => remoteMoveSync.hasInitializedBothSides(),
-      install: (nextGame) => { installCurrentGameModel(nextGame); remoteMoveSync.setProcessedCounts(0, 0); session.isGameOver = false; },
-    };
-  `,
-    )(...Object.values(dependencies))
+  const remoteMoveSync = createMatchReplay({
+    getGame: () => dependencies.game,
+    connection: dependencies.connection,
+    getSessionGuard: dependencies.getSessionGuard,
+    session,
+    applyOutput: (takebacks, fen, output, remote, bot) => {
+      assert.deepEqual(takebacks, []);
+      assert.equal(fen, "");
+      assert.equal(remote, true);
+      assert.equal(bot, false);
+      assert.equal(output.kind, "complete");
+      rendered.push(output.inputFen);
+      onOutput?.(output, control);
+    },
+  });
+  const context = Object.assign(
+    dependencies,
+    { remoteMoveSync },
+    createBoardInput(dependencies),
+    createOnlineRematchControls(dependencies),
   );
+  const model = Object.assign(context, createGameModelController(context));
+  const hydration = createMatchHydration(model);
+  const updates = createMatchUpdates(
+    Object.assign(model, {
+      didConnectTo: (
+        /** @type {Match} */ _match,
+        /** @type {string} */ _uid,
+        /** @type {string} */ id,
+        /** @type {import("../src/game/matchHydration.ts").InitialGameHydration} */ data,
+      ) => hydration.installInitialGameHydration(id, data),
+    }),
+  );
+  /** @type {ReplayApi} */
+  const api = {
+    receive: (match, id = "match") =>
+      updates.didReceiveMatchUpdate(match, match.color, id),
+    receiveBatch: (matches, id = "match", isActive = () => true, ownAdvance) =>
+      updates.didReceiveMatchUpdates(
+        new Map(matches.map((match) => [match.color, match])),
+        id,
+        isActive,
+        ownAdvance && { match: ownAdvance, movesAdvanced: true },
+      ),
+    recordProcessedMove: remoteMoveSync.recordProcessedMove,
+    game: () => model.game,
+    counts: () => ({
+      white: remoteMoveSync.getProcessedCount("white"),
+      black: remoteMoveSync.getProcessedCount("black"),
+    }),
+    initialized: () => remoteMoveSync.hasInitializedBothSides(),
+    install: (nextGame) => {
+      model.installCurrentGameModel(nextGame);
+      remoteMoveSync.setProcessedCounts(0, 0);
+      session.isGameOver = false;
+    },
+  };
   const control = Object.assign(api, {
     played,
     rendered,

@@ -1,30 +1,30 @@
 import { required, canonicalAppearance } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
-import { bindProfileCosmeticStorage } from "./fixtures/profileCosmeticStorageHarness.mjs";
+import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
+import { bindPlayerMetadataRuntime } from "../src/utils/playerMetadataRuntimePort.ts";
+import {
+  profilesForUids,
+  ensForUids,
+} from "../src/utils/playerMetadataCache.ts";
 import { isPlayerProfile } from "@mons/shared/profiles";
 import { decodeEnsProfile } from "../src/utils/ensResolver.ts";
 
-const path = new URL("../src/utils/playerMetadata.ts", import.meta.url);
-const source = ts.createSourceFile(
-  path.pathname,
-  readFileSync(path, "utf8"),
-  ts.ScriptTarget.Latest,
-  true,
+registerTypeScriptTestHooks();
+const { updatePlayerMetadataWithProfile: hydrate, resetPlayerMetadataCaches } =
+  await import("../src/utils/playerMetadata.ts");
+const originalStorage = Object.getOwnPropertyDescriptor(
+  globalThis,
+  "localStorage",
 );
-const declaration = source.statements.find(
-  (statement) =>
-    ts.isFunctionDeclaration(statement) &&
-    statement.name?.text === "updatePlayerMetadataWithProfile",
-);
-assert.ok(declaration && ts.isFunctionDeclaration(declaration));
-assert.ok(declaration);
-const { outputText } = ts.transpileModule(
-  declaration.getText(source).replace(/^export /, ""),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
+test.afterEach(() => {
+  resetPlayerMetadataCaches();
+  if (originalStorage)
+    Object.defineProperty(globalThis, "localStorage", originalStorage);
+  else Reflect.deleteProperty(globalThis, "localStorage");
+});
+
 /**
  * @typedef {import("@mons/shared/profiles").PlayerProfile} Profile
  * @typedef {typeof import("../src/utils/storage.ts").storage} StorageContract
@@ -67,8 +67,9 @@ const storageFields = [
   "ethAddress",
   "solAddress",
 ];
-/** @param {string} key @returns {key is keyof FixtureData} */
-const isStorageField = (key) => storageFields.some((field) => field === key);
+/** @param {string} key */
+const storageField = (key) =>
+  required(storageFields.find((field) => applicationStorageKey(field) === key));
 /** @param {unknown} value @returns {Response} */
 function providerResponse(value) {
   const response = new Response();
@@ -112,7 +113,7 @@ function harness({ watchOnly = false, unreadableCosmetic = null } = {}) {
   let currentSession = true;
   /** @type {FixtureData} */
   const data = { ...storedCosmetics };
-  /** @type {{ displays: Parameters<RuntimePort["updatePlayerEmojiAndAura"]>[], writes: [keyof FixtureData, FixtureData[keyof FixtureData] | null][], completions: number, lookups: number, mining: Profile[], tutorials: Parameters<RuntimePort["syncPlayerTutorialProgress"]>[] }} */
+  /** @type {{ displays: Parameters<RuntimePort["updatePlayerEmojiAndAura"]>[], writes: string[], completions: number, lookups: number, mining: Profile[], tutorials: Parameters<RuntimePort["syncPlayerTutorialProgress"]>[] }} */
   const events = {
     displays: [],
     writes: [],
@@ -121,117 +122,50 @@ function harness({ watchOnly = false, unreadableCosmetic = null } = {}) {
     mining: [],
     tutorials: [],
   };
-  /** @type {Record<string, Partial<Profile>>} */
-  const profiles = {};
-  /** @satisfies {Pick<StorageContract, "setCardBackgroundId" | "setCardStickers" | "setCardSubtitleId" | "setProfileCounter" | "setProfileMons" | "setPlayerEmojiId" | "setPlayerEmojiAura" | "setUsername" | "setPlayerRating" | "setPlayerNonce" | "setPlayerTotalManaPoints" | "getEthAddress" | "getSolAddress">} */
-  const storage = {
-    setCardBackgroundId: (value) => {
-      events.writes.push(["cardBackgroundId", value]);
-      if (value === null) delete data.cardBackgroundId;
-      else data.cardBackgroundId = value;
+  resetPlayerMetadataCaches();
+  /** @satisfies {Pick<Storage, "getItem" | "setItem" | "removeItem">} */
+  const memoryStorage = {
+    getItem(key) {
+      const field = storageField(key);
+      if (field === unreadableCosmetic) throw new Error("storage unavailable");
+      return field in data ? JSON.stringify(data[field]) : null;
     },
-    setCardStickers: (value) => {
-      events.writes.push(["cardStickers", value]);
-      if (value === null) delete data.cardStickers;
-      else data.cardStickers = value;
+    setItem(key, value) {
+      events.writes.push(key);
+      Reflect.set(data, storageField(key), JSON.parse(value));
     },
-    setCardSubtitleId: (value) => {
-      events.writes.push(["cardSubtitleId", value]);
-      if (value === null) delete data.cardSubtitleId;
-      else data.cardSubtitleId = value;
+    removeItem(key) {
+      events.writes.push(key);
+      delete data[storageField(key)];
     },
-    setProfileCounter: (value) => {
-      events.writes.push(["profileCounter", value]);
-      if (value === null) delete data.profileCounter;
-      else data.profileCounter = value;
-    },
-    setProfileMons: (value) => {
-      events.writes.push(["profileMons", value]);
-      if (value === null) delete data.profileMons;
-      else data.profileMons = value;
-    },
-    setPlayerEmojiId: (value) => {
-      events.writes.push(["playerEmojiId", value]);
-      if (value === null) delete data.playerEmojiId;
-      else data.playerEmojiId = value;
-    },
-    setPlayerEmojiAura: (value) => {
-      events.writes.push(["playerEmojiAura", value]);
-      if (value === null) delete data.playerEmojiAura;
-      else data.playerEmojiAura = value;
-    },
-    setUsername: (value) => {
-      events.writes.push(["username", value]);
-      if (value === null) delete data.username;
-      else data.username = value;
-    },
-    setPlayerRating: (value) => {
-      events.writes.push(["playerRating", value]);
-      if (value === null) delete data.playerRating;
-      else data.playerRating = value;
-    },
-    setPlayerNonce: (value) => {
-      events.writes.push(["playerNonce", value]);
-      if (value === null) delete data.playerNonce;
-      else data.playerNonce = value;
-    },
-    setPlayerTotalManaPoints: (value) => {
-      events.writes.push(["playerTotalManaPoints", value]);
-      if (value === null) delete data.playerTotalManaPoints;
-      else data.playerTotalManaPoints = value;
-    },
-    getEthAddress: (fallback) => data.ethAddress ?? fallback,
-    getSolAddress: (fallback) => data.solAddress ?? fallback,
   };
-  const dependencies = {
-    decodeEnsProfile,
-    createPlayerMetadataSessionGuard: () => () => currentSession,
-    usernamesForUids: /** @type {Record<string, string>} */ ({}),
-    ethAddressesForUids: /** @type {Record<string, string>} */ ({}),
-    solAddressesForUids: /** @type {Record<string, string>} */ ({}),
-    ensForUids:
-      /** @type {Record<string, NonNullable<ReturnType<typeof decodeEnsProfile>>>} */ ({}),
-    profilesForUids: profiles,
-    getPlayerProfileByLoginId: () => {
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: memoryStorage,
+  });
+  bindPlayerMetadataRuntime({
+    createSessionGuard: () => () => currentSession,
+    getProfileByLoginId: () => {
       events.lookups++;
       return profileRead;
     },
-    /** @type {RuntimePort["syncPlayerMiningState"]} */
-    syncPlayerMiningState: (profile) => {
+    syncOwnProfileMiningState: (profile) => {
       events.mining.push(profile);
     },
-    /** @type {RuntimePort["syncPlayerTutorialProgress"]} */
-    syncPlayerTutorialProgress: (...args) => {
+    syncTutorialProgress: (...args) => {
       events.tutorials.push(args);
     },
-    isPlayerMetadataWatchOnly: () => watchOnly,
-    updatePlayerProfileDisplayName: () => {},
-    /** @type {RuntimePort["updatePlayerEmojiAndAura"]} */
-    updatePlayerEmojiAndAura: (...args) => {
+    isWatchOnly: () => watchOnly,
+    updateProfileDisplayName: () => {},
+    updateEmojiAndAuraIfNeeded: (...args) => {
       events.displays.push(args);
     },
-    storage,
-    createProfileCosmeticWrites: bindProfileCosmeticStorage(storage, {
-      getItem: (key) => {
-        if (key === unreadableCosmetic) throw new Error("storage unavailable");
-        return isStorageField(key) && key in data
-          ? JSON.stringify(data[key])
-          : null;
-      },
-    }),
-  };
-  const hydrate =
-    /** @type {typeof import("../src/utils/playerMetadata.ts").updatePlayerMetadataWithProfile} */ (
-      new Function(
-        ...Object.keys(dependencies),
-        `${outputText}\nreturn updatePlayerMetadataWithProfile;`,
-      )(...Object.values(dependencies))
-    );
+  });
   return {
     data,
     events,
-    profiles,
-    ens: dependencies.ensForUids,
+    profiles: profilesForUids,
+    ens: ensForUids,
     /** @param {Partial<Profile>} [profile] */
     hydrate: (profile = { username: "Player" }, own = true) => {
       const completed = () => {

@@ -89,6 +89,25 @@ const bootstrap = {
   hasPendingProposal: false,
 };
 const benchmark = process.env.MONS_LOADING_BENCHMARK === "1";
+const rateLimitedBootstrap = (/** @type {number} */ seconds) => ({
+  status: 429,
+  headers: {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "Retry-After",
+    "Retry-After": String(seconds),
+  },
+  json: { ok: false, error: "resource-exhausted" },
+});
+/** @param {import("playwright").Page} page */
+async function waitForSilentRetry(page) {
+  await page.waitForResponse(
+    (res) =>
+      res.status() === 429 &&
+      new URL(res.url()).pathname.endsWith("/bootstrap"),
+  );
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await page.getByText(/Couldn't load this game/).count(), 0);
+}
 /** @returns {PromiseWithResolvers<void>} */
 const deferred = () => Promise.withResolvers();
 
@@ -150,7 +169,7 @@ async function createLoadingServer() {
  * @typedef {import("@mons/shared/invite-wagers").InviteWagersSnapshot} WagersSnapshot
  * @typedef {{path: string, query: string, method: string, at: number}} LoadingRequest
  * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<void[]>, liveRequested: Promise<void>, approvedSocketReady: Promise<void>, legacyClosed: Promise<void[]>, publishMetadata(update: Partial<Metadata>): void, approvePendingRematch(): void, reconnectHost(hostMatch?: ReturnType<typeof record>): Promise<void>, publishNextRematch(pair?: {hostMatch?: ReturnType<typeof record>, guestMatch?: MatchSnapshot["guestMatch"]}): Promise<void>, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
- * @typedef {{beforeNavigate?: (page: import("playwright").Page) => Promise<void>, inviteId?: string, startFromHome?: boolean, inlineAutomatchBootstrap?: boolean, holdMatchSnapshots?: boolean, apiDelayMs?: number, holdAssets?: boolean, holdBootstrap?: boolean, holdExtras?: boolean, spectator?: boolean, paired?: boolean, pendingRematch?: boolean, healthyCoreSockets?: boolean, stallLive?: boolean, sessionMode?: "fresh" | "restored", sessionBootstrapResult?: unknown, holdSessionBootstrap?: boolean, initialSessionUid?: string, initialSessionStatus?: number, initialSessionGame?: unknown, initialMetadata?: Partial<Metadata>, initialMatch?: Partial<MatchSnapshot>, approvedMatch?: MatchSnapshot, conflictingHostMatch?: ReturnType<typeof record>, historicalPairs?: import("@mons/shared/game-sessions").HistoricalMatchPair[], initialWagers?: WagersSnapshot["wagers"] | null}} LoadingOptions
+ * @typedef {{beforeNavigate?: (page: import("playwright").Page) => Promise<void>, inviteId?: string, startFromHome?: boolean, inlineAutomatchBootstrap?: boolean, holdMatchSnapshots?: boolean, apiDelayMs?: number, holdAssets?: boolean, holdBootstrap?: boolean, holdExtras?: boolean, spectator?: boolean, paired?: boolean, pendingRematch?: boolean, healthyCoreSockets?: boolean, stallLive?: boolean, sessionMode?: "fresh" | "restored", sessionBootstrapResult?: unknown, holdSessionBootstrap?: boolean, initialSessionUid?: string, initialSessionStatus?: number, initialSessionGame?: unknown, initialMetadata?: Partial<Metadata>, initialMatch?: Partial<MatchSnapshot>, approvedMatch?: MatchSnapshot, conflictingHostMatch?: ReturnType<typeof record>, onMove?: (command: import("@mons/shared/game-sessions").MoveCommand) => void | import("@mons/shared/game-sessions").SocketMoveReply["result"], historicalPairs?: import("@mons/shared/game-sessions").HistoricalMatchPair[], initialWagers?: WagersSnapshot["wagers"] | null}} LoadingOptions
  */
 /** @param {(context: LoadingFixtureContext) => Promise<void>} run @param {LoadingOptions} [options] */
 async function fixture(
@@ -180,6 +199,7 @@ async function fixture(
     initialMatch,
     approvedMatch,
     conflictingHostMatch,
+    onMove,
     historicalPairs = [],
     initialWagers = null,
   } = {},
@@ -331,23 +351,24 @@ async function fixture(
         }
         socket.onMessage((message) => {
           if (message === "ping") return socket.send("pong");
-          if (!live || !conflictingHostMatch) return;
+          if (!live || (!conflictingHostMatch && !onMove)) return;
           const frame = jsonRecord(JSON.parse(message.toString()));
           if (!isSocketMoveCommand(frame)) return;
-          currentMatch.hostMatch = conflictingHostMatch;
-          currentMatch.revision++;
-          conflictingHostMatch = undefined;
-          socket.send(
-            JSON.stringify({
-              type: "move-result",
-              id: frame.id,
-              result: {
-                ok: false,
-                error: "aborted",
-                message: "move-chain-conflict",
-              },
-            }),
-          );
+          let result = onMove?.(frame.command);
+          if (conflictingHostMatch) {
+            currentMatch.hostMatch = conflictingHostMatch;
+            currentMatch.revision++;
+            conflictingHostMatch = undefined;
+            result = {
+              ok: false,
+              error: "aborted",
+              message: "move-chain-conflict",
+            };
+          }
+          if (result)
+            socket.send(
+              JSON.stringify({ type: "move-result", id: frame.id, result }),
+            );
         });
       },
     );
@@ -1500,6 +1521,179 @@ test(
 );
 
 test(
+  "a failed switch from spectator to guest shows the reload message",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        const watching = page.getByRole("button", { name: "Watching" });
+        await watching.waitFor();
+        const headers = { "Access-Control-Allow-Origin": "*" };
+        const guest = { ...viewer, role: "guest", actorUid: guestId };
+        await page.route(`**/invites/${inviteId}/metadata`, (route) =>
+          route.fulfill({
+            headers,
+            json: { ok: true, snapshot: metadata, viewer: guest },
+          }),
+        );
+        await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+          route.fulfill({
+            status: 409,
+            headers,
+            json: {
+              ok: false,
+              error: "failed-precondition",
+              message: "match-invalid",
+            },
+          }),
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await page
+          .getByText("Couldn't load this game. Reload to try again.", {
+            exact: true,
+          })
+          .waitFor({ timeout: 3_000 });
+        assert.equal(await watching.count(), 0);
+      },
+      { spectator: true, healthyCoreSockets: true, holdExtras: false },
+    );
+  },
+);
+
+test(
+  "a failed manual join restores Join Game while the guest slot is open",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, requests }) => {
+        const join = page.getByRole("button", {
+          name: "Join Game",
+          exact: true,
+        });
+        const attempted = page.waitForResponse(
+          (res) =>
+            new URL(res.url()).pathname === "/invites/join" &&
+            res.request().method() === "POST",
+        );
+        await join.click();
+        assert.equal((await attempted).status(), 503);
+        await page
+          .getByRole("button", { name: /^(Watching|Join Game)$/ })
+          .waitFor();
+        assert.equal(await join.count(), 1);
+        assert.equal(await join.isEnabled(), true);
+        assert.equal(
+          requests.filter(({ path }) => path.endsWith("/bootstrap")).length,
+          2,
+        );
+        assert.equal(
+          await page
+            .getByRole("button", { name: "Watching", exact: true })
+            .count(),
+          0,
+        );
+      },
+      { paired: false, spectator: true, holdExtras: false },
+    );
+  },
+);
+
+for (const [outcome, name] of Object.entries({
+  open: "a rate-limited join silently restores the open invitation",
+  missing: "a rate-limited join stops retrying when the invitation disappears",
+  host: "a rate-limited join recovers silently when a linked account becomes the host",
+})) {
+  test(name, { skip: benchmark, timeout: 60_000 }, async () => {
+    await fixture(
+      async ({ page, requests }) => {
+        const join = page.getByRole("button", {
+          name: "Join Game",
+          exact: true,
+        });
+        const bootstrapPath = `**/invites/${inviteId}/bootstrap*`;
+        await join.waitFor();
+        await page.route(
+          bootstrapPath,
+          (route) => route.fulfill(rateLimitedBootstrap(10)),
+          { times: 1 },
+        );
+        await Promise.all([waitForSilentRetry(page), join.click()]);
+        assert.equal(await join.isVisible(), false);
+        const headers = { "Access-Control-Allow-Origin": "*" };
+        const snapshot = { ...metadata, guestId: null };
+        let metadataReads = 0;
+        await page.route(`**/invites/${inviteId}/metadata`, (route) => {
+          metadataReads++;
+          if (outcome === "open") return route.fallback();
+          if (outcome === "missing")
+            return route.fulfill({
+              status: 404,
+              headers,
+              json: { ok: false, error: "not-found" },
+            });
+          return route.fulfill({
+            headers,
+            json: { ok: true, snapshot, viewer },
+          });
+        });
+        if (outcome === "host")
+          await page.route(bootstrapPath, (route) =>
+            route.fulfill({
+              headers,
+              json: {
+                ...bootstrap,
+                metadata: snapshot,
+                match: { ...match, guestPlayerId: null, guestMatch: null },
+              },
+            }),
+          );
+        await page.clock.fastForward(10_000);
+        if (outcome === "missing") {
+          await page.getByText("Game not found.", { exact: true }).waitFor();
+          await page.clock.fastForward(10_000);
+          assert.equal(
+            requests.some(({ path }) => path.endsWith("/bootstrap")),
+            false,
+          );
+          if (!process.env.MONS_LOADING_BUILD)
+            assert.equal(
+              await page.evaluate(async () => {
+                const { connection } =
+                  await import("/src/connection/connection.ts");
+                return connection.getActiveContextSnapshot();
+              }),
+              null,
+            );
+        } else if (outcome === "host") {
+          await page
+            .getByRole("button", { name: "Copy Link", exact: true })
+            .waitFor();
+        } else {
+          await join.waitFor();
+          assert.equal(await join.isEnabled(), true);
+        }
+        assert.equal(metadataReads, 1);
+        assert.equal(
+          await page.getByText(/Couldn't load this game/).count(),
+          0,
+        );
+        assert.equal(
+          requests.some(({ path }) => path === "/invites/join"),
+          false,
+        );
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        paired: false,
+        spectator: true,
+        healthyCoreSockets: true,
+      },
+    );
+  });
+}
+
+test(
   "an unjoined host settles the waiting view without enabling game input",
   { skip: benchmark, timeout: 60_000 },
   async () => {
@@ -1520,6 +1714,59 @@ test(
         );
       },
       { paired: false },
+    );
+  },
+);
+
+test(
+  "an unjoined host keeps sharing during a retry and loses it when the invite is missing",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        const copy = page.getByRole("button", {
+          name: "Copy Link",
+          exact: true,
+        });
+        const share = page.getByRole("button", { name: "Share", exact: true });
+        await copy.waitFor();
+        await share.waitFor();
+        await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+          route.fulfill(rateLimitedBootstrap(10)),
+        );
+        const limited = waitForSilentRetry(page);
+        await page.evaluate(
+          async ({ hostId, inviteId }) => {
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            connection.connectToGame(hostId, inviteId, false);
+          },
+          { hostId, inviteId },
+        );
+        await limited;
+        assert.equal(await copy.isEnabled(), true);
+        assert.equal(await share.isEnabled(), true);
+        await page.route(`**/invites/${inviteId}/metadata`, (route) =>
+          route.fulfill({
+            status: 404,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: { ok: false, error: "not-found" },
+          }),
+        );
+        await page.clock.fastForward(10_000);
+        await page.getByText("Game not found.", { exact: true }).waitFor();
+        assert.equal(await copy.count(), 0);
+        assert.equal(await share.count(), 0);
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        paired: false,
+        healthyCoreSockets: true,
+        holdExtras: false,
+      },
     );
   },
 );
@@ -1934,6 +2181,61 @@ test(
   },
 );
 
+for (const [state, name] of Object.entries({
+  matched: "a rate-limited bootstrap hides controls for a matched game",
+  pending: "a rate-limited bootstrap keeps Cancel for a pending automatch",
+  missing:
+    "a missing automatch clears the search and its delayed Cancel button",
+})) {
+  test(name, { skip: benchmark, timeout: 60_000 }, async () => {
+    await fixture(
+      async ({ page, requests }) => {
+        const button = (/** @type {string} */ name) =>
+          page.getByRole("button", { name, exact: true });
+        const missing = state === "missing";
+        await page.route("**/invites/auto_loading/bootstrap*", (route) =>
+          route.fulfill(
+            missing
+              ? {
+                  status: 404,
+                  headers: { "Access-Control-Allow-Origin": "*" },
+                  json: { ok: false, error: "not-found" },
+                }
+              : rateLimitedBootstrap(60),
+          ),
+        );
+        await button("Automatch").click();
+        await page
+          .getByText(
+            missing
+              ? "Game not found."
+              : "Couldn't load this game. Reload to try again.",
+            {
+              exact: true,
+            },
+          )
+          .waitFor();
+        assert.equal(new URL(page.url()).pathname, "/auto_loading");
+        await page.clock.fastForward(10_001);
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        const pending = state === "pending";
+        assert.equal(await button("Automatch").count(), 0);
+        assert.equal(await button("Automatching").isVisible(), pending);
+        assert.equal(await button("Cancel").isVisible(), pending);
+        if (pending) assert.equal(await button("Cancel").isEnabled(), true);
+        assert.ok(!requests.some(({ path }) => path === "/automatch/cancel"));
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        inviteId: "auto_loading",
+        startFromHome: true,
+        inlineAutomatchBootstrap: false,
+        paired: state === "matched",
+      },
+    );
+  });
+}
+
 for (const { metadataFirst, stallLive } of [
   { metadataFirst: false, stallLive: false },
   { metadataFirst: true, stallLive: false },
@@ -2145,6 +2447,90 @@ for (const { initial, replacement } of [
 }
 
 test(
+  "a stale reconnect blocks board moves and undo until a matching snapshot restores play",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    const moves = ["l10,5;l9,5", "l9,5;l10,5"];
+    const opening = whiteOpening(moves);
+    /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
+    const sent = Promise.withResolvers();
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        const home = page.locator(
+          '#itemsLayer [data-asset-type="drainer"][x="500"][y="1000"]',
+        );
+        const undo = page.getByRole("button", { name: "Undo", exact: true });
+        await home.waitFor();
+        assert.equal(await undo.isEnabled(), true);
+        await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+          route.fulfill({ json: bootstrap }),
+        );
+        await page.evaluate(
+          async ({ hostId, inviteId }) => {
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            connection.connectToGame(hostId, inviteId, false);
+          },
+          { hostId, inviteId },
+        );
+        const waitForMoves = (/** @type {boolean} */ enabled) =>
+          page.waitForFunction(
+            async ({ inviteId, enabled }) => {
+              const { connection } =
+                await import("/src/connection/connection.ts");
+              return connection.canSendMove(inviteId) === enabled;
+            },
+            { inviteId, enabled },
+          );
+        await waitForMoves(false);
+        const assertUnchanged = async () => {
+          assert.equal(await home.isVisible(), true);
+          assert.deepEqual(
+            await page.evaluate(async () => {
+              const { getFenForMoveHistoryIndex } =
+                await import("/src/game/gameController.ts");
+              return [
+                getFenForMoveHistoryIndex(2),
+                getFenForMoveHistoryIndex(3),
+              ];
+            }),
+            [opening.fen, null],
+          );
+        };
+        const moveDrainer = async () => {
+          await page.locator('.board-rect[x="500"][y="1000"]').click();
+          await page.locator('.board-rect[x="500"][y="900"]').click();
+        };
+        await moveDrainer();
+        await assertUnchanged();
+        if (await undo.isEnabled()) await undo.click();
+        await assertUnchanged();
+
+        await page.clock.fastForward(15_000);
+        await waitForMoves(true);
+        await moveDrainer();
+        const command = await withinDeadline(sent.promise);
+        const next = "l10,5;l9,5";
+        assert.equal(command.base, moves.length);
+        assert.deepEqual(command.actions, [
+          [next, whiteOpening([...moves, next]).fen],
+        ]);
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        healthyCoreSockets: true,
+        initialMatch: { hostMatch: opening },
+        onMove: sent.resolve,
+      },
+    );
+  },
+);
+
+test(
   "a reconnect redraws a selected history entry replaced by another tab",
   {
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
@@ -2295,64 +2681,337 @@ test(
 );
 
 test(
-  "a rejected winning move restores the active game committed in another tab",
-  {
-    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
-    timeout: 60_000,
-  },
+  "a live update after a superseded move preserves the next selection across the retry deadline",
+  { skip: benchmark, timeout: 60_000 },
   async () => {
-    const pair = canonicalScoreMatchPair({
-      hostColor: "black",
-      completed: false,
-    });
-    const other = present(Game.fromFen(pair.hostMatch.fen));
-    const move = "l1,9;l1,8";
-    assert.equal(other.playFen(move).kind, "complete");
-    assert.equal(other.winner, undefined);
+    const move = "l10,5;l9,5";
+    const remote = whiteOpening([move, "l9,5;l10,5"]);
+    /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
+    const next = Promise.withResolvers();
+    let moves = 0;
     await fixture(
-      async ({ page, coreSocketsReady }) => {
+      async ({ page, coreSocketsReady, publishMatch }) => {
         await withinDeadline(coreSocketsReady);
-        await page.waitForFunction(
-          () =>
-            performance.getEntriesByName("main-game:interaction-ready").length >
-            0,
-        );
-        const completedActions = page.getByRole("button", {
-          name: /^(Play Again|End Match)$/,
-        });
-        await page.route("**/matches/snapshot**", async (route) => {
-          await completedActions.nth(1).waitFor();
-          await route.fallback();
-        });
-        await page.locator('.board-rect[x="100"][y="900"]').click();
-        await page.locator('.board-rect[x="0"][y="1000"]').click();
         await page
-          .locator('#itemsLayer [data-asset-type="manaB"][x="200"][y="900"]')
+          .getByRole("button", { name: "Resign", exact: true })
           .waitFor();
-        assert.equal(
-          await page.evaluate(async () => {
-            const { getGameControlsSnapshot } =
-              await import("/src/game/gameControlsStore.ts");
-            return getGameControlsSnapshot().context.isGameOver;
-          }),
-          false,
+        const url = `**/invites/${inviteId}/bootstrap*`;
+        let reads = 0;
+        await page.route(url, (route) =>
+          ++reads === 1 ? route.fulfill({ status: 503 }) : route.fallback(),
         );
-        await page.getByRole("button", { name: "Resign" }).waitFor();
-        assert.equal(await completedActions.count(), 0);
+        const home = page.locator('.board-rect[x="500"][y="1000"]');
+        const destination = page.locator('.board-rect[x="500"][y="900"]');
+        const drainer = '#itemsLayer [data-asset-type="drainer"][x="500"]';
+        await home.click();
+        const [failed] = await Promise.all([
+          page.waitForResponse(url),
+          destination.click(),
+        ]);
+        assert.equal(failed.status(), 503);
+        await page.locator(`${drainer}[y="900"]`).waitFor();
+        publishMatch({ revision: 2, hostMatch: remote });
+        await page.locator(`${drainer}[y="1000"]`).waitFor();
+        await home.click();
+        const highlight = page.locator("#highlightsLayer > *").first();
+        await highlight.waitFor();
+        await page.clock.fastForward(5_000);
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        assert.equal(await highlight.isVisible(), true);
+        await destination.click();
+        const command = await withinDeadline(next.promise, 3_000);
+        assert.equal(command.base, 2);
+        assert.equal(command.actions[0]?.[0], move);
+        assert.equal(moves, 2);
+        assert.equal(reads, 1);
       },
       {
+        beforeNavigate: (page) => page.clock.install(),
         healthyCoreSockets: true,
-        initialMetadata: { hostColor: "black" },
-        initialMatch: pair,
-        conflictingHostMatch: {
-          ...pair.hostMatch,
-          flatMovesString: `${pair.hostMatch.flatMovesString}-${move}`,
-          fen: other.toFen(),
+        onMove(command) {
+          if (++moves === 1)
+            return {
+              ok: true,
+              inviteId,
+              matchId: inviteId,
+              actorUid: hostId,
+              outcome: "superseded",
+              fen: remote.fen,
+              flatMovesString: remote.flatMovesString,
+            };
+          next.resolve(command);
         },
       },
     );
   },
 );
+
+test(
+  "undo retries a failed reconnect after a move conflict without changing the board",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    const local = whiteOpening(["l10,5;l9,5"]);
+    const remote = whiteOpening(["l10,5;l9,4"]);
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        await assertBoardAcceptsInput(page);
+        const bootstrapUrl = `**/invites/${inviteId}/bootstrap*`;
+        const release = deferred();
+        let attempts = 0;
+        await page.route(bootstrapUrl, async (route) => {
+          if (++attempts === 1) return route.fulfill({ status: 503 });
+          await release.promise;
+          await route.fallback();
+        });
+        const [failed] = await Promise.all([
+          page.waitForResponse(bootstrapUrl),
+          page.locator('.board-rect[x="500"][y="900"]').click(),
+        ]);
+        assert.equal(failed.status(), 503);
+        await page.clock.setFixedTime(Date.now() + 3_000);
+        const drainer = '#itemsLayer [data-asset-type="drainer"][y="900"]';
+        const history = () =>
+          page.evaluate(async () => {
+            const { getFenForMoveHistoryIndex } =
+              await import("/src/game/gameController.ts");
+            return [getFenForMoveHistoryIndex(1), getFenForMoveHistoryIndex(2)];
+          });
+        try {
+          await Promise.all([
+            page.waitForRequest(bootstrapUrl),
+            page.getByRole("button", { name: "Undo", exact: true }).click(),
+          ]);
+          assert.equal(
+            await page.locator(`${drainer}[x="500"]`).isVisible(),
+            true,
+          );
+          assert.deepEqual(await history(), [local.fen, null]);
+        } finally {
+          release.resolve();
+        }
+        await page.locator(`${drainer}[x="400"]`).waitFor();
+        assert.deepEqual(await history(), [remote.fen, null]);
+        assert.equal(attempts, 2);
+      },
+      {
+        healthyCoreSockets: true,
+        conflictingHostMatch: remote,
+      },
+    );
+  },
+);
+
+/** @param {import("playwright").Page} page */
+async function holdFailedBootstrap(page) {
+  const url = `**/invites/${inviteId}/bootstrap*`;
+  const requested = deferred();
+  const release = deferred();
+  await page.route(
+    url,
+    async (route) => {
+      requested.resolve();
+      await release.promise;
+      await route.fulfill({ status: 503 });
+    },
+    { times: 1 },
+  );
+  return {
+    requested: requested.promise,
+    async failAndWaitForRetry() {
+      const failed = page.waitForResponse(url);
+      release.resolve();
+      assert.equal((await failed).status(), 503);
+      await Promise.all([
+        page.waitForResponse(`**/invites/${inviteId}/metadata`, {
+          timeout: 3_000,
+        }),
+        page.waitForResponse(url, { timeout: 3_000 }),
+        page.clock.fastForward(5_000),
+      ]);
+    },
+  };
+}
+
+/** @param {import("playwright").Page} page */
+async function confirmRejectedResignation(page) {
+  const [rejected, checked] = await Promise.all([
+    page.waitForResponse("**/matches/surrender"),
+    page.waitForResponse(`**/invites/${inviteId}/matches/${inviteId}/snapshot`),
+    page.getByText("Resign", { exact: true }).click(),
+  ]);
+  assert.equal(rejected.status(), 503);
+  const { snapshot } = jsonRecord(await checked.json());
+  assert.equal(jsonRecord(jsonRecord(snapshot).hostMatch).status, "active");
+}
+
+test(
+  "a terminal metadata error stops recovery after a rejected resignation on a live board",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        const url = `**/invites/${inviteId}`;
+        let reads = 0;
+        await page.route(url + "/bootstrap*", (route) =>
+          route.fulfill(rateLimitedBootstrap(10)),
+        );
+        await page.route(url + "/metadata", (route) => {
+          reads++;
+          return route.fulfill({
+            status: 409,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: {
+              ok: false,
+              error: "failed-precondition",
+              message: "invite-invalid",
+            },
+          });
+        });
+        await page.getByRole("button", { name: "Resign", exact: true }).click();
+        await Promise.all([
+          waitForSilentRetry(page),
+          confirmRejectedResignation(page),
+        ]);
+        await Promise.all([
+          page.waitForResponse(url + "/metadata"),
+          page.clock.fastForward(10_000),
+        ]);
+        await page
+          .getByText("Couldn't load this game. Reload to try again.", {
+            exact: true,
+          })
+          .waitFor({ timeout: 3_000 });
+        await page.clock.fastForward(30_000);
+        assert.equal(
+          await page
+            .getByRole("button", { name: /^(Play Again|End Match)$/ })
+            .count(),
+          0,
+        );
+        assert.equal(reads, 1);
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        healthyCoreSockets: true,
+        holdExtras: false,
+      },
+    );
+  },
+);
+
+test(
+  "a rejected resignation during a failed reconnect automatically restores play",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        const resign = page.getByRole("button", {
+          name: "Resign",
+          exact: true,
+        });
+        await resign.waitFor();
+        const reconnect = await holdFailedBootstrap(page);
+        await page.evaluate(
+          async ({ hostId, inviteId }) => {
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            connection.connectToGame(hostId, inviteId, false);
+          },
+          { hostId, inviteId },
+        );
+        await withinDeadline(reconnect.requested);
+        await resign.click();
+        await confirmRejectedResignation(page);
+        const playAgain = page.getByRole("button", { name: "Play Again" });
+        await playAgain.waitFor();
+        await reconnect.failAndWaitForRetry();
+        await resign.waitFor();
+        assert.equal(await resign.isEnabled(), true);
+        assert.equal(await playAgain.count(), 0);
+        await page.locator('.board-rect[x="500"][y="1000"]').click();
+        await page.locator("#highlightsLayer > *").first().waitFor();
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        healthyCoreSockets: true,
+        holdExtras: false,
+      },
+    );
+  },
+);
+
+for (const retry of [false, true]) {
+  test(
+    `a rejected winning move restores the active game committed in another tab${retry ? " after an automatic retry" : ""}`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 60_000,
+    },
+    async () => {
+      const pair = canonicalScoreMatchPair({
+        hostColor: "black",
+        completed: false,
+      });
+      const other = present(Game.fromFen(pair.hostMatch.fen));
+      const move = "l1,9;l1,8";
+      assert.equal(other.playFen(move).kind, "complete");
+      assert.equal(other.winner, undefined);
+      await fixture(
+        async ({ page, coreSocketsReady }) => {
+          await withinDeadline(coreSocketsReady);
+          const resign = page.getByRole("button", { name: "Resign" });
+          await resign.waitFor();
+          const reconnect = retry ? await holdFailedBootstrap(page) : null;
+          const completedActions = page.getByRole("button", {
+            name: /^(Play Again|End Match)$/,
+          });
+          await page.route("**/matches/snapshot**", async (route) => {
+            await completedActions.nth(1).waitFor();
+            await route.fallback();
+          });
+          await page.locator('.board-rect[x="100"][y="900"]').click();
+          await page.locator('.board-rect[x="0"][y="1000"]').click();
+          await reconnect?.failAndWaitForRetry();
+          await page
+            .locator('#itemsLayer [data-asset-type="manaB"][x="200"][y="900"]')
+            .waitFor();
+          assert.equal(
+            await page.evaluate(async () => {
+              const { getGameControlsSnapshot } =
+                await import("/src/game/gameControlsStore.ts");
+              return getGameControlsSnapshot().context.isGameOver;
+            }),
+            false,
+          );
+          await resign.waitFor();
+          assert.equal(await completedActions.count(), 0);
+        },
+        {
+          beforeNavigate: async (page) => {
+            if (retry) await page.clock.install();
+          },
+          healthyCoreSockets: true,
+          initialMetadata: { hostColor: "black" },
+          initialMatch: pair,
+          conflictingHostMatch: {
+            ...pair.hostMatch,
+            flatMovesString: `${pair.hostMatch.flatMovesString}-${move}`,
+            fen: other.toFen(),
+          },
+        },
+      );
+    },
+  );
+}
 
 for (const ending of ["surrender", "timer victory"]) {
   for (const split of [false, true]) {
@@ -2944,72 +3603,99 @@ for (const local of [true, false]) {
   );
 }
 
-test(
-  "End Match for a pending rematch preserves the archive selected by keyboard with move history open",
-  {
-    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
-    timeout: 60_000,
-  },
-  async () => {
-    const opening = whiteOpening(["l10,5;l9,5", "l9,5;l10,5"]);
-    await fixture(
-      async ({ page, coreSocketsReady, publishNextRematch }) => {
-        await withinDeadline(coreSocketsReady);
-        await installGameStateProbe(page);
-        const history = await openHistoryAt(page, 0);
-        await page
-          .getByRole("group", { name: "Rematch series" })
-          .getByRole("button")
-          .first()
-          .press("Enter");
-        await page
-          .locator('[aria-current="step"]')
-          .filter({ hasText: "2." })
-          .waitFor();
-        const archive = await page.evaluate(() => window.gameStateProbe());
-        assert.equal(archive.context.boardViewMode, "historicalView");
-        assert.equal(archive.selectedMatchId, inviteId);
-        assert.equal(archive.playerInfo.player.endOfGameMarker, "resign");
-        await history.click();
-        await publishNextRematch({ guestMatch: null });
-        assert.equal(
-          await page.evaluate(() => window.gameStateProbe().activeMatchId),
-          inviteId + "2",
-        );
-        await page
-          .getByRole("button", { name: "End Match", exact: true })
-          .click();
-        await page
-          .getByRole("button", { name: "Finished", exact: true })
-          .waitFor();
-        await page.waitForFunction(
-          (approvedId) => window.gameStateProbe().activeMatchId === approvedId,
-          inviteId + "1",
-        );
-        const state = await page.evaluate(() => window.gameStateProbe());
-        assert.equal(state.context.isSeriesEnded, true);
-        assert.equal(state.context.boardViewMode, "historicalView");
-        assert.equal(state.selectedMatchId, inviteId);
-        assert.equal(state.playerInfo.player.endOfGameMarker, "resign");
-        assert.equal(await canWagerInCurrentGame(page), false);
-      },
-      {
-        ...rematchWithArchive,
-        initialMatch: {
-          ...rematchWithArchive.initialMatch,
-          hostMatch: { ...opening, status: "surrendered" },
+for (const retry of [false, true]) {
+  test(
+    `End Match for a pending rematch preserves the archive selected by keyboard with move history open${retry ? " after an automatic retry" : ""}`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 60_000,
+    },
+    async () => {
+      const opening = whiteOpening(["l10,5;l9,5", "l9,5;l10,5"]);
+      await fixture(
+        async ({ page, coreSocketsReady, publishNextRematch }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const history = await openHistoryAt(page, 0);
+          await page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button")
+            .first()
+            .press("Enter");
+          await page
+            .locator('[aria-current="step"]')
+            .filter({ hasText: "2." })
+            .waitFor();
+          const archive = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(archive.context.boardViewMode, "historicalView");
+          assert.equal(archive.selectedMatchId, inviteId);
+          assert.equal(archive.playerInfo.player.endOfGameMarker, "resign");
+          await history.click();
+          await publishNextRematch({ guestMatch: null });
+          assert.equal(
+            await page.evaluate(() => window.gameStateProbe().activeMatchId),
+            inviteId + "2",
+          );
+          let approvedReads = 0;
+          await page.route(
+            `**/invites/${inviteId}/bootstrap?selection=approved`,
+            (route) => {
+              if (route.request().method() !== "GET") return route.fallback();
+              approvedReads++;
+              if (!retry || approvedReads > 1) return route.fallback();
+              return route.fulfill(rateLimitedBootstrap(10));
+            },
+          );
+          const limited = retry ? waitForSilentRetry(page) : null;
+          await page
+            .getByRole("button", { name: "End Match", exact: true })
+            .click();
+          if (limited) {
+            await limited;
+            await page.clock.fastForward(10_000);
+          }
+          await page.waitForFunction(
+            (approvedId) =>
+              window.gameStateProbe().activeMatchId === approvedId,
+            inviteId + "1",
+          );
+          assert.equal(
+            await page.getByText(/Couldn't load this game/).count(),
+            0,
+          );
+          await page
+            .getByRole("button", { name: "Finished", exact: true })
+            .waitFor();
+          await history.waitFor();
+          const state = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(approvedReads, retry ? 2 : 1);
+          assert.equal(state.context.isSeriesEnded, true);
+          assert.equal(state.context.boardViewMode, "historicalView");
+          assert.equal(state.selectedMatchId, inviteId);
+          assert.equal(state.playerInfo.player.endOfGameMarker, "resign");
+          assert.equal(await canWagerInCurrentGame(page), false);
         },
-        historicalPairs: [
-          {
-            ...historicalPair,
-            hostMatch: { ...record("black"), status: "surrendered" },
-            guestMatch: opening,
+        {
+          ...rematchWithArchive,
+          beforeNavigate: async (page) => {
+            if (retry) await page.clock.install();
           },
-        ],
-      },
-    );
-  },
-);
+          initialMatch: {
+            ...rematchWithArchive.initialMatch,
+            hostMatch: { ...opening, status: "surrendered" },
+          },
+          historicalPairs: [
+            {
+              ...historicalPair,
+              hostMatch: { ...record("black"), status: "surrendered" },
+              guestMatch: opening,
+            },
+          ],
+        },
+      );
+    },
+  );
+}
 
 for (const pendingIndex of [2, 3]) {
   test(
@@ -3456,6 +4142,89 @@ for (const sessionBootstrapResult of ["missing", { malformed: true }]) {
     },
   );
 }
+
+test(
+  "a rate-limited inline automatch bootstrap shows an error without joining or retrying",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, requests }) => {
+        await page
+          .getByText("Couldn't load this game. Reload to try again.", {
+            exact: true,
+          })
+          .waitFor();
+        assert.equal(await page.locator("#itemsLayer .item").count(), 0);
+        assert.ok(
+          requests.some(
+            ({ query }) =>
+              new URLSearchParams(query).get("bootstrapInviteId") ===
+              "auto_loading",
+          ),
+        );
+        assert.deepEqual(
+          requests.filter(
+            ({ path }) =>
+              path === "/invites/join" || path.endsWith("/bootstrap"),
+          ),
+          [],
+        );
+      },
+      {
+        inviteId: "auto_loading",
+        holdExtras: false,
+        sessionBootstrapResult: {
+          ok: false,
+          status: 429,
+          retryAfterMs: 60_000,
+        },
+      },
+    );
+  },
+);
+
+test(
+  "a rate-limited fallback GET completed before board startup is not repeated",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    let reads = 0;
+    await fixture(
+      async ({ page, assetsGate, requests }) => {
+        await page.waitForFunction(() =>
+          performance
+            .getEntriesByType("resource")
+            .some((entry) =>
+              entry.name.includes("/invites/auto_loading/bootstrap"),
+            ),
+        );
+        assert.equal(await page.locator("#monsboard").count(), 0);
+        assetsGate.resolve();
+        await page
+          .getByText("Couldn't load this game. Reload to try again.", {
+            exact: true,
+          })
+          .waitFor();
+        assert.equal(reads, 1);
+        assert.equal(
+          requests.some(({ path }) => path === "/invites/join"),
+          false,
+        );
+      },
+      {
+        inviteId: "auto_loading",
+        sessionBootstrapResult: "missing",
+        holdAssets: true,
+        holdExtras: false,
+        beforeNavigate: async (page) => {
+          await page.route("**/invites/auto_loading/bootstrap*", (route) => {
+            reads++;
+            return route.fulfill(rateLimitedBootstrap(60));
+          });
+        },
+      },
+    );
+  },
+);
 
 test(
   "an inline missing invite settles the error view without retrying bootstrap",

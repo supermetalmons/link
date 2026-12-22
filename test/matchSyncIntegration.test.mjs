@@ -1,80 +1,32 @@
 import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
+import {
   canonicalMatch,
   canonicalProfile,
   required,
 } from "./fixtures/canonicalData.mjs";
 import { createConnectionWagerClientHarness } from "./wagerClientHarness.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
-import {
-  isHistoricalMatchPair,
-  normalizeHistoricalMatchRecord,
-} from "@mons/shared/game-sessions";
-import { getLatestApprovedRematchIndex } from "@mons/shared/rematches";
-import { matchTimersEqual } from "@mons/shared/timers";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
-import { ObserverRegistry } from "../src/connection/observerRegistry.ts";
 import {
   MoveDelivery,
   moveDeliveryStorageKey,
 } from "../src/connection/moveDelivery.ts";
 
 registerTypeScriptTestHooks();
-const { GameSocket } = await import("../src/connection/gameSocket.ts");
 
-const source = ts.createSourceFile(
-  "connection.ts",
-  readFileSync(
-    new URL("../src/connection/connection.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const connectionClass = source.statements.find(
-  (node) => ts.isClassDeclaration(node) && node.name?.text === "Connection",
-);
-assert.ok(connectionClass && ts.isClassDeclaration(connectionClass));
-const methods = [
-  "observeMatch",
-  "ensureMatchSyncSubscription",
-  "applyMatchSyncSnapshot",
-  "stopObservingAllMatches",
-  "getCachedHistoricalMatchPair",
-  "registerObserverCleanup",
-  "unregisterObserverCleanup",
-  "cleanupObserverContext",
-  "clearAllObserverContexts",
-  "buildRuntimeContext",
-  "createGameSocket",
-  "activateContext",
-  "clearActiveContext",
-  "detachFromMatchSession",
-  "detachMatchSession",
-  "tryNavigateWatchOnlyToLatestApprovedMatch",
-  "subscribeToAuthChanges",
-].map((name) => {
-  const method = required(connectionClass).members.find(
-    (member) => member.name?.getText(source) === name,
-  );
-  assert.ok(method, name);
-  return method.getText(source);
-});
-const { outputText } = ts.transpileModule(
-  `class Connection { ${methods.join("\n")} }`,
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
 /**
  * @typedef {typeof import("../src/connection/connection.ts").connection} SourceConnection
  * @typedef {import("@mons/shared/game-sessions").GameSessionMatch} Match
  * @typedef {import("@mons/shared/profiles").PlayerProfile} Profile
  * @typedef {import("@mons/shared/match-sync").MatchSyncSnapshot} Snapshot
- * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
  * @typedef {ConstructorParameters<typeof import("../src/connection/matchSyncChannel.ts").MatchSyncChannel>[0]} ChannelDependencies
  * @typedef {{dependencies: ChannelDependencies; signal: AbortSignal; stops: number; refreshes: number; stop(): void; refresh(): void; emit(value: Snapshot): void}} ChannelProbe
- * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; applyMatchSyncSnapshot: SourceConnection["applyMatchSyncSnapshot"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; registerObserverCleanup: SourceConnection["registerObserverCleanup"]; unregisterObserverCleanup: SourceConnection["unregisterObserverCleanup"]; cleanupObserverContext: SourceConnection["cleanupObserverContext"]; clearAllObserverContexts: SourceConnection["clearAllObserverContexts"]; buildRuntimeContext: SourceConnection["buildRuntimeContext"]; activateContext: SourceConnection["activateContext"]; clearActiveContext: SourceConnection["clearActiveContext"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; detachMatchSession: SourceConnection["detachMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; isContextActive: SourceConnection["isContextActive"]; isCurrentAuthUser: SourceConnection["isCurrentAuthUser"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; beginConnectAttempt: SourceConnection["beginConnectAttempt"]; bumpSessionEpoch: SourceConnection["bumpSessionEpoch"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; authUnsubscribers: SourceConnection["authUnsubscribers"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; pendingMatchCompletions: SourceConnection["pendingMatchCompletions"]; matchPresentations: SourceConnection["matchPresentations"]; wagerClient: SourceConnection["wagerClient"]; observerRegistry: SourceConnection["observerRegistry"]; auth: Pick<import("../src/session/sessionAuth.ts").SessionAuth, "currentUser" | "getTokenRemainingMs" | "onAuthStateChanged">; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {inviteId:string; hostId: string; guestId: string | null}) | null; moveDeliveries: SourceConnection["moveDeliveries"]; matchSyncSubscription: {contextId: number; channel: ChannelProbe; players: Set<string>; snapshot: Snapshot | null; stop(): void} | null; eventClient: {reset(options?: {preserveSnapshots?: boolean}): void}}} FixtureConnection
+ * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; wagerClient: SourceConnection["wagerClient"]; auth: ReturnType<typeof createTestSessionAuth>; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {inviteId:string; hostId: string; guestId: string | null}) | null; moveDeliveries: SourceConnection["moveDeliveries"]}} FixtureConnection
  */
 /** @param {Match["color"]} color @param {Partial<Match>} [changes] @returns {Match} */
 const match = (color, changes = {}) =>
@@ -90,21 +42,13 @@ const snapshot = (changes = {}) => ({
   guestMatch: match("black"),
   ...changes,
 });
-/** @param {string} uid @returns {SessionUser} */
-const user = (uid) => ({
-  uid,
-  sessionId: "session",
-  generation: "generation",
-  getIdToken: async () => "header.payload.signature",
-});
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 /** @param {{role?: "host" | "guest" | "watch"; paired?: boolean; onMatch?: (connection: FixtureConnection, value: Match, playerId: string) => void; profile?: (uid: string) => Promise<Profile | null>}} [options] */
 function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
   /** @type {FixtureConnection} */
   let connection;
-  /** @type {((user: SessionUser | null) => void) | undefined} */
-  let authListener;
+  const sessionAuth = createTestSessionAuth(createTestSessionUser("login"));
   /** @type {ChannelProbe[]} */
   const channels = [];
   /** @type {Array<{value: Match; playerId: string; matchId: string; cached: ReturnType<SourceConnection["getCachedHistoricalMatchPair"]>}>} */
@@ -144,14 +88,10 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
       this.dependencies.onSnapshot(value);
     }
   }
+  /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
   const dependencies = {
-    getLatestApprovedRematchIndex,
-    matchTimersEqual,
-    moveDeliveryStorageKey,
+    sessionAuth,
     MatchSyncChannel: Channel,
-    GameSocket,
-    isHistoricalMatchPair,
-    normalizeHistoricalMatchRecord,
     /** @type {typeof import("../src/game/gameController.ts").didReceiveMatchUpdates} */
     didReceiveMatchUpdates: (matches, matchId, isActive, ownUpdate) => {
       if (ownUpdate) ownUpdates.push(ownUpdate);
@@ -175,21 +115,11 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
       reads.push(args);
       return Promise.resolve({ ok: true, snapshot: snapshot() });
     },
-    createMatchSyncSocketProtocols: (/** @type {string} */ token) => [
-      "mons-match-sync-v2",
-      `bearer.${token}`,
-    ],
     incrementLifecycleCounter: (/** @type {string} */ name) =>
       counters.set(name, (counters.get(name) ?? 0) + 1),
     decrementLifecycleCounter: (/** @type {string} */ name) =>
       counters.set(name, (counters.get(name) ?? 0) - 1),
   };
-  const Constructor = /** @type {new () => FixtureConnection} */ (
-    new Function(
-      ...Object.keys(dependencies),
-      `${outputText}\nreturn Connection;`,
-    )(...Object.values(dependencies))
-  );
   /** @type {import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} */
   const context = {
     contextId: 1,
@@ -221,17 +151,10 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
   journal.enqueue("optimistic", "optimistic");
   const journalKey = moveDeliveryStorageKey(scope);
   connection = Object.assign(
-    new Constructor(),
+    /** @type {FixtureConnection} */ (
+      /** @type {unknown} */ (createTestConnection(dependencies))
+    ),
     /** @satisfies {Partial<FixtureConnection>} */ ({
-      auth: {
-        currentUser: user("login"),
-        getTokenRemainingMs: () => 300_000,
-        onAuthStateChanged: (callback) => {
-          authListener = callback;
-          return noop;
-        },
-      },
-      authUnsubscribers: new Set(),
       currentUid: "login",
       loginUid: "login",
       sessionEpoch: 1,
@@ -247,40 +170,12 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
         guestRematches: { state: "open", indices: [1] },
       },
       myMatch: context.canWrite ? { ...initial, ...journal.latest } : null,
-      observedMatchSnapshots: new Map(),
-      pendingMatchCompletions: new Map(),
-      matchSyncSubscription: null,
       moveDeliveries: new Map([[journalKey, journal]]),
-      matchPresentations: new Map(),
       setSameProfilePlayerUid: noop,
       getSameProfilePlayerUid() {
         return connection.activeContext?.canWrite
           ? connection.activeContext.actorUid
           : null;
-      },
-      /**
-       * @param {number} contextId
-       * @param {number} epoch
-       */
-      isContextActive(contextId, epoch) {
-        return (
-          connection.activeContext?.contextId === contextId &&
-          connection.activeContext?.sessionEpoch === epoch &&
-          connection.sessionEpoch === epoch
-        );
-      },
-      /**
-       * @param {string} uid
-       */
-      isCurrentAuthUser(uid) {
-        return connection.auth.currentUser?.uid === uid;
-      },
-      getUserBoundAuthTokenProvider(uid) {
-        assert.equal(uid, "login");
-        return Object.assign(async () => "header.payload.signature", {
-          assertCurrentUser: () =>
-            assert.equal(connection.auth.currentUser?.uid, uid),
-        });
       },
       getPlayerProfileWithRetry(uid, isCurrent) {
         profileReads.push({ uid, isCurrent });
@@ -292,18 +187,13 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
       observeInviteReactions: noop,
       cleanupInviteMetadataObserver: noop,
       cleanupInviteReactionObserver: noop,
-      eventClient: { reset: noop },
       refreshMoveDeliveries: noop,
       refreshRematchEndDeliveries: noop,
-      beginConnectAttempt: () => 0,
       flushPendingMoves: async () => assert.fail("unexpected move flush"),
-      bumpSessionEpoch() {
-        return ++connection.sessionEpoch;
-      },
       logContextEvent: noop,
     }),
   );
-  connection.observerRegistry = new ObserverRegistry(noop);
+
   const wagerHarness = createConnectionWagerClientHarness(connection, {
     createWagerChannel: () => ({ stop: noop, requestRefresh: noop }),
   });
@@ -324,8 +214,7 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
      * @param {string} uid
      */
     emitAuth(uid) {
-      connection.auth.currentUser = uid ? user(uid) : null;
-      required(authListener)(connection.auth.currentUser);
+      sessionAuth.emit(uid ? createTestSessionUser(uid) : null);
     },
   };
 }
@@ -370,7 +259,7 @@ test("spectators share one channel and cache both actor records before the first
   );
   assert.deepEqual(
     await required(required(channel).dependencies.getProtocols)(false),
-    ["mons-match-sync-v2", "bearer.header.payload.signature"],
+    ["mons-match-sync-v2", "bearer.header.payload.signature", "mons-data-v1"],
   );
 });
 
@@ -662,6 +551,40 @@ test("navigation during the first actor callback cannot deliver the second actor
   assert.equal(h.connection.observedMatchSnapshots.size, 0);
   assert.equal(required(h.channels[0]).stops, 1);
   assert.equal(h.observerCount(), 0);
+});
+
+test("the connection and its original wager and event clients follow the same auth session", () => {
+  const login = createTestSessionUser("login");
+  const sessionAuth = createTestSessionAuth(login);
+  const connection = createTestConnection({
+    sessionAuth,
+    incrementLifecycleCounter() {},
+    decrementLifecycleCounter() {},
+  });
+  const wagerAuth = connection["wagerClient"]["dependencies"].auth;
+  const events = connection["eventClient"];
+  assert.equal(wagerAuth, sessionAuth);
+  assert.equal(events["eventAuthUser"], login);
+  assert.equal(connection.isCurrentAuthUser(login.uid), true);
+
+  /** @type {Array<string | null>} */
+  const changes = [];
+  const unsubscribe = connection.subscribeToAuthChanges((uid) =>
+    changes.push(uid),
+  );
+  const replacement = createTestSessionUser("other");
+  sessionAuth.emit(replacement);
+  assert.deepEqual(changes, [replacement.uid]);
+  assert.equal(connection.isCurrentAuthUser(replacement.uid), true);
+  assert.equal(wagerAuth.currentUser, replacement);
+  assert.equal(events["eventAuthUser"], replacement);
+
+  unsubscribe();
+  sessionAuth.emit(null);
+  assert.deepEqual(changes, [replacement.uid]);
+  assert.equal(connection.isCurrentAuthUser(replacement.uid), false);
+  assert.equal(wagerAuth.currentUser, null);
+  assert.equal(events["eventAuthUser"], null);
 });
 
 test("authentication replacement stops the channel and prevents late profile or match callbacks", async () => {

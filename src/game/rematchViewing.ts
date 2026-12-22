@@ -192,8 +192,12 @@ export const createRematchViewing = (
     },
   });
 
-  const clearSelection = (): void => {
+  const cancelPendingSelection = (): void => {
     requestGeneration += 1;
+  };
+
+  const clearSelection = (): void => {
+    cancelPendingSelection();
     displayedGeneration += 1;
     selection = null;
   };
@@ -303,6 +307,7 @@ export const createRematchViewing = (
   return {
     getSelection: (): ViewedRematch | null => selection,
     beginSelection,
+    cancelPendingSelection,
     loadSelection,
     commitSelection: (
       request: RematchSelectionRequest,

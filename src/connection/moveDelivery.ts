@@ -44,9 +44,17 @@ export type MoveDeliveryStorage = Pick<
 >;
 
 type Timer = ReturnType<typeof setTimeout> | number;
+const MAX_INCOMPLETE_DETACHED_READS = 3;
+type DetachedMatchRead =
+  | { kind: "snapshot"; match: MoveDeliveryState | null }
+  | { kind: "retry"; retryAfterMs: number | undefined }
+  | { kind: "missing" }
+  | { kind: "unavailable" };
+
 type MoveDeliveryDependencies = {
   storage: MoveDeliveryStorage | null;
   isAuthorized: () => boolean;
+  isCurrentBoard?: () => boolean;
   isOnline: () => boolean;
   submit: (
     request: MoveDeliveryRequest,
@@ -56,6 +64,7 @@ type MoveDeliveryDependencies = {
     signal: AbortSignal;
     timeoutMs: number;
   }) => Promise<MoveDeliveryState | null>;
+  readDetachedMatch?: (signal: AbortSignal) => Promise<DetachedMatchRead>;
   onError: (error: Error, kind: "storage" | "paused" | "conflict") => void;
   onRemoteAdvance: () => void;
   now?: () => number;
@@ -222,6 +231,14 @@ function errorCode(error: unknown): string {
     : "unavailable";
 }
 
+export function requiresMoveSnapshot(error: unknown): boolean {
+  return (
+    error instanceof MoveDeliveryError &&
+    (error.code === "move-delivery-snapshot-behind" ||
+      error.code === "move-delivery-baseline-conflict")
+  );
+}
+
 function terminalError(error: unknown): boolean {
   if (error instanceof Error && error.message === "match-move-blocked")
     return false;
@@ -247,11 +264,12 @@ export class MoveDelivery {
   private windowStartedAt: number | null = null;
   private retryAt = 0;
   private failures = 0;
+  private incompleteDetachedReads = 0;
   private lastAttemptCount = -1;
   private paused: Error | null = null;
   private conflicted = false;
   private verifying = false;
-  private verificationController: AbortController | null = null;
+  private readController = new AbortController();
   private reconciliation: Promise<void> | null = null;
   private storageFailureReported = false;
   private confirmationRevision = 0;
@@ -280,6 +298,23 @@ export class MoveDelivery {
     return this.conflicted;
   }
 
+  private get requiresReadmission(): boolean {
+    return (
+      this.paused instanceof MoveDeliveryError &&
+      (this.paused.code === "invite-not-found" ||
+        this.paused.code === "move-snapshot-unavailable")
+    );
+  }
+
+  get canEnqueue(): boolean {
+    return (
+      !this.finished &&
+      !this.conflicted &&
+      !this.requiresReadmission &&
+      !requiresMoveSnapshot(this.paused)
+    );
+  }
+
   get confirmationVersion(): number {
     return this.confirmationRevision;
   }
@@ -289,13 +324,10 @@ export class MoveDelivery {
   }
 
   enqueue(moveFen: string, fen: string): MoveDeliveryState {
-    if (this.finished) throw new MoveDeliveryError("match-move-finished");
-    if (this.conflicted) throw this.paused;
-    if (
-      this.paused?.message === "move-delivery-snapshot-behind" ||
-      this.paused?.message === "move-delivery-baseline-conflict"
-    )
+    if (!this.canEnqueue) {
+      if (this.finished) throw new MoveDeliveryError("match-move-finished");
       throw this.paused;
+    }
     const target = {
       fen,
       flatMovesString: appendHistory(this.latest.flatMovesString, moveFen),
@@ -314,14 +346,26 @@ export class MoveDelivery {
     displayed: MoveDeliveryState,
     remote: MoveDeliveryState,
   ): boolean {
+    const advancesDisplay = extendsHistory(remote, displayed);
+    const confirmsPosition =
+      this.paused instanceof MoveDeliveryError &&
+      this.paused.code === "move-delivery-snapshot-behind" &&
+      !this.hasPendingMoves &&
+      sameState(remote, this.confirmed) &&
+      (advancesDisplay || sameState(remote, displayed));
     if (
-      !extendsHistory(remote, displayed) ||
+      (!advancesDisplay && !confirmsPosition) ||
       this.finished ||
       this.conflicted ||
       !this.dependencies.isAuthorized() ||
       !validState(remote)
     )
       return false;
+    if (confirmsPosition) {
+      this.retireGeneration();
+      this.paused = null;
+      return advancesDisplay;
+    }
     if (sameState(this.confirmed, remote)) return !this.hasPendingMoves;
     if (!extendsHistory(remote, this.latest)) return false;
     this.retireGeneration();
@@ -334,6 +378,7 @@ export class MoveDelivery {
     readRevision?: number,
   ): MoveDeliveryState {
     if (!validState(remote)) return this.conflict();
+    this.incompleteDetachedReads = 0;
     if (extendsHistory(this.confirmed, remote)) {
       if (
         readRevision !== undefined &&
@@ -361,9 +406,15 @@ export class MoveDelivery {
   }
 
   resume(): void {
-    if (this.conflicted || this.finished || !this.dependencies.isAuthorized())
-      return;
     this.suspended = false;
+    if (
+      this.conflicted ||
+      this.finished ||
+      this.requiresReadmission ||
+      !this.dependencies.isAuthorized()
+    )
+      return;
+    if (requiresMoveSnapshot(this.paused)) return this.scheduleRefresh();
     this.paused = null;
     this.windowStartedAt = null;
     this.retryAt = 0;
@@ -375,6 +426,7 @@ export class MoveDelivery {
   suspend(): void {
     this.suspended = true;
     this.clearRetryTimer();
+    this.cancelReads();
   }
 
   resetAfterConflict(remote: MoveDeliveryState): void {
@@ -398,9 +450,15 @@ export class MoveDelivery {
     this.persist();
   }
 
-  pause(): void {
+  pause(
+    reason:
+      | "move-authentication-changed"
+      | "move-snapshot-unavailable"
+      | "invite-not-found" = "move-authentication-changed",
+  ): void {
+    if (this.requiresReadmission) return;
     this.retireGeneration();
-    this.stop(new MoveDeliveryError("move-authentication-changed"), false);
+    this.stop(new MoveDeliveryError(reason), false);
   }
 
   async refresh(): Promise<void> {
@@ -414,24 +472,64 @@ export class MoveDelivery {
   private async reconcileFromServer(
     reason: "refresh" | "conflict",
   ): Promise<void> {
+    if (!this.needsSnapshotRead()) return;
     if (this.reconciliation) return this.reconciliation;
+    if (
+      !this.isCurrentBoard &&
+      requiresMoveSnapshot(this.paused) &&
+      this.retryAt > this.now()
+    )
+      return this.scheduleRefresh();
     const readRevision = this.confirmationRevision;
-    const generation = this.generation;
+    const { signal } = this.readController;
     const reconciliation = (async () => {
       try {
-        const remote = await this.dependencies.read({
-          signal: new AbortController().signal,
+        let remote = await this.dependencies.read({
+          signal,
           timeoutMs:
             reason === "conflict"
               ? 1200
               : (this.dependencies.attemptTimeoutMs ?? 20_000),
         });
-        if (generation !== this.generation || !this.dependencies.isAuthorized())
-          return;
-        if (!remote) this.conflict();
+        if (signal.aborted || !this.dependencies.isAuthorized()) return;
+        if (!remote) {
+          if (!requiresMoveSnapshot(this.paused)) this.conflict();
+          if (this.isCurrentBoard) return this.dependencies.onRemoteAdvance();
+          if (!this.hasPendingMoves) return;
+          const result = await this.dependencies.readDetachedMatch?.(signal);
+          if (
+            signal.aborted ||
+            !this.dependencies.isAuthorized() ||
+            this.isCurrentBoard ||
+            !this.hasPendingMoves
+          )
+            return;
+          if (result?.kind === "retry") {
+            if (result.retryAfterMs) {
+              this.retryAt = this.now() + result.retryAfterMs;
+              this.clearRetryTimer();
+            }
+            return;
+          }
+          if (readRevision !== this.confirmationRevision) return;
+          if (result?.kind === "missing") return this.pause("invite-not-found");
+          if (result?.kind === "unavailable")
+            return this.pause("move-snapshot-unavailable");
+          if (!result?.match) {
+            if (++this.incompleteDetachedReads >= MAX_INCOMPLETE_DETACHED_READS)
+              this.pause("move-snapshot-unavailable");
+            return;
+          }
+          remote = result.match;
+        }
         this.reconcile(remote, readRevision);
       } catch (error) {
-        if (generation !== this.generation || this.conflicted) return;
+        if (
+          signal.aborted ||
+          this.conflicted ||
+          requiresMoveSnapshot(this.paused)
+        )
+          return;
         if (reason === "conflict") this.backOff();
         else if (this.dependencies.isAuthorized())
           this.pauseForRetry(
@@ -444,12 +542,10 @@ export class MoveDelivery {
       await reconciliation;
     } finally {
       if (this.reconciliation === reconciliation) this.reconciliation = null;
-      if (
-        reason === "refresh" &&
-        generation === this.generation &&
-        !this.paused
-      )
-        this.resume();
+      if (!signal.aborted) {
+        if (requiresMoveSnapshot(this.paused)) this.scheduleRefresh();
+        else if (reason === "refresh" && !this.paused) this.resume();
+      }
     }
   }
 
@@ -458,7 +554,8 @@ export class MoveDelivery {
       return Promise.reject(new MoveDeliveryError("match-move-finished"));
     const target = this.latest;
     if (covers(this.confirmed, target)) return Promise.resolve();
-    if (this.conflicted) return Promise.reject(this.paused);
+    if (this.conflicted || this.requiresReadmission)
+      return Promise.reject(this.paused);
     if (!this.dependencies.isAuthorized())
       return Promise.reject(
         new MoveDeliveryError("move-authentication-changed"),
@@ -504,8 +601,10 @@ export class MoveDelivery {
   private settleConfirmation(): void {
     this.windowStartedAt = this.hasPendingMoves ? this.now() : null;
     this.failures = 0;
-    this.retryAt = 0;
-    if (!this.paused) this.clearRetryTimer();
+    if (!this.paused) {
+      this.retryAt = 0;
+      this.clearRetryTimer();
+    }
     for (const attempt of this.attempts) {
       if (!covers(this.confirmed, attempt.target)) continue;
       this.attempts.delete(attempt);
@@ -679,9 +778,7 @@ export class MoveDelivery {
   private async verifyAfterWindow(): Promise<void> {
     if (this.verifying || this.paused) return;
     this.verifying = true;
-    const controller = new AbortController();
-    const generation = this.generation;
-    this.verificationController = controller;
+    const { signal } = this.readController;
     const startedAt = this.now();
     const windowMs = this.dependencies.verificationWindowMs ?? 3500;
     try {
@@ -689,26 +786,20 @@ export class MoveDelivery {
         this.hasPendingMoves &&
         this.dependencies.isAuthorized() &&
         this.now() - startedAt < windowMs &&
-        generation === this.generation &&
-        !controller.signal.aborted
+        !signal.aborted
       ) {
         try {
           const readRevision = this.confirmationRevision;
           const remote = await this.dependencies.read({
-            signal: controller.signal,
+            signal,
             timeoutMs: Math.min(1200, windowMs - (this.now() - startedAt)),
           });
-          if (
-            generation !== this.generation ||
-            controller.signal.aborted ||
-            !this.dependencies.isAuthorized()
-          )
-            return;
+          if (signal.aborted || !this.dependencies.isAuthorized()) return;
           if (remote) this.reconcile(remote, readRevision);
           if (!this.hasPendingMoves || this.conflicted) return;
           if (this.confirmationRevision !== readRevision) return;
         } catch {
-          if (generation !== this.generation || this.conflicted) return;
+          if (signal.aborted || this.conflicted) return;
         }
         const remaining = windowMs - (this.now() - startedAt);
         if (remaining > 0) {
@@ -720,19 +811,14 @@ export class MoveDelivery {
           );
         }
       }
-      if (
-        generation === this.generation &&
-        this.hasPendingMoves &&
-        !this.paused
-      ) {
+      if (!signal.aborted && this.hasPendingMoves && !this.paused) {
         this.pauseForRetry(new MoveDeliveryError("move-delivery-unavailable"));
       }
     } finally {
-      if (this.verificationController === controller) {
+      if (!signal.aborted) {
         this.verifying = false;
-        this.verificationController = null;
+        if (!this.paused) this.pump();
       }
-      if (!this.paused) this.pump();
     }
   }
 
@@ -747,8 +833,13 @@ export class MoveDelivery {
     this.clearRetryTimer();
     for (const attempt of this.attempts) attempt.controller.abort();
     this.attempts.clear();
-    this.verificationController?.abort();
-    this.verificationController = null;
+    this.cancelReads();
+  }
+
+  private cancelReads(): void {
+    if (!this.verifying && !this.reconciliation) return;
+    this.readController.abort();
+    this.readController = new AbortController();
     this.verifying = false;
     this.reconciliation = null;
   }
@@ -792,11 +883,34 @@ export class MoveDelivery {
     this.clearRetryTimer();
     for (const attempt of this.attempts) attempt.controller.abort();
     this.dependencies.onError(error, "paused");
-    this.timer = (this.dependencies.setTimer || setTimeout)(() => {
-      this.timer = null;
-      if (!this.dependencies.isAuthorized()) this.pause();
-      else void this.refresh();
-    }, this.dependencies.recoveryDelayMs ?? 15_000);
+    this.scheduleRefresh();
+  }
+
+  private get isCurrentBoard(): boolean {
+    return this.dependencies.isCurrentBoard?.() ?? true;
+  }
+
+  private needsSnapshotRead(): boolean {
+    return (
+      !this.suspended &&
+      !this.requiresReadmission &&
+      (this.hasPendingMoves || this.isCurrentBoard)
+    );
+  }
+
+  private scheduleRefresh(): void {
+    if (this.timer !== null || !this.needsSnapshotRead()) return;
+    const delay = Math.max(
+      this.dependencies.recoveryDelayMs ?? 15_000,
+      this.retryAt - this.now(),
+    );
+    this.timer = (this.dependencies.setTimer || setTimeout)(
+      () => {
+        this.timer = null;
+        void this.refresh();
+      },
+      Math.min(delay, 2_147_483_647),
+    );
   }
 
   private resolveBarriers(): void {

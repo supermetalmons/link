@@ -1,137 +1,95 @@
+import {
+  createTestConnection,
+  createTestSessionAuth,
+} from "./fixtures/connection.mjs";
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import { createWagerClientHarness } from "./wagerClientHarness.mjs";
 import { createAutomatchObservationClient } from "./automatchClientHarness.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
-import { isCompletedMatchPair } from "../src/connection/matchCompletion.ts";
-import {
-  InviteMetadataState,
-  rematchSeriesEqual,
-} from "../src/connection/inviteMetadataState.ts";
 import {
   MoveDelivery,
   moveDeliveryStorageKey,
 } from "../src/connection/moveDelivery.ts";
-import {
-  isUnconditionalRematchEnd,
-  RematchEndDelivery,
-  rematchEndDeliveryStorageKey,
-  REMATCH_END_STORAGE_PREFIX,
-} from "../src/connection/rematchEndDelivery.ts";
-import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
-import {
-  getApprovedRematchIndices,
-  parseInviteMatchIndex,
-  getLatestApprovedRematchIndex,
-  getNextRematchProposalIndex,
-  isPendingRematchForActor,
-  rematchSeriesEnded,
-  selectInviteMatch,
-} from "../cloud/runtime/shared/rematches.js";
+import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
+import { INVITE_METADATA_REFRESH_MS } from "../cloud/runtime/shared/invite-metadata.js";
+import { selectInviteMatch } from "../cloud/runtime/shared/rematches.js";
 
 registerTypeScriptTestHooks();
 
-const { GameSocket } = await import("../src/connection/gameSocket.ts");
 const { batchGameControlsUpdates } =
   await import("../src/game/gameControlsStore.ts");
 const { GameBootstrapApiError } =
   await import("../src/services/gameBootstrapApi.ts");
-const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
+const { SessionApiError, SessionNetworkError } =
+  await import("../src/services/sessionApi.ts");
+const { InviteMetadataApiError } =
+  await import("../src/services/inviteMetadataApi.ts");
+const { InviteMetadataChannel: ActualInviteMetadataChannel } =
+  await import("../src/connection/inviteMetadataChannel.ts");
+const { GameplayApiError, joinInviteViaApi, ensureMatchViaApi } =
+  await import("../src/services/gameplayApi.ts");
 
 /** @typedef {typeof import("../src/connection/connection.ts").connection} ConnectionContract */
 /**
- * @typedef {object} ExtractedConnection
- * @property {ConnectionContract["activateContext"]} activateContext
+ * @typedef {object} ConnectionFixtureMembers
  * @property {ConnectionContract["activeContext"]} activeContext
- * @property {ConnectionContract["applyInviteMetadata"]} applyInviteMetadata
  * @property {ConnectionContract["auth"]} auth
- * @property {ConnectionContract["authUnsubscribers"]} authUnsubscribers
  * @property {ConnectionContract["automatchClient"]} automatchClient
- * @property {ConnectionContract["beginConnectAttempt"]} beginConnectAttempt
- * @property {ConnectionContract["buildRuntimeContext"]} buildRuntimeContext
- * @property {ConnectionContract["bumpSessionEpoch"]} bumpSessionEpoch
- * @property {ConnectionContract["cleanupInviteMetadataObserver"]} cleanupInviteMetadataObserver
- * @property {ConnectionContract["cleanupInviteReactionObserver"]} cleanupInviteReactionObserver
- * @property {ConnectionContract["cleanupObserverContext"]} cleanupObserverContext
- * @property {ConnectionContract["clearActiveContext"]} clearActiveContext
- * @property {ConnectionContract["clearAllObserverContexts"]} clearAllObserverContexts
+ * @property {ConnectionContract["canSendMove"]} canSendMove
  * @property {ConnectionContract["reconcileRematchEnd"]} reconcileRematchEnd
  * @property {ConnectionContract["confirmedSurrenders"]} confirmedSurrenders
- * @property {ConnectionContract["pendingSurrenders"]} pendingSurrenders
- * @property {ConnectionContract["pendingMatchCompletions"]} pendingMatchCompletions
- * @property {ConnectionContract["connectAttemptId"]} connectAttemptId
  * @property {ConnectionContract["connectToGame"]} connectToGame
  * @property {ConnectionContract["createMatchContextGuard"]} createMatchContextGuard
  * @property {ConnectionContract["currentUid"]} currentUid
  * @property {ConnectionContract["detachFromMatchSession"]} detachFromMatchSession
- * @property {ConnectionContract["detachMatchSession"]} detachMatchSession
  * @property {ConnectionContract["ensureAuthenticated"]} ensureAuthenticated
  * @property {ConnectionContract["ensureMatchSyncSubscription"]} ensureMatchSyncSubscription
  * @property {ConnectionContract["eventClient"]} eventClient
- * @property {ConnectionContract["fetchInviteWithPendingCreation"]} fetchInviteWithPendingCreation
  * @property {ConnectionContract["flushPendingMoves"]} flushPendingMoves
  * @property {ConnectionContract["getCachedHistoricalMatchPair"]} getCachedHistoricalMatchPair
  * @property {ConnectionContract["getLatestMatchIdForActor"]} getLatestMatchIdForActor
  * @property {ConnectionContract["getMoveDelivery"]} getMoveDelivery
  * @property {ConnectionContract["getRematchEndDelivery"]} getRematchEndDelivery
  * @property {ConnectionContract["getUserBoundAuthTokenProvider"]} getUserBoundAuthTokenProvider
- * @property {ConnectionContract["hasPendingInviteCreationFor"]} hasPendingInviteCreationFor
  * @property {ConnectionContract["inviteMetadataState"]} inviteMetadataState
- * @property {ConnectionContract["inviteReactionSubscription"]} inviteReactionSubscription
- * @property {ConnectionContract["isConnectAttemptActive"]} isConnectAttemptActive
  * @property {ConnectionContract["isContextActive"]} isContextActive
  * @property {ConnectionContract["isCurrentAuthUser"]} isCurrentAuthUser
- * @property {ConnectionContract["isCurrentMoveBoard"]} isCurrentMoveBoard
  * @property {ConnectionContract["isRematchEndPending"]} isRematchEndPending
  * @property {ConnectionContract["isSessionEpochActive"]} isSessionEpochActive
  * @property {ConnectionContract["latestInvite"]} latestInvite
  * @property {ConnectionContract["logContextEvent"]} logContextEvent
- * @property {ConnectionContract["matchPresentations"]} matchPresentations
  * @property {ConnectionContract["maybeRefreshContextAfterRematchMetadata"]} maybeRefreshContextAfterRematchMetadata
  * @property {ConnectionContract["moveDeliveries"]} moveDeliveries
- * @property {ConnectionContract["moveDeliveryScope"]} moveDeliveryScope
- * @property {ConnectionContract["moveReconnectCooldownMs"]} moveReconnectCooldownMs
- * @property {ConnectionContract["moveReconnectInFlight"]} moveReconnectInFlight
- * @property {ConnectionContract["moveReconnectLastAttemptAt"]} moveReconnectLastAttemptAt
- * @property {ConnectionContract["moveRecoveryTimers"]} moveRecoveryTimers
  * @property {ConnectionContract["myMatch"]} myMatch
- * @property {ConnectionContract["nextContextId"]} nextContextId
  * @property {ConnectionContract["notifyNavigationGamesChanged"]} notifyNavigationGamesChanged
- * @property {ConnectionContract["observeInviteMetadata"]} observeInviteMetadata
  * @property {ConnectionContract["observeInviteReactions"]} observeInviteReactions
  * @property {ConnectionContract["observeMatch"]} observeMatch
  * @property {ConnectionContract["observedMatchSnapshots"]} observedMatchSnapshots
- * @property {ConnectionContract["observerRegistry"]} observerRegistry
  * @property {ConnectionContract["pendingInviteCreation"]} pendingInviteCreation
- * @property {ConnectionContract["reconcilingMoveKeys"]} reconcilingMoveKeys
- * @property {ConnectionContract["reconnectAfterMatchUpdateFailure"]} reconnectAfterMatchUpdateFailure
- * @property {ConnectionContract["recoverMoveBoard"]} recoverMoveBoard
- * @property {ConnectionContract["refreshMoveDeliveries"]} refreshMoveDeliveries
  * @property {ConnectionContract["refreshRematchEndDeliveries"]} refreshRematchEndDeliveries
+ * @property {ConnectionContract["refreshMoveDeliveries"]} refreshMoveDeliveries
  * @property {ConnectionContract["registerObserverCleanup"]} registerObserverCleanup
  * @property {ConnectionContract["rematchEndDeliveries"]} rematchEndDeliveries
+ * @property {ConnectionContract["getRematchSeriesDescriptor"]} getRematchSeriesDescriptor
+ * @property {ConnectionContract["sendEndMatchIndicator"]} sendEndMatchIndicator
+ * @property {ConnectionContract["isCurrentInviteEventOwned"]} isCurrentInviteEventOwned
  * @property {ConnectionContract["rematchSeriesEndIsIndicated"]} rematchSeriesEndIsIndicated
  * @property {ConnectionContract["requireWritableContext"]} requireWritableContext
  * @property {ConnectionContract["sameProfilePlayerUid"]} sameProfilePlayerUid
- * @property {ConnectionContract["sendEndMatchIndicator"]} sendEndMatchIndicator
+ * @property {ConnectionContract["sendMove"]} sendMove
  * @property {ConnectionContract["sendRematchProposal"]} sendRematchProposal
  * @property {ConnectionContract["sessionEpoch"]} sessionEpoch
  * @property {ConnectionContract["setSameProfilePlayerUid"]} setSameProfilePlayerUid
  * @property {ConnectionContract["setWagerViewMatchId"]} setWagerViewMatchId
  * @property {ConnectionContract["signIn"]} signIn
- * @property {ConnectionContract["stopObservingAllMatches"]} stopObservingAllMatches
- * @property {ConnectionContract["submitRematchEnd"]} submitRematchEnd
  * @property {ConnectionContract["subscribeToAuthChanges"]} subscribeToAuthChanges
  * @property {ConnectionContract["surrender"]} surrender
  * @property {ConnectionContract["tryNavigateWatchOnlyToLatestApprovedMatch"]} tryNavigateWatchOnlyToLatestApprovedMatch
  * @property {ConnectionContract["unregisterObserverCleanup"]} unregisterObserverCleanup
  * @property {ConnectionContract["wagerClient"]} wagerClient
- * @property {ConnectionContract["waitForInitialAuthState"]} waitForInitialAuthState
- * @property {ConnectionContract["waitForPendingInviteCreation"]} waitForPendingInviteCreation
  */
 
 /**
@@ -147,10 +105,10 @@ const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
  * @typedef {import("../src/connection/wagerClient.ts").WagerClient} WagerClientContract
  * @typedef {ConstructorParameters<typeof import("../src/connection/inviteMetadataChannel.ts").InviteMetadataChannel>[0]} MetadataChannelOptions
  * @typedef {ConstructorParameters<typeof import("../src/connection/inviteWagersChannel.ts").InviteWagersChannel>[0]} WagerChannelOptions
- * @typedef {Pick<ConnectionContract["auth"], "getTokenRemainingMs" | "onAuthStateChanged" | "authStateReady" | "signInAnonymously"> & { currentUser: SessionUser | null }} FixtureAuth
+ * @typedef {ReturnType<typeof createTestSessionAuth>} FixtureAuth
  * @typedef {Pick<MoveDelivery, "scope" | "reconcile" | "resume" | "suspend" | "pause" | "flush"> & { confirmationVersion: number, hasPendingMoves: boolean }} FixtureMoveDelivery
- * @typedef {Omit<ExtractedConnection, "auth" | "getMoveDelivery" | "moveDeliveries" | "eventClient" | "observerRegistry" | "inviteReactionSubscription" | "moveReconnectCooldownMs"> & { moveReconnectCooldownMs: number, auth: FixtureAuth, getMoveDelivery(scope: Parameters<ConnectionContract["getMoveDelivery"]>[0], match: Parameters<ConnectionContract["getMoveDelivery"]>[1]): FixtureMoveDelivery, moveDeliveries: Map<string, FixtureMoveDelivery>, eventClient: Pick<ConnectionContract["eventClient"], "reset">, observerRegistry: Pick<ConnectionContract["observerRegistry"], "register" | "unregister" | "cleanupContext" | "clear">, inviteReactionSubscription: { channel: Pick<NonNullable<ConnectionContract["inviteReactionSubscription"]>["channel"], "refresh">, stop(): void } | null, miningFrozenPoller: NonNullable<WagerClientContract["miningFrozenPoller"]>, matchRefs: Record<string, never>, logWagerDebug(...values: unknown[]): void, refreshTokenIfNeeded(): Promise<number> }} FixtureConnection
- * @typedef {{ initial?: MetadataResponse, loginUid?: string, wagers?: WagerSnapshot["wagers"], read?: (attempt: number, signal: AbortSignal | undefined) => MetadataResponse | Promise<MetadataResponse>, join?: (...args: Parameters<GameplayApi["joinInviteViaApi"]>) => Partial<Awaited<ReturnType<GameplayApi["joinInviteViaApi"]>>> | Promise<Partial<Awaited<ReturnType<GameplayApi["joinInviteViaApi"]>>>>, propose?: (...args: Parameters<GameplayApi["proposeRematchViaApi"]>) => Awaited<ReturnType<GameplayApi["proposeRematchViaApi"]>> | ReturnType<GameplayApi["proposeRematchViaApi"]>, end?: (...args: Parameters<GameplayApi["endRematchViaApi"]>) => Awaited<ReturnType<GameplayApi["endRematchViaApi"]>> | ReturnType<GameplayApi["endRematchViaApi"]>, onMetadata?: (instance: FixtureConnection) => void, onRecover?: (instance: FixtureConnection) => void, readWagers?: (attempt: number, signal: AbortSignal | undefined) => WagerResponse | Promise<WagerResponse>, readMatch?: (attempt: number, input: Parameters<GameplayApi["readMatchSnapshotViaApi"]>[0], options: Parameters<GameplayApi["readMatchSnapshotViaApi"]>[1]) => MatchRecord | null | Promise<MatchRecord | null>, takeBootstrap?: typeof import("../src/services/initialGameBootstrap.ts").takeInitialGameBootstrap, ensureMatch?: (...args: Parameters<GameplayApi["ensureMatchViaApi"]>) => Partial<Awaited<ReturnType<GameplayApi["ensureMatchViaApi"]>>> | Promise<Partial<Awaited<ReturnType<GameplayApi["ensureMatchViaApi"]>>>>, surrender?: (request: Parameters<GameplayApi["surrenderMatchViaApi"]>[0]) => Partial<Awaited<ReturnType<GameplayApi["surrenderMatchViaApi"]>>> | Promise<Partial<Awaited<ReturnType<GameplayApi["surrenderMatchViaApi"]>>>>, records?: Map<string, string> }} FixtureOptions
+ * @typedef {Omit<ConnectionFixtureMembers, "auth" | "getMoveDelivery" | "moveDeliveries" | "eventClient"> & { auth: FixtureAuth, getMoveDelivery(scope: Parameters<ConnectionContract["getMoveDelivery"]>[0], match: Parameters<ConnectionContract["getMoveDelivery"]>[1]): FixtureMoveDelivery, moveDeliveries: Map<string, FixtureMoveDelivery>, eventClient: Pick<ConnectionContract["eventClient"], "reset">, live: { observers: ConnectionContract["live"]["observers"]; reactions: { channel: Pick<NonNullable<ConnectionContract["live"]["reactions"]>["channel"], "refresh">, stop(): void } | null }, miningFrozenPoller: NonNullable<WagerClientContract["miningFrozenPoller"]>, logWagerDebug(...values: unknown[]): void, refreshTokenIfNeeded(): Promise<number> }} FixtureConnection
+ * @typedef {{ sessionAuth?: FixtureAuth, submitMove?:GameplayApi["submitMoveViaApi"], initial?: MetadataResponse, loginUid?: string, wagers?: WagerSnapshot["wagers"], read?: (attempt: number, signal: AbortSignal | undefined) => MetadataResponse | Promise<MetadataResponse>, join?: (...args: Parameters<GameplayApi["joinInviteViaApi"]>) => Partial<Awaited<ReturnType<GameplayApi["joinInviteViaApi"]>>> | Promise<Partial<Awaited<ReturnType<GameplayApi["joinInviteViaApi"]>>>>, propose?: (...args: Parameters<GameplayApi["proposeRematchViaApi"]>) => Awaited<ReturnType<GameplayApi["proposeRematchViaApi"]>> | ReturnType<GameplayApi["proposeRematchViaApi"]>, end?: (...args: Parameters<GameplayApi["endRematchViaApi"]>) => Awaited<ReturnType<GameplayApi["endRematchViaApi"]>> | ReturnType<GameplayApi["endRematchViaApi"]>, onMetadata?: (instance: FixtureConnection) => void, onRecover?: (instance: FixtureConnection) => void, readWagers?: (attempt: number, signal: AbortSignal | undefined) => WagerResponse | Promise<WagerResponse>, readMatch?: (attempt: number, input: Parameters<GameplayApi["readMatchSnapshotViaApi"]>[0], options: Parameters<GameplayApi["readMatchSnapshotViaApi"]>[1]) => MatchRecord | null | Promise<MatchRecord | null>, takeBootstrap?: typeof import("../src/services/initialGameBootstrap.ts").takeInitialGameBootstrap, ensureMatch?: (...args: Parameters<GameplayApi["ensureMatchViaApi"]>) => Partial<Awaited<ReturnType<GameplayApi["ensureMatchViaApi"]>>> | Promise<Partial<Awaited<ReturnType<GameplayApi["ensureMatchViaApi"]>>>>, surrender?: (request: Parameters<GameplayApi["surrenderMatchViaApi"]>[0]) => Partial<Awaited<ReturnType<GameplayApi["surrenderMatchViaApi"]>>> | Promise<Partial<Awaited<ReturnType<GameplayApi["surrenderMatchViaApi"]>>>>, records?: Map<string, string> }} FixtureOptions
  */
 /** @param {Pick<SessionUser, "uid"> & Partial<Omit<SessionUser, "uid">>} value @returns {SessionUser} */
 const sessionUser = (value) => ({
@@ -207,115 +165,13 @@ const wagerRecord = (patch = {}) => ({
 
 /** @param {unknown[] | string | undefined} entry @returns {Error} */
 function loggedError(entry) {
-  assert.ok(Array.isArray(entry) && entry[1] instanceof Error);
-  return entry[1];
+  const error = Array.isArray(entry) ? entry.at(-1) : undefined;
+  assert.ok(error instanceof Error);
+  return error;
 }
 
-const source = ts.createSourceFile(
-  "connection.ts",
-  readFileSync(
-    new URL("../src/connection/connection.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const declaration = source.statements.find(
-  (node) => ts.isClassDeclaration(node) && node.name?.text === "Connection",
-);
-assert.ok(declaration && ts.isClassDeclaration(declaration));
-const names = [
-  "beginConnectAttempt",
-  "isConnectAttemptActive",
-  "isContextActive",
-  "isCurrentAuthUser",
-  "registerObserverCleanup",
-  "unregisterObserverCleanup",
-  "cleanupObserverContext",
-  "clearAllObserverContexts",
-  "buildRuntimeContext",
-  "createGameSocket",
-  "activateContext",
-  "clearActiveContext",
-  "bumpSessionEpoch",
-  "isSessionEpochActive",
-  "createMatchContextGuard",
-  "requireWritableContext",
-  "detachFromMatchSession",
-  "detachMatchSession",
-  "fetchInviteWithPendingCreation",
-  "connectToGame",
-  "applyInviteMetadata",
-  "observeInviteMetadata",
-  "setWagerViewMatchId",
-  "cleanupInviteMetadataObserver",
-  "cleanupInviteReactionObserver",
-  "stopObservingAllMatches",
-  "getLatestMatchIdForActor",
-  "rematchTarget",
-  "getRematchSeriesDescriptor",
-  "pendingRematchIndexForCurrentPlayer",
-  "rematchIndexFromMatchId",
-  "getSameProfilePlayerUid",
-  "maybeRefreshContextAfterRematchMetadata",
-  "tryNavigateWatchOnlyToLatestApprovedMatch",
-  "sendRematchProposal",
-  "sendEndMatchIndicator",
-  "getRematchEndDelivery",
-  "isRematchEndPending",
-  "refreshRematchEndDeliveries",
-  "submitRematchEnd",
-  "reconcileRematchEnd",
-  "rematchSeriesEndIsIndicated",
-  "subscribeToAuthChanges",
-  "signIn",
-  "waitForInitialAuthState",
-  "surrender",
-  "moveDeliveryScope",
-  "isCurrentMoveBoard",
-  "recoverMoveBoard",
-];
-const methods = names.map((name) => {
-  const method = required(declaration).members.find(
-    (node) => node.name?.getText(source) === name,
-  );
-  assert.ok(method, `missing Connection.${name}`);
-  return method.getText(source);
-});
-const { outputText } = ts.transpileModule(
-  `class Connection { ${methods.join("\n")} }`.replaceAll(
-    "import.meta.env.DEV",
-    "false",
-  ),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
-const controllerSource = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const endMatchHandlers = [
-  "canEndOnlineMatch",
-  "syncOnlineRematchControls",
-  "didClickEndMatchButton",
-  "didReceiveRematchesSeriesEndIndicator",
-].map((name) => {
-  const handler = controllerSource.statements.find(
-    (node) => ts.isFunctionDeclaration(node) && node.name?.text === name,
-  );
-  return required(handler)
-    .getText(controllerSource)
-    .replace(/^export /, "");
-});
-const { outputText: endMatchHandlerOutput } = ts.transpileModule(
-  endMatchHandlers.join("\n"),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
-
+const { createOnlineRematchControls } =
+  await import("../src/game/onlineRematchControls.ts");
 /**
  * @param {ReturnType<typeof harness>} h
  * @param {{reconnecting?: boolean; waiting?: boolean; historical?: boolean}} [options]
@@ -339,7 +195,7 @@ function clickEndMatch(
     session,
     isWatchOnly: false,
     isWaitingForRematchResponse: waiting,
-    PrimaryActionType: { None: "none" },
+    restoreLiveBoardView: () => {},
     showPrimaryAction: () => h.events.ui.push("hide-primary"),
     setEndMatchConfirmed: () => {
       assert.ok(h.instance.rematchSeriesEndIsIndicated());
@@ -347,14 +203,9 @@ function clickEndMatch(
     },
     publishGameControlsContext: () => {},
     setEndMatchVisible: () => {},
-    applyBoardUiForCurrentView: () => {},
-
     triggerMoveHistoryPopupReload: () => {},
   };
-  return new Function(
-    ...Object.keys(dependencies),
-    `${endMatchHandlerOutput}\nreturn didClickEndMatchButton();`,
-  )(...Object.values(dependencies));
+  return createOnlineRematchControls(dependencies).didClickEndMatchButton();
 }
 
 /** @param {Partial<Metadata>} [overrides] @returns {Metadata} */
@@ -393,11 +244,14 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 /** @template [T=void] @returns {PromiseWithResolvers<T>} */
 const deferred = () => Promise.withResolvers();
 
-/** @param {FixtureOptions} [options] */
+/** @param {FixtureOptions & {metadataChannel?: typeof import("../src/connection/inviteMetadataChannel.ts").InviteMetadataChannel}} [options] */
 function harness({
   initial = response(),
+  metadataChannel,
   loginUid = "login",
+  sessionAuth = createTestSessionAuth(sessionUser({ uid: loginUid })),
   wagers = { invite: wagerRecord() },
+  submitMove = async () => assert.fail("unexpected move submission"),
   read,
   join,
   propose,
@@ -412,7 +266,9 @@ function harness({
   records = new Map(),
 } = {}) {
   class InviteMetadataChannel {
-    scheduledRefreshes = 0;
+    retryDelayMs = 0;
+    /** @type {number[]} */
+    scheduledRefreshes = [];
     /** @param {MetadataChannelOptions} dependencies */
     constructor(dependencies) {
       this.dependencies = dependencies;
@@ -429,8 +285,9 @@ function harness({
     requestRefresh() {
       this.refreshes++;
     }
-    scheduleRefresh() {
-      this.scheduledRefreshes++;
+    scheduleRefresh(retryAfterMs = 0) {
+      this.retryDelayMs = retryAfterMs;
+      this.scheduledRefreshes.push(retryAfterMs);
     }
     /** @param {Metadata} value @param {Viewer} [viewer] */
     emit(value, viewer) {
@@ -478,16 +335,14 @@ function harness({
       });
     }
   }
-  /** @type {{ reads: { inviteId: string, provider: import("../src/services/authApi.ts").AuthTokenProvider | undefined, signal: AbortSignal | undefined }[], legacyReads: string[], matchReads: (Parameters<GameplayApi["readMatchSnapshotViaApi"]>[0] & NonNullable<Parameters<GameplayApi["readMatchSnapshotViaApi"]>[1]>)[], bootstrapReads: ({ inviteId: string } & NonNullable<Parameters<typeof import("../src/services/gameBootstrapApi.ts").readGameBootstrapViaApi>[2]>)[], ensuredMatches: Parameters<GameplayApi["ensureMatchViaApi"]>[0][], recoveredMatches: MatchRecord[], surrenders: Parameters<GameplayApi["surrenderMatchViaApi"]>[0][], auth: string[], home: Parameters<typeof import("../src/session/sessionTransitionPort.ts").transitionToHome>[0][], ui: string[], observed: [string, string][], channels: InviteMetadataChannel[], metadata: [Metadata["hostRematches"], Metadata["guestRematches"]][], errors: (unknown[] | string)[], wagering: WagerClientContract["wagers"][], wagerReads: { inviteId: string, provider: import("../src/services/authApi.ts").AuthTokenProvider | undefined, signal: AbortSignal | undefined }[], wagerChannels: InviteWagersChannel[], wagerStates: { matchId: string | null, state: WagerState | null }[], frozenRefreshes: number }} */
+  /** @type {{ reads: { inviteId: string, provider: import("../src/services/authApi.ts").AuthTokenProvider | undefined, signal: AbortSignal | undefined }[], matchReads: (Parameters<GameplayApi["readMatchSnapshotViaApi"]>[0] & NonNullable<Parameters<GameplayApi["readMatchSnapshotViaApi"]>[1]>)[], bootstrapReads: ({ inviteId: string, loginUid: string | undefined } & NonNullable<Parameters<typeof import("../src/services/gameBootstrapApi.ts").readGameBootstrapViaApi>[2]>)[], ensuredMatches: Parameters<GameplayApi["ensureMatchViaApi"]>[0][], recoveredMatches: MatchRecord[], surrenders: Parameters<GameplayApi["surrenderMatchViaApi"]>[0][], home: Parameters<typeof import("../src/session/sessionTransitionPort.ts").transitionToHome>[0][], ui: string[], observed: [string, string][], channels: InviteMetadataChannel[], metadata: [Metadata["hostRematches"], Metadata["guestRematches"]][], errors: (unknown[] | string)[], wagering: WagerClientContract["wagers"][], wagerReads: { inviteId: string, provider: import("../src/services/authApi.ts").AuthTokenProvider | undefined, signal: AbortSignal | undefined }[], wagerChannels: InviteWagersChannel[], wagerStates: { matchId: string | null, state: WagerState | null }[], frozenRefreshes: number }} */
   const events = {
     reads: [],
-    legacyReads: [],
     matchReads: [],
     bootstrapReads: [],
     ensuredMatches: [],
     recoveredMatches: [],
     surrenders: [],
-    auth: [],
     home: [],
     ui: [],
     observed: [],
@@ -500,26 +355,22 @@ function harness({
     wagerStates: [],
     frozenRefreshes: 0,
   };
-  /** @type {Map<string, () => void>} */
-  const cleanups = new Map();
   /** @type {Map<string, number>} */
   const counters = new Map();
+  /** @type {WeakMap<import("../src/services/authApi.ts").AuthTokenProvider, string | undefined>} */
+  const providerUids = new WeakMap();
   /** @type {Map<string, import("../src/utils/storage.ts").PendingAutomatchOperation>} */
   const operations = new Map();
   /** @type {FixtureConnection} */
   let instance;
-  /** @type {Parameters<FixtureAuth["onAuthStateChanged"]>[0] | undefined} */
-  let authCallback;
   let currentResponse = initial;
   /** @type {WagerState | null} */
   let publishedWagerState = null;
   const noop = () => undefined;
+  /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
   const dependencies = {
+    sessionAuth,
     navigator: { onLine: true },
-    isUnconditionalRematchEnd,
-    RematchEndDelivery,
-    rematchEndDeliveryStorageKey,
-    REMATCH_END_STORAGE_PREFIX,
     window: {
       sessionStorage: /** @satisfies {Storage} */ ({
         clear: () => records.clear(),
@@ -533,23 +384,8 @@ function harness({
         },
       }),
     },
-    moveDeliveryStorageKey,
-    isCompletedMatchPair,
-    InviteMetadataState,
-    rematchSeriesEqual,
-    selectInviteMatch,
+    submitMoveViaApi: submitMove,
     takeInitialGameBootstrap: takeBootstrap,
-    GameBootstrapApiError,
-    isAutoInviteId,
-    /** @type {(value: WagerState | null) => WagerState | null} */
-    summarizeWagerState: (value) => value,
-    getApprovedRematchIndices,
-    parseInviteMatchIndex,
-    getLatestApprovedRematchIndex,
-    getNextRematchProposalIndex,
-    isPendingRematchForActor,
-    GameplayApiError,
-    rematchSeriesEnded,
     storage: {
       /** @type {typeof import("../src/utils/storage.ts").storage.getPendingAutomatchOperation} */
       getPendingAutomatchOperation: (uid) => operations.get(uid) ?? null,
@@ -561,21 +397,7 @@ function harness({
       /** @type {typeof import("../src/utils/storage.ts").storage.getPlayerEmojiAura} */
       getPlayerEmojiAura: () => "none",
     },
-    InviteMetadataChannel,
-    GameSocket,
-    InviteWagersChannel,
-    /** @type {typeof import("../src/services/inviteWagersApi.ts").createInviteWagersSocketProtocols} */
-    createInviteWagersSocketProtocols: (token) => [
-      "mons-invite-wagers-v1",
-      `bearer.${token}`,
-    ],
-    /** @type {typeof import("../src/services/inviteWagersApi.ts").readInviteWagersViaApi} */
-    readInviteWagersViaApi: async (inviteId, provider, options) => {
-      events.wagerReads.push({ inviteId, provider, signal: options?.signal });
-      return readWagers
-        ? readWagers(events.wagerReads.length, options?.signal)
-        : { ok: true, snapshot: { inviteId, revision: 1, wagers } };
-    },
+    InviteMetadataChannel: metadataChannel ?? InviteMetadataChannel,
     /** @type {typeof import("../src/services/inviteMetadataApi.ts").readInviteMetadataViaApi} */
     readInviteMetadataViaApi: async (inviteId, provider, options) => {
       events.reads.push({ inviteId, provider, signal: options?.signal });
@@ -585,7 +407,11 @@ function harness({
     },
     /** @type {typeof import("../src/services/gameBootstrapApi.ts").readGameBootstrapViaApi} */
     readGameBootstrapViaApi: async (inviteId, provider, options) => {
-      events.bootstrapReads.push({ inviteId, ...options });
+      events.bootstrapReads.push({
+        inviteId,
+        loginUid: providerUids.get(required(provider)),
+        ...options,
+      });
       const metadata = await dependencies.readInviteMetadataViaApi(
         inviteId,
         provider,
@@ -636,11 +462,6 @@ function harness({
         },
       };
     },
-    /** @type {typeof import("../src/services/inviteMetadataApi.ts").createInviteMetadataSocketProtocols} */
-    createInviteMetadataSocketProtocols: (token) => [
-      "mons-invite-metadata-v1",
-      `bearer.${token}`,
-    ],
     /** @type {GameplayApi["joinInviteViaApi"]} */
     joinInviteViaApi: async (...args) => {
       events.ui.push("join-request");
@@ -689,13 +510,6 @@ function harness({
         ...(surrender ? await surrender(request) : {}),
       };
     },
-    /** @type {(database: unknown, path: string) => string} */
-    ref: (_db, path) => path,
-    /** @type {(path: string) => Promise<never>} */
-    get: async (path) => {
-      events.legacyReads.push(path);
-      assert.fail(`unexpected legacy read: ${path}`);
-    },
     /** @type {GameplayApi["readMatchSnapshotViaApi"]} */
     readMatchSnapshotViaApi: async (input, options = {}) => {
       events.matchReads.push({ ...input, ...options });
@@ -735,19 +549,17 @@ function harness({
         ...(ensureMatch ? await ensureMatch(input, provider) : {}),
       };
     },
-    off: noop,
     getPlayersEmojiId: () => 1,
     /** @type {typeof import("../src/session/sessionTransitionPort.ts").transitionToHome} */
     transitionToHome: async (options) => {
       events.home.push(options);
       instance.detachFromMatchSession();
     },
-    /** @type {(notFound: boolean) => void} */
-    didFailToLoadGame: (notFound) => {
-      events.ui.push(notFound ? "not-found" : "load-failed");
+    setGameLoadStatus: (status) => {
+      if (status !== "ready")
+        events.ui.push(status === "unavailable" ? "load-failed" : status);
     },
     didReceiveInitialWagers: () => events.ui.push("wagers-known"),
-    didFailToLoadPendingInvite: () => events.ui.push("pending-failed"),
     didFindInviteThatCanBeJoined: () => events.ui.push("join-button"),
     enterWatchOnlyMode: () => events.ui.push("watch"),
     /** @type {typeof import("../src/game/gameController.ts").didRecoverMyMatch} */
@@ -770,22 +582,6 @@ function harness({
     didJustCreateRematchProposalSuccessfully: () =>
       events.ui.push("proposal-created"),
     failedToCreateRematchProposal: () => events.ui.push("proposal-failed"),
-    setCurrentWagerMatch: () => {
-      publishedWagerState = null;
-    },
-    getWagerState: () => publishedWagerState,
-    /** @type {typeof import("../src/game/wagerState.ts").setWagerState} */
-    setWagerState: (matchId, state) => {
-      publishedWagerState = state;
-      events.wagerStates.push({ matchId, state });
-    },
-    /** @type {typeof import("../src/game/wagerState.ts").syncCurrentWagerMatchState} */
-    syncCurrentWagerMatchState: (matchId, state) => {
-      publishedWagerState = state;
-      events.wagerStates.push({ matchId, state });
-      events.wagering.push(probeWager(instance.wagerClient).wagers);
-    },
-    isWagerClientUpdateRequired: () => false,
     /** @type {(key: string) => void} */
     incrementLifecycleCounter: (key) => {
       counters.set(key, (counters.get(key) ?? 0) + 1);
@@ -800,70 +596,25 @@ function harness({
       error: (...args) => events.errors.push(args),
     }),
   };
-  const Constructor = /** @type {new () => FixtureConnection} */ (
-    new Function(
-      ...Object.keys(dependencies),
-      `${outputText}\nreturn Connection;`,
-    )(...Object.values(dependencies))
-  );
   instance = Object.assign(
-    new Constructor(),
+    /** @type {FixtureConnection} */ (
+      /** @type {unknown} */ (createTestConnection(dependencies))
+    ),
     /** @satisfies {Partial<FixtureConnection>} */ ({
-      auth: {
-        currentUser: sessionUser({ uid: loginUid }),
-        authStateReady: async () => {},
-        signInAnonymously: async () => {},
-        getTokenRemainingMs: () => 300_000,
-        onAuthStateChanged: (callback) => {
-          authCallback = callback;
-          return noop;
-        },
-      },
       currentUid: loginUid,
-      authUnsubscribers: new Set(),
       sessionEpoch: 1,
-      connectAttemptId: 0,
-      nextContextId: 1,
       activeContext: null,
-      rematchEndDeliveries: new Map(),
-      moveDeliveries: new Map(),
-      reconcilingMoveKeys: new Set(),
-      confirmedSurrenders: new Set(),
-      pendingSurrenders: new Map(),
-      pendingMatchCompletions: new Map(),
-      moveRecoveryTimers: new Map(),
-      moveReconnectCooldownMs: 0,
-      moveReconnectLastAttemptAt: 0,
-      moveReconnectInFlight: false,
-      reconnectAfterMatchUpdateFailure: noop,
-      getMoveDelivery: (scope, match) => {
-        const delivery = {
-          scope,
-          confirmationVersion: 0,
-          reconcile: () => match,
-          resume: noop,
-          suspend: noop,
-          pause: noop,
-          flush: async () => {},
-          hasPendingMoves: false,
-        };
-        instance.moveDeliveries.set(moveDeliveryStorageKey(scope), delivery);
-        return delivery;
-      },
-      flushPendingMoves: async () => {},
-      refreshMoveDeliveries: noop,
-      matchRefs: {},
-      observedMatchSnapshots: new Map(),
-      matchPresentations: new Map(),
-      getUserBoundAuthTokenProvider: (expectedUid = loginUid) => {
-        events.auth.push(expectedUid);
-        return Object.assign(async () => "header.payload.signature", {
+      getUserBoundAuthTokenProvider: (expectedUid) => {
+        const provider = Object.assign(async () => "header.payload.signature", {
           assertCurrentUser: () =>
-            assert.equal(instance.auth.currentUser?.uid, expectedUid),
+            assert.equal(
+              instance.auth.currentUser?.uid,
+              expectedUid ?? loginUid,
+            ),
         });
+        providerUids.set(provider, expectedUid);
+        return provider;
       },
-      hasPendingInviteCreationFor: () => false,
-      waitForPendingInviteCreation: async () => false,
       notifyNavigationGamesChanged: noop,
       logContextEvent: noop,
       setSameProfilePlayerUid: (uid) => {
@@ -884,22 +635,6 @@ function harness({
       observeMatch: (uid, matchId) => events.observed.push([uid, matchId]),
       refreshTokenIfNeeded: async () => events.ui.push("refresh-claims"),
       getCachedHistoricalMatchPair: () => null,
-      observerRegistry: {
-        register(contextId, key, cleanup) {
-          const name = `${contextId}:${key}`;
-          if (cleanups.has(name)) return false;
-          cleanups.set(name, cleanup);
-          return true;
-        },
-        unregister: (contextId, key) => cleanups.delete(`${contextId}:${key}`),
-        cleanupContext: (contextId) => {
-          for (const [key, cleanup] of cleanups)
-            if (key.startsWith(`${contextId}:`)) cleanup();
-        },
-        clear: () => {
-          for (const cleanup of cleanups.values()) cleanup();
-        },
-      },
     }),
   );
   instance.automatchClient = createAutomatchObservationClient(
@@ -929,17 +664,35 @@ function harness({
         ? dependencies.incrementLifecycleCounter("connectionObservers")
         : dependencies.decrementLifecycleCounter("connectionObservers"),
     wagerStore: {
-      getWagerState: dependencies.getWagerState,
-      setWagerState: dependencies.setWagerState,
-      setCurrentWagerMatch: dependencies.setCurrentWagerMatch,
-      syncCurrentWagerMatchState: dependencies.syncCurrentWagerMatchState,
+      setCurrentWagerMatch: () => {
+        publishedWagerState = null;
+      },
+      getWagerState: () => publishedWagerState,
+      /** @type {typeof import("../src/game/wagerState.ts").setWagerState} */
+      setWagerState: (matchId, state) => {
+        publishedWagerState = state;
+        events.wagerStates.push({ matchId, state });
+      },
+      /** @type {typeof import("../src/game/wagerState.ts").syncCurrentWagerMatchState} */
+      syncCurrentWagerMatchState: (matchId, state) => {
+        publishedWagerState = state;
+        events.wagerStates.push({ matchId, state });
+        events.wagering.push(probeWager(instance.wagerClient).wagers);
+      },
     },
     onInitialWagers: dependencies.didReceiveInitialWagers,
-    createWagerChannel: (options) =>
-      new dependencies.InviteWagersChannel(options),
+    createWagerChannel: (options) => new InviteWagersChannel(options),
   });
-  wagerHarness.dependencies.api.readInviteWagersViaApi =
-    dependencies.readInviteWagersViaApi;
+  wagerHarness.dependencies.api.readInviteWagersViaApi = async (
+    inviteId,
+    provider,
+    options,
+  ) => {
+    events.wagerReads.push({ inviteId, provider, signal: options?.signal });
+    return readWagers
+      ? readWagers(events.wagerReads.length, options?.signal)
+      : { ok: true, snapshot: { inviteId, revision: 1, wagers } };
+  };
   instance.wagerClient = wagerHarness.client;
   probeWager(instance.wagerClient).miningFrozenPoller =
     instance.miningFrozenPoller;
@@ -952,7 +705,6 @@ function harness({
     events,
     counters,
     operations,
-    cleanups,
     setResponse: (/** @type {MetadataResponse} */ value) => {
       currentResponse = value;
     },
@@ -966,50 +718,40 @@ function harness({
     authChange: (
       /** @type {(Pick<SessionUser, "uid"> & Partial<Omit<SessionUser, "uid">>) | null} */ user,
     ) => {
-      instance.auth.currentUser = user === null ? null : sessionUser(user);
-      required(authCallback)(instance.auth.currentUser);
+      sessionAuth.emit(user === null ? null : sessionUser(user));
     },
   };
 }
 
 /** @param {{ synchronousUser?: (Pick<SessionUser, "uid"> & Partial<Omit<SessionUser, "uid">>) | null }} [options] */
 function signInHarness({ synchronousUser = null } = {}) {
-  const h = harness();
+  const sessionAuth = createTestSessionAuth();
+  const h = harness({ sessionAuth });
+  const initialListeners = sessionAuth.listenerCount();
   const creation = deferred();
-  /** @type {Set<Parameters<FixtureAuth["onAuthStateChanged"]>[0]>} */
-  const listeners = new Set();
   let creates = 0;
   let unsubscribes = 0;
-  h.instance.auth = {
-    currentUser: null,
-    getTokenRemainingMs: () => 300_000,
-    authStateReady: async () => {},
-    onAuthStateChanged(listener) {
-      listeners.add(listener);
-      if (synchronousUser)
-        h.instance.auth.currentUser = sessionUser(synchronousUser);
-      listener(h.instance.auth.currentUser);
-      return () => {
-        unsubscribes++;
-        listeners.delete(listener);
-      };
-    },
-    signInAnonymously() {
-      creates++;
-      return creation.promise;
-    },
+  const subscribe = sessionAuth.onAuthStateChanged;
+  sessionAuth.onAuthStateChanged = (listener) => {
+    const unsubscribe = subscribe(listener);
+    if (synchronousUser) sessionAuth.currentUser = sessionUser(synchronousUser);
+    listener(sessionAuth.currentUser);
+    return () => {
+      unsubscribes++;
+      unsubscribe();
+    };
+  };
+  sessionAuth.signInAnonymously = () => {
+    creates++;
+    return creation.promise;
   };
   return {
     ...h,
     creation,
-    listeners,
+    signInListeners: () => sessionAuth.listenerCount() - initialListeners,
     creates: () => creates,
     unsubscribes: () => unsubscribes,
-    /** @param {Pick<SessionUser, "uid"> & Partial<Omit<SessionUser, "uid">>} user */
-    publish(user) {
-      h.instance.auth.currentUser = sessionUser(user);
-      for (const listener of listeners) listener(h.instance.auth.currentUser);
-    },
+    publish: h.authChange,
   };
 }
 
@@ -1025,13 +767,13 @@ test("sign-in waiters return a published replacement while anonymous creation is
     try {
       await settle();
       assert.equal(h.creates(), 1);
-      assert.equal(h.listeners.size, 1);
+      assert.equal(h.signInListeners(), 1);
       assert.equal(result, "pending");
       h.publish({ uid: "replacement" });
       await settle();
       assert.equal(result, "replacement");
       assert.equal(await signingIn, "replacement");
-      assert.equal(h.listeners.size, 0);
+      assert.equal(h.signInListeners(), 0);
       assert.equal(h.unsubscribes(), 1);
       if (lateFailure)
         required(h.creation.reject)(new Error("old-anonymous-create-failed"));
@@ -1050,10 +792,10 @@ test("a failed anonymous creation without a published user releases the sign-in 
   const h = signInHarness();
   const signingIn = h.instance.signIn();
   await settle();
-  assert.equal(h.listeners.size, 1);
+  assert.equal(h.signInListeners(), 1);
   required(h.creation.reject)(new Error("anonymous-create-unavailable"));
   assert.equal(await signingIn, undefined);
-  assert.equal(h.listeners.size, 0);
+  assert.equal(h.signInListeners(), 0);
   assert.equal(h.unsubscribes(), 1);
   assert.equal(h.events.errors.length, 1);
   assert.match(
@@ -1073,7 +815,7 @@ test("a synchronous auth notification also releases the sign-in listener", async
   try {
     await settle();
     assert.equal(result, "replacement");
-    assert.equal(h.listeners.size, 0);
+    assert.equal(h.signInListeners(), 0);
     assert.equal(h.unsubscribes(), 1);
     required(h.creation.resolve)();
     assert.equal(await signingIn, "replacement");
@@ -1098,20 +840,21 @@ test("game bootstrap preserves linked-login actors and recovers before independe
       },
     }),
   };
-  const h = harness({ wagers });
+  const loginUid = "linked-login";
+  const h = harness({ wagers, loginUid });
   await h.connect();
   assert.deepEqual(
     h.events.matchReads.map(({ playerId, matchId }) => ({ playerId, matchId })),
     [{ playerId: "host", matchId: "invite" }],
   );
   assert.ok(required(h.events.matchReads[0]).signal instanceof AbortSignal);
-  assert.deepEqual(h.events.legacyReads, []);
   assert.equal(h.events.wagerReads.length, 1);
-  assert.equal(required(h.instance.activeContext).loginUid, "login");
+  assert.equal(required(h.instance.activeContext).loginUid, loginUid);
   assert.equal(required(h.instance.activeContext).actorUid, "host");
   assert.equal(h.events.wagering[0], null);
   assert.deepEqual(probeWager(h.instance.wagerClient).wagers, wagers);
   assert.equal(h.events.bootstrapReads.length, 1);
+  assert.equal(required(h.events.bootstrapReads[0]).loginUid, loginUid);
   assert.ok(
     h.events.ui.indexOf("recover") < h.events.ui.indexOf("wagers-known"),
   );
@@ -1188,7 +931,6 @@ test("prefetched bootstrap is reused only while no matching move recovery has st
       await delivery.flush();
       assert.equal(delivery.confirmationVersion, 1);
       h.instance.moveDeliveries.set(moveDeliveryStorageKey(scope), delivery);
-      h.instance.getMoveDelivery = () => required(delivery);
     };
     if (recoveryTiming === "before-adoption") {
       required(pending.resolve)(prefetched);
@@ -1314,27 +1056,41 @@ test("a loaded game remains available while wagers are unknown and rejects wager
 test("bootstrap reconciliation captures the delivery revision before an in-flight acknowledgment", async () => {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").GameSessionMatch | null>} */
   const pending = deferred();
+  /** @type {PromiseWithResolvers<Awaited<ReturnType<GameplayApi["submitMoveViaApi"]>>>} */
+  const ack = deferred();
+  const submissions = [];
   const h = harness({
-    readMatch: (/** @type {number} */ attempt) =>
-      attempt === 1 ? match : pending.promise,
+    readMatch: (attempt) => (attempt === 1 ? match : pending.promise),
+    submitMove: async (request) => {
+      submissions.push(request);
+      return ack.promise;
+    },
   });
   await h.connect();
-  const delivery = [...h.instance.moveDeliveries.values()][0];
-  required(delivery).confirmationVersion = 4;
-  let captured;
-  required(delivery).reconcile = (_remote, revision) => {
-    captured = revision;
-    return { fen: "confirmed-newer", flatMovesString: "confirmed-move" };
-  };
-  h.instance.getMoveDelivery = () => required(delivery);
+  h.instance.sendMove("move1", "confirmed-newer", "invite");
+  const delivery = required([...h.instance.moveDeliveries.values()][0]);
+  assert.equal(delivery.hasPendingMoves, true);
+  const revision = delivery.confirmationVersion;
   h.instance.connectToGame("login", "invite", false);
   await settle();
-  required(delivery).confirmationVersion = 5;
-  required(pending.resolve)(match);
+  assert.equal(h.events.bootstrapReads.length, 2);
+  ack.resolve({
+    ok: true,
+    inviteId: "invite",
+    matchId: "invite",
+    actorUid: "host",
+    outcome: "applied",
+  });
+  await settle();
+  assert.equal(delivery.confirmationVersion, revision + 1);
+  pending.resolve(match);
   await settle();
   assert.deepEqual(h.events.errors, []);
-  assert.equal(captured, 4);
+  assert.equal(submissions.length, 1);
+  assert.equal(delivery.hasPendingMoves, false);
+  assert.equal(h.events.recoveredMatches.length, 2);
   assert.equal(required(h.instance.myMatch).fen, "confirmed-newer");
+  assert.equal(required(h.instance.myMatch).flatMovesString, "move1");
   h.instance.detachFromMatchSession();
 });
 
@@ -1374,7 +1130,6 @@ test("a canceled bootstrap cannot resume a replacement attempt's suspended move 
     suspended = false;
     resumes++;
   };
-  h.instance.getMoveDelivery = () => required(delivery);
   h.instance.connectToGame("login", "invite", false);
   await settle();
   assert.equal(suspended, true);
@@ -1417,7 +1172,6 @@ test("a reconnect triggered during hydration retains the replacement delivery su
     suspended = false;
     resumes++;
   };
-  h.instance.getMoveDelivery = () => required(delivery);
   reconnectOnHydration = true;
   const previousUiCount = h.events.ui.length;
   const previousObserverCount = h.events.observed.length;
@@ -1471,54 +1225,515 @@ test("newer accepted rematch metadata forces a fresh matching bootstrap before h
   h.instance.detachFromMatchSession();
 });
 
-for (const failure of [
+const transientBootstrapFailures = [
   new GameBootstrapApiError("http-503", 503),
   new GameBootstrapApiError("http-429", 429, 60_000),
+  new SessionApiError("unavailable", "session refresh unavailable", 503),
+  new SessionApiError(
+    "unavailable",
+    "session refresh rate limited",
+    429,
+    60_000,
+  ),
+  new SessionNetworkError(),
   new GameBootstrapApiError("timeout"),
   new TypeError("network unavailable"),
+];
+for (const failure of transientBootstrapFailures) {
+  for (const afterEnsure of [false, true]) {
+    const stage = afterEnsure
+      ? "after participant creation"
+      : "on the initial read";
+    test(`rematch retries once for ${failure.message} ${stage} and keeps the pending load`, async () => {
+      const approved = snapshot({
+        revision: 2,
+        hostRematches: { state: "open", indices: [1] },
+        guestRematches: { state: "open", indices: [1] },
+      });
+      const retry = deferred();
+      const failedRead = afterEnsure ? 3 : 2;
+      const h = harness({
+        readMatch: (attempt) => (afterEnsure && attempt === 2 ? null : match),
+        read: async (attempt) => {
+          if (attempt === 1) return response();
+          if (attempt < failedRead) return response(approved);
+          if (attempt === failedRead) throw failure;
+          await retry.promise;
+          return response(approved);
+        },
+      });
+      await h.connect();
+      const channel = required(h.channel());
+      channel.emit(approved);
+      await settle();
+      assert.equal(loggedError(h.events.errors[0]), failure);
+      assert.equal(h.instance.activeContext?.matchId, "invite");
+      assert.equal(channel.stops, 0);
+      assert.deepEqual(channel.scheduledRefreshes, [
+        "retryAfterMs" in failure ? (failure.retryAfterMs ?? 0) : 0,
+      ]);
+      assert.equal(h.events.ensuredMatches.length, afterEnsure ? 1 : 0);
+      assert.equal(channel.dependencies.needsHttpRefresh?.(), true);
+
+      if (channel.retryDelayMs) {
+        channel.emit(approved, response(approved).viewer);
+        await settle();
+        assert.equal(h.events.bootstrapReads.length, failedRead);
+        channel.retryDelayMs = 0;
+      }
+      channel.emit(approved, response(approved).viewer);
+      await settle();
+      channel.emit({ ...approved, revision: 3 });
+      await settle();
+      assert.equal(h.events.bootstrapReads.length, failedRead + 1);
+      assert.equal(h.events.metadata.length, 1);
+      retry.resolve();
+      await settle();
+      assert.equal(h.instance.activeContext?.matchId, "invite1");
+      assert.equal(channel.stops, 1);
+      assert.equal(h.events.ensuredMatches.length, afterEnsure ? 1 : 0);
+      assert.equal(h.events.errors.length, 1);
+      h.instance.detachFromMatchSession();
+    });
+  }
+}
+
+for (const failure of [
+  new SessionNetworkError(),
+  new SessionApiError("unavailable", "session refresh failed", 503),
+  new SessionApiError("unavailable", "session rate limited", 429, 60_000),
 ]) {
-  test(`unchanged rematch metadata retries once after ${failure.message} without restarting a pending load`, async () => {
+  test(`both rematch and metadata reads recover after ${failure.message}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { metadataChannel, emit, wake } = createMetadataFeed();
     const approved = snapshot({
       revision: 2,
       hostRematches: { state: "open", indices: [1] },
       guestRematches: { state: "open", indices: [1] },
     });
-    const retry = deferred();
     const h = harness({
-      read: async (attempt) => {
+      metadataChannel,
+      read(attempt) {
         if (attempt === 1) return response();
-        if (attempt === 2) throw failure;
-        await retry.promise;
+        if (attempt <= 3) throw failure;
         return response(approved);
       },
     });
+    t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
-    const channel = required(h.channel());
-    channel.emit(approved);
+    emit(approved);
     await settle();
-    assert.equal(loggedError(h.events.errors[0]), failure);
-    assert.equal(h.instance.activeContext?.matchId, "invite");
-    assert.equal(channel.stops, 0);
-    assert.equal(channel.scheduledRefreshes, 1);
-    assert.equal(channel.dependencies.needsHttpRefresh?.(), true);
-
-    channel.emit(approved, response(approved).viewer);
-    await settle();
-    channel.emit({ ...approved, revision: 3 });
-    await settle();
-    assert.equal(h.events.bootstrapReads.length, 3);
-    assert.equal(h.events.metadata.length, 1);
-    retry.resolve();
-    await settle();
+    for (const count of [2, 3]) {
+      if (failure.retryAfterMs) wake();
+      t.mock.timers.tick(
+        (failure.retryAfterMs ?? INVITE_METADATA_REFRESH_MS) - 1,
+      );
+      await settle();
+      assert.equal(h.events.reads.length, count);
+      assert.equal(h.instance.activeContext?.matchId, "invite");
+      t.mock.timers.tick(1);
+      await settle();
+    }
     assert.equal(h.instance.activeContext?.matchId, "invite1");
-    assert.equal(channel.stops, 1);
-    assert.equal(h.events.errors.length, 1);
-    h.instance.detachFromMatchSession();
   });
 }
 
+test("ending a rematch during Retry-After updates the host and retires the retry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { metadataChannel, emit, wake } = createMetadataFeed();
+  const ended = snapshot({
+    revision: 3,
+    hostRematches: { state: "ended", indices: [1] },
+  });
+  const h = harness({
+    metadataChannel,
+    read(attempt) {
+      if (attempt === 1) return response();
+      if (attempt === 2)
+        throw new GameBootstrapApiError("http-429", 429, 60_000);
+      return response(ended);
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const original = h.instance.activeContext;
+  emit(
+    snapshot({ revision: 2, hostRematches: { state: "open", indices: [1] } }),
+  );
+  await settle();
+  wake();
+  await settle();
+  assert.equal(h.events.reads.length, 2);
+  emit(ended);
+  await settle();
+  assert.ok(h.events.ui.includes("ended"));
+  t.mock.timers.tick(60_000);
+  await settle();
+  wake();
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.instance.activeContext, original);
+});
+
+function createMetadataFeed() {
+  /** @type {{ wake?: () => void; emit?: (value: Metadata) => void }} */
+  const controls = {};
+  return {
+    emit: (/** @type {Metadata} */ value) => required(controls.emit)(value),
+    wake: () => required(controls.wake)(),
+    metadataChannel: class extends ActualInviteMetadataChannel {
+      /** @param {MetadataChannelOptions} options */
+      constructor(options) {
+        super({
+          ...options,
+          now: Date.now,
+          feed(listener) {
+            listener.onAttach();
+            controls.emit = (value) => listener.onMessage(value, () => true);
+            return () => {};
+          },
+          addWakeListener(listener) {
+            controls.wake = listener;
+            return () => {};
+          },
+        });
+      }
+    },
+  };
+}
+
+for (const outcome of ["joining", "watching", "ending a pending rematch"]) {
+  test(`${outcome} recovers after Retry-After even when a new snapshot arrives`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const ending = outcome === "ending a pending rematch";
+    const initial = ending
+      ? response(snapshot({ hostRematches: { state: "open", indices: [1] } }))
+      : response(snapshot({ guestId: null }), {
+          role: "watch",
+          actorUid: null,
+        });
+    const updated = ending
+      ? response(
+          snapshot({
+            revision: 3,
+            hostRematches: { state: "ended", indices: [1] },
+          }),
+        )
+      : response(
+          snapshot({ revision: 3 }),
+          outcome === "joining"
+            ? { role: "guest", actorUid: "guest" }
+            : initial.viewer,
+        );
+    const join = deferred();
+    const failedRead = ending ? 2 : 3;
+    const failure = new GameBootstrapApiError("http-429", 429, 60_000);
+    const { metadataChannel, emit, wake } = createMetadataFeed();
+    const h = harness({
+      initial,
+      metadataChannel,
+      read(attempt) {
+        if (attempt === failedRead) throw failure;
+        return attempt < failedRead ? initial : updated;
+      },
+      async join() {
+        await join.promise;
+        return {};
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    if (!ending) {
+      h.instance.connectToGame("login", "invite", true);
+      await settle();
+      assert.ok(h.events.ui.includes("join-request"));
+    }
+    emit({ ...updated.snapshot, revision: 2 });
+    await settle();
+    join.resolve();
+    await settle();
+    assert.equal(loggedError(h.events.errors[0]), failure);
+    assert.ok(h.events.ui.includes("retrying"));
+    emit(updated.snapshot);
+    if (outcome !== "watching") wake();
+    t.mock.timers.tick(59_999);
+    await settle();
+    assert.equal(h.events.reads.length, failedRead);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, failedRead + 1);
+    assert.equal(
+      h.events.bootstrapReads.at(-1)?.selection,
+      ending ? "approved" : "current",
+    );
+    assert.equal(h.instance.activeContext?.matchId, "invite");
+    assert.equal(h.instance.activeContext?.role, updated.viewer.role);
+    assert.equal(h.events.ui.includes("watch"), outcome === "watching");
+    assert.equal(
+      h.events.ui.filter((value) => value === "join-request").length,
+      ending ? 0 : 1,
+    );
+    assert.equal(h.events.errors.length, 1);
+  });
+}
+
+for (const failure of [
+  "missing invite",
+  "participant creation failed",
+  "missing participant",
+]) {
+  test(`an automatic admission retry reports a terminal failure on ${failure}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const initial = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const paired = response(snapshot({ revision: 2 }), {
+      role: "guest",
+      actorUid: "guest",
+    });
+    const { metadataChannel, emit, wake } = createMetadataFeed();
+    const h = harness({
+      initial,
+      metadataChannel,
+      read(attempt) {
+        if (attempt === 1) return initial;
+        if (attempt === 2)
+          throw new GameBootstrapApiError("http-429", 429, 60_000);
+        if (attempt === 4 && failure === "missing invite")
+          throw new GameBootstrapApiError("http-404", 404);
+        return paired;
+      },
+      readMatch: () => null,
+      ensureMatch() {
+        if (failure === "participant creation failed")
+          throw new Error("unavailable");
+        return { match };
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    emit(paired.snapshot);
+    await settle();
+    assert.equal(h.events.ui.at(-1), "retrying");
+    t.mock.timers.tick(60_000);
+    await settle();
+    const missing = failure === "missing invite";
+    assert.equal(h.events.ensuredMatches.length, missing ? 0 : 1);
+    assert.equal(h.events.ui.at(-1), missing ? "not-found" : "load-failed");
+    const reads = h.events.reads.length;
+    wake();
+    await settle();
+    t.mock.timers.tick(30_000);
+    await settle();
+    assert.equal(h.events.reads.length, reads);
+    assert.equal(h.events.ensuredMatches.length, missing ? 0 : 1);
+    assert.equal(h.instance.activeContext, null);
+  });
+}
+
+const terminalSessionFailures = [
+  new SessionApiError("session-revoked", "session ended", 401),
+  new SessionApiError("unavailable", "invalid session response"),
+  new SessionApiError("unavailable", "session not found", 404),
+];
+for (const { stage, failure } of [
+  ...[
+    new InviteMetadataApiError("http-409", 409),
+    new InviteMetadataApiError("http-403", 403),
+    new InviteMetadataApiError("invalid-response"),
+    ...terminalSessionFailures,
+  ].map((failure) => ({ stage: "metadata", failure })),
+  ...[
+    new GameBootstrapApiError("http-403", 403),
+    ...terminalSessionFailures,
+  ].map((failure) => ({ stage: "bootstrap", failure })),
+]) {
+  test(`a rate-limited join stops on ${failure.message} during ${stage}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const initial = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const { metadataChannel, wake } = createMetadataFeed();
+    const failedRead = stage === "metadata" ? 3 : 4;
+    const h = harness({
+      initial,
+      metadataChannel,
+      read(attempt) {
+        if (attempt === 2)
+          throw new GameBootstrapApiError("http-429", 429, 60_000);
+        if (attempt === failedRead) {
+          if (failure.code === "session-revoked") h.authChange(null);
+          throw failure;
+        }
+        return initial;
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    await h.connect();
+    h.instance.connectToGame("login", "invite", true);
+    await settle();
+    assert.equal(h.events.ui.at(-1), "retrying");
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(h.events.ui.at(-1), "load-failed");
+    assert.equal(h.instance.activeContext, null);
+    assert.equal(h.instance.live.observers.size, 0);
+    t.mock.timers.tick(30_000);
+    await settle();
+    wake();
+    await settle();
+    assert.equal(h.events.reads.length, failedRead);
+    assert.equal(h.events.ui.at(-1), "load-failed");
+    assert.equal(
+      h.events.ui.filter((event) => event === "load-failed").length,
+      1,
+    );
+    assert.ok(!h.events.ui.includes("join-request"));
+  });
+}
+
+for (const transition of ["logout", "account switch", "navigation"]) {
+  test(`${transition} cancels a pending join retry without showing a load error`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const initial = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const h = harness({
+      initial,
+      metadataChannel: createMetadataFeed().metadataChannel,
+      read(attempt) {
+        if (attempt === 1) return initial;
+        throw new GameBootstrapApiError("http-429", 429, 60_000);
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    await h.connect();
+    h.instance.connectToGame("login", "invite", true);
+    await settle();
+    assert.equal(h.events.ui.at(-1), "retrying");
+    if (transition === "navigation") h.instance.detachFromMatchSession();
+    if (transition === "logout")
+      Object.assign(h.instance.auth, { isStoppedForLogout: true });
+    h.authChange(transition === "account switch" ? { uid: "other" } : null);
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(h.events.reads.length, 2);
+    assert.ok(!h.events.ui.includes("load-failed"));
+  });
+}
+
+test("a failed resignation during metadata backoff recovers without a socket update", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { metadataChannel, emit, wake } = createMetadataFeed();
+  const h = harness({
+    metadataChannel,
+    read(attempt) {
+      if (attempt === 2) throw new TypeError("offline");
+      return response();
+    },
+    surrender() {
+      throw new Error("unavailable");
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  emit(snapshot());
+  wake();
+  await settle();
+  assert.equal(h.instance.surrender(), true);
+  await settle();
+  assert.equal(h.instance.myMatch?.status, "surrendered");
+  t.mock.timers.tick(4_999);
+  await settle();
+  assert.equal(h.events.reads.length, 2);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.instance.myMatch?.status, "active");
+});
+
+test("a confirmed missing invite stops polling and rejects flush until explicit readmission", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const confirmed = { ...match, fen: "a-fen", flatMovesString: "a" };
+  /** @type {string[]} */
+  const submitted = [];
+  const h = harness({
+    read(attempt) {
+      if (attempt === 3) throw new GameBootstrapApiError("http-404", 404);
+      return response();
+    },
+    readMatch: (attempt) =>
+      attempt === 2 ? match : attempt === 3 ? null : confirmed,
+    async submitMove(request, _provider, options) {
+      submitted.push(request.flatMovesString);
+      if (submitted.length === 1) {
+        await new Promise((_, reject) =>
+          required(options?.signal).addEventListener(
+            "abort",
+            () => reject(new Error("aborted")),
+            { once: true },
+          ),
+        );
+      }
+      return {
+        ok: true,
+        inviteId: "invite",
+        matchId: "invite",
+        actorUid: "host",
+        outcome: "applied",
+      };
+    },
+  });
+  await h.connect();
+  const delivery = required([...h.instance.moveDeliveries.values()][0]);
+  t.after(() => delivery.pause());
+  const key = moveDeliveryStorageKey(delivery.scope);
+  h.instance.sendMove("b", "b-fen", "invite");
+  const stored = required(h.records.get(key));
+  let outcome = "pending";
+  void delivery.flush().then(
+    () => {
+      outcome = "delivered";
+    },
+    (error) => {
+      outcome = error.message;
+    },
+  );
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  assert.equal(outcome, "pending");
+  t.mock.timers.tick(15_000);
+  await settle();
+  assert.equal(h.instance.activeContext, null);
+  assert.equal(h.events.ui.at(-1), "not-found");
+  assert.equal(outcome, "invite-not-found");
+  await assert.rejects(delivery.flush(), /invite-not-found/);
+  h.instance.refreshMoveDeliveries();
+  await settle();
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(h.events.matchReads.length, 3);
+  assert.deepEqual(submitted, ["a-b"]);
+  assert.equal(h.records.get(key), stored);
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  assert.deepEqual(submitted, ["a-b", "a-b"]);
+  assert.equal(h.instance.myMatch?.fen, "b-fen");
+  assert.equal(h.records.has(key), false);
+  h.instance.detachFromMatchSession();
+});
+
 test("reconnect ensures a participant match only after a successful missing Worker snapshot", async () => {
-  const ensuredMatch = { ...match, fen: "ensured-fen" };
+  const ensuredMatch = {
+    ...match,
+    fen: "ensured-fen",
+    flatMovesString: "move1",
+  };
   const h = harness({
     readMatch: (/** @type {number} */ attempt) =>
       attempt === 1 ? match : attempt === 2 ? null : ensuredMatch,
@@ -1537,8 +1752,263 @@ test("reconnect ensures a participant match only after a successful missing Work
   assert.equal(required(h.instance.activeContext).actorUid, "host");
   assert.deepEqual(h.instance.myMatch, ensuredMatch);
   assert.equal(h.events.ui.filter((value) => value === "recover").length, 2);
-  assert.deepEqual(h.events.legacyReads, []);
   h.instance.detachFromMatchSession();
+});
+
+for (const conflict of ["snapshot-behind", "baseline-conflict"]) {
+  const confirmed = { ...match, fen: "a-fen", flatMovesString: "a" };
+  const invalid =
+    conflict === "snapshot-behind" ? match : { ...confirmed, fen: "other" };
+
+  test(`a rejected resignation recovers the active board after an overlapping ${conflict}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { metadataChannel, emit } = createMetadataFeed();
+    const reconnect = deferred();
+    const h = harness({
+      metadataChannel,
+      async read(attempt) {
+        if (attempt === 2) await reconnect.promise;
+        return response();
+      },
+      readMatch: (attempt) => (attempt === 2 ? invalid : confirmed),
+      surrender() {
+        throw new Error("unavailable");
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    emit(snapshot());
+    h.instance.connectToGame("login", "invite", false);
+    await settle();
+    assert.equal(h.instance.surrender(), true);
+    await settle();
+    assert.equal(h.instance.myMatch?.status, "surrendered");
+    reconnect.resolve();
+    await settle();
+    assert.equal(
+      loggedError(h.events.errors.at(-1)).message,
+      `move-delivery-${conflict}`,
+    );
+    t.mock.timers.tick(4_999);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 2);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 3);
+    assert.deepEqual(h.instance.myMatch, confirmed);
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.equal(h.events.surrenders.length, 1);
+  });
+
+  test(`a reconnect with a ${conflict} keeps the board and prevents writes until a matching read`, async (t) => {
+    /** @type {string[]} */
+    const submitted = [];
+    const h = harness({
+      readMatch: (attempt) => (attempt === 2 ? invalid : confirmed),
+      submitMove: async (request) => {
+        submitted.push(request.flatMovesString);
+        return {
+          ok: true,
+          inviteId: "invite",
+          matchId: "invite",
+          actorUid: "host",
+          outcome: "applied",
+        };
+      },
+    });
+    await h.connect();
+    const delivery = required([...h.instance.moveDeliveries.values()][0]);
+    t.after(() => delivery.pause());
+    const previous = h.instance.activeContext;
+    const channel = required(h.channel());
+    h.instance.connectToGame("login", "invite", false);
+    await settle();
+    const reason = `move-delivery-${conflict}`;
+    assert.deepEqual(
+      h.events.errors.map((entry) => loggedError(entry).message),
+      [reason, reason],
+    );
+    assert.equal(h.instance.activeContext, previous);
+    assert.deepEqual(h.instance.myMatch, confirmed);
+    assert.equal(channel.stops, 0);
+    assert.deepEqual(channel.scheduledRefreshes, []);
+    assert.equal(h.events.recoveredMatches.length, 1);
+    h.instance.sendMove("b", "b-fen", "invite");
+    await settle();
+    assert.deepEqual(submitted, []);
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.equal(h.events.errors.length, 2);
+    assert.deepEqual(h.instance.myMatch, confirmed);
+    h.instance.connectToGame("login", "invite", false);
+    await settle();
+    assert.equal(h.events.recoveredMatches.length, 2);
+    h.instance.sendMove("b", "b-fen", "invite");
+    await settle();
+    assert.deepEqual(submitted, ["a-b"]);
+    h.instance.detachFromMatchSession();
+  });
+}
+
+/**
+ * @param {import("node:test").TestContext} t
+ * @param {Error} failure
+ * @param {MetadataResponse | Promise<MetadataResponse>} [next]
+ */
+async function failedMoveRecovery(t, failure, next = response()) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const { metadataChannel, emit } = createMetadataFeed();
+  const h = harness({
+    metadataChannel,
+    read(attempt) {
+      if (attempt === 1) return response();
+      if (attempt === 2) throw failure;
+      return next;
+    },
+    readMatch: (attempt, { matchId }) =>
+      attempt === 1 || matchId !== "invite"
+        ? match
+        : { ...match, fen: "other-fen", flatMovesString: "other" },
+    async submitMove() {
+      throw new GameplayApiError("failed-precondition", "move-chain-conflict");
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  h.instance.sendMove("local", "local-fen", "invite");
+  await settle();
+  assert.equal(
+    loggedError(h.events.errors[0]).message,
+    "move-delivery-conflict",
+  );
+  assert.equal(loggedError(h.events.errors[1]), failure);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  return { ...h, emit };
+}
+
+test("a delayed move conflict retry leaves a newer rematch bootstrap in progress", async (t) => {
+  /** @type {PromiseWithResolvers<MetadataResponse>} */
+  const pending = deferred();
+  const h = await failedMoveRecovery(
+    t,
+    new GameBootstrapApiError("http-503", 503),
+    pending.promise,
+  );
+  const approved = snapshot({
+    revision: 2,
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [1] },
+  });
+  t.mock.timers.tick(2_999);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  h.emit(approved);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  const rematch = required(h.events.bootstrapReads[2]?.signal);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(rematch.aborted, false);
+  assert.equal(h.events.bootstrapReads.length, 3);
+  pending.resolve(response(approved));
+  await settle();
+  assert.equal(h.instance.activeContext?.matchId, "invite1");
+  assert.equal(h.instance.canSendMove("invite1"), true);
+});
+
+test("blocked input respects Retry-After for a move conflict bootstrap", async (t) => {
+  const h = await failedMoveRecovery(
+    t,
+    new GameBootstrapApiError("http-429", 429, 60_000),
+  );
+  t.mock.timers.tick(3_000);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  t.mock.timers.tick(56_999);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.instance.myMatch?.fen, "local-fen");
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(h.instance.myMatch?.fen, "other-fen");
+  assert.equal(h.instance.canSendMove("invite"), true);
+});
+
+test("detaching during invite creation cannot restart an old admission", async () => {
+  /** @type {PromiseWithResolvers<boolean>} */
+  const creation = deferred();
+  const h = harness();
+  h.instance.pendingInviteCreation = {
+    inviteId: "invite",
+    promise: creation.promise,
+  };
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 1);
+  assert.equal(h.instance.activeContext, null);
+  h.instance.detachFromMatchSession();
+  creation.resolve(true);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 1);
+  assert.equal(h.instance.activeContext, null);
+  assert.deepEqual(h.events.ui, []);
+  assert.deepEqual(h.events.errors, []);
+});
+
+test("acceptance during participant creation opens the approved rematch without showing a pending proposal", async () => {
+  const pending = snapshot({ hostRematches: { state: "open", indices: [1] } });
+  const approved = snapshot({
+    ...pending,
+    revision: 2,
+    guestRematches: { state: "open", indices: [1] },
+  });
+  let accepted = false;
+  const h = harness({
+    read: () => response(accepted ? approved : pending),
+    readMatch: () => (accepted ? match : null),
+    ensureMatch: async () => {
+      accepted = true;
+      return { match };
+    },
+  });
+  await h.connect();
+  assert.equal(h.events.ensuredMatches.length, 1);
+  assert.equal(required(h.events.ensuredMatches[0]).matchId, "invite1");
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(required(h.instance.activeContext).matchId, "invite1");
+  assert.equal(h.events.ui.includes("pending-rematch"), false);
+  assert.deepEqual(h.events.observed, [["guest", "invite1"]]);
+  h.instance.detachFromMatchSession();
+});
+
+test("a superseded participant creation cannot read or replace the new live session", async () => {
+  /** @type {PromiseWithResolvers<{}>} */
+  const ensure = deferred();
+  const h = harness({
+    readMatch: (attempt) => (attempt === 1 ? null : match),
+    ensureMatch: () => ensure.promise,
+  });
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  assert.equal(h.events.ensuredMatches.length, 1);
+  await h.connect();
+  const context = required(h.instance.activeContext);
+  const channel = required(h.channel());
+  ensure.resolve({});
+  await settle();
+  assert.equal(h.instance.activeContext, context);
+  assert.equal(h.channel(), channel);
+  assert.equal(channel.stops, 0);
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.events.recoveredMatches.length, 1);
+  assert.deepEqual(h.events.errors, []);
+  h.instance.detachFromMatchSession();
+  assert.equal(channel.stops, 1);
+  assert.equal(h.instance.live.observers.size, 0);
 });
 
 test("a failed Worker snapshot during reconnect preserves the session without ensuring or reading legacy storage", async () => {
@@ -1562,7 +2032,6 @@ test("a failed Worker snapshot during reconnect preserves the session without en
   assert.equal(h.channel(), previousChannel);
   assert.deepEqual(h.instance.myMatch, match);
   assert.equal(h.events.ui.filter((value) => value === "recover").length, 1);
-  assert.deepEqual(h.events.legacyReads, []);
   h.instance.detachFromMatchSession();
 });
 
@@ -1590,15 +2059,83 @@ for (const invalidation of ["account replacement", "navigation"]) {
     assert.equal(required(signal).aborted, true);
     required(pending.resolve)(null);
     await settle();
-    assert.deepEqual(h.events.errors, []);
+    if (invalidation === "account replacement") {
+      assert.equal(h.events.errors.length, 1);
+      const pause = required(h.events.errors[0]);
+      assert.equal(pause[1], "paused");
+      assert.equal(loggedError(pause).message, "move-authentication-changed");
+    } else assert.deepEqual(h.events.errors, []);
     assert.deepEqual(h.events.ensuredMatches, []);
     assert.equal(h.instance.activeContext, contextAfterInvalidation);
     assert.equal(h.events.ui.filter((value) => value === "recover").length, 1);
-    assert.deepEqual(h.events.legacyReads, []);
     unsubscribe();
     h.instance.detachFromMatchSession();
   });
 }
+
+for (const failure of [
+  ...transientBootstrapFailures,
+  new GameBootstrapApiError("http-401", 401),
+  new GameBootstrapApiError("http-409", 409),
+  new GameBootstrapApiError("invalid-response"),
+]) {
+  test(`automatch does not join or repeat the bootstrap after ${failure.message}`, async () => {
+    const h = harness({
+      read: () => {
+        throw failure;
+      },
+    });
+    h.instance.connectToGame("login", "auto_invite", true);
+    await settle();
+    assert.deepEqual(h.events.ui, ["load-failed"]);
+    assert.equal(h.events.bootstrapReads.length, 1);
+    assert.equal(loggedError(h.events.errors[0]), failure);
+    assert.equal(h.instance.activeContext, null);
+  });
+}
+
+test("only a confirmed missing automatch clears the matching pending search", async () => {
+  for (const { status, resolvedInviteId, keep } of [
+    { status: 404, resolvedInviteId: "auto_invite", keep: false },
+    { status: 404, resolvedInviteId: "auto_newer", keep: true },
+    { status: 429, resolvedInviteId: "auto_invite", keep: true },
+  ]) {
+    const h = harness({
+      read() {
+        throw new GameBootstrapApiError(`http-${status}`, status);
+      },
+    });
+    h.operations.set("login", {
+      operationId: "private-operation",
+      resolvedInviteId,
+      uid: "login",
+      createdAtMs: 1,
+      request: { emojiId: 1, aura: "none" },
+    });
+    h.instance.connectToGame("login", "auto_invite", true);
+    await settle();
+    assert.equal(h.operations.has("login"), keep);
+  }
+});
+
+test("a forbidden bootstrap cannot join a manual invite or an automatch with autojoin disabled", async () => {
+  for (const { inviteId, autojoin } of [
+    { inviteId: "invite", autojoin: true },
+    { inviteId: "auto_invite", autojoin: false },
+  ]) {
+    const failure = new GameBootstrapApiError("http-403", 403);
+    const h = harness({
+      read: () => {
+        throw failure;
+      },
+    });
+    h.instance.connectToGame("login", inviteId, autojoin);
+    await settle();
+    assert.deepEqual(h.events.ui, ["load-failed"]);
+    assert.equal(h.events.bootstrapReads.length, 1);
+    assert.equal(loggedError(h.events.errors[0]), failure);
+  }
+});
 
 test("private automatch denial joins before metadata retry and never reads the old invite root", async () => {
   /** @type {string[]} */
@@ -1621,7 +2158,6 @@ test("private automatch denial joins before metadata retry and never reads the o
   });
   await h.connect(true);
   assert.deepEqual(requests, ["read", "join", "read"]);
-  assert.deepEqual(h.events.legacyReads, []);
   assert.equal(required(h.instance.activeContext).actorUid, "guest");
   h.instance.detachFromMatchSession();
 });
@@ -1680,12 +2216,11 @@ test("pending invite creation waits after missing metadata and reads the created
     inviteId: "invite",
     promise: Promise.resolve(true),
   };
-  h.instance.hasPendingInviteCreationFor = () => true;
-  h.instance.waitForPendingInviteCreation = async () => true;
+
   await h.connect();
   assert.equal(h.events.reads.length, 2);
   assert.ok(h.events.ui.includes("recover"));
-  assert.ok(!h.events.ui.includes("pending-failed"));
+  assert.ok(!h.events.ui.includes("load-failed"));
   h.instance.detachFromMatchSession();
 });
 
@@ -1699,8 +2234,306 @@ test("a late bootstrap result after account replacement cannot activate a game",
   await settle();
   assert.equal(h.instance.activeContext, null);
   assert.equal(h.events.matchReads.length, 0);
-  assert.equal(h.events.legacyReads.length, 0);
   assert.equal(h.events.channels.length, 0);
+});
+
+for (const action of ["join", "ensure"]) {
+  test(`detaching while the ${action} token is pending prevents dispatch`, async (t) => {
+    /** @type {PromiseWithResolvers<string>} */
+    const token = deferred();
+    let tokens = 0;
+    let reads = 0;
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response(null, { status: 403 }),
+    );
+    const sessionAuth = createTestSessionAuth(
+      sessionUser({
+        uid: "login",
+        getIdToken: () => {
+          tokens++;
+          return token.promise;
+        },
+      }),
+    );
+    const joining = action === "join";
+    const metadata = snapshot({ guestId: joining ? null : "guest" });
+    const connection = createTestConnection({
+      sessionAuth,
+      storage: {
+        getPendingAutomatchOperation: () => null,
+        getPlayerEmojiAura: () => "none",
+      },
+      getPlayersEmojiId: () => 1,
+      takeInitialGameBootstrap: () => null,
+      readGameBootstrapViaApi: async () => {
+        reads++;
+        return {
+          ok: true,
+          schemaVersion: 1,
+          metadata,
+          viewer: joining
+            ? { role: "watch", actorUid: null, automatchOperationId: null }
+            : response().viewer,
+          hasPendingProposal: false,
+          match: {
+            inviteId: "invite",
+            matchId: "invite",
+            revision: 1,
+            hostPlayerId: "host",
+            guestPlayerId: metadata.guestId,
+            hostMatch: joining ? match : null,
+            guestMatch: joining ? null : { ...match, color: "black" },
+          },
+        };
+      },
+      joinInviteViaApi,
+      ensureMatchViaApi,
+    });
+    connection.connectToGame("login", "invite", joining);
+    await settle();
+    assert.equal(tokens, 1);
+    connection.beginMatchSessionTeardown();
+    connection.detachFromMatchSession();
+    token.resolve("token");
+    await settle();
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(reads, 1);
+    assert.equal(connection.getActiveContextSnapshot(), null);
+  });
+}
+
+for (const failure of [
+  "creation fails",
+  "the record stays missing",
+  "the follow-up read fails",
+]) {
+  test(`a manual join reports the missing guest match when ${failure}`, async (t) => {
+    const h = harness({
+      initial: response(snapshot({ guestId: null }), {
+        role: "watch",
+        actorUid: null,
+      }),
+      readMatch(attempt) {
+        if (attempt === 2 && failure === "the follow-up read fails")
+          throw new GameBootstrapApiError("http-503", 503);
+        return null;
+      },
+      ensureMatch() {
+        if (failure === "creation fails")
+          throw new GameplayApiError(
+            "failed-precondition",
+            "opponent-match-not-found",
+          );
+        return { match };
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    h.setResponse(
+      response(snapshot({ revision: 2 }), {
+        role: "guest",
+        actorUid: "guest",
+      }),
+    );
+    h.instance.connectToGame("login", "invite", true);
+    await settle();
+    assert.equal(h.events.ensuredMatches.length, 1);
+    assert.equal(h.events.ui.at(-1), "load-failed");
+    assert.equal(h.instance.activeContext, null);
+    assert.ok(!h.events.ui.includes("join-request"));
+  });
+}
+
+test("an unsuccessful join restores Join Game for a still-open slot and allows another attempt", async () => {
+  const pending = response(snapshot({ guestId: null }), {
+    actorUid: null,
+    role: "watch",
+  });
+  const paired = response(snapshot({ revision: 2 }), {
+    actorUid: "guest",
+    role: "guest",
+  });
+  let joins = 0;
+  const h = harness({
+    initial: pending,
+    read: () => (joins === 2 ? paired : pending),
+    join: () => {
+      if (++joins === 1) throw new Error("request-timeout");
+      return {};
+    },
+  });
+  await h.connect();
+  await h.connect(true);
+  assert.equal(joins, 1);
+  assert.equal(
+    h.events.ui.filter((event) => event === "join-button").length,
+    2,
+  );
+  assert.ok(!h.events.ui.includes("watch"));
+  assert.deepEqual(h.events.observed, []);
+  await h.connect(true);
+  assert.equal(joins, 2);
+  assert.equal(h.instance.activeContext?.role, "guest");
+  assert.equal(h.instance.activeContext?.canWrite, true);
+  h.instance.detachFromMatchSession();
+});
+
+for (const stage of ["before", "after"]) {
+  test(`a rate limit ${stage} a manual join defers clicks and recovers without submitting another join`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const initial = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const paired = response(snapshot({ revision: 2 }), {
+      role: "guest",
+      actorUid: "guest",
+    });
+    const failure = new GameBootstrapApiError("http-429", 429, 60_000);
+    const failedRead = stage === "before" ? 2 : 3;
+    const { metadataChannel, emit } = createMetadataFeed();
+    let joins = 0;
+    const h = harness({
+      initial,
+      metadataChannel,
+      read(attempt) {
+        if (attempt === failedRead) throw failure;
+        return joins ? paired : initial;
+      },
+      join() {
+        joins++;
+        return {};
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const click = () => h.instance.connectToGame("login", "invite", true);
+    const joinButtons = () =>
+      h.events.ui.filter((event) => event === "join-button").length;
+    click();
+    await settle();
+    assert.equal(loggedError(h.events.errors[0]), failure);
+    assert.equal(h.events.ui.at(-1), "retrying");
+    click();
+    if (joins) emit(paired.snapshot);
+    t.mock.timers.tick(59_999);
+    await settle();
+    assert.equal(h.events.reads.length, failedRead);
+    assert.equal(joinButtons(), 1);
+    assert.equal(joins, stage === "before" ? 0 : 1);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, failedRead + 1);
+    assert.equal(joinButtons(), stage === "before" ? 2 : 1);
+    if (stage === "before") {
+      assert.equal(joins, 0);
+      click();
+      await settle();
+    }
+    assert.equal(joins, 1);
+    assert.equal(h.instance.activeContext?.role, "guest");
+    assert.equal(h.events.errors.length, 1);
+  });
+
+  test(`a failed read ${stage} joining leaves the original open invitation retryable`, async () => {
+    const pending = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const failure = new GameBootstrapApiError("http-503", 503);
+    const h = harness({
+      initial: pending,
+      read: (attempt) => {
+        if (attempt === (stage === "before" ? 2 : 3)) throw failure;
+        return pending;
+      },
+      join: () => {
+        throw new Error("request-timeout");
+      },
+    });
+    await h.connect();
+    const channel = h.channel();
+    h.instance.connectToGame("login", "invite", true);
+    await settle();
+    assert.equal(loggedError(h.events.errors[0]), failure);
+    assert.equal(h.channel(), channel);
+    assert.equal(h.events.ui.at(-1), "join-button");
+    assert.equal(
+      h.events.ui.filter((value) => value === "join-button").length,
+      2,
+    );
+    assert.equal(
+      h.events.ui.filter((value) => value === "join-request").length,
+      stage === "before" ? 0 : 1,
+    );
+    h.instance.detachFromMatchSession();
+  });
+}
+
+for (const role of ["guest", "watch"]) {
+  test(`a filled guest slot stays closed while a failed read recovers as ${role}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const initial = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const joined = role === "guest";
+    const paired = response(
+      snapshot({ revision: 2 }),
+      joined ? { role: "guest", actorUid: "guest" } : initial.viewer,
+    );
+    const h = harness({
+      initial,
+      metadataChannel: createMetadataFeed().metadataChannel,
+      join: () => ({
+        joined,
+        guestId: "guest",
+        matchId: joined ? "invite" : null,
+      }),
+      read(attempt) {
+        if (attempt === 3) throw new GameBootstrapApiError("http-503", 503);
+        return attempt < 3 ? initial : paired;
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    h.events.ui.length = 0;
+    h.instance.connectToGame("login", "invite", true);
+    await settle();
+    assert.equal(h.events.ui.at(-1), "retrying");
+    t.mock.timers.tick(INVITE_METADATA_REFRESH_MS);
+    await settle();
+    assert.equal(h.instance.activeContext?.role, role);
+    assert.equal(h.events.bootstrapReads.length, 4);
+    assert.ok(!h.events.ui.includes("join-button"));
+    assert.equal(
+      h.events.ui.filter((event) => event === "join-request").length,
+      1,
+    );
+  });
+}
+
+test("a failed join becomes watch-only if someone else took the open slot", async () => {
+  const pending = response(snapshot({ guestId: null }), {
+    actorUid: null,
+    role: "watch",
+  });
+  const h = harness({
+    initial: pending,
+    read: (attempt) =>
+      attempt === 1
+        ? pending
+        : response(snapshot({ revision: 2 }), pending.viewer),
+    join: () => {
+      throw new Error("request-timeout");
+    },
+  });
+  await h.connect(true);
+  assert.ok(!h.events.ui.includes("join-button"));
+  assert.ok(h.events.ui.includes("watch"));
+  h.instance.detachFromMatchSession();
 });
 
 test("uncertain manual joining recovers the authoritative viewer and paired metadata", async () => {
@@ -1728,7 +2561,6 @@ test("uncertain manual joining recovers the authoritative viewer and paired meta
     h.events.matchReads.map(({ playerId, matchId }) => ({ playerId, matchId })),
     [{ playerId: "guest", matchId: "invite" }],
   );
-  assert.deepEqual(h.events.legacyReads, []);
   h.instance.detachFromMatchSession();
 });
 
@@ -1736,7 +2568,7 @@ test("pending hosts observe a guest arrival and retain their existing wager snap
   const h = harness({ initial: response(snapshot({ guestId: null })) });
   await h.connect();
   const current = h.instance.activeContext;
-  h.instance.inviteReactionSubscription = {
+  h.instance.live.reactions = {
     channel: { refresh: () => h.events.ui.push("reactions-woke") },
     stop() {},
   };
@@ -1764,6 +2596,43 @@ test("pending watchers re-resolve their role when another player takes the guest
   h.instance.detachFromMatchSession();
 });
 
+test("a same-revision guest viewer supersedes a delayed watch bootstrap only once", async () => {
+  const initial = response(snapshot({ guestId: null }), {
+    role: "watch",
+    actorUid: null,
+  });
+  const paired = response(snapshot({ revision: 2 }), {
+    role: "guest",
+    actorUid: "guest",
+  });
+  const delayed = deferred();
+  const h = harness({
+    initial,
+    async read(attempt) {
+      if (attempt === 1) return initial;
+      if (attempt === 2) {
+        await delayed.promise;
+        return response(paired.snapshot, initial.viewer);
+      }
+      return paired;
+    },
+  });
+  await h.connect();
+  const channel = required(h.channel());
+  channel.emit(paired.snapshot);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  channel.emit(paired.snapshot, paired.viewer);
+  channel.emit(paired.snapshot, { ...paired.viewer });
+  await settle();
+  delayed.resolve();
+  await settle();
+  assert.equal(h.instance.activeContext?.role, "guest");
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(h.events.ui.includes("watch"), false);
+  h.instance.detachFromMatchSession();
+});
+
 test("HTTP viewer updates reconcile private operation IDs even when metadata revision is unchanged", async () => {
   const h = harness();
   await h.connect();
@@ -1786,6 +2655,53 @@ test("HTTP viewer updates reconcile private operation IDs even when metadata rev
     false,
   );
   h.instance.detachFromMatchSession();
+});
+
+test("a rematch approved during Retry-After preserves a spectator's pending guest access", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const initial = response(snapshot(), { role: "watch", actorUid: null });
+  const guest = response(initial.snapshot, {
+    role: "guest",
+    actorUid: "guest",
+  });
+  const approved = snapshot({
+    revision: 2,
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [1] },
+  });
+  const failure = new GameBootstrapApiError("http-429", 429, 60_000);
+  const { metadataChannel, emit, wake } = createMetadataFeed();
+  const h = harness({
+    initial,
+    metadataChannel,
+    read(attempt) {
+      if (attempt === 1) return initial;
+      if (attempt === 2) return guest;
+      if (attempt === 3) throw failure;
+      return response(approved, guest.viewer);
+    },
+    onMetadata: (instance) =>
+      instance.tryNavigateWatchOnlyToLatestApprovedMatch(),
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  assert.equal(h.instance.activeContext?.role, "watch");
+  wake();
+  await settle();
+  assert.equal(loggedError(h.events.errors[0]), failure);
+  emit(approved);
+  await settle();
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.instance.activeContext?.canWrite, false);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(h.instance.activeContext?.role, "guest");
+  assert.equal(h.instance.activeContext?.actorUid, "guest");
+  assert.equal(h.instance.activeContext?.matchId, "invite1");
+  assert.equal(h.instance.activeContext?.canWrite, true);
 });
 
 test("both rematch sides update atomically and spectator navigation discards the old channel", async () => {
@@ -2669,7 +3585,7 @@ test("auth replacement tears down host and spectator metadata resources before c
     h.authChange({ uid: "replacement" });
     assert.equal(required(channel).stops, 1);
     assert.equal(required(wagerChannel).stops, 1);
-    assert.equal(h.cleanups.size, 0);
+    assert.equal(h.instance.live.observers.size, 0);
     assert.equal(h.counters.get("connectionObservers"), 0);
     required(channel).emit(
       snapshot({ revision: 2, hostRematches: { state: "open", indices: [1] } }),
@@ -2725,7 +3641,6 @@ test("detaching during wager bootstrap aborts the read and drops its late respon
   await settle();
   assert.equal(h.instance.activeContext, null);
   assert.equal(h.events.wagerChannels.length, 1);
-  assert.equal(h.events.legacyReads.length, 0);
 });
 
 test("account replacement during wager bootstrap never publishes the old account snapshot", async () => {
@@ -3207,7 +4122,7 @@ test("detaching invalidates pending mutation completion and stale channel callba
     0,
   );
   assert.equal(h.counters.get("connectionObservers"), 0);
-  assert.equal(h.cleanups.size, 0);
+  assert.equal(h.instance.live.observers.size, 0);
 });
 
 test("a replacement account reconnecting to the same invite bootstraps its own canonical wager snapshot", async () => {

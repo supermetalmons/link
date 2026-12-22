@@ -1,9 +1,7 @@
 import { required, canonicalProfile } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
 import { bindProfileCosmeticStorage } from "./fixtures/profileCosmeticStorageHarness.mjs";
 
 registerTypeScriptTestHooks();
@@ -11,71 +9,10 @@ registerTypeScriptTestHooks();
 const { AuthApiError } = await import("../src/services/authApi.ts");
 const { createDeferredProfilePresentation } =
   await import("../src/connection/deferredProfilePresentation.ts");
-const { formatProfileDisplayName } =
-  await import("../src/ui/identity/profileUiPort.ts");
-
-const profileApplicationSource = ts.createSourceFile(
-  "verifiedProfile.ts",
-  readFileSync(
-    new URL("../src/connection/verifiedProfile.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const profileApplication = profileApplicationSource.statements.find(
-  (node) =>
-    ts.isFunctionDeclaration(node) &&
-    node.name?.text === "applyVerifiedProfile",
-);
-assert.ok(profileApplication && ts.isFunctionDeclaration(profileApplication));
-const { outputText: profileApplicationOutput } = ts.transpileModule(
-  required(profileApplication)
-    .getText(profileApplicationSource)
-    .replace("export ", ""),
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
-
-const source = ts.createSourceFile(
-  "authentication.ts",
-  readFileSync(
-    new URL("../src/connection/authentication.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const hook = source.statements.find(
-  (node) =>
-    ts.isFunctionDeclaration(node) && node.name?.text === "useAuthStatus",
-);
-assert.ok(hook && ts.isFunctionDeclaration(hook));
-const effect = required(hook.body)
-  .statements.filter(ts.isExpressionStatement)
-  .map((node) => node.expression)
-  .filter(ts.isCallExpression)
-  .filter((node) => node.expression.getText(source) === "useEffect")
-  .map((node) => required(node.arguments[0]))
-  .find((node) => node.getText(source).includes("subscribeToAuthChanges"));
-assert.ok(effect, "missing auth restoration effect");
-const { outputText } = ts.transpileModule(
-  `const restoreAuth = ${effect.getText(source)};`,
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
-const authStatusInitializer = required(
-  required(
-    required(hook.body)
-      .statements.filter(ts.isVariableStatement)
-      .flatMap((node) => node.declarationList.declarations)
-      .find((node) => node.name.getText(source) === "setAuthStatus"),
-  ).initializer,
-);
-assert.ok(ts.isCallExpression(authStatusInitializer));
-const authStatusCallback = required(authStatusInitializer.arguments[0]);
-const { outputText: authStatusOutput } = ts.transpileModule(
-  `const applyAuthStatus = ${authStatusCallback.getText(source)};`,
-  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-);
+const { createAuthRestoration } =
+  await import("../src/connection/authRestoration.ts");
+const { applyVerifiedProfileTo } =
+  await import("../src/connection/verifiedProfileApplication.ts");
 
 /**
  * @typedef {typeof import("../src/utils/storage.ts").storage} StorageContract
@@ -84,7 +21,6 @@ const { outputText: authStatusOutput } = ts.transpileModule(
  * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
  * @typedef {import("@mons/shared/profiles").CompletePlayerProfile} Profile
  * @typedef {import("@mons/shared/session-bootstrap").SessionIdentityBootstrap} Identity
- * @typedef {import("../src/services/initialIdentityBootstrap.ts").InitialIdentityRead} InitialRead
  * @typedef {(event: { type: string }) => void} Listener
  * @typedef {Map<string, Set<Listener>>} Listeners
  * @typedef {object} FixtureData
@@ -160,7 +96,7 @@ const deferred = () => {
   return { promise: pending.promise, resolve: pending.resolve };
 };
 
-/** @param {{ initialIdentity?: () => Promise<Identity>, syncProfile?: () => Promise<import("@mons/shared/auth").LinkedAuthMethodsResponse>, watchOnly?: boolean, stored?: Partial<FixtureData>, applicationErrors?: Partial<Record<string, Error>>, autoFlushPresentation?: boolean }} [options] */
+/** @param {{ initialIdentity?: () => Promise<Identity>, syncProfile?: () => Promise<import("@mons/shared/auth").LinkedAuthMethodsResponse>, stored?: Partial<FixtureData>, applicationErrors?: Partial<Record<string, Error>>, autoFlushPresentation?: boolean }} [options] */
 function harness({
   initialIdentity = async () => ({ ok: true, profile: authoritativeProfile }),
   syncProfile = async () => ({
@@ -169,7 +105,6 @@ function harness({
     linkedMethods: { eth: false, sol: false, apple: false, x: false },
     appleLinked: false,
   }),
-  watchOnly = false,
   stored = {},
   applicationErrors = {},
   autoFlushPresentation = true,
@@ -355,35 +290,18 @@ function harness({
     presentationFrames.clear();
     callbacks.forEach((callback) => callback());
   };
-  const authChangeVersionRef = { current: 0 };
   /** @type {AuthState} */
   let authState = { authStatus: "authenticated", ...storage.getAuthIdentity() };
-  const statusDependencies = {
-    authChangeVersionRef,
+  const dependencies = {
+    connection,
     storage,
-    EMPTY_AUTH_IDENTITY: { profileId: "", ethAddress: "", solAddress: "" },
+    sessionAuth: connection.auth,
     setAuthState: (
       /** @type {import("react").SetStateAction<AuthState>} */ update,
     ) => {
       authState = typeof update === "function" ? update(authState) : update;
       events.statuses.push(authState.authStatus);
     },
-  };
-  const setAuthStatus =
-    /** @type {ReturnType<typeof import("../src/connection/authentication.ts").useAuthStatus>["setAuthStatus"]} */ (
-      new Function(
-        ...Object.keys(statusDependencies),
-        `${authStatusOutput}\nreturn applyAuthStatus;`,
-      )(...Object.values(statusDependencies))
-    );
-  const dependencies = {
-    authAttemptTimeoutIdsRef: {
-      current: new Set(/** @type {number[]} */ ([])),
-    },
-    authChangeVersionRef,
-    connection,
-    storage,
-    sessionAuth: connection.auth,
     localStorage: {
       getItem: (/** @type {string} */ key) => {
         const value = isFixtureField(key) ? data[key] : undefined;
@@ -393,8 +311,6 @@ function harness({
     },
     beginVerifiedProfileApplication: presentation.beginApplication,
     queueDeferredProfilePresentation: presentation.queue,
-    formatProfileDisplayName,
-    setAuthStatus,
     window: {
       ...eventTarget(windowListeners),
       setTimeout: (
@@ -405,12 +321,12 @@ function harness({
         timers.set(id, { callback, delay });
         return id;
       },
-      clearTimeout: (/** @type {number} */ id) => timers.delete(id),
+      clearTimeout: (/** @type {number | undefined} */ id) => {
+        if (id !== undefined) timers.delete(id);
+      },
     },
     document,
     navigator,
-    AuthApiError,
-    markAuthIdentityReady: () => {},
     /** @type {typeof import("../src/services/initialIdentityBootstrap.ts").readInitialIdentity} */
     readInitialIdentity: async () => {
       events.identities++;
@@ -448,7 +364,6 @@ function harness({
       checkApplicationError("syncOwnProfileMiningState");
       events.mining.push(profile);
     },
-    isWatchOnly: watchOnly,
     /** @type {typeof import("../src/ui/identity/profileUiPort.ts").updateProfileDisplayName} */
     updateProfileDisplayName: (...args) => {
       events.displays.push(args);
@@ -466,20 +381,15 @@ function harness({
       dependencies.localStorage,
     ),
   };
-  const applyVerifiedProfile =
-    /** @type {typeof import("../src/connection/verifiedProfile.ts").applyVerifiedProfile} */ (
-      new Function(
-        ...Object.keys(profileDependencies),
-        `${profileApplicationOutput}\nreturn applyVerifiedProfile;`,
-      )(...Object.values(profileDependencies))
-    );
-  const authDependencies = { ...profileDependencies, applyVerifiedProfile };
-  const cleanup = /** @type {() => void} */ (
-    new Function(
-      ...Object.keys(authDependencies),
-      `${outputText}\nreturn restoreAuth();`,
-    )(...Object.values(authDependencies))
+  const applyVerifiedProfile = applyVerifiedProfileTo.bind(
+    null,
+    profileDependencies,
   );
+  const { setAuthStatus, subscribe } = createAuthRestoration({
+    ...dependencies,
+    applyVerifiedProfile,
+  });
+  const cleanup = subscribe(dependencies);
 
   return {
     data,

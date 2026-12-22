@@ -1,54 +1,42 @@
 import { required } from "./fixtures/canonicalData.mjs";
-import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import ts from "typescript";
+import { preserveGlobals } from "./support/browserGlobals.mjs";
+import {
+  getLegacyInjectedProvider,
+  readAnnouncedWallet,
+} from "../src/connection/injectedEthereumProviders.ts";
+import {
+  coerceLegacySolanaSignature,
+  createSolanaConnector,
+} from "../src/connection/solanaConnection.ts";
+import {
+  extractApplePopupSignals,
+  signInWithApplePopup,
+  waitForApplePopupResult,
+} from "../src/connection/appleConnection.ts";
+
+test.beforeEach((t) => {
+  if (!("mock" in t)) return;
+  preserveGlobals(t, ["window", "document", "setTimeout", "clearTimeout"]);
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+});
 
 /**
  * @typedef {import("../src/connection/injectedEthereumProviders.ts").EIP1193Provider} EthereumProvider
- * @typedef {import("../src/connection/injectedEthereumProviders.ts").EIP6963ProviderDetail} EthereumDetail
  * @typedef {Parameters<NonNullable<Window["AppleID"]>["auth"]["init"]>[0]} AppleOptions
- * @typedef {{ injectedEthereumProviders: typeof import("../src/connection/injectedEthereumProviders.ts") & { read(event: { detail: unknown }): EthereumDetail | null }, solanaConnection: typeof import("../src/connection/solanaConnection.ts") & { coerce(value: unknown): Uint8Array }, appleConnection: typeof import("../src/connection/appleConnection.ts") & { wait(states: string[]): Promise<unknown>, signals(value: unknown): { idToken: string, stateCandidates: string[] } } }} ModuleMap
- * @typedef {{ window?: { ethereum?: unknown, solana?: unknown, location?: URL, AppleID?: { auth: { init(options: AppleOptions): void, signIn(): unknown } } }, require?: (name: string) => unknown, console?: Partial<Pick<Console, "error" | "log">>, document?: { addEventListener(name: string, listener: (event: { detail: unknown }) => void): void, removeEventListener(name: string, listener: (event: { detail: unknown }) => void): void }, setTimeout?: (callback: () => void, delay: number) => number, clearTimeout?: (id: number) => void }} HostBindings
  */
-/** @template {keyof ModuleMap} Name @param {Name} name @param {HostBindings} dependencies @returns {ModuleMap[Name]} */
-function loadModule(name, dependencies, extra = "") {
-  const source = readFileSync(
-    new URL(`../src/connection/${name}.ts`, import.meta.url),
-    "utf8",
-  ).replaceAll("import.meta.env", "({})");
-  const { outputText } = ts.transpileModule(`${source}\n${extra}`, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-    },
-  });
-  const exports = {};
-  const bindings = {
-    ...dependencies,
-    require: (/** @type {string} */ name) => {
-      if (name === "../session/applicationDataStorage.ts")
-        return { applicationStorageKey };
-      if (dependencies.require) return dependencies.require(name);
-      throw new Error(`unexpected module: ${name}`);
-    },
-  };
-  new Function("exports", ...Object.keys(bindings), outputText)(
-    exports,
-    ...Object.values(bindings),
-  );
-  return /** @type {ModuleMap[Name]} */ (exports);
-}
 
 test("Ethereum discovery validates unknown capabilities and retains provider identity and receiver", async () => {
   /** @type {{ ethereum?: unknown }} */
   const window = {};
-  const api = loadModule(
-    "injectedEthereumProviders",
-    { window },
-    "export const read = readAnnouncedWallet;",
-  );
+  Object.assign(globalThis, { window });
+  /** @param {unknown} detail */
+  const read = (detail) =>
+    readAnnouncedWallet(
+      new CustomEvent("eip6963:announceProvider", { detail }),
+    );
   for (const value of [
     undefined,
     null,
@@ -59,7 +47,7 @@ test("Ethereum discovery validates unknown capabilities and retains provider ide
     { request: 1 },
   ]) {
     window.ethereum = value;
-    assert.equal(api.getLegacyInjectedProvider(), null);
+    assert.equal(getLegacyInjectedProvider(), null);
   }
   for (const provider of [{}, [], function provider() {}]) {
     const result = { arbitrary: "provider response" };
@@ -72,9 +60,9 @@ test("Ethereum discovery validates unknown capabilities and retains provider ide
       },
     });
     window.ethereum = provider;
-    assert.equal(api.getLegacyInjectedProvider(), provider);
+    assert.equal(getLegacyInjectedProvider(), provider);
     assert.equal(
-      await required(api.getLegacyInjectedProvider()).request({
+      await required(getLegacyInjectedProvider()).request({
         method: "eth_accounts",
         params: [],
       }),
@@ -87,7 +75,7 @@ test("Ethereum discovery validates unknown capabilities and retains provider ide
       icon: "data:image/png;base64,",
     });
     const detail = Object.assign([], { provider, info });
-    const announced = required(api.read({ detail }));
+    const announced = required(read(detail));
     assert.equal(announced.provider, provider);
     assert.deepEqual(announced.info, {
       name: "wallet.test",
@@ -97,9 +85,7 @@ test("Ethereum discovery validates unknown capabilities and retains provider ide
     });
   }
   assert.equal(
-    api.read({
-      detail: { provider: { request() {} }, info: { name: "Wallet" } },
-    }),
+    read({ provider: { request() {} }, info: { name: "Wallet" } }),
     null,
   );
 });
@@ -131,15 +117,9 @@ function solana(signature) {
   };
   /** @type {{ solana: unknown }} */
   const window = { solana: wallet };
-  const api = loadModule("solanaConnection", {
-    window,
-    require: (/** @type {string} */ name) => {
-      assert.equal(name, "./connection");
-      return { connection };
-    },
-    console: { error() {} },
-  });
-  return { api, calls, wallet, window };
+  Object.assign(globalThis, { window });
+  const connect = createSolanaConnector();
+  return { connect: () => connect(connection), calls, window };
 }
 
 test("Solana signatures preserve byte conversion, signing receiver, message, and cached wallet", async () => {
@@ -155,14 +135,14 @@ test("Solana signatures preserve byte conversion, signing receiver, message, and
       signature: "AP8BAA==",
       intentId: "intent",
     };
-    assert.deepEqual(await h.api.connectToSolana(), expected);
+    assert.deepEqual(await h.connect(), expected);
     assert.deepEqual(h.calls, [
       ["connect", true],
       ["intent", true, "sol"],
       ["sign", true, "Sign in mons.link with Solana nonce nonce"],
     ]);
     h.window.solana = {};
-    assert.deepEqual(await h.api.connectToSolana(), expected);
+    assert.deepEqual(await h.connect(), expected);
   }
 });
 
@@ -183,10 +163,7 @@ test("Solana envelope coercion retains the native constructor breadth and failur
         ),
       ),
     );
-    assert.equal(
-      (await solana({ signature }).api.connectToSolana()).signature,
-      expected,
-    );
+    assert.equal((await solana({ signature }).connect()).signature, expected);
   }
   for (const value of [
     undefined,
@@ -194,7 +171,7 @@ test("Solana envelope coercion retains the native constructor breadth and failur
     { signature: Symbol("invalid") },
     { signature: [1n] },
   ]) {
-    await assert.rejects(solana(value).api.connectToSolana(), TypeError);
+    await assert.rejects(solana(value).connect(), TypeError);
   }
   /** @type {(string)[]} */
   const reads = [];
@@ -211,20 +188,15 @@ test("Solana envelope coercion retains the native constructor breadth and failur
       return bytes;
     },
   };
-  assert.equal((await solana(value).api.connectToSolana()).signature, "AQI=");
+  assert.equal((await solana(value).connect()).signature, "AQI=");
   assert.deepEqual(reads, ["signature", "byte"]);
 });
 
 test("Solana resolves the native constructor before observing the envelope signature", () => {
-  const api = loadModule(
-    "solanaConnection",
-    { require: () => ({ connection: {} }) },
-    "export const coerce = coerceLegacySolanaSignature;",
-  );
   const original = globalThis.Uint8Array;
   let bytes;
   try {
-    bytes = api.coerce({
+    bytes = coerceLegacySolanaSignature({
       get signature() {
         Object.defineProperty(globalThis, "Uint8Array", {
           configurable: true,
@@ -272,33 +244,31 @@ function apple(result) {
     location: new URL("https://mons.link/"),
     AppleID: { auth },
   };
-  const api = loadModule(
-    "appleConnection",
-    {
-      window,
-      document: {
-        addEventListener(name, listener) {
-          listeners.set(name, listener);
-        },
-        removeEventListener(name, listener) {
-          assert.equal(listeners.get(name), listener);
-          listeners.delete(name);
-        },
+  Object.assign(globalThis, {
+    window,
+    document: {
+      /** @param {string} name @param {(event: {detail: unknown}) => void} listener */
+      addEventListener(name, listener) {
+        listeners.set(name, listener);
       },
-      console: { log() {} },
-      setTimeout(fn, delay) {
-        const id = ++nextTimer;
-        timers.set(id, { fn, at: now + delay });
-        return id;
-      },
-      clearTimeout(id) {
-        timers.delete(id);
+      /** @param {string} name @param {(event: {detail: unknown}) => void} listener */
+      removeEventListener(name, listener) {
+        assert.equal(listeners.get(name), listener);
+        listeners.delete(name);
       },
     },
-    "export const wait = waitForApplePopupResult; export const signals = extractApplePopupSignals;",
-  );
+    /** @param {() => void} fn @param {number} delay */
+    setTimeout(fn, delay) {
+      const id = ++nextTimer;
+      timers.set(id, { fn, at: now + delay });
+      return id;
+    },
+    /** @param {number} id */
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+  });
   return {
-    api,
     calls,
     timers,
     listeners,
@@ -324,7 +294,6 @@ function apple(result) {
 }
 
 test("Apple popup decoding selects valid root and authorization signals without trusting malformed fields", () => {
-  const h = apple(null);
   for (const value of [
     undefined,
     null,
@@ -335,13 +304,13 @@ test("Apple popup decoding selects valid root and authorization signals without 
     {},
     { authorization: { id_token: 7, state: [] }, id_token: false, state: {} },
   ]) {
-    assert.deepEqual(h.api.signals(value), {
+    assert.deepEqual(extractApplePopupSignals(value), {
       idToken: "",
       stateCandidates: [],
     });
   }
   assert.deepEqual(
-    h.api.signals({
+    extractApplePopupSignals({
       authorization: { id_token: "auth", state: "a" },
       id_token: "root",
       state: "b",
@@ -349,7 +318,10 @@ test("Apple popup decoding selects valid root and authorization signals without 
     { idToken: "auth", stateCandidates: ["a", "b"] },
   );
   assert.deepEqual(
-    h.api.signals({ authorization: { state: "a" }, id_token: "root" }),
+    extractApplePopupSignals({
+      authorization: { state: "a" },
+      id_token: "root",
+    }),
     { idToken: "root", stateCandidates: ["a"] },
   );
 });
@@ -359,7 +331,7 @@ test("Apple popup preserves event priority, grace timing, raw identity, and list
   const event = { id_token: "event" };
   const h = apple(Promise.resolve(promised));
   let settled = false;
-  const pending = h.api.wait(["state"]).then((value) => {
+  const pending = waitForApplePopupResult(["state"]).then((value) => {
     settled = true;
     return value;
   });
@@ -389,7 +361,7 @@ test("Apple public sign-in validates state/token and preserves SDK options and r
     [{ id_token: 7, state: "state" }, /did not return id_token/],
   ]) {
     const h = apple(result);
-    const pending = h.api.signInWithApplePopup(request);
+    const pending = signInWithApplePopup(request);
     const outcome = error ? assert.rejects(pending, error) : pending;
     await pump();
     await h.tick(1500);
@@ -426,7 +398,9 @@ test("Apple failure details retain string/object fallback handling", async () =>
     [{ error: circular }, "Apple sign in failed"],
   ]) {
     const h = apple(new Promise(() => {}));
-    const rejected = assert.rejects(h.api.wait(["state"]), { message });
+    const rejected = assert.rejects(waitForApplePopupResult(["state"]), {
+      message,
+    });
     h.emit("AppleIDSignInOnFailure", detail);
     await rejected;
     assert.equal(h.listeners.size, 0);

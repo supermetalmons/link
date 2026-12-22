@@ -1,11 +1,9 @@
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { Game } from "mons-rules";
-import ts from "typescript";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 
 registerTypeScriptTestHooks();
@@ -15,34 +13,12 @@ const { countRecordedMovesInHistoricalPair, getTrustedGameFromMatchPair } =
 const { createGameControlsStore } =
   await import("../src/game/gameControlsStore.ts");
 
-const source = ts.createSourceFile(
-  "gameController.ts",
-  readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const functions = [
-  "publishGameControlsContext",
-  "scheduleHistoricalMatchArchiveRefresh",
-  "enterHistoricalView",
-  "clearBoardViewInputs",
-  "nextBoardRenderSession",
-  "isBoardRenderSessionActive",
-  "didSelectRematchSeriesMatch",
-]
-  .map((name) => {
-    const declaration = source.statements.find(
-      (statement) =>
-        ts.isFunctionDeclaration(statement) && statement.name?.text === name,
-    );
-    assert.ok(declaration && ts.isFunctionDeclaration(declaration));
-    assert.ok(declaration, name);
-    return declaration.getText(source).replace(/^export /, "");
-  })
-  .join("\n");
+const { createGameSessionContext } =
+  await import("../src/game/gameplaySession.ts");
+const { createBoardInput } = await import("../src/game/boardOrientation.ts");
+const { createArchiveRefresh, createRematchNavigation } =
+  await import("../src/game/rematchNavigation.ts");
+
 /**
  * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} HistoricalPair
  * @typedef {import("@mons/shared/game-sessions").GameSessionMatch} MatchRecord
@@ -128,11 +104,18 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     isGameWithBot: false,
     puzzleMode: false,
     session: Object.assign(createTestSession(), { boardRenderSessionId: 1 }),
-    flashbackStateGame: null,
+    flashbackStateGame: new Game(),
+    watchOnlyListeners: new Set(),
+    isWaitingForRematchResponse: false,
+    clearMoveHistoryFlipOverrideForCurrentSession: () => false,
+    restoreLiveBoardView: () => assert.fail("unexpected live view"),
+    setMoveHistorySelection: () => {},
     rematchViewing,
-    buildGame,
     isOnlineGame: true,
-    connection: { setWagerViewMatchId: () => {} },
+    connection: {
+      setWagerViewMatchId: () => {},
+      rematchSeriesEndIsIndicated: () => false,
+    },
     refreshDisplayedMatchPresentation: () => {
       paints++;
     },
@@ -154,25 +137,32 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     getActiveRematchSeriesDescriptor: () => ({ activeMatchId: "invite2" }),
     activeBoardShouldBeFlipped: () => false,
   };
-  const { outputText } = ts.transpileModule(functions, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  });
-  const api = /** @type {HarnessApi} */ (
-    new Function(
-      ...Object.keys(dependencies),
-      `${outputText}; return {
+  const context = Object.assign(
+    dependencies,
+    createGameSessionContext(dependencies),
+    createBoardInput(dependencies),
+    createArchiveRefresh(dependencies),
+  );
+  const navigation = createRematchNavigation(context);
+  const { session } = context;
+  /** @type {HarnessApi} */
+  const api = {
     select: (pair) => {
       const sessionId = session.boardRenderSessionId;
-      return enterHistoricalView(
+      return navigation.enterHistoricalView(
         { matchId: pair.matchId, pair, game: buildGame(pair) },
-        rematchViewing.beginSelection(() => isBoardRenderSessionActive(sessionId)),
+        rematchViewing.beginSelection(() =>
+          context.isBoardRenderSessionActive(sessionId),
+        ),
       );
     },
-    navigate: didSelectRematchSeriesMatch,
-    leave: () => { nextBoardRenderSession(); session.boardViewMode = "activeLive"; rematchViewing.clearSelection(); }
-  };`,
-    )(...Object.values(dependencies))
-  );
+    navigate: navigation.didSelectRematchSeriesMatch,
+    leave: () => {
+      context.nextBoardRenderSession();
+      session.boardViewMode = "activeLive";
+      rematchViewing.clearSelection();
+    },
+  };
   return {
     ...api,
     contexts,

@@ -1,3 +1,12 @@
+import {
+  createBoardAvatars,
+  createBoardAppearance,
+} from "../src/game/boardAppearance.ts";
+import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
 import { Game } from "mons-rules";
 import {
   canonicalMatch,
@@ -5,20 +14,28 @@ import {
   required,
 } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
 import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
-import { MatchPresentationState } from "../src/connection/matchPresentationState.ts";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
-import { matchTimersEqual } from "@mons/shared/timers";
-import { isCompletedMatchPair } from "../src/connection/matchCompletion.ts";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 
 registerTypeScriptTestHooks();
+
+const { createResignAction } = await import("../src/game/matchResults.ts");
+const { createMatchAppearance } =
+  await import("../src/game/matchAppearance.ts");
+const { createGameSessionContext } =
+  await import("../src/game/gameplaySession.ts");
+const { createBoardInput } = await import("../src/game/boardOrientation.ts");
+const { createLiveBoardView } =
+  await import("../src/game/boardViewController.ts");
+const { createOnlineRematchControls } =
+  await import("../src/game/onlineRematchControls.ts");
+const { createRematchAction } =
+  await import("../src/game/localMatchController.ts");
 
 const { batchGameControlsUpdates } =
   await import("../src/game/gameControlsStore.ts");
@@ -35,7 +52,6 @@ const { batchGameControlsUpdates } =
  * @typedef {object} ConnectionMethods
  * @property {ConnectionContract["observeInviteReactions"]} observeInviteReactions
  * @property {ConnectionContract["cleanupInviteReactionObserver"]} cleanupInviteReactionObserver
- * @property {ConnectionContract["rememberMatchPresentation"]} rememberMatchPresentation
  * @property {ConnectionContract["getMatchPresentation"]} getMatchPresentation
  * @property {ConnectionContract["updateEmoji"]} updateEmoji
  * @property {ConnectionContract["surrender"]} surrender
@@ -46,17 +62,10 @@ const { batchGameControlsUpdates } =
  * @property {ConnectionContract["ensureAuthenticated"]} ensureAuthenticated
  * @property {ConnectionContract["notifyNavigationGamesChanged"]} notifyNavigationGamesChanged
  * @property {ConnectionContract["moveDeliveryScope"]} moveDeliveryScope
- * @property {ConnectionContract["isCurrentMoveBoard"]} isCurrentMoveBoard
- * @property {ConnectionContract["recoverMoveBoard"]} recoverMoveBoard
  * @property {ConnectionContract["isCurrentAuthUser"]} isCurrentAuthUser
  * @property {ConnectionContract["requireWritableContext"]} requireWritableContext
  * @property {ConnectionContract["createMatchContextGuard"]} createMatchContextGuard
- * @property {ConnectionContract["createSessionGuard"]} createSessionGuard
- * @property {ConnectionContract["isSessionEpochActive"]} isSessionEpochActive
- * @property {ConnectionContract["reconnectAfterMatchUpdateFailure"]} reconnectAfterMatchUpdateFailure
  * @property {ConnectionContract["isContextActive"]} isContextActive
- * @property {ConnectionContract["registerObserverCleanup"]} registerObserverCleanup
- * @property {ConnectionContract["unregisterObserverCleanup"]} unregisterObserverCleanup
  * @property {ConnectionContract["getUserBoundAuthTokenProvider"]} getUserBoundAuthTokenProvider
  * @property {ConnectionContract["flushPendingMoves"]} flushPendingMoves
  * @property {ConnectionContract["logContextEvent"]} logContextEvent
@@ -65,14 +74,14 @@ const { batchGameControlsUpdates } =
  * @property {ConnectionContract["connectToGame"]} connectToGame
  */
 /** @typedef {ConnectionMethods & {
- * db?: Record<string, never>; auth: {currentUser: {uid: string} | null};
+ * db?: Record<string, never>;
  * myMatch: LocalMatchProbe | null; activeContext: FixtureContext | null;
  * latestInvite?: Pick<import("@mons/shared/invite-metadata").InviteMetadataSnapshot, "hostId" | "guestId"> | null;
- * matchPresentations: Map<string, Presentation>; confirmedSurrenders: Set<string>; pendingSurrenders: Map<string, Promise<void>>; pendingMatchCompletions: ConnectionContract["pendingMatchCompletions"]; reconcilingMoveKeys: Set<string>;
+ * matchPresentations: Map<string, Presentation>; confirmedSurrenders: Set<string>; pendingSurrenders: Map<string, Promise<void>>; pendingMatchCompletions: ConnectionContract["pendingMatchCompletions"];
  * eventClient: Pick<ConnectionContract["eventClient"], "syncEventStateAfterMatch">;
- * moveDeliveries: ConnectionContract["moveDeliveries"]; moveRecoveryTimers: ConnectionContract["moveRecoveryTimers"]; observedMatchSnapshots?: Map<string, LocalMatchProbe>;
- * sessionEpoch: number; moveReconnectCooldownMs: number; moveReconnectLastAttemptAt: number; moveReconnectInFlight: boolean;
- * inviteReactionSubscription: {contextId: number; channel: {signal: AbortSignal; stop(): void}; presentation: MatchPresentationState; stop(): void} | null;
+ * moveDeliveries: ConnectionContract["moveDeliveries"]; observedMatchSnapshots?: Map<string, LocalMatchProbe>;
+ * sessionEpoch: number; admission: ConnectionContract["admission"];
+ * live: ConnectionContract["live"];
  * }} FixtureConnection */
 /** @param {FixtureContext | null | undefined} value @returns {value is FixtureContext & {canWrite: true}} */
 const writableContext = (value) =>
@@ -88,53 +97,6 @@ const surrenderReceipt = () => ({
   actorUid: "actor",
 });
 
-const sourceFile = (/** @type {string} */ path) =>
-  ts.createSourceFile(
-    path,
-    readFileSync(new URL(path, import.meta.url), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-const connectionSource = sourceFile("../src/connection/connection.ts");
-const connectionClass = connectionSource.statements
-  .filter(ts.isClassDeclaration)
-  .find((node) => node.name?.text === "Connection");
-/** @param {readonly string[]} names */
-const methods = (names) =>
-  names
-    .map((name) => {
-      const node = required(connectionClass).members.find(
-        (member) => member.name?.getText(connectionSource) === name,
-      );
-      assert.ok(node, name);
-      return node.getText(connectionSource);
-    })
-    .join("\n");
-/** @param {ts.SourceFile} source @param {readonly string[]} names */
-const functions = (source, names) =>
-  names
-    .map((name) => {
-      const node = source.statements.find(
-        (/** @type {ts.Node} */ statement) =>
-          ts.isFunctionDeclaration(statement) && statement.name?.text === name,
-      );
-      assert.ok(node, name);
-      return node.getText(source).replace(/^export /, "");
-    })
-    .join("\n");
-/** @param {string} source @param {Record<string, unknown>} dependencies @param {string} result @returns {unknown} */
-const compile = (source, dependencies, result) => {
-  const { outputText } = ts.transpileModule(
-    source.replaceAll("import.meta.env.DEV", "false"),
-    {
-      compilerOptions: { target: ts.ScriptTarget.ES2022 },
-    },
-  );
-  return new Function(
-    ...Object.keys(dependencies),
-    `${outputText}\nreturn ${result};`,
-  )(...Object.values(dependencies));
-};
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 /**
  * @template [T=void]
@@ -174,8 +136,6 @@ function connectionHarness({ paired = true } = {}) {
   const profileUpdates = [];
   /** @type {Array<Parameters<typeof import("../src/services/matchPresentationApi.ts").readMatchPresentationViaApi>>} */
   const reads = [];
-  /** @type {Map<string, () => void>} */
-  const cleanups = new Map();
   /** @type {LocalMatchProbe} */
   const storedMatch = {
     emojiId: 1,
@@ -200,77 +160,49 @@ function connectionHarness({ paired = true } = {}) {
       this.controller.abort();
     }
   }
-  const Constructor = /** @type {new () => FixtureConnection} */ (
-    compile(
-      `class Connection { ${methods([
-        "observeInviteReactions",
-        "cleanupInviteReactionObserver",
-        "rememberMatchPresentation",
-        "getMatchPresentation",
-        "updateEmoji",
-        "surrender",
-        "moveDeliveryScope",
-        "isCurrentMoveBoard",
-        "recoverMoveBoard",
-      ])} }`,
-      {
-        MatchPresentationState,
-        moveDeliveryStorageKey,
-        matchTimersEqual,
-        isCompletedMatchPair,
-        InviteReactionChannel: Channel,
-        readMatchPresentationViaApi: (
-          /** @type {Parameters<typeof import("../src/services/matchPresentationApi.ts").readMatchPresentationViaApi>} */ ...args
-        ) => {
-          reads.push(args);
-          return pendingRead.promise;
-        },
-        updateMatchPresentationViaApi: (
-          /** @type {Parameters<typeof import("../src/services/matchPresentationApi.ts").updateMatchPresentationViaApi>} */ ...args
-        ) => {
-          saves.push(args);
-          return pendingSave.promise;
-        },
-        didReceiveMatchPresentationUpdate: (
-          /** @type {Parameters<GameControllerContract["didReceiveMatchPresentationUpdate"]>} */ ...args
-        ) => changes.push(args),
-        didRecoverInviteReactions: () => {},
-        didReceiveInviteReactionUpdate: () => {},
-        incrementLifecycleCounter: () => {},
-        decrementLifecycleCounter: () => {},
-        surrenderMatchViaApi: async (
-          /** @type {import("@mons/shared/game-sessions").SurrenderMatchRequest} */ request,
-        ) => {
-          writes.push(request);
-          return {
-            ok: true,
-            inviteId: request.inviteId,
-            matchId: request.matchId,
-            actorUid: request.playerId,
-          };
-        },
-        storage: { getPlayerEmojiAura: () => "none" },
-      },
-      "Connection",
-    )
-  );
+  /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
+  const services = {
+    sessionAuth: createTestSessionAuth(createTestSessionUser("login-alias")),
+    InviteReactionChannel: Channel,
+    readMatchPresentationViaApi: (
+      /** @type {Parameters<typeof import("../src/services/matchPresentationApi.ts").readMatchPresentationViaApi>} */ ...args
+    ) => {
+      reads.push(args);
+      return pendingRead.promise;
+    },
+    updateMatchPresentationViaApi: (
+      /** @type {Parameters<typeof import("../src/services/matchPresentationApi.ts").updateMatchPresentationViaApi>} */ ...args
+    ) => {
+      saves.push(args);
+      return pendingSave.promise;
+    },
+    didReceiveMatchPresentationUpdate: (
+      /** @type {Parameters<GameControllerContract["didReceiveMatchPresentationUpdate"]>} */ ...args
+    ) => changes.push(args),
+    didRecoverInviteReactions: () => {},
+    didReceiveInviteReactionUpdate: () => {},
+    incrementLifecycleCounter: () => {},
+    decrementLifecycleCounter: () => {},
+    surrenderMatchViaApi: async (
+      /** @type {import("@mons/shared/game-sessions").SurrenderMatchRequest} */ request,
+    ) => {
+      writes.push(request);
+      return {
+        ok: true,
+        inviteId: request.inviteId,
+        matchId: request.matchId,
+        actorUid: request.playerId,
+      };
+    },
+    storage: { getPlayerEmojiAura: () => "none" },
+  };
   /** @type {FixtureConnection} */
   const connection = Object.assign(
-    new Constructor(),
+    /** @type {FixtureConnection} */ (
+      /** @type {unknown} */ (createTestConnection(services))
+    ),
     /** @satisfies {Partial<FixtureConnection>} */ ({
-      db: {},
-      auth: { currentUser: { uid: "login-alias" } },
       sessionEpoch: 1,
-      moveReconnectCooldownMs: 0,
-      moveReconnectLastAttemptAt: 0,
-      moveReconnectInFlight: false,
-      matchPresentations: new Map(),
-      confirmedSurrenders: new Set(),
-      pendingSurrenders: new Map(),
-      pendingMatchCompletions: new Map(),
-      reconcilingMoveKeys: new Set(),
-      moveRecoveryTimers: new Map(),
-      observedMatchSnapshots: new Map(),
       myMatch: { ...storedMatch },
       activeContext: {
         contextId: 1,
@@ -284,24 +216,11 @@ function connectionHarness({ paired = true } = {}) {
         createdAtMs: 0,
       },
       latestInvite: { hostId: "actor", guestId: paired ? "guest" : null },
-      inviteReactionSubscription: null,
       /**
        * @param {number} contextId
        */
       isContextActive(contextId) {
         return this.activeContext?.contextId === contextId;
-      },
-      isCurrentAuthUser: (/** @type {string} */ uid) => uid === "login-alias",
-      registerObserverCleanup: (_id, key, cleanup) => {
-        cleanups.set(key, cleanup);
-        return true;
-      },
-      unregisterObserverCleanup: (_id, key) => cleanups.delete(key),
-      getUserBoundAuthTokenProvider: (uid) => {
-        assert.equal(uid, "login-alias");
-        return Object.assign(async () => "token", {
-          assertCurrentUser: () => {},
-        });
       },
       requireWritableContext() {
         const context = this.activeContext;
@@ -414,76 +333,43 @@ function surrenderHarness() {
   const events = [];
   /** @type {Array<Parameters<ConnectionContract["connectToGame"]>>} */
   const reconnects = [];
-  const loginUser = { uid: "login-alias" };
-  /** @type {{currentUser: {uid: string} | null}} */
-  const state = { currentUser: loginUser };
-  const Constructor = /** @type {new () => FixtureConnection} */ (
-    compile(
-      `class Connection { ${methods([
-        "surrender",
-        "updateRatings",
-        "applyMatchSyncSnapshot",
-        "isContextActive",
-        "moveDeliveryScope",
-        "isCurrentMoveBoard",
-        "recoverMoveBoard",
-        "isCurrentAuthUser",
-        "requireWritableContext",
-        "createMatchContextGuard",
-        "createSessionGuard",
-        "isSessionEpochActive",
-        "reconnectAfterMatchUpdateFailure",
-      ])} }`,
-      {
-        moveDeliveryStorageKey,
-        isCompletedMatchPair,
-        updateRatingsViaApi: (
-          /** @type {import("@mons/shared/ratings").RatingUpdateRequest} */ request,
-        ) => {
-          ratingRequests.push(request);
-          return rating.submit();
-        },
-        console: { error: () => {} },
-        didReceiveMatchUpdates: () => {},
-        readMatchSyncViaApi: (
-          /** @type {Parameters<typeof import("../src/services/matchSyncApi.ts").readMatchSyncViaApi>} */ ...args
-        ) => {
-          recoveryReads.push(args);
-          return recovery.read(...args);
-        },
-        surrenderMatchViaApi: (
-          /** @type {import("@mons/shared/game-sessions").SurrenderMatchRequest} */ request,
-          /** @type {import("../src/services/apiTransport.ts").AuthTokenProvider} */ tokenProvider,
-        ) => {
-          requests.push({ request, tokenProvider });
-          return pendingSurrender.promise;
-        },
-      },
-      "Connection",
-    )
-  );
+  const loginUser = createTestSessionUser("login-alias");
+  const sessionAuth = createTestSessionAuth(loginUser);
+  /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
+  const services = {
+    sessionAuth,
+    updateRatingsViaApi: (
+      /** @type {import("@mons/shared/ratings").RatingUpdateRequest} */ request,
+    ) => {
+      ratingRequests.push(request);
+      return rating.submit();
+    },
+    console: { error: () => {} },
+    didReceiveMatchUpdates: () => {},
+    readMatchSyncViaApi: (
+      /** @type {Parameters<typeof import("../src/services/matchSyncApi.ts").readMatchSyncViaApi>} */ ...args
+    ) => {
+      recoveryReads.push(args);
+      return recovery.read(...args);
+    },
+    surrenderMatchViaApi: (
+      /** @type {import("@mons/shared/game-sessions").SurrenderMatchRequest} */ request,
+      /** @type {import("../src/services/apiTransport.ts").AuthTokenProvider} */ tokenProvider,
+    ) => {
+      requests.push({ request, tokenProvider });
+      return pendingSurrender.promise;
+    },
+  };
   /** @type {FixtureConnection} */
   const connection = Object.assign(
-    new Constructor(),
+    /** @type {FixtureConnection} */ (
+      /** @type {unknown} */ (createTestConnection(services))
+    ),
     /** @satisfies {Partial<FixtureConnection>} */ ({
-      auth: state,
       getOpponentId: () => "opponent",
       getCurrentInviteEventId: () => "event",
       ensureAuthenticated: async () => {},
       notifyNavigationGamesChanged: () => {},
-      eventClient: {
-        syncEventStateAfterMatch: async (eventId, matchId) => {
-          syncRequests.push({ eventId, matchId });
-          return { ok: true };
-        },
-      },
-      confirmedSurrenders: new Set(),
-      pendingSurrenders: new Map(),
-      pendingMatchCompletions: new Map(),
-      reconcilingMoveKeys: new Set(),
-      moveDeliveries: new Map(),
-      moveRecoveryTimers: new Map(),
-      observedMatchSnapshots: new Map(),
       latestInvite: { hostId: "actor", guestId: "opponent" },
       myMatch: {
         fen: "current-fen",
@@ -505,29 +391,20 @@ function surrenderHarness() {
         role: "host",
         createdAtMs: 0,
       },
-      moveReconnectCooldownMs: 0,
-      moveReconnectLastAttemptAt: 0,
-      moveReconnectInFlight: false,
-      getUserBoundAuthTokenProvider: (/** @type {string} */ expectedUid) => {
-        const assertCurrentUser = () => {
-          if (
-            state.currentUser !== loginUser ||
-            expectedUid !== loginUser.uid
-          ) {
-            throw new Error("authentication-changed");
-          }
-        };
-        assertCurrentUser();
-        return Object.assign(async () => "token", { assertCurrentUser });
-      },
       logContextEvent: (event) => events.push(event),
       flushPendingMoves: async () => {},
-      signIn: async () => state.currentUser?.uid,
       connectToGame: async (...args) => {
         reconnects.push(args);
       },
     }),
   );
+  connection.eventClient.syncEventStateAfterMatch = async (
+    eventId,
+    matchId,
+  ) => {
+    syncRequests.push({ eventId, matchId });
+    return { ok: true };
+  };
   return {
     connection,
     pendingSurrender,
@@ -541,7 +418,9 @@ function surrenderHarness() {
     requests,
     events,
     reconnects,
-    state,
+    sessionAuth,
+    replaceSession: () =>
+      sessionAuth.emit({ ...loginUser, generation: "replacement" }),
   };
 }
 
@@ -867,7 +746,7 @@ test("deferred completion rejects other matches, participants, and replacement a
   ])
     recovery.observe(snapshot);
   assert.equal(h.ratingRequests.length, 0);
-  h.state.currentUser = { uid: "login-alias" };
+  h.replaceSession();
   recovery.observe(h.canonicalSnapshot);
   await flush();
   assert.equal(h.ratingRequests.length, 0);
@@ -1001,10 +880,10 @@ test("surrender reconciliation cannot read or confirm under a replacement authen
       /authentication-changed/,
     );
     await flush();
-    if (!duringRead) h.state.currentUser = { uid: "login-alias" };
+    if (!duringRead) h.replaceSession();
     h.pendingSurrender.reject(new Error("Gameplay request timed out."));
     await flush();
-    if (duringRead) h.state.currentUser = { uid: "login-alias" };
+    if (duringRead) h.replaceSession();
     read.resolve({ ok: true, snapshot: h.canonicalSnapshot });
     await failure;
     await flush();
@@ -1024,7 +903,7 @@ test("completion cannot dispatch under a replacement authentication session", as
     /authentication-changed/,
   );
   await flush();
-  h.state.currentUser = { uid: "login-alias" };
+  h.replaceSession();
   moves.resolve();
   await failure;
   assert.deepEqual(h.syncRequests, []);
@@ -1080,7 +959,26 @@ test("surrender immediately updates only local status and queues the captured ac
   assert.deepEqual(h.events, ["ctx.write.success"]);
 });
 
-test("surrender leaves local state unchanged without a match, writable context, or original login", () => {
+test("a new surrender binds to the current session for the matching login", async () => {
+  const h = surrenderHarness();
+  h.sessionAuth.emit(
+    createTestSessionUser("login-alias", {
+      generation: "replacement",
+      getIdToken: async () => "replacement-token",
+    }),
+  );
+  assert.equal(h.connection.surrender(), true);
+  await flush();
+  assert.equal(
+    await required(h.requests[0]).tokenProvider(false),
+    "replacement-token",
+  );
+  h.pendingSurrender.resolve(surrenderReceipt());
+  await flush();
+  assert.deepEqual(h.events, ["ctx.write.success"]);
+});
+
+test("surrender leaves local state unchanged without a match, writable context, or matching login", () => {
   for (const invalidate of /** @satisfies {Array<(h: ReturnType<typeof surrenderHarness>) => void>} */ ([
     (h) => {
       h.connection.myMatch = null;
@@ -1092,10 +990,10 @@ test("surrender leaves local state unchanged without a match, writable context, 
       required(h.connection.activeContext).canWrite = false;
     },
     (h) => {
-      h.state.currentUser = null;
+      h.sessionAuth.emit(null);
     },
     (h) => {
-      h.state.currentUser = { uid: "login-alias" };
+      h.sessionAuth.emit(createTestSessionUser("another-login"));
     },
   ])) {
     const h = surrenderHarness();
@@ -1141,10 +1039,10 @@ test("late surrender success and failure cannot affect a different match, invite
       };
     },
     (h) => {
-      h.state.currentUser = null;
+      h.sessionAuth.emit(null);
     },
     (h) => {
-      h.state.currentUser = { uid: "login-alias" };
+      h.replaceSession();
     },
   ])) {
     for (const reject of [false, true]) {
@@ -1240,10 +1138,10 @@ test("surrender recovery keeps the original guard while reconnect authentication
       h.connection.sessionEpoch += 1;
     },
     (h) => {
-      h.state.currentUser = null;
+      h.sessionAuth.emit(null);
     },
     (h) => {
-      h.state.currentUser = { uid: "login-alias" };
+      h.replaceSession();
     },
   ])) {
     const h = surrenderHarness();
@@ -1259,7 +1157,7 @@ test("surrender recovery keeps the original guard while reconnect authentication
     pendingSignIn.resolve("login-alias");
     await flush();
     assert.deepEqual(h.reconnects, []);
-    assert.equal(h.connection.moveReconnectInFlight, false);
+    assert.equal(h.connection.admission, null);
   }
 });
 
@@ -1269,22 +1167,15 @@ test("resign confirmation retains immediate UI handling only when submission was
     if (!writable) h.connection.myMatch = null;
     /** @type {Array<[boolean, string]>} */
     const resignations = [];
-    const click =
-      /** @type {GameControllerContract["didClickConfirmResignButton"]} */ (
-        compile(
-          functions(sourceFile("../src/game/gameController.ts"), [
-            "didClickConfirmResignButton",
-          ]),
-          {
-            canHandleLiveBoardInput: () => true,
-            isOnlineGame: true,
-            connection: h.connection,
-            handleResignStatus: (/** @type {[boolean, string]} */ ...args) =>
-              resignations.push(args),
-          },
-          "didClickConfirmResignButton",
-        )
-      );
+    const { didClickConfirmResignButton: click } = createResignAction({
+      canHandleLiveBoardInput: () => true,
+      isOnlineGame: true,
+      isGameWithBot: false,
+      game: new Game(),
+      connection: h.connection,
+      handleResignStatus: (onConnect, sender) =>
+        resignations.push([onConnect, sender]),
+    });
     click();
     assert.deepEqual(resignations, writable ? [[false, "self"]] : []);
     if (writable) {
@@ -1297,8 +1188,7 @@ test("resign confirmation retains immediate UI handling only when submission was
 
 test("actual context teardown aborts appearance hydration and rejects its late result", async () => {
   const h = connectionHarness();
-  const signal = required(h.connection.inviteReactionSubscription).presentation
-    .signal;
+  const signal = required(h.connection.live.reactions).presentation.signal;
   h.connection.cleanupInviteReactionObserver();
   h.connection.activeContext = {
     ...required(h.connection.activeContext),
@@ -1313,37 +1203,52 @@ test("actual context teardown aborts appearance hydration and rejects its late r
   assert.equal(h.connection.getMatchPresentation("invite1", "actor"), null);
 });
 
+/** @param {{uid:string,emojiId:number|null,aura:string}} player @param {{uid:string,emojiId:number|null,aura:string}} opponent */
+function appearanceFixture(player, opponent) {
+  const noop = () => {};
+  return {
+    playerSideMetadata:
+      /** @type {import("../src/utils/playerMetadata.ts").PlayerMetadata} */ (
+        player
+      ),
+    opponentSideMetadata:
+      /** @type {import("../src/utils/playerMetadata.ts").PlayerMetadata} */ (
+        opponent
+      ),
+    emojis: {
+      getEmojiUrl: (/** @type {number|null} */ id) =>
+        id ? `emoji-${id}.webp` : "",
+      getRandomEmojiUrlOtherThan: () => assert.fail("unexpected fallback"),
+      pc: "",
+    },
+    slotIsOpponentForMetadataSide: (/** @type {boolean} */ side) => side,
+    showRaibowAura: noop,
+    recalculateDisplayNames: noop,
+    updatePlayerMetadataWithProfile: noop,
+    updateWagerPlayerUids: noop,
+    storage: {
+      getPlayerEmojiAura: () => /** @type {const} */ ("none"),
+      getPlayerEmojiId: () => assert.fail("unexpected emoji lookup"),
+    },
+  };
+}
+
 test("actual board hydration and late profile responses retain canonical and optimistic match appearance", () => {
   let value = appearance(2, 7);
   const player = { uid: "actor", emojiId: 1, aura: "none" };
   const opponent = { uid: "guest", emojiId: 3, aura: "none" };
   /** @type {boolean[]} */
   const rendered = [];
-  const boardSource = sourceFile("../src/game/board.ts");
-  const board =
-    /** @type {Pick<BoardContract, "updateEmojiAndAuraIfNeeded" | "didGetPlayerProfile">} */ (
-      compile(
-        functions(boardSource, [
-          "updateEmojiAndAuraIfNeeded",
-          "didGetPlayerProfile",
-        ]),
-        {
-          playerSideMetadata: player,
-          opponentSideMetadata: opponent,
-          gameInputRuntime: {
-            isWatchOnly: false,
-            getDisplayedMatchPresentation: (/** @type {string} */ uid) =>
-              uid === "actor" ? value : null,
-          },
-          storage: { getPlayerEmojiAura: () => "none" },
-          syncAvatarForCurrentMetadata: (/** @type {boolean} */ side) =>
-            rendered.push(side),
-          updatePlayerMetadataWithProfile: () => {},
-          recalculateDisplayNames: () => {},
-        },
-        "({ updateEmojiAndAuraIfNeeded, didGetPlayerProfile })",
-      )
-    );
+  const board = createBoardAppearance({
+    ...appearanceFixture(player, opponent),
+    gameInputRuntime: {
+      isWatchOnly: false,
+      isGameWithBot: false,
+      isOnlineGame: true,
+      getDisplayedMatchPresentation: (uid) => (uid === "actor" ? value : null),
+    },
+    syncAvatarForCurrentMetadata: (side) => rendered.push(side),
+  });
   board.updateEmojiAndAuraIfNeeded(1, "none", false);
   assert.equal(player.emojiId, 7);
   value = { ...appearance(2, 8), aura: "rainbow" };
@@ -1358,6 +1263,9 @@ test("actual board hydration and late profile responses retain canonical and opt
   assert.equal(player.emojiId, 8);
   assert.deepEqual(rendered, [false, false, false]);
 });
+
+const { newEmptyPlayerMetadata } =
+  await import("../src/utils/playerMetadata.ts");
 
 /** @param {[import("@mons/shared/appearance").Aura, import("@mons/shared/appearance").Aura]} auras */
 function watchOnlyAuraHarness(auras) {
@@ -1386,108 +1294,81 @@ function watchOnlyAuraHarness(auras) {
     { actorUid: "actor", emojiId: 1001, aura: auras[0] },
     { actorUid: "guest", emojiId: 1002, aura: auras[1] },
   ];
-  const newEmptyPlayerMetadata = () => ({
-    uid: "",
-    emojiId: null,
-    aura: "none",
-  });
-  const noop = () => {};
-  const board =
-    /** @type {{reset: BoardContract["resetForNewGame"]; hide: BoardContract["hideBoardPlayersInfo"]; show: BoardContract["showBoardPlayersInfo"]; switchPlayers(): void; restore(): void}} */ (
-      compile(
-        `
-    let playerSideMetadata = newEmptyPlayerMetadata();
-    let opponentSideMetadata = newEmptyPlayerMetadata();
-    let playerInfoPlayerVisible = false;
-    let playerInfoOpponentVisible = false;
-    let playerInfoPlayerNameVisible = false;
-    let playerInfoOpponentNameVisible = false;
-    let playerScoreDisplayText = "";
-    let opponentScoreDisplayText = "";
-    ${functions(sourceFile("../src/game/board.ts"), [
-      "syncAvatarForCurrentMetadata",
-      "resetForNewGame",
-      "updateEmojiAndAuraIfNeeded",
-      "setupPlayerId",
-      "hideBoardPlayersInfo",
-      "showBoardPlayersInfo",
-    ])}
-    `,
-        {
-          newEmptyPlayerMetadata,
-          gameInputRuntime: {
-            isWatchOnly: true,
-            isOnlineGame: true,
-            isGameWithBot: false,
-            getDisplayedMatchPresentation: (/** @type {string} */ uid) =>
-              presentations.find(
-                (value) =>
-                  value.actorUid === uid || `new-${value.actorUid}` === uid,
-              ) ?? null,
-          },
-          storage: { getPlayerEmojiAura: () => "rainbow" },
-          slotIsOpponentForMetadataSide: (/** @type {boolean} */ side) => side,
-          playerAvatar: avatars[0],
-          opponentAvatar: avatars[1],
-          playerAvatarPlaceholder: placeholders[0],
-          opponentAvatarPlaceholder: placeholders[1],
-          doNotShowPlayerAvatarPlaceholderAgain: true,
-          doNotShowOpponentAvatarPlaceholderAgain: true,
-          emojis: {
-            getEmojiUrl: (/** @type {number | null} */ id) =>
-              id ? `emoji-${id}.webp` : "",
-          },
-          SVG: {
-            setHidden: (
-              /** @type {ReturnType<typeof element>} */ target,
-              /** @type {boolean} */ hidden,
-            ) => {
-              if (hidden) target.setAttribute("display", "none");
-              else target.removeAttribute("display");
-            },
-            setImageUrl: (
-              /** @type {ReturnType<typeof element>} */ target,
-              /** @type {string} */ url,
-            ) => target.setAttribute("href", url),
-          },
-          showRaibowAura: (
-            /** @type {boolean} */ visible,
-            /** @type {string} */ _url,
-            /** @type {boolean} */ opponent,
-          ) => {
-            actualAuraVisibility[opponent ? 1 : 0] = visible;
-          },
-          updateAuraForAvatarElement: noop,
-          setEndOfGameMarkers: noop,
-          clearVoiceReactionState: noop,
-          renderPlayersNamesLabels: noop,
-          recalculateDisplayNames: noop,
-          updateWagerPlayerUids: noop,
-          emitBoardPlayerInfoOverlayState: noop,
-          setInviteBotButtonVisible: noop,
-          setBotStrengthControlVisible: noop,
-          removeHighlights: noop,
-          cleanAllPixels: noop,
-          clearWagerPilesForNewMatch: noop,
-        },
-        `({
-      reset: resetForNewGame,
-      hide: hideBoardPlayersInfo,
-      show: showBoardPlayersInfo,
-      switchPlayers: () => {
-        setupPlayerId("new-actor", false);
-        setupPlayerId("new-guest", true);
+  const context = {
+    ...appearanceFixture(newEmptyPlayerMetadata(), newEmptyPlayerMetadata()),
+    syncAvatarForCurrentMetadata(/** @type {boolean} */ side) {
+      renderer.syncAvatarForCurrentMetadata(side);
+    },
+    gameInputRuntime: {
+      isWatchOnly: true,
+      isOnlineGame: true,
+      isGameWithBot: false,
+      getDisplayedMatchPresentation: (/** @type {string} */ uid) =>
+        presentations.find(
+          (value) => value.actorUid === uid || `new-${value.actorUid}` === uid,
+        ) ?? null,
+    },
+    showRaibowAura: (
+      /** @type {boolean} */ visible,
+      /** @type {string} */ _url,
+      /** @type {boolean} */ side,
+    ) => {
+      actualAuraVisibility[side ? 1 : 0] = visible;
+    },
+  };
+  const renderer = createBoardAvatars({
+    ...context,
+    get playerSideMetadata() {
+      return context.playerSideMetadata;
+    },
+    get opponentSideMetadata() {
+      return context.opponentSideMetadata;
+    },
+    clearMetadata(side) {
+      if (side) context.opponentSideMetadata = newEmptyPlayerMetadata();
+      else context.playerSideMetadata = newEmptyPlayerMetadata();
+    },
+    preparePlayerInfo: () => {},
+    playerAvatar: avatars[0],
+    opponentAvatar: avatars[1],
+    playerAvatarPlaceholder: placeholders[0],
+    opponentAvatarPlaceholder: placeholders[1],
+    doNotShowPlayerAvatarPlaceholderAgain: true,
+    doNotShowOpponentAvatarPlaceholderAgain: true,
+    SVG: {
+      setHidden(target, hidden) {
+        if (hidden) target.setAttribute("display", "none");
+        else target.removeAttribute("display");
       },
-      restore: () => {
-        setupPlayerId("actor", false);
-        setupPlayerId("guest", true);
-        updateEmojiAndAuraIfNeeded(1001, ${JSON.stringify(auras[0])}, false);
-        updateEmojiAndAuraIfNeeded(1002, ${JSON.stringify(auras[1])}, true);
-      }
-    })`,
-      )
-    );
-  return { board, actualAuraVisibility };
+      setImageUrl(target, url) {
+        target.setAttribute("href", url);
+      },
+      setImage: () => assert.fail("unexpected bot"),
+    },
+    updateAuraForAvatarElement: () => {},
+  });
+  const { setupPlayerId, updateEmojiAndAuraIfNeeded } =
+    createBoardAppearance(context);
+  const board = {
+    reset: renderer.reset,
+    hide: renderer.hide,
+    show: renderer.show,
+    switchPlayers() {
+      setupPlayerId("new-actor", false);
+      setupPlayerId("new-guest", true);
+    },
+    restore() {
+      setupPlayerId("actor", false);
+      setupPlayerId("guest", true);
+      updateEmojiAndAuraIfNeeded(1001, auras[0], false);
+      updateEmojiAndAuraIfNeeded(1002, auras[1], true);
+    },
+  };
+  return {
+    board,
+    actualAuraVisibility,
+    metadata: () => [context.playerSideMetadata, context.opponentSideMetadata],
+  };
 }
 
 /** @type {Array<[string, [import("@mons/shared/appearance").Aura, import("@mons/shared/appearance").Aura]]>} */
@@ -1505,10 +1386,23 @@ for (const [label, auras] of auraCases) {
     );
     h.board.restore();
     assert.deepEqual(h.actualAuraVisibility, expected);
+    const original = h.metadata();
     h.board.reset();
     assert.deepEqual(h.actualAuraVisibility, [false, false]);
+    const replacements = h.metadata();
+    for (const [index, current] of replacements.entries()) {
+      assert.notEqual(current, original[index]);
+      assert.deepEqual(current, newEmptyPlayerMetadata());
+    }
     h.board.restore();
     assert.deepEqual(h.actualAuraVisibility, expected);
+    assert.deepEqual(
+      replacements.map(({ uid, emojiId, aura }) => ({ uid, emojiId, aura })),
+      [
+        { uid: "actor", emojiId: 1001, aura: auras[0] },
+        { uid: "guest", emojiId: 1002, aura: auras[1] },
+      ],
+    );
   });
 }
 
@@ -1545,41 +1439,28 @@ test("actual presentation callback is appearance-only and respects hydration, ac
       /** @type {Parameters<BoardContract["updateEmojiAndAuraIfNeeded"]>} */ ...args
     ) => rendered.push(args),
   };
-  const controllerSource = sourceFile("../src/game/gameController.ts");
   const session = createTestSession();
   const rematchViewing = createRematchViewingHarness();
-  const controller =
-    /** @type {{notify: GameControllerContract["didReceiveMatchPresentationUpdate"]; refresh(): void}} */ (
-      compile(
-        functions(controllerSource, [
-          "getDisplayedMatchPresentation",
-          "refreshDisplayedMatchPresentation",
-          "didReceiveMatchPresentationUpdate",
-        ]),
-        {
-          session,
-          rematchViewing,
-          isOnlineGame: true,
-          Board: board,
-          connection: {
-            getActiveMatchId: () => "invite1",
-            getMatchPresentation: (
-              /** @type {string} */ matchId,
-              /** @type {string} */ uid,
-            ) => values.get(`${matchId}/${uid}`) ?? null,
-          },
-          didReceiveMatchUpdate: () =>
-            assert.fail("appearance replayed gameplay"),
-        },
-        "({ notify: didReceiveMatchPresentationUpdate, refresh: refreshDisplayedMatchPresentation })",
-      )
-    );
-  controller.notify("invite1", "actor");
+  const {
+    didReceiveMatchPresentationUpdate: notify,
+    refreshDisplayedMatchPresentation: refresh,
+  } = createMatchAppearance({
+    session,
+    rematchViewing,
+    isOnlineGame: true,
+    Board: board,
+    connection: {
+      getActiveMatchId: () => "invite1",
+      getMatchPresentation: (matchId, uid) =>
+        values.get(`${matchId}/${uid}`) ?? null,
+    },
+  });
+  notify("invite1", "actor");
   assert.deepEqual(rendered, []);
   board.playerSideMetadata.uid = "actor";
-  controller.refresh();
+  refresh();
   assert.deepEqual(rendered.pop(), [8, "none", false]);
-  controller.notify("invite1", "login-alias");
+  notify("invite1", "login-alias");
   assert.deepEqual(rendered, []);
   session.boardViewMode = "historicalView";
   rematchViewing.commitSelection(
@@ -1596,15 +1477,15 @@ test("actual presentation callback is appearance-only and respects hydration, ac
       game: new Game(),
     },
   );
-  controller.notify("invite1", "actor");
+  notify("invite1", "actor");
   assert.deepEqual(rendered, []);
-  controller.refresh();
+  refresh();
   assert.deepEqual(rendered.pop(), [5, "none", false]);
-  controller.notify("invite", "actor");
+  notify("invite", "actor");
   assert.deepEqual(rendered, []);
   session.boardViewMode = "activeLive";
   rematchViewing.clearSelection();
-  controller.refresh();
+  refresh();
   assert.deepEqual(rendered.pop(), [8, "none", false]);
 });
 
@@ -1638,130 +1519,139 @@ function historyAppearanceHarness({
     removeHighlights: noop,
     hideItemSelectionOrConfirmationOverlay: noop,
     setBoardFlipped: noop,
+    setBoardMetadataDisplaySwapped: noop,
     markWagerInitialStateReceived: noop,
     hideBoardPlayersInfo: noop,
     runMonsBoardAsDisplayWaitingAnimation: () =>
       order.push("waiting-animation"),
   };
-  const controllerSource = sourceFile("../src/game/gameController.ts");
   const session = createTestSession();
   session.didConnect = true;
   session.isGameOver = true;
   session.boardViewMode = "historicalView";
   session.flashbackMode = true;
-  const controller =
-    /** @type {{get(uid: string): Pick<Presentation, "emojiId" | "aura"> | null; refresh(): void; restore(): void; rematch(): boolean}} */ (
-      compile(
-        functions(controllerSource, [
-          "publishGameControlsContext",
-          "getDisplayedMatchPresentation",
-          "refreshDisplayedMatchPresentation",
-          "enterWaitingLiveView",
-          "restoreLiveBoardView",
-          "prepareLiveBoardView",
-          "clearBoardViewInputs",
-          "canEndOnlineMatch",
-          "didConfirmRematchProposal",
-        ]),
-        {
-          session,
-          isOnlineGame: online,
-          isGameWithBot: bot,
-          isWatchOnly: false,
-          isWaitingForRematchResponse: false,
-          puzzleMode: false,
-          boardViewDebugLogsEnabled: false,
-          batchGameControlsUpdates,
-          getCurrentSessionId: () => 1,
-          isGameConnectionBound: () => false,
-          updateGameControlsContext: (
-            /** @type {Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>} */ context,
-          ) => contexts.push(context),
-          rematchViewing: createRematchViewingHarness({
-            selection: {
-              matchId: "old-match",
-              pair: {
-                matchId: "old-match",
-                hostPlayerId: "signed-in-login",
-                guestPlayerId: null,
-                guestMatch: null,
-                hostMatch: canonicalMatch({
-                  emojiId: online ? 1 : 0,
-                  aura: "none",
-                }),
-              },
-              game: new Game(),
-            },
+  const dependencies = {
+    session,
+    isOnlineGame: online,
+    isGameWithBot: bot,
+    isWatchOnly: false,
+    isWaitingForRematchResponse: false,
+    puzzleMode: false,
+    boardViewDebugLogsEnabled: false,
+    batchGameControlsUpdates,
+    getCurrentSessionId: () => 1,
+    isGameConnectionBound: () => false,
+    updateGameControlsContext: (
+      /** @type {Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>} */ context,
+    ) => contexts.push(context),
+    rematchViewing: createRematchViewingHarness({
+      selection: {
+        matchId: "old-match",
+        pair: {
+          matchId: "old-match",
+          hostPlayerId: "signed-in-login",
+          guestPlayerId: null,
+          guestMatch: null,
+          hostMatch: canonicalMatch({
+            emojiId: online ? 1 : 0,
+            aura: "none",
           }),
-          matchTimers: createMatchTimerHarness({
-            activeMatchId: null,
-            isOnlineGame: online,
-          }).controller,
-          Board: board,
-          connection: {
-            getActiveMatchId: () => (active ? "current-match" : null),
-            getRematchSeriesDescriptor: () => ({
-              matches: [{ isActiveMatch: active, isPendingResponse: false }],
-            }),
-            getMatchPresentation: (
-              /** @type {string} */ _matchId,
-              /** @type {string} */ uid,
-            ) =>
-              uid === player.uid ? { emojiId: 1001, aura: "rainbow" } : null,
-            setWagerViewMatchId: noop,
-            sendRematchProposal: (/** @type {() => void} */ onAccepted) => {
-              if (!canRematch) return false;
-              onAccepted();
-              order.push("send-rematch");
-              requests.push({
-                emojiId: board.getPlayersEmojiId(),
-                aura: "rainbow",
-              });
-              return true;
-            },
-          },
-          nextBoardRenderSession: noop,
-          activeBoardShouldBeFlipped: () => false,
-          applyBoardUiForCurrentView: () =>
-            board.runMonsBoardAsDisplayWaitingAnimation(),
-          isMoveHistoryPopupOpen: () => false,
-          triggerMoveHistoryPopupReload: noop,
-          setEndMatchVisible: noop,
-          setNewBoard: noop,
-          applyWagerState: noop,
-          markKnownWagerInitialStateReceived: noop,
-          updateUndoButtonBasedOnGameState: noop,
         },
-        "({ get: getDisplayedMatchPresentation, refresh: refreshDisplayedMatchPresentation, restore: restoreLiveBoardView, rematch: didConfirmRematchProposal })",
-      )
-    );
-  const boardSource = sourceFile("../src/game/board.ts");
+        game: new Game(),
+      },
+    }),
+    matchTimers: createMatchTimerHarness({
+      activeMatchId: null,
+      isOnlineGame: online,
+    }).controller,
+    Board: board,
+    connection: {
+      sendEndMatchIndicator: () => false,
+      isCurrentInviteEventOwned: () => false,
+      rematchSeriesEndIsIndicated: () => false,
+      getActiveMatchId: () => (active ? "current-match" : null),
+      getRematchSeriesDescriptor: () => ({
+        matches: [{ isActiveMatch: active, isPendingResponse: false }],
+      }),
+      getMatchPresentation: (
+        /** @type {string} */ _matchId,
+        /** @type {string} */ uid,
+      ) =>
+        uid === player.uid
+          ? { emojiId: 1001, aura: /** @type {const} */ ("rainbow") }
+          : null,
+      setWagerViewMatchId: noop,
+      sendRematchProposal: (/** @type {() => void} */ onAccepted) => {
+        if (!canRematch) return false;
+        onAccepted();
+        order.push("send-rematch");
+        requests.push({
+          emojiId: board.getPlayersEmojiId(),
+          aura: "rainbow",
+        });
+        return true;
+      },
+    },
+
+    activeBoardShouldBeFlipped: () => false,
+    applyBoardUiForCurrentView: () =>
+      board.runMonsBoardAsDisplayWaitingAnimation(),
+    isMoveHistoryPopupOpen: () => false,
+    triggerMoveHistoryPopupReload: noop,
+    setEndMatchVisible: noop,
+    setNewBoard: noop,
+    applyWagerState: noop,
+    markKnownWagerInitialStateReceived: noop,
+    updateUndoButtonBasedOnGameState: noop,
+    watchOnlyListeners: new Set(),
+    game: new Game(),
+    botPlayerColor: new Game().activeColor,
+    setMoveHistorySelection: noop,
+    hideTimerButtons: noop,
+    setAutomoveActionEnabled: noop,
+    setAutomoveActionVisible: noop,
+    setUndoVisible: noop,
+    showMoveHistoryButton: noop,
+    showResignButton: noop,
+    showTimerButtonProgressing: noop,
+    showVoiceReactionButton: noop,
+    isPlayerSideTurn: () => false,
+    showPrimaryAction: noop,
+    setEndMatchConfirmed: noop,
+    advanceLocalRematchSeriesToNextMatch: noop,
+    canTrackLocalRematchSeries: () => false,
+    getNextProblem: () => null,
+    showNextProblem: noop,
+    startBotMatch: noop,
+    startFreshLocalMatch: noop,
+    transitionToHome: noop,
+  };
+  const context = Object.assign(
+    dependencies,
+    createGameSessionContext(dependencies),
+    createMatchAppearance(dependencies),
+    createBoardInput(dependencies),
+  );
+  const live = Object.assign(context, createLiveBoardView(context));
+  const rematch = Object.assign(live, createOnlineRematchControls(live));
+  const controller = {
+    get: context.getDisplayedMatchPresentation,
+    refresh: context.refreshDisplayedMatchPresentation,
+    restore: live.restoreLiveBoardView,
+    rematch: createRematchAction(rematch).didConfirmRematchProposal,
+  };
   Object.assign(
     board,
-    /** @type {Pick<BoardContract, "updateEmojiAndAuraIfNeeded" | "getPlayersEmojiId">} */ (
-      compile(
-        functions(boardSource, [
-          "syncAvatarForCurrentMetadata",
-          "updateEmojiAndAuraIfNeeded",
-          "getPlayersEmojiId",
-        ]),
-        {
-          playerSideMetadata: player,
-          opponentSideMetadata: opponent,
-          gameInputRuntime: {
-            isWatchOnly: false,
-            getDisplayedMatchPresentation: controller.get,
-          },
-          storage: { getPlayerEmojiAura: () => "rainbow" },
-          slotIsOpponentForMetadataSide: (/** @type {boolean} */ side) => side,
-          playerAvatar: null,
-          opponentAvatar: null,
-          playerAvatarPlaceholder: null,
-          opponentAvatarPlaceholder: null,
-        },
-        "({ updateEmojiAndAuraIfNeeded, getPlayersEmojiId })",
-      )
-    ),
+    createBoardAppearance({
+      ...appearanceFixture(player, opponent),
+      gameInputRuntime: {
+        isWatchOnly: false,
+        isGameWithBot: bot,
+        isOnlineGame: online,
+        getDisplayedMatchPresentation: controller.get,
+      },
+      syncAvatarForCurrentMetadata: noop,
+    }),
   );
   return { controller, player, requests, order, contexts };
 }

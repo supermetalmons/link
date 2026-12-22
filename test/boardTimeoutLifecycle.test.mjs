@@ -1,59 +1,15 @@
 import { createTimerHandle } from "./fixtures/timerHandle.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import ts from "typescript";
 
-registerTypeScriptTestHooks({
-  load(url, context, nextLoad) {
-    const result = nextLoad(url, context);
-    if (url.endsWith("/src/lifecycle/lifecycleDiagnostics.ts")) {
-      return {
-        ...result,
-        source: String(result.source).replace("import.meta.env.DEV", "false"),
-      };
-    }
-    return result;
-  },
-});
+registerTypeScriptTestHooks();
 
 const scheduler = await import("../src/game/boardRuntimeScheduler.ts");
-const { createBoardWagerRuntime } =
-  await import("../src/game/boardWagerRuntime.ts");
+const { createBoardAnimationRuntime } =
+  await import("../src/game/boardAnimationRuntime.ts");
 const diagnostics = await import("../src/lifecycle/lifecycleDiagnostics.ts");
-const source = ts.createSourceFile(
-  "board.ts",
-  readFileSync(
-    process.env.MONS_BOARD_SOURCE ??
-      new URL("../src/game/board.ts", import.meta.url),
-    "utf8",
-  ),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const declarations = [
-  "currentTextAnimation",
-  "startTextAnimation",
-  "fastForwardInstructionsIfNeeded",
-  "toggleFromTalkingToIdle",
-  "markWagerInitialStateReceived",
-  "setWagerPiles",
-  "showResolvedWager",
-  "disposeBoardRuntime",
-].map((name) => {
-  const declaration = source.statements.find(
-    (node) =>
-      (ts.isFunctionDeclaration(node) && node.name?.text === name) ||
-      (ts.isVariableStatement(node) &&
-        node.declarationList.declarations.some(
-          (item) => item.name.getText(source) === name,
-        )),
-  );
-  assert.ok(declaration, name);
-  return declaration.getText(source).replace(/^export /, "");
-});
 
 /**
  * @param {test.TestContext} t
@@ -118,118 +74,27 @@ function harness(t) {
   const initialCounters = diagnostics.getLifecycleCounters();
   /** @type {import("../src/game/boardWagerModels.ts").WagerRenderState[]} */
   const renders = [];
-  const noop = () => {};
-  const dependencies = {
-    ...scheduler,
-    ...diagnostics,
-    createBoardWagerRuntime,
-    currentTime: () => now,
-    handleWagerRenderState: (
-      /** @type {import("../src/game/boardWagerModels.ts").WagerRenderState} */ state,
-    ) => renders.push(structuredClone(state)),
-    stopMonsBoardAsDisplayAnimations: noop,
-    hideTimerCountdownDigits: noop,
-    stopConfetti: noop,
-    removeItemAndCleanUpAnimation: noop,
-    clearWavesIntervals: noop,
-    clearSparkleIntervals: noop,
-    removeHighlights: noop,
-    cleanAllPixels: noop,
-    hideItemSelectionOrConfirmationOverlay: noop,
-    setEndOfGameMarkers: noop,
-    emitBoardPlayerInfoOverlayState: noop,
-  };
-  const initial = {
-    talkingDudeTextDiv: { textContent: "" },
-    talkingDude: null,
-    talkingDudeIsTalking: true,
-    instructionsContainerElement: undefined,
-    instructionsCloudBg: null,
-    boardRuntimeToken: 1,
-    preserveDisplayAnimation: false,
-    cleanupInviteBotButtonThemeListener: null,
-    didRegisterResizeHandler: false,
-    boardInputHandler: null,
-    hasSetupBoardRuntime: true,
-    dimmingOverlay: undefined,
-    board: null,
-    controlsLayer: { innerHTML: "" },
-    boardBackgroundLayer: {},
-    itemsLayer: null,
-    avatarLayer: null,
-    effectsLayer: null,
-    highlightsLayer: null,
-    opponentMoveStatusItems: [],
-    playerMoveStatusItems: [],
-    doNotShowPlayerAvatarPlaceholderAgain: false,
-    doNotShowOpponentAvatarPlaceholderAgain: false,
-    opponentAvatar: undefined,
-    playerAvatar: undefined,
-    opponentAvatarPlaceholder: undefined,
-    playerAvatarPlaceholder: undefined,
-    inviteBotButtonContainer: undefined,
-    inviteBotButtonElement: undefined,
-    botStrengthControlVisible: false,
-    playerScoreDisplayText: "",
-    opponentScoreDisplayText: "",
-    playerTimerDisplayText: "",
-    opponentTimerDisplayText: "",
-    playerTimerColor: "green",
-    opponentTimerColor: "green",
-    playerInfoPlayerVisible: false,
-    playerInfoOpponentVisible: false,
-    playerInfoPlayerNameVisible: false,
-    playerInfoOpponentNameVisible: false,
-  };
-  const body = ts.transpileModule(
-    `
-      const { ${Object.keys(dependencies).join(", ")} } = dependencies;
-      let { ${Object.keys(initial).join(", ")} } = initial;
-      const wagerRuntime = createBoardWagerRuntime({
-        canLayout: () => Boolean(controlsLayer && boardBackgroundLayer),
-        getAvatarSize: () => 1,
-        getDisplaySlot: opponent => opponent ? "opponent" : "player",
-        getFallbackRect: () => ({ x: 0, y: 0, w: 2, h: 1 }),
-        setTimeout: setManagedBoardTimeout,
-        cancelTimeout: cancelManagedBoardTimeout,
-        requestAnimationFrame: setManagedBoardRaf,
-        cancelAnimationFrame: cancelManagedBoardRaf,
-        now: currentTime,
-        random: () => 0.5,
-        log: () => {},
-      });
-      wagerRuntime.setWagerRenderHandler(handleWagerRenderState);
-      wagerRuntime.setWagerSlotLayouts({}, 0);
-      ${declarations.join("\n")}
-      return {
-        startTextAnimation,
-        fastForwardInstructionsIfNeeded,
-        setWagerPiles,
-        markWagerInitialStateReceived,
-        showResolvedWager,
-        disposeBoardRuntime,
-        state: () => ({
-          textElement: talkingDudeTextDiv,
-          isAnimating: currentTextAnimation.isAnimating,
-          textTimer: currentTextAnimation.timer,
-          talkingDudeIsTalking,
-        }),
-        attachPresentation: () => {
-          talkingDudeTextDiv = { textContent: "" };
-          controlsLayer = { innerHTML: "" };
-          boardBackgroundLayer = {};
-        },
-      };
-    `,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
-  ).outputText;
-  const api =
-    /** @type {Pick<typeof import("../src/game/board.ts"), "fastForwardInstructionsIfNeeded" | "setWagerPiles" | "markWagerInitialStateReceived" | "showResolvedWager" | "disposeBoardRuntime"> & {startTextAnimation(text: string): void; state(): {textElement: {textContent: string} | null; isAnimating: boolean; textTimer: number | null; talkingDudeIsTalking: boolean}; attachPresentation(): void}} */ (
-      new Function("dependencies", "initial", body)(dependencies, initial)
-    );
+  const runtime = createBoardAnimationRuntime({
+    canLayout: () => Boolean(runtime.instructions.element),
+    getAvatarSize: () => 1,
+    getDisplaySlot: (opponent) => (opponent ? "opponent" : "player"),
+    getFallbackRect: () => ({ x: 0, y: 0, w: 2, h: 1 }),
+    now: () => now,
+    random: () => 0.5,
+    log: () => {},
+  });
+  function attachPresentation() {
+    runtime.instructions.element = { textContent: "" };
+    return runtime.instructions.element;
+  }
+  attachPresentation();
+  runtime.wagers.setWagerRenderHandler((state) =>
+    renders.push(structuredClone(state)),
+  );
+  runtime.wagers.setWagerSlotLayouts({}, 0);
   t.after(() => {
     try {
-      api.disposeBoardRuntime();
+      runtime.dispose();
       scheduler.clearTrackedBoardTimeouts();
       scheduler.clearTrackedBoardRafs();
       assert.equal(timers.size, 0);
@@ -271,7 +136,12 @@ function harness(t) {
     now = until;
   };
   return {
-    ...api,
+    ...runtime.wagers,
+    instructions: runtime.instructions,
+    startTextAnimation: runtime.startTextAnimation,
+    fastForwardInstructionsIfNeeded: runtime.fastForwardInstructionsIfNeeded,
+    disposeBoardRuntime: runtime.dispose,
+    attachPresentation,
     renders,
     latestRender: () => renders.at(-1),
     pending: () => timers.size,
@@ -308,7 +178,7 @@ function startDisappearingPiles(h) {
 test("tutorial typing preserves Unicode characters and character delays", (t) => {
   const h = harness(t);
   h.startTextAnimation("A🪨 B");
-  const text = h.state().textElement;
+  const text = h.instructions.element;
   assert.equal(required(text).textContent, "");
   assert.equal(h.counter(), 1);
   h.advance(22);
@@ -323,9 +193,8 @@ test("tutorial typing preserves Unicode characters and character delays", (t) =>
   assert.equal(required(text).textContent, "A🪨 ");
   h.advance(23);
   assert.equal(required(text).textContent, "A🪨 B");
-  assert.equal(h.state().isAnimating, false);
-  assert.equal(h.state().talkingDudeIsTalking, false);
-  assert.equal(h.state().textTimer, null);
+  assert.equal(h.instructions.talking, false);
+  assert.equal(h.fastForwardInstructionsIfNeeded(), false);
   assert.equal(h.pending(), 0);
   assert.equal(h.counter(), 0);
 });
@@ -338,15 +207,15 @@ test("replacing and fast-forwarding tutorial text cancel the pending step", (t) 
   assert.equal(h.pending(), 1);
   assert.equal(h.counter(), 1);
   h.advance(23);
-  assert.equal(required(h.state().textElement).textContent, "N");
+  assert.equal(required(h.instructions.element).textContent, "N");
   assert.equal(h.fastForwardInstructionsIfNeeded(), true);
   assert.equal(h.fastForwardInstructionsIfNeeded(), false);
-  assert.equal(required(h.state().textElement).textContent, "NEW 🪨");
-  assert.equal(h.state().textTimer, null);
+  assert.equal(required(h.instructions.element).textContent, "NEW 🪨");
+  assert.equal(h.instructions.talking, false);
   assert.equal(h.pending(), 0);
   assert.equal(h.counter(), 0);
   h.advance(1000);
-  assert.equal(required(h.state().textElement).textContent, "NEW 🪨");
+  assert.equal(required(h.instructions.element).textContent, "NEW 🪨");
 });
 
 test("both wager disappearance timers retain their snapshots for 280 ms", (t) => {
@@ -414,28 +283,28 @@ test("wager reappearance cancels only its own disappearance and can restart", (t
 test("board disposal cancels all three owners once and allows new timers", (t) => {
   const h = harness(t);
   h.startTextAnimation("unfinished instructions");
-  const detachedText = h.state().textElement;
+  const detachedText = h.instructions.element;
   startDisappearingPiles(h);
   assert.equal(h.pending(), 3);
   assert.equal(h.counter(), 3);
   h.disposeBoardRuntime();
   h.disposeBoardRuntime();
   const renderCount = h.renders.length;
-  assert.equal(h.state().textElement, null);
-  assert.equal(h.state().textTimer, null);
+  assert.equal(h.instructions.element, null);
+  assert.equal(h.fastForwardInstructionsIfNeeded(), false);
   assert.equal(h.pending(), 0);
   assert.equal(h.counter(), 0);
   h.advance(1000);
   assert.equal(required(detachedText).textContent, "");
   assert.equal(h.renders.length, renderCount);
 
-  h.attachPresentation();
+  const freshText = h.attachPresentation();
   h.startTextAnimation("Z");
   startDisappearingPiles(h);
   assert.equal(h.pending(), 3);
   assert.equal(h.counter(), 3);
   h.advance(280);
-  assert.equal(required(h.state().textElement).textContent, "Z");
+  assert.equal(freshText.textContent, "Z");
   assert.equal(required(h.latestRender()).playerDisappearing, null);
   assert.equal(required(h.latestRender()).opponentDisappearing, null);
   assert.equal(h.pending(), 0);

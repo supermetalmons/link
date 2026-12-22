@@ -42,10 +42,7 @@ import {
   readAvailableMaterials,
   subscribeAvailableMaterials,
 } from "../../services/availableMaterials";
-import {
-  getCachedMaterialImageUrl,
-  getMaterialImageUrl,
-} from "../../resources/materialImageResources";
+import { getMaterialImageUrl } from "../../resources/materialImageResources";
 import { useMaterialImages } from "../../hooks/useMaterialImages";
 import { getImageResource } from "../../resources/imageResources";
 import { openProfileSignInPopup } from "../identity/profileUiPort";
@@ -72,6 +69,7 @@ import {
   type Point,
 } from "./geometry";
 import { createDudeAnimation } from "./dudeAnimation";
+import { createMaterialCollection } from "./materialCollection";
 import {
   createWalk,
   finishWalk,
@@ -869,12 +867,6 @@ const DEFAULT_URL = "https://cdn.lil.org/mons/rocks/island.webp";
 
 const getIslandImageUrl = () => getImageResource(DEFAULT_URL).load();
 
-type MaterialPullRect = {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-};
 let persistentMonPosRef: { x: number; y: number } | null = null;
 
 let monSpritesModulePromise: Promise<{
@@ -1202,11 +1194,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
 
   const materialDropsRef = useRef<MaterialDropEntry[]>([]);
   const materialDropCounterRef = useRef(0);
-  const materialPullQueueRef = useRef<
-    Array<{ name: MaterialName; rect: MaterialPullRect }>
-  >([]);
-  const materialPullFlushRef = useRef<number | null>(null);
-
   const [heroSize, setHeroSize] = useState<{ w: number; h: number }>({
     w: 0,
     h: 0,
@@ -1242,15 +1229,14 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
 
   const activateMaterial = useCallback(
     (name: MaterialName) => {
+      if (overlayPhaseRef.current !== "open") return;
       const url = materialUrls[name];
       if (!url) return;
       const host = materialItemRefs.current[name];
       if (!host) return;
       directlyPlaySoundNamed(name, 0.1);
       const img = host.querySelector("img");
-      if (!img) return;
-      const f = spawnIconParticlesFnRef.current;
-      if (f) f(img as HTMLImageElement, url);
+      if (img) spawnIconParticlesFnRef.current?.(img, url);
     },
     [materialUrls],
   );
@@ -2310,6 +2296,30 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     } catch {}
   }, [resolvedUrl, islandOverlayVisible, updateRockBox]);
 
+  const [materialCollection] = useState(() =>
+    createMaterialCollection({
+      materialDropsRef,
+      getDudeBounds,
+      getHeroRect: () => islandHeroImgRef.current?.getBoundingClientRect(),
+      materialItemRefs,
+      fxContainerRef,
+      amountsDecoupledRef,
+      setMaterialAmounts,
+      playSheetAnimation,
+      playCollectionSound: () => playSounds([Sound.CollectingMaterials]),
+    }),
+  );
+  const { startWalkingAnimation } = materialCollection;
+  useEffect(() => {
+    spawnIconParticlesFnRef.current = materialCollection.spawnIconParticles;
+  }, [materialCollection]);
+  const clearIslandEffects = useCallback(() => {
+    materialCollection.dispose();
+    fxContainerRef.current?.remove();
+    fxContainerRef.current = null;
+  }, [materialCollection]);
+  useLayoutEffect(() => clearIslandEffects, [clearIslandEffects]);
+
   const finalizeOverlayClose = useCallback(() => {
     if (heroTransformFrameRef.current !== null) {
       cancelAnimationFrame(heroTransformFrameRef.current);
@@ -2321,13 +2331,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     clearAnonSignInDrop();
     amountsDecoupledRef.current = false;
     setMaterialAmounts(readAvailableMaterials().availableMaterials);
-    const container = fxContainerRef.current;
-    if (container && container.parentNode) {
-      try {
-        container.parentNode.removeChild(container);
-      } catch {}
-    }
-    fxContainerRef.current = null;
+    clearIslandEffects();
     const heroImg = islandHeroImgRef.current;
     if (heroImg) {
       const heroWrap = heroImg.parentElement as HTMLElement | null;
@@ -2402,7 +2406,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     setIslandTranslate({ x: 0, y: 0 });
     setIslandScale({ x: 1, y: 1 });
     setWalkReady(false);
-  }, [clearAnonSignInDrop, dudeAnimation]);
+  }, [clearAnonSignInDrop, clearIslandEffects, dudeAnimation]);
 
   const handleIslandOpen = useCallback(
     function handleIslandOpen() {
@@ -2493,202 +2497,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       updateRockBox,
     ],
   );
-
-  const spawnIconParticles = useCallback(
-    (sourceEl: HTMLElement, src: string) => {
-      const numParticles = 10;
-      const durationMs = 420;
-      const start = performance.now();
-      const rect = sourceEl.getBoundingClientRect();
-      const startX = rect.left + rect.width / 2;
-      const startY = rect.top + rect.height / 2;
-      const baseSize = Math.max(14, Math.min(28, rect.width * 0.7));
-      const els: HTMLImageElement[] = [];
-      let fxContainer = fxContainerRef.current as HTMLDivElement | null;
-      if (!fxContainer) {
-        fxContainer = document.createElement("div");
-        fxContainer.style.position = "fixed";
-        fxContainer.style.left = "0";
-        fxContainer.style.top = "0";
-        fxContainer.style.right = "0";
-        fxContainer.style.bottom = "0";
-        fxContainer.style.pointerEvents = "none";
-        fxContainer.style.zIndex = "90005";
-
-        fxContainerRef.current = fxContainer;
-        document.body.appendChild(fxContainer);
-      }
-      for (let i = 0; i < numParticles; i++) {
-        const el = document.createElement("img");
-        el.src = src;
-        el.draggable = false;
-        el.style.position = "absolute";
-        el.style.left = "0";
-        el.style.top = "0";
-        el.style.width = `${baseSize}px`;
-        el.style.height = `${baseSize}px`;
-        el.style.pointerEvents = "none";
-        el.style.zIndex = "90003";
-        el.style.backfaceVisibility = "hidden";
-        el.style.transform = `translate(${startX - baseSize / 2}px, ${startY - baseSize / 2}px) scale(1)`;
-        el.style.opacity = "1";
-        el.setAttribute("data-fx", "icon-particle");
-        fxContainer.appendChild(el);
-        els.push(el);
-      }
-      const angles = els.map(
-        (_, i) =>
-          (i / numParticles) * Math.PI * 2 +
-          Math.random() * (Math.PI / numParticles) -
-          Math.PI / 2,
-      );
-      const distances = els.map(() => 60 + Math.random() * 80);
-      const rotations = els.map(() => (Math.random() - 0.5) * 0.4);
-      function easeOutCubic(t: number) {
-        return 1 - Math.pow(1 - t, 3);
-      }
-      function step(now: number) {
-        const t = Math.min(1, (now - start) / durationMs);
-        const e = easeOutCubic(t);
-        for (let i = 0; i < els.length; i++) {
-          const dx = Math.cos(angles[i]!) * distances[i]! * e;
-          const dy =
-            Math.sin(angles[i]!) * distances[i]! * e +
-            0.35 * distances[i]! * e * e;
-          const s = 1 - 0.35 * e;
-          const r = rotations[i]! * 90 * e;
-          els[i]!.style.transform =
-            `translate(${startX - baseSize / 2 + dx}px, ${startY - baseSize / 2 + dy}px) scale(${s}) rotate(${r}deg)`;
-          els[i]!.style.opacity = `${1 - e}`;
-        }
-        if (t < 1) {
-          requestAnimationFrame(step);
-        } else {
-          for (const el of els) el.remove();
-        }
-      }
-      requestAnimationFrame(step);
-    },
-    [],
-  );
-
-  useEffect(() => {
-    spawnIconParticlesFnRef.current = spawnIconParticles;
-  }, [spawnIconParticles]);
-
-  const pullMaterialToBar = useCallback(
-    (name: MaterialName, fromRect: MaterialPullRect) => {
-      const url = getCachedMaterialImageUrl(name);
-      if (!url) return;
-      const host = materialItemRefs.current[name];
-      if (!host) return;
-      const targetImg =
-        (host.querySelector("img") as HTMLImageElement | null) || null;
-      const toRect = (targetImg || host).getBoundingClientRect();
-
-      let fxContainer = fxContainerRef.current as HTMLDivElement | null;
-      if (!fxContainer) {
-        fxContainer = document.createElement("div");
-        fxContainer.style.position = "fixed";
-        fxContainer.style.left = "0";
-        fxContainer.style.top = "0";
-        fxContainer.style.right = "0";
-        fxContainer.style.bottom = "0";
-        fxContainer.style.pointerEvents = "none";
-        fxContainer.style.zIndex = "90005";
-        fxContainerRef.current = fxContainer;
-        document.body.appendChild(fxContainer);
-      }
-
-      const startX = fromRect.left + fromRect.width / 2;
-      const startY = fromRect.top + fromRect.height / 2;
-      const endX = toRect.left + toRect.width / 2;
-      const endY = toRect.top + toRect.height / 2;
-      const startW = Math.max(1, fromRect.width);
-      const startH = Math.max(1, fromRect.height);
-      const endW = Math.max(1, toRect.width);
-      const endH = Math.max(1, toRect.height);
-
-      const img = document.createElement("img");
-      img.src = url;
-      img.draggable = false;
-      img.style.position = "absolute";
-      img.style.left = "0";
-      img.style.top = "0";
-      img.style.width = `${startW}px`;
-      img.style.height = `${startH}px`;
-      img.style.pointerEvents = "none";
-      img.style.zIndex = "90006";
-      img.style.backfaceVisibility = "hidden";
-      img.style.transform = `translate(${startX - startW / 2}px, ${startY - startH / 2}px) scale(1)`;
-      img.style.opacity = "1";
-      img.setAttribute("data-fx", "material-pull");
-      fxContainer.appendChild(img);
-
-      const durationMs = 500;
-      const start = performance.now();
-
-      const ease = (t: number) => 1 - Math.pow(1 - t, 3);
-
-      function step(now: number) {
-        const t = Math.min(1, (now - start) / durationMs);
-        const e = ease(t);
-        const bx = startX + (endX - startX) * e;
-        const by = startY + (endY - startY) * e;
-        const o = 1 - 0.1 * e;
-        const w = startW + (endW - startW) * e;
-        const h = startH + (endH - startH) * e;
-        img.style.width = `${w}px`;
-        img.style.height = `${h}px`;
-        img.style.transform = `translate(${bx - w / 2}px, ${by - h / 2}px) scale(1)`;
-        img.style.opacity = `${o}`;
-        if (t < 1) {
-          requestAnimationFrame(step);
-        } else {
-          img.remove();
-        }
-      }
-      requestAnimationFrame(step);
-      if (amountsDecoupledRef.current) {
-        setMaterialAmounts((prev) => ({
-          ...prev,
-          [name]: prev[name] + 1,
-        }));
-      }
-    },
-    [materialItemRefs, setMaterialAmounts],
-  );
-
-  const flushMaterialPullQueue = useCallback(() => {
-    materialPullFlushRef.current = null;
-    const queue = materialPullQueueRef.current;
-    if (!queue.length) return;
-    materialPullQueueRef.current = [];
-    for (const item of queue) {
-      pullMaterialToBar(item.name, item.rect);
-    }
-  }, [pullMaterialToBar]);
-
-  const queueMaterialPull = useCallback(
-    (name: MaterialName, rect: MaterialPullRect) => {
-      materialPullQueueRef.current.push({ name, rect });
-      if (materialPullFlushRef.current !== null) return;
-      materialPullFlushRef.current = requestAnimationFrame(() =>
-        flushMaterialPullQueue(),
-      );
-    },
-    [flushMaterialPullQueue],
-  );
-
-  useEffect(() => {
-    return () => {
-      if (materialPullFlushRef.current !== null) {
-        cancelAnimationFrame(materialPullFlushRef.current);
-        materialPullFlushRef.current = null;
-      }
-      materialPullQueueRef.current = [];
-    };
-  }, []);
 
   useEffect(() => {
     return () => {
@@ -3078,13 +2886,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
         finalizeOverlayClose();
         return;
       }
-      try {
-        const container = fxContainerRef.current;
-        if (container && container.parentNode) {
-          container.parentNode.removeChild(container);
-        }
-      } catch {}
-      fxContainerRef.current = null;
+      clearIslandEffects();
       dudeAnimation.stop();
       materialDropsRef.current = [];
       const imgEl = islandButtonImgRef.current;
@@ -3121,6 +2923,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     },
     [
       clearAnonSignInDrop,
+      clearIslandEffects,
       dudeAnimation,
       finalizeOverlayClose,
       islandNatural,
@@ -3697,88 +3500,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     () => playSheetAnimation("mining"),
     [playSheetAnimation],
   );
-
-  const startWalkingAnimation = useCallback(() => {
-    const onStep = () => {
-      if (materialDropsRef.current.length > 0) {
-        try {
-          const dudeB = getDudeBounds();
-          const hero = islandHeroImgRef.current;
-          const wrapBox = hero ? hero.getBoundingClientRect() : null;
-          if (wrapBox) {
-            const wrapWidth = Math.max(1, wrapBox.width);
-            const wrapHeight = Math.max(1, wrapBox.height);
-            const collected: Array<number> = [];
-            const collectedPulls: Array<{
-              name: MaterialName;
-              rect: MaterialPullRect;
-            }> = [];
-            for (let i = 0; i < materialDropsRef.current.length; i++) {
-              const m = materialDropsRef.current[i]!;
-              if (!m.el.isConnected) {
-                collected.push(i);
-                continue;
-              }
-              const eb = m.el.getBoundingClientRect();
-              const left = (eb.left - wrapBox.left) / wrapWidth;
-              const right = (eb.right - wrapBox.left) / wrapWidth;
-              const top = (eb.top - wrapBox.top) / wrapHeight;
-              const bottom = (eb.bottom - wrapBox.top) / wrapHeight;
-              const area =
-                Math.max(0, right - left) * Math.max(0, bottom - top);
-              const overlap = computeOverlapArea(dudeB, {
-                left,
-                top,
-                right,
-                bottom,
-              });
-              const frac = area > 0 ? overlap / area : 0;
-              if (frac > 0.55) {
-                collected.push(i);
-                const absLeft = eb.left;
-                const absTop = eb.top;
-                const width = eb.width;
-                const height = eb.height;
-                collectedPulls.push({
-                  name: m.name,
-                  rect: { left: absLeft, top: absTop, width, height },
-                });
-              }
-            }
-            if (collected.length > 0) {
-              for (const idx of collected) {
-                const drop = materialDropsRef.current[idx];
-                if (!drop) continue;
-                try {
-                  drop.el.remove();
-                } catch {}
-                try {
-                  drop.shadow.remove();
-                } catch {}
-              }
-              const delta: Partial<Record<MaterialName, number>> = {};
-              const nextArr: typeof materialDropsRef.current = [];
-              const collectedSet = new Set<number>(collected);
-              for (let i = 0; i < materialDropsRef.current.length; i++) {
-                if (collectedSet.has(i)) {
-                  const name = materialDropsRef.current[i]!.name;
-                  delta[name] = (delta[name] || 0)! + 1;
-                } else {
-                  nextArr.push(materialDropsRef.current[i]!);
-                }
-              }
-              materialDropsRef.current = nextArr;
-              for (const item of collectedPulls) {
-                queueMaterialPull(item.name, item.rect);
-              }
-              playSounds([Sound.CollectingMaterials]);
-            }
-          }
-        } catch {}
-      }
-    };
-    playSheetAnimation("walking", { onStep });
-  }, [playSheetAnimation, getDudeBounds, queueMaterialPull]);
 
   const moveTo = useCallback(
     (to: Point, mode: "start" | "drag") => {
