@@ -1,4 +1,8 @@
-import { fetchApplicationData } from "./applicationTransport.ts";
+import {
+  API_ROOT,
+  cancelBody,
+  fetchApplicationData,
+} from "./applicationTransport.ts";
 import { retryAfterMs } from "./apiTransport.ts";
 import type {
   ApiQuery,
@@ -94,19 +98,16 @@ async function request<const Path extends SessionPath>(
   const controller = new AbortController();
   const timer = signal ? null : setTimeout(() => controller.abort(), 15_000);
   try {
-    const response = await fetchApplicationData(
-      `https://api.mons.link${path}`,
-      {
-        ...options,
-        method: "POST",
-        credentials: "omit",
-        cache: "no-store",
-        redirect: "error",
-        signal: signal ?? controller.signal,
-      },
-    );
+    const response = await fetchApplicationData(`${API_ROOT}${path}`, {
+      ...options,
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      signal: signal ?? controller.signal,
+    });
     if (!response.ok) {
-      void response.body?.cancel().catch(() => undefined);
+      cancelBody(response);
       throw new SessionApiError(
         response.status === 401 ? "session-revoked" : "unavailable",
         response.status === 401
@@ -163,7 +164,7 @@ async function tokenResponse(
       Number(response.headers.get("Content-Length")) > maxBytes ||
       !response.body
     ) {
-      void response.body?.cancel().catch(() => undefined);
+      cancelBody(response);
       throw new Error();
     }
     const reader = response.body.getReader();
@@ -278,7 +279,7 @@ async function tokenResponse(
       reader.releaseLock();
     }
   } catch (error) {
-    void response.body?.cancel().catch(() => undefined);
+    cancelBody(response);
     if (error instanceof SessionNetworkError) throw error;
     if (readingChunk && error instanceof TypeError)
       throw new SessionNetworkError();
@@ -343,7 +344,7 @@ async function requestToken<
       controller.signal,
     );
     if (controller.signal.aborted || performance.now() >= deadline) {
-      void response.body?.cancel().catch(() => undefined);
+      cancelBody(response);
       throw new SessionNetworkError();
     }
     return tokenResponse(
@@ -411,7 +412,7 @@ export const sessionApi = {
         Authorization: `Bearer ${buildSessionRevokeToken(session.sessionId, session.revokeSecret)}`,
       },
     });
-    void response.body?.cancel().catch(() => undefined);
+    cancelBody(response);
     if (response.status !== 204) {
       throw new SessionApiError(
         "unavailable",

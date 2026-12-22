@@ -1,7 +1,3 @@
-import {
-  parseApiErrorDetails,
-  type ApiErrorDetails,
-} from "@mons/shared/api-errors";
 import type {
   ApiPath,
   ApiPathRequest,
@@ -31,13 +27,14 @@ import {
   type ProfileLookupResponse,
 } from "@mons/shared/profiles";
 import {
+  API_ROOT,
+  ApiServiceError,
   authenticatedJsonRequest,
   type ApiErrorPolicy,
   type AuthTokenProvider,
 } from "./apiTransport";
 export type { AuthTokenProvider } from "./apiTransport";
 
-const AUTH_API_ROOT = "https://api.mons.link";
 const AUTH_API_TIMEOUT_MS = 15_000;
 const PROFILE_SYNC_TIMEOUT_MS = 30_000;
 const AUTH_MUTATION_TIMEOUT_MS = 60_000;
@@ -58,16 +55,8 @@ type AuthPostPath = Exclude<
   `/auth/session/${string}`
 >;
 
-export class AuthApiError extends Error {
-  readonly code: string;
-  readonly details: ApiErrorDetails | undefined;
-
-  constructor(code: string, message: string, details?: ApiErrorDetails) {
-    super(message);
-    this.name = "AuthApiError";
-    this.code = code;
-    this.details = parseApiErrorDetails(code, details);
-  }
+export class AuthApiError extends ApiServiceError {
+  override name = "AuthApiError";
 }
 
 export function createUserBoundAuthTokenProvider(
@@ -142,7 +131,7 @@ async function authRequest<T>(
   maxResponseBytes = AUTH_API_MAX_RESPONSE_BYTES,
 ): Promise<T> {
   return authenticatedJsonRequest({
-    url: `${AUTH_API_ROOT}${path}`,
+    url: `${API_ROOT}${path}`,
     createRequestInit: () => init,
     tokenProvider,
     validate,

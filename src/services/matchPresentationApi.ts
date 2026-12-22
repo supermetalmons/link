@@ -1,4 +1,9 @@
-import { fetchApplicationData } from "./applicationTransport.ts";
+import {
+  API_ROOT,
+  fetchJsonResponse,
+  requestChannelJson,
+  type AuthTokenProvider,
+} from "./apiTransport.ts";
 import type {
   ApiUrlPath,
   ApiRequest,
@@ -14,7 +19,7 @@ import {
 } from "@mons/shared/match-presentation";
 import { normalizeRecordKey } from "@mons/shared/ids";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
-import type { AuthTokenProvider } from "./authApi";
+
 type ReadMatchPresentationResponse =
   ApiResponse<"GET /invites/:inviteId/matches/:matchId/presentation">;
 type UpdateMatchPresentationRequest =
@@ -22,7 +27,6 @@ type UpdateMatchPresentationRequest =
 type UpdateMatchPresentationResponse =
   ApiResponse<"POST /invites/:inviteId/matches/:matchId/presentation">;
 
-const PRESENTATION_API_ROOT = "https://api.mons.link";
 export const PRESENTATION_REQUEST_TIMEOUT_MS = 5_000;
 
 export class MatchPresentationApiError extends Error {
@@ -51,132 +55,48 @@ function presentationPath(
   return `/invites/${encodeURIComponent(inviteId)}/matches/${encodeURIComponent(matchId)}/presentation`;
 }
 
-async function readResponse(response: Response): Promise<unknown> {
-  if (
-    Number(response.headers.get("Content-Length")) >
-      PRESENTATION_MAX_MESSAGE_BYTES ||
-    !response.body
-  ) {
-    void response.body?.cancel().catch(() => undefined);
-    throw new MatchPresentationApiError("invalid-response");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let byteLength = 0;
-  let body = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      byteLength += value.byteLength;
-      if (byteLength > PRESENTATION_MAX_MESSAGE_BYTES) {
-        throw new MatchPresentationApiError("invalid-response");
-      }
-      body += decoder.decode(value, { stream: true });
-    }
-    return JSON.parse(body + decoder.decode()) as unknown;
-  } catch {
-    void reader.cancel().catch(() => undefined);
-    throw new MatchPresentationApiError("invalid-response");
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-async function requestPresentation(
+function requestPresentation<T>(
   inviteId: string,
   matchId: string,
   body: UpdateMatchPresentationRequest | undefined,
   tokenProvider: AuthTokenProvider | undefined,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  const path = presentationPath(inviteId, matchId);
-  if (signal?.aborted) throw new MatchPresentationApiError("aborted");
-  const controller = new AbortController();
-  const deadline = Date.now() + PRESENTATION_REQUEST_TIMEOUT_MS;
-  let rejectCancellation: (error: Error) => void = () => undefined;
-  const cancellation = new Promise<never>((_resolve, reject) => {
-    rejectCancellation = reject;
-  });
-  const cancel = (code: string) => {
-    controller.abort();
-    rejectCancellation(new MatchPresentationApiError(code));
-  };
-  const onAbort = () => cancel("aborted");
-  const timer = setTimeout(
-    () => cancel("timeout"),
-    PRESENTATION_REQUEST_TIMEOUT_MS,
-  );
-  signal?.addEventListener("abort", onAbort, { once: true });
-  const assertCurrent = () => {
-    if (controller.signal.aborted) {
-      throw new MatchPresentationApiError("aborted");
-    }
-    if (Date.now() >= deadline) {
-      controller.abort();
-      throw new MatchPresentationApiError("timeout");
-    }
-    tokenProvider?.assertCurrentUser?.();
-  };
-  const run = async () => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      assertCurrent();
-      const token = tokenProvider ? await tokenProvider(attempt === 1) : null;
-      assertCurrent();
-      const response = await fetchApplicationData(
-        `${PRESENTATION_API_ROOT}${path}`,
-        {
-          method: body ? "POST" : "GET",
-          headers: {
-            Accept: "application/json",
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            ...(body ? { "Content-Type": "application/json" } : {}),
+  signal: AbortSignal | undefined,
+  validate: (payload: unknown) => payload is T,
+): Promise<T> {
+  const url = `${API_ROOT}${presentationPath(inviteId, matchId)}`;
+  return requestChannelJson(
+    {
+      tokenProvider,
+      signal,
+      timeoutMs: PRESENTATION_REQUEST_TIMEOUT_MS,
+      maxResponseBytes: PRESENTATION_MAX_MESSAGE_BYTES,
+      createError: (code) => new MatchPresentationApiError(code),
+      validate,
+    },
+    {
+      fetchResponse: (token, signal) =>
+        fetchJsonResponse(
+          url,
+          {
+            ...(body
+              ? { method: "POST", body: JSON.stringify(body) }
+              : { method: "GET" }),
+            redirect: "error",
+            signal,
           },
-          ...(body ? { body: JSON.stringify(body) } : {}),
-          cache: "no-store",
-          redirect: "error",
-          signal: controller.signal,
-        },
-      );
-      try {
-        assertCurrent();
-      } catch (error) {
-        void response.body?.cancel().catch(() => undefined);
-        throw error;
-      }
-      if (response.status === 401 && tokenProvider && attempt === 0) {
-        void response.body?.cancel().catch(() => undefined);
-        continue;
-      }
-      if (!response.ok && response.status !== 409) {
-        void response.body?.cancel().catch(() => undefined);
-        throw new MatchPresentationApiError(`http-${response.status}`);
-      }
-      const payload = await readResponse(response);
-      assertCurrent();
-      if (response.status === 409) {
-        if (
-          body &&
-          isMatchPresentationConflictResponse(payload) &&
-          payload.presentation.matchId === matchId
-        ) {
-          throw new MatchPresentationApiError(
-            "presentation-conflict",
-            payload.presentation,
-          );
-        }
-        throw new MatchPresentationApiError("http-409");
-      }
-      return payload;
-    }
-    throw new MatchPresentationApiError("unauthenticated");
-  };
-  try {
-    return await Promise.race([run(), cancellation]);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
+          token || null,
+        ),
+      conflict: (payload) =>
+        body &&
+        isMatchPresentationConflictResponse(payload) &&
+        payload.presentation.matchId === matchId
+          ? new MatchPresentationApiError(
+              "presentation-conflict",
+              payload.presentation,
+            )
+          : new MatchPresentationApiError("http-409"),
+    },
+  );
 }
 
 export async function readMatchPresentationViaApi(
@@ -185,20 +105,16 @@ export async function readMatchPresentationViaApi(
   tokenProvider?: AuthTokenProvider,
   options: { signal?: AbortSignal } = {},
 ): Promise<ReadMatchPresentationResponse> {
-  const payload = await requestPresentation(
+  return requestPresentation(
     inviteId,
     matchId,
     undefined,
     tokenProvider,
     options.signal,
+    (payload): payload is ReadMatchPresentationResponse =>
+      isReadMatchPresentationResponse(payload) &&
+      payload.presentation.matchId === matchId,
   );
-  if (
-    !isReadMatchPresentationResponse(payload) ||
-    payload.presentation.matchId !== matchId
-  ) {
-    throw new MatchPresentationApiError("invalid-response");
-  }
-  return payload;
 }
 
 export async function updateMatchPresentationViaApi(
@@ -211,18 +127,14 @@ export async function updateMatchPresentationViaApi(
   if (!isUpdateMatchPresentationRequest(request)) {
     throw new MatchPresentationApiError("invalid-match-presentation");
   }
-  const payload = await requestPresentation(
+  return requestPresentation(
     inviteId,
     matchId,
     request,
     tokenProvider,
     options.signal,
+    (payload): payload is UpdateMatchPresentationResponse =>
+      isUpdateMatchPresentationResponse(payload) &&
+      payload.presentation.matchId === matchId,
   );
-  if (
-    !isUpdateMatchPresentationResponse(payload) ||
-    payload.presentation.matchId !== matchId
-  ) {
-    throw new MatchPresentationApiError("invalid-response");
-  }
-  return payload;
 }

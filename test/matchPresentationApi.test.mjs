@@ -1,6 +1,7 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PRESENTATION_MAX_MESSAGE_BYTES } from "@mons/shared/match-presentation";
 import {
   PRESENTATION_REQUEST_TIMEOUT_MS,
   MatchPresentationApiError,
@@ -66,14 +67,13 @@ test("reads public and authenticated snapshots without leaking identity into the
     required(calls[0]).url,
     "https://api.mons.link/invites/invite/matches/invite/presentation",
   );
-  assert.equal(required(required(calls[0]).options).method, "GET");
-  assert.equal(required(required(calls[0]).options).body, undefined);
-  assert.equal(
-    new Headers(required(required(calls[0]).options).headers).get(
-      "Authorization",
-    ),
-    null,
-  );
+  const options = required(required(calls[0]).options);
+  const headers = new Headers(options.headers);
+  assert.equal(options.method, "GET");
+  assert.equal(options.body, undefined);
+  assert.equal(headers.get("Authorization"), null);
+  assert.equal(headers.get("Content-Type"), null);
+  assert.equal(headers.get("Accept"), "application/json");
   assert.equal(
     new Headers(required(required(calls[1]).options).headers).get(
       "Authorization",
@@ -109,12 +109,43 @@ test("updates presentation with one token refresh and an unchanged operation", a
   assert.deepEqual(result, { ok: true, presentation: presentation() });
   assert.deepEqual(refreshes, [false, true]);
   assert.equal(required(calls[0]).method, "POST");
+  assert.equal(required(calls[0]).redirect, "error");
+  const headers = new Headers(required(calls[0]).headers);
+  assert.equal(headers.get("Accept"), "application/json");
+  assert.equal(headers.get("Content-Type"), "application/json");
   assert.equal(required(calls[0]).body, required(calls[1]).body);
   assert.deepEqual(parseRequestJson(required(calls[0]).body), request());
   assert.equal(
     new Headers(required(calls[1]).headers).get("Authorization"),
     "Bearer fresh",
   );
+});
+
+test("public 401 reads cancel the body without retrying or exposing Retry-After", async () => {
+  let calls = 0;
+  let canceled = false;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response(
+      new ReadableStream({
+        cancel() {
+          canceled = true;
+        },
+      }),
+      { status: 401, headers: { "Retry-After": "2" } },
+    );
+  };
+  await assert.rejects(
+    readMatchPresentationViaApi("invite", "invite"),
+    (error) => {
+      assert.ok(error instanceof MatchPresentationApiError);
+      assert.equal(error.code, "http-401");
+      assert.equal("retryAfterMs" in error, false);
+      return true;
+    },
+  );
+  assert.equal(calls, 1);
+  assert.equal(canceled, true);
 });
 
 test("exposes canonical conflict state without replaying the update", async () => {
@@ -142,6 +173,34 @@ test("exposes canonical conflict state without replaying the update", async () =
     },
   );
   assert.equal(calls, 1);
+});
+
+test("only exposes a parsed conflict for an update to the requested match", async () => {
+  const conflict = {
+    ok: false,
+    error: "presentation-conflict",
+    presentation: presentation(),
+  };
+  globalThis.fetch = async () => response(conflict, 409);
+  await assert.rejects(readMatchPresentationViaApi("invite", "invite"), {
+    code: "http-409",
+    presentation: undefined,
+  });
+  const update = () =>
+    updateMatchPresentationViaApi(
+      "invite",
+      "invite",
+      request(),
+      async () => "token",
+    );
+  globalThis.fetch = async () =>
+    response(
+      { ...conflict, presentation: presentation({ matchId: "other" }) },
+      409,
+    );
+  await assert.rejects(update(), { code: "http-409", presentation: undefined });
+  globalThis.fetch = async () => new Response("not-json", { status: 409 });
+  await assert.rejects(update(), { code: "invalid-response" });
 });
 
 test("rejects invalid values, foreign matches, and path injection before authentication", async () => {
@@ -180,6 +239,11 @@ test("rejects invalid values, foreign matches, and path injection before authent
 
 test("rejects foreign, malformed, and oversized successful responses", async () => {
   let canceled = false;
+  const tooLong = response({ ok: true, presentation: presentation() });
+  tooLong.headers.set(
+    "Content-Length",
+    String(PRESENTATION_MAX_MESSAGE_BYTES + 1),
+  );
   for (const payload of [
     response({ ok: true, presentation: presentation({ matchId: "other" }) }),
     response({ ok: true, presentation: presentation({ revision: -1 }) }),
@@ -188,7 +252,17 @@ test("rejects foreign, malformed, and oversized successful responses", async () 
     new Response(
       new ReadableStream({
         start(controller) {
-          controller.enqueue(new Uint8Array(16385));
+          controller.error(new TypeError("stream interrupted"));
+        },
+      }),
+    ),
+    tooLong,
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new Uint8Array(PRESENTATION_MAX_MESSAGE_BYTES + 1),
+          );
         },
         cancel() {
           canceled = true;
@@ -277,6 +351,27 @@ test("rejects changed auth during token acquisition and response consumption", a
   token.resolve("late-token");
   await assert.rejects(pending, /authentication-changed/);
   assert.equal(fetches, 0);
+
+  current = true;
+  const body = new TransformStream();
+  globalThis.fetch = async () => new Response(body.readable);
+  const reading = updateMatchPresentationViaApi(
+    "invite",
+    "invite",
+    request(),
+    provider,
+  );
+  await flush();
+  assert.equal(body.readable.locked, true);
+  current = false;
+  const writer = body.writable.getWriter();
+  await writer.write(
+    new TextEncoder().encode(
+      JSON.stringify({ ok: true, presentation: presentation() }),
+    ),
+  );
+  await writer.close();
+  await assert.rejects(reading, /authentication-changed/);
 });
 
 /** @param {unknown} body @returns {Record<string, unknown>} */

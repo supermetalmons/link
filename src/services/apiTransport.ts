@@ -2,22 +2,45 @@ import {
   parseApiErrorDetails,
   type ApiErrorDetails,
 } from "@mons/shared/api-errors";
-import { fetchApplicationData } from "./applicationTransport.ts";
+import { cancelBody, fetchApplicationData } from "./applicationTransport.ts";
 import type {
   ApiEndpoint,
   ApiHttpUrl,
   ApiResponse,
 } from "@mons/shared/api-contracts";
+
+export { API_ROOT } from "./applicationTransport.ts";
+
+export class ApiServiceError extends Error {
+  readonly code: string;
+  readonly details: ApiErrorDetails | undefined;
+
+  constructor(code: string, message: string, details?: ApiErrorDetails) {
+    super(message);
+    this.code = code;
+    this.details = parseApiErrorDetails(code, details);
+  }
+}
+
+export class SnapshotApiError extends Error {
+  readonly code: string;
+  readonly status: number | undefined;
+  readonly retryAfterMs: number | undefined;
+
+  constructor(code: string, status?: number, retryAfterMs?: number) {
+    super(code);
+    this.code = code;
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
 export type AuthTokenProvider = ((forceRefresh: boolean) => Promise<string>) & {
   readonly assertCurrentUser?: () => void;
 };
 
-export type ApiErrorPolicy = {
-  createError: (
-    code: string,
-    message: string,
-    details?: ApiErrorDetails,
-  ) => Error;
+export type ApiErrorPolicy<E extends Error = Error> = {
+  createError: (code: string, message: string, details?: ApiErrorDetails) => E;
   normalizeError: (error: unknown) => Error | undefined;
   normalizeResponseError?: (error: unknown) => Error | undefined;
   unavailableMessage: string;
@@ -48,51 +71,116 @@ type AuthenticatedJsonRequest<T> = {
   errors: ApiErrorPolicy;
 } & (JsonDelivery<T> | { prepare: () => Promise<JsonDelivery<T>> });
 
-type SnapshotJsonRead<T> = {
-  url: string;
-  tokenProvider?: AuthTokenProvider;
-  signal?: AbortSignal;
-  timeoutMs: number;
+type ChannelJsonRequest<T> = RequestOptions & {
   maxResponseBytes: number;
   validate: (value: unknown) => value is T;
   createError: (code: string, status?: number, retryAfterMs?: number) => Error;
 };
 
+type SnapshotJsonRead<T> = ChannelJsonRequest<T> & { url: string };
+
 export type EndpointSnapshotJsonRead<
   Key extends Extract<ApiEndpoint, `GET ${string}`>,
-> = Omit<SnapshotJsonRead<ApiResponse<Key>>, "url"> & { url: ApiHttpUrl<Key> };
+> = ChannelJsonRequest<ApiResponse<Key>> & { url: ApiHttpUrl<Key> };
 
-function cancelBody(response: Response): void {
-  void response.body?.cancel().catch(() => undefined);
+type RequestOptions = {
+  timeoutMs: number;
+  signal?: AbortSignal | undefined;
+  tokenProvider?: AuthTokenProvider | undefined;
+};
+
+type RequestScope = {
+  signal: AbortSignal;
+  check: (expired?: boolean) => void;
+  send: (attempt: (refresh: boolean) => Promise<Response>) => Promise<Response>;
+};
+
+export async function withJsonRequest<T>(
+  { timeoutMs, signal, tokenProvider }: RequestOptions,
+  createError: (reason: "aborted" | "timeout") => Error,
+  run: (scope: RequestScope) => Promise<T>,
+): Promise<T> {
+  if (signal?.aborted) throw createError("aborted");
+  const controller = new AbortController();
+  let failure: Error | undefined;
+  let rejectCancellation: (error: Error) => void;
+  const cancellation = new Promise<never>((_, reject) => {
+    rejectCancellation = reject;
+  });
+  const cancel = (reason: "aborted" | "timeout") => {
+    if (failure) return failure;
+    failure = createError(reason);
+    rejectCancellation(failure);
+    controller.abort();
+    return failure;
+  };
+  const onAbort = () => cancel("aborted");
+  const timer = setTimeout(() => cancel("timeout"), timeoutMs);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const check = (expired = false) => {
+    if (failure) throw failure;
+    if (expired) throw cancel("timeout");
+  };
+  // All pages of a conditional read share one refresh and one deadline.
+  let canRefresh = !!tokenProvider;
+  const send: RequestScope["send"] = async (attempt) => {
+    const response = await attempt(false);
+    if (response.status !== 401 || !canRefresh) return response;
+    canRefresh = false;
+    cancelBody(response);
+    return attempt(true);
+  };
+  try {
+    return await Promise.race([
+      run({ signal: controller.signal, check, send }),
+      cancellation,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
-async function readBoundedJson(
+export async function readBoundedJson(
   response: Response,
   maxResponseBytes: number,
-  signal: AbortSignal,
-  unavailableError: () => Error,
-  normalizeError?: (error: unknown, readingChunk: boolean) => Error | undefined,
+  {
+    signal,
+    invalid,
+    normalizeError,
+    finiteLengthOnly,
+  }: {
+    signal?: AbortSignal | undefined;
+    invalid: () => Error;
+    normalizeError?:
+      | ((error: unknown, readingChunk: boolean) => Error | undefined)
+      | undefined;
+    finiteLengthOnly?: boolean;
+  },
 ): Promise<unknown> {
   const contentLength = Number(response.headers.get("Content-Length"));
-  if (contentLength > maxResponseBytes) {
+  if (
+    contentLength > maxResponseBytes &&
+    (!finiteLengthOnly || Number.isFinite(contentLength))
+  ) {
     cancelBody(response);
-    throw unavailableError();
+    throw invalid();
   }
   if (!response.body) {
-    throw unavailableError();
+    throw invalid();
   }
   const reader = response.body.getReader();
   const cancel = () => {
     void reader.cancel().catch(() => undefined);
   };
-  signal.addEventListener("abort", cancel, { once: true });
+  signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const chunks: string[] = [];
   let bytesRead = 0;
   let readingChunk = false;
   try {
-    if (signal.aborted) {
-      throw unavailableError();
+    if (signal?.aborted) {
+      throw invalid();
     }
     while (true) {
       readingChunk = true;
@@ -101,7 +189,7 @@ async function readBoundedJson(
       if (done) break;
       bytesRead += value.byteLength;
       if (bytesRead > maxResponseBytes) {
-        throw unavailableError();
+        throw invalid();
       }
       chunks.push(decoder.decode(value, { stream: true }));
     }
@@ -109,18 +197,18 @@ async function readBoundedJson(
     return JSON.parse(chunks.join("")) as unknown;
   } catch (error) {
     cancel();
-    throw normalizeError?.(error, readingChunk) ?? unavailableError();
+    throw normalizeError?.(error, readingChunk) ?? invalid();
   } finally {
-    signal.removeEventListener("abort", cancel);
+    signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
 }
 
-function responseError(
+export function responseError<E extends Error>(
   payload: unknown,
   status: number,
-  errors: ApiErrorPolicy,
-): Error {
+  errors: Pick<ApiErrorPolicy<E>, "createError" | "unavailableMessage">,
+): E {
   const body =
     typeof payload === "object" && payload !== null && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
@@ -156,93 +244,107 @@ export function retryAfterMs(response: Response): number | undefined {
   return Number.isFinite(delay) && delay >= 0 ? delay : undefined;
 }
 
-export async function readSnapshotJson<T>({
-  url,
-  tokenProvider,
-  signal,
-  timeoutMs,
-  maxResponseBytes,
-  validate,
-  createError,
-}: SnapshotJsonRead<T>): Promise<T> {
-  if (signal?.aborted) throw createError("aborted");
-  const controller = new AbortController();
-  const deadline = Date.now() + timeoutMs;
-  let rejectCancellation: (error: Error) => void = () => undefined;
-  const cancellation = new Promise<never>((_resolve, reject) => {
-    rejectCancellation = reject;
-  });
-  const cancel = (code: string) => {
-    rejectCancellation(createError(code));
-    controller.abort();
-  };
-  const onAbort = () => cancel("aborted");
-  const timer = setTimeout(() => cancel("timeout"), timeoutMs);
-  signal?.addEventListener("abort", onAbort, { once: true });
-  const assertCurrent = () => {
-    if (controller.signal.aborted) throw createError("aborted");
-    if (Date.now() >= deadline) {
-      controller.abort();
-      throw createError("timeout");
-    }
-    tokenProvider?.assertCurrentUser?.();
-  };
-  const run = async (): Promise<T> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      assertCurrent();
-      const token = tokenProvider ? await tokenProvider(attempt === 1) : null;
-      assertCurrent();
-      const response = await fetchApplicationData(url, {
-        method: "GET",
-        headers: {
-          Accept: "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        cache: "no-store",
-        redirect: "error",
-        signal: controller.signal,
-      });
-      try {
-        assertCurrent();
-      } catch (error) {
-        cancelBody(response);
-        throw error;
-      }
-      if (response.status === 401 && tokenProvider && attempt === 0) {
-        cancelBody(response);
-        continue;
-      }
-      if (!response.ok) {
-        cancelBody(response);
-        throw createError(
-          `http-${response.status}`,
-          response.status,
-          retryAfterMs(response),
-        );
-      }
-      const payload = await readBoundedJson(
-        response,
-        maxResponseBytes,
-        controller.signal,
-        () => createError("invalid-response"),
-        (error, readingChunk) =>
-          readingChunk && error instanceof TypeError ? error : undefined,
-      );
-      assertCurrent();
-      if (!validate(payload)) throw createError("invalid-response");
-      return payload;
-    }
-    throw createError("unauthenticated", 401);
-  };
-  try {
-    return await Promise.race([run(), cancellation]);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
+export function fetchJsonResponse(
+  url: string | URL,
+  init: RequestInit,
+  token?: string | null,
+  {
+    fetcher,
+    ...overrides
+  }: {
+    fetcher?: typeof fetch | undefined;
+    cache?: RequestCache;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("Accept", "application/json");
+  if (token != null) headers.set("Authorization", `Bearer ${token}`);
+  if (init.body !== undefined) headers.set("Content-Type", "application/json");
+  return fetchApplicationData(
+    url,
+    { cache: "no-store", ...init, ...overrides, headers },
+    fetcher,
+  );
 }
 
-export async function authenticatedJsonRequest<T>(
+export function readSnapshotJson<T>(request: SnapshotJsonRead<T>): Promise<T> {
+  const { url } = request;
+  return requestChannelJson(request, {
+    snapshot: true,
+    fetchResponse: (token, signal) =>
+      fetchJsonResponse(
+        url,
+        { method: "GET", redirect: "error", signal },
+        token || null,
+      ),
+  });
+}
+
+export function requestChannelJson<T>(
+  request: ChannelJsonRequest<T>,
+  {
+    fetchResponse,
+    conflict,
+    snapshot,
+  }: {
+    fetchResponse: (
+      token: string | null,
+      signal: AbortSignal,
+    ) => Promise<Response>;
+    conflict?: (payload: unknown) => Error;
+    snapshot?: boolean;
+  },
+): Promise<T> {
+  const { tokenProvider, createError, validate, maxResponseBytes } = request;
+  const invalid = () => createError("invalid-response");
+  return withJsonRequest(
+    request,
+    createError,
+    async ({ signal, check, send }) => {
+      const deadline = Date.now() + request.timeoutMs;
+      const assertCurrent = () => {
+        check(Date.now() >= deadline);
+        tokenProvider?.assertCurrentUser?.();
+      };
+      const response = await send(async (refresh) => {
+        assertCurrent();
+        const token = tokenProvider ? await tokenProvider(refresh) : null;
+        assertCurrent();
+        const result = await fetchResponse(token, signal);
+        try {
+          assertCurrent();
+        } catch (error) {
+          cancelBody(result);
+          throw error;
+        }
+        return result;
+      });
+      const onConflict = response.status === 409 ? conflict : undefined;
+      if (!response.ok && !onConflict) {
+        cancelBody(response);
+        const code = `http-${response.status}`;
+        throw snapshot
+          ? createError(code, response.status, retryAfterMs(response))
+          : createError(code);
+      }
+      const payload = await readBoundedJson(response, maxResponseBytes, {
+        signal: snapshot ? signal : undefined,
+        invalid,
+        normalizeError: (error, readingChunk) =>
+          snapshot && readingChunk && error instanceof TypeError
+            ? error
+            : undefined,
+      });
+      assertCurrent();
+      if (onConflict) throw onConflict(payload);
+      if (!validate(payload)) throw invalid();
+      return payload;
+    },
+  );
+}
+
+export function authenticatedJsonRequest<T>(
   request: AuthenticatedJsonRequest<T>,
 ): Promise<T> {
   const {
@@ -250,51 +352,34 @@ export async function authenticatedJsonRequest<T>(
     cache = "no-store",
     tokenProvider,
     validate,
-    timeoutMs,
     maxResponseBytes,
     fetcher,
-    signal,
     readJson,
     assertCurrentUser,
     errors,
   } = request;
-  if (signal?.aborted) {
-    throw errors.createError("aborted", "request-aborted");
-  }
-  const controller = new AbortController();
-  const deadlineAt = performance.now() + timeoutMs;
-  const unavailableError = () =>
+  const invalid = () =>
     errors.createError("unavailable", errors.unavailableMessage);
-  const timeoutError = () =>
-    errors.createError(
-      errors.timeoutCode ?? "unavailable",
-      errors.timeoutMessage,
-    );
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  let rejectCancellation: (error: Error) => void = () => undefined;
-  const handleCallerAbort = () => {
-    controller.abort();
-    rejectCancellation(errors.createError("aborted", "request-aborted"));
-  };
-  const deadline = new Promise<never>((_resolve, reject) => {
-    rejectCancellation = reject;
-    timeoutId = setTimeout(() => {
-      controller.abort();
-      reject(timeoutError());
-    }, timeoutMs);
-  });
-  signal?.addEventListener("abort", handleCallerAbort, { once: true });
-  const remainingMs = () => {
-    const ms = deadlineAt - performance.now();
-    if (controller.signal.aborted || ms <= 0) throw timeoutError();
-    return ms;
-  };
-  const assertActive = () => {
-    const ms = remainingMs();
-    assertCurrentUser?.();
-    return ms;
-  };
-  const run = async (): Promise<T> => {
+  const cancelled = (code: "timeout" | "aborted") =>
+    code === "aborted"
+      ? errors.createError("aborted", "request-aborted")
+      : errors.createError(
+          errors.timeoutCode ?? "unavailable",
+          errors.timeoutMessage,
+        );
+
+  return withJsonRequest(request, cancelled, async ({ signal, send }) => {
+    const deadline = performance.now() + request.timeoutMs;
+    const remainingMs = () => {
+      const ms = deadline - performance.now();
+      if (signal.aborted || ms <= 0) throw cancelled("timeout");
+      return ms;
+    };
+    const assertActive = () => {
+      const remaining = remainingMs();
+      assertCurrentUser?.();
+      return remaining;
+    };
     try {
       const { createRequestInit, tryLive } =
         "prepare" in request ? await request.prepare() : request;
@@ -304,67 +389,40 @@ export async function authenticatedJsonRequest<T>(
         const budget = assertActive();
         let reply: T | null;
         try {
-          reply = await tryLive(controller.signal, budget);
+          reply = await tryLive(signal, budget);
         } finally {
           assertActive();
         }
         if (reply !== null) {
-          if (!validate(reply)) throw unavailableError();
+          if (!validate(reply)) throw invalid();
           return reply;
         }
       }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const token = await tokenProvider(attempt === 1);
+      const response = await send(async (refresh) => {
+        const token = await tokenProvider(refresh);
         assertActive();
-        const init = createRequestInit();
-        const headers = new Headers(init.headers);
-        headers.set("Accept", "application/json");
-        headers.set("Authorization", `Bearer ${token}`);
-        if (init.body !== undefined) {
-          headers.set("Content-Type", "application/json");
-        }
-        const response = await fetchApplicationData(
-          url,
-          {
-            ...init,
-            headers,
-            cache,
-            signal: controller.signal,
-          },
+        return fetchJsonResponse(url, createRequestInit(), token, {
+          cache,
+          signal,
           fetcher,
-        );
-        if (response.status === 401 && attempt === 0) {
-          cancelBody(response);
-          continue;
-        }
-        const payload = await (readJson
-          ? readJson(response, maxResponseBytes, controller.signal)
-          : readBoundedJson(
-              response,
-              maxResponseBytes,
-              controller.signal,
-              unavailableError,
-              errors.normalizeResponseError,
-            ));
-        if (!response.ok) {
-          assertActive();
-          throw responseError(payload, response.status, errors);
-        }
-        if (!validate(payload)) {
-          throw unavailableError();
-        }
+        });
+      });
+      const payload = await (readJson
+        ? readJson(response, maxResponseBytes, signal)
+        : readBoundedJson(response, maxResponseBytes, {
+            signal,
+            invalid,
+            normalizeError: errors.normalizeResponseError,
+          }));
+      if (!response.ok) {
         assertActive();
-        return payload;
+        throw responseError(payload, response.status, errors);
       }
+      if (!validate(payload)) throw invalid();
+      assertActive();
+      return payload;
     } catch (error) {
-      throw errors.normalizeError(error) ?? unavailableError();
+      throw errors.normalizeError(error) ?? invalid();
     }
-    throw errors.createError("unauthenticated", "authentication-required");
-  };
-  try {
-    return await Promise.race([run(), deadline]);
-  } finally {
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
-    signal?.removeEventListener("abort", handleCallerAbort);
-  }
+  });
 }

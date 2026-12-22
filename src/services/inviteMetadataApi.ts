@@ -15,6 +15,8 @@ import {
   isReactionSocketToken,
 } from "@mons/shared/reactions";
 import {
+  API_ROOT,
+  SnapshotApiError,
   readSnapshotJson,
   type AuthTokenProvider,
   type EndpointSnapshotJsonRead,
@@ -22,21 +24,10 @@ import {
 type ReadInviteMetadataResponse =
   ApiResponse<"GET /invites/:inviteId/metadata">;
 
-const INVITE_METADATA_API_ROOT = "https://api.mons.link";
 export const INVITE_METADATA_REQUEST_TIMEOUT_MS = 10_000;
 
-export class InviteMetadataApiError extends Error {
-  readonly code: string;
-  readonly status: number | undefined;
-  readonly retryAfterMs: number | undefined;
-
-  constructor(code: string, status?: number, retryAfterMs?: number) {
-    super(code);
-    this.name = "InviteMetadataApiError";
-    this.code = code;
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
-  }
+export class InviteMetadataApiError extends SnapshotApiError {
+  override name = "InviteMetadataApiError";
 }
 
 function metadataPath(
@@ -51,7 +42,7 @@ function metadataPath(
 export function getInviteMetadataSocketUrl(
   inviteId: string,
 ): ApiSocketUrl<"GET /invites/:inviteId/metadata/socket"> {
-  return `${INVITE_METADATA_API_ROOT.replace("https:", "wss:")}${metadataPath(inviteId)}/socket`;
+  return `${API_ROOT.replace("https:", "wss:")}${metadataPath(inviteId)}/socket`;
 }
 
 export function createInviteMetadataSocketProtocols(token: string): string[] {
@@ -72,9 +63,9 @@ export async function readInviteMetadataViaApi(
 ): Promise<ReadInviteMetadataResponse> {
   const path = metadataPath(inviteId);
   return readSnapshotJson({
-    url: `${INVITE_METADATA_API_ROOT}${path}`,
-    ...(tokenProvider ? { tokenProvider } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
+    url: `${API_ROOT}${path}`,
+    tokenProvider,
+    signal: options.signal,
     timeoutMs: INVITE_METADATA_REQUEST_TIMEOUT_MS,
     maxResponseBytes: INVITE_METADATA_MAX_MESSAGE_BYTES,
     validate: (payload): payload is ReadInviteMetadataResponse =>

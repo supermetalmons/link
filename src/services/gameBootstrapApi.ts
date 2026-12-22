@@ -5,6 +5,8 @@ import {
   isReadGameBootstrapResponse,
 } from "@mons/shared/game-bootstrap";
 import {
+  API_ROOT,
+  SnapshotApiError,
   readSnapshotJson,
   type AuthTokenProvider,
   type EndpointSnapshotJsonRead,
@@ -12,21 +14,10 @@ import {
 type ReadGameBootstrapResponse =
   ApiResponse<"GET /invites/:inviteId/bootstrap">;
 
-const GAME_BOOTSTRAP_API_ROOT = "https://api.mons.link";
 export const GAME_BOOTSTRAP_REQUEST_TIMEOUT_MS = 10_000;
 
-export class GameBootstrapApiError extends Error {
-  readonly code: string;
-  readonly status: number | undefined;
-  readonly retryAfterMs: number | undefined;
-
-  constructor(code: string, status?: number, retryAfterMs?: number) {
-    super(code);
-    this.name = "GameBootstrapApiError";
-    this.code = code;
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
-  }
+export class GameBootstrapApiError extends SnapshotApiError {
+  override name = "GameBootstrapApiError";
 }
 
 function bootstrapPath(
@@ -46,9 +37,9 @@ export async function readGameBootstrapViaApi(
 ): Promise<ReadGameBootstrapResponse> {
   const path = bootstrapPath(inviteId, options.selection ?? "current");
   return readSnapshotJson({
-    url: `${GAME_BOOTSTRAP_API_ROOT}${path}`,
-    ...(tokenProvider ? { tokenProvider } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
+    url: `${API_ROOT}${path}`,
+    tokenProvider,
+    signal: options.signal,
     timeoutMs: GAME_BOOTSTRAP_REQUEST_TIMEOUT_MS,
     maxResponseBytes: GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
     validate: (payload): payload is ReadGameBootstrapResponse =>

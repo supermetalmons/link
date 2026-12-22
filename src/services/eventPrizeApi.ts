@@ -1,8 +1,4 @@
 import { AuthApiError } from "./authApi";
-import {
-  parseApiErrorDetails,
-  type ApiErrorDetails,
-} from "@mons/shared/api-errors";
 import type {
   ApiPathRequest,
   ApiPathResponse,
@@ -16,11 +12,12 @@ import {
   type EventPrizeWithdrawalStatusRequest,
 } from "@mons/shared/event-prizes";
 import {
+  API_ROOT,
+  ApiServiceError,
   authenticatedJsonRequest,
   type ApiErrorPolicy,
   type AuthTokenProvider,
 } from "./apiTransport";
-const EVENT_PRIZE_API_ROOT = "https://api.mons.link";
 const EVENT_PRIZE_API_REQUEST_TIMEOUT_MS = 15_000;
 const EVENT_PRIZE_API_DEADLINE_MS = 135_000;
 const EVENT_PRIZE_API_POLL_INTERVAL_MS = 2_000;
@@ -35,16 +32,8 @@ type EventPrizeApiDependencies = {
   sleep?: (milliseconds: number) => Promise<void>;
 };
 
-export class EventPrizeWithdrawalApiError extends Error {
-  readonly code: string;
-  readonly details: ApiErrorDetails | undefined;
-
-  constructor(code: string, message: string, details?: ApiErrorDetails) {
-    super(message);
-    this.name = "EventPrizeWithdrawalApiError";
-    this.code = code;
-    this.details = parseApiErrorDetails(code, details);
-  }
+export class EventPrizeWithdrawalApiError extends ApiServiceError {
+  override name = "EventPrizeWithdrawalApiError";
 }
 
 const withdrawalErrorPolicy: ApiErrorPolicy = {
@@ -91,7 +80,7 @@ async function postWithdrawalRequest<const Path extends WithdrawalPath>(
     Math.min(dependencies.requestTimeoutMs, remainingMs),
   );
   return authenticatedJsonRequest({
-    url: `${EVENT_PRIZE_API_ROOT}${path}`,
+    url: `${API_ROOT}${path}`,
     createRequestInit: () => ({
       method: "POST",
       body: JSON.stringify(body),

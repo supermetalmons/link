@@ -379,6 +379,17 @@ test("rejects invalid match snapshot requests before transport", async () => {
   assert.equal(fetches, 0);
 });
 
+test("match snapshots honor a Request's inherited abort signal", async () => {
+  globalThis.fetch = async () => jsonResponse(matchSnapshotResponse());
+  const options = new Request("https://example.org", {
+    signal: AbortSignal.abort(),
+  });
+  await assert.rejects(readMatchSnapshotViaApi(matchSnapshotRequest, options), {
+    name: "GameplayApiError",
+    code: "aborted",
+  });
+});
+
 test("match snapshot failures never become absence or trigger retries", async () => {
   const invalidResponses = [
     jsonResponse(matchSnapshotResponse({ playerId: "other" })),
@@ -537,6 +548,17 @@ test("match snapshot deadline and caller cancellation cover stalled response bod
     assert.equal(required(signal.value).aborted, true);
     assert.equal(canceled, true);
   }
+});
+
+test("history request construction failures use the gameplay error contract", async () => {
+  await assert.rejects(
+    Reflect.apply(readHistoricalMatchPairViaApi, undefined, [null]),
+    {
+      name: "GameplayApiError",
+      code: "unavailable",
+      message: "Gameplay service is unavailable.",
+    },
+  );
 });
 
 test("reads public historical matches without an auth token", async () => {

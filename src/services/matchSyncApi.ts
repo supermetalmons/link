@@ -13,6 +13,8 @@ import {
   isReactionSocketToken,
 } from "@mons/shared/reactions";
 import {
+  API_ROOT,
+  SnapshotApiError,
   readSnapshotJson,
   type AuthTokenProvider,
   type EndpointSnapshotJsonRead,
@@ -20,21 +22,10 @@ import {
 type ReadMatchSyncResponse =
   ApiResponse<"GET /invites/:inviteId/matches/:matchId/snapshot">;
 
-const MATCH_SYNC_API_ROOT = "https://api.mons.link";
 export const MATCH_SYNC_REQUEST_TIMEOUT_MS = 10_000;
 
-export class MatchSyncApiError extends Error {
-  readonly code: string;
-  readonly status: number | undefined;
-  readonly retryAfterMs: number | undefined;
-
-  constructor(code: string, status?: number, retryAfterMs?: number) {
-    super(code);
-    this.name = "MatchSyncApiError";
-    this.code = code;
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
-  }
+export class MatchSyncApiError extends SnapshotApiError {
+  override name = "MatchSyncApiError";
 }
 
 function matchSyncPath(
@@ -56,14 +47,14 @@ export function getMatchSyncSocketUrl(
   inviteId: string,
   matchId: string,
 ): ApiSocketUrl<"GET /invites/:inviteId/matches/:matchId/socket"> {
-  return `${MATCH_SYNC_API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/socket`;
+  return `${API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/socket`;
 }
 
 export function getGameSocketUrl(
   inviteId: string,
   matchId: string,
 ): ApiSocketUrl<"GET /invites/:inviteId/matches/:matchId/live"> {
-  return `${MATCH_SYNC_API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/live`;
+  return `${API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/live`;
 }
 
 export function createMatchSyncSocketProtocols(token: string): string[] {
@@ -93,9 +84,9 @@ export async function readMatchSyncViaApi(
 ): Promise<ReadMatchSyncResponse> {
   const path = matchSyncPath(inviteId, matchId);
   return readSnapshotJson({
-    url: `${MATCH_SYNC_API_ROOT}${path}/snapshot`,
-    ...(tokenProvider ? { tokenProvider } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
+    url: `${API_ROOT}${path}/snapshot`,
+    tokenProvider,
+    signal: options.signal,
     timeoutMs: MATCH_SYNC_REQUEST_TIMEOUT_MS,
     maxResponseBytes: MATCH_SYNC_MAX_MESSAGE_BYTES,
     validate: (payload): payload is ReadMatchSyncResponse =>

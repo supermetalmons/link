@@ -15,27 +15,18 @@ import {
   isReactionSocketToken,
 } from "@mons/shared/reactions";
 import {
+  API_ROOT,
+  SnapshotApiError,
   readSnapshotJson,
   type AuthTokenProvider,
   type EndpointSnapshotJsonRead,
 } from "./apiTransport";
 type ReadInviteWagersResponse = ApiResponse<"GET /invites/:inviteId/wagers">;
 
-const INVITE_WAGERS_API_ROOT = "https://api.mons.link";
 export const INVITE_WAGERS_REQUEST_TIMEOUT_MS = 10_000;
 
-export class InviteWagersApiError extends Error {
-  readonly code: string;
-  readonly status: number | undefined;
-  readonly retryAfterMs: number | undefined;
-
-  constructor(code: string, status?: number, retryAfterMs?: number) {
-    super(code);
-    this.name = "InviteWagersApiError";
-    this.code = code;
-    this.status = status;
-    this.retryAfterMs = retryAfterMs;
-  }
+export class InviteWagersApiError extends SnapshotApiError {
+  override name = "InviteWagersApiError";
 }
 
 function wagersPath(
@@ -50,7 +41,7 @@ function wagersPath(
 export function getInviteWagersSocketUrl(
   inviteId: string,
 ): ApiSocketUrl<"GET /invites/:inviteId/wagers/socket"> {
-  return `${INVITE_WAGERS_API_ROOT.replace("https:", "wss:")}${wagersPath(inviteId)}/socket`;
+  return `${API_ROOT.replace("https:", "wss:")}${wagersPath(inviteId)}/socket`;
 }
 
 export function createInviteWagersSocketProtocols(token: string): string[] {
@@ -71,9 +62,9 @@ export async function readInviteWagersViaApi(
 ): Promise<ReadInviteWagersResponse> {
   const path = wagersPath(inviteId);
   return readSnapshotJson({
-    url: `${INVITE_WAGERS_API_ROOT}${path}`,
-    ...(tokenProvider ? { tokenProvider } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
+    url: `${API_ROOT}${path}`,
+    tokenProvider,
+    signal: options.signal,
     timeoutMs: INVITE_WAGERS_REQUEST_TIMEOUT_MS,
     maxResponseBytes: INVITE_WAGERS_MAX_MESSAGE_BYTES,
     validate: (payload): payload is ReadInviteWagersResponse =>

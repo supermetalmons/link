@@ -1,7 +1,3 @@
-import {
-  parseApiErrorDetails,
-  type ApiErrorDetails,
-} from "@mons/shared/api-errors";
 import type {
   ApiPathRequest,
   ApiPathResponse,
@@ -23,6 +19,8 @@ import {
   type ResolveProfileIdsResponse,
 } from "@mons/shared/profiles";
 import {
+  API_ROOT,
+  ApiServiceError,
   authenticatedJsonRequest,
   type ApiErrorPolicy,
   type AuthTokenProvider,
@@ -31,20 +29,11 @@ import {
   isUsernameEditResponse,
   type UsernameEditResponse,
 } from "@mons/shared/usernames";
-const PROFILE_API_ROOT = "https://api.mons.link";
 const PROFILE_API_TIMEOUT_MS = 15_000;
 const PROFILE_API_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
-export class ProfileApiError extends Error {
-  readonly code: string;
-  readonly details: ApiErrorDetails | undefined;
-
-  constructor(code: string, message: string, details?: ApiErrorDetails) {
-    super(message);
-    this.name = "ProfileApiError";
-    this.code = code;
-    this.details = parseApiErrorDetails(code, details);
-  }
+export class ProfileApiError extends ApiServiceError {
+  override name = "ProfileApiError";
 }
 
 const profileErrorPolicy: ApiErrorPolicy = {
@@ -78,7 +67,7 @@ async function profileRequest<
     path === "/profiles/canonical-id" ||
     path === "/leaderboards/read";
   return authenticatedJsonRequest({
-    url: `${PROFILE_API_ROOT}${path}`,
+    url: `${API_ROOT}${path}`,
     cache: reusePreflight ? "default" : "no-store",
     createRequestInit: () => ({
       method: "POST",

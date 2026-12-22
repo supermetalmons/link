@@ -156,6 +156,31 @@ test("preserves request options and omits Content-Type on GET", async () => {
   });
 });
 
+test("preserves inherited request headers on the initial attempt and 401 retry", async () => {
+  class ConditionalGet {
+    method = "GET";
+    get headers() {
+      return { "If-None-Match": '"second"' };
+    }
+  }
+  const attempts = [
+    new Request("https://api.mons.link/test", {
+      headers: { "If-None-Match": '"first"' },
+    }),
+    new ConditionalGet(),
+  ];
+  /** @type {(string | null)[]} */
+  const etags = [];
+  await request({
+    createRequestInit: () => required(attempts.shift()),
+    fetcher: async (_url, init) => {
+      etags.push(new Headers(required(init).headers).get("If-None-Match"));
+      return jsonResponse({ ok: true }, etags.length === 1 ? 401 : 200);
+    },
+  });
+  assert.deepEqual(etags, ['"first"', '"second"']);
+});
+
 test("retains custom headers and runs guards around each token and validated result", async () => {
   /** @type {("token" | "refresh" | string)[]} */
   const sequence = [];

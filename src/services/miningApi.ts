@@ -1,7 +1,3 @@
-import {
-  parseApiErrorDetails,
-  type ApiErrorDetails,
-} from "@mons/shared/api-errors";
 import type {
   ApiHttpUrl,
   ApiRequest,
@@ -9,6 +5,8 @@ import type {
 } from "@mons/shared/api-contracts";
 import { isMineRockResponse } from "@mons/shared/mining";
 import {
+  API_ROOT,
+  ApiServiceError,
   authenticatedJsonRequest,
   type ApiErrorPolicy,
   type AuthTokenProvider,
@@ -17,20 +15,12 @@ type MineRockRequest = ApiRequest<"POST /mining/rock">;
 type MineRockResponse = ApiResponse<"POST /mining/rock">;
 
 const MINING_API_URL =
-  "https://api.mons.link/mining/rock" satisfies ApiHttpUrl<"POST /mining/rock">;
+  `${API_ROOT}/mining/rock` satisfies ApiHttpUrl<"POST /mining/rock">;
 const MINING_API_TIMEOUT_MS = 45_000;
 const MINING_API_MAX_RESPONSE_BYTES = 64 * 1024;
 
-export class MiningApiError extends Error {
-  readonly code: string;
-  readonly details: ApiErrorDetails | undefined;
-
-  constructor(code: string, message: string, details?: ApiErrorDetails) {
-    super(message);
-    this.name = "MiningApiError";
-    this.code = code;
-    this.details = parseApiErrorDetails(code, details);
-  }
+export class MiningApiError extends ApiServiceError {
+  override name = "MiningApiError";
 }
 
 const miningErrorPolicy: ApiErrorPolicy = {

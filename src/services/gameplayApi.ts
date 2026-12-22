@@ -1,6 +1,5 @@
 import type { GameSocket } from "../connection/gameSocket";
 import type { MoveDeliveryRequest } from "../connection/moveDelivery";
-import { fetchApplicationData } from "./applicationTransport.ts";
 import type {
   ApiQuery,
   ApiHttpUrl,
@@ -125,20 +124,19 @@ import {
   type SyncEventStateRequest,
   type SyncEventStateResponse,
 } from "@mons/shared/events";
-import { AuthApiError, type AuthTokenProvider } from "./authApi";
 import {
   authenticatedJsonRequest,
-  type ApiErrorPolicy,
+  type AuthTokenProvider,
   type JsonDelivery,
 } from "./apiTransport";
 import {
   GAMEPLAY_API_ROOT,
   GAMEPLAY_API_TIMEOUT_MS,
   GameplayApiError,
-  cancelBody,
+  gameplayErrorPolicy,
+  readPublicGameplay,
   isRecord,
-  readBoundedJson,
-  responseError,
+  readGameplayJson,
 } from "./gameplayTransport";
 type ReadHistoricalMatchResponse = ApiResponse<"GET /matches/history">;
 type ReadHistoricalMatchRequest = ApiQuery<"GET /matches/history">;
@@ -168,20 +166,6 @@ type RatingRetryOptions = {
   now?: () => number;
   shouldRetry?: () => boolean;
   sleep?: (milliseconds: number) => Promise<void>;
-};
-
-const gameplayErrorPolicy: ApiErrorPolicy = {
-  createError: (code, message, details) =>
-    new GameplayApiError(code, message, details),
-  normalizeError: (error) => {
-    if (error instanceof GameplayApiError) return error;
-    if (error instanceof AuthApiError) {
-      return new GameplayApiError(error.code, error.message, error.details);
-    }
-    return undefined;
-  },
-  unavailableMessage: "Gameplay service is unavailable.",
-  timeoutMessage: "Gameplay request timed out.",
 };
 
 type GameplayMutationPath =
@@ -245,7 +229,7 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
       options.maxResponseBytes ?? GAMEPLAY_API_MAX_RESPONSE_BYTES,
     ...(options.signal ? { signal: options.signal } : {}),
     readJson: async (response, maxBytes) => {
-      const value = await readBoundedJson(response, maxBytes);
+      const value = await readGameplayJson(response, maxBytes);
       return options.decodeResponse ? options.decodeResponse(value) : value;
     },
     assertCurrentUser: () => tokenProvider.assertCurrentUser?.(),
@@ -286,134 +270,54 @@ export async function readMatchSnapshotViaApi(
   ) {
     throw new GameplayApiError("invalid-argument", "invalid-request");
   }
-  if (options.signal?.aborted) {
-    throw new GameplayApiError("aborted", "request-aborted");
-  }
-  const controller = new AbortController();
-  let cancellationError: GameplayApiError | null = null;
-  let rejectCancellation: (error: GameplayApiError) => void = () => {};
-  const cancellation = new Promise<never>((_resolve, reject) => {
-    rejectCancellation = reject;
-  });
-  const cancel = (caller: boolean) => {
-    if (cancellationError) return;
-    cancellationError = caller
-      ? new GameplayApiError("aborted", "request-aborted")
-      : new GameplayApiError("unavailable", "Gameplay request timed out.");
-    controller.abort();
-    rejectCancellation(cancellationError);
-  };
-  const handleCallerAbort = () => cancel(true);
-  options.signal?.addEventListener("abort", handleCallerAbort, { once: true });
-  const timeoutId = setTimeout(
-    () => cancel(false),
-    Math.min(timeoutMs, GAMEPLAY_API_TIMEOUT_MS),
-  );
-  const run = async (): Promise<ReadMatchSnapshotResponse> => {
-    try {
+  return readPublicGameplay(
+    () => {
       const url = new URL(
         `${GAMEPLAY_API_ROOT}${MATCH_SNAPSHOT_PATH}` satisfies ApiHttpUrl<"GET /matches/snapshot">,
       );
       url.searchParams.set(
-        "playerId" satisfies keyof ApiQuery<"GET /matches/snapshot">,
+        "playerId" satisfies keyof ReadMatchSnapshotRequest,
         request.playerId,
       );
       url.searchParams.set(
-        "matchId" satisfies keyof ApiQuery<"GET /matches/snapshot">,
+        "matchId" satisfies keyof ReadMatchSnapshotRequest,
         request.matchId,
       );
-      const response = await fetchApplicationData(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted) {
-        cancelBody(response);
-        throw cancellationError;
-      }
-      const payload = await readBoundedJson(
-        response,
-        GAMEPLAY_API_MAX_RESPONSE_BYTES,
-        controller.signal,
-      );
-      if (cancellationError) throw cancellationError;
-      if (!response.ok) throw responseError(payload, response.status);
-      if (
-        !isReadMatchSnapshotResponse(payload) ||
-        payload.playerId !== request.playerId ||
-        payload.matchId !== request.matchId
-      ) {
-        throw new GameplayApiError(
-          "unavailable",
-          "Gameplay service is unavailable.",
-        );
-      }
-      return payload;
-    } catch (error) {
-      if (cancellationError) throw cancellationError;
-      if (error instanceof GameplayApiError) throw error;
-      throw new GameplayApiError(
-        "unavailable",
-        "Gameplay service is unavailable.",
-      );
-    }
-  };
-  try {
-    return await Promise.race([run(), cancellation]);
-  } finally {
-    clearTimeout(timeoutId);
-    options.signal?.removeEventListener("abort", handleCallerAbort);
-  }
+      return url;
+    },
+    GAMEPLAY_API_MAX_RESPONSE_BYTES,
+    (payload): payload is ReadMatchSnapshotResponse =>
+      isReadMatchSnapshotResponse(payload) &&
+      payload.playerId === request.playerId &&
+      payload.matchId === request.matchId,
+    {
+      signal: options.signal,
+      timeoutMs: Math.min(timeoutMs, GAMEPLAY_API_TIMEOUT_MS),
+    },
+  );
 }
 
 export async function readHistoricalMatchPairViaApi(
   request: ReadHistoricalMatchRequest,
 ): Promise<ReadHistoricalMatchResponse> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(
-    () => controller.abort(),
-    GAMEPLAY_API_TIMEOUT_MS,
-  );
-  try {
-    const url = new URL(
-      `${GAMEPLAY_API_ROOT}/matches/history` satisfies ApiHttpUrl<"GET /matches/history">,
-    );
-    url.searchParams.set(
-      "inviteId" satisfies keyof ApiQuery<"GET /matches/history">,
-      request.inviteId,
-    );
-    url.searchParams.set(
-      "matchId" satisfies keyof ApiQuery<"GET /matches/history">,
-      request.matchId,
-    );
-    const response = await fetchApplicationData(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    const payload = await readBoundedJson(
-      response,
-      GAMEPLAY_API_MAX_RESPONSE_BYTES,
-    );
-    if (!response.ok) throw responseError(payload, response.status);
-    if (!isReadHistoricalMatchResponse(payload)) {
-      throw new GameplayApiError(
-        "unavailable",
-        "Gameplay service is unavailable.",
+  return readPublicGameplay(
+    () => {
+      const url = new URL(
+        `${GAMEPLAY_API_ROOT}/matches/history` satisfies ApiHttpUrl<"GET /matches/history">,
       );
-    }
-    return payload;
-  } catch (error) {
-    if (error instanceof GameplayApiError) throw error;
-    throw new GameplayApiError(
-      "unavailable",
-      "Gameplay service is unavailable.",
-    );
-  } finally {
-    clearTimeout(timeoutId);
-  }
+      url.searchParams.set(
+        "inviteId" satisfies keyof ReadHistoricalMatchRequest,
+        request.inviteId,
+      );
+      url.searchParams.set(
+        "matchId" satisfies keyof ReadHistoricalMatchRequest,
+        request.matchId,
+      );
+      return url;
+    },
+    GAMEPLAY_API_MAX_RESPONSE_BYTES,
+    isReadHistoricalMatchResponse,
+  );
 }
 
 function waitForSessionRetry(delayMs: number, signal?: AbortSignal) {

@@ -1,4 +1,8 @@
-import { fetchApplicationData } from "./applicationTransport.ts";
+import {
+  API_ROOT,
+  cancelBody,
+  fetchApplicationData,
+} from "./applicationTransport.ts";
 import type {
   ApiHttpUrl,
   ApiRequest,
@@ -8,8 +12,7 @@ import { isNftApiResponse } from "@mons/shared/nfts";
 type NftApiRequest = ApiRequest<"POST /nfts">;
 type NftApiResponse = ApiResponse<"POST /nfts">;
 
-const NFT_API_URL =
-  "https://api.mons.link/nfts" satisfies ApiHttpUrl<"POST /nfts">;
+const NFT_API_URL = `${API_ROOT}/nfts` satisfies ApiHttpUrl<"POST /nfts">;
 const NFT_API_ERROR_MESSAGE = "NFT inventory is unavailable.";
 const NFT_API_TIMEOUT_MS = 15_000;
 
@@ -38,9 +41,7 @@ export async function fetchNftsFromApi(
       signal: controller.signal,
     });
     if (!response.ok) {
-      if (response.body) {
-        void response.body.cancel().catch(() => undefined);
-      }
+      cancelBody(response);
       throw createNftApiError();
     }
     const payload: unknown = await response.json();

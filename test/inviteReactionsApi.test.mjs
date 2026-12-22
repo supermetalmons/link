@@ -1,6 +1,7 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { REACTION_MAX_MESSAGE_BYTES } from "@mons/shared/reactions";
 import {
   createInviteReactionSocketProtocols,
   getInviteReactionSocketUrl,
@@ -90,30 +91,35 @@ test("sends voice and sticker payloads using authenticated HTTP independent of a
       required(call).url,
       "https://api.mons.link/invites/invite/reactions",
     );
-    assert.equal(required(required(call).options).method, "POST");
-    assert.equal(
-      new Headers(required(required(call).options).headers).get(
-        "Authorization",
-      ),
-      "Bearer token",
-    );
-    assert.equal(required(required(call).options).cache, "no-store");
-    assert.deepEqual(
-      parseRequestJson(required(required(call).options).body),
-      value,
-    );
-    assert.equal(
-      Object.hasOwn(
-        parseRequestJson(required(required(call).options).body),
-        "actorUid",
-      ),
-      false,
-    );
+    const options = required(required(call).options);
+    const headers = new Headers(options.headers);
+    assert.equal(options.method, "POST");
+    assert.equal(headers.get("Authorization"), "Bearer token");
+    assert.equal(headers.get("Accept"), "application/json");
+    assert.equal(headers.get("Content-Type"), "application/json");
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.redirect, undefined);
+    const body = parseRequestJson(options.body);
+    assert.deepEqual(body, value);
+    assert.equal(Object.hasOwn(body, "actorUid"), false);
   }
   assert.equal(
     getInviteReactionSocketUrl("invite"),
     "wss://api.mons.link/invites/invite/reactions/socket",
   );
+});
+
+test("a missing token provider never turns a reaction into a public request", async () => {
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return response();
+  };
+  await assert.rejects(
+    Reflect.apply(sendInviteReactionViaApi, undefined, ["invite", reaction()]),
+    TypeError,
+  );
+  assert.equal(calls, 0);
 });
 
 test("refreshes auth exactly once after a 401 and reuses the same reaction UUID", async () => {
@@ -140,23 +146,39 @@ test("refreshes auth exactly once after a 401 and reuses the same reaction UUID"
   assert.deepEqual(refreshes, [false, true, false, true]);
 });
 
-test("does not retry an ordinary server error or an uncertain network failure", async () => {
-  for (const fail of [
-    () => response({}, 503),
-    () => {
-      throw new Error("offline");
+test("discards HTTP error bodies and Retry-After without replaying a send", async () => {
+  let calls = 0;
+  const failure = response({ error: "unavailable" }, 503);
+  failure.headers.set("Retry-After", "5");
+  globalThis.fetch = async () => {
+    calls++;
+    return failure;
+  };
+  await assert.rejects(
+    sendInviteReactionViaApi("invite", reaction(), async () => "token"),
+    (error) => {
+      assert.ok(error instanceof InviteReactionApiError);
+      assert.equal(error.code, "http-503");
+      assert.equal("retryAfterMs" in error, false);
+      return true;
     },
-  ]) {
-    let calls = 0;
-    globalThis.fetch = async () => {
-      calls++;
-      return fail();
-    };
-    await assert.rejects(
-      sendInviteReactionViaApi("invite", reaction(), async () => "token"),
-    );
-    assert.equal(calls, 1);
-  }
+  );
+  assert.equal(calls, 1);
+  assert.equal(failure.bodyUsed, true);
+});
+
+test("propagates a network failure without retrying", async () => {
+  const offline = new TypeError("offline");
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    throw offline;
+  };
+  await assert.rejects(
+    sendInviteReactionViaApi("invite", reaction(), async () => "token"),
+    (error) => error === offline,
+  );
+  assert.equal(calls, 1);
 });
 
 test("rejects invalid payloads and foreign matches before obtaining a token", async () => {
@@ -203,6 +225,19 @@ test("aborts while waiting for a token and never sends after that token resolves
     sendInviteReactionViaApi("invite", reaction(), async () => "token", {
       signal: controller.signal,
     }),
+    { code: "aborted" },
+  );
+});
+
+test("a pre-aborted reaction skips URL encoding", async () => {
+  const inviteId = "\ud800";
+  await assert.rejects(
+    sendInviteReactionViaApi(
+      inviteId,
+      reaction({ matchId: inviteId }),
+      async () => "token",
+      { signal: AbortSignal.abort() },
+    ),
     { code: "aborted" },
   );
 });
@@ -323,17 +358,28 @@ test("bounds streamed responses and rejects malformed successful responses", asy
   const oversized = new Response(
     new ReadableStream({
       start(controller) {
-        controller.enqueue(new Uint8Array(4097));
+        controller.enqueue(new Uint8Array(REACTION_MAX_MESSAGE_BYTES + 1));
       },
       cancel() {
         canceled = true;
       },
     }),
   );
+  const tooLong = response();
+  tooLong.headers.set("Content-Length", String(REACTION_MAX_MESSAGE_BYTES + 1));
   for (const value of [
     response({ ok: false }),
     response({ ok: true, extra: true }),
     new Response("not-json"),
+    new Response(null),
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new TypeError("stream interrupted"));
+        },
+      }),
+    ),
+    tooLong,
     oversized,
   ]) {
     globalThis.fetch = async () => value;
