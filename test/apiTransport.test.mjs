@@ -491,6 +491,36 @@ test("a late token never starts a request after the deadline", async (t) => {
   assert.equal(calls, 0);
 });
 
+test("a late 401 releases the response without refreshing the token", async (t) => {
+  for (const stage of ["abort", "timeout", "elapsed deadline"]) {
+    await t.test(stage, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      let elapsed = 0;
+      t.mock.method(performance, "now", () => elapsed);
+      const controller = new AbortController();
+      const response = jsonResponse({}, 401);
+      const tokenProvider = t.mock.fn(async () => "token");
+      const pending = request({
+        signal: controller.signal,
+        tokenProvider,
+        fetcher: async () => {
+          if (stage === "abort") controller.abort();
+          else if (stage === "timeout") t.mock.timers.tick(100);
+          else elapsed = 100;
+          return response;
+        },
+      });
+      await assert.rejects(
+        pending,
+        stage === "abort" ? { code: "aborted" } : timeout,
+      );
+      await setImmediate();
+      assert.equal(response.bodyUsed, true);
+      assert.equal(tokenProvider.mock.callCount(), 1);
+    });
+  }
+});
+
 test("401 refresh and body reading share the original request deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   /** @type {PromiseWithResolvers<string>[]} */

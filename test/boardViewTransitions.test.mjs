@@ -515,6 +515,24 @@ test("restoring an opponent's turn resumes the cooldown unless reconnect is miss
   }
 });
 
+test("returning from history keeps timer controls hidden for future or malformed timers", () => {
+  for (const timer of [
+    formatMatchTimer(6, 11_000),
+    { ...formatMatchTimer(4, 11_000), deadlineAtMs: -1 },
+  ]) {
+    const h = harness({ isGameOver: false });
+    const { controller, events, timers } = h.timerHarness;
+    controller.update(false, { color: "white", timer }, "live");
+    h.restore();
+    assert.equal(h.controls().timer.mode, "hidden");
+    assert.equal(
+      events.some(([name]) => name === "progress"),
+      false,
+    );
+    assert.equal(timers.size, 0);
+  }
+});
+
 test("history restores a running countdown and follows a turn change without giving spectators controls", () => {
   for (const isWatchOnly of [false, true]) {
     const h = harness({ isGameOver: false, isWatchOnly });

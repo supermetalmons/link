@@ -180,7 +180,10 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     }
     if (action === "restore" && waitsForStashes()) return;
     const id = getMatchId(preferredMatchId);
-    if (id && action === "restore") return restoreCooldown(id);
+    if (id && action === "restore") {
+      if (preferredMatchId) return restoreCooldown(id);
+      return fallback(id, getStateFromStashes(id)?.timer);
+    }
     if (id) startCooldown(id);
     if (deps.getContext().boardViewMode === "activeLive")
       deps.showProgress(0, MATCH_TIMER_DURATION_SECONDS, true);

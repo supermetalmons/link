@@ -399,6 +399,7 @@ export function authenticatedJsonRequest<T>(
         }
       }
       const response = await send(async (refresh) => {
+        if (refresh) remainingMs();
         const token = await tokenProvider(refresh);
         assertActive();
         return fetchJsonResponse(url, createRequestInit(), token, {
