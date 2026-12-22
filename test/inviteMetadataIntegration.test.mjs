@@ -1532,6 +1532,47 @@ for (const failure of [
   });
 }
 
+for (const stage of ["initial read", "join request", "follow-up read"]) {
+  test(`session revocation during the first manual join settles the ${stage}`, async (t) => {
+    const initial = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const revoke = () => {
+      h.authChange(null);
+      throw new SessionApiError("session-revoked", "session ended", 401);
+    };
+    const h = harness({
+      initial,
+      read(attempt) {
+        if (attempt === 2 && stage === "initial read") revoke();
+        if (attempt === 3 && stage === "follow-up read") revoke();
+        return initial;
+      },
+      join() {
+        if (stage === "join request") revoke();
+        return { joined: false, guestId: null, matchId: null };
+      },
+    });
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    h.instance.connectToGame("login", "invite", true);
+    await settle();
+    assert.equal(h.events.ui.at(-1), "load-failed");
+    assert.equal(h.instance.activeContext, null);
+    assert.equal(h.instance.live.observers.size, 0);
+    assert.equal(
+      h.events.bootstrapReads.length,
+      stage === "follow-up read" ? 3 : 2,
+    );
+    assert.equal(
+      h.events.ui.filter((event) => event === "load-failed").length,
+      1,
+    );
+  });
+}
+
 const terminalSessionFailures = [
   new SessionApiError("session-revoked", "session ended", 401),
   new SessionApiError("unavailable", "invalid session response"),

@@ -1449,10 +1449,18 @@ export class Connection {
           !this.auth.isStoppedForLogout &&
           context &&
           this.live.metadata &&
-          this.isContextActive(context.contextId, context.sessionEpoch) &&
-          this.needsAdmissionRefresh(context)
-        )
-          this.showAdmissionFailure(context.inviteId);
+          this.isContextActive(context.contextId, context.sessionEpoch)
+        ) {
+          if (this.needsAdmissionRefresh(context))
+            this.showAdmissionFailure(context.inviteId);
+          else if (
+            this.admission?.reading &&
+            this.isOpenManualInvite(context)
+          ) {
+            this.detachFromMatchSession();
+            this.services.setGameLoadStatus("unavailable");
+          }
+        }
         if (this.admission && newUid !== this.admission.uid) {
           this.cancelAdmission();
         }
@@ -3476,14 +3484,21 @@ export class Connection {
     if (this.showAdmissionFailure(inviteId)) return;
     if (
       autojoin &&
-      !isAutoInviteId(inviteId) &&
-      context?.role === "watch" &&
-      this.isCurrentAuthUser(context.loginUid) &&
-      this.latestInvite?.guestId === null &&
-      this.latestInvite.hostId !== context.loginUid
+      context &&
+      this.isOpenManualInvite(context) &&
+      this.isCurrentAuthUser(context.loginUid)
     ) {
       this.services.didFindInviteThatCanBeJoined();
     }
+  }
+
+  private isOpenManualInvite(context: MatchRuntimeContext): boolean {
+    return (
+      context.role === "watch" &&
+      !isAutoInviteId(context.inviteId) &&
+      this.latestInvite?.guestId === null &&
+      this.latestInvite.hostId !== context.loginUid
+    );
   }
 
   private needsAdmissionRefresh(context: MatchRuntimeContext): boolean {
