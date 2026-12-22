@@ -46,7 +46,14 @@ import {
   applyRouteControlsPreset,
 } from "./sessionControls";
 import { requestSmartAutomoveFromWorker } from "./automoveWorkerClient";
-import type { WorkerAutomoveResult } from "./automoveWorkerProtocol";
+import { suggestAutomove } from "./automoveWorkerProtocol";
+import {
+  createLocalMoves,
+  type InputPreview,
+  type TurnConfirmation,
+} from "./localMoves";
+import { planMoveEffects, type CommittedMove } from "./moveEffects";
+import { inputHighlights } from "./inputHighlights";
 import {
   getAutomoveWorkerFailurePolicy,
   getWatchAutomoveWorkerRetryDelayMs,
@@ -59,14 +66,11 @@ import {
 } from "./moveEventStrings";
 import {
   Location,
-  Highlight,
-  HighlightKind,
   AssistedInputKind,
   Sound,
   InputModifier,
   Trace,
 } from "../utils/gameModels";
-import { colors } from "../content/boardStyles";
 import { playSounds, playReaction, newReactionOfKind } from "../content/sounds";
 import {
   gameConnection as connection,
@@ -221,10 +225,11 @@ let botAutomoveMode: BotAutomoveMode = normalizeBotAutomoveMode(
 );
 const offMainThreadAutomoveRetryDelayMs = 15_000;
 let offMainThreadAutomoveDisabledUntilMs = 0;
-const automoveInFlightGames = new WeakSet<MonsRules.Game>();
-
-const automoveAlreadyInProgressErrorMessage =
-  "smart automove already in progress";
+type PendingAutomove = {
+  playerRequested: boolean;
+  handoffToBot?: () => void;
+};
+const pendingAutomoves = new WeakMap<MonsRules.Game, PendingAutomove>();
 const isAutomoveDebugLoggingEnabled = import.meta.env.DEV;
 const debugAutomove = (
   message: string,
@@ -421,7 +426,7 @@ const remoteMoveSync = createMatchReplay({
   connection,
   session,
   getSessionGuard,
-  applyOutput: (...args) => applyOutput(...args, AssistedInputKind.None),
+  onReplayOutput: (output) => handleCommittedMove({ output, source: "remote" }),
 });
 
 const botReactionVariationsWhenPlayerScores = [
@@ -1603,129 +1608,111 @@ export function showItemsAfterChangingAssetsStyle() {
   });
 
   const inputsToReapply = session.currentInputs;
+  if (!inputsToReapply.length) return;
   session.currentInputs = [];
   for (const input of inputsToReapply) {
     didClickSquare(input);
   }
+  if (
+    session.currentInputs.length === inputsToReapply.length &&
+    inputsToReapply.every((input, i) => input === session.currentInputs[i])
+  ) {
+    session.currentInputs = inputsToReapply;
+  }
 }
 
 type ResolvedAutomoveOutput =
-  | WorkerAutomoveResult
+  | ReturnType<typeof localMoves.prepareAutomove>
+  | { kind: "stale" }
   | {
       kind: "worker-retry";
       retryInMs: number;
     };
-
-const resolveAutomoveFromMainThread = async (
-  gameModel: MonsRules.Game,
-  preference: AutomovePreference,
-): Promise<ResolvedAutomoveOutput> => {
-  const suggestion = gameModel.suggestMove(preference);
-  if (suggestion) {
-    return {
-      kind: "events",
-      inputFen: suggestion.inputFen,
-    };
-  }
-  return { kind: "other" };
-};
 
 const resolveAutomoveOutput = async (
   gameModel: MonsRules.Game,
   fen: string,
   preference: AutomovePreference,
   workerFailurePolicy: AutomoveWorkerFailurePolicy,
+  isCurrent: () => boolean,
 ): Promise<ResolvedAutomoveOutput> => {
-  if (automoveInFlightGames.has(gameModel)) {
-    debugAutomove("ignoring concurrent automove request", {
+  const now = Date.now();
+  if (
+    workerFailurePolicy === "pause-and-retry" ||
+    now >= offMainThreadAutomoveDisabledUntilMs
+  ) {
+    const workerStartedAtMs = Date.now();
+    debugAutomove("requesting worker automove", {
       preference,
       fenLength: fen.length,
     });
-    throw new Error(automoveAlreadyInProgressErrorMessage);
-  }
-  automoveInFlightGames.add(gameModel);
-  try {
-    const now = Date.now();
-    if (
-      workerFailurePolicy === "pause-and-retry" ||
-      now >= offMainThreadAutomoveDisabledUntilMs
-    ) {
-      const workerStartedAtMs = Date.now();
-      debugAutomove("requesting worker automove", {
+    try {
+      const response = await requestSmartAutomoveFromWorker(fen, preference);
+      if (!isCurrent()) return { kind: "stale" };
+      const result = localMoves.prepareAutomove(response);
+      offMainThreadAutomoveDisabledUntilMs = 0;
+      if (workerFailurePolicy === "pause-and-retry") {
+        session.consecutiveWatchAutomoveWorkerFailures = 0;
+      }
+      debugAutomove("worker automove resolved", {
         preference,
-        fenLength: fen.length,
+        resultKind: result.kind,
+        durationMs: Date.now() - workerStartedAtMs,
       });
-      try {
-        const result = await requestSmartAutomoveFromWorker(fen, preference);
-        offMainThreadAutomoveDisabledUntilMs = 0;
-        if (workerFailurePolicy === "pause-and-retry") {
-          session.consecutiveWatchAutomoveWorkerFailures = 0;
-        }
-        debugAutomove("worker automove resolved", {
-          preference,
-          resultKind: result.kind,
-          durationMs: Date.now() - workerStartedAtMs,
-        });
-        return result;
-      } catch (error) {
-        if (workerFailurePolicy === "pause-and-retry") {
-          const retryInMs = getWatchAutomoveWorkerRetryDelayMs(
-            session.consecutiveWatchAutomoveWorkerFailures,
-          );
-          session.consecutiveWatchAutomoveWorkerFailures += 1;
-          debugAutomove("worker automove failed", {
-            preference,
-            retryDelayMs: retryInMs,
-            workerFailurePolicy,
-            errorMessage:
-              error instanceof Error ? error.message : String(error),
-          });
-          console.warn(
-            "[automove] worker path failed; pausing before restarting the worker",
-            error,
-          );
-          return {
-            kind: "worker-retry",
-            retryInMs,
-          };
-        }
-        offMainThreadAutomoveDisabledUntilMs =
-          Date.now() + offMainThreadAutomoveRetryDelayMs;
+      return result;
+    } catch (error) {
+      if (!isCurrent()) return { kind: "stale" };
+      if (workerFailurePolicy === "pause-and-retry") {
+        const retryInMs = getWatchAutomoveWorkerRetryDelayMs(
+          session.consecutiveWatchAutomoveWorkerFailures,
+        );
+        session.consecutiveWatchAutomoveWorkerFailures += 1;
         debugAutomove("worker automove failed", {
           preference,
-          retryDelayMs: offMainThreadAutomoveRetryDelayMs,
-          disabledUntilMs: offMainThreadAutomoveDisabledUntilMs,
+          retryDelayMs: retryInMs,
           workerFailurePolicy,
           errorMessage: error instanceof Error ? error.message : String(error),
         });
         console.warn(
-          "[automove] worker path failed, falling back to main-thread automove temporarily",
+          "[automove] worker path failed; pausing before restarting the worker",
           error,
         );
+        return {
+          kind: "worker-retry",
+          retryInMs,
+        };
       }
-    } else {
-      debugAutomove("worker automove temporarily disabled; using fallback", {
+      offMainThreadAutomoveDisabledUntilMs =
+        Date.now() + offMainThreadAutomoveRetryDelayMs;
+      debugAutomove("worker automove failed", {
         preference,
-        retryInMs: Math.max(0, offMainThreadAutomoveDisabledUntilMs - now),
+        retryDelayMs: offMainThreadAutomoveRetryDelayMs,
+        disabledUntilMs: offMainThreadAutomoveDisabledUntilMs,
+        workerFailurePolicy,
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
+      console.warn(
+        "[automove] worker path failed, falling back to main-thread automove temporarily",
+        error,
+      );
     }
-    const fallbackStartedAtMs = Date.now();
-    debugAutomove("requesting main-thread automove", {
+  } else {
+    debugAutomove("worker automove temporarily disabled; using fallback", {
       preference,
+      retryInMs: Math.max(0, offMainThreadAutomoveDisabledUntilMs - now),
     });
-    const fallbackResult = await resolveAutomoveFromMainThread(
-      gameModel,
-      preference,
-    );
-    debugAutomove("main-thread automove resolved", {
-      preference,
-      resultKind: fallbackResult.kind,
-      durationMs: Date.now() - fallbackStartedAtMs,
-    });
-    return fallbackResult;
-  } finally {
-    automoveInFlightGames.delete(gameModel);
   }
+  const fallbackStartedAtMs = Date.now();
+  debugAutomove("requesting main-thread automove", {
+    preference,
+  });
+  const fallbackResult = suggestAutomove(gameModel, preference);
+  debugAutomove("main-thread automove resolved", {
+    preference,
+    resultKind: fallbackResult.kind,
+    durationMs: Date.now() - fallbackStartedAtMs,
+  });
+  return localMoves.prepareAutomove(fallbackResult);
 };
 
 function automove(onAutomoveButtonClick: boolean = false) {
@@ -1733,56 +1720,74 @@ function automove(onAutomoveButtonClick: boolean = false) {
     return;
   }
   const sessionGuard = getSessionGuard();
-  const shouldUseSelectedBotMode =
+  const isBotTurn =
     isBotsRoute() || (isGameWithBot && game.activeColor === botPlayerColor);
   const preference: AutomovePreference = onAutomoveButtonClick
     ? "fast"
-    : shouldUseSelectedBotMode
+    : isBotTurn
       ? botAutomoveMode
       : "normal";
-  const expectedMatchId = getExpectedOnlineMatchIdOrReconnect();
-  if (isOnlineGame && !expectedMatchId) {
-    if (onAutomoveButtonClick) setAutomoveActionEnabled(true);
+  const target = getMoveTargetOrReconnect();
+  if (!target) {
+    if (onAutomoveButtonClick && sessionGuard()) setAutomoveActionEnabled(true);
     return;
   }
-  const shouldEnforceBotMovePacing =
-    isBotsRoute() || (isGameWithBot && game.activeColor === botPlayerColor);
   const gameBeforeAutomove = game;
   const fenBeforeAutomove = gameBeforeAutomove.toFen();
   const workerFailurePolicy = getAutomoveWorkerFailurePolicy(isBotsRoute());
-  const takebacksBeforeAutomove = gameBeforeAutomove.takebackFens;
-  const inputColorBeforeAutomove = gameBeforeAutomove.activeColor;
+  const renderId = session.boardRenderSessionId;
+  const selection = session.currentInputs;
+  const stillCurrent = () =>
+    game === gameBeforeAutomove &&
+    game.toFen() === fenBeforeAutomove &&
+    (!onAutomoveButtonClick ||
+      (renderId === session.boardRenderSessionId &&
+        selection === session.currentInputs));
   const syncAutomoveActionState = () => {
     if (isBotsRoute()) {
       return;
     }
-    if (!isGameWithBot || isPlayerSideTurn()) {
-      setAutomoveActionEnabled(true);
-    } else {
-      setAutomoveActionEnabled(false);
-    }
+    setAutomoveActionEnabled(!isGameWithBot || isPlayerSideTurn());
   };
-  resolveAutomoveOutput(
+  const pending = pendingAutomoves.get(gameBeforeAutomove);
+  if (pending) {
+    if (pending.playerRequested && !onAutomoveButtonClick && isBotTurn) {
+      pending.handoffToBot = () => {
+        if (
+          sessionGuard() &&
+          stillCurrent() &&
+          !session.isGameOver &&
+          isGameWithBot &&
+          game.activeColor === botPlayerColor
+        ) {
+          automove();
+        }
+      };
+    }
+    return;
+  }
+  const request: PendingAutomove = { playerRequested: onAutomoveButtonClick };
+  pendingAutomoves.set(gameBeforeAutomove, request);
+  void resolveAutomoveOutput(
     gameBeforeAutomove,
     fenBeforeAutomove,
     preference,
     workerFailurePolicy,
+    () =>
+      sessionGuard() &&
+      !request.handoffToBot &&
+      !session.isGameOver &&
+      stillCurrent(),
   )
     .then((output: ResolvedAutomoveOutput) => {
-      let showedEndTurnConfirmation = false;
-      if (!sessionGuard()) {
+      if (!sessionGuard() || request.handoffToBot) {
         return;
       }
       if (output.kind === "worker-retry") {
         syncAutomoveActionState();
         setManagedGameTimeout(
           () => {
-            if (
-              session.isGameOver ||
-              !isBotsRoute() ||
-              game !== gameBeforeAutomove ||
-              game.toFen() !== fenBeforeAutomove
-            ) {
+            if (session.isGameOver || !isBotsRoute() || !stillCurrent()) {
               return;
             }
             automove();
@@ -1792,79 +1797,42 @@ function automove(onAutomoveButtonClick: boolean = false) {
         );
         return;
       }
-      if (output.kind === "events") {
-        const applyOutputWhenReady = () => {
-          if (!sessionGuard()) {
-            return;
-          }
-          if (session.isReconnect && !session.didConnect) {
-            syncAutomoveActionState();
-            return;
-          }
-          if (!session.isGameOver && game.toFen() === fenBeforeAutomove) {
-            if (handleStaleOnlineLocalOutput(expectedMatchId)) {
-              syncAutomoveActionState();
-              return;
-            }
-            if (shouldEnforceBotMovePacing) {
-              session.lastBotMoveTimestamp = Date.now();
-            }
-            const appliedOutput = game.playFen(output.inputFen);
-            const takebacksBeforeMove = onAutomoveButtonClick
-              ? takebacksBeforeAutomove
-              : [];
-            const fenBeforeMove = onAutomoveButtonClick
-              ? fenBeforeAutomove
-              : "";
-            const forceTurnConfirmation =
-              onAutomoveButtonClick &&
-              appliedOutput.kind === "complete" &&
-              shouldConfirmAutomoveManaEndTurn(appliedOutput.events);
-            showedEndTurnConfirmation = applyOutput(
-              takebacksBeforeMove,
-              fenBeforeMove,
-              appliedOutput,
-              false,
-              true,
-              AssistedInputKind.None,
-              undefined,
-              inputColorBeforeAutomove,
-              expectedMatchId,
-              forceTurnConfirmation,
-            );
-          }
-          syncAutomoveActionState();
-        };
-        const delayBeforeApplyMs = shouldEnforceBotMovePacing
-          ? Math.max(
-              0,
-              session.lastBotMoveTimestamp +
-                minimumIntervalBetweenBotMovesMs -
-                Date.now(),
-            )
-          : 0;
-        if (delayBeforeApplyMs > 0) {
-          setManagedGameTimeout(
-            applyOutputWhenReady,
-            delayBeforeApplyMs,
-            sessionGuard,
-          );
-        } else {
-          applyOutputWhenReady();
-        }
-      } else {
+      if (output.kind === "other" || output.kind === "stale") {
+        if (output.kind === "other" && stillCurrent())
+          Board.hideItemSelectionOrConfirmationOverlay();
         syncAutomoveActionState();
-      }
-
-      if (!showedEndTurnConfirmation) {
-        Board.hideItemSelectionOrConfirmationOverlay();
-      }
-    })
-    .catch((e: unknown) => {
-      if (String(e).includes(automoveAlreadyInProgressErrorMessage)) {
         return;
       }
-      throw e;
+
+      const playSuggestion = () => {
+        if (!sessionGuard()) return;
+        if (stillCurrent()) {
+          const result = output.play(
+            onAutomoveButtonClick ? "automove" : "bot",
+            target.matchId,
+          );
+          if (result.kind === "committed" && isBotTurn) {
+            session.lastBotMoveTimestamp = Date.now();
+          }
+          if (result.kind !== "pending" && result.kind !== "stale") {
+            Board.hideItemSelectionOrConfirmationOverlay();
+            if (result.kind === "invalid")
+              showInputPreview(result, AssistedInputKind.None);
+          }
+        }
+        syncAutomoveActionState();
+      };
+      const delay = isBotTurn
+        ? session.lastBotMoveTimestamp +
+          minimumIntervalBetweenBotMovesMs -
+          Date.now()
+        : 0;
+      if (delay > 0) setManagedGameTimeout(playSuggestion, delay, sessionGuard);
+      else playSuggestion();
+    })
+    .finally(() => {
+      pendingAutomoves.delete(gameBeforeAutomove);
+      request.handoffToBot?.();
     });
 }
 
@@ -1956,22 +1924,17 @@ export function didClickUndoButton() {
     return;
   }
   if (canHandleUndo()) {
-    const expectedMatchId = getExpectedOnlineMatchIdOrReconnect();
-    if (isOnlineGame && !expectedMatchId) {
+    const target = getMoveTargetOrReconnect();
+    if (!target) {
       return;
     }
-    const output = game.takeback();
-    applyOutput(
-      [],
-      "",
-      output,
-      false,
-      false,
-      AssistedInputKind.None,
-      undefined,
-      undefined,
-      expectedMatchId,
+    const result = localMoves.play(
+      [{ kind: "takeback" }],
+      "manual",
+      target.matchId,
     );
+    if (result.kind === "invalid")
+      showInputPreview(result, AssistedInputKind.None);
   }
 }
 
@@ -1996,30 +1959,12 @@ function isPlayerSideTurn(): boolean {
 }
 
 export function didSelectInputModifier(inputModifier: InputModifier) {
-  if (
-    !canHandleLiveBoardInput() ||
-    (isOnlineGame && !session.didConnect) ||
-    isWatchOnly ||
-    session.isGameOver ||
-    session.isWaitingForInviteToGetAccepted
-  ) {
-    return;
-  }
   processInput(AssistedInputKind.None, inputModifier);
 }
 
 export function didClickSquare(location: Location) {
   if (puzzleMode) {
     Board.fastForwardInstructionsIfNeeded();
-  }
-  if (
-    !canHandleLiveBoardInput() ||
-    (isOnlineGame && !session.didConnect) ||
-    isWatchOnly ||
-    session.isGameOver ||
-    session.isWaitingForInviteToGetAccepted
-  ) {
-    return;
   }
   processInput(AssistedInputKind.None, InputModifier.None, location);
 }
@@ -2028,729 +1973,278 @@ export function didClickOutsideBoard() {
   if (puzzleMode && Board.fastForwardInstructionsIfNeeded()) {
     return;
   }
-  if (
-    !canHandleLiveBoardInput() ||
-    (isOnlineGame && !session.didConnect) ||
-    isWatchOnly ||
-    session.isGameOver ||
-    session.isWaitingForInviteToGetAccepted
-  ) {
-    return;
-  }
   processInput(AssistedInputKind.None, InputModifier.None, undefined, true);
 }
 
-function turnShouldBeConfirmedForOutputEvents(
-  events: readonly MonsRules.GameEvent[],
-  fenBeforeMove: string,
-): boolean {
-  const wasFirstTurn = game.turnNumber === 2;
-  const hasNextTurn = events.some((event) => event.kind === "next-turn");
-  const hasGameOver = events.some((event) => event.kind === "game-over");
-  const hasManaMove = events.some((event) => event.kind === "mana-move");
-
-  if (wasFirstTurn || hasGameOver || !hasNextTurn || !hasManaMove) {
-    return false;
-  }
-
-  const gameBeforeMove = MonsRules.Game.fromFen(fenBeforeMove);
-  if (!gameBeforeMove) {
-    return false;
-  }
-
-  const moveCounts = gameBeforeMove.availableMoveCounts();
-  const hasMoves = moveCounts.monMoves > 0;
-  let actuallyHasPossibleAction = false;
-  if (!hasMoves && moveCounts.actions > 0) {
-    const output = gameBeforeMove.preview([]);
-    if (output.kind === "awaiting-start") {
-      for (const position of output.positions) {
-        const nextOutput = gameBeforeMove.preview([
-          { kind: "position", position },
-        ]);
-        if (nextOutput.kind === "awaiting-input") {
-          if (
-            nextOutput.options.some(
-              (option) =>
-                option.action === "mystic-action" ||
-                option.action === "demon-action" ||
-                option.action === "spirit-target-capture",
-            )
-          ) {
-            actuallyHasPossibleAction = true;
-            break;
-          }
+const localMoves = createLocalMoves(
+  withGameState({
+    ...common,
+    getSessionGuard,
+    canHandleLiveBoardInput,
+    handleStaleOnlineLocalOutput,
+    onCommitted: handleCommittedMove,
+    clearSelection() {
+      session.currentInputs = [];
+      Board.removeHighlights();
+    },
+    showConfirmation({
+      from,
+      to,
+      color,
+      showSource,
+      confirm,
+      cancel,
+    }: TurnConfirmation) {
+      if (showSource) {
+        const source = game.preview([{ kind: "position", position: from }]);
+        if (source.kind === "awaiting-input") {
+          session.currentInputs = [location(from)];
+          showInputPreview(source, AssistedInputKind.None);
         }
       }
+      playSounds([Sound.ConfirmEarlyEndTurn]);
+      Board.showEndTurnConfirmationOverlay(
+        color === MonsRules.Color.Black,
+        location(to),
+        confirm,
+        cancel,
+      );
+    },
+  }),
+);
+
+function showInputPreview(
+  output: InputPreview,
+  assistedInputKind: AssistedInputKind,
+  inputLocation?: Location,
+) {
+  Board.removeHighlights();
+  if (output.kind === "invalid") {
+    const selected = session.currentInputs;
+    session.currentInputs = [];
+    if (assistedInputKind !== AssistedInputKind.None) return;
+    if (
+      selected.length > 1 &&
+      inputLocation &&
+      !selected[0]!.equals(inputLocation)
+    ) {
+      processInput(
+        AssistedInputKind.ReselectLastInvalidInput,
+        InputModifier.None,
+        inputLocation,
+      );
+    } else if (selected.length === 1) {
+      processInput(
+        AssistedInputKind.FindStartLocationsAfterInvalidInput,
+        InputModifier.None,
+      );
     }
-  }
-
-  return hasMoves || actuallyHasPossibleAction;
-}
-
-function getTurnConfirmationFinishLocation(
-  events: readonly MonsRules.GameEvent[],
-): Location | undefined {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (event.kind === "mana-move") {
-      return location(event.to);
-    }
-  }
-  return undefined;
-}
-
-function getTurnConfirmationStartLocation(
-  events: readonly MonsRules.GameEvent[],
-): Location | undefined {
-  for (const event of events) {
-    if (event.kind === "mana-move") {
-      return location(event.from);
-    }
-  }
-  return undefined;
-}
-
-function applyTurnConfirmationSourceHighlight(
-  fenBeforeMove: string,
-  events: readonly MonsRules.GameEvent[],
-  isBotInput: boolean,
-  inputColorBeforeMove?: MonsRules.Color,
-  expectedMatchId: string | null = null,
-): void {
-  const startLocation = getTurnConfirmationStartLocation(events);
-  if (!startLocation) {
     return;
   }
-
-  const gameBeforeMove = MonsRules.Game.fromFen(fenBeforeMove);
-  if (!gameBeforeMove) {
+  if (
+    output.kind === "awaiting-input" &&
+    output.options[0]?.action === "select-consumable"
+  ) {
+    playSounds([Sound.ChoosePickup]);
+    Board.showItemSelection();
     return;
   }
-
-  const previewBaseGame = game;
-  try {
-    const previewOutput = gameBeforeMove.preview([
-      { kind: "position", position: position(startLocation) },
-    ]);
-    if (previewOutput.kind !== "awaiting-input") {
-      return;
-    }
-
-    game = gameBeforeMove;
-    session.currentInputs = [startLocation];
-    applyOutput(
-      [],
-      "",
-      previewOutput,
-      false,
-      isBotInput,
-      AssistedInputKind.None,
-      startLocation,
-      inputColorBeforeMove,
-      expectedMatchId,
-      false,
-    );
-  } finally {
-    game = previewBaseGame;
-  }
-}
-
-function shouldConfirmAutomoveManaEndTurn(
-  events: readonly MonsRules.GameEvent[],
-): boolean {
-  const hasManaMove = events.some((event) => event.kind === "mana-move");
-  if (!hasManaMove) {
-    return false;
-  }
-
-  return events.some(
-    (event) => event.kind === "next-turn" || event.kind === "game-over",
+  Board.applyHighlights(
+    inputHighlights(
+      game,
+      output,
+      session.currentInputs,
+      Board.hasBasePlaceholder,
+    ),
   );
 }
 
-function applyOutput(
-  takebackFensBeforeMove: readonly string[],
-  fenBeforeMove: string,
-  output: MonsRules.InputResolution,
-  isRemoteInput: boolean,
-  isBotInput: boolean,
-  assistedInputKind: AssistedInputKind,
-  inputLocation?: Location,
-  inputColorBeforeMove?: MonsRules.Color,
-  expectedMatchId: string | null = null,
-  forceTurnConfirmation: boolean = false,
-): boolean {
-  switch (output.kind) {
-    case "invalid": {
-      const shouldTryToReselect =
-        assistedInputKind === AssistedInputKind.None &&
-        session.currentInputs.length > 1 &&
-        inputLocation &&
-        !session.currentInputs[0]!.equals(inputLocation);
-      const shouldHelpFindOptions =
-        assistedInputKind === AssistedInputKind.None &&
-        session.currentInputs.length === 1;
-      session.currentInputs = [];
-      Board.removeHighlights();
-      if (shouldTryToReselect) {
-        processInput(
-          AssistedInputKind.ReselectLastInvalidInput,
-          InputModifier.None,
-          inputLocation,
-        );
-      } else if (shouldHelpFindOptions) {
-        processInput(
-          AssistedInputKind.FindStartLocationsAfterInvalidInput,
-          InputModifier.None,
-        );
+function showScoreReaction(move: CommittedMove) {
+  Board.updateScore(
+    game.scores[MonsRules.Color.White],
+    game.scores[MonsRules.Color.Black],
+    game.winner,
+    session.resignedColor,
+    session.winnerByTimerColor,
+  );
+  if (
+    !isGameWithBot ||
+    move.source === "remote" ||
+    session.botScoreReactionPlayedTurns.has(game.turnNumber)
+  )
+    return;
+  const variations =
+    move.color === botPlayerColor
+      ? botReactionVariationsWhenBotScores
+      : botReactionVariationsWhenPlayerScores;
+  session.botScoreReactionPlayedTurns.add(game.turnNumber);
+  if (Math.random() < botScoreReactionChance) {
+    playSounds([Sound.EmoteReceived]);
+    showVideoReaction(
+      Board.isMetadataSideDisplayedAtOpponentSlot(true),
+      getRandomReactionVariation(variations),
+    );
+  }
+}
+
+function startNextTurn() {
+  if (isOnlineGame && !isWatchOnly) {
+    if (isPlayerSideTurn()) {
+      matchTimers.clearCooldown();
+      if (session.boardViewMode === "activeLive") hideTimerButtons();
+      setUndoVisible(true);
+      setAutomoveActionVisible(true);
+      showMoveHistoryButton(true);
+    } else {
+      const matchId = matchTimers.getMatchId();
+      if (matchId) matchTimers.startCooldown(matchId);
+      if (session.boardViewMode === "activeLive") {
+        showTimerButtonProgressing(0, MATCH_TIMER_DURATION_SECONDS, true);
       }
-      break;
     }
-    case "awaiting-start": {
-      const startFromHighlights: Highlight[] = output.positions.map(
-        (position) =>
-          new Highlight(
-            location(position),
-            HighlightKind.StartFromSuggestion,
-            colors.startFromSuggestion,
-          ),
-      );
-      Board.removeHighlights();
-      Board.applyHighlights(startFromHighlights);
-      break;
-    }
-    case "awaiting-input": {
-      const nextInputs = output.options;
+  }
+  Board.hideTimerCountdownDigits();
+}
 
-      if (nextInputs[0]?.action === "select-consumable") {
-        Board.removeHighlights();
-        playSounds([Sound.ChoosePickup]);
-        Board.showItemSelection();
-        return false;
-      }
+function finishGame(isVictory: boolean) {
+  if (!isWatchOnly) updateRatings(isVictory);
+  matchTimers.clearCooldown();
+  session.isGameOver = true;
+  publishGameControlsContext();
+  session.wagerOutcomeAnimationAllowed = !isWatchOnly;
+  disableAndHideUndoResignAndTimerControls();
+  Board.hideTimerCountdownDigits();
+  showRematchInterface();
+  syncWagerOutcome();
+  if (puzzleMode) {
+    Board.flashPuzzleSuccess();
+    setPlaySamePuzzleAgainButtonVisible(true);
+    if (session.selectedProblem)
+      markProblemCompleted(session.selectedProblem.id);
+  }
+  if (session.didStartLocalGame) setAutomoveActionVisible(false);
+}
 
-      const nextInputHighlights = nextInputs.flatMap((input) => {
-        if (input.input.kind !== "position") return [];
-        const inputLocation = location(input.input.position);
-        let color: string;
-        let highlightKind: HighlightKind;
-        switch (input.action) {
-          case "mon-move":
-            highlightKind =
-              hasItemAt(inputLocation) ||
-              Board.hasBasePlaceholder(inputLocation)
-                ? HighlightKind.TargetSuggestion
-                : HighlightKind.EmptySquare;
-            color = colors.destination;
-            break;
-          case "mana-move":
-            highlightKind = hasItemAt(inputLocation)
-              ? HighlightKind.TargetSuggestion
-              : HighlightKind.EmptySquare;
-            color = colors.destination;
-            break;
-          case "mystic-action":
-            highlightKind = HighlightKind.TargetSuggestion;
-            color = colors.attackTarget;
-            break;
-          case "demon-action":
-            highlightKind = HighlightKind.TargetSuggestion;
-            color = colors.attackTarget;
-            break;
-          case "demon-additional-step":
-            highlightKind = Board.hasBasePlaceholder(inputLocation)
-              ? HighlightKind.TargetSuggestion
-              : HighlightKind.EmptySquare;
-            color = colors.attackTarget;
-            break;
-          case "spirit-target-capture":
-            highlightKind = HighlightKind.TargetSuggestion;
-            color = colors.spiritTarget;
-            break;
-          case "spirit-target-move":
-            highlightKind =
-              hasItemAt(inputLocation) ||
-              Board.hasBasePlaceholder(inputLocation)
-                ? HighlightKind.TargetSuggestion
-                : HighlightKind.EmptySquare;
-            color = colors.spiritTarget;
-            break;
-          case "bomb-attack":
-            highlightKind = HighlightKind.TargetSuggestion;
-            color = colors.attackTarget;
-            break;
-          default:
-            return [];
-        }
-        return new Highlight(inputLocation, highlightKind, color);
-      });
-
-      const selectedItemsHighlights = session.currentInputs.map(
-        (input, index) => {
-          let color: string;
-          if (index > 0) {
-            switch (nextInputs[nextInputs.length - 1]?.action) {
-              case "demon-additional-step":
-                color = colors.attackTarget;
-                break;
-              case "spirit-target-move":
-                color = colors.spiritTarget;
-                break;
-              default:
-                color = colors.selectedItem;
-                break;
-            }
-          } else {
-            color = colors.selectedItem;
-          }
-          return new Highlight(input, HighlightKind.Selected, color);
+function scheduleBotAfterMove() {
+  if (!session.isGameOver) {
+    if (isGameWithBot && game.activeColor === botPlayerColor) {
+      setManagedGameTimeout(
+        () => {
+          if (
+            !session.isGameOver &&
+            isGameWithBot &&
+            game.activeColor === botPlayerColor
+          )
+            automove();
         },
+        botTurnComputationDelayMs,
+        getSessionGuard(),
       );
-
-      Board.removeHighlights();
-      Board.applyHighlights([
-        ...selectedItemsHighlights,
-        ...nextInputHighlights,
-      ]);
-      break;
+    } else if (isBotsRoute()) {
+      scheduleWatchAutomove();
     }
-    case "complete": {
-      if (!isRemoteInput && handleStaleOnlineLocalOutput(expectedMatchId)) {
-        return false;
-      }
-      const moveFen = output.inputFen;
-      const gameFen = game.toFen();
+  } else if (isBotsRoute()) {
+    setManagedGameTimeout(rematchInLoopMode, 1150, getSessionGuard());
+  }
+  if (isGameWithBot && !isPlayerSideTurn()) setAutomoveActionEnabled(false);
+}
 
-      const events = output.events;
+function handleCommittedMove(move: CommittedMove) {
+  lifecycle.prepareCompletedMove(isOnlineGame);
+  const effects = planMoveEffects(move, {
+    flashback: session.flashbackMode,
+    playerColor: isOnlineGame ? playerSideColor : null,
+    puzzleInProgress: puzzleMode && game.winner === undefined,
+  });
+  for (const animation of effects.animations) {
+    const at = location(animation.at);
+    switch (animation.kind) {
+      case "splash":
+        Board.indicateWaterSplash(at);
+        showScoreReaction(move);
+        break;
+      case "electric":
+        Board.indicateElectricHit(at);
+        break;
+      case "fire":
+        Board.indicateFlameGround(at);
+        break;
+      case "spirit":
+        Board.indicateSpiritAction(at);
+        break;
+      case "potion":
+        Board.indicatePotionUsage(at);
+        break;
+      case "explosion":
+        Board.indicateBombExplosion(at);
+        break;
+    }
+  }
+  if (effects.outcome === "puzzle-failure") {
+    resetToTheStartOfThePuzzle();
+    Board.flashPuzzleFailure();
+    return;
+  }
+  if (effects.outcome === "takeback") {
+    setNewBoard(false);
+    playSounds([Sound.Undo]);
+    Board.removeHighlights();
+    Board.hideItemSelectionOrConfirmationOverlay();
+    updateUndoButtonBasedOnGameState();
+    syncInviteBotIntoLocalGameButton();
+    if (move.source !== "remote" || session.flashbackMode)
+      triggerMoveHistoryPopupReload();
+    return;
+  }
 
-      if (
-        !isRemoteInput &&
-        fenBeforeMove !== "" &&
-        (forceTurnConfirmation ||
-          turnShouldBeConfirmedForOutputEvents(events, fenBeforeMove))
-      ) {
-        if (forceTurnConfirmation) {
-          applyTurnConfirmationSourceHighlight(
-            fenBeforeMove,
-            events,
-            isBotInput,
-            inputColorBeforeMove,
-            expectedMatchId,
-          );
-        }
-        const finishLocation =
-          getTurnConfirmationFinishLocation(events) ??
-          session.currentInputs[session.currentInputs.length - 1];
-        if (finishLocation) {
-          const targetGameToConfirm = game;
-          game = game.previousTurn(takebackFensBeforeMove)!;
-
-          playSounds([Sound.ConfirmEarlyEndTurn]);
-
-          Board.showEndTurnConfirmationOverlay(
-            game.activeColor === MonsRules.Color.Black,
-            finishLocation,
-            () => {
-              if (!canHandleLiveBoardInput()) {
-                return;
-              }
-              if (handleStaleOnlineLocalOutput(expectedMatchId)) {
-                return;
-              }
-              game = targetGameToConfirm;
-              applyOutput(
-                [],
-                "",
-                output,
-                isRemoteInput,
-                isBotInput,
-                assistedInputKind,
-                inputLocation,
-                inputColorBeforeMove,
-                expectedMatchId,
-                false,
-              );
-            },
-            () => {
-              session.currentInputs = [];
-              Board.removeHighlights();
-            },
-          );
-          return true;
-        }
-      }
-
-      if (isOnlineGame && !isRemoteInput) {
-        if (!expectedMatchId) {
-          console.warn(
-            "online-move-send-skipped: no expected match id at Events output",
-          );
-          void getExpectedOnlineMatchIdOrReconnect();
-        } else {
-          remoteMoveSync.recordProcessedMove(playerSideColor);
-          connection.sendMove(moveFen, gameFen, expectedMatchId);
-        }
-      }
-
-      lifecycle.prepareCompletedMove(isOnlineGame);
-
-      let locationsToUpdate: Location[] = [];
-      let mightKeepHighlightOnLocation: Location | undefined;
-      let mustReleaseHighlight = isRemoteInput || isBotInput;
-      let sounds: Sound[] = [];
-      let traces: Trace[] = [];
-      let popOpponentsEmoji = false;
-
-      for (const event of events) {
-        const from = "from" in event ? location(event.from) : undefined;
-        const to = "to" in event ? location(event.to) : undefined;
-        const at = "at" in event ? location(event.at) : undefined;
-        switch (event.kind) {
-          case "mon-move":
-            if (!from || !to) break;
-            sounds.push(Sound.Move);
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            mightKeepHighlightOnLocation = to;
-            traces.push(new Trace(from, to));
-            break;
-          case "mana-move":
-            if (!from || !to) break;
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            traces.push(new Trace(from, to));
-            break;
-          case "mana-scored":
-            if (!at) break;
-            if (event.mana.kind === "supermana") {
-              sounds.push(Sound.ScoreSupermana);
-            } else {
-              sounds.push(Sound.ScoreMana);
-            }
-            locationsToUpdate.push(at);
-            if (!session.flashbackMode) {
-              Board.indicateWaterSplash(at);
-              Board.updateScore(
-                game.scores[MonsRules.Color.White],
-                game.scores[MonsRules.Color.Black],
-                game.winner,
-                session.resignedColor,
-                session.winnerByTimerColor,
-              );
-              if (isGameWithBot && inputColorBeforeMove !== undefined) {
-                const currentTurnNumber = game.turnNumber;
-                if (
-                  !session.botScoreReactionPlayedTurns.has(currentTurnNumber)
-                ) {
-                  const isBotScoring = inputColorBeforeMove === botPlayerColor;
-                  const reactionVariations = isBotScoring
-                    ? botReactionVariationsWhenBotScores
-                    : botReactionVariationsWhenPlayerScores;
-                  session.botScoreReactionPlayedTurns.add(currentTurnNumber);
-                  if (Math.random() < botScoreReactionChance) {
-                    playSounds([Sound.EmoteReceived]);
-                    showVideoReaction(
-                      Board.isMetadataSideDisplayedAtOpponentSlot(true),
-                      getRandomReactionVariation(reactionVariations),
-                    );
-                  }
-                }
-              }
-            }
-            mustReleaseHighlight = true;
-            break;
-          case "mystic-action":
-            if (!from || !to) break;
-            sounds.push(Sound.MysticAbility);
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            if (!session.flashbackMode) {
-              Board.indicateElectricHit(to);
-            }
-            traces.push(new Trace(from, to));
-            break;
-          case "demon-action":
-            if (!from || !to) break;
-            sounds.push(Sound.DemonAbility);
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            if (!session.flashbackMode) {
-              Board.indicateFlameGround(to);
-            }
-            traces.push(new Trace(from, to));
-            break;
-          case "demon-additional-step":
-            if (!from || !to) break;
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            traces.push(new Trace(from, to));
-            break;
-          case "spirit-target-move":
-            if (!from || !to) break;
-            sounds.push(Sound.SpiritAbility);
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            if (!session.flashbackMode) {
-              Board.indicateSpiritAction(to);
-            }
-            traces.push(new Trace(from, to));
-            break;
-          case "pickup-bomb":
-            if (!at) break;
-            sounds.push(Sound.PickupBomb);
-            locationsToUpdate.push(at);
-            mustReleaseHighlight = true;
-            break;
-          case "use-potion":
-            if (from && !session.flashbackMode) {
-              Board.indicatePotionUsage(from);
-            }
-            break;
-          case "pickup-potion":
-            if (!at) break;
-            sounds.push(Sound.PickupPotion);
-            locationsToUpdate.push(at);
-            mustReleaseHighlight = true;
-            break;
-          case "pickup-mana":
-            if (!at) break;
-            sounds.push(Sound.ManaPickUp);
-            locationsToUpdate.push(at);
-            break;
-          case "mon-fainted":
-            if (!from || !to) break;
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            break;
-          case "mana-dropped":
-            if (!at) break;
-            locationsToUpdate.push(at);
-            break;
-          case "supermana-back-to-base":
-            if (!from || !to) break;
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            break;
-          case "bomb-attack":
-            if (!from || !to) break;
-            sounds.push(Sound.Bomb);
-            locationsToUpdate.push(from);
-            locationsToUpdate.push(to);
-            if (!session.flashbackMode) {
-              Board.indicateBombExplosion(to);
-            }
-            traces.push(new Trace(from, to));
-            break;
-          case "mon-awake":
-            if (at) {
-              locationsToUpdate.push(at);
-            }
-            break;
-          case "bomb-explosion":
-            sounds.push(Sound.Bomb);
-            if (at && !session.flashbackMode) {
-              Board.indicateBombExplosion(at);
-              locationsToUpdate.push(at);
-            }
-            break;
-          case "next-turn":
-            if (puzzleMode && game.winner === undefined) {
-              resetToTheStartOfThePuzzle();
-              Board.flashPuzzleFailure();
-              return false;
-            }
-
-            sounds.push(Sound.EndTurn);
-            if ((!isWatchOnly && isOnlineGame) || isGameWithBot) {
-              const playerTurn = isPlayerSideTurn();
-              if (playerTurn) {
-                popOpponentsEmoji = true;
-              }
-              if (isOnlineGame) {
-                if (playerTurn) {
-                  matchTimers.clearCooldown();
-                  if (session.boardViewMode === "activeLive") {
-                    hideTimerButtons();
-                  }
-                  setUndoVisible(true);
-                  setAutomoveActionVisible(true);
-                  showMoveHistoryButton(true);
-                } else {
-                  const cooldownMatchId = matchTimers.getMatchId();
-                  if (cooldownMatchId) {
-                    matchTimers.startCooldown(cooldownMatchId);
-                  }
-                  if (session.boardViewMode === "activeLive") {
-                    showTimerButtonProgressing(
-                      0,
-                      MATCH_TIMER_DURATION_SECONDS,
-                      true,
-                    );
-                  }
-                }
-              }
-            }
-            Board.hideTimerCountdownDigits();
-            break;
-          case "takeback":
-            setNewBoard(false);
-            playSounds([Sound.Undo]);
-            Board.removeHighlights();
-            Board.hideItemSelectionOrConfirmationOverlay();
-            updateUndoButtonBasedOnGameState();
-            syncInviteBotIntoLocalGameButton();
-            if (!isRemoteInput || session.flashbackMode)
-              triggerMoveHistoryPopupReload();
-            return false;
-          case "game-over": {
-            const isVictory = !isOnlineGame || event.winner === playerSideColor;
-
-            if (isVictory) {
-              sounds.push(Sound.Victory);
-            } else {
-              sounds.push(Sound.Defeat);
-            }
-
-            if (!isWatchOnly) {
-              updateRatings(isVictory);
-            }
-
-            matchTimers.clearCooldown();
-            session.isGameOver = true;
-            publishGameControlsContext();
-            session.wagerOutcomeAnimationAllowed = !isWatchOnly;
-            disableAndHideUndoResignAndTimerControls();
-            Board.hideTimerCountdownDigits();
-            showRematchInterface();
-            syncWagerOutcome();
-
-            if (puzzleMode) {
-              Board.flashPuzzleSuccess();
-              setPlaySamePuzzleAgainButtonVisible(true);
-
-              if (session.selectedProblem) {
-                markProblemCompleted(session.selectedProblem.id);
-              }
-            }
-
-            if (session.didStartLocalGame) {
-              setAutomoveActionVisible(false);
-            }
-
-            break;
-          }
-        }
-      }
-
-      if (
-        !isRemoteInput &&
-        !isOnlineGame &&
-        !isGameWithBot &&
-        isCreateInviteRoute() &&
-        inputColorBeforeMove === MonsRules.Color.White &&
-        game.turnNumber <= 2
-      ) {
-        session.didMakeFirstLocalPlayerMoveOnLocalBoard = true;
-      }
-
-      if (
-        !isRemoteInput &&
-        !isOnlineGame &&
-        !isGameWithBot &&
-        isCreateInviteRoute() &&
-        inputColorBeforeMove === MonsRules.Color.Black &&
-        game.turnNumber > 2
-      ) {
-        session.isInviteBotIntoLocalGameUnavailable = true;
-      }
-
-      Board.removeHighlights();
-
-      if (session.flashbackMode && getMoveHistorySelection() === "latest") {
-        session.flashbackMode = false;
-      }
-
-      const didUpdate = new Set<string>();
-      for (const location of locationsToUpdate) {
-        const key = location.toString();
-        if (!didUpdate.has(key)) {
-          didUpdate.add(key);
-          updateLocation(location);
-        }
-      }
-
-      if (!session.flashbackMode) {
-        updateBoardMoveStatuses();
-      }
-
-      if (!session.flashbackMode && (isRemoteInput || isBotInput)) {
-        for (const trace of traces) {
-          Board.drawTrace(trace);
-        }
-      }
-
-      playSounds(sounds);
-
-      if (!session.flashbackMode && popOpponentsEmoji) {
-        Board.popOpponentsEmoji();
-      }
-
-      if (mightKeepHighlightOnLocation !== undefined && !mustReleaseHighlight) {
-        processInput(
-          AssistedInputKind.KeepSelectionAfterMove,
-          InputModifier.None,
-          mightKeepHighlightOnLocation,
-        );
-      }
-
-      if (!session.isGameOver) {
-        if (isGameWithBot && game.activeColor === botPlayerColor) {
-          const botTurnGuard = getSessionGuard();
-          setManagedGameTimeout(
-            () => {
-              if (
-                session.isGameOver ||
-                !isGameWithBot ||
-                game.activeColor !== botPlayerColor
-              ) {
-                return;
-              }
-              automove();
-            },
-            botTurnComputationDelayMs,
-            botTurnGuard,
-          );
-        } else if (isBotsRoute()) {
-          scheduleWatchAutomove();
-        }
-      }
-
-      if (isGameWithBot && !isPlayerSideTurn()) {
-        setAutomoveActionEnabled(false);
-      }
-
-      if (isBotsRoute() && session.isGameOver) {
-        const rematchGuard = getSessionGuard();
-        setManagedGameTimeout(() => rematchInLoopMode(), 1150, rematchGuard);
-      }
-
-      updateUndoButtonBasedOnGameState();
-      syncInviteBotIntoLocalGameButton();
-
-      if (!isRemoteInput) triggerMoveHistoryPopupReload();
-
-      break;
+  if (effects.nextTurn) startNextTurn();
+  if (effects.victory !== undefined) finishGame(effects.victory);
+  if (
+    move.source !== "remote" &&
+    !isOnlineGame &&
+    !isGameWithBot &&
+    isCreateInviteRoute()
+  ) {
+    if (move.color === MonsRules.Color.White && game.turnNumber <= 2) {
+      session.didMakeFirstLocalPlayerMoveOnLocalBoard = true;
+    } else if (move.color === MonsRules.Color.Black && game.turnNumber > 2) {
+      session.isInviteBotIntoLocalGameUnavailable = true;
     }
   }
 
-  return false;
+  Board.removeHighlights();
+  if (session.flashbackMode && getMoveHistorySelection() === "latest")
+    session.flashbackMode = false;
+  for (const at of effects.squares) updateLocation(location(at));
+  if (!session.flashbackMode) {
+    updateBoardMoveStatuses();
+    for (const trace of effects.traces)
+      Board.drawTrace(new Trace(location(trace.from), location(trace.to)));
+  }
+  playSounds(effects.sounds.map((sound) => Sound[sound]));
+  if (
+    !session.flashbackMode &&
+    effects.nextTurn &&
+    ((isOnlineGame && !isWatchOnly) || isGameWithBot) &&
+    isPlayerSideTurn()
+  ) {
+    Board.popOpponentsEmoji();
+  }
+  if (effects.selection) {
+    processInput(
+      AssistedInputKind.KeepSelectionAfterMove,
+      InputModifier.None,
+      location(effects.selection),
+    );
+  }
+  scheduleBotAfterMove();
+  updateUndoButtonBasedOnGameState();
+  syncInviteBotIntoLocalGameButton();
+  if (move.source !== "remote") triggerMoveHistoryPopupReload();
 }
 
 export function didClickAutomoveButton() {
-  if (!canHandleLiveBoardInput()) return;
-  if (session.isGameOver) return;
-  automove(true);
+  if (localMoves.acceptsPlayerInput()) automove(true);
 }
 
 function hasBothEthOrSolAddresses(): boolean {
@@ -3089,10 +2583,10 @@ function syncWagerOutcome(): "shown" | "deferred" | "invalid" {
   return "shown";
 }
 
-function getExpectedOnlineMatchIdOrReconnect(): string | null {
+function getMoveTargetOrReconnect(): { matchId: string | null } | null {
   if (!isOnlineGame) {
     session.resetReconnectRequest();
-    return null;
+    return { matchId: null };
   }
   const activeMatchId = connection.getActiveMatchId();
   if (activeMatchId) {
@@ -3101,18 +2595,21 @@ function getExpectedOnlineMatchIdOrReconnect(): string | null {
       boardInput.clearBoardViewInputs();
       return null;
     }
-    return activeMatchId;
+    return { matchId: activeMatchId };
   }
   const routeState = getCurrentRouteState();
   if (
     routeState.mode === "invite" &&
     routeState.inviteId &&
+    !sessionAuth.isStoppedForLogout &&
+    !isTransitionInProgress() &&
     session.beginReconnect(routeState.inviteId, Date.now())
   ) {
-    connection.signInIfNeededAndConnectToGame(
-      routeState.inviteId,
-      routeState.autojoin,
-    );
+    void transition(routeState, {
+      force: true,
+      skipNavigation: true,
+      skipAutojoin: true,
+    });
   }
   return null;
 }
@@ -3137,7 +2634,7 @@ function handleStaleOnlineLocalOutput(expectedMatchId: string | null): boolean {
   }
   boardInput.clearBoardViewInputs();
   if (!activeMatchId) {
-    void getExpectedOnlineMatchIdOrReconnect();
+    getMoveTargetOrReconnect();
   }
   return true;
 }
@@ -3148,21 +2645,10 @@ function processInput(
   inputLocation?: Location,
   isOutsideBoardInput: boolean = false,
 ) {
-  if (!canHandleLiveBoardInput()) {
-    return;
-  }
-  if (isBotsRoute()) {
-    return;
-  }
+  if (!localMoves.acceptsPlayerInput()) return;
 
-  if (isOnlineGame || isGameWithBot) {
-    if (game.activeColor !== playerSideColor) {
-      return;
-    }
-  }
-
-  const expectedMatchId = getExpectedOnlineMatchIdOrReconnect();
-  if (isOnlineGame && !expectedMatchId) {
+  const target = getMoveTargetOrReconnect();
+  if (!target) {
     return;
   }
 
@@ -3173,16 +2659,13 @@ function processInput(
   }
 
   if (inputLocation) {
-    session.currentInputs.push(inputLocation);
+    session.currentInputs = [...session.currentInputs, inputLocation];
   }
 
   const gameInput: MonsRules.Input[] = session.currentInputs.map((input) => ({
     kind: "position",
     position: position(input),
   }));
-  const inputColorBeforeMove = game.activeColor;
-  const fenBeforeMove = game.toFen();
-  const takebacksBeforeMove = game.takebackFens;
   if (inputModifier !== InputModifier.None) {
     let modifier: MonsRules.Modifier;
     switch (inputModifier) {
@@ -3198,20 +2681,13 @@ function processInput(
     }
     gameInput.push({ kind: "modifier", modifier });
   }
-  const previewOutput = game.preview(gameInput);
-  const output =
-    previewOutput.kind === "complete" ? game.play(gameInput) : previewOutput;
-  applyOutput(
-    takebacksBeforeMove,
-    fenBeforeMove,
-    output,
-    false,
-    false,
-    assistedInputKind,
-    inputLocation,
-    inputColorBeforeMove,
-    expectedMatchId,
-  );
+  const result = localMoves.play(gameInput, "manual", target.matchId);
+  if (
+    result.kind === "invalid" ||
+    result.kind === "awaiting-input" ||
+    result.kind === "awaiting-start"
+  )
+    showInputPreview(result, assistedInputKind, inputLocation);
 }
 
 function updateLocation(location: Location, inFlashbackMode: boolean = false) {
@@ -3316,15 +2792,6 @@ function isObservedMatchOpponentSide(
     knownOpponentUid,
   );
   return true;
-}
-
-function hasItemAt(location: Location): boolean {
-  const item = game.itemAt(position(location));
-  if (item !== undefined) {
-    return true;
-  } else {
-    return false;
-  }
 }
 
 function prepareInitialGameHydration(

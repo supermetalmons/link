@@ -189,8 +189,6 @@ function harness(
     setMoveHistorySelection: record("setMoveHistorySelection"),
     isPlayerSideTurn: () => false,
     getActiveRematchSeriesDescriptor: () => null,
-    hasMoveHistoryFlipOverrideForCurrentSession: () => false,
-    clearMoveHistoryFlipOverrideForCurrentSession: () => false,
     restoreLiveBoardView: () => required(api).restore(),
     Board: board,
     connection: {
@@ -460,9 +458,11 @@ test("historical entry installs the selection before effects and renders before 
   );
   const state = h.state();
   assert.equal(state.boardViewMode, "historicalView");
-  assert.equal(state.boardRenderSessionId, 5);
+  assert.equal(state.boardRenderSessionId, 6);
+  assert.equal(state.moveHistoryFlipOverrideEnabled, false);
   assert.equal(state.flashbackStateGame, historicalGame);
-  assert.deepEqual(h.names().slice(0, 4), [
+  assert.deepEqual(h.names().slice(0, 5), [
+    "setBoardMetadataDisplaySwapped",
     "wagerView",
     "setBoardFlipped",
     "removeHighlights",
@@ -473,8 +473,8 @@ test("historical entry installs the selection before effects and renders before 
     "older",
   );
   assert.equal(required(required(h.events[1]).state.selection).pair, pair);
-  assert.equal(required(h.events[2]).state.flashbackMode, true);
-  assert.deepEqual(required(h.events[2]).state.currentInputs, []);
+  assert.equal(required(h.events[3]).state.flashbackMode, true);
+  assert.deepEqual(required(h.events[3]).state.currentInputs, []);
   assert.deepEqual(h.names().slice(-5), [
     "applyWagerState",
     "refreshDisplayedMatchPresentation",
@@ -622,32 +622,20 @@ test("scrubbing a live match changes flashback without entering historical view"
   assert.equal(h.state().flashbackMode, false);
 });
 
-test("a rejected historical selection publishes its changed context once without later effects", () => {
+test("a rejected historical selection preserves the live board and controls", () => {
   const h = harness(
     { boardViewMode: "activeLive", flashbackMode: false },
     undefined,
     { rejectHistoricalCommit: true },
   );
   const before = h.state();
-  h.controlsStore.batchUpdates(() => {
-    assert.equal(
-      Reflect.apply(h.history, undefined, ["older", {}, {}, 5]),
-      false,
-    );
-    assert.equal(
-      h.controlsStore.getSnapshot().context.boardViewMode,
-      "historicalView",
-    );
-    assert.deepEqual(h.observedSnapshots, []);
-  });
-  assert.deepEqual(h.state(), { ...before, boardViewMode: "historicalView" });
-  assert.deepEqual(h.events, []);
-  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-  h.observedSnapshots.length = 0;
-  h.restore();
-  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
+  const snapshot = h.controlsStore.getSnapshot();
   assert.equal(
-    h.controlsStore.getSnapshot().context.boardViewMode,
-    "activeLive",
+    h.history("older", matchPair("older"), labelledGame("older"), 5),
+    false,
   );
+  assert.deepEqual(h.state(), before);
+  assert.deepEqual(h.events, []);
+  assert.equal(h.controlsStore.getSnapshot(), snapshot);
+  assert.deepEqual(h.observedSnapshots, []);
 });

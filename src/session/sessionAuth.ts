@@ -37,6 +37,12 @@ export type SessionUser = {
   getIdToken: (forceRefresh?: boolean) => Promise<string>;
 };
 
+type AuthStateReason = "initial" | "session-revoked";
+type AuthStateListener = (
+  user: SessionUser | null,
+  reason?: AuthStateReason,
+) => void;
+
 export type InitialGameSessionOwner = Pick<
   SessionUser,
   "sessionId" | "generation"
@@ -124,7 +130,7 @@ export class SessionAuth {
   private logoutDurable = false;
   private restoredSession: string | null = null;
   private listeners = new Set<{
-    next: (user: SessionUser | null) => void;
+    next: AuthStateListener;
     error?: (error: unknown) => void;
   }>();
 
@@ -182,7 +188,7 @@ export class SessionAuth {
           this.restoredSession = state.session?.uid
             ? state.session.sessionId
             : null;
-          this.applyState(state, true);
+          this.applyState(state, "initial");
           markAuthLocalReady();
           void this.flushRevocations();
         })
@@ -198,14 +204,14 @@ export class SessionAuth {
   }
 
   onAuthStateChanged(
-    next: (user: SessionUser | null) => void,
+    next: AuthStateListener,
     error?: (error: unknown) => void,
   ): () => void {
     const listener = { next, ...(error ? { error } : {}) };
     this.listeners.add(listener);
     if (this.ready)
       queueMicrotask(() => {
-        if (this.listeners.has(listener)) next(this.currentUser);
+        if (this.listeners.has(listener)) next(this.currentUser, "initial");
       });
     else void this.authStateReady().catch(() => undefined);
     return () => {
@@ -241,7 +247,7 @@ export class SessionAuth {
     return operation;
   }
 
-  private applyState(state: SessionState, initial = false): void {
+  private applyState(state: SessionState, reason?: AuthStateReason): void {
     if (this.stopped) return;
     if (!state.initialized) {
       this.ready = false;
@@ -268,8 +274,9 @@ export class SessionAuth {
     if (previous !== this.currentUser) {
       this.access = null;
     }
-    if (initial || previous !== this.currentUser) {
-      for (const listener of this.listeners) listener.next(this.currentUser);
+    if (reason === "initial" || previous !== this.currentUser) {
+      for (const listener of this.listeners)
+        listener.next(this.currentUser, reason);
     }
   }
 
@@ -629,18 +636,22 @@ export class SessionAuth {
     generation: string,
     sessionId: string,
   ): Promise<void> {
-    const state = await this.updateStore((current) =>
-      current.generation === generation &&
-      current.session?.sessionId === sessionId
-        ? {
-            ...current,
-            session: null,
-            generation: this.dependencies.newGeneration(),
-            revision: current.revision + 1,
-          }
-        : current,
-    );
-    this.applyState(state);
+    let retired = false;
+    const state = await this.updateStore((current) => {
+      if (
+        current.generation !== generation ||
+        current.session?.sessionId !== sessionId
+      )
+        return current;
+      retired = true;
+      return {
+        ...current,
+        session: null,
+        generation: this.dependencies.newGeneration(),
+        revision: current.revision + 1,
+      };
+    });
+    this.applyState(state, retired ? "session-revoked" : undefined);
     this.dependencies.notify?.();
   }
 

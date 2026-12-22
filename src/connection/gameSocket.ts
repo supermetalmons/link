@@ -51,6 +51,7 @@ export class GameSocket {
   private handshake: GameSocketHandshake | null = null;
   private socket: SocketChannel<Frame> | null = null;
   private failed = false;
+  private stopped = false;
   private sequence = 0;
   private readonly pending = new Map<string, (reply: Reply) => void>();
 
@@ -59,25 +60,38 @@ export class GameSocket {
     this.guestId = dependencies.guestId;
   }
 
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.listeners = {};
+    this.socket?.stop();
+    this.socket = null;
+  }
+
   pair(guestId: string): void {
-    if (this.guestId) return;
+    if (this.stopped || this.guestId) return;
     this.guestId = guestId;
     const listeners = Object.values(this.listeners);
     if (!listeners.length) return;
-    this.socket = this.connect();
-    for (const listener of listeners) listener.onAttach();
+    this.connect();
+    for (const listener of listeners) {
+      if (this.stopped) return;
+      listener.onAttach();
+    }
   }
 
   feed<K extends keyof Listeners>(channel: K) {
     return (listener: Listeners[K]) => {
-      if (this.failed || this.listeners[channel]) return null;
+      if (this.stopped || this.failed || this.listeners[channel]) return null;
       if (this.handshake?.needsReplay(channel)) {
         this.socket?.stop();
         this.socket = null;
+        if (this.stopped) return null;
       }
       this.listeners[channel] = listener;
       if (this.guestId) {
-        this.socket ??= this.connect();
+        if (!this.socket) this.connect();
+        if (this.stopped) return null;
         listener.onAttach();
       }
       return () => {
@@ -97,6 +111,8 @@ export class GameSocket {
     playerId,
   }: Pick<MoveCommand, "inviteId" | "matchId" | "playerId">): boolean {
     return (
+      !this.stopped &&
+      this.dependencies.isActive() &&
       !!this.dependencies.getProtocols &&
       this.handshake?.complete === true &&
       this.pending.size < 2 &&
@@ -141,13 +157,13 @@ export class GameSocket {
     });
   }
 
-  private connect(): SocketChannel<Frame> {
+  private connect(): void {
     const { inviteId, matchId, hostId } = this.dependencies;
     const guestId = this.guestId;
     if (!guestId) throw new Error("game-socket-not-paired");
     const handshakeComplete = () => this.handshake?.complete === true;
     let completedHandshake = false;
-    return new SocketChannel<Frame>({
+    const socket = new SocketChannel<Frame>({
       ...this.dependencies,
       socketUrl: getGameSocketUrl(inviteId, matchId),
       socketProtocol: GAME_SOCKET_PROTOCOL,
@@ -202,13 +218,19 @@ export class GameSocket {
         this.socket = null;
         const listeners = this.listeners;
         this.listeners = {};
-        for (const listener of Object.values(listeners))
+        for (const listener of Object.values(listeners)) {
+          if (this.stopped) return;
           listener.onReconnect("fallback");
+        }
       },
       onReconnect: (reason) => {
-        for (const listener of Object.values(this.listeners))
+        for (const listener of Object.values(this.listeners)) {
+          if (this.stopped) return;
           listener.onReconnect(reason);
+        }
       },
     });
+    if (this.stopped) socket.stop();
+    else this.socket = socket;
   }
 }

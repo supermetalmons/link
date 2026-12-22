@@ -1,11 +1,16 @@
 import { required } from "./fixtures/canonicalData.mjs";
+import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
 /**
  * @typedef {import("../src/navigation/routeState.ts").RouteState} Route
- * @typedef {{ bootstraps: Route[], teardowns: Route[], profileTeardowns: number, loaded: number, pushes: number, replaces: number, onBootstrap: ((target: Route) => void | Promise<void>) | undefined }} HarnessState
+ * @typedef {{ bootstraps: Route[], teardowns: Route[], profileTeardowns: number, loaded: number, pushes: number, replaces: number, onBootstrap: ((target: Route, skipAutojoin: boolean) => void | Promise<void>) | undefined }} HarnessState
  * @typedef {Partial<Pick<Route, "mode" | "inviteId" | "eventId">>} ExpectedView
  */
 /** @type {Map<string, HarnessState>} */
@@ -44,9 +49,9 @@ registerTypeScriptTestHooks({
         export const teardownProfileScope = () => { harness.profileTeardowns += 1; };`;
     } else if (parsed.pathname.endsWith("/game/gameController.ts")) {
       source = `${harness}
-        export const go = async (target) => {
+        export const go = async (target, skipAutojoin) => {
           harness.bootstraps.push({ ...target });
-          await harness.onBootstrap?.(target);
+          await harness.onBootstrap?.(target, skipAutojoin);
         };`;
     } else if (parsed.pathname.endsWith("/game/mainGameLoadState.ts")) {
       source = `${harness}
@@ -301,6 +306,51 @@ test("overlay navigation and browser history preserve the active game session", 
   assert.equal(h.replaces, 0);
 });
 
+test("spectator sign-in keeps the shared automatch URL and the session behind the overlay", async (t) => {
+  const h = await createHarness(
+    t,
+    "/auto_match?event=event-A&source=shared#round-2",
+  );
+  await h.settled();
+  const sharedUrl = h.location.href;
+  const route = h.routes.getCurrentRouteState();
+  const connection = createTestConnection({
+    sessionAuth: createTestSessionAuth(createTestSessionUser("replacement")),
+    getCurrentRouteState: h.routes.getCurrentRouteState,
+    transition: h.manager.transition,
+    readInviteRoleViaApi: async ({ inviteId }) => ({
+      ok: true,
+      inviteId,
+      hostId: "host",
+      guestId: "guest",
+      role: "watch",
+      actorUid: null,
+    }),
+  });
+  let spectatorAdmissions = 0;
+  h.onBootstrap = (_, skipAutojoin) => {
+    if (skipAutojoin) spectatorAdmissions++;
+  };
+  await connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
+  assert.equal(spectatorAdmissions, 1);
+  assert.equal(h.location.href, sharedUrl);
+  assert.equal(h.pushes, 0);
+  assert.deepEqual(h.manager.getCurrentTarget(), route);
+  assert.deepEqual(h.bootstraps, [route, route]);
+
+  const baseline = h.resources();
+  await h.modal.closeEventModal();
+  await h.settled();
+  assertView(h, { inviteId: "auto_match" });
+  assert.equal(h.location.search, "?source=shared");
+  assert.equal(h.location.hash, "#round-2");
+  assert.deepEqual(h.resources(), baseline);
+  h.history.back();
+  await h.settled();
+  assert.equal(h.location.href, sharedUrl);
+  assert.deepEqual(h.resources(), baseline);
+});
+
 test("legacy lobby overlays open and dismiss without resetting the lobby", async (t) => {
   const h = await createHarness(t, "/event/event-A?source=shared#bracket");
   await h.settled();
@@ -512,6 +562,31 @@ test("a forced same-game refresh cannot restore a dismissed or switched overlay"
   assert.equal(h.sessions.getCurrentSessionEpoch(), epoch);
   assert.equal(h.pushes, 2);
 });
+
+for (const nextInvite of ["auto_first", "auto_second"]) {
+  test(`queued spectator admission follows only the original invite when opening an overlay on ${nextInvite}`, async (t) => {
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve(undefined));
+    const h = await createHarness(t, "/auto_first", () => gate.promise);
+    await until(() => h.bootstraps.length === 1, "initial game did not start");
+    let spectatorAdmission;
+    h.onBootstrap = (_, skipAutojoin) => {
+      spectatorAdmission = skipAutojoin;
+    };
+    const reopen = h.manager.transition(h.routes.getCurrentRouteState(), {
+      force: true,
+      skipNavigation: true,
+      skipAutojoin: true,
+    });
+    h.navigation.pushRoutePath(`/${nextInvite}?event=event-A`);
+    gate.resolve(undefined);
+    await reopen;
+    await h.settled();
+    assert.equal(spectatorAdmission, nextInvite === "auto_first");
+    assert.deepEqual(h.bootstraps.at(-1), h.routes.getCurrentRouteState());
+    assert.equal(h.bootstraps.length, 2);
+  });
+}
 
 test("queued game navigation uses the latest overlay without extra game bootstraps", async (t) => {
   /** @type {PromiseWithResolvers<void>} */

@@ -4,6 +4,7 @@ import type {
   WorkerAutomoveResponse,
   WorkerAutomoveResult,
 } from "./automoveWorkerProtocol";
+import { BOARD_GRID_SIZE } from "./boardSquareTypes";
 
 type PendingAutomoveRequest = {
   resolve: (result: WorkerAutomoveResult) => void;
@@ -63,6 +64,12 @@ const handleWorkerFailure = (worker: Worker, message: string): void => {
   rejectAllPendingRequests(new Error(message));
 };
 
+const isBoardIndex = (value: unknown): boolean =>
+  typeof value === "number" &&
+  Number.isInteger(value) &&
+  value >= 0 &&
+  value < BOARD_GRID_SIZE;
+
 const isWorkerAutomoveResponse = (
   value: unknown,
 ): value is WorkerAutomoveResponse => {
@@ -86,7 +93,22 @@ const isWorkerAutomoveResponse = (
   if (result.kind === "other") {
     return true;
   }
-  return result.kind === "events" && typeof result.inputFen === "string";
+  return (
+    result.kind === "suggestion" &&
+    Array.isArray(result.inputs) &&
+    result.inputs.length > 0 &&
+    result.inputs.every((input) => {
+      if (input?.kind === "position")
+        return (
+          isBoardIndex(input.position?.row) &&
+          isBoardIndex(input.position?.column)
+        );
+      return (
+        input?.kind === "modifier" &&
+        (input.modifier === "select-bomb" || input.modifier === "select-potion")
+      );
+    })
+  );
 };
 
 const handleWorkerMessage = (

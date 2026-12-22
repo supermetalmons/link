@@ -149,8 +149,11 @@ test("browser match snapshots and live subscriptions use Cloudflare", () => {
     "utf8",
   );
   assert.match(source, /createMatchAdmission\(\{/);
-  const live = source.slice(source.indexOf("private observeMatch("));
-  assert.match(live, /new this\.services\.MatchSyncChannel\(/);
+  const live = readFileSync(
+    new URL("../src/connection/liveMatchBoard.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(live, /new services\.MatchSyncChannel\(/);
   assert.match(live, /readMatchSyncViaApi\(/);
   assert.doesNotMatch(source, /firebase\/database|\bonValue\(/);
 });

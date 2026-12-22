@@ -1870,11 +1870,37 @@ test("confirmed revocation clears the session without anonymous creation", async
   const auth = h.make();
   await auth.signInAnonymously();
   const user = readCurrentUser(auth);
+  const onChange = test.mock.fn();
+  auth.onAuthStateChanged(onChange);
   h.revoked.add(required(user).sessionId);
   await assert.rejects(required(user).getIdToken(true), /revoked/);
   assert.equal(readCurrentUser(auth), null);
   assert.equal(h.store.read().session, null);
   assert.equal(h.creates.length, 1);
+  assert.deepEqual(onChange.mock.calls.at(-1)?.arguments, [
+    null,
+    "session-revoked",
+  ]);
+});
+
+test("a late refresh failure does not label another tab's logout as a revocation", async () => {
+  const h = harness();
+  const auth = h.make();
+  await auth.signInAnonymously();
+  const other = h.make();
+  await other.authStateReady();
+  const onChange = test.mock.fn();
+  auth.onAuthStateChanged(onChange);
+  h.api.refresh = async () => {
+    await other.signOut();
+    throw new SessionApiError("session-revoked", "revoked");
+  };
+  await assert.rejects(
+    required(readCurrentUser(auth)).getIdToken(true),
+    /revoked/,
+  );
+  assert.equal(readCurrentUser(auth), null);
+  assert.deepEqual(onChange.mock.calls.at(-1)?.arguments, [null, undefined]);
 });
 
 test("revoked pending creation is retired and the next explicit attempt uses a new identity", async () => {

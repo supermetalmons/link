@@ -5,6 +5,7 @@ import {
 } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import {
+  activateTestMatch,
   createTestConnection,
   createTestSessionAuth,
   createTestSessionUser,
@@ -706,24 +707,39 @@ const inviteRoute = (eventId = "event-first", inviteId = "auto_match") => ({
 
 function authHarness() {
   let route = inviteRoute();
+  const sessionAuth = createTestSessionAuth(createTestSessionUser("login"));
+  /** @type {string[]} */
+  const roleReads = [];
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ResolveInviteRoleResponse>} */
   const roleRead = Promise.withResolvers();
   /** @type {Parameters<typeof import("../src/session/sessionTransitionPort.ts").transition>[]} */
   const transitions = [];
   const instance = createTestConnection({
-    sessionAuth: createTestSessionAuth(createTestSessionUser("login")),
+    sessionAuth,
     getCurrentRouteState: () => route,
-    readInviteRoleViaApi: () => roleRead.promise,
+    readInviteRoleViaApi: ({ inviteId }) => {
+      roleReads.push(inviteId);
+      return roleRead.promise;
+    },
     transition: async (...args) => {
       transitions.push(args);
     },
   });
-  Object.assign(instance, {
-    latestInvite: {},
-    activeContext: { canWrite: false },
-    inviteId: route.inviteId,
+  activateTestMatch(instance, {
+    inviteId: required(route.inviteId),
+    matchId: required(route.inviteId),
+    loginUid: "login",
+    actorUid: null,
+    role: "watch",
+    canWrite: false,
+    contextId: 1,
+    sessionEpoch: 1,
+    createdAtMs: 0,
   });
   return {
+    instance,
+    sessionAuth,
+    roleReads,
     transitions,
     run: () => instance.seeIfFreshlySignedInProfileIsOneOfThePlayers(),
     setRoute: (/** @type {ReturnType<typeof inviteRoute>} */ next) =>
@@ -740,6 +756,89 @@ function authHarness() {
   };
 }
 
+for (const change of [
+  "revocation",
+  "replacement",
+  "logout",
+  "navigation",
+  "teardown",
+]) {
+  test(`invite recovery after ${change} respects the current route and login`, async (t) => {
+    const state = authHarness();
+    t.after(state.instance.subscribeToAuthChanges(() => {}));
+    if (change === "logout")
+      Object.assign(state.sessionAuth, { isStoppedForLogout: true });
+    const user = change === "replacement" ? createTestSessionUser("new") : null;
+    state.sessionAuth.emit(
+      user,
+      change === "replacement" ? undefined : "session-revoked",
+    );
+    state.sessionAuth.emit(user);
+    const route = inviteRoute(
+      "latest-overlay",
+      change === "navigation" ? "other" : "auto_match",
+    );
+    state.setRoute(route);
+    if (change === "teardown") state.instance.beginMatchSessionTeardown();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(state.instance.getActiveContextSnapshot(), null);
+    assert.deepEqual(state.roleReads, []);
+    assert.deepEqual(
+      state.transitions,
+      change === "revocation" || change === "replacement"
+        ? [[route, { force: true, skipNavigation: true, skipAutojoin: true }]]
+        : [],
+    );
+  });
+}
+
+test("signing in as a player reopens the current invite after spectator teardown", async (t) => {
+  const state = authHarness();
+  t.after(state.instance.subscribeToAuthChanges(() => {}));
+  state.sessionAuth.emit(null);
+  state.sessionAuth.emit(createTestSessionUser("replacement"));
+  assert.equal(state.instance.getActiveContextSnapshot(), null);
+
+  const pending = state.run();
+  const latestRoute = inviteRoute("new-overlay");
+  state.setRoute(latestRoute);
+  state.resolveRole();
+  await pending;
+  assert.deepEqual(state.roleReads, [latestRoute.inviteId]);
+  assert.deepEqual(state.transitions, [
+    [latestRoute, { force: true, skipNavigation: true }],
+  ]);
+});
+
+test("a new login recovers the latest overlay without using the previous login's player role", async (t) => {
+  const state = authHarness();
+  t.after(state.instance.subscribeToAuthChanges(() => {}));
+  state.sessionAuth.emit(createTestSessionUser("replacement"));
+  const pending = state.run();
+  state.resolveRole();
+  await Promise.resolve();
+  state.sessionAuth.emit(createTestSessionUser("other"));
+  const route = inviteRoute("latest-overlay");
+  state.setRoute(route);
+  await pending;
+  assert.deepEqual(state.roleReads, ["auto_match"]);
+  assert.deepEqual(state.transitions, [
+    [route, { force: true, skipNavigation: true, skipAutojoin: true }],
+  ]);
+});
+
+test("a detached spectator resumes watching without joining as a player", async (t) => {
+  const state = authHarness();
+  t.after(state.instance.subscribeToAuthChanges(() => {}));
+  state.sessionAuth.emit(createTestSessionUser("replacement"));
+  const pending = state.run();
+  state.resolveRole("watch");
+  await pending;
+  assert.deepEqual(state.transitions, [
+    [inviteRoute(), { force: true, skipNavigation: true, skipAutojoin: true }],
+  ]);
+});
+
 for (const eventId of [null, "event-second"]) {
   test(`delayed sign-in restores the latest overlay ${eventId ?? "dismissal"}`, async () => {
     const state = authHarness();
@@ -748,7 +847,9 @@ for (const eventId of [null, "event-second"]) {
     state.setRoute(latestRoute);
     state.resolveRole();
     await pending;
-    assert.deepEqual(state.transitions, [[latestRoute, { force: true }]]);
+    assert.deepEqual(state.transitions, [
+      [latestRoute, { force: true, skipNavigation: true }],
+    ]);
   });
 }
 
@@ -769,7 +870,9 @@ test("sign-in reads overlay changes after role resolution and before rebootstrap
   const latestRoute = inviteRoute("last-event");
   state.setRoute(latestRoute);
   await pending;
-  assert.deepEqual(state.transitions, [[latestRoute, { force: true }]]);
+  assert.deepEqual(state.transitions, [
+    [latestRoute, { force: true, skipNavigation: true }],
+  ]);
 });
 
 test("a signed-in spectator preserves the current session", async () => {

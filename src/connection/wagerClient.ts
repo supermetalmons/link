@@ -67,12 +67,6 @@ export type WagerClientDependencies = {
     context: WritableMatchRuntimeContext,
     options: { requireCurrentContext: false },
   ) => Promise<void>;
-  registerObserverCleanup: (
-    contextId: number,
-    key: string,
-    cleanup: () => void,
-  ) => boolean;
-  unregisterObserverCleanup: (contextId: number, key: string) => void;
   changeObserverCount: (delta: 1 | -1) => void;
   wagerStore: Pick<
     typeof import("../game/wagerState"),
@@ -230,11 +224,7 @@ export class WagerClient {
   }
 
   public handleAuthChange(loginUid: string | null): boolean {
-    if (this.activeContext && loginUid !== this.activeContext.loginUid) {
-      this.cleanupWagerObserver();
-      this.pendingWagerMutations.clear();
-      this.wagerSnapshotGeneration += 1;
-    }
+    if (this.owner && this.owner.loginUid !== loginUid) this.resetMatch();
     return (
       this.miningFrozenPoller !== null && loginUid !== this.miningFrozenLoginUid
     );
@@ -1091,12 +1081,14 @@ export class WagerClient {
     if (!context) return;
     if (this.inviteWagersSubscription?.contextId === context.contextId) return;
     this.cleanupWagerObserver();
-    const key = `invite-wagers:${context.inviteId}`;
+    let stopped = false;
     const isActive = () =>
+      !stopped &&
       this.dependencies.isContextActive(
         context.contextId,
         context.sessionEpoch,
-      ) && this.dependencies.isCurrentAuthUser(context.loginUid);
+      ) &&
+      this.dependencies.isCurrentAuthUser(context.loginUid);
     const channel = this.createWagerChannel({
       feed: this.dependencies.getWagerFeed?.(),
       inviteId: context.inviteId,
@@ -1160,23 +1152,20 @@ export class WagerClient {
       clearTimer: (timer) => this.dependencies.clearTimer(timer),
       random: this.dependencies.random,
     });
-    let stopped = false;
     const stop = () => {
       if (stopped) return;
       stopped = true;
-      channel.stop();
-      this.dependencies.unregisterObserverCleanup(context.contextId, key);
-      if (this.inviteWagersSubscription?.channel === channel) {
-        this.inviteWagersSubscription = null;
+      const registered = this.inviteWagersSubscription?.channel === channel;
+      if (registered) this.inviteWagersSubscription = null;
+      try {
+        channel.stop();
+      } catch (error) {
+        this.dependencies.logError("Error stopping wager observer:", error);
+      } finally {
+        if (registered) this.dependencies.changeObserverCount(-1);
       }
-      this.dependencies.changeObserverCount(-1);
     };
-    if (
-      !this.dependencies.registerObserverCleanup(context.contextId, key, stop)
-    ) {
-      channel.stop();
-      return;
-    }
+    if (!isActive()) return stop();
     this.inviteWagersSubscription = {
       contextId: context.contextId,
       channel,
@@ -1185,8 +1174,12 @@ export class WagerClient {
     this.dependencies.changeObserverCount(1);
   }
 
-  public cleanupWagerObserver() {
-    this.inviteWagersSubscription?.stop();
+  public cleanupWagerObserver(contextId?: number) {
+    if (
+      contextId === undefined ||
+      this.inviteWagersSubscription?.contextId === contextId
+    )
+      this.inviteWagersSubscription?.stop();
   }
 
   public observeMiningFrozen(uid: string | null) {

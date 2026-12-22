@@ -23,6 +23,10 @@ export class InviteMetadataState {
     this.value = structuredClone(snapshot);
   }
 
+  get revision() {
+    return this.value.revision;
+  }
+
   get snapshot(): InviteMetadataSnapshot {
     return structuredClone(this.value);
   }

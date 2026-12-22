@@ -7,6 +7,29 @@ const moves =
     "|",
   );
 
+/** @param {number} remainingMonMoves */
+export function manaTurn(remainingMonMoves) {
+  const game = new Game();
+  const play = (
+    /** @type {"white" | "black"} */ color,
+    /** @type {string[]} */ inputs,
+  ) => {
+    for (const input of inputs) {
+      assert.equal(game.activeColor, color);
+      assert.equal(game.playFen(input).kind, "complete");
+    }
+    return canonicalMatch({
+      color,
+      fen: game.toFen(),
+      flatMovesString: inputs.join("-"),
+    });
+  };
+  const guestMatch = play("white", moves.slice(0, 5));
+  const hostMatch = play("black", moves.slice(5, 10 - remainingMonMoves));
+  assert.equal(game.availableMoveCounts().monMoves, remainingMonMoves);
+  return { game, hostMatch, guestMatch };
+}
+
 /** @param {{hostColor?: "white" | "black"; completed?: boolean}} [options] */
 export function canonicalScoreMatchPair({
   hostColor = "white",

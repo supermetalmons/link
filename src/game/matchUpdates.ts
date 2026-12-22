@@ -1,4 +1,5 @@
 import type * as MonsRules from "mons-rules";
+import type { CompletedMove } from "./moveEffects";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
 import type { InitialGameHydration } from "./matchHydration";
@@ -11,20 +12,14 @@ export function createMatchReplay(deps: {
   connection: Pick<GameConnectionPort, "getActiveMatchId">;
   session: GameSessionState;
   getSessionGuard(): () => boolean;
-  applyOutput(
-    takebacks: readonly string[],
-    fen: string,
-    output: MonsRules.InputResolution,
-    remote: boolean,
-    bot: boolean,
-  ): void;
+  onReplayOutput(output: CompletedMove): void;
 }) {
   return createRemoteMoveSyncController({
     getGame: deps.getGame,
     getActiveMatchId: () => deps.connection.getActiveMatchId(),
     createSessionGuard: deps.getSessionGuard,
     isGameOver: () => deps.session.isGameOver,
-    onReplayOutput: (output) => deps.applyOutput([], "", output, true, false),
+    onReplayOutput: deps.onReplayOutput,
   });
 }
 

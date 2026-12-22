@@ -88,8 +88,38 @@ test("uses module workers, cleans up rejections, and restarts after failure", as
     const restartedRequest = requestSmartAutomoveFromWorker("fen-3", "fast");
     const restartedWorker = required(FakeWorker.instances[1]);
     assert.notStrictEqual(restartedWorker, firstWorker);
-    restartedWorker.resolveLast({ kind: "other" });
-    assert.deepEqual(await restartedRequest, { kind: "other" });
+    const suggestion = /** @type {const} */ ({
+      kind: "suggestion",
+      inputs: [
+        { kind: "position", position: { row: 10, column: 0 } },
+        { kind: "position", position: { row: 0, column: 10 } },
+        { kind: "modifier", modifier: "select-bomb" },
+      ],
+    });
+    restartedWorker.resolveLast(suggestion);
+    assert.deepEqual(await restartedRequest, suggestion);
+
+    const invalid = requestSmartAutomoveFromWorker("fen-4", "fast");
+    restartedWorker.resolveLast({ kind: "suggestion", inputs: [] });
+    await assert.rejects(invalid, /invalid response/);
+    assert.equal(restartedWorker.terminated, true);
+
+    for (const position of [
+      { row: -1, column: 0 },
+      { row: 11, column: 0 },
+      { row: 0, column: -1 },
+      { row: 0, column: 11 },
+      { row: 0, column: 1.5 },
+    ]) {
+      const request = requestSmartAutomoveFromWorker("fen-5", "fast");
+      const worker = required(FakeWorker.instances.at(-1));
+      worker.resolveLast({
+        kind: "suggestion",
+        inputs: [suggestion.inputs[0], { kind: "position", position }],
+      });
+      await assert.rejects(request, /invalid response/);
+      assert.equal(worker.terminated, true);
+    }
   } finally {
     process.off("unhandledRejection", handleUnhandledRejection);
     if (previousWorker) {

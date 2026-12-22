@@ -846,6 +846,34 @@ const makeCommand = () =>
     "start",
   );
 
+test("stopping the shared socket settles moves and rejects late subscribers", async () => {
+  const h = harness();
+  await h.advance();
+  const socket = required(h.sockets[0]);
+  for (const value of initial) socket.receive(value);
+  const signal = new AbortController().signal;
+  const command = await makeCommand();
+  const pending = h.game.submitMove(command, signal, 5000);
+  assert.equal(socket.sent.length, 1);
+  h.game.stop();
+  h.game.stop();
+  assert.equal(socket.closed, true);
+  assert.equal(await pending, null);
+  assert.equal(h.game.canSubmitMove(command), false);
+  assert.equal(await h.game.submitMove(command, signal, 5000), null);
+  h.stop();
+  const unexpected = () =>
+    assert.fail("Stopped game socket received a listener");
+  assert.equal(
+    h.game.feed("matches")({
+      onAttach: unexpected,
+      onMessage: unexpected,
+      onReconnect: unexpected,
+    }),
+    null,
+  );
+});
+
 test("only a ready authenticated game socket accepts its players' commands and correlates reordered replies", async () => {
   const command = await makeCommand();
   const signal = new AbortController().signal;

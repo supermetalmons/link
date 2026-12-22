@@ -378,6 +378,8 @@ function harness({
       },
       setupConnection: (reconnect, target) =>
         events.push(["setup-connection", reconnect, target]),
+      signInIfNeededAndConnectToGame: (id, autojoin) =>
+        events.push(["connect", id, autojoin]),
       hasPendingInviteCreationFor: (id) => id === "next",
     },
     board: {
@@ -753,6 +755,23 @@ test("unrelated routes drop automatch waiting even when the request has resolved
     assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
     assert.ok(!h.events.some(([name]) => name === "waiting-animation"));
   }
+});
+
+test("spectator admission suppresses autojoin once without changing the invite route", async () => {
+  const h = harness({ pendingAutomatch: resolvedAutomatch });
+  await h.go(automatchTarget, true);
+  assert.equal(h.session.activeRouteState, automatchTarget);
+  assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
+  await h.go(automatchTarget);
+  assert.deepEqual(
+    h.events.filter(
+      ([name]) => name === "connect" || name === "setup-connection",
+    ),
+    [
+      ["connect", automatchTarget.inviteId, false],
+      ["setup-connection", false, automatchTarget],
+    ],
+  );
 });
 
 test("startup consumes only the exact resolved automatch invite", async () => {

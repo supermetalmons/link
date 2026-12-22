@@ -1,4 +1,5 @@
 import {
+  activateTestMatch,
   createTestConnection,
   createTestSessionAuth,
   createTestSessionUser,
@@ -8,7 +9,7 @@ import {
   canonicalProfile,
   required,
 } from "./fixtures/canonicalData.mjs";
-import { createConnectionWagerClientHarness } from "./wagerClientHarness.mjs";
+import { createWagerClientHarness } from "./wagerClientHarness.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -26,7 +27,7 @@ registerTypeScriptTestHooks();
  * @typedef {import("@mons/shared/match-sync").MatchSyncSnapshot} Snapshot
  * @typedef {ConstructorParameters<typeof import("../src/connection/matchSyncChannel.ts").MatchSyncChannel>[0]} ChannelDependencies
  * @typedef {{dependencies: ChannelDependencies; signal: AbortSignal; stops: number; refreshes: number; stop(): void; refresh(): void; emit(value: Snapshot): void}} ChannelProbe
- * @typedef {{observeMatch: SourceConnection["observeMatch"]; ensureMatchSyncSubscription: SourceConnection["ensureMatchSyncSubscription"]; stopObservingAllMatches: SourceConnection["stopObservingAllMatches"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; detachFromMatchSession: SourceConnection["detachFromMatchSession"]; tryNavigateWatchOnlyToLatestApprovedMatch: SourceConnection["tryNavigateWatchOnlyToLatestApprovedMatch"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; setSameProfilePlayerUid: SourceConnection["setSameProfilePlayerUid"]; getSameProfilePlayerUid: SourceConnection["getSameProfilePlayerUid"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; getPlayerProfileWithRetry: SourceConnection["getPlayerProfileWithRetry"]; observeInviteMetadata: SourceConnection["observeInviteMetadata"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; cleanupInviteMetadataObserver: SourceConnection["cleanupInviteMetadataObserver"]; cleanupInviteReactionObserver: SourceConnection["cleanupInviteReactionObserver"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; refreshRematchEndDeliveries: SourceConnection["refreshRematchEndDeliveries"]; logContextEvent: SourceConnection["logContextEvent"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; sessionEpoch: SourceConnection["sessionEpoch"]; nextContextId: SourceConnection["nextContextId"]; activeContext: SourceConnection["activeContext"]; currentUid: SourceConnection["currentUid"]; loginUid: SourceConnection["loginUid"]; inviteId: SourceConnection["inviteId"]; matchId: SourceConnection["matchId"]; myMatch: SourceConnection["myMatch"]; observedMatchSnapshots: SourceConnection["observedMatchSnapshots"]; wagerClient: SourceConnection["wagerClient"]; auth: ReturnType<typeof createTestSessionAuth>; latestInvite: (import("@mons/shared/rematches").RematchInviteData & {inviteId:string; hostId: string; guestId: string | null}) | null; moveDeliveries: SourceConnection["moveDeliveries"]}} FixtureConnection
+
  */
 /** @param {Match["color"]} color @param {Partial<Match>} [changes] @returns {Match} */
 const match = (color, changes = {}) =>
@@ -44,9 +45,9 @@ const snapshot = (changes = {}) => ({
 });
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-/** @param {{role?: "host" | "guest" | "watch"; paired?: boolean; onMatch?: (connection: FixtureConnection, value: Match, playerId: string) => void; profile?: (uid: string) => Promise<Profile | null>}} [options] */
+/** @param {{role?: "host" | "guest" | "watch"; paired?: boolean; onMatch?: (connection: SourceConnection, value: Match, playerId: string) => void; profile?: (uid: string) => Promise<Profile | null>}} [options] */
 function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
-  /** @type {FixtureConnection} */
+  /** @type {SourceConnection} */
   let connection;
   const sessionAuth = createTestSessionAuth(createTestSessionUser("login"));
   /** @type {ChannelProbe[]} */
@@ -145,61 +146,48 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
     isOnline: () => false,
     submit: async () => assert.fail("unexpected submission"),
     read: async () => assert.fail("unexpected read"),
-    onError: (error) => assert.fail(error),
+    onError: (error, kind) => {
+      assert.equal(kind, "paused");
+      assert.match(String(error), /move-authentication-changed/);
+    },
     onRemoteAdvance: () => assert.fail("unexpected reconnect"),
   });
   journal.enqueue("optimistic", "optimistic");
   const journalKey = moveDeliveryStorageKey(scope);
-  connection = Object.assign(
-    /** @type {FixtureConnection} */ (
-      /** @type {unknown} */ (createTestConnection(dependencies))
-    ),
-    /** @satisfies {Partial<FixtureConnection>} */ ({
-      currentUid: "login",
-      loginUid: "login",
-      sessionEpoch: 1,
-      nextContextId: 2,
-      activeContext: context,
-      inviteId: "invite",
-      matchId: "invite",
-      latestInvite: {
-        inviteId: "invite",
-        hostId: "host",
-        guestId: paired ? "guest" : null,
-        hostRematches: { state: "open", indices: [1] },
-        guestRematches: { state: "open", indices: [1] },
-      },
-      myMatch: context.canWrite ? { ...initial, ...journal.latest } : null,
-      moveDeliveries: new Map([[journalKey, journal]]),
-      setSameProfilePlayerUid: noop,
-      getSameProfilePlayerUid() {
-        return connection.activeContext?.canWrite
-          ? connection.activeContext.actorUid
-          : null;
-      },
-      getPlayerProfileWithRetry(uid, isCurrent) {
-        profileReads.push({ uid, isCurrent });
-        return profile
-          ? profile(uid)
-          : Promise.resolve(canonicalProfile({ id: uid }));
-      },
-      observeInviteMetadata: noop,
-      observeInviteReactions: noop,
-      cleanupInviteMetadataObserver: noop,
-      cleanupInviteReactionObserver: noop,
-      refreshMoveDeliveries: noop,
-      refreshRematchEndDeliveries: noop,
-      flushPendingMoves: async () => assert.fail("unexpected move flush"),
-      logContextEvent: noop,
-    }),
-  );
-
-  const wagerHarness = createConnectionWagerClientHarness(connection, {
-    createWagerChannel: () => ({ stop: noop, requestRefresh: noop }),
+  class PassiveChannel {
+    usingSharedSocket = true;
+    stop() {}
+  }
+  const { wagerStore, materialStore, api } =
+    createWagerClientHarness().dependencies;
+  connection = createTestConnection({
+    ...dependencies,
+    InviteReactionChannel: PassiveChannel,
+    InviteMetadataChannel: PassiveChannel,
+    wager: {
+      wagerStore,
+      materialStore,
+      api,
+      createWagerChannel: () => ({ stop: noop, requestRefresh: noop }),
+    },
   });
-  connection.wagerClient = wagerHarness.client;
+  connection["getPlayerProfileWithRetry"] = (uid, isCurrent) => {
+    profileReads.push({ uid, isCurrent });
+    return profile
+      ? profile(uid)
+      : Promise.resolve(canonicalProfile({ id: uid }));
+  };
+  connection["journals"]["deliveries"].set(journalKey, journal);
+  const live = activateTestMatch(connection, context, {
+    guestId: paired ? "guest" : null,
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [1] },
+    myMatch: context.canWrite ? { ...initial, ...journal.latest } : null,
+  });
   return {
     connection,
+    live,
+    board: live.board,
     context,
     channels,
     deliveries,
@@ -207,7 +195,6 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
     profiles,
     reads,
     journal,
-    journalKey,
     ownUpdates,
     observerCount: () => counters.get("connectionObservers") ?? 0,
     /**
@@ -221,9 +208,9 @@ function harness({ role = "watch", paired = true, onMatch, profile } = {}) {
 
 test("spectators share one channel and cache both actor records before the first hydration callback", async () => {
   const h = harness();
-  h.connection.observeMatch("host", "invite");
-  h.connection.observeMatch("guest", "invite");
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe(["host"]);
+  h.board.observe(["guest"]);
+  h.board.observe(["guest"]);
   assert.equal(h.channels.length, 1);
   assert.equal(h.observerCount(), 1);
   assert.deepEqual(
@@ -266,7 +253,7 @@ test("spectators share one channel and cache both actor records before the first
 test("bootstrap hydrates both spectator actors immediately using one seeded subscription", () => {
   const h = harness();
   const seed = snapshot();
-  h.connection.observeMatch("host", "invite", h.context, seed, ["guest"]);
+  h.board.observe(["host", "guest"], seed);
   assert.equal(h.channels.length, 1);
   assert.equal(required(h.channels[0]).refreshes, 0);
   assert.equal(required(h.channels[0]).dependencies.initialSnapshot, seed);
@@ -287,12 +274,12 @@ test("bootstrap hydrates both spectator actors immediately using one seeded subs
 
 test("bootstrap hydrates an opponent with reconciled own moves before any network callback", () => {
   const h = harness({ role: "host" });
-  const own = h.connection.myMatch;
-  h.connection.observeMatch("guest", "invite", h.context, snapshot());
+  const own = h.board.own;
+  h.board.observe(["guest"], snapshot());
   assert.equal(h.deliveries.length, 1);
   assert.equal(required(h.deliveries[0]).playerId, "guest");
   assert.deepEqual(required(required(h.deliveries[0]).cached).hostMatch, own);
-  assert.equal(h.connection.observedMatchSnapshots.has("invite_host"), false);
+  assert.equal(h.board.player("host"), h.board.own);
   assert.equal(required(h.channels[0]).refreshes, 0);
 });
 
@@ -303,15 +290,8 @@ test("a superseded bootstrap stops actor delivery and profile work even before t
       bootstrapActive = false;
     },
   });
-  h.connection.observeMatch(
-    "host",
-    "invite",
-    h.context,
-    snapshot(),
-    ["guest"],
-    () => bootstrapActive,
-  );
-  assert.equal(h.connection.activeContext, h.context);
+  h.board.observe(["host", "guest"], snapshot(), () => bootstrapActive);
+  assert.equal(h.live.context, h.context);
   assert.equal(h.deliveries.length, 1);
   assert.equal(required(h.deliveries[0]).playerId, "host");
   assert.deepEqual(h.profileReads, []);
@@ -320,10 +300,10 @@ test("a superseded bootstrap stops actor delivery and profile work even before t
 
 test("participant pair delivery only observes the opponent and preserves optimistic actor state and journal", () => {
   const h = harness({ role: "host" });
-  const optimistic = h.connection.myMatch;
-  h.connection.observeMatch("host", "invite");
+  const optimistic = h.board.own;
+  h.board.observe(["host"]);
   assert.equal(h.channels.length, 0);
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe(["guest"]);
   required(h.channels[0]).emit(
     snapshot({ hostMatch: match("white", { fen: "behind" }) }),
   );
@@ -331,13 +311,13 @@ test("participant pair delivery only observes the opponent and preserves optimis
     h.deliveries.map((value) => value.playerId),
     ["guest"],
   );
-  assert.equal(h.connection.observedMatchSnapshots.has("invite_host"), false);
-  assert.equal(h.connection.myMatch, optimistic);
+  assert.equal(h.board.player("host"), h.board.own);
+  assert.equal(h.board.own, optimistic);
   assert.deepEqual(
     required(required(h.deliveries[0]).cached).hostMatch,
     optimistic,
   );
-  assert.equal(h.connection.moveDeliveries.get(h.journalKey), h.journal);
+  assert.equal(h.connection["journals"].find(h.journal.scope), h.journal);
   assert.equal(h.journal.hasPendingMoves, true);
 });
 
@@ -346,9 +326,9 @@ for (const role of /** @type {const} */ (["host", "guest"])) {
     const h = harness({ role });
     const opponent = role === "host" ? "guest" : "host";
     const side = role === "host" ? "hostMatch" : "guestMatch";
-    h.connection.observeMatch(opponent, "invite");
+    h.board.observe([opponent]);
     const channel = required(h.channels[0]);
-    const own = required(h.connection.myMatch);
+    const own = required(h.board.own);
     const advanced = {
       ...own,
       flatMovesString: "optimistic-z",
@@ -366,14 +346,11 @@ for (const role of /** @type {const} */ (["host", "guest"])) {
       fen: advanced.fen,
       flatMovesString: advanced.flatMovesString,
     });
-    assert.deepEqual(h.connection.myMatch, advanced);
-    assert.notEqual(h.connection.myMatch, advanced);
+    assert.deepEqual(h.board.own, advanced);
+    assert.notEqual(h.board.own, advanced);
     assert.deepEqual(required(h.deliveries[1]).cached?.[side], advanced);
     assert.ok(h.deliveries.every(({ playerId }) => playerId === opponent));
-    assert.equal(
-      h.connection.observedMatchSnapshots.has(`invite_${role}`),
-      false,
-    );
+    assert.equal(h.board.player(role), h.board.own);
     assert.equal(channel.refreshes, 0);
     assert.equal(channel.stops, 0);
     assert.deepEqual(h.reads, []);
@@ -382,8 +359,8 @@ for (const role of /** @type {const} */ (["host", "guest"])) {
 
 test("actor recovery preserves a local surrender without changing the remote record", () => {
   const h = harness({ role: "host" });
-  required(h.connection.myMatch).status = "surrendered";
-  h.connection.observeMatch("guest", "invite");
+  required(h.board.own).status = "surrendered";
+  h.board.observe(["guest"]);
   const actor = match("white", { flatMovesString: "optimistic-next" });
   required(h.channels[0]).emit(snapshot({ hostMatch: actor }));
   assert.equal(required(h.ownUpdates[0]).match.status, "surrendered");
@@ -394,9 +371,9 @@ test("timer and surrender updates preserve pending moves and do not replay their
   for (const role of /** @type {const} */ (["host", "guest"])) {
     const h = harness({ role });
     const side = role === "host" ? "hostMatch" : "guestMatch";
-    h.connection.observeMatch(role === "host" ? "guest" : "host", "invite");
+    h.board.observe([role === "host" ? "guest" : "host"]);
     const channel = required(h.channels[0]);
-    const local = required(h.connection.myMatch);
+    const local = required(h.board.own);
     const running = /** @type {const} */ ({
       state: "running",
       turnNumber: 2,
@@ -416,7 +393,7 @@ test("timer and surrender updates preserve pending moves and do not replay their
       { match: timer, movesAdvanced: false },
       { match: final, movesAdvanced: false },
     ]);
-    assert.deepEqual(h.connection.myMatch, final);
+    assert.deepEqual(h.board.own, final);
     assert.equal(h.journal.hasPendingMoves, true);
     assert.equal(h.journal.confirmationVersion, 0);
     assert.equal(h.journal.latest.flatMovesString, local.flatMovesString);
@@ -425,8 +402,8 @@ test("timer and surrender updates preserve pending moves and do not replay their
 
 test("null actors remain absent and later records hydrate without inventing moves or resetting a journal", () => {
   const h = harness();
-  h.connection.observeMatch("host", "invite");
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe(["host"]);
+  h.board.observe(["guest"]);
   required(h.channels[0]).emit(snapshot({ hostMatch: null, guestMatch: null }));
   assert.equal(h.deliveries.length, 0);
   assert.equal(h.connection.getCachedHistoricalMatchPair("invite"), null);
@@ -441,19 +418,20 @@ test("null actors remain absent and later records hydrate without inventing move
   required(h.channels[0]).emit(
     snapshot({ revision: 4, hostMatch: null, guestMatch: null }),
   );
-  assert.equal(h.connection.observedMatchSnapshots.size, 0);
+  assert.equal(h.board.player("host"), null);
+  assert.equal(h.board.player("guest"), null);
   assert.equal(h.deliveries.length, 3);
   assert.equal(h.journal.hasPendingMoves, true);
 });
 
 test("a late guest joins the existing spectator channel and requests current HTTP hydration", () => {
   const h = harness({ paired: false });
-  h.connection.observeMatch("host", "invite");
+  h.board.observe(["host"]);
   required(h.channels[0]).emit(
     snapshot({ guestPlayerId: null, guestMatch: null }),
   );
-  required(h.connection.latestInvite).guestId = "guest";
-  h.connection.observeMatch("guest", "invite");
+  h.live.invite.guestId = "guest";
+  h.board.observe(["guest"]);
   assert.equal(h.channels.length, 1);
   assert.equal(required(h.channels[0]).refreshes, 1);
   required(h.channels[0]).emit(snapshot({ revision: 2 }));
@@ -465,17 +443,13 @@ test("a late guest joins the existing spectator channel and requests current HTT
 
 test("a waiting host buffers the paired snapshot until the guest metadata agrees", async () => {
   const h = harness({ role: "host", paired: false });
-  h.connection.ensureMatchSyncSubscription(
-    h.context,
-    [],
-    snapshot({ guestPlayerId: null, guestMatch: null }),
-  );
+  h.board.observe([], snapshot({ guestPlayerId: null, guestMatch: null }));
   assert.equal(h.channels.length, 1);
   required(h.channels[0]).emit(snapshot({ revision: 2 }));
   assert.equal(h.deliveries.length, 0);
-  assert.equal(h.connection.observedMatchSnapshots.size, 0);
-  required(h.connection.latestInvite).guestId = "guest";
-  h.connection.observeMatch("guest", "invite");
+  assert.equal(h.board.player("guest"), null);
+  h.live.invite.guestId = "guest";
+  h.board.observe(["guest"]);
   assert.equal(h.channels.length, 1);
   assert.equal(required(h.channels[0]).refreshes, 0);
   assert.equal(h.deliveries.length, 1);
@@ -493,13 +467,9 @@ test("a waiting host buffers the paired snapshot until the guest metadata agrees
 
 test("a waiting host retains its socket and recovery read when metadata arrives first", () => {
   const h = harness({ role: "host", paired: false });
-  h.connection.ensureMatchSyncSubscription(
-    h.context,
-    [],
-    snapshot({ guestPlayerId: null, guestMatch: null }),
-  );
-  required(h.connection.latestInvite).guestId = "guest";
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe([], snapshot({ guestPlayerId: null, guestMatch: null }));
+  h.live.invite.guestId = "guest";
+  h.board.observe(["guest"]);
   assert.equal(h.channels.length, 1);
   assert.equal(required(h.channels[0]).refreshes, 1);
   assert.equal(h.deliveries.length, 0);
@@ -513,11 +483,13 @@ test("a waiting host retains its socket and recovery read when metadata arrives 
 
 test("spectator rematch navigation replaces the channel and ignores all old match callbacks", () => {
   const h = harness();
-  h.connection.observeMatch("host", "invite");
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe(["host"]);
+  h.board.observe(["guest"]);
   const previous = h.channels[0];
   required(previous).emit(snapshot());
   assert.equal(h.connection.tryNavigateWatchOnlyToLatestApprovedMatch(), true);
+  const rematchBoard = required(h.connection["live"]).board;
+  assert.notEqual(rematchBoard, h.board);
   assert.equal(required(previous).stops, 1);
   assert.equal(required(previous).signal.aborted, true);
   assert.equal(h.channels.length, 2);
@@ -527,28 +499,36 @@ test("spectator rematch navigation replaces the channel and ignores all old matc
     [...required(h.channels[1]).dependencies.requiredPlayerIds()],
     ["host", "guest"],
   );
-  assert.equal(h.observerCount(), 1);
-  assert.equal(h.connection.observedMatchSnapshots.size, 0);
+  assert.equal(h.observerCount(), 4);
+  assert.equal(h.board.player("host"), null);
+  assert.equal(h.board.player("guest"), null);
   required(previous).emit(snapshot({ revision: 100 }));
   assert.equal(h.deliveries.length, 2);
-  required(h.channels[1]).emit(snapshot({ matchId: "invite1" }));
+  assert.equal(rematchBoard.player("host"), null);
+  assert.equal(rematchBoard.player("guest"), null);
+  const rematch = snapshot({ matchId: "invite1" });
+  required(h.channels[1]).emit(rematch);
+  assert.deepEqual(rematchBoard.player("host"), rematch.hostMatch);
+  assert.deepEqual(rematchBoard.player("guest"), rematch.guestMatch);
   assert.equal(h.deliveries.length, 4);
   assert.equal(required(h.deliveries.at(-1)).matchId, "invite1");
   h.connection.detachFromMatchSession();
   assert.equal(required(h.channels[1]).stops, 1);
   assert.equal(h.observerCount(), 0);
-  assert.equal(h.connection.observedMatchSnapshots.size, 0);
+  assert.equal(rematchBoard.player("host"), null);
+  assert.equal(rematchBoard.player("guest"), null);
 });
 
 test("navigation during the first actor callback cannot deliver the second actor into the new view", () => {
   const h = harness({
     onMatch: (connection) => connection.detachFromMatchSession(),
   });
-  h.connection.observeMatch("host", "invite");
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe(["host"]);
+  h.board.observe(["guest"]);
   required(h.channels[0]).emit(snapshot());
   assert.equal(h.deliveries.length, 1);
-  assert.equal(h.connection.observedMatchSnapshots.size, 0);
+  assert.equal(h.board.player("host"), null);
+  assert.equal(h.board.player("guest"), null);
   assert.equal(required(h.channels[0]).stops, 1);
   assert.equal(h.observerCount(), 0);
 });
@@ -593,8 +573,8 @@ test("authentication replacement stops the channel and prevents late profile or 
   const { promise: profile, resolve: resolveProfile } = pendingProfile;
   const h = harness({ profile: () => profile });
   const unsubscribe = h.connection.subscribeToAuthChanges(() => {});
-  h.connection.observeMatch("host", "invite");
-  h.connection.observeMatch("guest", "invite");
+  h.board.observe(["host"]);
+  h.board.observe(["guest"]);
   h.emitAuth("other-login");
   assert.equal(required(h.channels[0]).stops, 1);
   assert.equal(h.observerCount(), 0);
@@ -603,23 +583,24 @@ test("authentication replacement stops the channel and prevents late profile or 
   await flush();
   assert.equal(h.profiles.length, 0);
   assert.equal(h.deliveries.length, 0);
-  assert.equal(h.connection.moveDeliveries.get(h.journalKey), h.journal);
+  assert.equal(h.connection["journals"].find(h.journal.scope), h.journal);
   unsubscribe();
 });
 
 test("mismatched invite, match or session epochs cannot update the active match cache", () => {
   const h = harness();
-  h.connection.observeMatch("host", "invite");
+  h.board.observe(["host"]);
   required(h.channels[0]).emit(snapshot({ inviteId: "other" }));
   required(h.channels[0]).emit(snapshot({ matchId: "invite1" }));
   required(h.channels[0]).emit(snapshot({ hostPlayerId: "other" }));
   required(h.channels[0]).emit(snapshot({ guestPlayerId: "other" }));
-  h.connection.sessionEpoch++;
+  assert.equal(h.board.player("host"), null);
+  h.connection.beginMatchSessionTeardown();
   required(h.channels[0]).emit(snapshot());
-  assert.equal(h.connection.observedMatchSnapshots.size, 0);
+  assert.equal(h.board.player("host"), null);
   assert.equal(h.deliveries.length, 0);
-  h.connection.stopObservingAllMatches();
-  h.connection.stopObservingAllMatches();
+  h.board.stop();
+  h.board.stop();
   assert.equal(required(h.channels[0]).stops, 1);
   assert.equal(h.observerCount(), 0);
 });

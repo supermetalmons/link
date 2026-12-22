@@ -40,34 +40,17 @@ async function fixture(run) {
         return dependencies.store;
       };
       globalThis.connectionLoginUidForTest = (connection) => {
-        /** @type {unknown} */
-        const context = Reflect.get(connection, "activeContext");
-        if (
-          !context ||
-          typeof context !== "object" ||
-          !("loginUid" in context) ||
-          typeof context.loginUid !== "string"
-        )
-          throw new Error("fixture-active-context-missing");
+        const context = connection.getActiveContextSnapshot();
+        if (!context) throw new Error("fixture-active-context-missing");
         return context.loginUid;
       };
       globalThis.connectionSubscriptionsForTest = (connection) => {
-        /** @type {unknown} */
-        const client = Reflect.get(connection, "wagerClient");
-        if (!client || typeof client !== "object")
-          throw new Error("fixture-wager-client-missing");
-        /** @type {unknown} */
-        const live = Reflect.get(connection, "live");
-        if (
-          !live ||
-          typeof live !== "object" ||
-          !("metadata" in live) ||
-          !("matches" in live)
-        )
-          throw new Error("fixture-live-session-missing");
-        /** @type {unknown} */
-        const wagers = Reflect.get(client, "inviteWagersSubscription");
-        return { metadata: live.metadata, wagers, match: live.matches };
+        const live = connection["live"];
+        return {
+          metadata: live?.metadata ?? null,
+          wagers: connection["wagerClient"]["inviteWagersSubscription"],
+          match: live?.board.observing ? live.board : null,
+        };
       };
       globalThis.failSessionStorage = (once = false) => {
         const open = indexedDB.open;

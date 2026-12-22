@@ -107,7 +107,6 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     flashbackStateGame: new Game(),
     watchOnlyListeners: new Set(),
     isWaitingForRematchResponse: false,
-    clearMoveHistoryFlipOverrideForCurrentSession: () => false,
     restoreLiveBoardView: () => assert.fail("unexpected live view"),
     setMoveHistorySelection: () => {},
     rematchViewing,
@@ -133,9 +132,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     ensureBoardViewInvariants: () => {},
     setNewBoard: () => {},
     boardViewDebugLogsEnabled: false,
-    hasMoveHistoryFlipOverrideForCurrentSession: () => false,
     getActiveRematchSeriesDescriptor: () => ({ activeMatchId: "invite2" }),
-    activeBoardShouldBeFlipped: () => false,
   };
   const context = Object.assign(
     dependencies,
@@ -165,6 +162,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   };
   return {
     ...api,
+    session,
     contexts,
     provisional: rematchViewing.seedProvisional,
     cached: (/** @type {string} */ matchId) =>
@@ -187,6 +185,46 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     },
   };
 }
+
+test("a pending archive preserves the live board until a successful switch", async () => {
+  for (const result of [null, pair()]) {
+    const pending = deferred();
+    const h = harness(() => pending.promise);
+    const { session } = h;
+    session.moveHistoryFlipOverrideEnabled = true;
+    session.moveHistoryFlipOverrideSessionId = session.boardRenderSessionId;
+    const before = { ...session };
+    const selection = h.navigate("invite");
+    assert.deepEqual({ ...session }, before);
+    pending.resolve(result);
+    assert.equal(await selection, !!result);
+    if (result) {
+      assert.equal(
+        session.boardRenderSessionId,
+        before.boardRenderSessionId + 1,
+      );
+      assert.equal(session.boardViewMode, "historicalView");
+      assert.equal(session.moveHistoryFlipOverrideEnabled, false);
+      assert.equal(h.displayed(), result);
+    } else {
+      assert.deepEqual({ ...session }, before);
+      assert.equal(h.displayed(), null);
+    }
+  }
+});
+
+test("a late archive cannot replace a newly rendered live board", async () => {
+  const pending = deferred();
+  const h = harness(() => pending.promise);
+  const selection = h.navigate("invite");
+  h.session.beginBoardRender(() => {});
+  const before = { ...h.session };
+  pending.resolve(pair());
+  assert.equal(await selection, false);
+  assert.deepEqual({ ...h.session }, before);
+  assert.equal(h.displayed(), null);
+  assert.equal(h.paints(), 0);
+});
 
 test("a late archive cannot replace a newer selection", async () => {
   for (const result of [pair(), null]) {

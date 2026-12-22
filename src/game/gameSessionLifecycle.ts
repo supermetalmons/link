@@ -13,7 +13,10 @@ interface SessionEffects {
   currentRoute: () => RouteState;
   connection: Pick<
     GameConnectionPort,
-    "setupConnection" | "setWagerViewMatchId" | "hasPendingInviteCreationFor"
+    | "setupConnection"
+    | "signInIfNeededAndConnectToGame"
+    | "setWagerViewMatchId"
+    | "hasPendingInviteCreationFor"
   >;
   board: Pick<
     typeof import("./board"),
@@ -174,7 +177,7 @@ export function createGameSessionLifecycle(
     if (mode !== "invite") effects.markContentReady(mode === "watch");
   }
 
-  async function go(override?: RouteState) {
+  async function go(override?: RouteState, skipAutojoin = false) {
     effects.batch(() => {
       session.cancelPreload();
       const route = override ?? effects.currentRoute();
@@ -182,7 +185,7 @@ export function createGameSessionLifecycle(
       resetBoard(false);
       resetMatch();
       session.isWaitingForInviteToGetAccepted = false;
-      const automatch = session.isAutomatchTarget(route);
+      const automatch = !skipAutojoin && session.isAutomatchTarget(route);
       session.pendingAutomatch = null;
       session.flashbackMode = false;
       session.clearInputsAndResult();
@@ -199,7 +202,11 @@ export function createGameSessionLifecycle(
       effects.setupBotStrength();
       board.setBotStrengthControlVisible(false);
       effects.installSeed(route);
-      connection.setupConnection(false, route);
+      if (skipAutojoin && route.mode === "invite" && route.inviteId) {
+        connection.signInIfNeededAndConnectToGame(route.inviteId, false);
+      } else {
+        connection.setupConnection(false, route);
+      }
       startRoute(route, automatch);
     });
   }

@@ -3,6 +3,7 @@ import {
   createBoardAppearance,
 } from "../src/game/boardAppearance.ts";
 import {
+  activateTestMatch,
   createTestConnection,
   createTestSessionAuth,
   createTestSessionUser,
@@ -46,46 +47,17 @@ const { batchGameControlsUpdates } =
 /** @typedef {import("@mons/shared/match-presentation").MatchPresentation} Presentation */
 /** @typedef {ConstructorParameters<typeof import("../src/connection/inviteReactionChannel.ts").InviteReactionChannel>[0]} RoomDependencies */
 /** @typedef {RoomDependencies & Required<Pick<RoomDependencies, "onPresentationSnapshot">>} PresentationRoom */
-/** @typedef {{-readonly [K in keyof import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext]: import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext[K]} & {actorUid: string}} FixtureContext */
-/** @typedef {Omit<Partial<import("@mons/shared/game-sessions").GameSessionMatch>, "status" | "timer"> & {fen: string; status: string; timer?: string | import("@mons/shared/timers").MatchTimer}} LocalMatchProbe */
-/**
- * @typedef {object} ConnectionMethods
- * @property {ConnectionContract["observeInviteReactions"]} observeInviteReactions
- * @property {ConnectionContract["cleanupInviteReactionObserver"]} cleanupInviteReactionObserver
- * @property {ConnectionContract["getMatchPresentation"]} getMatchPresentation
- * @property {ConnectionContract["updateEmoji"]} updateEmoji
- * @property {ConnectionContract["surrender"]} surrender
- * @property {ConnectionContract["updateRatings"]} updateRatings
- * @property {ConnectionContract["applyMatchSyncSnapshot"]} applyMatchSyncSnapshot
- * @property {ConnectionContract["getOpponentId"]} getOpponentId
- * @property {ConnectionContract["getCurrentInviteEventId"]} getCurrentInviteEventId
- * @property {ConnectionContract["ensureAuthenticated"]} ensureAuthenticated
- * @property {ConnectionContract["notifyNavigationGamesChanged"]} notifyNavigationGamesChanged
- * @property {ConnectionContract["moveDeliveryScope"]} moveDeliveryScope
- * @property {ConnectionContract["isCurrentAuthUser"]} isCurrentAuthUser
- * @property {ConnectionContract["requireWritableContext"]} requireWritableContext
- * @property {ConnectionContract["createMatchContextGuard"]} createMatchContextGuard
- * @property {ConnectionContract["isContextActive"]} isContextActive
- * @property {ConnectionContract["getUserBoundAuthTokenProvider"]} getUserBoundAuthTokenProvider
- * @property {ConnectionContract["flushPendingMoves"]} flushPendingMoves
- * @property {ConnectionContract["logContextEvent"]} logContextEvent
- * @property {ConnectionContract["updateStoredEmoji"]} updateStoredEmoji
- * @property {ConnectionContract["signIn"]} signIn
- * @property {ConnectionContract["connectToGame"]} connectToGame
- */
-/** @typedef {ConnectionMethods & {
- * db?: Record<string, never>;
- * myMatch: LocalMatchProbe | null; activeContext: FixtureContext | null;
- * latestInvite?: Pick<import("@mons/shared/invite-metadata").InviteMetadataSnapshot, "hostId" | "guestId"> | null;
- * matchPresentations: Map<string, Presentation>; confirmedSurrenders: Set<string>; pendingSurrenders: Map<string, Promise<void>>; pendingMatchCompletions: ConnectionContract["pendingMatchCompletions"];
- * eventClient: Pick<ConnectionContract["eventClient"], "syncEventStateAfterMatch">;
- * moveDeliveries: ConnectionContract["moveDeliveries"]; observedMatchSnapshots?: Map<string, LocalMatchProbe>;
- * sessionEpoch: number; admission: ConnectionContract["admission"];
- * live: ConnectionContract["live"];
- * }} FixtureConnection */
-/** @param {FixtureContext | null | undefined} value @returns {value is FixtureContext & {canWrite: true}} */
-const writableContext = (value) =>
-  value != null && value.canWrite === true && !!value.actorUid;
+const actorContext = {
+  contextId: 1,
+  sessionEpoch: 1,
+  inviteId: "invite",
+  matchId: "invite",
+  loginUid: "login-alias",
+  actorUid: "actor",
+  canWrite: true,
+  role: /** @type {const} */ ("host"),
+  createdAtMs: 0,
+};
 /** @param {RoomDependencies} value @returns {value is PresentationRoom} */
 const hasPresentationCallback = (value) =>
   typeof value.onPresentationSnapshot === "function";
@@ -136,14 +108,10 @@ function connectionHarness({ paired = true } = {}) {
   const profileUpdates = [];
   /** @type {Array<Parameters<typeof import("../src/services/matchPresentationApi.ts").readMatchPresentationViaApi>>} */
   const reads = [];
-  /** @type {LocalMatchProbe} */
-  const storedMatch = {
-    emojiId: 1,
-    aura: "none",
-    status: "active",
+  const storedMatch = canonicalMatch({
     fen: "unchanged",
     flatMovesString: "moves",
-  };
+  });
   /** @type {PresentationRoom | undefined} */
   let room;
   class Channel {
@@ -196,48 +164,23 @@ function connectionHarness({ paired = true } = {}) {
     },
     storage: { getPlayerEmojiAura: () => "none" },
   };
-  /** @type {FixtureConnection} */
-  const connection = Object.assign(
-    /** @type {FixtureConnection} */ (
-      /** @type {unknown} */ (createTestConnection(services))
-    ),
-    /** @satisfies {Partial<FixtureConnection>} */ ({
-      sessionEpoch: 1,
-      myMatch: { ...storedMatch },
-      activeContext: {
-        contextId: 1,
-        sessionEpoch: 1,
-        inviteId: "invite",
-        matchId: "invite",
-        loginUid: "login-alias",
-        actorUid: "actor",
-        canWrite: true,
-        role: "host",
-        createdAtMs: 0,
-      },
-      latestInvite: { hostId: "actor", guestId: paired ? "guest" : null },
-      /**
-       * @param {number} contextId
-       */
-      isContextActive(contextId) {
-        return this.activeContext?.contextId === contextId;
-      },
-      requireWritableContext() {
-        const context = this.activeContext;
-        assert.ok(writableContext(context));
-        return context;
-      },
-      createMatchContextGuard: () => () => true,
-      flushPendingMoves: async () => {},
-      logContextEvent: () => {},
-      updateStoredEmoji: (...args) => {
-        profileUpdates.push(args);
-      },
-    }),
+  const connection = createTestConnection(services);
+  connection.updateStoredEmoji = (...args) => {
+    profileUpdates.push(args);
+  };
+  const current = activateTestMatch(
+    connection,
+    { ...actorContext },
+    {
+      hostId: "actor",
+      guestId: paired ? "guest" : null,
+      myMatch: storedMatch,
+    },
   );
-  connection.observeInviteReactions();
+  current.startReactions();
   return {
     connection,
+    live: () => current,
     room: () => required(room),
     pendingRead,
     pendingSave,
@@ -256,10 +199,10 @@ test("actual connection hydrates before pairing and isolates optimistic appearan
   assert.equal(h.reads.length, 1);
   h.pendingRead.resolve({ ok: true, presentation: snapshot(appearance()) });
   await flush();
-  const seed = { ...required(h.connection.myMatch) };
+  const seed = { ...required(h.live().board.own) };
   h.connection.updateEmoji(1002, false, "rainbow");
   assert.deepEqual(h.profileUpdates, [[1002, "rainbow"]]);
-  assert.deepEqual(h.connection.myMatch, seed);
+  assert.deepEqual(h.connection["myMatch"], seed);
   assert.equal(h.writes.length, 0);
   assert.equal(
     required(h.connection.getMatchPresentation("invite", "actor")).emojiId,
@@ -267,7 +210,7 @@ test("actual connection hydrates before pairing and isolates optimistic appearan
   );
   assert.equal(required(h.saves[0])[2].expectedRevision, 1);
   h.room().onPresentationSnapshot(snapshot(appearance(1, 1)));
-  h.connection.myMatch = { ...seed, emojiId: 9 };
+  h.live().board.own = { ...seed, emojiId: 9 };
   assert.equal(
     required(h.connection.getMatchPresentation("invite", "actor")).emojiId,
     1002,
@@ -298,7 +241,7 @@ test("actual connection hydrates before pairing and isolates optimistic appearan
       playerId: "actor",
     },
   ]);
-  h.connection.cleanupInviteReactionObserver();
+  h.connection.detachFromMatchSession();
 });
 
 function surrenderHarness() {
@@ -360,45 +303,53 @@ function surrenderHarness() {
       return pendingSurrender.promise;
     },
   };
-  /** @type {FixtureConnection} */
-  const connection = Object.assign(
-    /** @type {FixtureConnection} */ (
-      /** @type {unknown} */ (createTestConnection(services))
-    ),
-    /** @satisfies {Partial<FixtureConnection>} */ ({
-      getOpponentId: () => "opponent",
-      getCurrentInviteEventId: () => "event",
-      ensureAuthenticated: async () => {},
-      notifyNavigationGamesChanged: () => {},
-      latestInvite: { hostId: "actor", guestId: "opponent" },
-      myMatch: {
+  /** @type {((snapshot: typeof canonicalSnapshot) => void) | undefined} */
+  let deliver;
+  const connection = createTestConnection({
+    ...services,
+    MatchSyncChannel: class {
+      /** @param {ConstructorParameters<typeof import("../src/connection/matchSyncChannel.ts").MatchSyncChannel>[0]} options */
+      constructor(options) {
+        deliver = options.onSnapshot;
+      }
+      stop() {}
+    },
+  });
+  connection["flushPendingMoves"] = async () => {};
+  connection.connectToGame = (...args) => {
+    reconnects.push(args);
+  };
+  connection["logContextEvent"] = (event) => {
+    if (event.startsWith("ctx.write.")) events.push(event);
+  };
+  const live = () => required(connection["live"]);
+  /** @param {Partial<import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext>} [patch] */
+  function replace(patch = {}) {
+    const previous = connection.getActiveContextSnapshot();
+    const context = {
+      ...actorContext,
+      ...previous,
+      contextId: (previous?.contextId ?? 0) + 1,
+      ...patch,
+    };
+    return activateTestMatch(connection, context, {
+      hostId: "actor",
+      guestId: "opponent",
+      eventId: "event",
+      myMatch: canonicalMatch({
         fen: "current-fen",
         flatMovesString: "current-moves",
-        status: "",
-        timer: "current-timer",
         emojiId: 7,
         aura: "rainbow",
-      },
-      sessionEpoch: 1,
-      activeContext: {
-        contextId: 1,
-        sessionEpoch: 1,
-        inviteId: "invite",
-        matchId: "invite",
-        loginUid: "login-alias",
-        actorUid: "actor",
-        canWrite: true,
-        role: "host",
-        createdAtMs: 0,
-      },
-      logContextEvent: (event) => events.push(event),
-      flushPendingMoves: async () => {},
-      connectToGame: async (...args) => {
-        reconnects.push(args);
-      },
-    }),
-  );
-  connection.eventClient.syncEventStateAfterMatch = async (
+      }),
+    });
+  }
+  replace();
+  const observe = () => {
+    live().board.observe([]);
+    required(deliver)(canonicalSnapshot);
+  };
+  connection["eventClient"].syncEventStateAfterMatch = async (
     eventId,
     matchId,
   ) => {
@@ -407,6 +358,9 @@ function surrenderHarness() {
   };
   return {
     connection,
+    live,
+    replace,
+    observe,
     pendingSurrender,
     pendingRating,
     rating,
@@ -427,12 +381,12 @@ function surrenderHarness() {
 test("match completion advances its captured event after moves commit while ratings are pending", async () => {
   const h = surrenderHarness();
   const moves = deferred();
-  h.connection.flushPendingMoves = () => moves.promise;
+  h.connection["flushPendingMoves"] = () => moves.promise;
   const completion = h.connection.updateRatings();
   await flush();
   assert.deepEqual(h.syncRequests, []);
   assert.deepEqual(h.ratingRequests, []);
-  required(h.connection.activeContext).matchId = "another-match";
+  h.replace({ matchId: "another-match" });
   h.connection.getCurrentInviteEventId = () => "another-event";
   moves.resolve();
   await flush();
@@ -463,7 +417,7 @@ test("surrender acknowledgement precedes both event progression and ratings", as
   assert.equal(h.ratingRequests.length, 1);
   h.pendingRating.resolve({ ok: true });
   await completion;
-  assert.equal(h.connection.pendingSurrenders.size, 0);
+  assert.equal(h.connection["pendingSurrenders"].size, 0);
 });
 
 test("uncertain surrender failure does not send premature event or rating updates", async () => {
@@ -495,20 +449,11 @@ test("a failed surrender reconciliation resumes completion from the canonical re
   h.pendingSurrender.reject(new Error("lost-response"));
   await failed;
   await flush();
-  assert.equal(h.connection.pendingMatchCompletions.size, 1);
+  assert.equal(h.connection["pendingMatchCompletions"].size, 1);
   assert.equal(h.ratingRequests.length, 0);
-  h.connection.sessionEpoch++;
-  h.connection.activeContext = {
-    ...required(h.connection.activeContext),
-    contextId: 2,
-    sessionEpoch: h.connection.sessionEpoch,
-  };
-  const observe = () =>
-    h.connection.applyMatchSyncSnapshot(
-      required(h.connection.activeContext),
-      h.canonicalSnapshot,
-      new Set(["opponent"]),
-    );
+  h.connection["sessionEpoch"]++;
+  h.replace({ contextId: 2, sessionEpoch: h.connection["sessionEpoch"] });
+  const { observe } = h;
   observe();
   assert.equal(h.ratingRequests.length, 0);
   h.canonicalSnapshot.hostMatch = canonicalMatch({ status: "surrendered" });
@@ -517,10 +462,10 @@ test("a failed surrender reconciliation resumes completion from the canonical re
   await flush();
   assert.equal(h.ratingRequests.length, 1);
   assert.deepEqual(h.syncRequests, [{ eventId: "event", matchId: "invite" }]);
-  assert.equal(h.connection.confirmedSurrenders.size, 0);
+  assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
   h.pendingRating.resolve({ ok: true });
   await flush();
-  assert.equal(h.connection.pendingMatchCompletions.size, 0);
+  assert.equal(h.connection["pendingMatchCompletions"].size, 0);
   observe();
   assert.equal(h.ratingRequests.length, 1);
 });
@@ -544,28 +489,19 @@ for (const hostColor of /** @type {const} */ (["white", "black"])) {
         h.canonicalSnapshot,
         canonicalScoreMatchPair({ hostColor }),
       );
-      const observe = () =>
-        h.connection.applyMatchSyncSnapshot(
-          required(h.connection.activeContext),
-          h.canonicalSnapshot,
-          new Set(["opponent"]),
-        );
+      const { observe } = h;
       if (evidence === "early-snapshot") {
         observe();
-        h.connection.activeContext = null;
+        h.connection.detachFromMatchSession();
         h.connection.getCurrentInviteEventId = () => "another-event";
       }
       h.pendingSurrender.reject(new Error("surrender-unavailable"));
       if (failed) {
         await failed;
         assert.equal(h.ratingRequests.length, 0);
-        assert.equal(h.connection.pendingMatchCompletions.size, 1);
-        h.connection.sessionEpoch++;
-        h.connection.activeContext = {
-          ...required(h.connection.activeContext),
-          contextId: 2,
-          sessionEpoch: h.connection.sessionEpoch,
-        };
+        assert.equal(h.connection["pendingMatchCompletions"].size, 1);
+        h.connection["sessionEpoch"]++;
+        h.replace({ contextId: 2, sessionEpoch: h.connection["sessionEpoch"] });
         observe();
         observe();
       }
@@ -581,11 +517,11 @@ for (const hostColor of /** @type {const} */ (["white", "black"])) {
       assert.deepEqual(h.syncRequests, [
         { eventId: "event", matchId: "invite" },
       ]);
-      assert.equal(h.connection.confirmedSurrenders.size, 0);
+      assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
       h.pendingRating.resolve({ ok: true });
       if (!failed) assert.deepEqual(await completion, { ok: true });
       await flush();
-      assert.equal(h.connection.pendingMatchCompletions.size, 0);
+      assert.equal(h.connection["pendingMatchCompletions"].size, 0);
     });
   }
 }
@@ -613,16 +549,12 @@ test("unconfirmed or malformed score snapshots cannot settle a failed surrender"
     await flush();
     h.pendingSurrender.reject(new Error("surrender-unavailable"));
     await failed;
-    h.connection.applyMatchSyncSnapshot(
-      required(h.connection.activeContext),
-      h.canonicalSnapshot,
-      new Set(["opponent"]),
-    );
+    h.observe();
     await flush();
     assert.deepEqual(h.ratingRequests, []);
     assert.deepEqual(h.syncRequests, []);
-    assert.equal(h.connection.confirmedSurrenders.size, 0);
-    assert.equal(h.connection.pendingMatchCompletions.size, 1);
+    assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
+    assert.equal(h.connection["pendingMatchCompletions"].size, 1);
   }
 });
 
@@ -638,13 +570,9 @@ test("terminal evidence received before surrender failure survives navigation", 
     color: "black",
     timer: { state: "finished" },
   });
-  h.connection.applyMatchSyncSnapshot(
-    required(h.connection.activeContext),
-    h.canonicalSnapshot,
-    new Set(["opponent"]),
-  );
+  h.observe();
   assert.equal(h.ratingRequests.length, 0);
-  h.connection.activeContext = null;
+  h.connection.detachFromMatchSession();
   h.connection.getCurrentInviteEventId = () => "another-event";
   h.pendingSurrender.reject(new Error("lost-response"));
   await flush();
@@ -659,7 +587,7 @@ test("terminal evidence received before surrender failure survives navigation", 
   assert.deepEqual(h.syncRequests, [{ eventId: "event", matchId: "invite" }]);
   h.pendingRating.resolve({ ok: true });
   await completion;
-  assert.equal(h.connection.pendingMatchCompletions.size, 0);
+  assert.equal(h.connection["pendingMatchCompletions"].size, 0);
 });
 
 test("a failed recovery settlement remains retryable on the next canonical reconnect", async () => {
@@ -675,12 +603,7 @@ test("a failed recovery settlement remains retryable on the next canonical recon
     );
     await flush();
     h.canonicalSnapshot.hostMatch = canonicalMatch({ status: "surrendered" });
-    const observe = () =>
-      h.connection.applyMatchSyncSnapshot(
-        required(h.connection.activeContext),
-        h.canonicalSnapshot,
-        new Set(["opponent"]),
-      );
+    const observe = () => h.observe();
     if (earlyEvidence) observe();
     h.pendingSurrender.reject(new Error("lost-response"));
     await flush();
@@ -689,13 +612,13 @@ test("a failed recovery settlement remains retryable on the next canonical recon
     h.pendingRating.reject(new Error("rating-unavailable"));
     await failed;
     await flush();
-    assert.equal(h.connection.pendingMatchCompletions.size, 1);
+    assert.equal(h.connection["pendingMatchCompletions"].size, 1);
     h.rating.submit = async () => ({ ok: true });
     observe();
     observe();
     await flush();
     assert.equal(h.ratingRequests.length, 2);
-    assert.equal(h.connection.pendingMatchCompletions.size, 0);
+    assert.equal(h.connection["pendingMatchCompletions"].size, 0);
   }
 });
 
@@ -710,8 +633,8 @@ test("a later game completion can supersede an unconfirmed failed surrender", as
   h.pendingSurrender.reject(new Error("surrender-unavailable"));
   await failed;
   await flush();
-  assert.equal(h.connection.pendingSurrenders.size, 0);
-  assert.equal(h.connection.pendingMatchCompletions.size, 1);
+  assert.equal(h.connection["pendingSurrenders"].size, 0);
+  assert.equal(h.connection["pendingMatchCompletions"].size, 1);
   assert.equal(h.ratingRequests.length, 0);
   const completion = h.connection.updateRatings();
   await flush();
@@ -719,7 +642,7 @@ test("a later game completion can supersede an unconfirmed failed surrender", as
   assert.deepEqual(h.syncRequests, [{ eventId: "event", matchId: "invite" }]);
   h.pendingRating.resolve({ ok: true });
   assert.deepEqual(await completion, { ok: true });
-  assert.equal(h.connection.pendingMatchCompletions.size, 0);
+  assert.equal(h.connection["pendingMatchCompletions"].size, 0);
 });
 
 test("deferred completion rejects other matches, participants, and replacement auth sessions", async () => {
@@ -735,7 +658,7 @@ test("deferred completion rejects other matches, participants, and replacement a
   await flush();
   h.canonicalSnapshot.hostMatch = canonicalMatch({ status: "surrendered" });
   const recovery = required(
-    [...h.connection.pendingMatchCompletions.values()][0],
+    [...h.connection["pendingMatchCompletions"].values()][0],
   );
   for (const snapshot of [
     { ...h.canonicalSnapshot, inviteId: "other" },
@@ -751,7 +674,7 @@ test("deferred completion rejects other matches, participants, and replacement a
   await flush();
   assert.equal(h.ratingRequests.length, 0);
   assert.deepEqual(h.syncRequests, []);
-  assert.equal(h.connection.pendingMatchCompletions.size, 0);
+  assert.equal(h.connection["pendingMatchCompletions"].size, 0);
 });
 
 test("a lost surrender response progresses only after the actor's canonical surrender is confirmed", async () => {
@@ -789,7 +712,7 @@ test("a lost surrender response progresses only after the actor's canonical surr
     await completion;
     assert.deepEqual(h.events, ["ctx.write.success"]);
     assert.deepEqual(h.reconnects, []);
-    assert.equal(h.connection.pendingSurrenders.size, 0);
+    assert.equal(h.connection["pendingSurrenders"].size, 0);
   }
 });
 
@@ -826,12 +749,12 @@ test("surrender losing a terminal-state race still settles the captured match wi
       assert.deepEqual(h.syncRequests, [
         { eventId: "event", matchId: "invite" },
       ]);
-      assert.equal(h.connection.confirmedSurrenders.size, 0);
+      assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
       assert.deepEqual(h.reconnects, [["login-alias", "invite", false]]);
       assert.deepEqual(h.events, []);
       h.pendingRating.resolve({ ok: true });
       assert.deepEqual(await completion, { ok: true });
-      assert.equal(h.connection.pendingSurrenders.size, 0);
+      assert.equal(h.connection["pendingSurrenders"].size, 0);
     }
   }
 });
@@ -863,7 +786,7 @@ test("surrender reconciliation rejects another match or an absent actor", async 
     assert.equal(h.recoveryReads.length, 1);
     assert.deepEqual(h.syncRequests, []);
     assert.deepEqual(h.ratingRequests, []);
-    assert.equal(h.connection.confirmedSurrenders.size, 0);
+    assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
   }
 });
 
@@ -890,14 +813,14 @@ test("surrender reconciliation cannot read or confirm under a replacement authen
     assert.equal(h.recoveryReads.length, duringRead ? 1 : 0);
     assert.deepEqual(h.syncRequests, []);
     assert.deepEqual(h.ratingRequests, []);
-    assert.equal(h.connection.confirmedSurrenders.size, 0);
+    assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
   }
 });
 
 test("completion cannot dispatch under a replacement authentication session", async () => {
   const h = surrenderHarness();
   const moves = deferred();
-  h.connection.flushPendingMoves = () => moves.promise;
+  h.connection["flushPendingMoves"] = () => moves.promise;
   const failure = assert.rejects(
     h.connection.updateRatings(),
     /authentication-changed/,
@@ -923,7 +846,7 @@ test("non-event completions do not synchronize events", async () => {
 
 test("event synchronization failure does not fail completed rating processing", async () => {
   const h = surrenderHarness();
-  h.connection.eventClient.syncEventStateAfterMatch = async () => {
+  h.connection["eventClient"].syncEventStateAfterMatch = async () => {
     throw new Error("event-sync-unavailable");
   };
   const completion = h.connection.updateRatings();
@@ -934,9 +857,9 @@ test("event synchronization failure does not fail completed rating processing", 
 
 test("surrender immediately updates only local status and queues the captured actor through the API", async () => {
   const h = surrenderHarness();
-  const previous = { ...h.connection.myMatch };
+  const previous = { ...h.connection["myMatch"] };
   assert.equal(h.connection.surrender(), true);
-  assert.deepEqual(h.connection.myMatch, {
+  assert.deepEqual(h.connection["myMatch"], {
     ...previous,
     status: "surrendered",
   });
@@ -952,10 +875,10 @@ test("surrender immediately updates only local status and queues the captured ac
     ],
   );
   assert.deepEqual(h.events, []);
-  h.connection.myMatch.fen = "newer-fen";
+  required(h.live().board.own).fen = "newer-fen";
   h.pendingSurrender.resolve(surrenderReceipt());
   await flush();
-  assert.equal(h.connection.myMatch.fen, "newer-fen");
+  assert.equal(required(h.live().board.own).fen, "newer-fen");
   assert.deepEqual(h.events, ["ctx.write.success"]);
 });
 
@@ -981,13 +904,13 @@ test("a new surrender binds to the current session for the matching login", asyn
 test("surrender leaves local state unchanged without a match, writable context, or matching login", () => {
   for (const invalidate of /** @satisfies {Array<(h: ReturnType<typeof surrenderHarness>) => void>} */ ([
     (h) => {
-      h.connection.myMatch = null;
+      h.live().board.own = null;
     },
     (h) => {
-      h.connection.activeContext = null;
+      h.connection.detachFromMatchSession();
     },
     (h) => {
-      required(h.connection.activeContext).canWrite = false;
+      h.replace({ canWrite: false });
     },
     (h) => {
       h.sessionAuth.emit(null);
@@ -998,9 +921,9 @@ test("surrender leaves local state unchanged without a match, writable context, 
   ])) {
     const h = surrenderHarness();
     invalidate(h);
-    const previous = structuredClone(h.connection.myMatch);
+    const previous = structuredClone(h.connection["myMatch"]);
     assert.equal(h.connection.surrender(), false);
-    assert.deepEqual(h.connection.myMatch, previous);
+    assert.deepEqual(h.connection["myMatch"], previous);
     assert.equal(h.requests.length, 0);
   }
 });
@@ -1011,7 +934,7 @@ test("surrender failure reconciles through reconnect without assuming the optimi
   await flush();
   h.pendingSurrender.reject(new Error("Gameplay request timed out."));
   await flush();
-  assert.equal(required(h.connection.myMatch).status, "surrendered");
+  assert.equal(required(h.connection["myMatch"]).status, "surrendered");
   assert.deepEqual(h.events, ["ctx.write.fail"]);
   assert.deepEqual(h.reconnects, [["login-alias", "invite", false]]);
 });
@@ -1019,24 +942,16 @@ test("surrender failure reconciles through reconnect without assuming the optimi
 test("late surrender success and failure cannot affect a different match, invite, actor, or user", async () => {
   for (const invalidate of /** @satisfies {Array<(h: ReturnType<typeof surrenderHarness>) => void>} */ ([
     (h) => {
-      required(h.connection.activeContext).matchId = "invite1";
+      h.replace({ matchId: "invite1" });
     },
     (h) => {
-      required(h.connection.activeContext).inviteId = "another-invite";
+      h.replace({ inviteId: "another-invite" });
     },
     (h) => {
-      h.connection.activeContext = {
-        ...required(h.connection.activeContext),
-        actorUid: "another-actor",
-        contextId: 2,
-      };
+      h.replace({ actorUid: "another-actor", contextId: 2 });
     },
     (h) => {
-      h.connection.activeContext = {
-        ...required(h.connection.activeContext),
-        loginUid: "another-login",
-        contextId: 2,
-      };
+      h.replace({ loginUid: "another-login", contextId: 2 });
     },
     (h) => {
       h.sessionAuth.emit(null);
@@ -1050,16 +965,16 @@ test("late surrender success and failure cannot affect a different match, invite
       assert.equal(h.connection.surrender(), true);
       await flush();
       invalidate(h);
-      h.connection.myMatch = { status: "", fen: "another-match" };
+      h.live().board.own = canonicalMatch({ fen: "another-match" });
       if (reject) h.pendingSurrender.reject(new Error("unavailable"));
       else h.pendingSurrender.resolve(surrenderReceipt());
       await flush();
       assert.deepEqual(h.events, []);
       assert.deepEqual(h.reconnects, []);
-      assert.deepEqual(h.connection.myMatch, {
-        status: "",
-        fen: "another-match",
-      });
+      assert.deepEqual(
+        h.connection["myMatch"],
+        canonicalMatch({ status: "active", fen: "another-match" }),
+      );
     }
   }
 });
@@ -1067,35 +982,34 @@ test("late surrender success and failure cannot affect a different match, invite
 test("late surrender success restores status and refreshes the same board after context or session replacement", async () => {
   for (const renew of /** @satisfies {Array<(h: ReturnType<typeof surrenderHarness>) => void>} */ ([
     (h) => {
-      h.connection.activeContext = {
-        ...required(h.connection.activeContext),
-        contextId: 2,
-      };
+      h.replace({ contextId: 2 });
     },
     (h) => {
-      h.connection.sessionEpoch = 2;
-      h.connection.activeContext = {
-        ...required(h.connection.activeContext),
-        sessionEpoch: 2,
-      };
+      h.connection["sessionEpoch"] = 2;
+      h.replace({ sessionEpoch: 2 });
     },
   ])) {
     const h = surrenderHarness();
-    const scope = h.connection.moveDeliveryScope(
-      required(h.connection.activeContext),
-    );
+    const scope = {
+      loginUid: "login-alias",
+      inviteId: "invite",
+      matchId: "invite",
+      playerId: "actor",
+    };
     assert.equal(h.connection.surrender(), true);
     await flush();
     renew(h);
-    h.connection.myMatch = { status: "", fen: "reconnected-fen" };
+    h.live().board.own = canonicalMatch({ fen: "reconnected-fen" });
     h.pendingSurrender.resolve(surrenderReceipt());
     await flush();
-    assert.deepEqual(h.connection.myMatch, {
-      status: "surrendered",
-      fen: "reconnected-fen",
-    });
+    assert.deepEqual(
+      h.connection["myMatch"],
+      canonicalMatch({ status: "surrendered", fen: "reconnected-fen" }),
+    );
     assert.equal(
-      h.connection.confirmedSurrenders.has(moveDeliveryStorageKey(scope)),
+      h.connection["journals"]["confirmedSurrenders"].has(
+        moveDeliveryStorageKey(scope),
+      ),
       true,
     );
     assert.deepEqual(h.events, []);
@@ -1106,36 +1020,36 @@ test("late surrender success restores status and refreshes the same board after 
 test("late surrender failure retains the original context and session guard", async () => {
   for (const invalidate of /** @satisfies {Array<(h: ReturnType<typeof surrenderHarness>) => void>} */ ([
     (h) => {
-      required(h.connection.activeContext).contextId += 1;
+      h.replace();
     },
     (h) => {
-      h.connection.sessionEpoch += 1;
+      h.connection["sessionEpoch"] += 1;
     },
   ])) {
     const h = surrenderHarness();
     assert.equal(h.connection.surrender(), true);
     await flush();
     invalidate(h);
-    h.connection.myMatch = { status: "", fen: "reconnected-fen" };
+    h.live().board.own = canonicalMatch({ fen: "reconnected-fen" });
     h.pendingSurrender.reject(new Error("unavailable"));
     await flush();
     assert.deepEqual(h.events, []);
     assert.deepEqual(h.reconnects, []);
-    assert.deepEqual(h.connection.myMatch, {
-      status: "",
-      fen: "reconnected-fen",
-    });
-    assert.equal(h.connection.confirmedSurrenders.size, 0);
+    assert.deepEqual(
+      h.connection["myMatch"],
+      canonicalMatch({ status: "active", fen: "reconnected-fen" }),
+    );
+    assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
   }
 });
 
 test("surrender recovery keeps the original guard while reconnect authentication is pending", async () => {
   for (const invalidate of /** @satisfies {Array<(h: ReturnType<typeof surrenderHarness>) => void>} */ ([
     (h) => {
-      required(h.connection.activeContext).matchId = "invite1";
+      h.replace({ matchId: "invite1" });
     },
     (h) => {
-      h.connection.sessionEpoch += 1;
+      h.connection["sessionEpoch"] += 1;
     },
     (h) => {
       h.sessionAuth.emit(null);
@@ -1157,14 +1071,14 @@ test("surrender recovery keeps the original guard while reconnect authentication
     pendingSignIn.resolve("login-alias");
     await flush();
     assert.deepEqual(h.reconnects, []);
-    assert.equal(h.connection.admission, null);
+    assert.equal(h.live().recovering, false);
   }
 });
 
 test("resign confirmation retains immediate UI handling only when submission was queued", async () => {
   for (const writable of [false, true]) {
     const h = surrenderHarness();
-    if (!writable) h.connection.myMatch = null;
+    if (!writable) h.live().board.own = null;
     /** @type {Array<[boolean, string]>} */
     const resignations = [];
     const { didClickConfirmResignButton: click } = createResignAction({
@@ -1188,18 +1102,17 @@ test("resign confirmation retains immediate UI handling only when submission was
 
 test("actual context teardown aborts appearance hydration and rejects its late result", async () => {
   const h = connectionHarness();
-  const signal = required(h.connection.live.reactions).presentation.signal;
-  h.connection.cleanupInviteReactionObserver();
-  h.connection.activeContext = {
-    ...required(h.connection.activeContext),
+  const signal = required(required(h.reads[0])?.[3]?.signal);
+  activateTestMatch(h.connection, {
+    ...actorContext,
     contextId: 2,
     matchId: "invite1",
-  };
+  });
   h.pendingRead.resolve({ ok: true, presentation: snapshot(appearance(3, 3)) });
   await flush();
   assert.equal(signal.aborted, true);
   assert.equal(h.changes.length, 0);
-  assert.equal(h.connection.matchPresentations.size, 0);
+  assert.equal(h.connection.getMatchPresentation("invite", "actor"), null);
   assert.equal(h.connection.getMatchPresentation("invite1", "actor"), null);
 });
 

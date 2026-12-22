@@ -32,7 +32,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
  * @typedef {typeof import("../src/connection/connection.ts").connection} ConnectionContract
  * @typedef {{hydrateSameProfilePlayer: ConnectionContract["hydrateSameProfilePlayer"];
  * sessionEpoch: number; sameProfilePlayerUid: string | null;
- * sameProfileHydrationRequest: ConnectionContract["sameProfileHydrationRequest"]; activeContext: {inviteId: string};
+ * sameProfileHydrationRequest: ConnectionContract["sameProfileHydrationRequest"];
  * isSessionEpochActive: ConnectionContract["isSessionEpochActive"]; getLocalProfileId: ConnectionContract["getLocalProfileId"];
  * getPlayerProfileWithRetry: ConnectionContract["getPlayerProfileWithRetry"]}} HydrationConnection
  */
@@ -76,7 +76,6 @@ function harness({
       sessionEpoch: 1,
       sameProfilePlayerUid: "login",
       sameProfileHydrationRequest: null,
-      activeContext: { inviteId: "invite" },
       isSessionEpochActive: (epoch) => epoch === instance.sessionEpoch,
       getLocalProfileId: () => state.profileId,
       getPlayerProfileWithRetry: async (uid) => {

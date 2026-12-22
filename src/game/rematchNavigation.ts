@@ -45,19 +45,16 @@ interface RematchNavigationDependencies {
   session: GameSessionState;
   flashbackStateGame: MonsRules.Game;
   isOnlineGame: boolean;
-  activeBoardShouldBeFlipped(): boolean;
   applyBoardUiForCurrentView(): void;
   applyWagerState(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   clearBoardViewInputs(): void;
-  clearMoveHistoryFlipOverrideForCurrentSession(): boolean;
   ensureBoardViewInvariants(source: string): void;
   getActiveRematchSeriesDescriptor(): { activeMatchId: string | null } | null;
   getViewedMatchBoardFlipped(
     matchId: string,
     pair: HistoricalMatchPair,
   ): boolean;
-  hasMoveHistoryFlipOverrideForCurrentSession(): boolean;
   isBoardRenderSessionActive(id: number): boolean;
   isMoveHistoryPopupOpen(): boolean;
   nextBoardRenderSession(): number;
@@ -83,15 +80,13 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
     request: RematchSelectionRequest,
   ): boolean {
     return deps.batchGameControlsUpdates(() => {
-      if (!request.isCurrent()) {
+      if (!rematchViewing.commitSelection(request, selection)) {
         return false;
       }
       const { matchId, pair, game: historicalGame } = selection;
       session.boardViewMode = "historicalView";
       deps.publishGameControlsContext();
-      if (!rematchViewing.commitSelection(request, selection)) {
-        return false;
-      }
+      deps.nextBoardRenderSession();
       if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");
       connection.setWagerViewMatchId(matchId);
       Board.setBoardFlipped(deps.getViewedMatchBoardFlipped(matchId, pair));
@@ -115,10 +110,6 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
   async function didSelectRematchSeriesMatch(
     matchId: string,
   ): Promise<boolean> {
-    const startedFromHistoricalView =
-      session.boardViewMode === "historicalView";
-    const hadMoveHistoryFlipOverride =
-      deps.hasMoveHistoryFlipOverrideForCurrentSession();
     const descriptor = deps.getActiveRematchSeriesDescriptor();
     const activeMatchId = descriptor?.activeMatchId ?? null;
     if (!activeMatchId) {
@@ -142,20 +133,10 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
       deps.restoreLiveBoardView();
       return didHaveHistoricalSelection;
     }
-    if (
-      hadMoveHistoryFlipOverride &&
-      deps.clearMoveHistoryFlipOverrideForCurrentSession()
-    ) {
-      deps.setNewBoard(startedFromHistoricalView);
-      deps.triggerMoveHistoryPopupReload();
-    }
-    const renderSessionId = deps.nextBoardRenderSession();
+    const renderSessionId = session.boardRenderSessionId;
     const request = rematchViewing.beginSelection(() =>
       deps.isBoardRenderSessionActive(renderSessionId),
     );
-    if (session.boardViewMode !== "historicalView") {
-      Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
-    }
     const selection = await rematchViewing.loadSelection(request, matchId, {
       online: deps.isOnlineGame,
       localPlayerUid: Board.playerSideMetadata.uid,

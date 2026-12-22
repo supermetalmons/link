@@ -1,4 +1,5 @@
 import {
+  activateTestMatch,
   createTestConnection,
   createTestSessionAuth,
   createTestSessionUser,
@@ -19,6 +20,8 @@ const {
 } = await import("../src/connection/inviteReactionChannel.ts");
 const { createInviteReactionSocketProtocols } =
   await import("../src/services/inviteReactionsApi.ts");
+const { createLiveMatchReactions } =
+  await import("../src/connection/liveMatchReactions.ts");
 
 const reaction = (id = 1, overrides = {}) => ({
   uuid: `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`,
@@ -368,10 +371,23 @@ test("times out connections without a first snapshot and handles socket-construc
   failed.channel.stop();
 });
 
+/** @param {boolean} canWrite @returns {import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} */
+function reactionContext(canWrite) {
+  return {
+    contextId: 1,
+    sessionEpoch: 1,
+    inviteId: "invite",
+    matchId: "invite",
+    actorUid: canWrite ? "host" : null,
+    loginUid: "original-login",
+    canWrite,
+    role: canWrite ? "host" : "watch",
+    createdAtMs: 0,
+  };
+}
+
 test("the actual session auth callback tears down participant and spectator resources on cross-tab signout or user replacement", async () => {
-  /** @typedef {typeof import("../src/connection/connection.ts").connection} SourceConnection */
   /** @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser */
-  /** @typedef {{currentUid: string | null; sessionEpoch: number; activeContext: SourceConnection["activeContext"]; authUnsubscribers: Set<() => void>; latestInvite: {inviteId:string; hostId: string; guestId: string}; live: SourceConnection["live"]; createGameSocket: SourceConnection["createGameSocket"]; observedMatchSnapshots: Map<string, unknown>; rememberMatchPresentation: SourceConnection["rememberMatchPresentation"]; isContextActive: SourceConnection["isContextActive"]; refreshMoveDeliveries(): void; refreshRematchEndDeliveries(): void; flushPendingMoves: SourceConnection["flushPendingMoves"]; wagerClient: SourceConnection["wagerClient"]; observeInviteReactions: SourceConnection["observeInviteReactions"]; subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]}} FixtureConnection */
   for (const [
     newUser,
     canWrite,
@@ -386,11 +402,11 @@ test("the actual session auth callback tears down participant and spectator reso
   ])) {
     /** @type {Map<ReturnType<typeof createTimerHandle>, {callback: () => void; delayMs: number}>} */
     const timers = new Map();
-    /** @type {Map<string, () => void>} */
+    /** @type {Map<string, Set<() => void>>} */
     const listeners = new Map();
     /** @type {Map<string, number>} */
     const counters = new Map();
-    /** @type {{socket?: SessionSocket}} */
+    /** @type {{socket?: SessionSocket; signal?: AbortSignal; presentationSignal?: AbortSignal}} */
     const captured = {};
     class SessionSocket {
       /** @type {WebSocket["readyState"]} */
@@ -418,9 +434,18 @@ test("the actual session auth callback tears down participant and spectator reso
       addEventListener: (
         /** @type {string} */ kind,
         /** @type {() => void} */ callback,
-      ) => listeners.set(kind, callback),
-      removeEventListener: (/** @type {string} */ kind) =>
-        listeners.delete(kind),
+      ) => {
+        if (!listeners.has(kind)) listeners.set(kind, new Set());
+        required(listeners.get(kind)).add(callback);
+      },
+      removeEventListener: (
+        /** @type {string} */ kind,
+        /** @type {() => void} */ callback,
+      ) => {
+        const handlers = required(listeners.get(kind));
+        handlers.delete(callback);
+        if (!handlers.size) listeners.delete(kind);
+      },
     };
     let presentationReads = 0;
     const sessionAuth = createTestSessionAuth(
@@ -434,12 +459,22 @@ test("the actual session auth callback tears down participant and spectator reso
     /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
     const dependencies = {
       sessionAuth,
-      InviteReactionChannel,
+      console: { log: () => {} },
+      InviteReactionChannel: class extends InviteReactionChannel {
+        /** @param {ConstructorParameters<typeof InviteReactionChannel>[0]} options */
+        constructor(options) {
+          super(shared ? options : { ...options, feed: undefined });
+          captured.signal = this.signal;
+        }
+      },
       readMatchPresentationViaApi: async (
-        /** @type {string} */ _inviteId,
-        /** @type {string} */ matchId,
+        _inviteId,
+        matchId,
+        _provider,
+        options,
       ) => {
         presentationReads++;
+        captured.presentationSignal = required(options?.signal);
         return { ok: true, presentation: { matchId, players: {} } };
       },
       updateMatchPresentationViaApi: () =>
@@ -469,44 +504,12 @@ test("the actual session auth callback tears down participant and spectator reso
       didRecoverInviteReactions: () => undefined,
       didReceiveInviteReactionUpdate: () => undefined,
     };
-    /** @type {FixtureConnection} */
-    const connection = Object.assign(
-      /** @type {FixtureConnection} */ (
-        /** @type {unknown} */ (createTestConnection(dependencies))
-      ),
-      /** @satisfies {Partial<FixtureConnection>} */ ({
-        currentUid: "original-login",
-        sessionEpoch: 1,
-        flushPendingMoves: async () => assert.fail("unexpected move flush"),
-        activeContext: {
-          contextId: 1,
-          sessionEpoch: 1,
-          inviteId: "invite",
-          matchId: "invite",
-          actorUid: canWrite ? "host" : null,
-          loginUid: "original-login",
-          canWrite,
-          role: canWrite ? "host" : "watch",
-          createdAtMs: 0,
-        },
-        latestInvite: { inviteId: "invite", hostId: "host", guestId: "guest" },
-        observedMatchSnapshots: new Map([["old-match", {}]]),
-        rememberMatchPresentation: () => undefined,
-        isContextActive: () => true,
-        refreshMoveDeliveries: () => undefined,
-        refreshRematchEndDeliveries: () => undefined,
-      }),
-    );
-    const pendingMutations =
-      /** @type {SourceConnection["wagerClient"]["pendingWagerMutations"]} */ (
-        Reflect.get(connection.wagerClient, "pendingWagerMutations")
-      );
+    const connection = createTestConnection(dependencies);
+    const live = activateTestMatch(connection, reactionContext(canWrite));
+    const wager = connection["wagerClient"];
+    const pendingMutations = wager["pendingWagerMutations"];
     pendingMutations.add({});
-    if (shared)
-      connection.live.socket = connection.createGameSocket(
-        required(connection.activeContext),
-      );
-    connection.observeInviteReactions();
+    live.startReactions();
     const [timerId, timer] = required(timers.entries().next().value);
     timers.delete(timerId);
     timer.callback();
@@ -522,11 +525,12 @@ test("the actual session auth callback tears down participant and spectator reso
           ]
         : ["mons-reactions-v2", "mons-data-v1"],
     );
-    const signal = required(connection.live.reactions).channel.signal;
-    const presentationSignal = required(connection.live.reactions).presentation
-      .signal;
-    const unsubscribe = connection.subscribeToAuthChanges(() => {
-      assert.equal(signal.aborted, true);
+    if (shared) for (const wake of required(listeners.get("online"))) wake();
+    const signal = required(captured.signal);
+    const presentationSignal = required(captured.presentationSignal);
+    assert.equal(presentationSignal.aborted, false);
+    const unsubscribe = connection.subscribeToAuthChanges((uid) => {
+      assert.equal(signal.aborted, uid !== "original-login");
     });
     sessionAuth.emit(sessionAuth.currentUser);
     assert.equal(signal.aborted, false);
@@ -534,18 +538,15 @@ test("the actual session auth callback tears down participant and spectator reso
     sessionAuth.emit(newUser);
     assert.equal(signal.aborted, true);
     assert.equal(pendingMutations.size, 0);
-    assert.equal(
-      Reflect.get(connection.wagerClient, "wagerSnapshotGeneration"),
-      1,
-    );
+    assert.equal(wager["wagerSnapshotGeneration"], 1);
     assert.equal(presentationSignal.aborted, true);
     assert.equal(required(captured.socket).closes, 1);
     assert.equal(required(captured.socket).onmessage, null);
     assert.equal(timers.size, 0);
     assert.equal(listeners.size, 0);
-    assert.equal(connection.live.observers.size, 0);
     assert.equal(counters.get("connectionObservers"), 0);
-    assert.equal(connection.live.reactions, null);
+    assert.equal(live.reactions, null);
+    assert.equal(connection.getActiveContextSnapshot(), null);
     sessionAuth.emit(newUser);
     assert.equal(required(captured.socket).closes, 1);
     unsubscribe();
@@ -578,6 +579,82 @@ const roomSnapshot = (value = presentation(), reactions = {}) => ({
     matchId: value.matchId,
     players: { [value.actorUid]: value },
   },
+});
+
+/** @param {import("./fixtures/connection.mjs").TestConnectionServices} overrides */
+function spectatorTransport(overrides) {
+  const context = reactionContext(false);
+  const connection = createTestConnection({
+    sessionAuth: createTestSessionAuth(createTestSessionUser(context.loginUid)),
+    ...overrides,
+    console: { log: () => {}, ...overrides.console },
+  });
+  return activateTestMatch(connection, context, { guestId: null }).transport;
+}
+
+test("stopping reactions ignores callbacks during teardown and a late appearance read in the same context", async () => {
+  const cache = new Map();
+  let deliveries = 0;
+  const value = { ...presentation(), aura: /** @type {const} */ ("none") };
+  const transport = spectatorTransport({
+    InviteReactionChannel: class extends InviteReactionChannel {
+      /** @param {ConstructorParameters<typeof InviteReactionChannel>[0]} options */
+      constructor(options) {
+        super(options);
+        this.signal.addEventListener("abort", () => {
+          options.onPresentation?.(value);
+          options.onReaction(reaction(), "host");
+        });
+      }
+    },
+    readMatchPresentationViaApi: async () => ({
+      ok: true,
+      presentation: { matchId: "invite", players: { host: value } },
+    }),
+    didReceiveMatchPresentationUpdate: () => deliveries++,
+    didReceiveInviteReactionUpdate: () => deliveries++,
+  });
+  const reactions = createLiveMatchReactions({
+    transport,
+    canConnect: () => false,
+    cache,
+  });
+  reactions.stop();
+  await flush();
+  assert.equal(deliveries, 0);
+  assert.equal(cache.size, 0);
+  transport.dispose();
+});
+
+test("disposing a match rejects new observers during cleanup and releases every existing observer once", () => {
+  let observers = 0;
+  let errors = 0;
+  const transport = spectatorTransport({
+    incrementLifecycleCounter: () => observers++,
+    decrementLifecycleCounter: () => observers--,
+    console: { error: () => errors++ },
+  });
+  /** @type {string[]} */
+  const stops = [];
+  const first = {
+    stop() {
+      stops.push("first");
+      transport.dispose();
+      transport.track({ stop: () => stops.push("late") });
+      throw new Error("teardown failed");
+    },
+  };
+  const second = { stop: () => stops.push("second") };
+  assert.ok(transport.track(first));
+  assert.ok(transport.track(second));
+  assert.equal(observers, 2);
+  transport.dispose();
+  transport.dispose();
+  transport.stop(second);
+  assert.deepEqual(stops, ["first", "late", "second"]);
+  assert.equal(errors, 1);
+  assert.equal(observers, 0);
+  assert.equal(transport.isActive(), false);
 });
 
 test("v2 spectators receive persistent appearance on initial connection and reconnect without replaying initial reactions", () => {

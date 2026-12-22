@@ -27,7 +27,6 @@ const { computeAvailableMaterials, applyMaterialDeltas } =
  * @typedef {{ options: ChannelOptions, stops: number, refreshes: number, stop(): void, requestRefresh(): void, emit(snapshot: WagerSnapshot, source?: WagerDelivery["source"], requestGeneration?: number): void }} TestChannel
  * @typedef {{ activeContext: MatchContext | null, epoch: number, actorUid: string | null, profileId: string, auth: { currentUser: SessionUser | null, getTokenRemainingMs: WagerDependencies["auth"]["getTokenRemainingMs"] } }} HarnessSession
  * @typedef {{ states: { matchId: string | null, state: WagerState | null, confirmed?: boolean | undefined }[], frozen: { materials: Materials, status: MaterialsStatus }[], inventory: MiningData[], banners: boolean[], initial: boolean[], refreshes: number, observers: number, channels: TestChannel[], pollers: import("../src/connection/frozenMaterialsPoller.ts").FrozenMaterialsPoller[], flushes: { context: Parameters<WagerDependencies["flushPendingMoves"]>[0], options: Parameters<WagerDependencies["flushPendingMoves"]>[1] }[] }} HarnessEvents
- * @typedef {Pick<WagerDependencies, "auth" | "getUserBoundAuthTokenProvider" | "flushPendingMoves"> & Partial<Pick<WagerDependencies, "requireWritableContext" | "ensureAuthenticated" | "getOpponentId" | "registerObserverCleanup" | "unregisterObserverCleanup">> & { activeContext: MatchContext | null, sessionEpoch: number, sameProfilePlayerUid?: string | null }} HarnessConnection
  */
 
 /**
@@ -134,8 +133,6 @@ export function createWagerClientHarness(overrides = {}) {
     flushPendingMoves: async (context, options) => {
       events.flushes.push({ context, options });
     },
-    registerObserverCleanup: () => true,
-    unregisterObserverCleanup: () => {},
     changeObserverCount: (delta) => {
       events.observers += delta;
     },
@@ -288,56 +285,4 @@ export function createWagerClientHarness(overrides = {}) {
       client.resetProfile();
     },
   };
-}
-
-/**
- * @param {HarnessConnection} connection
- * @param {Partial<WagerDependencies>} [overrides]
- */
-export function createConnectionWagerClientHarness(connection, overrides = {}) {
-  return createWagerClientHarness({
-    auth: connection.auth,
-    getActiveContext: () => connection.activeContext,
-    getSessionEpoch: () => connection.sessionEpoch,
-    getSameProfilePlayerUid: () =>
-      ("sameProfilePlayerUid" in connection
-        ? connection.sameProfilePlayerUid
-        : connection.activeContext?.actorUid) ?? null,
-    requireWritableContext: (...args) =>
-      connection.requireWritableContext
-        ? connection.requireWritableContext(...args)
-        : connection.activeContext?.canWrite
-          ? /** @type {WritableContext} */ (connection.activeContext)
-          : null,
-    ensureAuthenticated: () =>
-      connection.ensureAuthenticated?.() ?? Promise.resolve(),
-    getUserBoundAuthTokenProvider: (uid) =>
-      connection.getUserBoundAuthTokenProvider(uid),
-    createSessionGuard: () => {
-      const epoch = connection.sessionEpoch;
-      return () => epoch === connection.sessionEpoch;
-    },
-    createMatchContextGuard: (inviteId, matchId) => {
-      const epoch = connection.sessionEpoch;
-      const contextId = connection.activeContext?.contextId;
-      return () =>
-        epoch === connection.sessionEpoch &&
-        contextId === connection.activeContext?.contextId &&
-        inviteId === connection.activeContext?.inviteId &&
-        matchId === connection.activeContext?.matchId;
-    },
-    isContextActive: (contextId, epoch) =>
-      connection.activeContext?.contextId === contextId &&
-      connection.sessionEpoch === epoch,
-    isCurrentAuthUser: (uid) => connection.auth.currentUser?.uid === uid,
-    isSessionEpochActive: (epoch) => connection.sessionEpoch === epoch,
-    getOpponentId: (...args) =>
-      connection.getOpponentId?.(...args) ?? "opponent",
-    flushPendingMoves: (...args) => connection.flushPendingMoves(...args),
-    registerObserverCleanup: (...args) =>
-      connection.registerObserverCleanup?.(...args) ?? true,
-    unregisterObserverCleanup: (...args) =>
-      connection.unregisterObserverCleanup?.(...args),
-    ...overrides,
-  });
 }

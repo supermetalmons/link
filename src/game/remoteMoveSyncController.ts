@@ -1,4 +1,5 @@
 import type * as MonsRules from "mons-rules";
+import type { CompletedMove } from "./moveEffects";
 import type { Match } from "../connection/connectionModels";
 import {
   movesArrayForHistoryVerification,
@@ -10,7 +11,7 @@ interface RemoteMoveSyncDependencies {
   getActiveMatchId: () => string | null;
   createSessionGuard: () => () => boolean;
   isGameOver: () => boolean;
-  onReplayOutput: (output: MonsRules.InputResolution) => void;
+  onReplayOutput: (output: CompletedMove) => void;
 }
 
 type RemoteMoveHistory = {

@@ -90,12 +90,19 @@ export function loadingSessionStore(auth: SessionAuth): SessionStore {
 export function loadingConnectionInternals(
   connection: typeof import("../../src/connection/connection.ts").connection,
 ) {
-  const context: unknown = Reflect.get(connection, "activeContext");
-  const match: unknown = Reflect.get(connection, "myMatch");
+  const context = connection.getActiveContextSnapshot();
+  const pair =
+    context && connection.getCachedHistoricalMatchPair(context.matchId);
+  const match =
+    context?.role === "host"
+      ? pair?.hostMatch
+      : context?.role === "guest"
+        ? pair?.guestMatch
+        : null;
   return {
-    loginUid: context == null ? undefined : record(context).loginUid,
-    actorUid: context == null ? undefined : record(context).actorUid,
-    color: match == null ? undefined : record(match).color,
-    fen: match == null ? undefined : record(match).fen,
+    loginUid: context?.loginUid,
+    actorUid: context?.actorUid,
+    color: match?.color,
+    fen: match?.fen,
   };
 }

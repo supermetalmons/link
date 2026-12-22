@@ -336,6 +336,7 @@ export function createMatchAdmission(deps: Dependencies) {
 
   return {
     uid,
+    inviteId,
     get reading() {
       return reading;
     },

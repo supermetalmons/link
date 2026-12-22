@@ -164,11 +164,7 @@ function harness({
     connection: dependencies.connection,
     getSessionGuard: dependencies.getSessionGuard,
     session,
-    applyOutput: (takebacks, fen, output, remote, bot) => {
-      assert.deepEqual(takebacks, []);
-      assert.equal(fen, "");
-      assert.equal(remote, true);
-      assert.equal(bot, false);
+    onReplayOutput: (output) => {
       assert.equal(output.kind, "complete");
       rendered.push(output.inputFen);
       onOutput?.(output, control);

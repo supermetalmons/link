@@ -75,9 +75,11 @@ const routeStatesMatch = (a: RouteState, b: RouteState) => {
 };
 
 const mergeQueuedTransitionOptions = (
-  existing?: SessionTransitionOptions,
+  pending: PendingTransitionRequest,
+  target: RouteState,
   incoming?: SessionTransitionOptions,
 ): SessionTransitionOptions | undefined => {
+  const existing = pending.options;
   const merged: SessionTransitionOptions = {};
   if (incoming?.replace !== undefined) {
     merged.replace = incoming.replace;
@@ -90,6 +92,14 @@ const mergeQueuedTransitionOptions = (
   }
   if (existing?.resetProfileScope || incoming?.resetProfileScope) {
     merged.resetProfileScope = true;
+  }
+  if (
+    incoming?.skipAutojoin ??
+    (existing?.skipAutojoin &&
+      !incoming?.force &&
+      isSameBackgroundRoute(pending.target, target))
+  ) {
+    merged.skipAutojoin = true;
   }
   return Object.keys(merged).length > 0 ? merged : undefined;
 };
@@ -141,9 +151,9 @@ const applyPathForTarget = (target: RouteState, replace = false) => {
   }
 };
 
-const bootstrapForRoute = async (target: RouteState) => {
+const bootstrapForRoute = async (target: RouteState, skipAutojoin = false) => {
   await waitForBoardRoot();
-  await go(target);
+  await go(target, skipAutojoin);
   markMainGameRoutePrepared();
 };
 
@@ -154,11 +164,12 @@ const runTransition = async (
   if (isTransitioning) {
     return new Promise<void>((resolve) => {
       if (pendingTransitionRequest) {
-        pendingTransitionRequest.target = target;
         pendingTransitionRequest.options = mergeQueuedTransitionOptions(
-          pendingTransitionRequest.options,
+          pendingTransitionRequest,
+          target,
           options,
         );
+        pendingTransitionRequest.target = target;
         pendingTransitionRequest.waiters.push(resolve);
       } else {
         pendingTransitionRequest = { target, options, waiters: [resolve] };
@@ -216,7 +227,7 @@ const runTransition = async (
       teardownProfileScope();
     }
     beginMatchSession();
-    await bootstrapForRoute(target);
+    await bootstrapForRoute(target, options?.skipAutojoin);
     currentTarget = target;
     logTransition(from, target);
   } catch (error) {
@@ -237,7 +248,10 @@ const runTransition = async (
       }
       syncEventModalToRoute(recoveryTarget);
       beginMatchSession();
-      await bootstrapForRoute(recoveryTarget);
+      await bootstrapForRoute(
+        recoveryTarget,
+        options?.skipAutojoin && isSameBackgroundRoute(target, recoveryTarget),
+      );
       currentTarget = recoveryTarget;
       logTransition(from, recoveryTarget);
     } catch (recoveryError) {

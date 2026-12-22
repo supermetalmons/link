@@ -444,7 +444,7 @@ test("structural game-session mutations stay behind the gameplay API", () => {
 
   assert.match(
     methodBody("activateContext"),
-    /this\.stopObservingAllMatches\(\)[\s\S]*this\.activeContext\s*=/,
+    /this\.disposeLiveMatch\([\s\S]*new LiveMatchSession\([\s\S]*this\.live\s*=/,
   );
 
   assert.match(

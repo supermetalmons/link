@@ -5,6 +5,7 @@ export type SessionTransitionOptions = {
   skipNavigation?: boolean;
   resetProfileScope?: boolean;
   force?: boolean;
+  skipAutojoin?: boolean;
 };
 
 export type TransitionToHomeOptions = {

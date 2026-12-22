@@ -1993,11 +1993,13 @@ export function showEndTurnConfirmationOverlay(
   overlay.appendChild(background);
 
   const onCancel = () => {
+    if (activeItemOverlay !== overlay) return;
     closeItemSelectionOrConfirmationOverlay();
     cancel();
   };
 
   const onOk = () => {
+    if (activeItemOverlay !== overlay) return;
     closeItemSelectionOrConfirmationOverlay();
     ok();
   };

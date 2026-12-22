@@ -1,3 +1,21 @@
+import {
+  getWagerState,
+  setCurrentWagerMatch,
+  setWagerState,
+  syncCurrentWagerMatchState,
+} from "../game/wagerState";
+import {
+  applyFrozenMaterialsDelta,
+  computeAvailableMaterials,
+  getFrozenMaterials,
+  getFrozenMaterialsStatus,
+  setFrozenMaterials,
+  setFrozenMaterialsStatus,
+} from "../services/wagerMaterialsService";
+import { MoveDelivery } from "./moveDelivery";
+import { readInviteWagersViaApi } from "../services/inviteWagersApi";
+import { getProfileByLoginIdViaApi } from "../services/profileApi";
+import type { WagerClientDependencies } from "./wagerClient";
 import { rocksMiningService } from "../services/rocksMiningService";
 import { sessionAuth } from "../session/sessionAuth";
 import {
@@ -29,6 +47,13 @@ import {
 import { storage } from "../utils/storage";
 import { generateNewInviteId } from "../utils/misc";
 import {
+  acceptWagerProposalViaApi,
+  cancelWagerProposalViaApi,
+  createInviteViaApi,
+  declineWagerProposalViaApi,
+  readWagerFrozenViaApi,
+  resolveWagerOutcomeViaApi,
+  sendWagerProposalViaApi,
   claimMatchVictoryByTimerViaApi,
   endRematchViaApi,
   ensureMatchViaApi,
@@ -62,7 +87,43 @@ import {
   updateMatchPresentationViaApi,
 } from "../services/matchPresentationApi";
 import { transition, transitionToHome } from "../session/sessionTransitionPort";
+const wager: Pick<
+  WagerClientDependencies,
+  | "wagerStore"
+  | "materialStore"
+  | "api"
+  | "createWagerChannel"
+  | "createFrozenPoller"
+> = {
+  wagerStore: {
+    getWagerState,
+    setCurrentWagerMatch,
+    setWagerState,
+    syncCurrentWagerMatchState,
+  },
+  materialStore: {
+    applyFrozenMaterialsDelta,
+    computeAvailableMaterials,
+    getFrozenMaterials,
+    getFrozenMaterialsStatus,
+    setFrozenMaterials,
+    setFrozenMaterialsStatus,
+  },
+  api: {
+    resolveWagerOutcomeViaApi,
+    sendWagerProposalViaApi,
+    cancelWagerProposalViaApi,
+    declineWagerProposalViaApi,
+    acceptWagerProposalViaApi,
+    readInviteWagersViaApi,
+    readWagerFrozenViaApi,
+  },
+};
 export const browserServices = {
+  wager,
+  MoveDelivery,
+  getProfileByLoginIdViaApi,
+  createInviteViaApi,
   rocksMiningService,
   InviteMetadataChannel,
   InviteReactionChannel,

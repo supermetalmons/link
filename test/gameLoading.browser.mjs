@@ -1,6 +1,9 @@
 import { createBrowserViteServer, startBrowser } from "./browserViteServer.mjs";
 import { canonicalProfile } from "./fixtures/canonicalData.mjs";
-import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
+import {
+  canonicalScoreMatchPair,
+  manaTurn,
+} from "./fixtures/completedMatchPair.mjs";
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -168,7 +171,7 @@ async function createLoadingServer() {
  * @typedef {import("@mons/shared/match-sync").MatchSyncSnapshot} MatchSnapshot
  * @typedef {import("@mons/shared/invite-wagers").InviteWagersSnapshot} WagersSnapshot
  * @typedef {{path: string, query: string, method: string, at: number}} LoadingRequest
- * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<void[]>, liveRequested: Promise<void>, approvedSocketReady: Promise<void>, legacyClosed: Promise<void[]>, publishMetadata(update: Partial<Metadata>): void, approvePendingRematch(): void, reconnectHost(hostMatch?: ReturnType<typeof record>): Promise<void>, publishNextRematch(pair?: {hostMatch?: ReturnType<typeof record>, guestMatch?: MatchSnapshot["guestMatch"]}): Promise<void>, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
+ * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, nextMatchSocket(spectatorUid?: string): Promise<void>, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<void[]>, liveRequested: Promise<void>, approvedSocketReady: Promise<void>, legacyClosed: Promise<void[]>, publishMetadata(update: Partial<Metadata>): void, approvePendingRematch(): void, reconnectHost(hostMatch?: ReturnType<typeof record>): Promise<void>, publishNextRematch(pair?: {hostMatch?: ReturnType<typeof record>, guestMatch?: MatchSnapshot["guestMatch"]}): Promise<void>, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
  * @typedef {{beforeNavigate?: (page: import("playwright").Page) => Promise<void>, inviteId?: string, startFromHome?: boolean, inlineAutomatchBootstrap?: boolean, holdMatchSnapshots?: boolean, apiDelayMs?: number, holdAssets?: boolean, holdBootstrap?: boolean, holdExtras?: boolean, spectator?: boolean, paired?: boolean, pendingRematch?: boolean, healthyCoreSockets?: boolean, stallLive?: boolean, sessionMode?: "fresh" | "restored", sessionBootstrapResult?: unknown, holdSessionBootstrap?: boolean, initialSessionUid?: string, initialSessionStatus?: number, initialSessionGame?: unknown, initialMetadata?: Partial<Metadata>, initialMatch?: Partial<MatchSnapshot>, approvedMatch?: MatchSnapshot, conflictingHostMatch?: ReturnType<typeof record>, onMove?: (command: import("@mons/shared/game-sessions").MoveCommand) => void | import("@mons/shared/game-sessions").SocketMoveReply["result"], historicalPairs?: import("@mons/shared/game-sessions").HistoricalMatchPair[], initialWagers?: WagersSnapshot["wagers"] | null}} LoadingOptions
  */
 /** @param {(context: LoadingFixtureContext) => Promise<void>} run @param {LoadingOptions} [options] */
@@ -681,6 +684,15 @@ async function fixture(
       page,
       context,
       sessions,
+      nextMatchSocket(spectatorUid) {
+        if (spectatorUid) {
+          initialSessionUid = spectatorUid;
+          currentViewer.role = "watch";
+          currentViewer.actorUid = null;
+        }
+        channels.matches.ready = deferred();
+        return channels.matches.ready.promise;
+      },
       registerSession(sessionId, uid) {
         sessions.add(sessionId);
         sessionUids.set(sessionId, uid);
@@ -1516,6 +1528,284 @@ test(
         );
       },
       { spectator: true, healthyCoreSockets: true },
+    );
+  },
+);
+
+/** @param {import("playwright").Page} page */
+function revokeNextRefresh(page) {
+  return page.route(
+    "**/auth/session/refresh*",
+    (route) =>
+      route.fulfill({
+        status: 401,
+        headers: { "Access-Control-Allow-Origin": "*" },
+        json: { ok: false, error: "session-revoked" },
+      }),
+    { times: 1 },
+  );
+}
+
+/** @param {import("playwright").Page} page */
+async function revokeLoadingSession(page) {
+  await revokeNextRefresh(page);
+  await page.evaluate(async () => {
+    const { sessionAuth } = await import("/src/session/sessionAuth.ts");
+    const user = sessionAuth.currentUser;
+    if (!user) throw new Error("missing initial login");
+    try {
+      await user.getIdToken(true);
+    } catch (error) {
+      if (
+        sessionAuth.currentUser !== user &&
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "session-revoked"
+      )
+        return;
+      throw error;
+    }
+    throw new Error("expected the fixture session to be revoked");
+  });
+}
+
+for (const { state, optimistic, blackHost, spectator } of [
+  { state: "after an optimistic move", optimistic: true },
+  { state: "on the opponent's turn", blackHost: true },
+  { state: "while watching", spectator: true },
+]) {
+  test(
+    `a replacement spectator receives live moves without input when the session is revoked ${state}`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 60_000,
+    },
+    async () => {
+      const sent = deferred();
+      let submissions = 0;
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          nextMatchSocket,
+          publishMatch,
+          requests,
+          resources,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          const drainer = (/** @type {number} */ x, /** @type {number} */ y) =>
+            page.locator(
+              `#itemsLayer [data-asset-type="drainer"][x="${x}"][y="${y}"]`,
+            );
+          if (optimistic) {
+            await assertBoardAcceptsInput(page);
+            await page.locator('.board-rect[x="400"][y="900"]').click();
+            await withinDeadline(sent.promise, 3000);
+            await drainer(400, 900).waitFor();
+          } else {
+            await page
+              .getByRole("button", {
+                name: blackHost ? "Resign" : "Watching",
+                exact: true,
+              })
+              .waitFor();
+            await drainer(500, blackHost ? 0 : 1000).waitFor();
+          }
+          const url = page.url();
+          const spectatorUid = "w".repeat(28);
+          const ready = nextMatchSocket(spectatorUid);
+          await revokeLoadingSession(page);
+          await withinDeadline(ready, 3000);
+          await page.getByRole("button", { name: "Watching" }).waitFor();
+          assert.equal(page.url(), url);
+          const recovered = await readReplacementState(page);
+          assert.equal(recovered.uid, spectatorUid);
+          assert.equal(recovered.loginUid, spectatorUid);
+          assert.equal(recovered.context.canWrite, false);
+          assert.equal(await drainer(500, 1000).count(), 1);
+          assert.equal(await drainer(400, 900).count(), 0);
+          for (const name of [
+            "Undo",
+            "Bot",
+            "Resign",
+            "Timer",
+            "Voice Reaction",
+          ])
+            assert.equal(
+              await page.getByRole("button", { name, exact: true }).count(),
+              0,
+            );
+          const opening = whiteOpening(["l10,5;l9,5"]);
+          publishMatch({
+            revision: 2,
+            ...(blackHost ? { guestMatch: opening } : { hostMatch: opening }),
+          });
+          await drainer(500, 900).waitFor({ timeout: 3000 });
+          assert.equal(submissions, optimistic ? 1 : 0);
+          assert.ok(
+            !resources.some((path) => path.endsWith("/automoveWorker.ts")),
+          );
+          assert.ok(
+            !requests.some(
+              ({ path }) =>
+                path === "/invites/join" || path === "/matches/move",
+            ),
+          );
+        },
+        {
+          healthyCoreSockets: true,
+          spectator: !!spectator,
+          ...(blackHost
+            ? {
+                initialMetadata: { hostColor: "black" },
+                initialMatch: {
+                  hostMatch: record("black"),
+                  guestMatch: record("white"),
+                },
+              }
+            : {}),
+          onMove() {
+            submissions++;
+            sent.resolve();
+          },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "both tabs recover as spectators when a revoked session clears before its replacement arrives",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({
+        page,
+        context,
+        coreSocketsReady,
+        nextMatchSocket,
+        requests,
+      }) => {
+        await withinDeadline(coreSocketsReady);
+        const other = await context.newPage();
+        const ready = nextMatchSocket();
+        await other.goto(page.url(), { waitUntil: "commit" });
+        await withinDeadline(ready);
+        for (const tab of [page, other])
+          await tab
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+        const initial = await readReplacementState(page);
+        assert.equal(
+          (await readReplacementState(other)).sessionId,
+          initial.sessionId,
+        );
+
+        const requested = deferred();
+        const release = deferred();
+        await page.route("**/auth/session/anonymous*", async (route) => {
+          if (route.request().method() === "POST") {
+            requested.resolve();
+            await release.promise;
+          }
+          await route.fallback();
+        });
+        const spectatorUid = "w".repeat(28);
+        const replacementReady = nextMatchSocket(spectatorUid);
+        try {
+          await revokeLoadingSession(page);
+          await withinDeadline(requested.promise, 3000);
+          const detached = await other.evaluateHandle(async () => {
+            const { sessionAuth } = await import("/src/session/sessionAuth.ts");
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            return () =>
+              sessionAuth.currentUser === null &&
+              connection.getActiveContextSnapshot() === null;
+          });
+          await other.waitForFunction((check) => check(), detached);
+        } finally {
+          release.resolve();
+        }
+
+        await withinDeadline(replacementReady, 3000);
+        const sessionIds = await Promise.all(
+          [page, other].map(async (tab) => {
+            await tab
+              .getByRole("button", { name: "Watching" })
+              .waitFor({ timeout: 3000 });
+            const recovered = await readReplacementState(tab);
+            assert.equal(recovered.uid, spectatorUid);
+            assert.equal(recovered.loginUid, spectatorUid);
+            assert.equal(recovered.context.canWrite, false);
+            assert.notEqual(recovered.sessionId, initial.sessionId);
+            return recovered.sessionId;
+          }),
+        );
+        assert.equal(sessionIds[0], sessionIds[1]);
+        assert.equal(
+          requests.filter(({ path }) => path === "/auth/session/anonymous")
+            .length,
+          1,
+        );
+        assert.ok(!requests.some(({ path }) => path === "/invites/join"));
+      },
+      { sessionMode: "restored", healthyCoreSockets: true },
+    );
+  },
+);
+
+test(
+  "a detached spectator recovers live updates when the sign-in role lookup exhausts retries",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({
+        page,
+        coreSocketsReady,
+        nextMatchSocket,
+        publishMatch,
+        requests,
+      }) => {
+        await withinDeadline(coreSocketsReady);
+        await page.getByRole("button", { name: "Watching" }).waitFor();
+        const initial = await readReplacementState(page);
+        const ready = nextMatchSocket();
+        await page.evaluate(async () => {
+          const { connection } = await import("/src/connection/connection.ts");
+          connection.detachFromMatchSession();
+          await connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
+        });
+        assert.equal(
+          requests.filter(({ path }) => path === "/invites/role/read").length,
+          3,
+        );
+        await withinDeadline(ready, 3000);
+        const recovered = await readReplacementState(page);
+        assert.equal(recovered.sessionId, initial.sessionId);
+        assert.equal(recovered.loginUid, initial.loginUid);
+        publishMatch({ revision: 2, hostMatch: whiteOpening(["l10,5;l9,5"]) });
+        await page
+          .locator('#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]')
+          .waitFor({ timeout: 3000 });
+        assert.equal(
+          await page.getByRole("button", { name: "Watching" }).count(),
+          1,
+        );
+        assert.ok(!requests.some(({ path }) => path === "/invites/join"));
+      },
+      {
+        healthyCoreSockets: true,
+        spectator: true,
+        holdExtras: false,
+        inviteId: "auto_role_recovery",
+      },
     );
   },
 );
@@ -2384,6 +2674,396 @@ function whiteOpening(moves) {
   };
 }
 
+/** @param {import("playwright").Page} page */
+function mockAutomoveWorker(page) {
+  return page.route("**/automoveWorker.ts*", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `self.onmessage = async ({ data: { id } }) => {
+        const inputs = await (await fetch("/__suggestion")).json();
+        self.postMessage({ type: "result", id, result: { kind: "suggestion", inputs } });
+      };`,
+    }),
+  );
+}
+
+for (const scenario of ["incomplete", "illegal", "watch"]) {
+  test(
+    scenario === "watch"
+      ? "watch mode retries an incomplete suggestion in the worker"
+      : `a bot game falls back after an ${scenario} worker suggestion`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const watch = scenario === "watch";
+      let attempts = 0;
+      let fallbacks = 0;
+      await fixture(
+        async ({ page }) => {
+          if (!watch)
+            await page
+              .getByRole("button", { name: "Bot Game", exact: true })
+              .click();
+          await page.waitForFunction(
+            () => window.loadingProbe.populated !== null,
+          );
+          const history = await page.evaluateHandle(async () => {
+            const controller = await import("/src/game/gameController.ts");
+            return () => controller.getVerboseTrackingEntities().length;
+          });
+          await page.waitForFunction((count) => count() > 1, history, {
+            timeout: 6000,
+          });
+          assert.equal(fallbacks, watch ? 0 : 1);
+          assert.equal(attempts, watch ? 2 : 1);
+        },
+        {
+          startFromHome: !watch,
+          inviteId: "watch",
+          beforeNavigate: async (page) => {
+            page.on("console", (message) => {
+              if (
+                message.text().includes("falling back to main-thread automove")
+              )
+                fallbacks++;
+            });
+            await mockAutomoveWorker(page);
+            await page.route("**/__suggestion", (route) => {
+              attempts++;
+              const inputs = [
+                { kind: "position", position: { row: 10, column: 5 } },
+              ];
+              if (attempts > 1)
+                inputs.push({
+                  kind: "position",
+                  position: { row: 9, column: 4 },
+                });
+              else if (scenario === "illegal")
+                inputs.push({
+                  kind: "position",
+                  position: { row: 0, column: 0 },
+                });
+              return route.fulfill({ json: inputs });
+            });
+          },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "delayed Bot moves survive appearance redraws, respect new input and recover from invalid coordinates",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        await assertBoardAcceptsInput(page);
+        const first = page.locator('.board-rect[x="400"][y="900"]');
+        await first.click();
+        const bot = page.getByRole("button", { name: "Bot", exact: true });
+        const appearance = page.getByRole("button", { name: "Appearance" });
+        const drainer = '#itemsLayer [data-asset-type="drainer"][y="900"]';
+        await mockAutomoveWorker(page);
+        async function requestBot(column = 4, row = 9) {
+          const requested = deferred();
+          const release = deferred();
+          await page.route(
+            "**/__suggestion",
+            async (route) => {
+              requested.resolve();
+              await release.promise;
+              await route.fulfill({
+                json: [
+                  { kind: "position", position: { row: 9, column } },
+                  { kind: "position", position: { row, column: column + 1 } },
+                ],
+              });
+            },
+            { times: 1 },
+          );
+          await bot.click();
+          await withinDeadline(requested.promise, 3000);
+          return async () => {
+            release.resolve();
+            await bot.and(page.locator(":enabled")).waitFor({ timeout: 3000 });
+          };
+        }
+
+        const highlights = page.locator("#highlightsLayer > *");
+        for (const row of [9, 0]) {
+          if (row === 0) await first.click();
+          assert.ok((await highlights.count()) > 0);
+          const finishCanceled = await requestBot(4, row);
+          try {
+            await first.click();
+          } finally {
+            await finishCanceled();
+          }
+          assert.equal(await page.locator(`${drainer}[x="400"]`).count(), 1);
+          assert.equal(await highlights.count(), 0);
+        }
+
+        for (const { style, column, selected } of [
+          { style: "Original", column: 4, selected: false },
+          { style: "Pixel", column: 5, selected: true },
+        ]) {
+          if (selected) {
+            await page.locator('.board-rect[x="500"][y="900"]').click();
+            assert.ok((await highlights.count()) > 0);
+          }
+          const finish = await requestBot(column);
+          try {
+            await appearance.click();
+            await page
+              .getByRole("button", { name: `${style} item style` })
+              .click();
+            const pixels = '[style*="pixelated"]';
+            const filter = style === "Pixel" ? pixels : `:not(${pixels})`;
+            await page.locator(`${drainer} > div${filter}`).waitFor();
+            assert.equal((await highlights.count()) > 0, selected);
+            await appearance.click();
+          } finally {
+            await finish();
+          }
+          const x = (column + 1) * 100;
+          assert.equal(await page.locator(`${drainer}[x="${x}"]`).count(), 1);
+        }
+
+        const historyLength = () =>
+          page.evaluate(async () => {
+            const controller = await import("/src/game/gameController.ts");
+            return controller.getVerboseTrackingEntities().length;
+          });
+        const before = await historyLength();
+        const finishInvalid = await requestBot(6, BOARD_GRID_SIZE);
+        const fallback = page.waitForEvent("console", (message) =>
+          message.text().includes("falling back to main-thread automove"),
+        );
+        await Promise.all([finishInvalid(), fallback]);
+        assert.equal(await historyLength(), before + 1);
+      },
+      { startFromHome: true },
+    );
+  },
+);
+
+test(
+  "inviting a bot during a delayed player automove gives Black a fresh bot turn",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    const requested = deferred();
+    const release = deferred();
+    await fixture(
+      async ({ page }) => {
+        await assertBoardAcceptsInput(page);
+        for (const [x, y] of [
+          [400, 900],
+          [500, 800],
+          [400, 700],
+          [500, 600],
+          [500, 500],
+        ]) {
+          await page.locator(`.board-rect[x="${x}"][y="${y}"]`).click();
+        }
+        const bot = page.getByRole("button", { name: "Bot", exact: true });
+        await bot.click();
+        try {
+          await withinDeadline(requested.promise, 3000);
+          await page
+            .getByRole("button", { name: "Invite Bot", exact: true })
+            .click();
+        } finally {
+          release.resolve();
+        }
+        await page
+          .locator('#itemsLayer [data-asset-type="manaB"][x="800"][y="300"]')
+          .waitFor({ timeout: 3000 });
+        const { game } = manaTurn(5);
+        assert.equal(game.playFen("l4,7;l3,8").kind, "complete");
+        assert.equal(
+          await page.evaluate(async () => {
+            const controller = await import("/src/game/gameController.ts");
+            return controller.getFenForMoveHistoryIndex(
+              controller.getVerboseTrackingEntities().length - 1,
+            );
+          }),
+          game.toFen(),
+        );
+        assert.equal(await bot.isEnabled(), true);
+      },
+      {
+        startFromHome: true,
+        beforeNavigate: async (page) => {
+          await page.route("**/automoveWorker.ts*", async (route) => {
+            requested.resolve();
+            await release.promise;
+            await route.fulfill({
+              contentType: "text/javascript",
+              body: `self.onmessage = ({ data: { id, preference } }) => {
+                const positions = preference === "fast" ? [[0, 5], [1, 6]] : [[4, 7], [3, 8]];
+                const inputs = positions.map(([row, column]) => ({ kind: "position", position: {row, column} }));
+                self.postMessage({type:"result", id, result:{kind:"suggestion", inputs}});
+              };`,
+            });
+          });
+        },
+      },
+    );
+  },
+);
+
+/** @param {import("playwright").Page} page */
+function turnConfirmationButtons(page) {
+  return page.locator('div:has(> svg[viewBox="0 0 1100 1100"]) + div > button');
+}
+
+/** @param {import("playwright").Page} page */
+async function previewBlackManaMove(page) {
+  await page.locator('.board-rect[x="300"][y="600"]').click();
+  await page.locator('.board-rect[x="200"][y="700"]').click();
+}
+
+test(
+  "a pending or missing archive leaves live end-turn confirmation usable",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    const { hostMatch, guestMatch } = manaTurn(4);
+    const sent = deferred();
+    let submissions = 0;
+    await fixture(
+      async ({ page, coreSocketsReady, extrasGate }) => {
+        await withinDeadline(coreSocketsReady);
+        await page.getByRole("button", { name: "Bot", exact: true }).waitFor();
+        const buttons = turnConfirmationButtons(page);
+        const series = page.getByRole("group", { name: "Rematch series" });
+        await previewBlackManaMove(page);
+        await buttons.first().waitFor();
+        await series.getByRole("button").first().click();
+        await series.locator("button:disabled").first().waitFor();
+        await buttons.first().click();
+        await buttons.first().waitFor({ state: "detached" });
+        assert.equal(await page.locator("#highlightsLayer > *").count(), 0);
+        assert.equal(submissions, 0);
+
+        await previewBlackManaMove(page);
+        await buttons.first().waitFor();
+        extrasGate.resolve();
+        await series.locator("button:enabled").first().waitFor();
+        await buttons.nth(1).click();
+        await withinDeadline(sent.promise, 3000);
+        assert.equal(submissions, 1);
+        assert.equal(await page.locator("#highlightsLayer > *").count(), 0);
+      },
+      {
+        healthyCoreSockets: true,
+        initialMetadata: {
+          hostRematches: { state: "open", indices: [1] },
+          guestRematches: { state: "open", indices: [1] },
+        },
+        initialMatch: { matchId: inviteId + "1", hostMatch, guestMatch },
+        onMove() {
+          submissions++;
+          sent.resolve();
+        },
+      },
+    );
+  },
+);
+
+for (const source of ["manual", "worker", "fallback"]) {
+  test(
+    `end-turn confirmation leaves the live board untouched until accepted (${source})`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 60_000,
+    },
+    async () => {
+      const { game, hostMatch, guestMatch } = manaTurn(
+        source === "manual" ? 4 : 0,
+      );
+      /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
+      const sent = Promise.withResolvers();
+      let submissions = 0;
+      let usedFallback = false;
+      let requestedWorker = false;
+      await fixture(
+        async ({ page, coreSocketsReady }) => {
+          await withinDeadline(coreSocketsReady);
+          const bot = page.getByRole("button", { name: "Bot", exact: true });
+          await bot.waitFor();
+          const buttons = turnConfirmationButtons(page);
+          const liveFen = () =>
+            page.evaluate(async () => {
+              const controller = await import("/src/game/gameController.ts");
+              return controller.getFenForMoveHistoryIndex(
+                controller.getVerboseTrackingEntities().length - 1,
+              );
+            });
+          const original = await liveFen();
+          assert.equal(original, hostMatch.fen);
+          for (const accept of [false, true]) {
+            if (source === "manual") {
+              await previewBlackManaMove(page);
+            } else {
+              await bot.click();
+            }
+            await buttons.first().waitFor({ timeout: 5_000 });
+            assert.equal(await liveFen(), original);
+            assert.equal(submissions, 0);
+            await buttons.nth(accept ? 1 : 0).click();
+            await buttons.first().waitFor({ state: "detached" });
+            if (!accept) assert.equal(await liveFen(), original);
+          }
+          const command = await withinDeadline(sent.promise, 3_000);
+          const [moveFen, nextFen] = present(command.actions[0]);
+          if (source === "manual") assert.equal(moveFen, "l4,7;l3,8");
+          assert.equal(
+            command.base,
+            hostMatch.flatMovesString.split("-").length,
+          );
+          assert.equal(command.actions.length, 1);
+          assert.equal(game.playFen(moveFen).kind, "complete");
+          assert.equal(nextFen, game.toFen());
+          assert.equal(await liveFen(), nextFen);
+          assert.equal(submissions, 1);
+          assert.equal(requestedWorker, source !== "manual");
+          assert.equal(usedFallback, source === "fallback");
+        },
+        {
+          healthyCoreSockets: true,
+          initialMetadata: { hostColor: "black" },
+          initialMatch: { hostMatch, guestMatch },
+          beforeNavigate: async (page) => {
+            page.on("console", (message) => {
+              if (
+                message.text().includes("falling back to main-thread automove")
+              )
+                usedFallback = true;
+            });
+            await page.route("**/automoveWorker.ts*", (route) => {
+              requestedWorker = true;
+              return source === "fallback" ? route.abort() : route.fallback();
+            });
+          },
+          onMove(command) {
+            submissions++;
+            sent.resolve(command);
+          },
+        },
+      );
+    },
+  );
+}
+
 /** @param {import("playwright").Page} page @param {number} index */
 async function openHistoryAt(page, index) {
   const popup = page.getByRole("button", { name: "Move History", exact: true });
@@ -2846,6 +3526,83 @@ async function confirmRejectedResignation(page) {
   assert.equal(rejected.status(), 503);
   const { snapshot } = jsonRecord(await checked.json());
   assert.equal(jsonRecord(jsonRecord(snapshot).hostMatch).status, "active");
+}
+
+for (const operation of [
+  "an approved rematch switch",
+  "a rejected resignation",
+]) {
+  test(
+    `a revoked session resumes watching without joining during ${operation}`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 60_000,
+    },
+    async () => {
+      const rematch = operation === "an approved rematch switch";
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          nextMatchSocket,
+          publishNextRematch,
+          publishMatch,
+          requests,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          const action = page.getByRole("button", {
+            name: rematch ? "Play Again" : "Resign",
+            exact: true,
+          });
+          await action.waitFor();
+          const url = page.url();
+          const spectatorUid = "w".repeat(28);
+          const ready = nextMatchSocket(spectatorUid);
+          await revokeNextRefresh(page);
+          await page.route(
+            `**/invites/${inviteId}/bootstrap*`,
+            (route) =>
+              route.fulfill({
+                status: 401,
+                headers: { "Access-Control-Allow-Origin": "*" },
+                json: { ok: false, error: "unauthenticated" },
+              }),
+            { times: 1 },
+          );
+          if (rematch) await publishNextRematch();
+          else {
+            await action.click();
+            await confirmRejectedResignation(page);
+            await withinDeadline(ready, 3000);
+          }
+          await page
+            .getByRole("button", { name: "Watching" })
+            .waitFor({ timeout: 3000 });
+          const { context } = await readReplacementState(page);
+          assert.equal(context.loginUid, spectatorUid);
+          assert.equal(context.canWrite, false);
+          assert.equal(context.matchId, rematch ? inviteId + "1" : inviteId);
+          assert.equal(page.url(), url);
+          assert.ok(!requests.some(({ path }) => path === "/invites/join"));
+          const opening = whiteOpening(["l10,5;l9,5"]);
+          publishMatch({
+            revision: 2,
+            ...(rematch ? { guestMatch: opening } : { hostMatch: opening }),
+          });
+          await page
+            .locator(
+              '#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]',
+            )
+            .waitFor({ timeout: 3000 });
+        },
+        {
+          healthyCoreSockets: true,
+          holdExtras: false,
+          ...(rematch ? { initialMatch: canonicalScoreMatchPair() } : {}),
+        },
+      );
+    },
+  );
 }
 
 test(

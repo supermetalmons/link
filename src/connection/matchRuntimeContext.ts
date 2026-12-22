@@ -1,4 +1,4 @@
-export type InviteRole = "host" | "guest" | "watch";
+import type { InviteRole } from "@mons/shared/game-sessions";
 
 export type MatchRuntimeContext = Readonly<{
   contextId: number;

@@ -254,7 +254,6 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     getMoveHistorySourceGame,
     getRematchSeriesNavigatorItems,
     getViewedMatchBoardFlipped,
-    hasMoveHistoryFlipOverrideForCurrentSession,
     updateUndoButtonBasedOnGameState,
   };
 }

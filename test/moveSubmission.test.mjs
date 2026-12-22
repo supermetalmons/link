@@ -1,15 +1,17 @@
 import {
+  activateTestMatch,
   createTestConnection,
   createTestSessionAuth,
   createTestSessionUser,
 } from "./fixtures/connection.mjs";
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
-import { createConnectionWagerClientHarness } from "./wagerClientHarness.mjs";
+import { createWagerClientHarness } from "./wagerClientHarness.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
+import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
 
 registerTypeScriptTestHooks();
@@ -34,6 +36,18 @@ const scope = {
   matchId: "abcdefghijk1",
   playerId: "actor",
 };
+const otherGame = { inviteId: "zyxwvutsrqp", matchId: "zyxwvutsrqp1" };
+
+/** @param {{inviteId: string, matchId: string}} [match] @returns {import("@mons/shared/rematches").RematchInviteData} */
+function approvedRematches({ inviteId, matchId } = scope) {
+  const length = required(parseInviteMatchIndex(inviteId, matchId));
+  const indices = Array.from({ length }, (_, i) => i + 1);
+  return {
+    hostRematches: { state: "open", indices },
+    guestRematches: { state: "open", indices: [...indices] },
+  };
+}
+
 /**
  * @typedef {typeof import("../src/connection/connection.ts").connection} SourceConnection
  * @typedef {typeof import("../src/services/gameplayApi.ts")} GameplayApi
@@ -41,25 +55,21 @@ const scope = {
  * @typedef {import("../src/services/authApi.ts").AuthTokenProvider} TokenProvider
  * @typedef {import("@mons/shared/game-sessions").SubmitMoveResponse} MoveResponse
  * @typedef {Parameters<GameplayApi["submitMoveViaApi"]>[0]} MoveRequest
- * @typedef {{fen: string; status?: string; timer?: string; emojiId?: number; flatMovesString?: string; gameVariant?: string}} LocalMatchProbe
  * @typedef {{inviteId: string; matchId?: string; playerId?: string; opponentId?: string; operationId?: string}} TerminalRequest
  * @typedef {"surrender" | "timer" | "claim" | "rating" | "wager" | "end" | "rematch"} TerminalKind
  * @typedef {import("@mons/shared/game-sessions").SurrenderMatchResponse & import("@mons/shared/game-sessions").EndRematchResponse & import("@mons/shared/timers").StartMatchTimerResponse & import("@mons/shared/game-sessions").ProposeRematchResponse & {mining: null}} TerminalReceipt
  * @typedef {{request: MoveRequest; bearer: string; options: {signal: AbortSignal; timeoutMs: number}; pending: PromiseWithResolvers<MoveResponse>}} MoveCall
- * @typedef {{subscribeToAuthChanges: SourceConnection["subscribeToAuthChanges"]; getMoveDelivery: SourceConnection["getMoveDelivery"]; refreshMoveDeliveries: SourceConnection["refreshMoveDeliveries"]; canSendMove: SourceConnection["canSendMove"]; sendMove: SourceConnection["sendMove"]; flushPendingMoves: SourceConnection["flushPendingMoves"]; surrender: SourceConnection["surrender"]; startTimer: SourceConnection["startTimer"]; claimVictoryByTimer: SourceConnection["claimVictoryByTimer"]; updateRatings: SourceConnection["updateRatings"]; resolveWagerOutcome: SourceConnection["resolveWagerOutcome"]; sendEndMatchIndicator: SourceConnection["sendEndMatchIndicator"]; sendRematchProposal: SourceConnection["sendRematchProposal"]; getUserBoundAuthTokenProvider: SourceConnection["getUserBoundAuthTokenProvider"]; ensureAuthenticated: SourceConnection["ensureAuthenticated"]; getOpponentId: SourceConnection["getOpponentId"]; getCurrentInviteEventId: SourceConnection["getCurrentInviteEventId"]; notifyNavigationGamesChanged: SourceConnection["notifyNavigationGamesChanged"]; logContextEvent: SourceConnection["logContextEvent"]; connectToGame: SourceConnection["connectToGame"]; rematchSeriesEndIsIndicated: SourceConnection["rematchSeriesEndIsIndicated"]; getCachedHistoricalMatchPair: SourceConnection["getCachedHistoricalMatchPair"]; sessionEpoch: SourceConnection["sessionEpoch"]; activeContext: SourceConnection["activeContext"]; moveDeliveries: SourceConnection["moveDeliveries"]; rematchEndDeliveries: SourceConnection["rematchEndDeliveries"]; confirmedSurrenders: SourceConnection["confirmedSurrenders"]; admission: SourceConnection["admission"]; nextMoveRecoveryAt: number; wagerClient: SourceConnection["wagerClient"]; auth: ReturnType<typeof createTestSessionAuth>; myMatch: LocalMatchProbe; latestInvite: import("@mons/shared/rematches").RematchInviteData & {hostId: string; guestId: string}}} FixtureConnection
  */
 /** @param {string} uid @param {SessionUser["getIdToken"]} [getIdToken] @returns {SessionUser} */
 const user = (uid, getIdToken = async () => "login-token") =>
   createTestSessionUser(uid, { getIdToken });
-const initialMatch = {
-  status: "",
-  timer: "timer",
+const initialMatch = canonicalMatch({
   emojiId: 3,
   fen: "base-fen",
   flatMovesString: "first",
   gameVariant: "Classic",
-};
-/** @param {{token?: SessionUser["getIdToken"]; records?: Map<string, string>; onTerminal?: (kind: TerminalKind, request: TerminalRequest) => Promise<{ok: true} | void>; onReconnect?: FixtureConnection["connectToGame"]; reads?: Pick<import("./fixtures/connection.mjs").TestConnectionServices, "readMatchSnapshotViaApi" | "readMatchSyncViaApi">}} [options] */
+});
+/** @param {{token?: SessionUser["getIdToken"]; records?: Map<string, string>; onTerminal?: (kind: TerminalKind, request: TerminalRequest) => Promise<{ok: true} | void>; onReconnect?: SourceConnection["connectToGame"]; reads?: Pick<import("./fixtures/connection.mjs").TestConnectionServices, "readMatchSnapshotViaApi" | "readMatchSyncViaApi">}} [options] */
 function harness({
   token,
   records = new Map(),
@@ -71,10 +81,11 @@ function harness({
   const calls = [];
   /** @type {Array<{kind: TerminalKind; request: TerminalRequest}>} */
   const terminal = [];
-  /** @type {Array<Parameters<FixtureConnection["connectToGame"]>>} */
+  /** @type {Array<Parameters<SourceConnection["connectToGame"]>>} */
   const reconnects = [];
   /** @type {unknown[][]} */
   const errors = [];
+  let endIndicators = 0;
   /** @type {Array<string | null | undefined>} */
   const bindings = [];
   /** @type {Storage} */
@@ -101,7 +112,7 @@ function harness({
       matchId: request.matchId ?? scope.matchId,
       actorUid: scope.playerId,
       match: canonicalMatch(),
-      rematches: { state: "ended", indices: [] },
+      rematches: { ...approvedRematches().hostRematches, state: "ended" },
       timer: {
         state: "running",
         turnNumber: 1,
@@ -143,11 +154,15 @@ function harness({
     window: { sessionStorage: localStorage },
     navigator: { onLine: true },
     storage: {
+      getPendingAutomatchOperation: () => null,
       getProfileId: () => "profile",
       getPlayerEmojiAura: () => "none",
       getPlayerEmojiId: () => 3,
     },
     getPlayersEmojiId: () => 3,
+    didReceiveRematchesSeriesEndIndicator() {
+      endIndicators++;
+    },
     console: {
       log() {},
       warn() {},
@@ -185,8 +200,7 @@ function harness({
               automatchStateHint: null,
               eventId: null,
               eventOwned: false,
-              hostRematches: { state: "open", indices: [] },
-              guestRematches: { state: "open", indices: [] },
+              ...approvedRematches(),
             },
             viewer: {
               role: "host",
@@ -204,58 +218,59 @@ function harness({
     proposeRematchViaApi: terminalCall("rematch"),
     ...reads,
   };
-  const instance = /** @type {FixtureConnection} */ (
-    /** @type {unknown} */ (createTestConnection(dependencies))
-  );
-  const bindToken = instance.getUserBoundAuthTokenProvider.bind(instance);
-  Object.assign(
-    instance,
-    /** @satisfies {Partial<FixtureConnection>} */ ({
-      sessionEpoch: 2,
-      activeContext: {
-        contextId: 4,
-        sessionEpoch: 2,
-        ...scope,
-        actorUid: scope.playerId,
-        canWrite: true,
-        role: "host",
-        createdAtMs: 0,
-      },
-      myMatch: { ...initialMatch },
-      latestInvite: {
-        hostId: scope.playerId,
-        guestId: "opponent",
-        hostRematches: { state: "open", indices: [] },
-        guestRematches: { state: "open", indices: [] },
-      },
-      getUserBoundAuthTokenProvider: (uid) => {
-        bindings.push(uid);
-        assert.equal(instance.auth.currentUser?.uid, uid);
-        return bindToken(uid);
-      },
-      getOpponentId: () => "opponent",
-      getCurrentInviteEventId: () => null,
-      notifyNavigationGamesChanged() {},
-      logContextEvent() {},
-      connectToGame: (...args) => {
-        reconnects.push(args);
-        onReconnect?.(...args);
-      },
-      rematchSeriesEndIsIndicated: () => false,
-      getCachedHistoricalMatchPair: () => null,
-    }),
-  );
-  const wagerHarness = createConnectionWagerClientHarness(instance);
-  wagerHarness.dependencies.api.resolveWagerOutcomeViaApi =
-    terminalCall("wager");
-  instance.wagerClient = wagerHarness.client;
+  const { wagerStore, materialStore, api, mining } =
+    createWagerClientHarness().dependencies;
+  const instance = createTestConnection({
+    ...dependencies,
+    rocksMiningService: mining,
+    wager: {
+      wagerStore,
+      materialStore,
+      api: { ...api, resolveWagerOutcomeViaApi: terminalCall("wager") },
+    },
+  });
+  const bindToken = instance["getUserBoundAuthTokenProvider"].bind(instance);
+  instance["getUserBoundAuthTokenProvider"] = (uid) => {
+    bindings.push(uid);
+    assert.equal(sessionAuth.currentUser?.uid, uid);
+    return bindToken(uid);
+  };
+  instance.connectToGame = (...args) => {
+    reconnects.push(args);
+    onReconnect?.(...args);
+  };
+  instance.getCachedHistoricalMatchPair = () => null;
+  /** @param {import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} context */
+  const activate = (context, myMatch = { ...initialMatch }) =>
+    activateTestMatch(instance, context, {
+      hostId: scope.playerId,
+      guestId: "opponent",
+      ...approvedRematches(context),
+      myMatch,
+    });
+  activate({
+    contextId: 4,
+    sessionEpoch: 2,
+    ...scope,
+    actorUid: scope.playerId,
+    canWrite: true,
+    role: "host",
+    createdAtMs: 0,
+  });
+  const live = () => required(instance["live"]);
   return {
     instance,
+    activate,
+    live,
+    journals: instance["journals"],
     sessionAuth,
     calls,
     terminal,
     reconnects,
     errors,
+    get endIndicators() {
+      return endIndicators;
+    },
     bindings,
     records,
     send: (move = "second", fen = "second-fen") =>
@@ -276,7 +291,7 @@ function harness({
 test("move readiness follows the active board and preserves input during a normal reconnect", async (t) => {
   const h = harness();
   const ready = () => h.instance.canSendMove(scope.matchId);
-  const delivery = h.instance.getMoveDelivery(scope, initialMatch);
+  const delivery = h.journals.open(scope, initialMatch);
   t.after(() => delivery.pause());
   assert.equal(ready(), true);
   assert.equal(h.instance.canSendMove("another-match"), false);
@@ -299,13 +314,13 @@ test("move readiness follows the active board and preserves input during a norma
   h.acknowledge(0);
   await settle();
   assert.equal(h.reconnects.length, 0);
-  h.instance.myMatch.fen = "stale";
+  required(h.live().board.own).fen = "stale";
   assert.equal(ready(), false);
   await settle();
   assert.deepEqual(h.reconnects, [[scope.loginUid, scope.inviteId, false]]);
-  h.instance.myMatch.fen = "second-fen";
+  required(h.live().board.own).fen = "second-fen";
   assert.equal(ready(), true);
-  h.instance.sessionEpoch++;
+  h.instance["sessionEpoch"]++;
   assert.equal(ready(), false);
 });
 
@@ -317,7 +332,10 @@ test("rapid actions keep one journal and retain both predecessors while authenti
   h.send("z", "base-fen");
   h.send("third", "third-fen");
   assert.equal(h.calls.length, 0);
-  assert.equal(h.instance.myMatch.flatMovesString, "first-second-z-third");
+  assert.equal(
+    required(h.live().board.own).flatMovesString,
+    "first-second-z-third",
+  );
   const stored = storedObject(
     JSON.parse(required(h.records.get(moveDeliveryStorageKey(scope)))),
   );
@@ -346,7 +364,7 @@ test("rapid actions keep one journal and retain both predecessors while authenti
   h.acknowledge(0);
   await settle();
   assert.equal(h.records.has(moveDeliveryStorageKey(scope)), false);
-  assert.equal(h.instance.myMatch.fen, "third-fen");
+  assert.equal(required(h.live().board.own).fen, "third-fen");
   assert.deepEqual(h.bindings, ["login", "login", "login"]);
   assert.equal(h.reconnects.length, 0);
 });
@@ -355,14 +373,21 @@ test("navigation keeps accepted delivery alive without changing the newly displa
   const h = harness();
   h.send();
   await settle();
-  h.instance.sessionEpoch++;
-  h.instance.activeContext = null;
-  const otherMatch = { fen: "other", flatMovesString: "other" };
-  h.instance.myMatch = otherMatch;
+  h.instance["sessionEpoch"]++;
+  const otherMatch = canonicalMatch({ fen: "other", flatMovesString: "other" });
+  h.activate(
+    {
+      ...h.live().context,
+      contextId: 5,
+      sessionEpoch: h.instance["sessionEpoch"],
+      ...otherGame,
+    },
+    otherMatch,
+  );
   h.acknowledge(0);
   await settle();
   assert.equal(h.records.has(moveDeliveryStorageKey(scope)), false);
-  assert.equal(h.instance.myMatch, otherMatch);
+  assert.equal(required(h.live().board.own), otherMatch);
   assert.equal(h.reconnects.length, 0);
 });
 
@@ -382,7 +407,7 @@ function detachedMove(t, readMatchSyncViaApi) {
       readMatchSyncViaApi,
     },
   });
-  const delivery = h.instance.getMoveDelivery(scope, initialMatch);
+  const delivery = h.journals.open(scope, initialMatch);
   t.after(() => delivery.pause());
   delivery.suspend();
   h.send();
@@ -395,8 +420,8 @@ function detachedMove(t, readMatchSyncViaApi) {
     /baseline-conflict/,
   );
   delivery.resume();
-  const original = required(h.instance.activeContext);
-  h.instance.activeContext = { ...original, matchId: scope.inviteId + "2" };
+  const original = h.live().context;
+  h.activate({ ...original, matchId: scope.inviteId + "2" });
   return { ...h, delivery, flushed, original, read };
 }
 
@@ -414,7 +439,7 @@ for (const status of [403, 404, 409]) {
       throw new MatchSyncApiError(`http-${status}`, status);
     });
     const { delivery, flushed, original } = h;
-    const other = h.instance.activeContext;
+    const other = h.live().context;
     const key = moveDeliveryStorageKey(scope);
     const stored = required(h.records.get(key));
     t.mock.timers.tick(15_000);
@@ -423,17 +448,17 @@ for (const status of [403, 404, 409]) {
     t.mock.timers.tick(15_000);
     await settle();
     assert.equal(checks, 2);
-    h.instance.refreshMoveDeliveries();
+    h.journals.refresh();
     t.mock.timers.tick(60_000);
     await settle();
     assert.equal(h.read.mock.callCount(), 2);
     assert.equal(await flushed, reason);
     await assert.rejects(delivery.flush(), { code: reason });
     assert.equal(h.records.get(key), stored);
-    assert.equal(h.instance.activeContext, other);
+    assert.equal(h.live().context, other);
     assert.deepEqual(h.reconnects, []);
     assert.equal(h.calls.length, 0);
-    h.instance.activeContext = original;
+    h.activate(original);
     delivery.reconcile(initialMatch);
     delivery.resume();
     await settle();
@@ -486,7 +511,7 @@ test("incomplete detached snapshots stop after three reads without losing the mo
     t.mock.timers.tick(15_000);
     await settle();
   }
-  h.instance.refreshMoveDeliveries();
+  h.journals.refresh();
   await settle();
   assert.equal(h.read.mock.callCount(), 3);
   assert.equal(await h.flushed, "move-snapshot-unavailable");
@@ -509,11 +534,11 @@ for (const error of [
       return detachedSnapshot();
     });
     t.mock.timers.tick(1_000);
-    h.instance.refreshMoveDeliveries();
+    h.journals.refresh();
     await settle();
     assert.equal(attempts, 1);
     t.mock.timers.tick(1_000);
-    h.instance.refreshMoveDeliveries();
+    h.journals.refresh();
     await settle();
     t.mock.timers.tick(58_999);
     await settle();
@@ -538,7 +563,7 @@ test("returning to a game cancels a detached check and ignores a late 404", asyn
   t.mock.timers.tick(15_000);
   await settle();
   h.delivery.suspend();
-  h.instance.activeContext = h.original;
+  h.activate(h.original);
   h.delivery.reconcile(initialMatch);
   h.delivery.resume();
   missing.resolve();
@@ -581,10 +606,26 @@ test("the wrong authenticated account cannot enqueue into the prior board", asyn
   assert.equal(h.instance.canSendMove(scope.matchId), false);
   h.send();
   await settle();
-  assert.equal(h.instance.myMatch.fen, initialMatch.fen);
+  assert.equal(required(h.live().board.own).fen, initialMatch.fen);
   assert.equal(h.records.size, 0);
   assert.equal(h.calls.length, 0);
 });
+
+/** @param {test.TestContext} t @param {ReturnType<typeof harness>} h @param {boolean} sameInvite */
+function expectEndDelivery(t, h, sameInvite) {
+  const submit = t.mock.fn(h.instance["submitRematchEnd"].bind(h.instance));
+  h.instance["submitRematchEnd"] = submit;
+  t.mock.method(console, "error", (/** @type {unknown[]} */ ...args) =>
+    h.errors.push(args),
+  );
+  t.after(async () => {
+    assert.equal(submit.mock.callCount(), 1);
+    await required(submit.mock.calls[0]?.result);
+    assert.deepEqual(h.errors, []);
+    assert.equal(h.endIndicators, sameInvite ? 1 : 0);
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), sameInvite);
+  });
+}
 
 for (const [method, kind] of /** @type {const} */ ([
   ["surrender", "surrender"],
@@ -595,8 +636,9 @@ for (const [method, kind] of /** @type {const} */ ([
   ["sendEndMatchIndicator", "end"],
   ["sendRematchProposal", "rematch"],
 ])) {
-  test(`${kind} waits until accepted moves are confirmed`, async () => {
+  test(`${kind} waits until accepted moves are confirmed`, async (t) => {
     const h = harness();
+    if (kind === "end") expectEndDelivery(t, h, true);
     h.send();
     const result = h.instance[method]();
     if (kind === "end") {
@@ -604,10 +646,11 @@ for (const [method, kind] of /** @type {const} */ ([
       assert.ok(h.records.has(rematchEndDeliveryStorageKey(scope)));
     }
     if (kind === "surrender")
-      assert.equal(h.instance.myMatch.status, "surrendered");
+      assert.equal(required(h.live().board.own).status, "surrendered");
     await settle();
     assert.equal(h.calls.length, 1);
     assert.equal(h.terminal.length, 0);
+    if (kind === "end") assert.equal(h.endIndicators, 0);
     h.acknowledge(0);
     await settle();
     assert.equal(h.terminal.length, 1);
@@ -616,7 +659,7 @@ for (const [method, kind] of /** @type {const} */ ([
     if (kind === "end")
       assert.equal(h.records.has(rematchEndDeliveryStorageKey(scope)), false);
     if (kind === "surrender")
-      assert.equal(h.instance.myMatch.status, "surrendered");
+      assert.equal(required(h.live().board.own).status, "surrendered");
   });
 }
 
@@ -650,8 +693,9 @@ const endingActions = /** @type {const} */ ([
 
 for (const [method, kind, expectedRequest] of endingActions) {
   for (const change of ["navigation", "reconnect"]) {
-    test(`accepted ${kind} stays with its original match after ${change}`, async () => {
+    test(`accepted ${kind} stays with its original match after ${change}`, async (t) => {
       const h = harness();
+      if (kind === "end") expectEndDelivery(t, h, change === "reconnect");
       h.send();
       const result = h.instance[method]();
       const acceptedEnd =
@@ -669,17 +713,18 @@ for (const [method, kind, expectedRequest] of endingActions) {
         result instanceof Promise ? result.catch((error) => error) : result;
       await settle();
       assert.equal(h.terminal.length, 0);
-      h.instance.sessionEpoch++;
-      h.instance.activeContext =
-        change === "navigation"
-          ? null
-          : {
-              ...required(h.instance.activeContext),
-              contextId: 5,
-              sessionEpoch: h.instance.sessionEpoch,
-            };
-      const replacement = { fen: "replacement", status: "" };
-      h.instance.myMatch = replacement;
+      if (kind === "end") assert.equal(h.endIndicators, 0);
+      h.instance["sessionEpoch"]++;
+      const replacement = canonicalMatch({ fen: "replacement" });
+      h.activate(
+        {
+          ...h.live().context,
+          contextId: 5,
+          sessionEpoch: h.instance["sessionEpoch"],
+          ...(change === "navigation" ? otherGame : {}),
+        },
+        replacement,
+      );
       h.acknowledge(0);
       await settle();
       assert.ok(!((await completed) instanceof Error));
@@ -692,10 +737,12 @@ for (const [method, kind, expectedRequest] of endingActions) {
       } else assert.equal(operationId, undefined);
       assert.deepEqual(request, expectedRequest);
       assert.equal(h.records.has(moveDeliveryStorageKey(scope)), false);
-      assert.equal(h.instance.myMatch, replacement);
+      assert.equal(required(h.live().board.own), replacement);
       assert.equal(
         replacement.status,
-        kind === "surrender" && change === "reconnect" ? "surrendered" : "",
+        kind === "surrender" && change === "reconnect"
+          ? "surrendered"
+          : "active",
       );
       assert.equal(
         h.reconnects.length,
@@ -729,10 +776,9 @@ for (const [method, kind, expectedRequest] of endingActions) {
       assert.equal(h.reconnects.length, 0);
       if (kind === "end")
         assert.ok(h.records.has(rematchEndDeliveryStorageKey(scope)));
-      h.instance.refreshMoveDeliveries();
-      for (const delivery of h.instance.moveDeliveries.values())
-        delivery.pause();
-      for (const delivery of h.instance.rematchEndDeliveries.values())
+      h.journals.refresh();
+      h.journals.find(scope)?.pause();
+      for (const delivery of h.instance["rematchEndDeliveries"].values())
         delivery.pause();
     });
   }
@@ -741,17 +787,16 @@ for (const [method, kind, expectedRequest] of endingActions) {
 test("rating settlement captures its match before authentication waits", async () => {
   const authenticationReady = deferred();
   const h = harness();
-  h.instance.ensureAuthenticated = () => authenticationReady.promise;
+  h.instance["ensureAuthenticated"] = () => authenticationReady.promise;
   h.send();
   const completed = h.instance.updateRatings();
-  h.instance.sessionEpoch++;
-  h.instance.activeContext = {
-    ...required(h.instance.activeContext),
+  h.instance["sessionEpoch"]++;
+  h.activate({
+    ...h.live().context,
     contextId: 5,
-    sessionEpoch: h.instance.sessionEpoch,
-    inviteId: "zyxwvutsrqp",
-    matchId: "zyxwvutsrqp1",
-  };
+    sessionEpoch: h.instance["sessionEpoch"],
+    ...otherGame,
+  });
   h.instance.getOpponentId = () => "new-opponent";
   required(authenticationReady.resolve)();
   await settle();
@@ -785,7 +830,7 @@ for (const [method, kind] of /** @type {const} */ ([
         ? assert.rejects(result, /request-aborted/)
         : undefined;
     await settle();
-    h.instance.sessionEpoch++;
+    h.instance["sessionEpoch"]++;
     h.acknowledge(0);
     await rejected;
     await settle();
@@ -797,7 +842,7 @@ for (const [method, kind] of /** @type {const} */ ([
 test("returning to the same game reconciles a surrender only after the server commits it", async () => {
   const pendingSurrender = deferred();
   let serverMatch = { ...initialMatch };
-  /** @type {({ status: string; timer: string; emojiId: number; fen: string; flatMovesString: string; gameVariant: string; })[]} */
+  /** @type {(typeof initialMatch)[]} */
   const recovered = [];
   const h = harness({
     onTerminal: async (kind) => {
@@ -811,34 +856,36 @@ test("returning to the same game reconciles a surrender only after the server co
       assert.equal(uid, scope.loginUid);
       assert.equal(serverMatch.status, "surrendered");
       recovered.push({ ...serverMatch });
-      h.instance.myMatch = { ...serverMatch };
+      h.live().board.own = { ...serverMatch };
     },
   });
   h.send();
   assert.equal(h.instance.surrender(), true);
   await settle();
-  h.instance.sessionEpoch++;
-  h.instance.activeContext = {
-    ...required(h.instance.activeContext),
+  h.instance["sessionEpoch"]++;
+  h.activate({
+    ...h.live().context,
     contextId: 5,
-    sessionEpoch: h.instance.sessionEpoch,
-  };
-  const delivery = h.instance.moveDeliveries.get(moveDeliveryStorageKey(scope));
-  h.instance.myMatch = { ...initialMatch, ...required(delivery).latest };
+    sessionEpoch: h.instance["sessionEpoch"],
+  });
+  const delivery = h.journals.find(scope);
+  h.live().board.own = { ...initialMatch, ...required(delivery).latest };
   serverMatch = { ...initialMatch, ...required(delivery).latest };
   h.acknowledge(0);
   await settle();
   assert.equal(h.terminal.length, 1);
-  assert.equal(serverMatch.status, "");
-  assert.equal(h.instance.myMatch.status, "");
+  assert.equal(serverMatch.status, "active");
+  assert.equal(required(h.live().board.own).status, "active");
   assert.equal(recovered.length, 0);
-  assert.equal(h.instance.confirmedSurrenders.size, 0);
+  assert.equal(h.journals["confirmedSurrenders"].size, 0);
 
   required(pendingSurrender.resolve)();
   await settle();
-  assert.equal(h.instance.myMatch.status, "surrendered");
+  assert.equal(required(h.live().board.own).status, "surrendered");
   assert.equal(recovered.length, 1);
-  assert.ok(h.instance.confirmedSurrenders.has(moveDeliveryStorageKey(scope)));
+  assert.ok(
+    h.journals["confirmedSurrenders"].has(moveDeliveryStorageKey(scope)),
+  );
   assert.equal(h.instance.canSendMove(scope.matchId), false);
   h.send("third", "third-fen");
   await settle();
@@ -856,22 +903,22 @@ for (const change of ["another match", "another account"]) {
     h.acknowledge(0);
     await settle();
     assert.equal(h.terminal.length, 1);
-    h.instance.sessionEpoch++;
-    h.instance.activeContext = {
-      ...required(h.instance.activeContext),
+    h.instance["sessionEpoch"]++;
+    h.activate({
+      ...h.live().context,
       contextId: 5,
-      sessionEpoch: h.instance.sessionEpoch,
+      sessionEpoch: h.instance["sessionEpoch"],
       ...(change === "another match" ? { matchId: "abcdefghijk2" } : {}),
-    };
+    });
     if (change === "another account") {
       h.sessionAuth.emit(user("other", async () => "other-token"));
     }
-    const replacement = { fen: "replacement", status: "" };
-    h.instance.myMatch = replacement;
+    const replacement = canonicalMatch({ fen: "replacement" });
+    h.live().board.own = replacement;
     required(pendingSurrender.resolve)({ ok: true });
     await settle();
-    assert.equal(h.instance.myMatch, replacement);
-    assert.equal(replacement.status, "");
+    assert.equal(required(h.live().board.own), replacement);
+    assert.equal(replacement.status, "active");
     assert.equal(h.reconnects.length, 0);
   });
 }
@@ -880,34 +927,33 @@ test("surrender recovery rechecks the displayed match and account after its cool
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   for (const change of ["none", "match", "account"]) {
     const h = harness();
-    h.instance.nextMoveRecoveryAt = Date.now() + 3000;
     h.send();
     h.instance.surrender();
     await settle();
-    h.instance.sessionEpoch++;
-    h.instance.activeContext = {
-      ...required(h.instance.activeContext),
+    h.instance["sessionEpoch"]++;
+    h.activate({
+      ...h.live().context,
       contextId: 5,
-      sessionEpoch: h.instance.sessionEpoch,
-    };
-    h.instance.myMatch = { ...initialMatch };
+      sessionEpoch: h.instance["sessionEpoch"],
+    });
+    h.live().nextRecoveryAt = Date.now() + 3000;
     h.acknowledge(0);
     await settle();
-    assert.equal(h.instance.myMatch.status, "surrendered");
+    assert.equal(required(h.live().board.own).status, "surrendered");
     assert.equal(h.reconnects.length, 0);
-    assert.ok(h.instance.admission);
+    assert.ok(h.live().recovering);
     if (change === "match") {
-      h.instance.activeContext = {
-        ...required(h.instance.activeContext),
+      h.activate({
+        ...h.live().context,
         matchId: "abcdefghijk2",
-      };
+      });
     } else if (change === "account") {
       h.sessionAuth.emit(user("other", async () => "other-token"));
     }
     t.mock.timers.tick(3000);
     await settle();
     assert.equal(h.reconnects.length, change === "none" ? 1 : 0);
-    assert.equal(h.instance.admission, null);
+    assert.ok(!h.instance["live"]?.recovering);
   }
 });
 
@@ -916,7 +962,7 @@ test("confirmed terminal cancellation releases ending actions without calling th
   h.send();
   const rating = h.instance.updateRatings();
   await settle();
-  const delivery = h.instance.moveDeliveries.get(moveDeliveryStorageKey(scope));
+  const delivery = h.journals.find(scope);
   const revision = required(delivery).confirmationVersion;
   required(h.calls[0]).pending.reject(
     new GameplayApiError("failed-precondition", "match-move-finished"),
@@ -936,9 +982,7 @@ test("blocked input retries a move conflict once after cooldown and respects nav
     const h = harness();
     h.send();
     await settle();
-    const delivery = required(
-      h.instance.moveDeliveries.get(moveDeliveryStorageKey(scope)),
-    );
+    const delivery = required(h.journals.find(scope));
     t.after(() => delivery.pause());
     assert.throws(
       () =>
@@ -952,15 +996,15 @@ test("blocked input retries a move conflict once after cooldown and respects nav
     assert.equal(h.reconnects.length, 1);
     assert.equal(h.instance.canSendMove(scope.matchId), false);
     assert.equal(h.instance.canSendMove(scope.matchId), false);
-    assert.ok(h.instance.admission);
-    assert.equal(h.instance.myMatch.flatMovesString, "first-second");
-    if (navigate) h.instance.activeContext = null;
+    assert.ok(h.live().recovering);
+    assert.equal(required(h.live().board.own).flatMovesString, "first-second");
+    if (navigate) h.instance.detachFromMatchSession();
     t.mock.timers.tick(2999);
     assert.equal(h.reconnects.length, 1);
     t.mock.timers.tick(1);
     await settle();
     assert.equal(h.reconnects.length, navigate ? 1 : 2);
-    assert.equal(h.instance.admission, null);
+    assert.ok(!h.instance["live"]?.recovering);
     assert.equal(h.calls.length, 1);
     h.acknowledge(0);
     await settle();
@@ -971,23 +1015,21 @@ test("own-state recovery waits out reconnect cooldown and still respects navigat
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   for (const navigate of [false, true]) {
     const h = harness();
-    h.instance.nextMoveRecoveryAt = Date.now() + 3000;
+    h.live().nextRecoveryAt = Date.now() + 3000;
     h.send();
     await settle();
-    const delivery = h.instance.moveDeliveries.get(
-      moveDeliveryStorageKey(scope),
-    );
+    const delivery = h.journals.find(scope);
     required(delivery).reconcile({
       fen: "remote-next",
       flatMovesString: "first-second-third",
     });
     assert.equal(h.reconnects.length, 0);
-    assert.ok(h.instance.admission);
-    if (navigate) h.instance.activeContext = null;
+    assert.ok(h.live().recovering);
+    if (navigate) h.instance.detachFromMatchSession();
     t.mock.timers.tick(3000);
     await settle();
     assert.equal(h.reconnects.length, navigate ? 0 : 1);
-    assert.equal(h.instance.admission, null);
+    assert.ok(!h.instance["live"]?.recovering);
     h.acknowledge(0);
     await settle();
   }

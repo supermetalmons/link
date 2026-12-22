@@ -1,121 +1,389 @@
 import { isAutoInviteId } from "@mons/shared/ids";
+import type {
+  InviteMetadataSnapshot,
+  InviteMetadataViewer,
+} from "@mons/shared/invite-metadata";
+import type { MatchPresentation } from "@mons/shared/match-presentation";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
-import type { ConnectionServices } from "./browserConnectionServices";
-import type { GameSocket } from "./gameSocket";
+import { rematchSeriesEnded } from "@mons/shared/rematches";
+import { createInviteMetadataSocketProtocols } from "../services/inviteMetadataApi";
+import type { PlayerProfile } from "./connectionModels";
 import type { InviteMetadataChannel } from "./inviteMetadataChannel";
-import type { InviteReactionChannel } from "./inviteReactionChannel";
+import { rematchSeriesEqual } from "./inviteMetadataState";
+import { LiveMatchBoard } from "./liveMatchBoard";
+import { createLiveMatchReactions } from "./liveMatchReactions";
+import {
+  createLiveMatchTransport,
+  type LiveMatchAccess,
+} from "./liveMatchTransport";
 import type { AdmittedMatch } from "./matchAdmission";
-import type { MatchPresentationState } from "./matchPresentationState";
-import type { MatchSyncChannel } from "./matchSyncChannel";
-import { ObserverRegistry } from "./observerRegistry";
 import {
   isUnconditionalRematchEnd,
   type RematchEndDelivery,
 } from "./rematchEndDelivery";
+import type { MoveDelivery } from "./moveDelivery";
+import type { WagerClient } from "./wagerClient";
 
-type Subscription<T> = {
-  contextId: number;
-  channel: T;
-  stop(): void;
-};
+export type LiveMatchSeed = Pick<
+  AdmittedMatch,
+  "metadata" | "viewer" | "myMatch"
+>;
+type Recovery = { timer?: ReturnType<typeof setTimeout> };
 
-type Startup = {
-  services: Pick<
-    ConnectionServices,
-    | "setGameLoadStatus"
-    | "didRecoverMyMatch"
-    | "didFindInviteThatCanBeJoined"
-    | "enterWatchOnlyMode"
-    | "didReceiveRematchesSeriesEndIndicator"
-    | "didDiscoverExistingRematchProposalWaitingForResponse"
-    | "didFindYourOwnInviteThatNobodyJoined"
-    | "didReceiveInitialWagers"
+type Dependencies = LiveMatchAccess & {
+  wagers: Pick<
+    WagerClient,
+    | "cleanupWagerObserver"
+    | "observeWagers"
+    | "updateWagerStateForCurrentMatch"
+    | "hasConfirmedSnapshot"
   >;
-  active(): boolean;
-  previousMatchId: string | null;
-  loginUid: string;
-  observe(playerId: string, additional?: string[]): void;
-  observePending(): void;
+  cache: Map<string, MatchPresentation>;
+  profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
+  observeCompletion(snapshot: MatchSyncSnapshot): void;
+  delivery: MoveDelivery | null;
   rematchEnd(): Pick<RematchEndDelivery, "pending" | "refresh">;
-  updateWagers(): void;
-  hasWagers(): boolean;
-  applyMetadata(): void;
-  observeMetadata(): void;
-  observeWagers(): void;
-  observeReactions(): void;
+  reconcile(invite: InviteMetadataSnapshot, viewer: InviteMetadataViewer): void;
+  target(): { switching: boolean; hasPendingProposal: boolean } | null;
+  seriesEnded(): boolean;
+  admission(): { reading: boolean } | null;
+  cancelAdmission(): void;
+  signIn(): Promise<string | undefined>;
+  reconnect(): void;
+  onReadError(error: unknown): void;
 };
 
 export class LiveMatchSession {
-  readonly observers: ObserverRegistry;
-  socket: GameSocket | null = null;
-  metadata:
-    | (Subscription<InviteMetadataChannel> & {
-        reconnectReason: "board" | "invite" | null;
-      })
-    | null = null;
-  reactions:
-    | (Subscription<InviteReactionChannel> & {
-        presentation: MatchPresentationState;
-      })
-    | null = null;
-  matches:
-    | (Subscription<MatchSyncChannel> & {
-        players: Set<string>;
-        snapshot: MatchSyncSnapshot | null;
-      })
-    | null = null;
+  readonly context;
+  readonly metadataState;
+  readonly board: LiveMatchBoard;
+  readonly transport;
+  private readonly deps: Dependencies;
+  private disposed = false;
+  private recovery: Recovery | null = null;
+  private reconnectReason: "board" | "invite" | null = null;
+  manualJoinPending = false;
+  nextRecoveryAt: number;
+  metadata: InviteMetadataChannel | null = null;
+  reactions: ReturnType<typeof createLiveMatchReactions> | null = null;
+  invite: InviteMetadataSnapshot;
+  viewer: InviteMetadataViewer;
 
-  private readonly changeCount: (delta: 1 | -1) => void;
-
-  constructor(
-    onDispose: (reason: string, contextId: number) => void,
-    changeCount: (delta: 1 | -1) => void,
-  ) {
-    this.changeCount = changeCount;
-    this.observers = new ObserverRegistry(onDispose);
+  constructor(seed: LiveMatchSeed, deps: Dependencies, nextRecoveryAt = 0) {
+    this.deps = deps;
+    this.context = deps.context;
+    this.metadataState = seed.metadata;
+    this.invite = seed.metadata.snapshot;
+    this.viewer = seed.viewer;
+    this.nextRecoveryAt = nextRecoveryAt;
+    this.transport = createLiveMatchTransport(deps, this.invite);
+    this.board = new LiveMatchBoard(seed.myMatch, {
+      transport: this.transport,
+      invite: () => this.invite,
+      profile: deps.profile,
+      observeCompletion: deps.observeCompletion,
+      delivery: deps.delivery,
+      recover: () => this.recover(this.transport.isActive),
+      onAdvance: (local) => {
+        if (
+          local.status !== "surrendered" &&
+          this.reconnectReason === "board" &&
+          this.viewer.actorUid === this.context.actorUid &&
+          !deps.target()?.switching
+        ) {
+          this.reconnectReason = null;
+          deps.cancelAdmission();
+        }
+      },
+    });
   }
 
-  track(contextId: number, key: string, close: () => void, forget: () => void) {
-    let stopped = false;
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      close();
-      this.observers.unregister(contextId, key);
-      forget();
-      this.changeCount(-1);
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.cancelRecovery();
+    this.transport.dispose();
+    this.board.stop();
+    this.metadata = null;
+    this.reactions = null;
+    this.deps.wagers.cleanupWagerObserver(this.context.contextId);
+  }
+
+  get recovering() {
+    return this.recovery !== null;
+  }
+
+  cancelRecovery() {
+    const attempt = this.recovery;
+    this.recovery = null;
+    if (attempt?.timer !== undefined)
+      this.deps.services.clearTimer(attempt.timer);
+  }
+
+  recover(guard: () => boolean) {
+    const { context, deps, transport } = this;
+    if (!guard() || !transport.isActive()) return;
+    if (this.metadata && context.canWrite) this.reconnectReason = "board";
+    if (this.recovery || deps.admission() || this.deferAdmission()) return;
+    const attempt: Recovery = {};
+    this.recovery = attempt;
+    const reconnect = async () => {
+      if (this.recovery !== attempt) return;
+      const uid =
+        guard() && transport.isActive() ? await deps.signIn() : undefined;
+      if (this.recovery !== attempt) return;
+      this.recovery = null;
+      if (uid !== context.loginUid || !transport.isActive() || !guard()) return;
+      this.nextRecoveryAt = Date.now() + 3_000;
+      deps.reconnect();
     };
-    if (!this.observers.register(contextId, key, stop)) {
-      close();
-      return null;
+    const delay = this.nextRecoveryAt - Date.now();
+    if (delay > 0) attempt.timer = deps.services.setTimer(reconnect, delay);
+    else void reconnect();
+  }
+
+  get needsRefresh() {
+    return !!(this.reconnectReason || this.deps.target()?.switching);
+  }
+
+  deferAdmission() {
+    if (!this.metadata?.retryDelayMs || !this.needsRefresh) return false;
+    this.metadata.requestRefresh();
+    return true;
+  }
+
+  requestInviteRefresh() {
+    this.reconnectReason ??= "invite";
+  }
+
+  get openManualInvite() {
+    return (
+      this.context.role === "watch" &&
+      !isAutoInviteId(this.context.inviteId) &&
+      this.invite.guestId === null &&
+      this.invite.hostId !== this.context.loginUid
+    );
+  }
+
+  shouldShowFailure(retrying: boolean) {
+    const reason = this.reconnectReason;
+    if (!retrying) this.reconnectReason = null;
+    if (this.board.observing)
+      return (
+        !retrying &&
+        (reason === "board" ||
+          this.viewer.role !== this.context.role ||
+          this.viewer.actorUid !== this.context.actorUid ||
+          !!this.deps.target()?.switching)
+      );
+    return (
+      !!reason ||
+      (this.context.role === "watch" &&
+        !!this.metadataState.snapshot.guestId) ||
+      this.deps.seriesEnded()
+    );
+  }
+
+  refreshRematch() {
+    if (!this.transport.isActive()) return;
+    const target = this.deps.target();
+    if (!target) return;
+    if (!target.switching) {
+      if (
+        !target.hasPendingProposal &&
+        this.invite.guestId &&
+        this.board.waitingForOpponent
+      )
+        this.board.observe([
+          this.context.actorUid === this.invite.hostId
+            ? this.invite.guestId
+            : this.invite.hostId,
+        ]);
+      return;
     }
-    this.changeCount(1);
-    return stop;
+    if (this.deps.seriesEnded()) this.board.stop();
+    if (!this.deps.admission()?.reading) this.deps.reconnect();
   }
 
-  dispose(contextId: number, reason: string) {
-    this.observers.cleanupContext(contextId, reason);
-    this.socket = null;
+  applyMetadata(
+    snapshot: InviteMetadataSnapshot,
+    viewer?: InviteMetadataViewer,
+    notifyInitially = false,
+  ) {
+    if (!this.transport.isActive() || !this.metadataState.accept(snapshot))
+      return;
+    const { context, deps, invite: previous } = this;
+    const { services } = deps;
+    const viewerChanged =
+      viewer &&
+      (viewer.role !== this.viewer.role ||
+        viewer.actorUid !== this.viewer.actorUid);
+    if (viewer) this.viewer = viewer;
+    const next = this.metadataState.snapshot;
+    this.invite = next;
+    deps.reconcile(next, this.viewer);
+    if (!this.transport.isActive()) return;
+    if (
+      isAutoInviteId(context.inviteId) &&
+      next.automatchStateHint === "canceled" &&
+      !next.guestId
+    ) {
+      void services.transitionToHome({
+        forceMatchScopeReset: true,
+        replace: true,
+      });
+      return;
+    }
+    const guestJoined = !previous.guestId && !!next.guestId;
+    const refreshViewer = viewerChanged || (guestJoined && !context.canWrite);
+    if (guestJoined && next.guestId && !refreshViewer) {
+      this.transport.socket.pair(next.guestId);
+      this.reactions?.refresh();
+      this.board.observe([next.guestId]);
+    }
+    if (!this.transport.isActive()) return;
+    const rematchesChanged =
+      !rematchSeriesEqual(previous.hostRematches, next.hostRematches) ||
+      !rematchSeriesEqual(previous.guestRematches, next.guestRematches);
+    if (rematchSeriesEnded(next)) {
+      if (notifyInitially || !rematchSeriesEnded(previous))
+        services.didReceiveRematchesSeriesEndIndicator();
+    } else if (
+      !refreshViewer &&
+      (rematchesChanged || notifyInitially) &&
+      (next.hostRematches.indices.length || next.guestRematches.indices.length)
+    ) {
+      services.didUpdateRematchSeriesMetadata();
+    }
+    if (!this.transport.isActive()) return;
+    if (refreshViewer || this.reconnectReason) {
+      if (
+        !refreshViewer &&
+        (deps.admission()?.reading ||
+          (this.recovering && !deps.target()?.switching))
+      )
+        return;
+      if (refreshViewer) this.requestInviteRefresh();
+      deps.reconnect();
+    } else this.refreshRematch();
   }
 
-  start(admitted: AdmittedMatch, startup: Startup) {
-    const { active, services, loginUid, previousMatchId } = startup;
+  private startMetadata(initialSnapshot?: InviteMetadataSnapshot) {
+    const { transport, context, deps } = this;
+    if (this.metadata || !transport.isActive()) return;
+    const { services } = deps;
+    let initialized = initialSnapshot !== undefined;
+    const needsHttpRefresh = () =>
+      !this.recovering && !deps.admission()?.reading && this.needsRefresh;
+    const channel = new services.InviteMetadataChannel({
+      ...transport.options,
+      feed: transport.socket.feed("metadata"),
+      inviteId: context.inviteId,
+      needsHttpRefresh,
+      ...(initialSnapshot ? { initialSnapshot } : {}),
+      getProtocols: transport.protocols(createInviteMetadataSocketProtocols),
+      readMetadata: (signal) =>
+        services.readInviteMetadataViaApi(
+          context.inviteId,
+          transport.tokenProvider(),
+          { signal },
+        ),
+      onSnapshot: (snapshot, viewer) => {
+        if (
+          !transport.isActive() ||
+          snapshot.revision < this.metadataState.revision
+        )
+          return;
+        const notifyInitially = !initialized;
+        initialized = true;
+        this.applyMetadata(snapshot, viewer, notifyInitially);
+      },
+      onError: (error) => {
+        if (!transport.isActive()) return;
+        if (needsHttpRefresh()) deps.onReadError(error);
+        services.console.error("Error receiving invite metadata:", error);
+      },
+    });
+    if (transport.track(channel)) this.metadata = channel;
+  }
+
+  startReactions() {
+    if (this.reactions || !this.transport.isActive()) return;
+    const reactions = createLiveMatchReactions({
+      transport: this.transport,
+      cache: this.deps.cache,
+      canConnect: () => !!this.invite.hostId && !!this.invite.guestId,
+    });
+    if (this.transport.track(reactions)) this.reactions = reactions;
+  }
+
+  presentation(actorUid: string): MatchPresentation | null {
+    if (!this.reactions) return null;
+    const value = this.reactions.get(actorUid);
+    if (value) return value;
+    const match = this.board.player(actorUid);
+    return match
+      ? {
+          matchId: this.context.matchId,
+          actorUid,
+          emojiId: match.emojiId,
+          aura: match.aura ?? "none",
+          revision: 0,
+        }
+      : null;
+  }
+
+  private subscribe(active: () => boolean, initial?: InviteMetadataSnapshot) {
+    const { wagers, services } = this.deps;
+    if (!active()) return;
+    wagers.updateWagerStateForCurrentMatch();
+    if (active() && wagers.hasConfirmedSnapshot())
+      services.didReceiveInitialWagers();
+    if (initial && active()) this.applyMetadata(initial, this.viewer, true);
+    if (active()) this.startMetadata(initial);
+    if (active()) wagers.observeWagers(this.context);
+    if (active()) this.startReactions();
+  }
+
+  startRematch() {
+    this.board.observe([]);
+    this.refreshRematch();
+    this.subscribe(this.transport.isActive);
+  }
+
+  startWatching() {
+    const { hostId, guestId } = this.invite;
+    this.subscribe(this.transport.isActive);
+    this.board.observe(guestId ? [hostId, guestId] : [hostId]);
+  }
+
+  start(
+    admitted: AdmittedMatch,
+    previousMatchId: string | null,
+    admitting: () => boolean,
+  ) {
+    const active = () => admitting() && this.transport.isActive();
+    const { services } = this.deps;
     const { invite, viewer, match, hasPendingProposal, myMatch } = admitted;
     const { hostId, guestId, inviteId } = invite;
+    const observe = (...players: string[]) => {
+      if (active()) this.board.observe(players, match, active);
+    };
     if (!active()) return;
     services.setGameLoadStatus("ready");
     if (!active()) return;
     if (!myMatch) {
-      if (!guestId && hostId !== loginUid)
+      if (!guestId && hostId !== this.context.loginUid)
         services.didFindInviteThatCanBeJoined();
       else {
         services.enterWatchOnlyMode(admitted.reuseInitialIdentity);
-        if (active()) startup.observe(hostId, guestId ? [guestId] : []);
+        if (guestId) observe(hostId, guestId);
+        else observe(hostId);
       }
     } else {
       services.didRecoverMyMatch(myMatch, match.matchId, previousMatchId);
       if (!active()) return;
-      const end = startup.rematchEnd();
+      const end = this.deps.rematchEnd();
       if (end.pending) {
         if (isUnconditionalRematchEnd(end.pending))
           services.didReceiveRematchesSeriesEndIndicator();
@@ -125,27 +393,15 @@ export class LiveMatchSession {
       }
       if (hasPendingProposal) {
         services.didDiscoverExistingRematchProposalWaitingForResponse();
-        if (active()) startup.observePending();
-      } else if (viewer.role !== "host") startup.observe(hostId);
-      else if (guestId) startup.observe(guestId);
+        observe();
+      } else if (viewer.role !== "host") observe(hostId);
+      else if (guestId) observe(guestId);
       else {
         const automatch = isAutoInviteId(inviteId);
         services.didFindYourOwnInviteThatNobodyJoined(automatch);
-        if (automatch && active()) startup.observePending();
+        if (automatch) observe();
       }
     }
-    for (const start of [
-      startup.updateWagers,
-      () => {
-        if (startup.hasWagers()) services.didReceiveInitialWagers();
-      },
-      startup.applyMetadata,
-      startup.observeMetadata,
-      startup.observeWagers,
-      startup.observeReactions,
-    ]) {
-      if (!active()) return;
-      start();
-    }
+    if (active()) this.subscribe(active, this.metadataState.snapshot);
   }
 }
