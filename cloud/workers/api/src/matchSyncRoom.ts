@@ -1,7 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import {
-  MATCH_SYNC_REFRESH_MS,
   MATCH_SYNC_SOCKET_PROTOCOL,
   MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
   type MatchSyncSnapshot,
@@ -26,51 +24,56 @@ import {
   socketAttachmentMatches,
   socketAttachmentV2,
   untrimmedSocketMatchKey,
-  type InviteSocketAccessPolicy,
+  socketCanReceiveInvite,
   type MatchSocketAttachment,
   type SocketInviteKey,
   type SocketMatchKey,
 } from "./socketAttachmentRecords.ts";
 import {
   readSocketAdmission,
-  validateCurrentSocketAdmission,
+  acceptChannelSnapshot,
+  channelFull,
+  channelRejection,
 } from "./socketAdmission.ts";
-import {
-  channelPayload,
-  acceptRoomSocket,
-  sendSocketSnapshot,
-} from "./socketUpgrade.ts";
-import {
-  admissionSocketTags,
-  channelSocketTag,
-  type SocketRole,
-} from "./socketTags.ts";
+import { channelPayload } from "./socketUpgrade.ts";
+import { channelSocketTag } from "./socketTags.ts";
+import type { SocketCapacityCheck } from "./socketCapacity.ts";
 import { isPendingTransition } from "./gameSessionIntentRecords.ts";
 import type {
   CommittedMatchMove,
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
 } from "./matchStateTypes.ts";
+import {
+  admitSnapshot,
+  recentMatchSnapshot,
+  MAX_SNAPSHOT_ATTEMPTS,
+  SnapshotRetryExhausted,
+  type CurrentMatch,
+} from "./snapshotAdmission.ts";
+
 export const MATCH_SYNC_REPAIR_MS = 5_000;
 export const MAX_CACHED_MATCH_SYNC_STATES = 64;
-const MAX_REFRESH_VERSIONS = 3;
-const MAX_SOURCE_ATTEMPTS = 3;
 
+const MAX_SOURCE_ATTEMPTS = 3;
 type RefreshPurpose = "move" | "admission" | "read";
-type MatchReadState = {
+type MatchVersion = {
   generation: number;
+  inviteGeneration: number;
+  sourceEpoch: number;
+};
+
+type MatchReadState = MatchVersion & {
   pending?: Promise<MatchSyncReadResult>;
   purpose: RefreshPurpose;
   checkedAt: number;
-  inviteGeneration: number;
-  sourceEpoch: number;
   projection?: {
     sourceEpoch: number;
     matchRevision: number;
     metadataRevision: number;
     snapshot: MatchSyncSnapshot;
   };
-  result?: Extract<MatchSyncReadResult, { status: "ok" }>;
+  result?: CurrentMatch;
 };
 
 type MatchRoomDependencies = {
@@ -83,8 +86,7 @@ type MatchRoomDependencies = {
     input: MatchStateSyncReadRequest,
   ) => MatchStateSyncReadResult | Promise<MatchStateSyncReadResult>;
   scheduleAlarm: (atMs: number) => Promise<void>;
-  capacityFull: (role: SocketRole, ip: string) => boolean;
-  canReceive: InviteSocketAccessPolicy<MatchSyncMetadata>;
+  capacityFull: SocketCapacityCheck;
   socketSessions: SocketSessions;
 };
 
@@ -126,15 +128,24 @@ export class MatchSyncRoom {
     this.readSyncState = dependencies.readSyncState;
   }
 
+  private matchSubscribers() {
+    return this.ctx.getWebSockets(channelSocketTag("matches"));
+  }
+
+  private activeMatchKey(socket: WebSocket) {
+    const attachment =
+      this.dependencies.socketSessions.activeAttachment(socket);
+    return isMatchAttachment(attachment)
+      ? socketAttachmentMatchKey(attachment)
+      : undefined;
+  }
+
   private visitSubscribers(
     visit: (socket: WebSocket, matchId: SocketMatchKey) => void,
   ): void {
-    for (const socket of this.ctx.getWebSockets(channelSocketTag("matches"))) {
-      const attachment =
-        this.dependencies.socketSessions.activeAttachment(socket);
-      if (isMatchAttachment(attachment)) {
-        visit(socket, socketAttachmentMatchKey(attachment));
-      }
+    for (const socket of this.matchSubscribers()) {
+      const key = this.activeMatchKey(socket);
+      if (key !== undefined) visit(socket, key);
     }
   }
 
@@ -186,11 +197,10 @@ export class MatchSyncRoom {
   }
 
   hasSubscribers(matchId?: SocketMatchKey): boolean {
-    let subscribed = false;
-    this.visitSubscribers((_socket, key) => {
-      if (matchId === undefined || key === matchId) subscribed = true;
+    return this.matchSubscribers().some((socket) => {
+      const key = this.activeMatchKey(socket);
+      return key !== undefined && (matchId === undefined || key === matchId);
     });
-    return subscribed;
   }
 
   private close(matchId: string, code: number, reason: string): void {
@@ -246,14 +256,14 @@ export class MatchSyncRoom {
     const payload = channelPayload("matches", message);
     const delta = patch === null ? null : channelPayload("matches", patch);
     this.dependencies.socketSessions.broadcast(
-      this.ctx.getWebSockets(channelSocketTag("matches")),
+      this.matchSubscribers(),
       (socket, attachment) => {
         if (
           !isMatchAttachment(attachment) ||
           !socketAttachmentMatches(attachment, matchId)
         )
           return null;
-        if (this.dependencies.canReceive(attachment, metadata))
+        if (socketCanReceiveInvite(attachment, metadata))
           return delta && socketAttachmentV2(attachment)
             ? delta(attachment)
             : payload(attachment);
@@ -343,152 +353,175 @@ export class MatchSyncRoom {
     return { status: "ok" as const, metadata, pair, reusable };
   }
 
+  private publishSnapshot(
+    matchId: string,
+    state: MatchReadState,
+    { sourceEpoch, inviteGeneration }: MatchVersion,
+    {
+      metadata,
+      pair,
+      reusable,
+    }: {
+      metadata: MatchSyncMetadata;
+      pair:
+        MatchStateSyncReadResult | NonNullable<ReturnType<typeof projectMove>>;
+      reusable: MatchReadState["projection"];
+    },
+  ): CurrentMatch {
+    if (
+      pair.epoch !== sourceEpoch ||
+      !Number.isSafeInteger(pair.revision) ||
+      pair.revision < 0
+    ) {
+      throw new Error("match-sync-source-invalid");
+    }
+    let snapshot: MatchSyncSnapshot;
+    if (pair.status === "unchanged") {
+      if (!reusable || reusable.matchRevision !== pair.revision)
+        throw new Error("match-sync-source-invalid");
+      snapshot = reusable.snapshot;
+      this.updateSubscribers(matchId, metadata, null);
+    } else {
+      snapshot = this.apply(
+        createMatchSyncSnapshot(
+          metadata,
+          matchId,
+          pair.playerMatch,
+          pair.opponentMatch,
+        ),
+        metadata,
+        reusable?.snapshot,
+      );
+      state.projection = {
+        sourceEpoch: pair.epoch,
+        matchRevision: pair.revision,
+        metadataRevision: metadata.snapshot.revision,
+        snapshot,
+      };
+    }
+    const result = { status: "ok" as const, snapshot, metadata };
+    state.result = result;
+    state.checkedAt = Date.now();
+    state.inviteGeneration = inviteGeneration;
+    state.sourceEpoch = sourceEpoch;
+    return result;
+  }
+
+  private matchVersion(state: MatchReadState): MatchVersion {
+    return {
+      generation: state.generation,
+      inviteGeneration: this.dependencies.inviteGeneration(),
+      sourceEpoch: this.dependencies.sourceEpoch(),
+    };
+  }
+
   private async refresh(
     inviteId: string,
     matchId: string,
     state: MatchReadState,
     move?: CommittedMatchMove,
   ): Promise<MatchSyncReadResult> {
+    let supersededFailure: { error: unknown } | undefined;
     try {
-      for (let pass = 0; pass < MAX_REFRESH_VERSIONS; pass++) {
+      for (let pass = 0; pass < MAX_SNAPSHOT_ATTEMPTS; pass++) {
         delete state.result;
-        const generation = state.generation;
-        const inviteGeneration = this.dependencies.inviteGeneration();
-        const sourceEpoch = this.dependencies.sourceEpoch();
+        const version = this.matchVersion(state);
         const current = () =>
-          generation === state.generation &&
-          inviteGeneration === this.dependencies.inviteGeneration() &&
-          sourceEpoch === this.dependencies.sourceEpoch();
-        let source;
-        for (let attempt = 1; attempt <= MAX_SOURCE_ATTEMPTS; attempt++) {
-          try {
-            source = await this.readSource(
-              inviteId,
-              matchId,
-              state,
-              sourceEpoch,
-              current,
-              pass === 0 && attempt === 1 ? move : undefined,
-            );
-            break;
-          } catch (error) {
-            if (!current()) break;
-            delete state.projection;
-            if (state.purpose === "move") throw error;
-            if (attempt < MAX_SOURCE_ATTEMPTS) continue;
-            if (!isPendingTransition(error)) {
-              this.close(matchId, 1011, "Match source unavailable");
+          version.generation === state.generation &&
+          version.inviteGeneration === this.dependencies.inviteGeneration() &&
+          version.sourceEpoch === this.dependencies.sourceEpoch();
+        let repairing = false;
+        try {
+          let source;
+          for (let attempt = 1; ; attempt++) {
+            try {
+              source = await this.readSource(
+                inviteId,
+                matchId,
+                state,
+                version.sourceEpoch,
+                current,
+                pass === 0 && attempt === 1 ? move : undefined,
+              );
+              break;
+            } catch (error) {
+              if (!current() || state.purpose === "move") throw error;
+              delete state.projection;
+              if (attempt < MAX_SOURCE_ATTEMPTS) continue;
+              repairing = isPendingTransition(error);
+              if (repairing && this.needsRepairSchedule(matchId, state.purpose))
+                await this.scheduleMatch(
+                  matchId,
+                  Date.now() + MATCH_SYNC_REPAIR_MS,
+                );
               throw error;
             }
-            if (!this.needsRepairSchedule(matchId, state.purpose)) throw error;
-            let failure = error;
-            try {
-              await this.scheduleMatch(
-                matchId,
-                Date.now() + MATCH_SYNC_REPAIR_MS,
-              );
-            } catch (scheduleError) {
-              failure = scheduleError;
-            }
-            if (current()) throw failure;
           }
-        }
-        if (!source || !current()) continue;
-        try {
+          if (!source || !current()) continue;
           if (source.status !== "ok") {
             delete state.projection;
             this.close(matchId, 1008, source.reason);
             return { status: source.status };
           }
-          const { metadata, pair, reusable } = source;
-          if (
-            pair.epoch !== sourceEpoch ||
-            !Number.isSafeInteger(pair.revision) ||
-            pair.revision < 0
-          ) {
-            throw new Error("match-sync-source-invalid");
-          }
-          let snapshot: MatchSyncSnapshot;
-          if (pair.status === "unchanged") {
-            if (!reusable || reusable.matchRevision !== pair.revision)
-              throw new Error("match-sync-source-invalid");
-            snapshot = reusable.snapshot;
-            this.updateSubscribers(matchId, metadata, null);
-          } else {
-            snapshot = this.apply(
-              createMatchSyncSnapshot(
-                metadata,
-                matchId,
-                pair.playerMatch,
-                pair.opponentMatch,
-              ),
-              metadata,
-              reusable?.snapshot,
-            );
-            state.projection = {
-              sourceEpoch: pair.epoch,
-              matchRevision: pair.revision,
-              metadataRevision: metadata.snapshot.revision,
-              snapshot,
-            };
-          }
-          const result = { status: "ok" as const, snapshot, metadata };
-          state.result = result;
-          state.checkedAt = Date.now();
-          state.inviteGeneration = inviteGeneration;
-          state.sourceEpoch = sourceEpoch;
-          if (this.needsRepairSchedule(matchId, state.purpose))
+          const result = this.publishSnapshot(matchId, state, version, source);
+          if (this.needsRepairSchedule(matchId, state.purpose)) {
             await this.scheduleMatch(
               matchId,
               state.checkedAt + MATCH_SYNC_REPAIR_MS,
             );
-          if (!current()) continue;
+            if (!current()) continue;
+          }
           return result;
         } catch (error) {
-          if (!current()) continue;
+          if (!current()) {
+            if (
+              !isPendingTransition(error) &&
+              !(error instanceof SnapshotRetryExhausted)
+            )
+              supersededFailure = { error };
+            continue;
+          }
           delete state.result;
           delete state.projection;
-          if (state.purpose === "move") throw error;
-          this.close(matchId, 1011, "Match source unavailable");
+          if (!repairing && state.purpose !== "move")
+            this.close(matchId, 1011, "Match source unavailable");
           throw error;
         }
       }
       delete state.result;
       delete state.projection;
-      throw new Error("match-sync-source-kept-changing");
+      if (supersededFailure) throw supersededFailure.error;
+      throw new SnapshotRetryExhausted("match-sync");
     } finally {
       delete state.pending;
       this.pruneStates();
     }
   }
 
-  private recentResult(state: MatchReadState | undefined) {
-    return state?.result &&
-      Date.now() - state.checkedAt < MATCH_SYNC_REFRESH_MS &&
-      state.inviteGeneration === this.dependencies.inviteGeneration()
-      ? state.result
-      : null;
+  private recentResult(state: MatchReadState, metadataRevision?: number) {
+    return recentMatchSnapshot(
+      state,
+      this.dependencies.inviteGeneration(),
+      Date.now(),
+      metadataRevision,
+    );
   }
 
   hasPendingOrRecentRead(matchId: string): boolean {
+    // The prefetch plan runs before the storage fence, so this hint must stay memory-only.
     const state = this.states.get(matchId);
-    return !!(state?.pending || this.recentResult(state));
+    return !!state && !!(state.pending || this.recentResult(state));
   }
 
   private freshResult(
     state: MatchReadState | undefined,
     metadataRevision?: number,
   ) {
-    if (!state || state.pending) return null;
-    const recent = this.recentResult(state);
-    if (
-      !recent ||
-      (metadataRevision !== undefined &&
-        recent.metadata.snapshot.revision !== metadataRevision) ||
-      state.sourceEpoch !== this.dependencies.sourceEpoch()
-    )
-      return null;
-    return recent;
+    if (!state) return null;
+    const recent = this.recentResult(state, metadataRevision);
+    return recent && state.sourceEpoch === this.dependencies.sourceEpoch()
+      ? recent
+      : null;
   }
 
   read(
@@ -502,8 +535,7 @@ export class MatchSyncRoom {
       throw new TypeError("invalid-match-sync-target");
     const state = this.state(matchId);
     if (state.pending) {
-      if (state.purpose === "move" || purpose === "read")
-        state.purpose = purpose;
+      if (state.purpose !== "read") state.purpose = purpose;
       return state.pending;
     }
     const cached = force ? null : this.freshResult(state);
@@ -641,12 +673,7 @@ export class MatchSyncRoom {
       if (matchId !== matchId.trim() || !isSafeRecordKey(matchId))
         throw new TypeError();
     } catch {
-      return new Response("Invalid match target", {
-        status: 400 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/matches/:matchId/socket",
-          "text"
-        >,
-      });
+      return channelRejection(400, "Invalid match target");
     }
     const protocol =
       !this.dependencies.socketSessions.requireV2 &&
@@ -660,43 +687,21 @@ export class MatchSyncRoom {
       actorUid,
     });
     if (parsed.status === "invalid")
-      return new Response("Invalid match admission", {
-        status: 400 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/matches/:matchId/socket",
-          "text"
-        >,
-      });
+      return channelRejection(400, "Invalid match admission");
     if (parsed.status === "expired")
-      return new Response("Session expired", {
-        status: 401 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/matches/:matchId/socket",
-          "text"
-        >,
-      });
+      return channelRejection(401, "Session expired");
     const { role, ip, session } = parsed.admission;
-    if (this.dependencies.capacityFull(role, ip))
-      return new Response("Match room is full", {
-        status: 429 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/matches/:matchId/socket",
-          "text"
-        >,
-        headers: { "Retry-After": "60" },
-      });
-    let acceptedSocket: WebSocket | null = null;
+    if (this.dependencies.capacityFull("matches", role, ip))
+      return channelFull("matches");
+    const unavailable = (status: "missing" | "invalid") =>
+      channelRejection(status === "missing" ? 404 : 409, "Match unavailable");
+    const failed = () => channelRejection(503, "Match source unavailable");
     const release = this.beginAdmission(matchId);
     const releaseSession =
       this.dependencies.socketSessions.trackAdmission(session);
     try {
       const initial = await this.read(inviteId, matchId, false, "admission");
-      if (initial.status !== "ok")
-        return new Response("Match unavailable", {
-          status: (initial.status === "missing"
-            ? 404
-            : 409) satisfies ApiTransportStatus<
-            "GET /invites/:inviteId/matches/:matchId/socket",
-            "text"
-          >,
-        });
+      if (initial.status !== "ok") return unavailable(initial.status);
       await this.scheduleMatch(
         matchId,
         Date.now() + MATCH_SYNC_REPAIR_MS,
@@ -705,16 +710,6 @@ export class MatchSyncRoom {
       );
       if (session.authenticated)
         await this.dependencies.scheduleAlarm(session.authExpiresAtMs);
-      const latest = await this.read(inviteId, matchId, false, "admission");
-      if (latest.status !== "ok")
-        return new Response("Match unavailable", {
-          status: (latest.status === "missing"
-            ? 404
-            : 409) satisfies ApiTransportStatus<
-            "GET /invites/:inviteId/matches/:matchId/socket",
-            "text"
-          >,
-        });
       const attachment: MatchSocketAttachment = {
         channel: "matches",
         schemaVersion: protocol === MATCH_SYNC_SOCKET_PROTOCOL ? 2 : 1,
@@ -724,45 +719,19 @@ export class MatchSyncRoom {
         actorUid,
         ...session,
       };
-      const rejected = validateCurrentSocketAdmission({
-        channel: "matches",
-        admission: parsed.admission,
-        current: {
-          revision: latest.snapshot.revision,
-          passwordProtected: latest.metadata.passwordProtected,
-        },
-        canReceive: () =>
-          this.dependencies.canReceive(attachment, latest.metadata),
-        capacityFull: () => this.dependencies.capacityFull(role, ip),
-      });
-      if (rejected) return rejected;
-      const pair = acceptRoomSocket(
-        this.ctx,
-        attachment,
-        admissionSocketTags("matches", role, ip),
-      );
-      acceptedSocket = pair[1];
-      return sendSocketSnapshot(
-        this.dependencies.socketSessions,
-        pair,
-        {
-          schemaVersion: 1,
-          type: "snapshot",
-          snapshot: latest.snapshot,
-        },
-        protocol,
-      );
+      return await admitSnapshot<Response>(async () => {
+        const latest = await this.read(inviteId, matchId, false, "admission");
+        if (latest.status !== "ok") return unavailable(latest.status);
+        if (this.freshResult(this.states.get(matchId)) !== latest) return null;
+        return acceptChannelSnapshot(this.ctx, this.dependencies, {
+          attachment,
+          admission: parsed.admission,
+          protocol,
+          source: latest,
+        });
+      }, failed);
     } catch {
-      if (acceptedSocket) {
-        acceptedSocket.close(1011, "Match admission failed");
-        this.closed(acceptedSocket);
-      }
-      return new Response("Match source unavailable", {
-        status: 503 satisfies ApiTransportStatus<
-          "GET /invites/:inviteId/matches/:matchId/socket",
-          "text"
-        >,
-      });
+      return failed();
     } finally {
       releaseSession();
       release();

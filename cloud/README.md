@@ -192,6 +192,18 @@ Reaction and presentation sockets use `mons-reactions-v2` with an explicit match
 
 Match mutations notify subscribers immediately; the server checks for missed match notifications every five seconds. HTTP cache freshness and browser fallback retain their one-second interval. The shared alarm handles session expiry and socket refreshes before delivering pending durable effects. Timer claims return after their durable commit and notification scheduling; downstream delivery runs through the alarm. Preserve its namespace, records, revisions, and per-channel ownership. `smoke:invite-lifecycle`, `smoke:reactions`, and `smoke:invite-metadata` verify the corresponding canonical behavior. Lifecycle checks own their temporary sessions and games and clean them up.
 
+### Multiplayer admission benchmark
+
+Run the local benchmark from the repository root with the API runtime fixtures. It uses isolated Cloudflare Workers, Durable Objects and D1 databases. It does not contact production.
+
+```sh
+VITE_BENCHMARK_ADMISSION=1 npm run test:api:runtime -- admissionBenchmark.test.ts --reporter verbose
+```
+
+Each run measures warm HTTP bootstrap through JSON decoding, then WebSocket upgrades with 16 and 128 spectators already connected. Each case uses five warm-up batches and 50 measured batches. Guests connect individually and spectators connect four at a time. Timing stops at the upgrade response. Every socket must then receive all four welcome snapshots. A separate guest connection counts socket lookups and attachment reads without instrumenting the timed requests.
+
+For a before-and-after comparison, run the same benchmark file on both revisions, alternate the order on an otherwise idle machine, and compare median p50 and p95 across runs. The [browser delivery benchmark](../scripts/deploy-cloudflare.md#browser-delivery-benchmark) measures moves after admission.
+
 ## Events, wagers, and withdrawals
 
 Event control supports `d1` and `frozen`. The event-progress Workflow owns scheduled starts and retriable synchronization; existing instances retain their IDs, payloads, and versioned code during compatible releases. Event mutation intents and both receipt stages preserve exact replay and cross-database consistency. Never bulk-delete admissions or detach pending intents.

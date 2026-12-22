@@ -40,6 +40,7 @@ import {
   gameSocketFixture,
   acceptGameSocket,
   closeGameSockets,
+  expectFailedHostWelcomes,
 } from "./gameSocketFixture.ts";
 
 beforeAll(activateCanonicalApplicationFixture);
@@ -222,6 +223,7 @@ describe("shared game admission", () => {
   );
 
   it("does not publish a staged rematch side to a spectator when another socket joins mid-transition", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
     const game = await proposedRematch();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const { room, inviteId, matchId, db, guest, creation, commit } = game;
@@ -791,6 +793,37 @@ describe("shared game admission", () => {
     await vi.waitFor(() =>
       expect(watching.raw).toContain(REACTION_HEARTBEAT_RESPONSE),
     );
+  });
+
+  it("releases host capacity after partially sent game welcomes", async () => {
+    const game = await gameSocketFixture();
+    const { room } = game;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let failures = 0;
+    await expectFailedHostWelcomes(
+      room,
+      () => gameRoomRequest(game),
+      "Game socket unavailable",
+      (socket) => {
+        const send = socket.send.bind(socket);
+        vi.spyOn(socket, "send")
+          .mockImplementationOnce(send)
+          .mockImplementationOnce(() => {
+            failures++;
+            throw new Error("welcome-interrupted");
+          });
+      },
+    );
+    expect(failures).toBe(MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT);
+    const frames = await readInitialFrames(
+      await room.fetch(gameRoomRequest(game)),
+    );
+    expect(frames.map(({ channel }) => channel)).toEqual([
+      "metadata",
+      "matches",
+      "wagers",
+      "reaction",
+    ]);
   });
 
   it("enforces host and spectator IP limits even when several connections race", async () => {

@@ -35,6 +35,7 @@ import {
   type WorkerExecutionContext,
 } from "./sessionAuth.ts";
 import { socketSessionHeaders } from "./socketSession.ts";
+import { isSnapshotRetryExhaustedResponse } from "./socketAdmission.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 type InviteReadChannel = "metadata" | "wagers" | "matches";
 type InviteReadEndpoint<Channel extends InviteReadChannel> = {
@@ -296,6 +297,10 @@ export async function handleInviteReadRoute<
           },
         }),
       );
+      if (isSnapshotRetryExhaustedResponse(response)) {
+        await cancelResponseBody(response);
+        break;
+      }
       if (response.status !== 409) return response;
       await cancelResponseBody(response);
     }

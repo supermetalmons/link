@@ -4,8 +4,60 @@ import {
   readSocketSession,
   socketSessionCurrent,
   type SocketSession,
+  type SocketSessions,
 } from "./socketSession.ts";
-import type { SocketRole } from "./socketTags.ts";
+import { admissionSocketTags, type SocketRole } from "./socketTags.ts";
+import { acceptRoomSocket } from "./socketUpgrade.ts";
+import {
+  socketCanReceiveInvite,
+  type InviteSocketAttachment,
+  type MatchSocketAttachment,
+} from "./socketAttachmentRecords.ts";
+import type { SocketCapacityCheck } from "./socketCapacity.ts";
+import type { InviteMetadataReadResult } from "./inviteMetadata.ts";
+import type { InviteWagersReadResult } from "./inviteWagers.ts";
+import type { MatchSyncReadResult } from "./matchSync.ts";
+
+type Channel = "matches" | "metadata" | "wagers";
+type ChannelStatus = ApiTransportStatus<
+  | "GET /invites/:inviteId/matches/:matchId/socket"
+  | "GET /invites/:inviteId/metadata/socket"
+  | "GET /invites/:inviteId/wagers/socket",
+  "text"
+>;
+
+const RETRY_EXHAUSTED_HEADER = "X-Mons-Internal-Snapshot-Retry-Exhausted";
+
+export function snapshotRetryExhaustedResponse(): Response {
+  return new Response(null, {
+    status: 503 satisfies ChannelStatus,
+    headers: { [RETRY_EXHAUSTED_HEADER]: "1" },
+  });
+}
+
+export function isSnapshotRetryExhaustedResponse(response: Response): boolean {
+  return (
+    response.status === 503 && response.headers.has(RETRY_EXHAUSTED_HEADER)
+  );
+}
+
+export function channelRejection(status: ChannelStatus, message: string) {
+  return new Response(message, {
+    status,
+    headers: status === 429 ? { "Retry-After": "60" } : {},
+  });
+}
+
+export function channelFull(channel: Channel) {
+  const name =
+    channel === "matches"
+      ? "Match"
+      : channel === "metadata"
+        ? "Metadata"
+        : "Wagers";
+  return channelRejection(429, `${name} room is full`);
+}
+
 type SocketAdmission = {
   role: SocketRole;
   ip: string;
@@ -21,7 +73,7 @@ export function validateCurrentSocketAdmission({
   canReceive,
   capacityFull,
 }: {
-  channel: "matches" | "metadata" | "wagers";
+  channel: Channel;
   admission: Pick<
     SocketAdmission,
     "revision" | "passwordProtected" | "session"
@@ -34,65 +86,68 @@ export function validateCurrentSocketAdmission({
     current.revision !== admission.revision ||
     current.passwordProtected !== admission.passwordProtected
   ) {
-    return new Response(
+    return channelRejection(
+      409,
       channel === "matches"
         ? "Match admission changed"
         : `Invite ${channel} changed`,
-      {
-        status: 409 satisfies ApiTransportStatus<
-          | "GET /invites/:inviteId/matches/:matchId/socket"
-          | "GET /invites/:inviteId/metadata/socket"
-          | "GET /invites/:inviteId/wagers/socket",
-          "text"
-        >,
-      },
     );
   }
   if (channel === "matches" && !socketSessionCurrent(admission.session))
-    return new Response("Session expired", {
-      status: 401 satisfies ApiTransportStatus<
-        | "GET /invites/:inviteId/matches/:matchId/socket"
-        | "GET /invites/:inviteId/metadata/socket"
-        | "GET /invites/:inviteId/wagers/socket",
-        "text"
-      >,
-    });
-  if (!canReceive())
-    return new Response("Invite access denied", {
-      status: 403 satisfies ApiTransportStatus<
-        | "GET /invites/:inviteId/matches/:matchId/socket"
-        | "GET /invites/:inviteId/metadata/socket"
-        | "GET /invites/:inviteId/wagers/socket",
-        "text"
-      >,
-    });
+    return channelRejection(401, "Session expired");
+  if (!canReceive()) return channelRejection(403, "Invite access denied");
   if (channel !== "matches" && !socketSessionCurrent(admission.session))
-    return new Response("Session expired", {
-      status: 401 satisfies ApiTransportStatus<
-        | "GET /invites/:inviteId/matches/:matchId/socket"
-        | "GET /invites/:inviteId/metadata/socket"
-        | "GET /invites/:inviteId/wagers/socket",
-        "text"
-      >,
-    });
-  if (capacityFull()) {
-    const name =
-      channel === "matches"
-        ? "Match"
-        : channel === "metadata"
-          ? "Metadata"
-          : "Wagers";
-    return new Response(`${name} room is full`, {
-      status: 429 satisfies ApiTransportStatus<
-        | "GET /invites/:inviteId/matches/:matchId/socket"
-        | "GET /invites/:inviteId/metadata/socket"
-        | "GET /invites/:inviteId/wagers/socket",
-        "text"
-      >,
-      headers: { "Retry-After": "60" },
-    });
-  }
-  return null;
+    return channelRejection(401, "Session expired");
+  return capacityFull() ? channelFull(channel) : null;
+}
+
+type ChannelWelcome = { admission: SocketAdmission; protocol: string } & (
+  | {
+      attachment: InviteSocketAttachment;
+      source: InviteMetadataReadResult | InviteWagersReadResult;
+    }
+  | {
+      attachment: MatchSocketAttachment;
+      source: Extract<MatchSyncReadResult, { status: "ok" }>;
+    }
+);
+
+export function acceptChannelSnapshot(
+  ctx: DurableObjectState,
+  {
+    socketSessions,
+    capacityFull,
+  }: {
+    socketSessions: SocketSessions;
+    capacityFull: SocketCapacityCheck;
+  },
+  { attachment, admission, source, protocol }: ChannelWelcome,
+): Response {
+  const { channel, role } = attachment;
+  if (source.status !== "ok")
+    return channelRejection(
+      source.status === "missing" ? 404 : 409,
+      `Invite ${channel} unavailable`,
+    );
+  const metadata = "metadata" in source ? source.metadata : source;
+  const rejected = validateCurrentSocketAdmission({
+    channel,
+    admission,
+    current: {
+      revision: source.snapshot.revision,
+      passwordProtected: metadata.passwordProtected,
+    },
+    canReceive: () => socketCanReceiveInvite(attachment, metadata),
+    capacityFull: () => capacityFull(channel, role, admission.ip),
+  });
+  if (rejected) return rejected;
+  return acceptRoomSocket(ctx, {
+    attachment,
+    protocol,
+    tags: admissionSocketTags(channel, role, admission.ip),
+    sessions: socketSessions,
+    message: { schemaVersion: 1, type: "snapshot", snapshot: source.snapshot },
+  });
 }
 
 export function readSocketAdmission(

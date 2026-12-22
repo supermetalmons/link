@@ -1,60 +1,89 @@
-import type { GameSocketMessage } from "@mons/shared/game-socket";
 import type {
-  ApiSocketMessage,
   ApiSocketEndpoint,
   ApiTransportStatus,
 } from "@mons/shared/api-contracts";
-import type { StoredReactionSnapshot } from "./reactionRecords.ts";
-import type { RoomSocketAttachment } from "./socketAttachmentRecords.ts";
-import type { SocketSessions } from "./socketSession.ts";
 import type { EventUpdateMessage } from "@mons/shared/events";
-type InviteMetadataMessage =
-  ApiSocketMessage<"GET /invites/:inviteId/metadata/socket">;
-type InviteWagersMessage =
-  ApiSocketMessage<"GET /invites/:inviteId/wagers/socket">;
-type MatchSyncMessage =
-  ApiSocketMessage<"GET /invites/:inviteId/matches/:matchId/socket">;
-type InviteRoomSnapshot = Extract<
-  ApiSocketMessage<"GET /invites/:inviteId/reactions/socket">,
-  { type: "snapshot" }
->;
+import type { GameSocketMessage } from "@mons/shared/game-socket";
+import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
+import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
+import type { InviteRoomSnapshot } from "@mons/shared/reactions";
+import type { StoredReactionSnapshot } from "./reactionRecords.ts";
+import type {
+  GameSocketAttachment,
+  RoomSocketAttachment,
+} from "./socketAttachmentRecords.ts";
+import type { SocketSessions } from "./socketSession.ts";
 
-type SocketPair = InstanceType<typeof WebSocketPair>;
-export type InviteChannelSnapshotMessage = {
-  schemaVersion: 1;
-  type: "snapshot";
-  snapshot: InviteMetadataMessage["snapshot"] | InviteWagersMessage["snapshot"];
-};
 type SocketSnapshot =
-  | InviteChannelSnapshotMessage
-  | MatchSyncMessage
+  | {
+      schemaVersion: 1;
+      type: "snapshot";
+      snapshot:
+        InviteMetadataSnapshot | InviteWagersSnapshot | MatchSyncSnapshot;
+    }
   | EventUpdateMessage
   | InviteRoomSnapshot
   | StoredReactionSnapshot;
 
-export function acceptRoomSocket(
-  ctx: DurableObjectState,
-  attachment: RoomSocketAttachment,
-  tags: string[],
-): SocketPair {
-  const pair = new WebSocketPair();
-  pair[1].serializeAttachment(attachment);
-  ctx.acceptWebSocket(pair[1], tags);
-  return pair;
+type Welcome = { protocol: string; tags: string[] } & (
+  | { attachment: GameSocketAttachment; messages: string[] }
+  | {
+      attachment: Exclude<RoomSocketAttachment, GameSocketAttachment>;
+      sessions: Pick<SocketSessions, "active">;
+      message: SocketSnapshot;
+    }
+);
+
+export function closeSocket(
+  socket: WebSocket,
+  code: number,
+  reason: string,
+): void {
+  try {
+    socket.close(code, reason);
+  } catch {}
 }
 
-export function sendSocketSnapshot(
-  sessions: Pick<SocketSessions, "send">,
-  pair: SocketPair,
-  message: SocketSnapshot,
-  protocol?: string,
+export function acceptRoomSocket(
+  ctx: DurableObjectState,
+  welcome: Welcome,
 ): Response {
-  sessions.send(pair[1], JSON.stringify(message));
-  return new Response(null, {
-    status: 101 satisfies ApiTransportStatus<ApiSocketEndpoint, "websocket">,
-    webSocket: pair[0],
-    headers: protocol ? { "Sec-WebSocket-Protocol": protocol } : {},
-  });
+  const { 0: client, 1: server } = new WebSocketPair();
+  server.serializeAttachment(welcome.attachment);
+  ctx.acceptWebSocket(server, welcome.tags);
+  try {
+    if ("messages" in welcome) {
+      for (const message of welcome.messages) server.send(message);
+    } else {
+      const payload = JSON.stringify(welcome.message);
+      if (!welcome.sessions.active(server))
+        throw new Error("socket-admission-inactive");
+      server.send(payload);
+    }
+    if (server.readyState !== WebSocket.OPEN)
+      throw new Error("socket-closed-during-welcome");
+    return new Response(null, {
+      status: 101 satisfies ApiTransportStatus<ApiSocketEndpoint, "websocket">,
+      webSocket: client,
+      headers: { "Sec-WebSocket-Protocol": welcome.protocol },
+    });
+  } catch (error) {
+    if (server.readyState === WebSocket.OPEN)
+      closeSocket(server, 1011, "Socket delivery failed");
+    // No upgrade response will take the client, so finish the close handshake locally.
+    try {
+      client.accept();
+    } catch {}
+    closeSocket(client, 1011, "Socket delivery failed");
+    if (welcome.attachment.channel === "game") throw error;
+    return new Response(
+      welcome.attachment.channel === "matches"
+        ? "Match source unavailable"
+        : "Socket unavailable",
+      { status: 503 satisfies ApiTransportStatus<ApiSocketEndpoint, "text"> },
+    );
+  }
 }
 
 export function channelPayload(

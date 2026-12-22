@@ -40,7 +40,7 @@ import {
 } from "./applicationRoomRpc.ts";
 import { requireMoveProtocolV2 } from "./moveProtocol.ts";
 import { acceptGameSocket } from "./gameSocketRoom.ts";
-import { canReceiveInvite, InviteChannelsRoom } from "./inviteChannelsRoom.ts";
+import { InviteChannelsRoom } from "./inviteChannelsRoom.ts";
 import type { InviteMetadataReadResult } from "./inviteMetadata.ts";
 import { ensureInviteRoomSchema } from "./inviteRoomSchema.ts";
 import type { InviteWagersReadResult } from "./inviteWagers.ts";
@@ -81,20 +81,14 @@ import type {
 import { MAX_MATCH_STATE_RECORD_READS } from "./matchStateTypes.ts";
 import type { MatchSyncReadOptions, MatchSyncReadResult } from "./matchSync.ts";
 import { MatchSyncRoom } from "./matchSyncRoom.ts";
+import { SnapshotRetryExhausted } from "./snapshotAdmission.ts";
 import {
   ReactionChannel,
   type InviteReactionPublishResult,
 } from "./reactionChannel.ts";
-import { socketCapacityFull } from "./socketCapacity.ts";
+import { createSocketCapacityCheck } from "./socketCapacity.ts";
 import { handleSocketMove } from "./socketMove.ts";
 import { closeOnMaintenance, SocketSessions } from "./socketSession.ts";
-import {
-  PARTICIPANT_SOCKET_TAGS,
-  channelSocketTag,
-  roleSocketTag,
-  spectatorIpSocketTag,
-  type SocketRole,
-} from "./socketTags.ts";
 import {
   createWagerStateD1Store,
   type WagerStateSnapshot,
@@ -104,20 +98,23 @@ export type { InviteReactionPublishResult } from "./reactionChannel.ts";
 
 export type { MatchPresentationUpdateResult } from "./matchPresentationStore.ts";
 
-export const MAX_INVITE_REACTION_SOCKETS = 256;
-export const MAX_INVITE_REACTION_SPECTATORS = 248;
-export const MAX_INVITE_REACTION_SPECTATORS_PER_IP = 8;
-export const MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT = 4;
-const MAX_INVITE_ROOM_SOCKETS = 512;
-const INVITE_CHANNEL_SOCKET_LIMITS = {
-  sockets: MAX_INVITE_REACTION_SOCKETS,
-  spectators: MAX_INVITE_REACTION_SPECTATORS,
-  spectatorsPerIp: MAX_INVITE_REACTION_SPECTATORS_PER_IP,
-  socketsPerParticipant: MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT,
-};
-const MAX_INVITE_ROOM_SPECTATOR_SOCKETS =
-  MAX_INVITE_ROOM_SOCKETS -
-  PARTICIPANT_SOCKET_TAGS.length * MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT;
+export {
+  MAX_INVITE_REACTION_SOCKETS,
+  MAX_INVITE_REACTION_SPECTATORS,
+  MAX_INVITE_REACTION_SPECTATORS_PER_IP,
+  MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT,
+} from "./socketCapacity.ts";
+
+// Settle the read admission before reporting snapshot contention to the caller.
+function captureRetryExhaustion(error: unknown): SnapshotRetryExhausted {
+  if (error instanceof SnapshotRetryExhausted) return error;
+  throw error;
+}
+
+function unwrapSnapshot<T>(result: T | SnapshotRetryExhausted): T {
+  if (result instanceof SnapshotRetryExhausted) throw result;
+  return result;
+}
 
 export class InviteReactions extends DurableObject<Env> {
   private readonly timerMutations = new MatchTimerMutationQueue();
@@ -129,6 +126,10 @@ export class InviteReactions extends DurableObject<Env> {
   private readonly socketSessions = new SocketSessions(
     this.ctx,
     requireMoveProtocolV2(this.env),
+  );
+  private readonly capacityFull = createSocketCapacityCheck(
+    this.ctx,
+    this.socketSessions,
   );
   private matchEffects!: MatchEffectsDispatcher;
   private inviteReader!: ReturnType<typeof createInviteSourceReader>;
@@ -239,9 +240,8 @@ export class InviteReactions extends DurableObject<Env> {
       readInvite: (inviteId, read) => this.inviteReader(inviteId, read),
       readWagerStates: (inviteId) => this.wagerReader(inviteId),
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
-      capacityFull: (role) => this.roomCapacityFull(role),
+      capacityFull: this.capacityFull,
       socketSessions: this.socketSessions,
-      limits: INVITE_CHANNEL_SOCKET_LIMITS,
     });
     this.presentations = new MatchPresentationStore(ctx.storage, {
       pinInvite: (inviteId) =>
@@ -259,9 +259,8 @@ export class InviteReactions extends DurableObject<Env> {
           matchId,
         ),
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
-      capacityFull: (role) => this.roomCapacityFull(role),
+      capacityFull: this.capacityFull,
       socketSessions: this.socketSessions,
-      limits: INVITE_CHANNEL_SOCKET_LIMITS,
     });
     this.matchState = new MatchStateStore(this.matchWriter.guardStorage(), {
       assertTimerWriter: () => this.matchWriter.assertWriter(),
@@ -281,12 +280,11 @@ export class InviteReactions extends DurableObject<Env> {
       },
       readMetadata: (inviteId) =>
         this.inviteChannels.readMetadata(inviteId, true),
-      inviteGeneration: () => this.inviteChannels.invalidationGeneration(),
+      inviteGeneration: () => this.inviteChannels.matchMetadataVersion(),
       sourceEpoch: () => this.matchState.readSource().epoch,
       readSyncState: (input) => this.matchState.readSyncState(input),
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
-      capacityFull: (role, ip) => this.matchRoomFull(role, ip),
-      canReceive: canReceiveInvite,
+      capacityFull: this.capacityFull,
       socketSessions: this.socketSessions,
     });
     this.ctx.setWebSocketAutoResponse();
@@ -312,7 +310,7 @@ export class InviteReactions extends DurableObject<Env> {
             this.inviteChannels,
             this.matchSync,
             this.reactions,
-            (role, ip) => this.matchRoomFull(role, ip),
+            this.capacityFull,
             this.socketSessions.requireV2,
           );
         if (pathname === "/matches/socket")
@@ -331,26 +329,28 @@ export class InviteReactions extends DurableObject<Env> {
     inviteId: string,
     parent?: ApplicationAdmission,
   ): Promise<InviteMetadataReadResult> {
-    return this.withApplicationOperation(
+    const result = await this.withApplicationOperation(
       "rpc",
-      async () => {
-        return this.inviteChannels.readMetadata(inviteId);
-      },
+      () =>
+        this.inviteChannels
+          .readMetadata(inviteId)
+          .catch(captureRetryExhaustion),
       readApplicationRpcAdmission(parent),
     );
+    return unwrapSnapshot(result);
   }
 
   async readWagers(
     inviteId: string,
     parent?: ApplicationAdmission,
   ): Promise<InviteWagersReadResult> {
-    return this.withApplicationOperation(
+    const result = await this.withApplicationOperation(
       "rpc",
-      async () => {
-        return this.inviteChannels.readWagers(inviteId);
-      },
+      () =>
+        this.inviteChannels.readWagers(inviteId).catch(captureRetryExhaustion),
       readApplicationRpcAdmission(parent),
     );
+    return unwrapSnapshot(result);
   }
 
   private planMatchInviteRead(
@@ -380,11 +380,15 @@ export class InviteReactions extends DurableObject<Env> {
     );
     if (roomInvite) this.invitePrefetchPending = true;
     try {
-      return await this.withApplicationOperation(
+      const result = await this.withApplicationOperation(
         { kind: "rpc", roomInvite },
-        () => this.readAdmittedMatches(inviteId, matchId, options),
+        () =>
+          this.readAdmittedMatches(inviteId, matchId, options).catch(
+            captureRetryExhaustion,
+          ),
         admission,
       );
+      return unwrapSnapshot(result);
     } finally {
       if (roomInvite) this.invitePrefetchPending = false;
     }
@@ -706,38 +710,6 @@ export class InviteReactions extends DurableObject<Env> {
       },
       undefined,
     );
-  }
-
-  private matchRoomFull(role: SocketRole, ip: string): boolean {
-    return (
-      this.roomCapacityFull(role) ||
-      socketCapacityFull(
-        role,
-        {
-          sockets: this.ctx.getWebSockets(channelSocketTag("matches")).length,
-          spectators: this.ctx.getWebSockets(
-            roleSocketTag("matches", "spectator"),
-          ).length,
-          spectatorsPerIp: this.ctx.getWebSockets(
-            spectatorIpSocketTag("matches", ip),
-          ).length,
-          socketsForRole: this.ctx.getWebSockets(roleSocketTag("matches", role))
-            .length,
-        },
-        INVITE_CHANNEL_SOCKET_LIMITS,
-      )
-    );
-  }
-
-  private roomCapacityFull(role: string): boolean {
-    const total = this.ctx.getWebSockets().length;
-    if (total >= MAX_INVITE_ROOM_SOCKETS) return true;
-    if (role !== "spectator" || total < MAX_INVITE_ROOM_SPECTATOR_SOCKETS)
-      return false;
-    const participants = new Set(
-      PARTICIPANT_SOCKET_TAGS.flatMap((tag) => this.ctx.getWebSockets(tag)),
-    ).size;
-    return total - participants >= MAX_INVITE_ROOM_SPECTATOR_SOCKETS;
   }
 
   async publish(

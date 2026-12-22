@@ -425,29 +425,56 @@ describe("durable invite metadata", () => {
     },
   );
 
-  it("shares a fresh canonical read across simultaneous socket admissions", async () => {
-    const { room, inviteId, source } = await fixture();
-    const result = await runInCanonicalMatchRoom(room, async (instance) => {
-      const channels = (
-        instance as unknown as { inviteChannels: InviteChannelsRoom }
-      ).inviteChannels;
-      const responses = await Promise.all(
-        Array.from({ length: 8 }, () =>
-          channels.fetch(metadataRequest(inviteId), "metadata"),
-        ),
+  it.each([
+    {
+      age: INVITE_METADATA_REFRESH_MS - 1,
+      value: invite,
+      statuses: Array<number>(8).fill(101),
+      reads: 1,
+    },
+    {
+      age: INVITE_METADATA_REFRESH_MS,
+      value: null,
+      statuses: [101, 404],
+      reads: 2,
+    },
+  ])(
+    "shares a canonical read across queued socket admissions only while fresh (age $age ms)",
+    async ({ age, value, statuses, reads }) => {
+      const { room, inviteId, source } = await fixture();
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const result = await runInCanonicalMatchRoom(
+        room,
+        async (instance, state) => {
+          const channels = (
+            instance as unknown as { inviteChannels: InviteChannelsRoom }
+          ).inviteChannels;
+          const accept = state.acceptWebSocket.bind(state);
+          vi.spyOn(state, "acceptWebSocket").mockImplementationOnce(
+            (...args) => {
+              accept(...args);
+              source.value = value;
+              clock.mockReturnValue(now + age);
+            },
+          );
+          const responses = await Promise.all(
+            statuses.map(() =>
+              channels.fetch(metadataRequest(inviteId), "metadata"),
+            ),
+          );
+          const clients = responses.flatMap((response) =>
+            response.webSocket ? [response.webSocket] : [],
+          );
+          for (const socket of clients) socket.accept();
+          await Promise.all(clients.map(closeSocket));
+          return responses.map((response) => response.status);
+        },
       );
-      const clients = responses.flatMap((response) =>
-        response.webSocket ? [response.webSocket] : [],
-      );
-      for (const socket of clients) socket.accept();
-      await Promise.all(clients.map(closeSocket));
-      return {
-        statuses: responses.map((response) => response.status),
-        reads: source.reads,
-      };
-    });
-    expect(result).toEqual({ statuses: Array(8).fill(101), reads: 1 });
-  });
+      expect(result).toEqual(statuses);
+      expect(source.reads).toBe(reads);
+    },
+  );
 
   it("arms recovery before admission and catches up cumulative rematch state after a missed notification and eviction", async () => {
     const { room, inviteId, source } = await fixture();

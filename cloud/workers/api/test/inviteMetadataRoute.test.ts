@@ -15,6 +15,7 @@ import {
   type InviteMetadataRouteDependencies,
 } from "../src/inviteMetadataRoute.ts";
 import { handleRequest } from "../src/router.ts";
+import { snapshotRetryExhaustedResponse } from "../src/socketAdmission.ts";
 import { TELEGRAM_TEST_ENV } from "./testEnv.ts";
 
 const ctx = { waitUntil: (_promise: Promise<unknown>) => undefined };
@@ -454,6 +455,32 @@ test("metadata checks forbidden access before validating the response snapshot",
     });
     assert.equal(state.calls.sockets.length, 0);
   }
+});
+
+test("exhausted room retries preserve the public 503 without another read", async () => {
+  const state = setup();
+  state.dependencies.room!.fetch = async () => snapshotRetryExhaustedResponse();
+  const response = await handleInviteMetadataRoute(
+    request({ socket: true }),
+    state.env,
+    ctx,
+    state.dependencies,
+  );
+  assert.equal(state.calls.reads, 1);
+  assert.equal(response.status, 503);
+  assert.equal(
+    response.headers.has("X-Mons-Internal-Snapshot-Retry-Exhausted"),
+    false,
+  );
+  assert.equal(
+    response.headers.get("Access-Control-Allow-Origin"),
+    "https://mons.link",
+  );
+  assert.deepEqual(await response.json(), {
+    ok: false,
+    error: "unavailable",
+    message: "invite-metadata-unavailable",
+  });
 });
 
 test("metadata passes through non-conflict room responses without another read", async () => {

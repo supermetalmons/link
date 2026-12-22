@@ -1135,41 +1135,50 @@ describe("live match snapshots", () => {
     },
   );
 
-  it("bounds retries across invalidations and allows a clean refresh afterward", async () => {
-    const { room, inviteId, source } = await fixture();
-    const channel = await connect(room, inviteId);
-    const initial = await channel.snapshot();
-    await runInDurableObject(room, async (instance) => {
-      const { matchSync, alarmCoordinator, inviteChannels } =
-        instance as unknown as RefreshComponents;
-      const metadata = vi
-        .spyOn(inviteChannels, "readMetadata")
-        .mockRejectedValue(
-          new GameSessionTransitionFailure("resource-pending"),
-        );
-      const schedule = vi
-        .spyOn(alarmCoordinator, "schedule")
-        .mockImplementation(async () => {
-          matchSync.invalidateSource();
-        });
-      try {
-        await expect(matchSync.read(inviteId, inviteId, true)).rejects.toThrow(
-          "match-sync-source-kept-changing",
-        );
-        expect(schedule).toHaveBeenCalledTimes(3);
-        expect(metadata).toHaveBeenCalledTimes(9);
-      } finally {
-        schedule.mockRestore();
-        metadata.mockRestore();
-      }
-      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
-      await matchSync.publishMove(inviteId, inviteId);
-    });
-    expect(await channel.snapshot()).toMatchObject({
-      revision: initial.revision + 1,
-      hostMatch: { fen: "latest" },
-    });
-  });
+  it.each(["resolved", "rejected"])(
+    "bounds retries and recovers after invalidated repair scheduling is %s",
+    async (outcome) => {
+      const { room, inviteId, source } = await fixture();
+      const channel = await connect(room, inviteId);
+      const initial = await channel.snapshot();
+      await runInDurableObject(room, async (instance) => {
+        const { matchSync, alarmCoordinator, inviteChannels } =
+          instance as unknown as RefreshComponents;
+        const metadata = vi
+          .spyOn(inviteChannels, "readMetadata")
+          .mockRejectedValue(
+            new GameSessionTransitionFailure("resource-pending"),
+          );
+        const failure = new Error("alarm-unavailable");
+        const schedule = vi
+          .spyOn(alarmCoordinator, "schedule")
+          .mockImplementation(async () => {
+            matchSync.invalidateSource();
+            if (outcome === "rejected") throw failure;
+          });
+        try {
+          const result = matchSync.read(inviteId, inviteId, true);
+          if (outcome === "rejected")
+            await expect(result).rejects.toBe(failure);
+          else
+            await expect(result).rejects.toThrow(
+              "match-sync-source-kept-changing",
+            );
+          expect(schedule).toHaveBeenCalledTimes(3);
+          expect(metadata).toHaveBeenCalledTimes(9);
+        } finally {
+          schedule.mockRestore();
+          metadata.mockRestore();
+        }
+        setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+        await matchSync.publishMove(inviteId, inviteId);
+      });
+      expect(await channel.snapshot()).toMatchObject({
+        revision: initial.revision + 1,
+        hostMatch: { fen: "latest" },
+      });
+    },
+  );
 
   it.each(["invite", "match", "actor", "epoch", "invalidation"] as const)(
     "reloads the canonical pair when the committed move has a mismatched %s",

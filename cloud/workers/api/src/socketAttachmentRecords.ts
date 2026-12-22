@@ -225,6 +225,13 @@ export function socketAttachmentV2(value: SocketAttachment): value is (
 export function isMatchAttachment(value: SocketAttachment): boolean {
   return value?.channel === "matches" || value?.channel === "game";
 }
+export function isInviteChannel(value: SocketAttachment): boolean {
+  const channel = socketAttachmentChannel(value);
+  return channel === "metadata" || channel === "wagers" || channel === "game";
+}
+export function isReactionAttachment(value: SocketAttachment): boolean {
+  return value?.channel === "reaction" || value?.channel === "game";
+}
 export function socketAttachmentSchemaVersion(
   value: SocketAttachment,
 ): 1 | 2 | null {
@@ -284,12 +291,6 @@ export type InviteSocketAccessSource = {
   snapshot: { hostId: string; guestId: string | null };
   passwordProtected: boolean;
 };
-export type InviteSocketAccessPolicy<
-  Source extends InviteSocketAccessSource = InviteSocketAccessSource,
-> = (
-  attachment: InviteSocketAccess | SocketAttachment,
-  source: Source,
-) => boolean;
 export function socketCanReceiveInvite(
   attachment: InviteSocketAccess | SocketAttachment,
   source: InviteSocketAccessSource,

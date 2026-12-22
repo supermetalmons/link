@@ -1,6 +1,6 @@
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { InviteRoomSnapshot } from "@mons/shared/reactions";
-import { canReceiveInvite } from "../src/inviteChannelsRoom.ts";
+import { socketCanReceiveInvite } from "../src/socketAttachmentRecords.ts";
 import type { InviteMetadataReadResult } from "../src/inviteMetadata.ts";
 import type {
   InviteSocketAccess,
@@ -11,10 +11,7 @@ import type {
   StoredReactionDocument,
   StoredReactionSnapshot,
 } from "../src/reactionRecords.ts";
-import type {
-  acceptRoomSocket,
-  sendSocketSnapshot,
-} from "../src/socketUpgrade.ts";
+import type { acceptRoomSocket } from "../src/socketUpgrade.ts";
 
 type Assert<Value extends true> = Value;
 type Accepts<Value, Contract> = Value extends Contract ? true : false;
@@ -52,7 +49,8 @@ type InviteAttachment = {
   actorUid: null;
   authenticated: false;
 };
-type SnapshotInput = Parameters<typeof sendSocketSnapshot>[2];
+type Welcome = Parameters<typeof acceptRoomSocket>[1];
+type SnapshotInput = Extract<Welcome, { message: unknown }>["message"];
 
 export type SocketBoundaryContracts = [
   Assert<Accepts<AuthenticatedReaction, RoomSocketAttachment>>,
@@ -95,9 +93,7 @@ export type SocketBoundaryContracts = [
       RoomSocketAttachment
     >
   >,
-  Assert<
-    Rejects<Record<string, unknown>, Parameters<typeof acceptRoomSocket>[1]>
-  >,
+  Assert<Rejects<Record<string, unknown>, Welcome["attachment"]>>,
   Assert<Accepts<InviteRoomSnapshot, SnapshotInput>>,
   Assert<Accepts<StoredReactionSnapshot, SnapshotInput>>,
   Assert<
@@ -123,12 +119,12 @@ export function freshAccessResult(
   attachment: InviteSocketAccess,
   source: Extract<InviteMetadataReadResult, { status: "ok" }>,
 ): boolean {
-  return canReceiveInvite(attachment, source);
+  return socketCanReceiveInvite(attachment, source);
 }
 
 export function decodedAccessResult(
   attachment: SocketAttachment,
   source: Extract<InviteMetadataReadResult, { status: "ok" }>,
 ): boolean {
-  return canReceiveInvite(attachment, source);
+  return socketCanReceiveInvite(attachment, source);
 }

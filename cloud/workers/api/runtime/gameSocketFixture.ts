@@ -4,7 +4,8 @@ import {
 } from "@mons/shared/game-socket";
 import { REACTION_HEARTBEAT_RESPONSE } from "@mons/shared/reactions";
 import { env as rawEnv } from "cloudflare:workers";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
+import { MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT } from "../src/socketCapacity.ts";
 import type { InviteReactions } from "../src/inviteReactions.ts";
 import {
   buildMatchPresentationRegistrationStatements,
@@ -134,6 +135,34 @@ export function gameRoomRequest(
     else headers.set(name, value);
   }
   return new Request("https://room.internal/game/socket", { headers });
+}
+
+export async function expectFailedHostWelcomes(
+  room: DurableObjectStub<InviteReactions>,
+  request: () => Request,
+  message: string,
+  interrupt: (socket: WebSocket) => void,
+) {
+  const limit = MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT;
+  await runInCanonicalMatchRoom(room, (_instance, state) => {
+    const register = state.acceptWebSocket.bind(state);
+    const upgrade = vi.spyOn(state, "acceptWebSocket");
+    for (let i = 0; i < limit; i++) {
+      upgrade.mockImplementationOnce((socket, tags) => {
+        register(socket, tags);
+        interrupt(socket);
+      });
+    }
+  });
+  for (let i = 0; i < limit; i++) {
+    const response = await room.fetch(request());
+    expect(response.status).toBe(503);
+    expect(response.webSocket).toBeNull();
+    expect(await response.text()).toBe(message);
+  }
+  await runInCanonicalMatchRoom(room, (_instance, state) => {
+    expect(state.getWebSockets()).toHaveLength(0);
+  });
 }
 
 export function acceptRoomSocket(

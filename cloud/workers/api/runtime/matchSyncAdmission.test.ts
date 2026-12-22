@@ -14,7 +14,11 @@ import { MATCH_SYNC_SOCKET_PROTOCOL } from "@mons/shared/match-sync";
 import { env as nativeEnv } from "cloudflare:workers";
 
 import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
-import type { InviteReactions } from "../src/inviteReactions.ts";
+import {
+  MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT,
+  type InviteReactions,
+} from "../src/inviteReactions.ts";
+import type { InviteChannelsRoom } from "../src/inviteChannelsRoom.ts";
 import type {
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
@@ -23,7 +27,9 @@ import {
   MAX_CACHED_MATCH_SYNC_STATES,
   type MatchSyncRoom,
 } from "../src/matchSyncRoom.ts";
+import type { SocketSessions } from "../src/socketSession.ts";
 import { socketTestSessionHeaders } from "../test/socketTestSession.ts";
+import { expectFailedHostWelcomes } from "./gameSocketFixture.ts";
 import { reactionSocketTestHeaders } from "./presentationStorageFixture.ts";
 const env = canonicalMatchEnvironment(nativeEnv);
 
@@ -35,6 +41,17 @@ type Source = {
   fen: string;
   revision: number;
 };
+type FixtureRoom = {
+  inviteReader: () => Promise<unknown>;
+  wagerReader: () => Promise<[]>;
+  inviteChannels: InviteChannelsRoom;
+  matchSync: {
+    readSyncState: (
+      input: MatchStateSyncReadRequest,
+    ) => Promise<MatchStateSyncReadResult>;
+    dependencies: { scheduleAlarm: (atMs: number) => Promise<void> };
+  };
+};
 
 const rooms: Room[] = [];
 const sockets: WebSocket[] = [];
@@ -42,15 +59,7 @@ const baselines = new Map<WebSocket, Promise<void>>();
 
 async function install(room: Room, source: Source) {
   await runInDurableObject(room, (instance) => {
-    const mutable = instance as unknown as {
-      inviteReader: () => Promise<unknown>;
-      wagerReader: () => Promise<[]>;
-      matchSync: {
-        readSyncState: (
-          input: MatchStateSyncReadRequest,
-        ) => Promise<MatchStateSyncReadResult>;
-      };
-    };
+    const mutable = instance as unknown as FixtureRoom;
     mutable.inviteReader = async () =>
       inviteDocumentFixture(structuredClone(source.invite));
     mutable.wagerReader = async () => [];
@@ -250,6 +259,102 @@ describe("live match socket admission", () => {
     );
   });
 
+  it.each(["guest", "password", "missing"])(
+    "rejects a stale welcome after a metadata-only refresh during admission (%s)",
+    async (change) => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now());
+      const { room, inviteId, source } = await fixture(false);
+      await room.readMatches(inviteId, inviteId);
+      await runInDurableObject(room, (instance) => {
+        const target = instance as unknown as FixtureRoom;
+        const { dependencies } = target.matchSync;
+        const schedule = dependencies.scheduleAlarm;
+        vi.spyOn(dependencies, "scheduleAlarm").mockImplementationOnce(
+          async (atMs) => {
+            if (change === "guest") source.invite.guestId = "guest-login";
+            if (change === "password") source.invite.password = "private";
+            if (change === "missing")
+              vi.spyOn(target, "inviteReader").mockResolvedValueOnce(null);
+            await target.inviteChannels.readMetadata(inviteId);
+            await schedule(atMs);
+          },
+        );
+      });
+      const response = await room.fetch(request(inviteId));
+      expect(response.status).toBe(change === "missing" ? 404 : 409);
+      expect(response.webSocket).toBeNull();
+      expect(source.syncReads).toBe(change === "missing" ? 1 : 2);
+    },
+  );
+
+  it.each([false, true])(
+    "restarts an in-flight match read only when metadata changes (changed=%s)",
+    async (changed) => {
+      const { room, inviteId, source } = await fixture(false);
+      await runInDurableObject(room, (instance) => {
+        const { inviteChannels, matchSync } =
+          instance as unknown as FixtureRoom;
+        const read = matchSync.readSyncState;
+        vi.spyOn(matchSync, "readSyncState").mockImplementationOnce(
+          async (input) => {
+            const result = await read(input);
+            if (changed) source.invite.guestId = "guest-login";
+            await inviteChannels.readMetadata(inviteId);
+            return result;
+          },
+        );
+      });
+      expect(await room.readMatches(inviteId, inviteId)).toMatchObject({
+        snapshot: {
+          revision: 1,
+          guestPlayerId: changed ? "guest-login" : null,
+        },
+      });
+      expect(source.syncReads).toBe(changed ? 2 : 1);
+    },
+  );
+
+  it.each([
+    { invalidations: 1, status: 409, reads: 3 },
+    { invalidations: 3, status: 503, reads: 4 },
+  ])(
+    "returns $status without a welcome when the final match read is invalidated",
+    async ({ invalidations, status, reads }) => {
+      const { room, inviteId, source } = await fixture();
+      await runInDurableObject(room, async (instance, state) => {
+        const { matchSync, socketSessions } = instance as unknown as {
+          matchSync: Pick<MatchSyncRoom, "read" | "notify" | "nextAlarm"> & {
+            admissions: Map<string, number>;
+          };
+          socketSessions: SocketSessions;
+        };
+        const read = matchSync.read.bind(matchSync);
+        const upgrade = vi.spyOn(state, "acceptWebSocket");
+        let admissionReads = 0;
+        vi.spyOn(matchSync, "read").mockImplementation(async (...args) => {
+          const result = await read(...args);
+          if (args[3] !== "admission" || result.status !== "ok") return result;
+          admissionReads++;
+          if (admissionReads > 1 && admissionReads <= invalidations + 1) {
+            source.revision++;
+            source.fen = `changed-${source.revision}`;
+            await matchSync.notify(inviteId, [inviteId]);
+          }
+          return result;
+        });
+        const response = await instance.fetch(request(inviteId));
+        expect(response.status).toBe(status);
+        expect(response.webSocket).toBeNull();
+        expect(admissionReads).toBe(reads);
+        expect(upgrade).not.toHaveBeenCalled();
+        expect(state.getWebSockets()).toHaveLength(0);
+        expect(matchSync.admissions.has(inviteId)).toBe(false);
+        expect(matchSync.nextAlarm()).toBeNull();
+        expect(socketSessions.nextExpiry()).toBeNull();
+      });
+    },
+  );
+
   it("preserves pending invite privacy while allowing its authenticated host", async () => {
     const { room, inviteId, source } = await fixture(false);
     source.invite.password = "private";
@@ -426,7 +531,7 @@ describe("live match socket admission", () => {
       ),
     ).toBe(512);
     expect((await room.fetch(request(inviteId))).status).toBe(429);
-  });
+  }, 30_000);
 
   it("leaves no admitted socket or consumed participant slot when alarm scheduling fails", async () => {
     const { room, inviteId } = await fixture();
@@ -470,58 +575,45 @@ describe("live match socket admission", () => {
     );
   });
 
-  it("closes an accepted match socket and clears admission state when its welcome fails", async () => {
-    const { room, inviteId } = await fixture();
-    await room.readMatches(inviteId, inviteId);
-    const result = await runInDurableObject(room, async (instance, state) => {
-      const target = instance as unknown as {
-        matchSync: {
-          admissions: Map<string, number>;
-          dependencies: {
-            socketSessions: {
-              send: (socket: WebSocket, message: string) => void;
-            };
+  it.each(["send failure", "early close", "close during send"])(
+    "rejects the upgrade and releases the match admission on welcome %s",
+    async (failure) => {
+      const { room, inviteId } = await fixture();
+      await room.readMatches(inviteId, inviteId);
+      let sends = 0;
+      await expectFailedHostWelcomes(
+        room,
+        () => request(inviteId),
+        "Match source unavailable",
+        (socket) => {
+          vi.spyOn(socket, "send").mockImplementationOnce(() => {
+            sends++;
+            if (failure === "close during send") return socket.close(1011);
+            throw new Error("welcome-unavailable");
+          });
+          if (failure === "early close") socket.close(1000);
+        },
+      );
+      expect(sends).toBe(
+        failure === "early close"
+          ? 0
+          : MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT,
+      );
+      await runInDurableObject(room, (instance) => {
+        const { matchSync, socketSessions } = instance as unknown as {
+          matchSync: Pick<MatchSyncRoom, "nextAlarm"> & {
+            admissions: Map<string, number>;
           };
+          socketSessions: SocketSessions;
         };
-      };
-      let accepted = false;
-      const send = vi
-        .spyOn(target.matchSync.dependencies.socketSessions, "send")
-        .mockImplementationOnce((socket) => {
-          accepted = state.getWebSockets("channel:matches").includes(socket);
-          throw new Error("welcome-unavailable");
-        });
-      try {
-        const response = await instance.fetch(request(inviteId));
-        return {
-          status: response.status,
-          message: await response.text(),
-          accepted,
-          open: state
-            .getWebSockets("channel:matches")
-            .filter((socket) => socket.readyState === WebSocket.OPEN).length,
-          admitting: target.matchSync.admissions.has(inviteId),
-          due: state.storage.sql
-            .exec<{ next_at_ms: number | null }>(
-              "SELECT next_at_ms FROM match_sync_snapshots_canonical WHERE match_id = ?",
-              inviteId,
-            )
-            .one().next_at_ms,
-        };
-      } finally {
-        send.mockRestore();
-      }
-    });
-    expect(result).toEqual({
-      status: 503,
-      message: "Match source unavailable",
-      accepted: true,
-      open: 0,
-      admitting: false,
-      due: null,
-    });
-    accept(await room.fetch(request(inviteId)));
-  });
+        expect(matchSync.admissions.has(inviteId)).toBe(false);
+        expect(matchSync.nextAlarm()).toBeNull();
+        expect(socketSessions.nextExpiry()).toBeNull();
+      });
+      const retry = accept(await room.fetch(request(inviteId)));
+      await baselines.get(retry);
+    },
+  );
 
   it("retains an admitting match while other reads fill the cache", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.now());

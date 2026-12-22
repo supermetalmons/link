@@ -4,7 +4,8 @@ import {
   isReadGameBootstrapResponse,
   type ReadGameBootstrapResponse,
 } from "@mons/shared/game-bootstrap";
-import { selectInviteMatch, type RematchSeries } from "@mons/shared/rematches";
+import { admitSnapshot } from "./snapshotAdmission.ts";
+import { selectInviteMatch } from "@mons/shared/rematches";
 import type { SessionBootstrapTarget } from "@mons/shared/session-bootstrap";
 import { AuthApiFailure } from "./authErrors.ts";
 import { readGameBootstrapAdmission } from "./gameBootstrapAdmission.ts";
@@ -12,6 +13,7 @@ import { createD1ProfileOwnershipReader } from "./profileOwnershipD1.ts";
 import type { ProfileOwnershipReader } from "./profileOwnership.ts";
 import {
   normalizeInviteMetadata,
+  sameInviteMetadata,
   type InviteMetadataReadResult,
 } from "./inviteMetadata.ts";
 import { resolveInviteReadRole } from "./inviteReadRoute.ts";
@@ -49,53 +51,6 @@ export class GameBootstrapRateLimitFailure extends AuthApiFailure {
   }
 }
 
-function requireMetadata(read: InviteMetadataReadResult) {
-  if (read.status === "missing") {
-    throw new AuthApiFailure(404, "not-found", "invite-not-found");
-  }
-  if (read.status !== "ok") {
-    throw new AuthApiFailure(409, "failed-precondition", "invite-invalid");
-  }
-  return read;
-}
-
-function sameRematches(first: RematchSeries, second: RematchSeries): boolean {
-  return (
-    first.state === second.state &&
-    first.indices.length === second.indices.length &&
-    first.indices.every((index, position) => second.indices[position] === index)
-  );
-}
-
-function sameMetadata(
-  first: Extract<InviteMetadataReadResult, { status: "ok" }>,
-  second: Extract<InviteMetadataReadResult, { status: "ok" }>,
-): boolean {
-  return (
-    first.passwordProtected === second.passwordProtected &&
-    sameRematches(
-      first.snapshot.hostRematches,
-      second.snapshot.hostRematches,
-    ) &&
-    sameRematches(
-      first.snapshot.guestRematches,
-      second.snapshot.guestRematches,
-    ) &&
-    Object.entries(first.snapshot).every(
-      ([key, value]) =>
-        key === "revision" ||
-        key === "hostRematches" ||
-        key === "guestRematches" ||
-        second.snapshot[key as keyof typeof second.snapshot] === value,
-    ) &&
-    Object.keys(first.automatchOperationIds).length ===
-      Object.keys(second.automatchOperationIds).length &&
-    Object.entries(first.automatchOperationIds).every(
-      ([uid, operationId]) => second.automatchOperationIds[uid] === operationId,
-    )
-  );
-}
-
 export async function readAuthenticatedGameBootstrap(
   {
     inviteId,
@@ -130,104 +85,103 @@ export async function readAuthenticatedGameBootstrap(
   if (!limited.success) throw new GameBootstrapRateLimitFailure();
   const repository =
     dependencies.repository || createD1ProfileOwnershipReader(env.PROFILE_DB);
-  let metadata = requireMetadata(
-    await measure("admission", async () =>
-      normalizeInviteMetadata(inviteId, await readAdmission(inviteId, signal)),
-    ),
-  );
   const roles = new Map<string, ReturnType<typeof resolveInviteReadRole>>();
-  const resolveRole = (source: typeof metadata) => {
+  const select = async (metadata: InviteMetadataReadResult) => {
+    if (metadata.status === "missing")
+      throw new AuthApiFailure(404, "not-found", "invite-not-found");
+    if (metadata.status !== "ok")
+      throw new AuthApiFailure(409, "failed-precondition", "invite-invalid");
+    const { snapshot, passwordProtected } = metadata;
     const key = JSON.stringify([
-      source.snapshot.hostId,
-      source.snapshot.guestId,
-      source.passwordProtected,
+      snapshot.hostId,
+      snapshot.guestId,
+      passwordProtected,
     ]);
-    let role = roles.get(key);
-    if (!role) {
-      role = measure("role", () =>
+    let access = roles.get(key);
+    if (!access) {
+      access = measure("role", () =>
         resolveInviteReadRole(
           { inviteId, identity, repository },
-          source.snapshot,
-          source.passwordProtected,
+          snapshot,
+          passwordProtected,
         ),
       );
-      roles.set(key, role);
+      roles.set(key, access);
     }
-    return role;
+    const { role, actorUid } = await access;
+    return {
+      metadata,
+      role,
+      actorUid,
+      ...selectInviteMatch(inviteId, snapshot, actorUid, { preferApproved }),
+    };
   };
-  let role = await resolveRole(metadata);
+  const initial = await measure("admission", async () =>
+    normalizeInviteMetadata(inviteId, await readAdmission(inviteId, signal)),
+  );
+  let selected = await select(initial);
   signal.throwIfAborted();
   const room = dependencies.room || env.INVITE_REACTIONS.getByName(inviteId);
-  let fresh = false;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const selected = selectInviteMatch(
-      inviteId,
-      metadata.snapshot,
-      role.actorUid,
-      { preferApproved },
-    );
-    const read = await measure("match", () =>
-      room.readMatches(inviteId, selected.matchId, {
-        fresh,
-        metadataOnMissing: true,
-      }),
-    );
-    if (read.status === "missing") {
-      metadata = requireMetadata(
-        read.latestMetadata ??
-          (await measure("match", () => room.readMetadata(inviteId))),
+  return admitSnapshot<ReadGameBootstrapResponse>(
+    async (fresh) => {
+      const { matchId } = selected;
+      const read = await measure("match", () =>
+        room.readMatches(inviteId, matchId, {
+          fresh,
+          metadataOnMissing: true,
+        }),
       );
-      role = await resolveRole(metadata);
-      fresh = true;
-      continue;
-    }
-    if (read.status !== "ok") {
-      throw new AuthApiFailure(409, "failed-precondition", "match-invalid");
-    }
-    if (!fresh && !sameMetadata(metadata, read.metadata)) {
-      fresh = true;
-      continue;
-    }
-    metadata = read.metadata;
-    role = await resolveRole(metadata);
-    const current = selectInviteMatch(
-      inviteId,
-      metadata.snapshot,
-      role.actorUid,
-      { preferApproved },
-    );
-    if (current.matchId !== selected.matchId) {
-      fresh = true;
-      continue;
-    }
-    const body: ReadGameBootstrapResponse = {
-      ok: true,
-      schemaVersion: 1,
-      metadata: metadata.snapshot,
-      viewer: {
-        role: role.role,
-        actorUid: role.actorUid,
-        automatchOperationId:
-          metadata.automatchOperationIds[identity.uid] ?? null,
-      },
-      match: read.snapshot,
-      hasPendingProposal: current.hasPendingProposal,
-    };
-    if (
-      !isReadGameBootstrapResponse(body) ||
-      body.metadata.inviteId !== inviteId ||
-      body.match.matchId !== current.matchId ||
-      new TextEncoder().encode(JSON.stringify(body)).byteLength >
-        GAME_BOOTSTRAP_MAX_RESPONSE_BYTES
-    ) {
+      if (read.status === "missing") {
+        selected = await select(
+          read.latestMetadata ??
+            (await measure("match", () => room.readMetadata(inviteId))),
+        );
+        return null;
+      }
+      if (read.status !== "ok") {
+        throw new AuthApiFailure(409, "failed-precondition", "match-invalid");
+      }
+      if (!sameInviteMetadata(selected.metadata, read.metadata, "bootstrap")) {
+        if (!fresh) return null;
+        selected = await select(read.metadata);
+        if (selected.matchId !== matchId) return null;
+      }
+      const current = read.metadata;
+      const body: ReadGameBootstrapResponse = {
+        ok: true,
+        schemaVersion: 1,
+        metadata: current.snapshot,
+        viewer: {
+          role: selected.role,
+          actorUid: selected.actorUid,
+          automatchOperationId:
+            current.automatchOperationIds[identity.uid] ?? null,
+        },
+        match: read.snapshot,
+        hasPendingProposal: selected.hasPendingProposal,
+      };
+      if (
+        !isReadGameBootstrapResponse(body) ||
+        body.metadata.inviteId !== inviteId ||
+        body.match.matchId !== matchId ||
+        new TextEncoder().encode(JSON.stringify(body)).byteLength >
+          GAME_BOOTSTRAP_MAX_RESPONSE_BYTES
+      ) {
+        throw new AuthApiFailure(
+          503,
+          "unavailable",
+          "game-bootstrap-unavailable",
+        );
+      }
+      signal.throwIfAborted();
+      return body;
+    },
+    () => {
       throw new AuthApiFailure(
         503,
         "unavailable",
-        "game-bootstrap-unavailable",
+        "game-bootstrap-kept-changing",
       );
-    }
-    signal.throwIfAborted();
-    return body;
-  }
-  throw new AuthApiFailure(503, "unavailable", "game-bootstrap-kept-changing");
+    },
+  );
 }

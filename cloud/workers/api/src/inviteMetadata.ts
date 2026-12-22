@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { readInviteDocument } from "@mons/shared/invite-records";
 import {
   INVITE_METADATA_MAX_MESSAGE_BYTES,
@@ -13,6 +14,21 @@ export type InviteMetadataReadResult =
       automatchOperationIds: Record<string, string>;
     }
   | { status: "missing" | "invalid" };
+
+export function sameInviteMetadata(
+  a: InviteMetadataReadResult,
+  b: InviteMetadataReadResult,
+  scope: "bootstrap" | "room",
+): boolean {
+  // D1 bootstrap reads have no room revision.
+  if (scope === "bootstrap" && a.status === "ok" && b.status === "ok") {
+    return isDeepStrictEqual(
+      { ...a, snapshot: { ...a.snapshot, revision: b.snapshot.revision } },
+      b,
+    );
+  }
+  return isDeepStrictEqual(a, b);
+}
 
 export function normalizeInviteMetadata(
   inviteId: string,

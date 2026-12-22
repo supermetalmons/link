@@ -1,4 +1,3 @@
-import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import type { InviteDocument } from "@mons/shared/invite-records";
 import type { RoomInviteRead } from "./applicationAdmissions.ts";
 import {
@@ -17,6 +16,7 @@ import { isRegisteredSyncMatch } from "./matchSync.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import {
   normalizeInviteMetadata,
+  sameInviteMetadata,
   type InviteMetadataReadResult,
 } from "./inviteMetadata.ts";
 import {
@@ -30,42 +30,37 @@ import type { WagerStateSnapshot } from "./wagerStateD1.ts";
 import type { SocketSession, SocketSessions } from "./socketSession.ts";
 import {
   socketCanReceiveInvite,
-  socketAttachmentChannel,
+  isInviteChannel,
   untrimmedSocketInviteKey,
   type InviteChannel,
-  type InviteSocketAccess,
   type InviteSocketAttachment,
-  type SocketAttachment,
   type SocketInviteKey,
 } from "./socketAttachmentRecords.ts";
 import {
   readSocketAdmission,
-  validateCurrentSocketAdmission,
+  acceptChannelSnapshot,
+  channelFull,
+  channelRejection,
+  snapshotRetryExhaustedResponse,
 } from "./socketAdmission.ts";
-import {
-  acceptRoomSocket,
-  channelPayload,
-  sendSocketSnapshot,
-  type InviteChannelSnapshotMessage,
-} from "./socketUpgrade.ts";
-import {
-  socketCapacityFull,
-  type SocketCapacityLimits,
-} from "./socketCapacity.ts";
+import { channelPayload } from "./socketUpgrade.ts";
+import type { SocketCapacityCheck } from "./socketCapacity.ts";
 import type { InviteAlarmWork } from "./inviteAlarmCoordinator.ts";
+import { channelSocketTag } from "./socketTags.ts";
+import { SnapshotSource, type SnapshotVersion } from "./snapshotSource.ts";
 import {
-  admissionSocketTags,
-  channelSocketTag,
-  roleSocketTag,
-  spectatorIpSocketTag,
-  type SocketRole,
-} from "./socketTags.ts";
-type MetadataRead = {
+  admitSnapshot,
+  MAX_SNAPSHOT_ATTEMPTS,
+  metadataIsFresh,
+  SnapshotRetryExhausted,
+  wagersAreFresh,
+} from "./snapshotAdmission.ts";
+
+type MetadataRead = SnapshotVersion & {
+  checkedAt: number;
   metadata: InviteMetadataReadResult;
   value: InviteDocument | null;
-  generation: number;
   version: number;
-  invalidationGeneration: number;
 };
 
 type WagerUnavailable = {
@@ -75,30 +70,16 @@ type WagerUnavailable = {
 
 export type WagerRefreshResult = InviteWagersReadResult | WagerUnavailable;
 
-type WagerRead = {
+type WagerRead = SnapshotVersion & {
   metadata: MetadataRead;
   wagers: WagerRefreshResult;
   startedAt: number;
   failureReported?: boolean;
-  generation: number;
-  invalidationGeneration: number;
 };
 
 type StoredInviteIdentity = {
   invite_id: string;
 };
-
-export function canReceiveInvite(
-  attachment: InviteSocketAccess | SocketAttachment,
-  source: Extract<InviteMetadataReadResult, { status: "ok" }>,
-): boolean {
-  return socketCanReceiveInvite(attachment, source);
-}
-
-function isInviteChannel(attachment: SocketAttachment): boolean {
-  const channel = socketAttachmentChannel(attachment);
-  return channel === "metadata" || channel === "wagers" || channel === "game";
-}
 
 function legacyWagers(read: WagerRead): InviteWagersReadResult {
   const { wagers } = read;
@@ -120,9 +101,8 @@ type InviteChannelsDependencies = {
   ) => Promise<InviteDocument | null>;
   readWagerStates: (inviteId: string) => Promise<WagerStateSnapshot[]>;
   scheduleAlarm: (atMs: number) => Promise<void>;
-  capacityFull: (role: SocketRole) => boolean;
+  capacityFull: SocketCapacityCheck;
   socketSessions: SocketSessions;
-  limits: SocketCapacityLimits;
 };
 
 export class InviteChannelsRoom {
@@ -130,20 +110,11 @@ export class InviteChannelsRoom {
     typeof createInviteChannelSnapshotStore
   >;
   private inviteId: string | null = null;
-  private metadataSequence: Promise<void> = Promise.resolve();
-  private wagerSequence: Promise<void> = Promise.resolve();
+  private readonly metadata = new SnapshotSource<MetadataRead>();
+  private readonly wagers = new SnapshotSource<WagerRead>();
   private pendingAdmissions = 0;
-  private queuedMetadataRead: Promise<MetadataRead> | null = null;
-  private activeMetadataRead: Promise<MetadataRead> | null = null;
-  private queuedWagerRead: Promise<WagerRead> | null = null;
-  private metadataRefreshGeneration = 0;
+  private lastPublishedMetadata: InviteMetadataReadResult | null = null;
   private metadataVersion = 0;
-  private wagerRefreshGeneration = 0;
-  private inviteInvalidationGeneration = 0;
-  private wagerInvalidationGeneration = 0;
-  private metadataResult: MetadataRead | null = null;
-  private wagerResult: WagerRead | null = null;
-  private metadataCheckedAt = 0;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -201,20 +172,26 @@ export class InviteChannelsRoom {
   }
 
   invalidationGeneration(): number {
-    return this.inviteInvalidationGeneration;
+    return this.metadata.invalidationGeneration;
   }
 
   refreshGeneration(): number {
-    return this.metadataRefreshGeneration;
+    return this.metadata.generation;
+  }
+
+  matchMetadataVersion(): number {
+    return this.metadataVersion;
   }
 
   invalidate(): void {
-    this.inviteInvalidationGeneration++;
-    this.wagerInvalidationGeneration++;
+    this.lastPublishedMetadata = null;
+    this.metadataVersion++;
+    this.metadata.invalidate();
+    this.wagers.invalidate();
   }
 
   invalidateWagers(): void {
-    this.wagerInvalidationGeneration++;
+    this.wagers.invalidate();
   }
 
   private inviteSockets(channel?: InviteChannel): WebSocket[] {
@@ -237,24 +214,6 @@ export class InviteChannelsRoom {
     return count;
   }
 
-  private serializeMetadata<T>(work: () => T | Promise<T>): Promise<T> {
-    const pending = this.metadataSequence.then(work);
-    this.metadataSequence = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
-  }
-
-  private serializeWagers<T>(work: () => Promise<T>): Promise<T> {
-    const pending = this.wagerSequence.then(work);
-    this.wagerSequence = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
-  }
-
   private async scheduleInviteRefresh(atMs: number): Promise<void> {
     this.ctx.storage.sql.exec(
       "INSERT INTO invite_refresh_schedule_canonical (singleton, next_at_ms) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET next_at_ms = MIN(next_at_ms, excluded.next_at_ms)",
@@ -266,10 +225,10 @@ export class InviteChannelsRoom {
   private applyMetadata(
     inviteId: string,
     result: InviteMetadataReadResult,
+    sockets: WebSocket[],
   ): InviteMetadataReadResult {
     this.pinInvite(inviteId);
     const stored = this.snapshots.readMetadata();
-    const sockets = this.inviteSockets("metadata");
     if (result.status !== "ok") {
       for (const socket of sockets) {
         if (
@@ -317,7 +276,7 @@ export class InviteChannelsRoom {
       sockets,
       (socket, attachment) => {
         if (
-          canReceiveInvite(attachment, source) &&
+          socketCanReceiveInvite(attachment, source) &&
           (attachment.channel !== "game" || hasMatch(attachment.matchId))
         )
           return payload(attachment);
@@ -329,8 +288,15 @@ export class InviteChannelsRoom {
     return source;
   }
 
-  private revalidateWagerAccess(metadata: InviteMetadataReadResult): void {
-    for (const socket of this.inviteSockets("wagers")) {
+  private revalidateWagerAccess(
+    metadata: InviteMetadataReadResult,
+    metadataSockets: WebSocket[],
+  ): void {
+    const sockets = this.inviteSockets("wagers");
+    if (!sockets.length) return;
+    const checked = new Set(metadataSockets);
+    for (const socket of sockets) {
+      if (checked.has(socket)) continue;
       const attachment = this.dependencies.socketSessions.activeAttachment(
         socket,
         isInviteChannel,
@@ -338,7 +304,8 @@ export class InviteChannelsRoom {
       if (!attachment || attachment.channel === "game") continue;
       if (
         metadata.status === "missing" ||
-        (metadata.status === "ok" && !canReceiveInvite(attachment, metadata))
+        (metadata.status === "ok" &&
+          !socketCanReceiveInvite(attachment, metadata))
       ) {
         socket.close(1008, "Invite access changed");
       }
@@ -375,34 +342,25 @@ export class InviteChannelsRoom {
       this.dependencies.socketSessions.broadcast(
         this.inviteSockets("wagers"),
         (_socket, attachment) =>
-          canReceiveInvite(attachment, metadata) ? payload(attachment) : null,
+          socketCanReceiveInvite(attachment, metadata)
+            ? payload(attachment)
+            : null,
         isInviteChannel,
       );
     }
     return { status: "ok", snapshot, metadata };
   }
 
-  private metadataCurrent(result: MetadataRead): boolean {
-    return (
-      this.metadataResult === result &&
-      result.generation === this.metadataRefreshGeneration &&
-      result.invalidationGeneration === this.inviteInvalidationGeneration
-    );
-  }
-
   private freshMetadata(): MetadataRead | null {
-    return this.metadataResult &&
-      this.metadataCurrent(this.metadataResult) &&
-      Date.now() - this.metadataCheckedAt < INVITE_METADATA_REFRESH_MS
-      ? this.metadataResult
-      : null;
+    const read = this.metadata.current;
+    return read && metadataIsFresh(read.checkedAt, Date.now()) ? read : null;
   }
 
   private metadataRead(inviteId: string): RoomInviteRead {
     return {
       inviteId,
-      refreshGeneration: this.metadataRefreshGeneration,
-      invalidationGeneration: this.inviteInvalidationGeneration,
+      refreshGeneration: this.refreshGeneration(),
+      invalidationGeneration: this.invalidationGeneration(),
     };
   }
 
@@ -410,87 +368,51 @@ export class InviteChannelsRoom {
     inviteId: string,
     fresh = false,
   ): RoomInviteRead | undefined {
-    if (
-      this.queuedMetadataRead ||
-      this.activeMetadataRead ||
-      (!fresh && this.freshMetadata())
-    )
-      return;
+    if (this.metadata.pending || (!fresh && this.freshMetadata())) return;
     return this.metadataRead(inviteId);
   }
 
-  private wagersCurrent(result: WagerRead): boolean {
-    return (
-      this.wagerResult === result &&
-      (result.wagers.status !== "ok" ||
-        Date.now() - result.startedAt < INVITE_WAGERS_REFRESH_MS) &&
-      result.generation === this.wagerRefreshGeneration &&
-      result.invalidationGeneration === this.wagerInvalidationGeneration &&
-      this.metadataResult !== null &&
-      this.metadataCurrent(this.metadataResult) &&
-      result.metadata.version === this.metadataResult.version &&
-      result.metadata.invalidationGeneration ===
-        this.inviteInvalidationGeneration
-    );
-  }
-
   private async refreshMetadata(inviteId: string): Promise<MetadataRead> {
-    const previous = this.metadataResult;
-    this.metadataResult = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
       const read = this.metadataRead(inviteId);
-      const generation = ++this.metadataRefreshGeneration;
-      const { invalidationGeneration } = read;
+      const stamp = this.metadata.beginRefresh();
       const value = await this.dependencies.readInvite(inviteId, read);
-      const source = normalizeInviteMetadata(inviteId, value);
-      if (invalidationGeneration !== this.inviteInvalidationGeneration)
-        continue;
-      const metadata = this.applyMetadata(inviteId, source);
-      this.revalidateWagerAccess(metadata);
-      const version =
-        previous &&
-        JSON.stringify(previous.metadata) === JSON.stringify(metadata)
-          ? previous.version
-          : ++this.metadataVersion;
-      const result = {
+      if (!this.metadata.isCurrent(stamp)) continue;
+      const sockets = this.inviteSockets("metadata");
+      const metadata = this.applyMetadata(
+        inviteId,
+        normalizeInviteMetadata(inviteId, value),
+        sockets,
+      );
+      this.revalidateWagerAccess(metadata, sockets);
+      if (
+        this.lastPublishedMetadata &&
+        !sameInviteMetadata(this.lastPublishedMetadata, metadata, "room")
+      )
+        this.metadataVersion++;
+      this.lastPublishedMetadata = metadata;
+      return this.metadata.publish({
+        ...stamp,
         metadata,
         value,
-        generation,
-        version,
-        invalidationGeneration,
-      };
-      this.metadataResult = result;
-      this.metadataCheckedAt = Date.now();
-      return result;
+        version: this.metadataVersion,
+        checkedAt: Date.now(),
+      });
     }
-    throw new Error("invite-source-kept-changing");
+    throw new SnapshotRetryExhausted("invite");
   }
 
   private readMetadataSnapshot(inviteId: string): Promise<MetadataRead> {
     this.pinInvite(inviteId);
-    if (!this.queuedMetadataRead) {
-      this.queuedMetadataRead = this.serializeMetadata(() => {
-        this.queuedMetadataRead = null;
-        const pending = this.refreshMetadata(inviteId);
-        this.activeMetadataRead = pending;
-        return pending.finally(() => {
-          if (this.activeMetadataRead === pending)
-            this.activeMetadataRead = null;
-        });
-      });
-    }
-    return this.queuedMetadataRead;
+    return this.metadata.read(() => this.refreshMetadata(inviteId));
   }
 
   private async refreshWagers(
     inviteId: string,
     alarmMetadata: MetadataRead | null = null,
   ): Promise<WagerRead> {
-    this.wagerResult = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const generation = ++this.wagerRefreshGeneration;
-      const metadataInvalidationGeneration = this.inviteInvalidationGeneration;
-      const invalidationGeneration = this.wagerInvalidationGeneration;
+    for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
+      const stamp = this.wagers.beginRefresh();
       const startedAt = Date.now();
       let wagerStates: WagerStateSnapshot[] | WagerUnavailable;
       try {
@@ -500,17 +422,11 @@ export class InviteChannelsRoom {
       }
       const metadata =
         alarmMetadata &&
-        this.metadataCurrent(alarmMetadata) &&
-        !this.queuedMetadataRead &&
-        !this.activeMetadataRead &&
-        Date.now() - this.metadataCheckedAt < INVITE_METADATA_REFRESH_MS
+        !this.metadata.pending &&
+        this.freshMetadata() === alarmMetadata
           ? alarmMetadata
           : await this.readMetadataSnapshot(inviteId);
-      if (
-        metadataInvalidationGeneration !== this.inviteInvalidationGeneration ||
-        invalidationGeneration !== this.wagerInvalidationGeneration
-      )
-        continue;
+      if (!this.wagers.isCurrent(stamp)) continue;
       let source: InviteWagersSourceResult | WagerUnavailable;
       try {
         source = Array.isArray(wagerStates)
@@ -523,15 +439,12 @@ export class InviteChannelsRoom {
       } catch {
         source = { status: "unavailable", phase: "projection" };
       }
-      const result = await this.serializeMetadata(async () => {
-        const latest = this.metadataResult;
+      const result = await this.metadata.serialize(() => {
+        const latest = this.metadata.current;
         if (
           !latest ||
-          !this.metadataCurrent(latest) ||
-          latest.version !== metadata.version ||
-          metadataInvalidationGeneration !==
-            this.inviteInvalidationGeneration ||
-          invalidationGeneration !== this.wagerInvalidationGeneration
+          !this.wagers.isCurrent(stamp) ||
+          metadata.version !== latest.version
         )
           return null;
         let wagers: WagerRefreshResult;
@@ -540,30 +453,21 @@ export class InviteChannelsRoom {
         } catch {
           wagers = { status: "unavailable", phase: "snapshot" };
         }
-        const result = {
+        return this.wagers.publish({
+          ...stamp,
           metadata: latest,
           wagers,
           startedAt,
-          generation,
-          invalidationGeneration,
-        };
-        this.wagerResult = result;
-        return result;
+        });
       });
       if (result) return result;
     }
-    throw new Error("invite-source-kept-changing");
+    throw new SnapshotRetryExhausted("invite");
   }
 
   private readWagerSnapshot(inviteId: string): Promise<WagerRead> {
     this.pinInvite(inviteId);
-    if (!this.queuedWagerRead) {
-      this.queuedWagerRead = this.serializeWagers(() => {
-        this.queuedWagerRead = null;
-        return this.refreshWagers(inviteId);
-      });
-    }
-    return this.queuedWagerRead;
+    return this.wagers.read(() => this.refreshWagers(inviteId));
   }
 
   async readMetadata(
@@ -572,10 +476,10 @@ export class InviteChannelsRoom {
   ): Promise<InviteMetadataReadResult> {
     this.pinInvite(inviteId);
     if (allowCached) {
-      const pending = this.queuedMetadataRead || this.activeMetadataRead;
+      const pending = this.metadata.pending;
       if (pending) {
         const result = await pending;
-        if (this.metadataCurrent(result)) return result.metadata;
+        if (this.metadata.current === result) return result.metadata;
       }
       const cached = this.freshMetadata();
       if (cached) return cached.metadata;
@@ -661,9 +565,9 @@ export class InviteChannelsRoom {
       wagers: async () => {
         if (this.inviteSocketCount("wagers") > 0)
           await refresh(() =>
-            this.serializeWagers(() =>
-              this.refreshWagers(inviteId, alarmMetadata),
-            ).then(legacyWagers),
+            this.wagers
+              .serialize(() => this.refreshWagers(inviteId, alarmMetadata))
+              .then(legacyWagers),
           );
       },
     };
@@ -684,10 +588,7 @@ export class InviteChannelsRoom {
     work: () => Promise<Response>,
   ): Promise<Response> {
     this.pinInvite(inviteId);
-    const releaseSession =
-      this.dependencies.socketSessions.trackAdmission(session);
-    this.pendingAdmissions++;
-    try {
+    return this.withAdmission(session, async () => {
       await this.scheduleInviteRefresh(
         Math.min(
           session.authenticated ? session.authExpiresAtMs : Infinity,
@@ -695,6 +596,18 @@ export class InviteChannelsRoom {
             Math.min(INVITE_METADATA_REFRESH_MS, INVITE_WAGERS_REFRESH_MS),
         ),
       );
+      return work();
+    });
+  }
+
+  private async withAdmission(
+    session: SocketSession,
+    work: () => Promise<Response>,
+  ): Promise<Response> {
+    const releaseSession =
+      this.dependencies.socketSessions.trackAdmission(session);
+    this.pendingAdmissions++;
+    try {
       return await work();
     } finally {
       releaseSession();
@@ -708,8 +621,11 @@ export class InviteChannelsRoom {
     accept: (read: WagerRead) => Response | null,
   ): Promise<Response | null> {
     const tryAccept = (read: WagerRead) =>
-      this.serializeMetadata(() =>
-        this.wagersCurrent(read) ? accept(read) : "stale",
+      this.metadata.serialize(() =>
+        this.wagers.current === read &&
+        wagersAreFresh(read, this.metadata.current, Date.now())
+          ? accept(read)
+          : "stale",
       );
     if (candidate) {
       const result = await tryAccept(candidate);
@@ -724,35 +640,10 @@ export class InviteChannelsRoom {
     inviteId: string,
     accept: (wagers: WagerRefreshResult) => Response | null,
   ): Promise<Response | null> {
-    return this.serializeWagers(() =>
-      this.finalizeWagerAdmission(inviteId, this.wagerResult, (read) =>
+    return this.wagers.serialize(() =>
+      this.finalizeWagerAdmission(inviteId, this.wagers.current, (read) =>
         accept(read.wagers),
       ),
-    );
-  }
-
-  inviteRoomFull(
-    channel: InviteChannel,
-    role: SocketRole,
-    ip: string,
-  ): boolean {
-    const sockets = this.inviteSocketCount(channel);
-    const roleCount = (value: SocketRole) =>
-      this.ctx.getWebSockets(roleSocketTag(channel, value)).length;
-    return (
-      this.dependencies.capacityFull(role) ||
-      socketCapacityFull(
-        role,
-        {
-          sockets,
-          spectators: roleCount("spectator"),
-          spectatorsPerIp: this.ctx.getWebSockets(
-            spectatorIpSocketTag(channel, ip),
-          ).length,
-          socketsForRole: roleCount(role),
-        },
-        this.dependencies.limits,
-      )
     );
   }
 
@@ -772,36 +663,17 @@ export class InviteChannelsRoom {
       actorUid = actor ? decodeURIComponent(actor) : null;
       this.pinInvite(inviteId);
     } catch {
-      return new Response(`Invalid ${channel} invite`, {
-        status: 400 satisfies ApiTransportStatus<
-          | "GET /invites/:inviteId/metadata/socket"
-          | "GET /invites/:inviteId/wagers/socket",
-          "text"
-        >,
-      });
+      return channelRejection(400, `Invalid ${channel} invite`);
     }
     const parsed = readSocketAdmission(request, {
       headerPrefix: name,
       protocol,
       actorUid,
     });
-    if (parsed.status === "invalid") {
-      return new Response(`Invalid ${channel} admission`, {
-        status: 400 satisfies ApiTransportStatus<
-          | "GET /invites/:inviteId/metadata/socket"
-          | "GET /invites/:inviteId/wagers/socket",
-          "text"
-        >,
-      });
-    }
+    if (parsed.status === "invalid")
+      return channelRejection(400, `Invalid ${channel} admission`);
     if (parsed.status === "expired")
-      return new Response("Session expired", {
-        status: 401 satisfies ApiTransportStatus<
-          | "GET /invites/:inviteId/metadata/socket"
-          | "GET /invites/:inviteId/wagers/socket",
-          "text"
-        >,
-      });
+      return channelRejection(401, "Session expired");
     const { role, ip, session } = parsed.admission;
     const attachment: InviteSocketAttachment = {
       channel,
@@ -811,22 +683,12 @@ export class InviteChannelsRoom {
       actorUid,
       ...session,
     };
-    const observedMetadataGeneration = this.metadataRefreshGeneration;
-    const observedGeneration =
-      channel === "metadata"
-        ? observedMetadataGeneration
-        : this.wagerRefreshGeneration;
+    const source = channel === "metadata" ? this.metadata : this.wagers;
+    const observedGeneration = source.generation;
+    const observedMetadataGeneration = this.metadata.generation;
     const admit = async (): Promise<Response> => {
-      if (this.inviteRoomFull(channel, role, ip)) {
-        return new Response(`${name} room is full`, {
-          status: 429 satisfies ApiTransportStatus<
-            | "GET /invites/:inviteId/metadata/socket"
-            | "GET /invites/:inviteId/wagers/socket",
-            "text"
-          >,
-          headers: { "Retry-After": "60" },
-        });
-      }
+      if (this.dependencies.capacityFull(channel, role, ip))
+        return channelFull(channel);
       if (session.authenticated)
         await this.dependencies.scheduleAlarm(session.authExpiresAtMs);
       await this.scheduleInviteRefresh(
@@ -837,83 +699,42 @@ export class InviteChannelsRoom {
       );
       const accept = (
         source: InviteMetadataReadResult | InviteWagersReadResult,
-        metadata: InviteMetadataReadResult,
-      ): Response => {
-        if (source.status !== "ok" || metadata.status !== "ok") {
-          return new Response(`Invite ${channel} unavailable`, {
-            status: (source.status === "missing"
-              ? 404
-              : 409) satisfies ApiTransportStatus<
-              | "GET /invites/:inviteId/metadata/socket"
-              | "GET /invites/:inviteId/wagers/socket",
-              "text"
-            >,
-          });
-        }
-        const rejected = validateCurrentSocketAdmission({
-          channel,
-          admission: parsed.admission,
-          current: {
-            revision: source.snapshot.revision,
-            passwordProtected: metadata.passwordProtected,
-          },
-          canReceive: () => canReceiveInvite(attachment, metadata),
-          capacityFull: () => this.inviteRoomFull(channel, role, ip),
-        });
-        if (rejected) return rejected;
-        const pair = acceptRoomSocket(
-          this.ctx,
+      ) =>
+        acceptChannelSnapshot(this.ctx, this.dependencies, {
           attachment,
-          admissionSocketTags(channel, role, ip),
-        );
-        const message: InviteChannelSnapshotMessage = {
-          schemaVersion: 1,
-          type: "snapshot",
-          snapshot: source.snapshot,
-        };
-        return sendSocketSnapshot(
-          this.dependencies.socketSessions,
-          pair,
-          message,
+          admission: parsed.admission,
           protocol,
-        );
-      };
-      for (let attempt = 0; attempt < 3; attempt++) {
+          source,
+        });
+      return admitSnapshot<Response>(async () => {
         if (channel === "metadata") {
+          const cached = this.freshMetadata();
           const latest =
-            this.metadataResult &&
-            this.metadataResult.generation > observedGeneration &&
-            this.metadataCurrent(this.metadataResult)
-              ? this.metadataResult
+            cached && cached.generation > observedGeneration
+              ? cached
               : await this.refreshMetadata(inviteId);
-          if (!this.metadataCurrent(latest)) continue;
-          return accept(latest.metadata, latest.metadata);
-        }
-        const candidate =
-          this.wagerResult &&
-          this.wagerResult.generation > observedGeneration &&
-          this.wagerResult.metadata.generation > observedMetadataGeneration
-            ? this.wagerResult
+          return this.metadata.current === latest
+            ? accept(latest.metadata)
             : null;
-        const response = await this.finalizeWagerAdmission(
-          inviteId,
-          candidate,
-          (read) => accept(legacyWagers(read), read.metadata.metadata),
+        }
+        const cached = this.wagers.current;
+        const candidate =
+          cached &&
+          cached.generation > observedGeneration &&
+          cached.metadata.generation > observedMetadataGeneration
+            ? cached
+            : null;
+        return this.finalizeWagerAdmission(inviteId, candidate, (read) =>
+          accept(legacyWagers(read)),
         );
-        if (response) return response;
-      }
-      throw new Error("invite-source-kept-changing");
+      }, snapshotRetryExhaustedResponse);
     };
-    const releaseSession =
-      this.dependencies.socketSessions.trackAdmission(session);
-    this.pendingAdmissions++;
-    return (
-      channel === "metadata"
-        ? this.serializeMetadata(admit)
-        : this.serializeWagers(admit)
-    ).finally(() => {
-      releaseSession();
-      this.pendingAdmissions--;
-    });
+    try {
+      return await this.withAdmission(session, () => source.serialize(admit));
+    } catch (error) {
+      if (error instanceof SnapshotRetryExhausted)
+        return snapshotRetryExhaustedResponse();
+      throw error;
+    }
   }
 }

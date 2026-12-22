@@ -11,7 +11,7 @@ import {
   socketSessionCurrent,
   type SocketSessions,
 } from "./socketSession.ts";
-import { acceptRoomSocket, sendSocketSnapshot } from "./socketUpgrade.ts";
+import { acceptRoomSocket } from "./socketUpgrade.ts";
 
 const MAX_EVENT_UPDATE_SOCKETS = 512;
 export const MAX_EVENT_UPDATE_SOCKETS_PER_USER = 4;
@@ -182,17 +182,19 @@ export class EventUpdatesRoom {
         status: 429,
         headers: { "Retry-After": "60" },
       });
-    const pair = acceptRoomSocket(
-      this.ctx,
-      { channel: "events", schemaVersion: 1, eventId, uid, ...session },
-      [userTag, `event-ip:${ip}`],
-    );
-    return sendSocketSnapshot(
-      this.sessions,
-      pair,
-      this.state(),
-      EVENT_UPDATES_SOCKET_PROTOCOL,
-    );
+    return acceptRoomSocket(this.ctx, {
+      attachment: {
+        channel: "events",
+        schemaVersion: 1,
+        eventId,
+        uid,
+        ...session,
+      },
+      tags: [userTag, `event-ip:${ip}`],
+      sessions: this.sessions,
+      message: this.state(),
+      protocol: EVENT_UPDATES_SOCKET_PROTOCOL,
+    });
   }
 
   async alarm(): Promise<void> {

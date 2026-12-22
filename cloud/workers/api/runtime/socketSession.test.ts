@@ -7,7 +7,10 @@ import {
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 import { INVITE_METADATA_SOCKET_PROTOCOL } from "@mons/shared/invite-metadata";
-import { INVITE_WAGERS_SOCKET_PROTOCOL } from "@mons/shared/invite-wagers";
+import {
+  INVITE_WAGERS_REFRESH_MS,
+  INVITE_WAGERS_SOCKET_PROTOCOL,
+} from "@mons/shared/invite-wagers";
 import { MATCH_SYNC_SOCKET_PROTOCOL } from "@mons/shared/match-sync";
 import {
   REACTION_HEARTBEAT_REQUEST,
@@ -18,13 +21,19 @@ import { env as rawEnv } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApplicationDataUnavailable } from "../src/applicationDataControl.ts";
 import { collectD1Telemetry } from "../src/d1Telemetry.ts";
+import type { InviteChannelsRoom } from "../src/inviteChannelsRoom.ts";
 import { InviteReactions } from "../src/inviteReactions.ts";
+import type { MatchSyncRoom } from "../src/matchSyncRoom.ts";
 import { closeOnMaintenance, SocketSessions } from "../src/socketSession.ts";
 import type {
   MatchStateSyncReadRequest,
   MatchStateSyncReadResult,
 } from "../src/matchStateTypes.ts";
 import { SOCKET_TEST_SESSION_ID } from "../test/socketTestSession.ts";
+import {
+  expectFailedSocketWelcome,
+  socketAdmissionRows,
+} from "./socketWelcomeFixture.ts";
 import {
   seedHistoricalPresentations,
   reactionSocketTestHeaders,
@@ -43,20 +52,23 @@ const env = canonicalMatchEnvironment(rawEnv);
 const rooms: Room[] = [];
 const sockets: WebSocket[] = [];
 
+type RoomDependencies = {
+  inviteChannels: InviteChannelsRoom;
+  inviteReader: () => Promise<unknown>;
+  wagerReader: () => Promise<[]>;
+  matchSync: Pick<MatchSyncRoom, "invalidateSource" | "notify"> & {
+    readSyncState: (
+      input: MatchStateSyncReadRequest,
+    ) => Promise<MatchStateSyncReadResult>;
+  };
+};
+
 async function fixture() {
   const inviteId = `session-${crypto.randomUUID()}`;
   const room = env.INVITE_REACTIONS.getByName(inviteId);
   rooms.push(room);
   await runInCanonicalMatchRoom(room, (instance) => {
-    const mutable = instance as unknown as {
-      inviteReader: () => Promise<unknown>;
-      wagerReader: () => Promise<[]>;
-      matchSync: {
-        readSyncState: (
-          input: MatchStateSyncReadRequest,
-        ) => Promise<MatchStateSyncReadResult>;
-      };
-    };
+    const mutable = instance as unknown as RoomDependencies;
     mutable.inviteReader = async () =>
       inviteDocumentFixture({
         hostId: "host-login",
@@ -226,6 +238,133 @@ afterEach(async () => {
 });
 
 describe("socket session lifetime", () => {
+  it.each(["metadata", "wagers", "matches"] as const)(
+    "completes the preliminary %s read admission when snapshots keep changing",
+    async (channel) => {
+      const { room, inviteId } = await fixture();
+      await runInCanonicalMatchRoom(room, async (instance) => {
+        const target = instance as unknown as RoomDependencies;
+        const read = {
+          metadata: () => instance.readMetadata(inviteId),
+          wagers: () => instance.readWagers(inviteId),
+          matches: () => instance.readMatches(inviteId, inviteId),
+        }[channel];
+        const before = await socketAdmissionRows();
+        if (channel === "matches") {
+          const readSync = target.matchSync.readSyncState;
+          vi.spyOn(target.matchSync, "readSyncState").mockImplementation(
+            async (input) => {
+              target.matchSync.invalidateSource();
+              return readSync(input);
+            },
+          );
+        } else {
+          const readInvite = target.inviteReader;
+          vi.spyOn(target, "inviteReader").mockImplementation(async () => {
+            if (channel === "wagers") target.inviteChannels.invalidateWagers();
+            else target.inviteChannels.invalidate();
+            return readInvite();
+          });
+        }
+        await expect(read()).rejects.toThrow("source-kept-changing");
+        expect(await socketAdmissionRows()).toEqual(before);
+      });
+    },
+  );
+
+  it.each(["metadata", "invalidated match"])(
+    "preserves failure evidence when the %s reader throws",
+    async (channel) => {
+      const { room, inviteId } = await fixture();
+      await runInCanonicalMatchRoom(room, async (instance) => {
+        const target = instance as unknown as RoomDependencies;
+        const existing = new Set(
+          (await socketAdmissionRows()).map((row) => row.operation_id),
+        );
+        const failure = new Error("invite-source-kept-changing");
+        const read = vi
+          .spyOn(target, "inviteReader")
+          .mockImplementation(async () => {
+            if (channel === "invalidated match")
+              await target.matchSync.notify(inviteId, [inviteId]);
+            throw failure;
+          });
+        const result =
+          channel === "metadata"
+            ? instance.readMetadata(inviteId)
+            : instance.readMatches(inviteId, inviteId);
+        await expect(result).rejects.toBe(failure);
+        expect(read).toHaveBeenCalledTimes(channel === "metadata" ? 1 : 3);
+        const added = (await socketAdmissionRows()).filter(
+          (row) => !existing.has(row.operation_id),
+        );
+        expect(added).toMatchObject([
+          { kind: "rpc", status: "blocked", failure_code: "operation-failed" },
+        ]);
+      });
+    },
+  );
+
+  it.each([
+    ["metadata", "invalidated"],
+    ["wagers", "invalidated"],
+    ["wagers", "expired"],
+  ] as const)(
+    "releases the %s admission after three %s reads and accepts a retry",
+    async (channel, reason) => {
+      const { room, inviteId } = await fixture();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+      const expiry = Date.now() + 300_000;
+      let reads = 0;
+      await runInCanonicalMatchRoom(room, (instance) => {
+        const target = instance as unknown as RoomDependencies;
+        const read = target.inviteReader;
+        target.inviteReader = async () => {
+          const value = await read();
+          if (++reads <= 3) {
+            if (reason === "expired")
+              clock.mockReturnValue(Date.now() + INVITE_WAGERS_REFRESH_MS);
+            else if (channel === "metadata") target.inviteChannels.invalidate();
+            else target.inviteChannels.invalidateWagers();
+          }
+          return value;
+        };
+      });
+      const before = await socketAdmissionRows();
+      const response = await room.fetch(request(channel, inviteId, expiry));
+      expect(reads).toBe(3);
+      expect(response.status).toBe(503);
+      expect(response.webSocket).toBeNull();
+      await response.arrayBuffer();
+      expect(await socketAdmissionRows()).toEqual(before);
+      await runInCanonicalMatchRoom(room, (_instance, state) => {
+        expect(state.getWebSockets()).toHaveLength(0);
+      });
+      const retry = await connect(room, channel, inviteId, expiry);
+      expect(JSON.parse(retry.welcome)).toMatchObject({ type: "snapshot" });
+    },
+  );
+
+  it.each(["metadata", "wagers", "reactions"] as const)(
+    "releases the admission after a failed %s welcome and accepts a retry",
+    async (channel) => {
+      const { room, inviteId } = await fixture();
+      const expiry = Date.now() + 300_000;
+      await expectFailedSocketWelcome(room, request(channel, inviteId, expiry));
+      const retry = await connect(room, channel, inviteId, expiry);
+      expect(JSON.parse(retry.welcome)).toMatchObject({ type: "snapshot" });
+    },
+  );
+
+  it("releases a failed welcome even if the server socket throws on close", async () => {
+    const { room, inviteId } = await fixture();
+    await expectFailedSocketWelcome(
+      room,
+      request("metadata", inviteId, Date.now() + 300_000),
+      { failClose: true },
+    );
+  });
+
   it("tracks overlapping admissions independently and ignores elapsed or released deadlines", async () => {
     const { room } = await fixture();
     await runInCanonicalMatchRoom(room, (_instance, state) => {

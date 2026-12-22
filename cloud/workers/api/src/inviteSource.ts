@@ -1,5 +1,5 @@
 import type { InviteDocument } from "@mons/shared/invite-records";
-import { INVITE_METADATA_REFRESH_MS } from "@mons/shared/invite-metadata";
+import { inviteReadIsCurrent, metadataIsFresh } from "./snapshotAdmission.ts";
 import { takeAdmittedRoomInvite } from "./applicationExecution.ts";
 import type { RoomInviteRead } from "./applicationAdmissions.ts";
 import { parseRoomInvite, readGuardedInvite } from "./automatchReadD1.ts";
@@ -18,9 +18,7 @@ export function createInviteSourceReader(
       admitted &&
       read &&
       admitted.inviteId === inviteId &&
-      admitted.refreshGeneration === read.refreshGeneration &&
-      admitted.invalidationGeneration === read.invalidationGeneration &&
-      Date.now() - admitted.startedAt < INVITE_METADATA_REFRESH_MS
+      inviteReadIsCurrent(admitted, read, Date.now())
     ) {
       const source = parseRoomInvite(inviteId, admitted.row);
       const current = await db
@@ -38,7 +36,7 @@ export function createInviteSourceReader(
       if (
         current?.pending === 0 &&
         current.revision === source.revision &&
-        Date.now() - admitted.startedAt < INVITE_METADATA_REFRESH_MS
+        metadataIsFresh(admitted.startedAt, Date.now())
       )
         return source.value;
     }

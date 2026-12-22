@@ -15,11 +15,9 @@ import {
   type StoredReactionSnapshot,
 } from "./reactionRecords.ts";
 import {
-  readSocketAttachment,
-  socketAttachmentChannel,
+  isReactionAttachment,
   socketAttachmentMatches,
   socketAttachmentSchemaVersion,
-  type SocketAttachment,
 } from "./socketAttachmentRecords.ts";
 import {
   selectRegisteredPresentations,
@@ -28,26 +26,14 @@ import {
 } from "./matchPresentationRegistry.ts";
 import type { MatchPresentationStore } from "./matchPresentationStore.ts";
 import { isCanonicalLoginUid, isSafeRecordKey } from "./recordKeys.ts";
-import {
-  socketCapacityFull,
-  type SocketCapacityLimits,
-} from "./socketCapacity.ts";
+import type { SocketCapacityCheck } from "./socketCapacity.ts";
 import {
   readSocketSession,
   socketSessionCurrent,
   type SocketSessions,
 } from "./socketSession.ts";
-import {
-  channelPayload,
-  acceptRoomSocket,
-  sendSocketSnapshot,
-} from "./socketUpgrade.ts";
-import {
-  admissionSocketTags,
-  roleSocketTag,
-  spectatorIpSocketTag,
-  type SocketRole,
-} from "./socketTags.ts";
+import { channelPayload, acceptRoomSocket } from "./socketUpgrade.ts";
+import { admissionSocketTags } from "./socketTags.ts";
 type ReactionChannelDependencies = {
   presentations: Pick<
     MatchPresentationStore,
@@ -60,22 +46,17 @@ type ReactionChannelDependencies = {
     requireDurable: boolean,
   ) => Promise<MatchPresentationRegistration[]>;
   scheduleAlarm: (atMs: number) => Promise<void>;
-  capacityFull: (role: SocketRole) => boolean;
-  socketSessions: Pick<SocketSessions, "send" | "broadcast" | "trackAdmission">;
-  limits: SocketCapacityLimits;
+  capacityFull: SocketCapacityCheck;
+  socketSessions: Pick<
+    SocketSessions,
+    "active" | "broadcast" | "trackAdmission"
+  >;
 };
 
 type StoredReaction = {
   sender_uid: string;
   reaction_json: string;
 };
-
-function isReactionAttachment(attachment: SocketAttachment): boolean {
-  return (
-    socketAttachmentChannel(attachment) === "reaction" ||
-    attachment?.channel === "game"
-  );
-}
 
 export type InviteReactionPublishResult =
   "published" | "duplicate" | "conflict" | "participant-limit";
@@ -191,7 +172,7 @@ export class ReactionChannel {
             "text"
           >,
         });
-      if (this.roomFull(role, ip)) {
+      if (this.dependencies.capacityFull("reaction", role, ip)) {
         return new Response("Reaction room is full", {
           status: 429 satisfies ApiTransportStatus<
             "GET /invites/:inviteId/reactions/socket",
@@ -200,53 +181,21 @@ export class ReactionChannel {
           headers: { "Retry-After": "60" },
         });
       }
-      const initial = prepared.snapshot();
-      const pair = acceptRoomSocket(
-        this.ctx,
-        {
+      return acceptRoomSocket(this.ctx, {
+        attachment: {
           channel: "reaction",
           schemaVersion: REACTION_PROTOCOL_VERSION,
           matchId,
           ...session,
         },
-        admissionSocketTags("reaction", role, ip),
-      );
-      return sendSocketSnapshot(
-        this.dependencies.socketSessions,
-        pair,
-        initial,
-        REACTION_SOCKET_PROTOCOL,
-      );
+        tags: admissionSocketTags("reaction", role, ip),
+        sessions: this.dependencies.socketSessions,
+        message: prepared.snapshot(),
+        protocol: REACTION_SOCKET_PROTOCOL,
+      });
     } finally {
       releaseSession();
     }
-  }
-
-  roomFull(role: SocketRole, ip: string): boolean {
-    const allSockets = this.ctx.getWebSockets();
-    const reactionSockets = allSockets.filter((socket) =>
-      isReactionAttachment(readSocketAttachment(socket)),
-    );
-    const roleCount = (value: SocketRole) =>
-      this.ctx.getWebSockets(roleSocketTag("reaction", value)).length;
-    const spectatorCount =
-      reactionSockets.length - roleCount("host") - roleCount("guest");
-    const ipCount = this.ctx.getWebSockets(
-      spectatorIpSocketTag("reaction", ip),
-    ).length;
-    return (
-      this.dependencies.capacityFull(role) ||
-      socketCapacityFull(
-        role,
-        {
-          sockets: reactionSockets.length,
-          spectators: spectatorCount,
-          spectatorsPerIp: ipCount,
-          socketsForRole: roleCount(role),
-        },
-        this.dependencies.limits,
-      )
-    );
   }
 
   async prepareSnapshot(

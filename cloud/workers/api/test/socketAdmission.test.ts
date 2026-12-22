@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readSocketAdmission } from "../src/socketAdmission.ts";
-import { socketCapacityFull } from "../src/socketCapacity.ts";
 import {
   socketTestIdentity,
   socketTestSessionHeaders,
@@ -50,45 +49,3 @@ for (const headerPrefix of ["Match", "Metadata", "Wagers"] as const) {
     assert.deepEqual(spectator.admission.session, { authenticated: false });
   });
 }
-
-test("socket caps reserve participant capacity and reject the first excess admission", () => {
-  const limits = {
-    sockets: 256,
-    spectators: 248,
-    spectatorsPerIp: 8,
-    socketsPerParticipant: 4,
-  };
-  const counts = {
-    sockets: 247,
-    spectators: 247,
-    spectatorsPerIp: 7,
-    socketsForRole: 3,
-  };
-  for (const role of ["host", "guest", "spectator"]) {
-    assert.equal(socketCapacityFull(role, counts, limits), false);
-    assert.equal(
-      socketCapacityFull(role, { ...counts, sockets: 256 }, limits),
-      true,
-    );
-  }
-  for (const excess of [{ spectators: 248 }, { spectatorsPerIp: 8 }]) {
-    assert.equal(
-      socketCapacityFull("spectator", { ...counts, ...excess }, limits),
-      true,
-    );
-    for (const role of ["host", "guest"])
-      assert.equal(
-        socketCapacityFull(role, { ...counts, ...excess }, limits),
-        false,
-      );
-  }
-  for (const role of ["host", "guest"])
-    assert.equal(
-      socketCapacityFull(role, { ...counts, socketsForRole: 4 }, limits),
-      true,
-    );
-  assert.equal(
-    socketCapacityFull("spectator", { ...counts, socketsForRole: 248 }, limits),
-    false,
-  );
-});

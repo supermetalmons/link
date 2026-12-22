@@ -8,6 +8,7 @@ import {
 import { matchRevisionPayload } from "./matchSyncSnapshotStore.ts";
 import { readApplicationObjectControl } from "./applicationObjectStorage.ts";
 import type { SessionIdentity } from "./sessionAuth.ts";
+import { closeSocket } from "./socketUpgrade.ts";
 import {
   nextSocketAttachmentExpiry,
   readSocketAttachment,
@@ -68,12 +69,6 @@ export function closeOnMaintenance(socket: Pick<WebSocket, "close">) {
   };
 }
 
-function closeSocket(socket: WebSocket, code: number, reason: string): void {
-  try {
-    socket.close(code, reason);
-  } catch {}
-}
-
 type SocketFilter = (attachment: SocketAttachment) => boolean;
 
 function sendMessage(socket: WebSocket, message: string): void {
@@ -106,9 +101,10 @@ export class SocketSessions {
   activeAttachment(
     socket: WebSocket,
     include?: SocketFilter,
+    attachment?: SocketAttachment,
   ): RoomSocketAttachment | null {
     if (socket.readyState !== WebSocket.OPEN) return null;
-    const attachment = readSocketAttachment(socket);
+    if (attachment === undefined) attachment = readSocketAttachment(socket);
     if (include && !include(attachment)) return null;
     if (
       this.requireV2 &&

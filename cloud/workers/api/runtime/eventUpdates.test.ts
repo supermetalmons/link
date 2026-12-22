@@ -29,6 +29,7 @@ import {
   runInAdmittedEventRoom,
 } from "./applicationRoomFixture.ts";
 import { applyEventTestMigrations } from "./eventTestMigrations.ts";
+import { expectFailedSocketWelcome } from "./socketWelcomeFixture.ts";
 
 type Room = DurableObjectStub<EventUpdates>;
 const rooms: Room[] = [];
@@ -132,6 +133,13 @@ afterEach(async () => {
 });
 
 describe("event update rooms", () => {
+  it("releases the admission after a failed event welcome and accepts a retry", async () => {
+    const { room, eventId } = await fixture();
+    await expectFailedSocketWelcome(room, socketRequest(eventId));
+    const retry = await connect(room, eventId);
+    expect(await retry.hint()).toMatchObject({ eventId, revision: 0 });
+  });
+
   it("fans out committed revisions to all viewers and ignores duplicate, older and retired-epoch hints", async () => {
     const { room, eventId } = await fixture();
     const viewers = await Promise.all(
