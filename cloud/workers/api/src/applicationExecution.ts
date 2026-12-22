@@ -16,6 +16,7 @@ import {
 } from "./applicationDataControl.ts";
 import { fenceApplicationDatabase } from "./applicationD1.ts";
 import { propagateApplicationRoomAdmission } from "./applicationRoomRpc.ts";
+import { closeUndeliveredSocket } from "./socketUpgrade.ts";
 
 type BackgroundContext = Pick<ExecutionContext, "waitUntil">;
 const operationScope = new AsyncLocalStorage<{
@@ -180,21 +181,28 @@ export async function runApplicationOperation<
     () => completeApplicationAdmission(database, started),
     () => blockApplicationAdmission(database, admission, "operation-failed"),
   );
-  let failed = true;
   return operationScope.run(
     { admission, roomInvite, tasks, context: ctx },
     async () => {
+      let result: T;
       try {
-        const result = await work(
+        result = await work(
           applicationExecutionEnv(env, admission),
           ctx ? trackContext(ctx, tasks) : undefined,
           move,
         );
-        failed = false;
-        return result;
-      } finally {
-        await tasks.finish(failed);
+      } catch (error) {
+        await tasks.finish(true);
+        throw error;
       }
+      try {
+        await tasks.finish(false);
+      } catch (error) {
+        if (result instanceof Response && result.webSocket)
+          closeUndeliveredSocket(result.webSocket);
+        throw error;
+      }
+      return result;
     },
   );
 }

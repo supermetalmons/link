@@ -7,6 +7,7 @@ import {
 } from "./canonicalMatchTestFixture.ts";
 import { canonicalMatchEnvironment } from "./canonicalMatchTestFixture.ts";
 import { activateCanonicalApplicationFixture } from "./applicationRoomFixture.ts";
+import { socketAdmissionRows } from "./socketWelcomeFixture.ts";
 import { runInCanonicalMatchRoom as runInDurableObject } from "./canonicalMatchTestFixture.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 import { socketTestSessionHeaders } from "../test/socketTestSession.ts";
@@ -41,6 +42,7 @@ import {
   type MatchSyncRoom,
 } from "../src/matchSyncRoom.ts";
 import { GameSessionTransitionFailure } from "../src/gameSessionCodec.ts";
+import { SnapshotRetryExhausted } from "../src/snapshotAdmission.ts";
 const env = canonicalMatchEnvironment(nativeEnv);
 
 type Room = DurableObjectStub<InviteReactions>;
@@ -1393,6 +1395,78 @@ describe("live match snapshots", () => {
       snapshot: { guestPlayerId: "guest-login" },
     });
     expect(source.metadataReads).toBe(reads + 1);
+  });
+
+  it.each(["invite", "match-sync"])(
+    "completes the session notification admission when %s snapshots keep changing",
+    async (stage) => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+      const { room, inviteId, source } = await fixture(false);
+      const channel = await connect(room, inviteId);
+      await channel.snapshot();
+      setMatch(source, `host-login/${inviteId}`, { ...match, fen: "latest" });
+      await runInDurableObject(room, async (instance) => {
+        const target = instance as unknown as RefreshComponents & {
+          inviteReader: () => Promise<unknown>;
+        };
+        if (stage === "invite") {
+          const read = target.inviteReader;
+          vi.spyOn(target, "inviteReader").mockImplementation(() => {
+            target.inviteChannels.invalidate();
+            return read();
+          });
+        } else {
+          source.read = async (id, matchId) => {
+            source.epoch++;
+            return source.matches.get(`${id}/${matchId}`) ?? null;
+          };
+        }
+        const before = await socketAdmissionRows();
+        await expect(instance.notifySessionCommitted(inviteId)).rejects.toThrow(
+          `${stage}-source-kept-changing`,
+        );
+        expect(await socketAdmissionRows()).toEqual(before);
+      });
+      delete source.read;
+      await install(room, source);
+      expect(await runNextAlarm(room)).toBe(true);
+      expect(await channel.snapshot()).toMatchObject({
+        hostMatch: { fen: "latest" },
+      });
+    },
+  );
+
+  it("retains a parallel reader failure after another subscriber exhausts its retries", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const { room, inviteId, source } = await fixture(false);
+    addRematches(source, inviteId, 1);
+    for (const matchId of [inviteId, `${inviteId}1`]) {
+      const channel = await connect(room, inviteId, matchId);
+      await channel.snapshot();
+      setMatch(source, `host-login/${matchId}`, { ...match, fen: "latest" });
+    }
+    const failure = new Error("source-offline");
+    source.read = async () => {
+      throw failure;
+    };
+    await runInDurableObject(room, async (instance) => {
+      const { matchSync } = instance as unknown as RefreshComponents;
+      vi.spyOn(matchSync, "read").mockRejectedValueOnce(
+        new SnapshotRetryExhausted("match-sync"),
+      );
+      const existing = new Set(
+        (await socketAdmissionRows()).map((row) => row.operation_id),
+      );
+      await expect(instance.notifySessionCommitted(inviteId)).rejects.toBe(
+        failure,
+      );
+      const added = (await socketAdmissionRows()).filter(
+        (row) => !existing.has(row.operation_id),
+      );
+      expect(added).toMatchObject([
+        { kind: "rpc", status: "blocked", failure_code: "operation-failed" },
+      ]);
+    });
   });
 
   it("repairs a failed inline commit refresh with the persisted alarm", async () => {

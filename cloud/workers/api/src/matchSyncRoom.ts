@@ -622,9 +622,17 @@ export class MatchSyncRoom {
         await this.read(inviteId, matchIds[cursor++]!, true);
       }
     };
-    await Promise.all(
+    const results = await Promise.allSettled(
       Array.from({ length: Math.min(4, matchIds.length) }, refresh),
     );
+    let exhausted: SnapshotRetryExhausted | undefined;
+    for (const result of results) {
+      if (result.status === "fulfilled") continue;
+      if (!(result.reason instanceof SnapshotRetryExhausted))
+        throw result.reason;
+      exhausted ??= result.reason;
+    }
+    if (exhausted) throw exhausted;
   }
 
   beginGameAdmission(inviteId: string, matchId: string) {

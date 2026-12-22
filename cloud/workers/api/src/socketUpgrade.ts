@@ -45,6 +45,14 @@ export function closeSocket(
   } catch {}
 }
 
+export function closeUndeliveredSocket(client: WebSocket): void {
+  // No upgrade response will take the client, so finish the close handshake locally.
+  try {
+    client.accept();
+  } catch {}
+  closeSocket(client, 1011, "Socket delivery failed");
+}
+
 export function acceptRoomSocket(
   ctx: DurableObjectState,
   welcome: Welcome,
@@ -71,11 +79,7 @@ export function acceptRoomSocket(
   } catch (error) {
     if (server.readyState === WebSocket.OPEN)
       closeSocket(server, 1011, "Socket delivery failed");
-    // No upgrade response will take the client, so finish the close handshake locally.
-    try {
-      client.accept();
-    } catch {}
-    closeSocket(client, 1011, "Socket delivery failed");
+    closeUndeliveredSocket(client);
     if (welcome.attachment.channel === "game") throw error;
     return new Response(
       welcome.attachment.channel === "matches"

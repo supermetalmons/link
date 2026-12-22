@@ -105,7 +105,7 @@ export {
   MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT,
 } from "./socketCapacity.ts";
 
-// Settle the read admission before reporting snapshot contention to the caller.
+// Settle the admission before reporting snapshot contention to the caller.
 function captureRetryExhaustion(error: unknown): SnapshotRetryExhausted {
   if (error instanceof SnapshotRetryExhausted) return error;
   throw error;
@@ -662,20 +662,25 @@ export class InviteReactions extends DurableObject<Env> {
     inviteId: string,
     parent?: ApplicationAdmission,
   ): Promise<void> {
-    return this.withApplicationOperation(
+    const result = await this.withApplicationOperation(
       "rpc",
       async () => {
         this.inviteChannels.pinInvite(inviteId);
         this.inviteChannels.invalidate();
         await this.matchSync.notify(inviteId);
-        await this.inviteChannels.refreshCommittedMetadata(
-          inviteId,
-          this.matchSync.hasSubscribers(),
-        );
-        await this.matchSync.refreshSubscribed(inviteId);
+        try {
+          await this.inviteChannels.refreshCommittedMetadata(
+            inviteId,
+            this.matchSync.hasSubscribers(),
+          );
+          await this.matchSync.refreshSubscribed(inviteId);
+        } catch (error) {
+          return captureRetryExhaustion(error);
+        }
       },
       readApplicationRpcAdmission(parent),
     );
+    return unwrapSnapshot(result);
   }
 
   async notifyWagersChanged(

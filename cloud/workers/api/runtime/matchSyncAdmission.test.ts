@@ -31,6 +31,7 @@ import type { SocketSessions } from "../src/socketSession.ts";
 import { socketTestSessionHeaders } from "../test/socketTestSession.ts";
 import { expectFailedHostWelcomes } from "./gameSocketFixture.ts";
 import { reactionSocketTestHeaders } from "./presentationStorageFixture.ts";
+import { socketAdmissionRows } from "./socketWelcomeFixture.ts";
 const env = canonicalMatchEnvironment(nativeEnv);
 
 type Room = DurableObjectStub<InviteReactions>;
@@ -574,6 +575,44 @@ describe("live match socket admission", () => {
       ),
     );
   });
+
+  it.each(["rpc", "http"] as const)(
+    "releases the last host slot when %s admission completion fails after the welcome",
+    async (kind) => {
+      const { room, inviteId } = await fixture();
+      await room.readMatches(inviteId, inviteId);
+      for (let i = 1; i < MAX_INVITE_REACTION_SOCKETS_PER_PARTICIPANT; i++) {
+        accept(await room.fetch(request(inviteId)));
+      }
+      const existing = new Set(
+        (await socketAdmissionRows()).map((row) => row.operation_id),
+      );
+      await nativeEnv.PROFILE_GAMES_DB.prepare(
+        `CREATE TRIGGER fail_socket_completion BEFORE DELETE ON application_data_admissions
+         WHEN OLD.kind = '${kind}' BEGIN SELECT RAISE(ABORT, 'socket-completion-failed'); END`,
+      ).run();
+      try {
+        await expect(room.fetch(request(inviteId))).rejects.toThrow(
+          "socket-completion-failed",
+        );
+      } finally {
+        await nativeEnv.PROFILE_GAMES_DB.prepare(
+          "DROP TRIGGER fail_socket_completion",
+        ).run();
+      }
+      const pending = (await socketAdmissionRows()).filter(
+        (row) => !existing.has(row.operation_id),
+      );
+      expect(pending).toContainEqual(
+        expect.objectContaining({ kind, status: "running" }),
+      );
+      accept(await room.fetch(request(inviteId)));
+      await Promise.all(baselines.values());
+      expect(
+        sockets.every((socket) => socket.readyState === WebSocket.OPEN),
+      ).toBe(true);
+    },
+  );
 
   it.each(["send failure", "early close", "close during send"])(
     "rejects the upgrade and releases the match admission on welcome %s",
