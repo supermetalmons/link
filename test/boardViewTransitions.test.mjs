@@ -5,7 +5,11 @@ import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { Game } from "mons-rules";
 import { PrimaryActionType } from "../src/ui/controls/primaryAction.ts";
-import { MATCH_TIMER_TERMINAL } from "@mons/shared/timers";
+import {
+  MATCH_TIMER_DURATION_SECONDS,
+  MATCH_TIMER_TERMINAL,
+  formatMatchTimer,
+} from "@mons/shared/timers";
 import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 
@@ -34,7 +38,7 @@ const { createHistorySelection } =
  * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} MatchPair
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
  * @typedef {import("../src/ui/controls/bottomControlsState.ts").GameControlsState} ControlsState
- * @typedef {{ boardViewMode: ViewMode, isOnlineGame: boolean, isWatchOnly: boolean, isWaitingForRematchResponse: boolean, flashbackMode: boolean }} ViewOptions
+ * @typedef {Pick<ControlsSnapshot["context"], "boardViewMode" | "isOnlineGame" | "isWatchOnly" | "isGameWithBot" | "isGameOver" | "puzzleMode"> & Pick<ReturnType<typeof createTestSession>, "flashbackMode" | "isReconnect" | "didStartLocalGame"> & { isWaitingForRematchResponse: boolean }} ViewOptions
  * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "flashbackMode" | "currentInputs" | "moveHistoryFlipOverrideEnabled"> & { flashbackStateGame: Game | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
  * @typedef {{ state(): HarnessState, setWaiting(value: boolean): void, wait(): void, restore(): void, prepareLocal(): void, history(matchId: string, pair: MatchPair, game: Game, sessionId: number): boolean, applyUi(): void, selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity }} HarnessApi
  * @typedef {{ name: string, args: unknown[], state: HarnessState, snapshot: ControlsSnapshot, notifications: number }} RecordedEvent
@@ -62,7 +66,9 @@ function harness(
   const contexts = [];
   const session = createTestSession();
   session.boardViewMode = overrides.boardViewMode ?? "historicalView";
-  session.isGameOver = true;
+  session.isGameOver = overrides.isGameOver ?? true;
+  session.isReconnect = overrides.isReconnect ?? false;
+  session.didStartLocalGame = overrides.didStartLocalGame ?? false;
   session.boardRenderSessionId = 5;
   session.flashbackMode = overrides.flashbackMode ?? true;
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
@@ -113,21 +119,34 @@ function harness(
     };
   let seedingTimer = true;
   const timerHarness = createMatchTimerHarness(
-    { activeMatchId: "live" },
+    { activeMatchId: "live", isOnlineGame },
     () => ({
       boardViewMode: seedingTimer ? "historicalView" : session.boardViewMode,
       isReconnect: session.isReconnect,
       isWatchOnly,
       isGameOver: session.isGameOver,
     }),
-    ([name, ...args]) =>
-      record(name === "terminal" ? "restoreTimer" : name)(...args),
+    (event) => {
+      if (event[0] === "progress") {
+        const [, progress, duration] = event;
+        controlsStore.dispatchGameControls({
+          type: "showTimerProgress",
+          config: { ...timerConfig, progress, duration },
+        });
+      } else if (event[0] === "hideButtons") {
+        controlsStore.dispatchGameControls({ type: "hideTimers" });
+      }
+      const [name, ...args] = event;
+      record(name === "terminal" ? "restoreTimer" : name)(...args);
+    },
   );
-  timerHarness.controller.update(
-    true,
-    { color: "white", timer: MATCH_TIMER_TERMINAL },
-    "live",
-  );
+  if (session.isGameOver) {
+    timerHarness.controller.update(
+      true,
+      { color: "white", timer: MATCH_TIMER_TERMINAL },
+      "live",
+    );
+  }
   seedingTimer = false;
   const historyGame = new Game();
   for (const move of ["l10,5;l9,4", "l9,4;l8,5"]) {
@@ -175,19 +194,32 @@ function harness(
     isOnlineGame,
     isWatchOnly,
     isWaitingForRematchResponse: overrides.isWaitingForRematchResponse ?? false,
-    puzzleMode: false,
-    isGameWithBot: false,
+    puzzleMode: overrides.puzzleMode ?? false,
+    isGameWithBot: overrides.isGameWithBot ?? false,
     boardViewDebugLogsEnabled: false,
     flashbackStateGame: labelledGame("old"),
     game: new Game(),
     watchOnlyListeners: new Set(),
     showPrimaryAction: record("showPrimaryAction"),
-    showResignButton: record("showResignButton"),
-    showMoveHistoryButton: record("showMoveHistoryButton"),
-    showTimerButtonProgressing: record("showTimerButtonProgressing"),
-    setAutomoveActionEnabled: record("setAutomoveActionEnabled"),
+    showResignButton() {
+      controlsStore.dispatchGameControls({ type: "showResign" });
+      record("showResignButton")();
+    },
+    /** @param {boolean} visible */
+    showMoveHistoryButton(visible) {
+      controlsStore.updatePresentation({ moveHistoryVisible: visible });
+      record("showMoveHistoryButton")(visible);
+    },
+    /** @param {boolean} enabled */
+    setAutomoveActionEnabled(enabled) {
+      controlsStore.dispatchGameControls({
+        type: "setAutomoveEnabled",
+        enabled,
+      });
+      record("setAutomoveActionEnabled")(enabled);
+    },
     setMoveHistorySelection: record("setMoveHistorySelection"),
-    isPlayerSideTurn: () => false,
+    isPlayerSideTurn: () => timerHarness.context.isPlayerSideTurn,
     getActiveRematchSeriesDescriptor: () => null,
     restoreLiveBoardView: () => required(api).restore(),
     Board: board,
@@ -305,6 +337,8 @@ function harness(
   return {
     ...api,
     historyGame,
+    timerHarness,
+    syncLiveControls: live.syncLiveControls,
     endSeries: controls.didReceiveRematchesSeriesEndIndicator,
     controlsStore,
     observedSnapshots,
@@ -393,6 +427,166 @@ test("active restoration refreshes appearance before rendering and restores time
     required(h.events.find(({ name }) => name === "restoreTimer")).args,
     [true, "white"],
   );
+});
+
+test("syncLiveControls restores the reconnect cooldown and publishes once per turn sync", () => {
+  const h = harness({
+    boardViewMode: "activeLive",
+    isGameOver: false,
+    isReconnect: true,
+    flashbackMode: false,
+  });
+  const { controller, context, advance } = h.timerHarness;
+  controller.seed("live", [
+    { color: "white", timer: { state: "idle" } },
+    { color: "black", timer: { state: "idle" } },
+  ]);
+  context.activeMatchId = "old";
+  controller.startCooldown("old");
+  advance(3000);
+  h.syncLiveControls({ type: "connect", matchId: "live" });
+  assert.equal(h.controls().timer.config.progress, 0);
+  assert.equal(h.controls().resignVisible, true);
+  context.activeMatchId = "live";
+  advance(1500);
+  h.syncLiveControls({ type: "connect", matchId: "live" });
+  assert.equal(h.controls().timer.config.progress, 1.5);
+  assert.equal(h.observedSnapshots.length, 2);
+
+  context.isPlayerSideTurn = true;
+  context.turnNumber++;
+  h.syncLiveControls({ type: "turn" });
+  assert.equal(h.observedSnapshots.length, 3);
+  assert.equal(h.controls().timer.mode, "hidden");
+  assert.equal(h.controls().undo.visible, true);
+  assert.equal(h.controls().automove.visible, true);
+
+  context.isPlayerSideTurn = false;
+  context.turnNumber++;
+  h.syncLiveControls({ type: "turn" });
+  assert.equal(h.observedSnapshots.length, 4);
+  assert.equal(h.controls().timer.mode, "progressing");
+  assert.equal(h.controls().timer.config.progress, 0);
+  assert.equal(h.controls().undo.visible, false);
+  assert.equal(h.controls().automove.visible, false);
+});
+
+test("spectator turns and inactive boards preserve existing controls", () => {
+  for (const overrides of [
+    { isWatchOnly: true, isGameOver: false },
+    { isOnlineGame: false, didStartLocalGame: false, isGameOver: false },
+    { isGameOver: true },
+  ]) {
+    const h = harness({ ...overrides, boardViewMode: "activeLive" });
+    const before = h.controlsStore.getSnapshot();
+    h.syncLiveControls({ type: "restore", timerRestored: false });
+    if (overrides.isWatchOnly) {
+      h.syncLiveControls({ type: "connect", matchId: "live" });
+      h.syncLiveControls({ type: "turn" });
+    }
+    assert.equal(h.controlsStore.getSnapshot(), before);
+    assert.deepEqual(h.observedSnapshots, []);
+    assert.deepEqual(h.timerHarness.events, []);
+  }
+});
+
+test("restoring an opponent's turn resumes the cooldown unless reconnect is missing a timer", () => {
+  for (const isReconnect of [false, true]) {
+    const h = harness({ isGameOver: false, isReconnect });
+    const { controller, advance, events } = h.timerHarness;
+    controller.setStash("live", "white", { state: "idle" });
+    controller.startCooldown("live");
+    advance(3_500);
+    h.restore();
+    const snapshot = h.controlsStore.getSnapshot();
+    assert.deepEqual(h.observedSnapshots, [snapshot]);
+    assert.equal(snapshot.presentation.moveHistoryVisible, true);
+    assert.equal(h.controls().resignVisible, true);
+    assert.equal(
+      h.controls().timer.mode,
+      isReconnect ? "hidden" : "progressing",
+    );
+    assert.deepEqual(
+      events,
+      isReconnect
+        ? []
+        : [["progress", 3.5, MATCH_TIMER_DURATION_SECONDS, true]],
+    );
+  }
+});
+
+test("history restores a running countdown and follows a turn change without giving spectators controls", () => {
+  for (const isWatchOnly of [false, true]) {
+    const h = harness({ isGameOver: false, isWatchOnly });
+    const { controller, context, timers, events } = h.timerHarness;
+    controller.seed("live", [
+      { color: "white", timer: formatMatchTimer(context.turnNumber, 11_000) },
+      { color: "black", timer: { state: "idle" } },
+    ]);
+    h.restore();
+    const duration = MATCH_TIMER_DURATION_SECONDS;
+    assert.deepEqual(events[0], ["countdown", "white", 10]);
+    assert.deepEqual(
+      events.slice(1),
+      isWatchOnly ? [] : [["progress", duration - 10, duration, false]],
+    );
+    assert.equal(
+      h.controls().timer.mode,
+      isWatchOnly ? "hidden" : "progressing",
+    );
+    assert.equal(timers.size, isWatchOnly ? 0 : 1);
+    assert.equal(h.controls().resignVisible, !isWatchOnly);
+
+    const renderId = h.state().boardRenderSessionId;
+    assert.equal(
+      h.history("old", matchPair("old"), h.historyGame, renderId),
+      true,
+    );
+    assert.equal(h.controls().timer.mode, "hidden");
+    assert.equal(timers.size, 0);
+    context.turnNumber++;
+    context.activeColor = "white";
+    context.isPlayerSideTurn = true;
+    h.restore();
+    assert.equal(h.controls().timer.mode, "hidden");
+    assert.equal(h.controls().undo.visible, !isWatchOnly);
+    assert.equal(h.controls().automove.visible, !isWatchOnly);
+    assert.equal(
+      h.controlsStore.getSnapshot().presentation.voiceReactionVisible,
+      !isWatchOnly,
+    );
+  }
+});
+
+test("local restoration hides Resign in puzzles and disables Automove during the bot's turn", () => {
+  for (const { bot, playerTurn, puzzle, enabled } of [
+    { bot: true, playerTurn: false, puzzle: false, enabled: false },
+    { bot: true, playerTurn: true, puzzle: false, enabled: true },
+    { bot: false, playerTurn: false, puzzle: false, enabled: true },
+    { bot: false, playerTurn: false, puzzle: true, enabled: true },
+  ]) {
+    const h = harness({
+      isOnlineGame: false,
+      isGameOver: false,
+      didStartLocalGame: true,
+      isGameWithBot: bot,
+      puzzleMode: puzzle,
+    });
+    h.timerHarness.context.isPlayerSideTurn = playerTurn;
+    h.controlsStore.updatePresentation({ voiceReactionVisible: !bot });
+    h.controlsStore.dispatchGameControls({
+      type: "setAutomoveEnabled",
+      enabled: !enabled,
+    });
+    h.restore();
+    const { presentation } = h.controlsStore.getSnapshot();
+    assert.equal(presentation.moveHistoryVisible, true);
+    assert.equal(presentation.voiceReactionVisible, bot);
+    assert.equal(h.controls().undo.visible, true);
+    assert.equal(h.controls().resignVisible, !puzzle);
+    assert.deepEqual(h.controls().automove, { visible: true, enabled });
+    assert.equal(h.controls().timer.mode, "hidden");
+  }
 });
 
 test("pending restoration stays waiting without restoring a live board or consuming its timer", () => {

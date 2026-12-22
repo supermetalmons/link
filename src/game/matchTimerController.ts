@@ -169,6 +169,23 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     );
   };
 
+  const syncTurnCooldown = (
+    action: "clear" | "start" | "restore",
+    preferredMatchId?: string,
+  ) => {
+    if (action === "clear") {
+      clearCooldown();
+      if (deps.getContext().boardViewMode === "activeLive") deps.hideButtons();
+      return;
+    }
+    if (action === "restore" && waitsForStashes()) return;
+    const id = getMatchId(preferredMatchId);
+    if (id && action === "restore") return restoreCooldown(id);
+    if (id) startCooldown(id);
+    if (deps.getContext().boardViewMode === "activeLive")
+      deps.showProgress(0, MATCH_TIMER_DURATION_SECONDS, true);
+  };
+
   const getStateFromStashes = (expectedMatchId: string | null) => {
     const context = deps.getContext();
     if (
@@ -335,6 +352,7 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     getMatchId,
     setStash,
     seed,
+    syncTurnCooldown,
     startCooldown,
     restoreCooldown,
     waitsForStashes,

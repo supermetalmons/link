@@ -169,20 +169,14 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         }
         remoteMoveSync.remember(match, matchId);
         session.didConnect = true;
-        deps.markMainGameContentReady(
+        const canPlay = () =>
           !deps.isWatchOnly &&
-            !session.isGameOver &&
-            deps.game.winner === undefined,
-        );
+          !session.isGameOver &&
+          deps.game.winner === undefined;
+        deps.markMainGameContentReady(canPlay());
         if (session.isReconnect) {
           deps.updateUndoButtonBasedOnGameState();
-          if (
-            !deps.isWatchOnly &&
-            !session.isGameOver &&
-            deps.game.winner === undefined
-          ) {
-            deps.setAutomoveActionEnabled(true);
-          }
+          if (canPlay()) deps.setAutomoveActionEnabled(true);
         }
         deps.syncOnlineRematchControls();
         if (

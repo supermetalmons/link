@@ -1,10 +1,10 @@
 import type * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
-import { MATCH_TIMER_DURATION_SECONDS } from "@mons/shared/timers";
 import {
   deriveBoardViewControls,
-  type BoardViewControls,
+  deriveLiveBoardControls,
+  type LiveBoardUpdate,
 } from "./boardViewPolicy";
 
 type BoardViewControlsDependencies = Pick<
@@ -48,81 +48,51 @@ type BoardViewControlsDependencies = Pick<
 export function createBoardViewControls(deps: BoardViewControlsDependencies) {
   const { Board, boardViewDebugLogsEnabled, connection, matchTimers, session } =
     deps;
-  function applyBoardViewGameControlPolicy(controls: BoardViewControls) {
-    if (controls.hideGameControls) {
-      deps.disableAndHideUndoResignAndTimerControls();
-    }
-    if (controls.automoveVisible !== null) {
-      deps.setAutomoveActionVisible(controls.automoveVisible);
-    }
-    if (controls.undoVisible !== null) {
-      deps.setUndoVisible(controls.undoVisible);
-    }
-    if (controls.undoEnabled !== null) {
-      deps.setUndoEnabled(controls.undoEnabled);
-    }
-    if (controls.hideTimers) {
-      deps.hideTimerButtons();
-    }
-  }
-
   function applyBoardUiForCurrentView() {
+    const mode = session.boardViewMode;
+    const live = mode === "activeLive";
+    const participant = deps.isOnlineGame && !deps.isWatchOnly;
     const controls = deriveBoardViewControls({
-      mode: session.boardViewMode,
+      mode,
       isOnlineGame: deps.isOnlineGame,
       isWatchOnly: deps.isWatchOnly,
       isGameWithBot: deps.isGameWithBot,
-      canEndMatch: deps.isOnlineGame && deps.canEndOnlineMatch(),
+      canEndMatch: !live && participant && deps.canEndOnlineMatch(),
       isSeriesEnded:
-        session.boardViewMode !== "activeLive" &&
-        !deps.isWatchOnly &&
-        deps.isOnlineGame &&
-        !!connection.rematchSeriesEndIsIndicated(),
+        !live && participant && !!connection.rematchSeriesEndIsIndicated(),
     });
-    if (session.boardViewMode === "historicalView") {
-      matchTimers.cancelVictoryClaim();
-      Board.stopMonsBoardAsDisplayAnimations();
-      Board.showBoardPlayersInfo();
-      deps.showWaitingStateText("");
-      if (controls.endMatchVisible !== null) {
-        deps.setEndMatchVisible(controls.endMatchVisible);
-      }
-      if (controls.endMatchConfirmed !== null) {
-        deps.setEndMatchConfirmed(controls.endMatchConfirmed);
-      }
-      if (controls.voiceReactionVisible !== null) {
-        deps.showVoiceReactionButton(controls.voiceReactionVisible);
-      }
-      applyBoardViewGameControlPolicy(controls);
-      Board.hideTimerCountdownDigits();
-      Board.hideAllMoveStatuses();
-      deps.syncInviteBotIntoLocalGameButton();
-      return;
-    }
-    if (session.boardViewMode === "waitingLive") {
-      matchTimers.cancelVictoryClaim();
+
+    if (!live) matchTimers.cancelVictoryClaim();
+    if (mode === "waitingLive") {
       Board.runMonsBoardAsDisplayWaitingAnimation();
       Board.hideBoardPlayersInfo();
-      if (controls.endMatchVisible !== null) {
+      if (controls.endMatchVisible !== null)
         deps.setEndMatchVisible(controls.endMatchVisible);
-      }
-      deps.showWaitingStateText("");
-      if (controls.voiceReactionVisible !== null) {
-        deps.showVoiceReactionButton(controls.voiceReactionVisible);
-      }
-      applyBoardViewGameControlPolicy(controls);
+    } else {
+      Board.stopMonsBoardAsDisplayAnimations();
+      Board.showBoardPlayersInfo();
+    }
+    deps.showWaitingStateText("");
+    if (mode === "historicalView" && controls.endMatchVisible !== null)
+      deps.setEndMatchVisible(controls.endMatchVisible);
+    if (controls.endMatchConfirmed !== null)
+      deps.setEndMatchConfirmed(controls.endMatchConfirmed);
+    if (controls.voiceReactionVisible !== null)
+      deps.showVoiceReactionButton(controls.voiceReactionVisible);
+    if (controls.hideGameControls)
+      deps.disableAndHideUndoResignAndTimerControls();
+    if (controls.automoveVisible !== null)
+      deps.setAutomoveActionVisible(controls.automoveVisible);
+    if (controls.undoVisible !== null)
+      deps.setUndoVisible(controls.undoVisible);
+    if (controls.undoEnabled !== null)
+      deps.setUndoEnabled(controls.undoEnabled);
+    if (controls.hideTimers) {
+      deps.hideTimerButtons();
       Board.hideTimerCountdownDigits();
       Board.hideAllMoveStatuses();
-      deps.syncInviteBotIntoLocalGameButton();
-      return;
     }
-    Board.stopMonsBoardAsDisplayAnimations();
-    Board.showBoardPlayersInfo();
-    deps.showWaitingStateText("");
-    if (controls.voiceReactionVisible !== null) {
-      deps.showVoiceReactionButton(controls.voiceReactionVisible);
-    }
-    ensureBoardViewInvariants("applyBoardUiForCurrentView");
+    if (live) ensureBoardViewInvariants("applyBoardUiForCurrentView");
     deps.syncInviteBotIntoLocalGameButton();
   }
 
@@ -144,13 +114,11 @@ export function createBoardViewControls(deps: BoardViewControlsDependencies) {
 
 type LiveBoardViewDependencies = Pick<
   typeof import("../ui/controls/bottomControlsPort"),
-  | "hideTimerButtons"
   | "setAutomoveActionEnabled"
   | "setAutomoveActionVisible"
   | "setUndoVisible"
   | "showMoveHistoryButton"
   | "showResignButton"
-  | "showTimerButtonProgressing"
   | "showVoiceReactionButton"
 > & {
   Board: Pick<typeof import("./board"), "setBoardFlipped">;
@@ -160,11 +128,7 @@ type LiveBoardViewDependencies = Pick<
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
     >,
-    | "clearCooldown"
-    | "getMatchId"
-    | "restore"
-    | "restoreCooldown"
-    | "waitsForStashes"
+    "restore" | "syncTurnCooldown"
   >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
@@ -226,6 +190,39 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
     });
   }
 
+  function syncLiveControls(update: LiveBoardUpdate) {
+    const controls = deriveLiveBoardControls(
+      {
+        isOnlineGame: deps.isOnlineGame,
+        isWatchOnly: deps.isWatchOnly,
+        isGameWithBot: deps.isGameWithBot,
+        puzzleMode: deps.puzzleMode,
+        didStartLocalGame: session.didStartLocalGame,
+        isGameOver: session.isGameOver || deps.game.winner !== undefined,
+        isPlayerSideTurn: deps.isPlayerSideTurn(),
+      },
+      update,
+    );
+    if (!controls) return;
+    deps.batchGameControlsUpdates(() => {
+      if (controls.showResign) deps.showResignButton();
+      if (controls.showHistory) deps.showMoveHistoryButton(true);
+      if (controls.cooldown)
+        matchTimers.syncTurnCooldown(
+          controls.cooldown,
+          update.type === "connect" ? update.matchId : undefined,
+        );
+      if (controls.showMoves) {
+        deps.setUndoVisible(true);
+        deps.setAutomoveActionVisible(true);
+      }
+      if (controls.voiceReactionVisible !== null)
+        deps.showVoiceReactionButton(controls.voiceReactionVisible);
+      if (controls.automoveEnabled !== null)
+        deps.setAutomoveActionEnabled(controls.automoveEnabled);
+    });
+  }
+
   function restoreLiveBoardView() {
     return deps.batchGameControlsUpdates(() => {
       prepareLiveBoardView(
@@ -235,54 +232,11 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
       if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");
       if (session.boardViewMode === "activeLive") {
         deps.setNewBoard(false);
-        const didRestoreTimerState = matchTimers.restore();
+        const timerRestored = matchTimers.restore();
         deps.applyWagerState();
         deps.markKnownWagerInitialStateReceived();
         deps.updateUndoButtonBasedOnGameState();
-        if (
-          !deps.isWatchOnly &&
-          !session.isGameOver &&
-          deps.game.winner === undefined
-        ) {
-          if (deps.isOnlineGame) {
-            deps.showResignButton();
-            deps.showMoveHistoryButton(true);
-            if (deps.isPlayerSideTurn()) {
-              matchTimers.clearCooldown();
-              deps.hideTimerButtons();
-              deps.setUndoVisible(true);
-              deps.setAutomoveActionVisible(true);
-            } else if (
-              !didRestoreTimerState &&
-              !matchTimers.waitsForStashes()
-            ) {
-              const timerMatchId = matchTimers.getMatchId();
-              if (timerMatchId) {
-                matchTimers.restoreCooldown(timerMatchId);
-              } else {
-                deps.showTimerButtonProgressing(
-                  0,
-                  MATCH_TIMER_DURATION_SECONDS,
-                  true,
-                );
-              }
-            }
-          } else if (session.didStartLocalGame) {
-            if (!deps.puzzleMode) {
-              deps.showResignButton();
-            }
-            deps.showMoveHistoryButton(true);
-            deps.setUndoVisible(true);
-            deps.setAutomoveActionVisible(true);
-            if (deps.isGameWithBot) {
-              deps.showVoiceReactionButton(true);
-              deps.setAutomoveActionEnabled(deps.isPlayerSideTurn());
-            } else {
-              deps.showVoiceReactionButton(false);
-              deps.setAutomoveActionEnabled(true);
-            }
-          }
-        }
+        syncLiveControls({ type: "restore", timerRestored });
       }
       if (boardViewDebugLogsEnabled) {
         console.log(`[board-view] restored ${session.boardViewMode}`);
@@ -299,5 +253,6 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
     prepareForNewLocalLiveMatch,
     prepareLiveBoardView,
     restoreLiveBoardView,
+    syncLiveControls,
   };
 }

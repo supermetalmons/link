@@ -35,7 +35,6 @@ import {
   markMainGameWaiting,
   onMainGameLoaded,
 } from "./mainGameLoadState";
-import { MATCH_TIMER_DURATION_SECONDS } from "@mons/shared/timers";
 import { createMatchTimerController } from "./matchTimerController";
 import { createGameSessionLifecycle } from "./gameSessionLifecycle";
 import { GameSessionState } from "./gameSessionState";
@@ -618,10 +617,6 @@ export function didSyncTutorialProgress() {
 
 bindTutorialProgressSyncHandler(didSyncTutorialProgress);
 
-function shouldShowOnlineReactionButton(): boolean {
-  return session.boardViewMode === "activeLive" && !isWatchOnly && isOnlineGame;
-}
-
 function playIncomingInviteReaction(
   reaction: InviteReaction,
   metadataIsOpponentSide: boolean,
@@ -1195,13 +1190,11 @@ const liveView = createLiveBoardView(
   withGameState({
     ...viewing,
     isPlayerSideTurn,
-    hideTimerButtons,
     setAutomoveActionEnabled,
     setAutomoveActionVisible,
     setUndoVisible,
     showMoveHistoryButton,
     showResignButton,
-    showTimerButtonProgressing,
     showVoiceReactionButton,
   }),
 );
@@ -1492,21 +1485,7 @@ export function didFindYourOwnInviteThatNobodyJoined(isAutomatch: boolean) {
 
 export function didClickInviteBotIntoLocalGameButton() {
   return batchGameControlsUpdates(() => {
-    if (
-      isOnlineGame ||
-      isWatchOnly ||
-      isGameWithBot ||
-      puzzleMode ||
-      session.isGameOver ||
-      !session.didStartLocalGame ||
-      session.isInviteBotIntoLocalGameUnavailable ||
-      !isCreateInviteRoute() ||
-      !session.didMakeFirstLocalPlayerMoveOnLocalBoard ||
-      !isFirstLocalRematchSeriesMatchActive() ||
-      game.turnNumber > 2
-    ) {
-      return;
-    }
+    if (!shouldShowInviteBotIntoLocalGameButton()) return;
     const shouldSendInviteYoReaction =
       game.activeColor === MonsRules.Color.White && game.turnNumber === 1;
     session.botScoreReactionPlayedTurns.clear();
@@ -1920,22 +1899,16 @@ export function didClickStartTimerButton() {
 }
 
 export function didClickUndoButton() {
-  if (!canHandleLiveBoardInput()) {
-    return;
-  }
-  if (canHandleUndo()) {
-    const target = getMoveTargetOrReconnect();
-    if (!target) {
-      return;
-    }
-    const result = localMoves.play(
-      [{ kind: "takeback" }],
-      "manual",
-      target.matchId,
-    );
-    if (result.kind === "invalid")
-      showInputPreview(result, AssistedInputKind.None);
-  }
+  if (!canHandleUndo()) return;
+  const target = getMoveTargetOrReconnect();
+  if (!target) return;
+  const result = localMoves.play(
+    [{ kind: "takeback" }],
+    "manual",
+    target.matchId,
+  );
+  if (result.kind === "invalid")
+    showInputPreview(result, AssistedInputKind.None);
 }
 
 export function canChangeEmoji(opponents: boolean): boolean {
@@ -2087,25 +2060,6 @@ function showScoreReaction(move: CommittedMove) {
   }
 }
 
-function startNextTurn() {
-  if (isOnlineGame && !isWatchOnly) {
-    if (isPlayerSideTurn()) {
-      matchTimers.clearCooldown();
-      if (session.boardViewMode === "activeLive") hideTimerButtons();
-      setUndoVisible(true);
-      setAutomoveActionVisible(true);
-      showMoveHistoryButton(true);
-    } else {
-      const matchId = matchTimers.getMatchId();
-      if (matchId) matchTimers.startCooldown(matchId);
-      if (session.boardViewMode === "activeLive") {
-        showTimerButtonProgressing(0, MATCH_TIMER_DURATION_SECONDS, true);
-      }
-    }
-  }
-  Board.hideTimerCountdownDigits();
-}
-
 function finishGame(isVictory: boolean) {
   if (!isWatchOnly) updateRatings(isVictory);
   matchTimers.clearCooldown();
@@ -2122,7 +2076,6 @@ function finishGame(isVictory: boolean) {
     if (session.selectedProblem)
       markProblemCompleted(session.selectedProblem.id);
   }
-  if (session.didStartLocalGame) setAutomoveActionVisible(false);
 }
 
 function scheduleBotAfterMove() {
@@ -2197,7 +2150,10 @@ function handleCommittedMove(move: CommittedMove) {
     return;
   }
 
-  if (effects.nextTurn) startNextTurn();
+  if (effects.nextTurn) {
+    liveView.syncLiveControls({ type: "turn" });
+    Board.hideTimerCountdownDigits();
+  }
   if (effects.victory !== undefined) finishGame(effects.victory);
   if (
     move.source !== "remote" &&
@@ -2864,7 +2820,6 @@ function didConnectTo(
   if (shouldRenderLiveBoard) {
     applyBoardUiForCurrentView();
     Board.resetForNewGame();
-    showVoiceReactionButton(shouldShowOnlineReactionButton());
   } else {
     connection.setWagerViewMatchId(rematchViewing.getSelection()!.matchId);
   }
@@ -2919,22 +2874,8 @@ function didConnectTo(
   }
   if (!trustedPair && match.status === "surrendered") {
     handleResignStatus(true, match.color, shouldRenderLiveBoard);
-  } else if (
-    shouldRenderLiveBoard &&
-    !isWatchOnly &&
-    !session.isGameOver &&
-    game.winner === undefined
-  ) {
-    showResignButton();
-    showMoveHistoryButton(true);
-    if (isPlayerSideTurn()) {
-      matchTimers.clearCooldown();
-      hideTimerButtons();
-      setUndoVisible(true);
-      setAutomoveActionVisible(true);
-    } else if (!matchTimers.waitsForStashes()) {
-      matchTimers.restoreCooldown(matchId);
-    }
+  } else if (shouldRenderLiveBoard) {
+    liveView.syncLiveControls({ type: "connect", matchId });
   }
 
   matchTimers.update(true, match, matchId);

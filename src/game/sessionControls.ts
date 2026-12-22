@@ -41,41 +41,35 @@ type SessionControlsCommands = Pick<
 export function createSessionControlsPresenter(
   commands: SessionControlsCommands,
 ) {
+  const setLobbyActionsVisible = (visible: boolean) => {
+    commands.setInviteLinkActionVisible(visible);
+    commands.setAutomatchVisible(visible);
+    commands.setBotGameOptionVisible(visible);
+  };
+
+  const enterGame = () => {
+    commands.setHomeVisible(true);
+    commands.setIslandButtonDimmed(true);
+    commands.setBrushAndNavigationButtonDimmed(true);
+  };
+
   const applyRouteControlsPreset = (preset: RouteControlsPreset): void => {
     if (preset === "lobby") {
-      commands.setInviteLinkActionVisible(true);
-      commands.setAutomatchVisible(true);
-      commands.setBotGameOptionVisible(true);
+      setLobbyActionsVisible(true);
       commands.setNavigationListButtonVisible(true);
       return;
     }
 
-    commands.setHomeVisible(true);
-    commands.setIslandButtonDimmed(true);
-    commands.setBrushAndNavigationButtonDimmed(true);
-
-    switch (preset) {
-      case "automatchTransition":
-        commands.setNavigationListButtonVisible(false);
-        commands.setAutomatchWaitingState(true);
-        return;
-      case "watch":
-        commands.setInviteLinkActionVisible(false);
-        commands.setAutomatchVisible(false);
-        commands.setBotGameOptionVisible(false);
-        commands.setNavigationListButtonVisible(false);
-        return;
-      case "snapshot":
-        commands.setUndoVisible(true);
-        commands.setInviteLinkActionVisible(false);
-        commands.setAutomatchVisible(false);
-        commands.setBotGameOptionVisible(false);
-        commands.setNavigationListButtonVisible(false);
-        commands.setAutomoveActionVisible(true);
-        commands.showMoveHistoryButton(true);
-        return;
-      case "invite":
-        commands.setNavigationListButtonVisible(false);
+    enterGame();
+    if (preset === "snapshot") commands.setUndoVisible(true);
+    if (preset === "watch" || preset === "snapshot")
+      setLobbyActionsVisible(false);
+    commands.setNavigationListButtonVisible(false);
+    if (preset === "automatchTransition")
+      commands.setAutomatchWaitingState(true);
+    if (preset === "snapshot") {
+      commands.setAutomoveActionVisible(true);
+      commands.showMoveHistoryButton(true);
     }
   };
 
@@ -111,48 +105,26 @@ export function createSessionControlsPresenter(
   const applyGameplayControlsPreset = (
     preset: GameplayControlsPreset,
   ): void => {
-    switch (preset) {
-      case "localMatch":
-        commands.setHomeVisible(true);
-        commands.setIslandButtonDimmed(true);
-        commands.setUndoVisible(true);
-        commands.setBrushAndNavigationButtonDimmed(true);
-        commands.setInviteLinkActionVisible(false);
-        commands.setAutomatchVisible(false);
-        commands.setBotGameOptionVisible(false);
-        commands.setNavigationListButtonVisible(false);
-        commands.setAutomoveActionVisible(true);
-        commands.setAutomoveActionEnabled(true);
-        commands.showMoveHistoryButton(true);
-        commands.showResignButton();
-        return;
-      case "automatchRequest":
-        commands.setHomeVisible(true);
-        commands.setIslandButtonDimmed(true);
-        commands.setBrushAndNavigationButtonDimmed(true);
-        commands.setAutomoveActionVisible(false);
-        commands.showMoveHistoryButton(false);
-        commands.setInviteLinkActionVisible(false);
-        commands.setBotGameOptionVisible(false);
-        return;
-      case "firstMove":
-      case "puzzle":
-        commands.setHomeVisible(true);
-        commands.setIslandButtonDimmed(true);
-        commands.setBrushAndNavigationButtonDimmed(true);
-        commands.setUndoVisible(true);
-        commands.setInviteLinkActionVisible(false);
-        commands.setAutomatchVisible(false);
-        commands.setBotGameOptionVisible(false);
-        if (preset === "puzzle") {
-          commands.showVoiceReactionButton(true);
-          return;
-        }
-        commands.setNavigationListButtonVisible(false);
-        commands.setAutomoveActionVisible(true);
-        commands.showMoveHistoryButton(true);
-        commands.showResignButton();
+    enterGame();
+    if (preset === "automatchRequest") {
+      commands.setAutomoveActionVisible(false);
+      commands.showMoveHistoryButton(false);
+      commands.setInviteLinkActionVisible(false);
+      commands.setBotGameOptionVisible(false);
+      return;
     }
+
+    commands.setUndoVisible(true);
+    setLobbyActionsVisible(false);
+    if (preset === "puzzle") {
+      commands.showVoiceReactionButton(true);
+      return;
+    }
+    commands.setNavigationListButtonVisible(false);
+    commands.setAutomoveActionVisible(true);
+    if (preset === "localMatch") commands.setAutomoveActionEnabled(true);
+    commands.showMoveHistoryButton(true);
+    commands.showResignButton();
   };
 
   return {
