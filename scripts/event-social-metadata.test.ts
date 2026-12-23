@@ -10,11 +10,11 @@ import {
   type ViteDevServer,
   type PreviewServer,
 } from "vite";
-import { boardShellHtml } from "./board-shell-html.ts";
+import { boardShellHtml } from "./vite/board-shell-html.ts";
 import {
   eventSocialMetadata,
   withEventSocialImages,
-} from "./event-social-metadata.ts";
+} from "./vite/event-social-metadata.ts";
 
 const rootHtml = await readFile(
   new URL("../index.html", import.meta.url),
@@ -54,7 +54,7 @@ test("event metadata replaces only images and supplies accessible JPEG metadata"
   );
 });
 
-test("the frontend development configuration preserves event metadata", async (t) => {
+test("frontend development loads shared TypeScript and preserves event metadata", async (t) => {
   const server = await createServer({
     root: resolve(import.meta.dirname, ".."),
     configFile: resolve(import.meta.dirname, "../vite.config.mts"),
@@ -74,6 +74,14 @@ test("the frontend development configuration preserves event metadata", async (t
   });
   assert.equal(response.status, 200);
   assertEventImages(await response.text());
+  const storage = await server.transformRequest(
+    "/src/session/applicationDataStorage.ts",
+  );
+  assert.ok(storage);
+  assert.match(
+    storage.code,
+    /\/cloud\/runtime\/src\/shared\/data-contract\.ts/,
+  );
 });
 
 test(

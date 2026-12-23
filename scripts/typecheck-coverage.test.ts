@@ -139,12 +139,53 @@ test("only a fresh API dry-run contributes its isolated build to compiler covera
   assert.deepEqual(projects(), []);
 });
 
-test("full validation prepares bindings and checks each compiler project once", () => {
+test("full validation reaches both Knip passes and checks each compiler project once", () => {
   const commands = validationCommands();
   const compilers = commands.filter((command) => command.startsWith("tsc "));
   assert.equal(compilers.length, checkedProjects().length);
   assert.ok(compilers.includes("tsc --noEmit -p cloud/tests/tsconfig.json"));
   assert.ok(commands.includes(manifest.scripts["typecheck:coverage:core"]));
+  assert.deepEqual(
+    commands.filter((command) => command.startsWith("knip ")),
+    validationCommands(undefined, "check:unused:core"),
+  );
+});
+
+test("aggregate and standalone checks generate the runtime once before consuming it", () => {
+  const generation = manifest.scripts["generate:runtime"];
+  for (const entry of [
+    "check:all",
+    "build",
+    "build:api",
+    "check",
+    "check:api",
+    "check:runtime",
+    "check:tooling",
+    "check:unused",
+    "typecheck:api",
+    "typecheck:client-tests",
+    "typecheck:runtime-tests",
+    "typecheck:coverage",
+    "typecheck:tooling",
+    "test:api",
+    "test:client",
+    "test:nft-client",
+    "test:runtime",
+    "test:tooling",
+  ]) {
+    const commands = validationCommands(undefined, entry);
+    const generated = commands.indexOf(generation);
+    assert.notEqual(generated, -1, entry);
+    assert.equal(generated, commands.lastIndexOf(generation), entry);
+    const firstConsumer = commands.findIndex(
+      (command) =>
+        command.startsWith("tsc ") ||
+        command.startsWith("knip ") ||
+        command.includes(" --test ") ||
+        command === "npm --prefix cloud/runtime test",
+    );
+    assert.ok(generated < firstConsumer, entry);
+  }
 });
 
 test("aggregate and standalone checks prepare bindings once before dependent compilers", () => {

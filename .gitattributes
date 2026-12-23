@@ -1,3 +1,0 @@
-cloud/runtime/**/*.js linguist-generated
-cloud/runtime/**/*.d.ts linguist-generated
-cloud/runtime/src/** !linguist-generated

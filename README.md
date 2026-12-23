@@ -4,17 +4,17 @@ mons.link is a browser game backed by Cloudflare sessions, D1, SQLite Durable Ob
 
 ## Project map
 
-| Path                    | Responsibility                                                    | Runtime                  |
-| ----------------------- | ----------------------------------------------------------------- | ------------------------ |
-| `src/`                  | React UI, game orchestration, sessions, assets, and API clients   | Vite / browser           |
-| `test/`                 | Client behavior and contract tests                                | Node                     |
-| `cloud/runtime/src/`    | TypeScript source for portable logic and shared contracts         | Compiled to CommonJS     |
-| `cloud/runtime/`        | Generated portable runtime modules and declarations               | CommonJS / Worker bundle |
-| `cloud/runtime/shared/` | Generated `@mons/shared` package and direct subpath exports       | Browser and backend      |
-| `cloud/workers/api/`    | API Worker, Durable Objects, D1 schemas, Queues, and Workflows    | Cloudflare               |
-| `cloud/tests/`          | Portable runtime behavior tests                                   | Node                     |
-| `cloud/admin/`          | Explicit canonical D1 reads and signed operator commands          | Node                     |
-| `scripts/`              | Validation, candidate releases, smokes, and maintenance operators | Node                     |
+| Path                    | Responsibility                                                    | Runtime              |
+| ----------------------- | ----------------------------------------------------------------- | -------------------- |
+| `src/`                  | React UI, game orchestration, sessions, assets, and API clients   | Vite / browser       |
+| `test/`                 | Client behavior and contract tests                                | Node                 |
+| `cloud/runtime/src/`    | TypeScript source for portable logic and shared contracts         | Vite and Node builds |
+| `cloud/runtime/`        | Portable runtime manifest and local compiler output               | Node / CommonJS      |
+| `cloud/runtime/shared/` | `@mons/shared` package manifest and direct subpath exports        | Browser and backend  |
+| `cloud/workers/api/`    | API Worker, Durable Objects, D1 schemas, Queues, and Workflows    | Cloudflare           |
+| `cloud/tests/`          | Portable runtime behavior tests                                   | Node                 |
+| `cloud/admin/`          | Explicit canonical D1 reads and signed operator commands          | Node                 |
+| `scripts/`              | Validation, candidate releases, smokes, and maintenance operators | Node                 |
 
 ## Runtime architecture
 
@@ -42,7 +42,9 @@ npm start
 
 Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. The API is an npm workspace installed by the root `npm ci`; run `npm run build:api` to build it. The frontend uses Vite directly because `cf build` expects a project inside the workspace. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
 
-Edit portable runtime code in `cloud/runtime/src/`, including shared rules in `cloud/runtime/src/shared/`. Run `npm run generate:runtime` after edits and commit the generated JavaScript and declarations alongside the source. For active development, run `npm run watch:runtime` in a second terminal. The existing CommonJS modules and `@mons/shared` import paths remain the consumer interface.
+Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/runtime/src/shared/`. The frontend and API Vite servers load these sources directly. One development server per app is enough.
+
+Root `npm ci` builds the local CommonJS modules and declarations used by Node. Git ignores these outputs. The root test and validation commands refresh them automatically. After editing runtime sources or switching branches, run `npm run generate:runtime` before invoking a Node script, admin tool, or browser suite directly.
 
 ## Commands
 
@@ -55,8 +57,7 @@ Edit portable runtime code in `cloud/runtime/src/`, including shared rules in `c
 | `npm run check:tooling`                    | Validate deployment, maintenance, admin, and architecture tooling.                       |
 | `npm run test:runtime`                     | Run portable runtime tests.                                                              |
 | `npm run generate:runtime`                 | Compile checked runtime source and update generated modules and declarations.            |
-| `npm run check:runtime`                    | Lint runtime source, typecheck it, and reject stale, missing, or orphaned outputs.       |
-| `npm run watch:runtime`                    | Regenerate runtime outputs as source files change.                                       |
+| `npm run check:runtime`                    | Lint and compile runtime source, refresh local outputs, and typecheck runtime tests.     |
 | `npm run check:unused`                     | Check unused files, exports, types, and dependencies, including production reachability. |
 | `npm run check:all`                        | Run the complete repository gate.                                                        |
 | `npm run inspect:state -- --domain wagers` | Inspect wager activation, maintenance, and retained state.                               |
@@ -72,9 +73,9 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 ## Package boundaries
 
-`@mons/shared` is the only local runtime package dependency at the root. It preserves direct subpath exports and browser-safe CommonJS modules with matching generated declarations. All portable runtime implementations and types originate in `cloud/runtime/src/`; edit that source instead of generated files. Frontend builds, API upload dry-runs, and API candidate uploads check generation freshness before proceeding. Portable runtime modules and admin tools remain separately installable; TypeScript and framework declarations are development dependencies. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
+`@mons/shared` is the only local runtime package dependency at the root. Its export map defines the public subpaths for Vite and Node. Packing the shared package rebuilds the browser-safe CommonJS modules and matching declarations. TypeScript and framework declarations are development dependencies. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
 
-`check:all` prepares Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which generates the bindings and typechecks the runtime tests. API and client typechecks reuse those bindings. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`). Browser suites in `test/*.browser.mjs` run separately from the Node tests in `check:all`.
+`check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`). Browser suites in `test/*.browser.mjs` run separately from the Node tests in `check:all`.
 
 ## Unused-code checks
 
@@ -82,6 +83,6 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 `knip.json` lists browser and Web Worker entrypoints, Cloudflare's Worker exports, executable operator/admin commands, the Vite event-metadata build plugin, test runners, and browser-injected harnesses and Vite replacements. Keep this list aligned with actual consumers; do not add whole source directories as entries to suppress findings. Explicit production entries also appear in the full graph, so redundant-pattern hints are hidden; unused-code findings still fail the command.
 
-Runtime and shared-package TypeScript `rootDir`/`outDir` settings map generated imports back to authored source. Generated JavaScript and declarations are not independent project files; the shared package's public subpath exports remain supported entrypoints. Generation freshness is enforced separately by `check:runtime`.
+Runtime and shared-package TypeScript `rootDir`/`outDir` settings map Node imports back to authored source. The unused-code check generates these targets before scanning. The shared package's public subpath exports remain supported entrypoints.
 
 The only symbol-level exceptions use `@knipExternal` with their hidden consumer documented: `AppSessionManager.transition` and `bottomControlsPort.toggleReactionPicker` are called by injected browser fixtures; `shinyCardModels.UndoIntent` is used by a generated TypeScript probe. New exceptions require a concrete consumer, not an outstanding-findings baseline. `scripts/unused-code.test.ts` verifies clean entrypoints and source mapping, seeded unused files/exports/dependencies, and test-only module detection.

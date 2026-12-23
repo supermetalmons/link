@@ -97,6 +97,6 @@ Scoped compile and source checks cover Queue family pairing, strict batch varian
 
 Each changed boundary needs cases for its accepted canonical representations, rejected shapes, and write serialization. Add retained-format cases only where persisted history or recovery requires them. Assert decisions and observable output, not merely the new type definitions. Use compile-contract tests for endpoint pairing, write-state combinations, and repository return types.
 
-Run focused Node/Workers tests and the affected lint/typecheck commands. Portable source changes also require `npm run generate:runtime` and `npm run check:runtime`. Integration validation uses `npm run check:all` and `npm run build`.
+Run focused Node/Workers tests and the affected lint/typecheck commands. For portable source changes, `npm run check:runtime` also refreshes the local Node outputs. Integration validation uses `npm run check:all` and `npm run build`.
 
 Rendering-only types are outside this boundary inventory.

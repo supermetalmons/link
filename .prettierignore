@@ -3,6 +3,9 @@ build/
 coverage/
 package-lock.json
 cloud/**/node_modules/
+cloud/runtime/**/*.js
+cloud/runtime/**/*.d.ts
+!cloud/runtime/src/**
 **/.cloudflare/
 .claude/
 .cursor/

@@ -473,7 +473,6 @@ test("package manifests preserve public scripts and deployment command vectors",
     "typecheck:runtime",
     "generate:runtime",
     "check:runtime",
-    "watch:runtime",
     "lint:runtime",
     "test:api",
     "test:api:runtime",
@@ -516,13 +515,11 @@ test("package manifests preserve public scripts and deployment command vectors",
     rootPackage.scripts?.["generate:runtime"],
     `${runtimeGenerationCommand} --write`,
   );
-  assert.equal(
-    rootPackage.scripts?.["watch:runtime"],
-    `${runtimeGenerationCommand} --watch`,
-  );
+  assert.equal(rootPackage.scripts?.prepare, "npm run generate:runtime");
+  assert.equal(rootPackage.scripts?.["watch:runtime"], undefined);
   assert.equal(
     rootPackage.scripts?.["check:runtime"],
-    `npm run lint:runtime && ${runtimeGenerationCommand} --check && npm run typecheck:runtime-tests`,
+    "npm run lint:runtime && npm run typecheck:runtime-tests",
   );
   assert.equal(
     rootPackage.scripts?.["lint:runtime"],
@@ -654,6 +651,26 @@ test("package manifests preserve public scripts and deployment command vectors",
   }
 });
 
+test("local runtime outputs stay outside Git", (t) => {
+  if (!existsSync(resolve(repositoryRoot, ".git")))
+    return t.skip("source archive");
+  const files = spawnSync(
+    "git",
+    [
+      "ls-files",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "--",
+      "cloud/runtime/*.js",
+      "cloud/runtime/*.d.ts",
+    ],
+    { cwd: repositoryRoot, encoding: "utf8" },
+  );
+  assert.equal(files.status, 0, files.stderr);
+  assert.equal(files.stdout, "");
+});
+
 test("shared package preserves every direct export subpath", () => {
   const rootPackage = readJson<PackageManifest>("package.json");
   const runtimePackage = readJson<PackageManifest>(
@@ -701,6 +718,10 @@ test("shared package preserves every direct export subpath", () => {
   assert.equal(sharedPackage.name, "@mons/shared");
   assert.equal(sharedPackage.private, true);
   assert.equal(sharedPackage.type, "commonjs");
+  assert.equal(
+    sharedPackage.scripts?.prepack,
+    "npm --prefix ../../.. run generate:runtime",
+  );
   assert.deepEqual(sharedPackage.exports, expectedExports);
   assert.equal(
     rootPackage.dependencies?.["@mons/shared"],

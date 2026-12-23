@@ -4,17 +4,14 @@
 used by the React browser app, the Cloudflare API Worker, and portable backend
 modules.
 
-The package lives inside `cloud/runtime` alongside portable backend modules.
-Its TypeScript source lives in `cloud/runtime/src/shared/`. The root app and
-backend modules consume generated CommonJS and declarations through local
-`file:` dependencies, while Worker source is compiled through the root
-toolchain. Existing direct subpath imports remain unchanged.
+Edit TypeScript in `cloud/runtime/src/shared/`. Vite resolves the public
+subpaths in this package's export map to those sources for both the
+frontend and the API Worker.
 
-Edit the TypeScript source, run `npm run generate:runtime` from the repository
-root, and commit the generated `.js` and `.d.ts` files with the source. Do not
-edit generated files directly. `npm run watch:runtime` regenerates them during
-development. `npm run check:runtime` lints and typechecks the source and fails
-when generated output is stale, missing, or orphaned.
+Root `npm ci`, `npm run check:runtime`, and the package's `prepack` hook build
+the CommonJS modules and declarations used by Node. Git ignores both outputs.
+Run `npm run generate:runtime` from the repository root to refresh them before
+running a Node script directly.
 
 Keep shared modules:
 

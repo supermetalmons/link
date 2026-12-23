@@ -1,12 +1,14 @@
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { join } from "node:path";
 import { defineConfig } from "vitest/config";
+import { runtimeSource } from "../../../scripts/vite/runtime-source.ts";
 
 export default defineConfig(async () => ({
   root: import.meta.dirname,
   cacheDir: join(import.meta.dirname, ".cache/vite"),
   resolve: { dedupe: ["mons-rules"] },
   plugins: [
+    runtimeSource(),
     cloudflareTest({
       config: "./cloudflare.config.ts",
       miniflare: {

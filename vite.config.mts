@@ -1,27 +1,13 @@
-import { readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, normalizePath, type Plugin } from "vite";
 import checker from "vite-plugin-checker";
-import { boardShellHtml } from "./scripts/board-shell-html";
-import { eventSocialMetadata } from "./scripts/event-social-metadata";
+import { boardShellHtml } from "./scripts/vite/board-shell-html.ts";
+import { eventSocialMetadata } from "./scripts/vite/event-social-metadata.ts";
+import { runtimeSource } from "./scripts/vite/runtime-source.ts";
 
 const defaultAppTitle = "mons.link • Play Mons";
-
-const sharedPackageDirectory = resolve(
-  import.meta.dirname,
-  "cloud/runtime/shared",
-);
-const sharedPackageManifest = JSON.parse(
-  readFileSync(resolve(sharedPackageDirectory, "package.json"), "utf8"),
-) as {
-  name: string;
-  exports: Record<string, unknown>;
-};
-const sharedPackageImports = Object.keys(sharedPackageManifest.exports).map(
-  (subpath) => `${sharedPackageManifest.name}${subpath.slice(1)}`,
-);
 
 const bootstrapModules = new Set(
   [
@@ -74,24 +60,6 @@ const preloadBootstrap = (): Plugin => ({
   },
 });
 
-const restartOnSharedPackageChange = (): Plugin => ({
-  name: "restart-on-shared-package-change",
-  configureServer(server) {
-    server.watcher.add(sharedPackageDirectory);
-  },
-  async hotUpdate({ file, server }) {
-    const sharedRelativePath = relative(sharedPackageDirectory, file);
-    if (
-      sharedRelativePath === ".." ||
-      sharedRelativePath.startsWith(`..${sep}`) ||
-      isAbsolute(sharedRelativePath)
-    ) {
-      return;
-    }
-    await server.restart(true);
-  },
-});
-
 export default defineConfig(({ command, mode, isPreview }) => {
   const releaseBuild = process.env.MONS_RELEASE_BUILD === "1";
   const environment = releaseBuild
@@ -115,14 +83,11 @@ export default defineConfig(({ command, mode, isPreview }) => {
         },
         enableBuild: false,
       }),
-      restartOnSharedPackageChange(),
+      runtimeSource(),
       boardShellHtml(),
       preloadBootstrap(),
       eventSocialMetadata(),
     ],
-    optimizeDeps: {
-      include: sharedPackageImports,
-    },
     server: {
       port: 3000,
     },

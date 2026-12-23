@@ -12,6 +12,9 @@
     "noFallthroughCasesInSwitch": true,
     "module": "esnext",
     "moduleResolution": "bundler",
+    "paths": {
+      "@mons/shared/*": ["./cloud/runtime/src/shared/*.ts"]
+    },
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,

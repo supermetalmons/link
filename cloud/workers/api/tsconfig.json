@@ -25,6 +25,7 @@
     "src/**/*.ts",
     "test/**/*.ts",
     "runtime/**/*.ts",
+    "dev/**/*.ts",
     "vitest.config.ts",
     "cloudflare.config.ts",
     "vite.config.ts",

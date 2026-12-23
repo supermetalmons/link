@@ -1,7 +1,5 @@
-import { watch } from "node:fs";
 import {
   mkdir,
-  mkdtemp,
   lstat,
   readFile,
   readdir,
@@ -10,19 +8,9 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import * as prettier from "prettier";
 import ts from "typescript";
 
 const defaultRuntimeDirectory = fileURLToPath(
@@ -83,7 +71,7 @@ async function readExisting(path: string): Promise<string | null> {
   }
 }
 
-async function compileRuntime(runtimeDirectory: string, staging: string) {
+async function compileRuntime(runtimeDirectory: string) {
   const sourceDirectory = join(runtimeDirectory, "src");
   const configPath = join(runtimeDirectory, "tsconfig.json");
   const config = ts.readConfigFile(configPath, ts.sys.readFile);
@@ -152,7 +140,7 @@ async function compileRuntime(runtimeDirectory: string, staging: string) {
     noEmitOnError: true,
     declaration: true,
     emitDeclarationOnly: false,
-    outDir: staging,
+    outDir: runtimeDirectory,
     sourceMap: false,
     inlineSourceMap: false,
     declarationMap: false,
@@ -180,7 +168,15 @@ async function compileRuntime(runtimeDirectory: string, staging: string) {
     );
   const diagnostics = ts.getPreEmitDiagnostics(program);
   if (diagnostics.length) reportDiagnostics(diagnostics);
-  const emitted = program.emit();
+  const output = new Map<string, string>();
+  const emitted = program.emit(undefined, (file, contents) => {
+    const path = portable(relative(runtimeDirectory, file));
+    const source = path.replace(/\.(?:d\.ts|js)$/, ".ts");
+    output.set(
+      path,
+      `${generatedPrefix}${source}. Run npm run generate:runtime.\n${contents}`,
+    );
+  });
   if (emitted.emitSkipped || emitted.diagnostics.length)
     reportDiagnostics(emitted.diagnostics);
 
@@ -190,40 +186,15 @@ async function compileRuntime(runtimeDirectory: string, staging: string) {
       return [path.replace(/\.ts$/, ".js"), path.replace(/\.ts$/, ".d.ts")];
     }),
   );
-  const emittedFiles = new Set(
-    (await filesIn(staging, new Set())).map((file) =>
-      portable(relative(staging, file)),
-    ),
-  );
-  const unexpected = [...emittedFiles].filter(
+  const unexpected = [...output.keys()].filter(
     (file) => !expectedFiles.has(file),
   );
-  const missing = [...expectedFiles].filter((file) => !emittedFiles.has(file));
+  const missing = [...expectedFiles].filter((file) => !output.has(file));
   if (unexpected.length || missing.length)
     throw new Error(
       `Runtime emission does not match authored sources. Unexpected: ${unexpected.join(", ")}; missing: ${missing.join(", ")}`,
     );
 
-  const output = new Map<string, string>();
-  for (const source of authored) {
-    const sourcePath = portable(relative(sourceDirectory, source));
-    for (const extension of [".js", ".d.ts"]) {
-      const outputPath = sourcePath.replace(/\.ts$/, extension);
-      const contents = await readFile(join(staging, outputPath), "utf8");
-      const banner = `${generatedPrefix}${sourcePath}. Run npm run generate:runtime.\n`;
-      const destination = join(runtimeDirectory, outputPath);
-      const formatting = await prettier.resolveConfig(destination, {
-        useCache: false,
-      });
-      output.set(
-        outputPath,
-        await prettier.format(banner + contents, {
-          ...formatting,
-          filepath: destination,
-        }),
-      );
-    }
-  }
   return { authored, output };
 }
 
@@ -290,76 +261,68 @@ export async function generateRuntime({
   write?: boolean;
 } = {}): Promise<RuntimeGenerationResult> {
   runtimeDirectory = await realpath(resolve(runtimeDirectory));
-  const staging = await mkdtemp(join(tmpdir(), "mons-runtime-generation-"));
-  try {
-    const { authored, output } = await compileRuntime(
-      runtimeDirectory,
-      staging,
-    );
-    const existingFiles = await filesIn(
-      runtimeDirectory,
-      new Set(["node_modules", ".cache", ".wrangler", ".cloudflare", ".git"]),
-      new Set([join(runtimeDirectory, "src")]),
-    );
-    const artifacts = existingFiles.filter((file) =>
-      /\.[cm]?[jt]sx?$/.test(file),
-    );
-    const artifactPaths = new Set(
-      artifacts.map((file) => portable(relative(runtimeDirectory, file))),
-    );
-    const orphaned = [...artifactPaths].filter((file) => !output.has(file));
-    await validateArtifactPaths(runtimeDirectory, [
-      ...output.keys(),
-      ...orphaned,
-    ]);
-    for (const file of orphaned) {
-      const contents = await readFile(join(runtimeDirectory, file), "utf8");
-      if (!contents.startsWith(generatedPrefix))
-        throw new Error(
-          `Handwritten runtime artifact has no authored source: ${file}`,
-        );
-    }
-    const changed: string[] = [];
-    const missing: string[] = [];
-    for (const [file, contents] of output) {
-      const current = await readExisting(join(runtimeDirectory, file));
-      if (current === null) missing.push(file);
-      else if (current !== contents || !artifactPaths.has(file))
-        changed.push(file);
-    }
-    const result = {
-      sources: authored.length,
-      outputs: output.size,
-      changed,
-      missing,
-      orphaned,
-    };
-    if (!write && (changed.length || missing.length || orphaned.length))
+  const { authored, output } = await compileRuntime(runtimeDirectory);
+  const existingFiles = await filesIn(
+    runtimeDirectory,
+    new Set(["node_modules", ".cache", ".wrangler", ".cloudflare", ".git"]),
+    new Set([join(runtimeDirectory, "src")]),
+  );
+  const artifacts = existingFiles.filter((file) =>
+    /\.[cm]?[jt]sx?$/.test(file),
+  );
+  const artifactPaths = new Set(
+    artifacts.map((file) => portable(relative(runtimeDirectory, file))),
+  );
+  const orphaned = [...artifactPaths].filter((file) => !output.has(file));
+  await validateArtifactPaths(runtimeDirectory, [
+    ...output.keys(),
+    ...orphaned,
+  ]);
+  for (const file of orphaned) {
+    const contents = await readFile(join(runtimeDirectory, file), "utf8");
+    if (!contents.startsWith(generatedPrefix))
       throw new Error(
-        `Runtime artifacts are stale. Run npm run generate:runtime.\n${[
-          ...changed.map((file) => `changed: ${file}`),
-          ...missing.map((file) => `missing: ${file}`),
-          ...orphaned.map((file) => `orphaned: ${file}`),
-        ].join("\n")}`,
+        `Handwritten runtime artifact has no authored source: ${file}`,
       );
-    if (write) {
-      for (const file of orphaned) await rm(join(runtimeDirectory, file));
-      for (const file of [...changed, ...missing]) {
-        const destination = join(runtimeDirectory, file);
-        const temporary = `${destination}.${randomUUID()}.tmp`;
-        await prepareOutputDirectory(runtimeDirectory, dirname(destination));
-        try {
-          await writeFile(temporary, output.get(file)!, "utf8");
-          await rename(temporary, destination);
-        } finally {
-          await rm(temporary, { force: true });
-        }
+  }
+  const changed: string[] = [];
+  const missing: string[] = [];
+  for (const [file, contents] of output) {
+    const current = await readExisting(join(runtimeDirectory, file));
+    if (current === null) missing.push(file);
+    else if (current !== contents || !artifactPaths.has(file))
+      changed.push(file);
+  }
+  const result = {
+    sources: authored.length,
+    outputs: output.size,
+    changed,
+    missing,
+    orphaned,
+  };
+  if (!write && (changed.length || missing.length || orphaned.length))
+    throw new Error(
+      `Runtime artifacts are stale. Run npm run generate:runtime.\n${[
+        ...changed.map((file) => `changed: ${file}`),
+        ...missing.map((file) => `missing: ${file}`),
+        ...orphaned.map((file) => `orphaned: ${file}`),
+      ].join("\n")}`,
+    );
+  if (write) {
+    for (const file of orphaned) await rm(join(runtimeDirectory, file));
+    for (const file of [...changed, ...missing]) {
+      const destination = join(runtimeDirectory, file);
+      const temporary = `${destination}.${randomUUID()}.tmp`;
+      await prepareOutputDirectory(runtimeDirectory, dirname(destination));
+      try {
+        await writeFile(temporary, output.get(file)!, "utf8");
+        await rename(temporary, destination);
+      } finally {
+        await rm(temporary, { force: true });
       }
     }
-    return result;
-  } finally {
-    await rm(staging, { recursive: true, force: true });
   }
+  return result;
 }
 
 function printResult(result: RuntimeGenerationResult, write: boolean): void {
@@ -370,66 +333,10 @@ function printResult(result: RuntimeGenerationResult, write: boolean): void {
   );
 }
 
-async function watchRuntime(): Promise<void> {
-  let pending = false;
-  let running = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const rebuild = async () => {
-    pending = true;
-    if (running) return;
-    running = true;
-    try {
-      while (pending) {
-        pending = false;
-        try {
-          printResult(await generateRuntime({ write: true }), true);
-        } catch (error) {
-          console.error(error instanceof Error ? error.message : String(error));
-        }
-      }
-    } finally {
-      running = false;
-    }
-  };
-  const schedule = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => void rebuild(), 100);
-  };
-  const sources = watch(
-    join(defaultRuntimeDirectory, "src"),
-    { recursive: true },
-    schedule,
-  );
-  const configuration = watch(defaultRuntimeDirectory, (_event, file) => {
-    if (file === "tsconfig.json" || file === "package.json") schedule();
-  });
-  const formatterPath = await prettier.resolveConfigFile(
-    join(defaultRuntimeDirectory, "package.json"),
-  );
-  const formatter = formatterPath
-    ? watch(dirname(formatterPath), (_event, file) => {
-        if (file === basename(formatterPath)) schedule();
-      })
-    : null;
-  const stop = () => {
-    sources.close();
-    configuration.close();
-    formatter?.close();
-    clearTimeout(timer);
-  };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
-  await rebuild();
-}
-
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (
-    args.length !== 1 ||
-    !["--write", "--check", "--watch"].includes(args[0]!)
-  )
-    throw new Error("Usage: runtime-generation.ts --write|--check|--watch");
-  if (args[0] === "--watch") return watchRuntime();
+  if (args.length !== 1 || !["--write", "--check"].includes(args[0]!))
+    throw new Error("Usage: runtime-generation.ts --write|--check");
   const write = args[0] === "--write";
   printResult(await generateRuntime({ write }), write);
 }

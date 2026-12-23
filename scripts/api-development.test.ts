@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { cloudflare } from "@cloudflare/vite-plugin";
-import { createServer, loadConfigFromFile, type ViteDevServer } from "vite";
+import {
+  createServer,
+  loadConfigFromFile,
+  normalizePath,
+  type ViteDevServer,
+} from "vite";
 
 test(
-  "the API development server loads and refreshes generated CommonJS runtime modules",
+  "the API development server loads and refreshes authored TypeScript runtime modules",
   { timeout: 120_000 },
   async (t) => {
     const root = resolve(import.meta.dirname, "../cloud/workers/api");
@@ -23,12 +28,12 @@ test(
       await closeServer();
       await rm(cacheDir, { recursive: true, force: true });
     });
-    const runtimeModule = resolve(
-      root,
-      "../../runtime/shared/data-contract.js",
-    );
+    const runtimeSource = normalizePath(resolve(root, "../../runtime/src"));
+    const runtimeModule = `${runtimeSource}/shared/data-contract.ts`;
+    const workerEntry = normalizePath(resolve(root, "src/index.ts"));
     let releasePath = "/review-before";
     async function startServer() {
+      const sources = new Set<string>();
       const loaded = await loadConfigFromFile(
         { command: "serve", mode: "development" },
         resolve(root, "vite.config.ts"),
@@ -36,7 +41,6 @@ test(
       assert.ok(loaded);
       const [cloudflarePlugins, ...plugins] = loaded.config.plugins ?? [];
       assert.ok(Array.isArray(cloudflarePlugins));
-      const ssr = loaded.config.environments?.ssr;
       server = await createServer({
         ...loaded.config,
         configFile: false,
@@ -50,30 +54,26 @@ test(
             inspectorPort: false,
           }),
           ...plugins,
-        ],
-        environments: {
-          ...loaded.config.environments,
-          ssr: {
-            ...ssr,
-            optimizeDeps: {
-              ...ssr?.optimizeDeps,
-              rolldownOptions: {
-                plugins: [
-                  {
-                    name: "runtime-reload-fixture",
-                    async load(id) {
-                      if (id !== runtimeModule) return;
-                      return `${await readFile(runtimeModule, "utf8")}\nexports.APPLICATION_RELEASE_PATH = ${JSON.stringify(releasePath)};`;
-                    },
-                  },
-                ],
-              },
+          {
+            name: "runtime-reload-fixture",
+            enforce: "pre",
+            transform(code, id) {
+              if (id.startsWith(`${runtimeSource}/`)) sources.add(id);
+              if (id === workerEntry)
+                return `${code}
+                  import { loadSolanaDependencies } from "../../../runtime/eventPrizes/solana.js";
+                  loadSolanaDependencies("core");
+                  loadSolanaDependencies("compressed");`;
+              if (id !== runtimeModule) return;
+              return code.replace('"/release"', JSON.stringify(releasePath));
             },
           },
-        },
+        ],
         server: { host: "127.0.0.1", port: 0 },
       });
       await server.listen();
+      assert.ok(sources.has(runtimeModule));
+      assert.ok(sources.has(`${runtimeSource}/eventPrizes/solana.ts`));
       return server;
     }
     async function assertRoute(path: string, status: number) {
@@ -81,8 +81,8 @@ test(
       const origin = server.resolvedUrls?.local[0];
       assert.ok(origin);
       const response = await fetch(new URL(path, origin), { signal: t.signal });
-      assert.equal(response.status, status);
       await response.arrayBuffer();
+      assert.equal(response.status, status);
     }
     const running = await startServer();
     const origin = running.resolvedUrls?.local[0];
@@ -100,16 +100,11 @@ test(
     assert.deepEqual(await missing.json(), { ok: false, error: "not-found" });
     await assertRoute(releasePath, 503);
 
-    const restarted = Promise.withResolvers<void>();
-    const restart = running.restart.bind(running);
-    t.mock.method(running, "restart", async (forceOptimize?: boolean) => {
-      await restart(forceOptimize);
-      restarted.resolve();
-    });
     releasePath = "/review-after";
     running.watcher.emit("change", runtimeModule);
-    await restarted.promise;
-    await assertRoute("/review-before", 404);
+    await t.waitFor(() => assertRoute("/review-before", 404), {
+      timeout: 10000,
+    });
     await assertRoute(releasePath, 503);
 
     await closeServer();

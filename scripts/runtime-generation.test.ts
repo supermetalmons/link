@@ -458,29 +458,6 @@ test("runtime generation preflights symlinked files and directories before writi
   }
 });
 
-test("runtime generation observes updated formatting configuration within one process", async () => {
-  await fixture(async (runtimeDirectory) => {
-    const configPath = join(runtimeDirectory, ".prettierrc.json");
-    await writeFile(configPath, JSON.stringify({ singleQuote: false }));
-    await writeFile(
-      join(runtimeDirectory, "src/value.ts"),
-      'export const value = "text";\n',
-    );
-    await generateRuntime({ runtimeDirectory, write: true });
-    assert.match(
-      await readFile(join(runtimeDirectory, "value.js"), "utf8"),
-      /"text"/,
-    );
-    await writeFile(configPath, JSON.stringify({ singleQuote: true }));
-    await generateRuntime({ runtimeDirectory, write: true });
-    assert.match(
-      await readFile(join(runtimeDirectory, "value.js"), "utf8"),
-      /'text'/,
-    );
-    await generateRuntime({ runtimeDirectory });
-  });
-});
-
 test("runtime source-overlapping outputs fail before any artifact mutation", async () => {
   await fixture(async (runtimeDirectory) => {
     await generateRuntime({ runtimeDirectory, write: true });

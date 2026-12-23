@@ -33,35 +33,19 @@ function fixture(t: test.TestContext) {
     dependencies: { "@mons/shared": "file:cloud/runtime/shared" },
   };
   json("package.json", manifest);
-  write(
+  for (const path of [
+    ".gitignore",
     "knip.json",
-    readFileSync(resolve(repositoryRoot, "knip.json"), "utf8"),
-  );
-  json("tsconfig.json", {
-    compilerOptions: {
-      target: "ES2024",
-      module: "ESNext",
-      moduleResolution: "Bundler",
-      allowJs: true,
-    },
-    include: ["src/**/*", "test/**/*"],
-  });
+    "tsconfig.json",
+    "cloud/runtime/tsconfig.json",
+    "cloud/runtime/shared/tsconfig.json",
+  ])
+    write(path, readFileSync(resolve(repositoryRoot, path), "utf8"));
   json("cloud/runtime/package.json", {
     name: "mons-cloud-runtime",
     private: true,
     type: "commonjs",
     dependencies: { "@mons/shared": "file:shared" },
-  });
-  json("cloud/runtime/tsconfig.json", {
-    compilerOptions: {
-      module: "Node16",
-      moduleResolution: "Node16",
-      rootDir: "src",
-      outDir: ".",
-      paths: { "@mons/shared/*": ["./src/shared/*.ts"] },
-    },
-    include: ["src/**/*.ts"],
-    exclude: ["node_modules"],
   });
   json("cloud/runtime/shared/package.json", {
     name: "@mons/shared",
@@ -69,13 +53,6 @@ function fixture(t: test.TestContext) {
     type: "commonjs",
     exports: { "./fixture": "./fixture.js" },
   });
-  write(
-    "cloud/runtime/shared/tsconfig.json",
-    readFileSync(
-      resolve(repositoryRoot, "cloud/runtime/shared/tsconfig.json"),
-      "utf8",
-    ),
-  );
   json("cloud/admin/package.json", { private: true, type: "module" });
   json("cloud/workers/api/package.json", { private: true, type: "module" });
   mkdirSync(resolve(root, "node_modules/@mons"), { recursive: true });
@@ -146,9 +123,18 @@ export default { fetch() { return new Response(String(runtimeValue)); } };
   );
   write("test/fixtures/browserHelper.ts", "export const browserValue = 6;\n");
   write("src/testOnly.ts", "export const testOnly = 7;\n");
+  write("cloud/runtime/src/testOnly.ts", "export const testOnlyRuntime = 9;\n");
+  write("cloud/runtime/testOnly.js", "exports.testOnlyRuntime = 9;\n");
+  write(
+    "cloud/runtime/testOnly.d.ts",
+    "export declare const testOnlyRuntime = 9;\n",
+  );
   write(
     "test/testOnly.test.mjs",
-    'import { testOnly } from "../src/testOnly.ts";\nconsole.log(testOnly);\n',
+    `import { testOnly } from "../src/testOnly.ts";
+import { testOnlyRuntime } from "../cloud/runtime/testOnly.js";
+console.log(testOnly, testOnlyRuntime);
+`,
   );
   write("scripts/operator/testOnly.ts", "export const testOnlyTool = 8;\n");
   write(
@@ -167,7 +153,7 @@ function gateCommands(): string[][] {
     readFileSync(resolve(repositoryRoot, "package.json"), "utf8"),
   );
   assert.ok(isRecord(manifest) && isRecord(manifest.scripts));
-  const command = manifest.scripts["check:unused"];
+  const command = manifest.scripts["check:unused:core"];
   assert.ok(typeof command === "string");
   return command.split(/\s*&&\s*/).map((part) => {
     const [binary, ...args] = part.trim().split(/\s+/);
@@ -245,7 +231,11 @@ test("unused-code gate honors real entrypoints and generated source mappings whi
   assert.equal(production.status, 1, production.output);
   assert.deepEqual(
     production.issues.map((issue) => issue.file).sort(),
-    ["scripts/operator/testOnly.ts", "src/testOnly.ts"],
+    [
+      "cloud/runtime/src/testOnly.ts",
+      "scripts/operator/testOnly.ts",
+      "src/testOnly.ts",
+    ],
     production.output,
   );
 

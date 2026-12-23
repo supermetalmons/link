@@ -10,6 +10,9 @@ coverage/
 .nyc_output/
 test-results/
 playwright-report/
+/cloud/runtime/**/*.js
+/cloud/runtime/**/*.d.ts
+!/cloud/runtime/src/**
 
 # Local caches and Cloudflare state
 .cache/
