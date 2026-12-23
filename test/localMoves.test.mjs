@@ -37,6 +37,7 @@ const context = {
 
 function harness(game = earlyTurn(), online = true) {
   const session = createTestSession();
+  session.transition({ mode: online ? "onlinePlayer" : "local" });
   session.didConnect = online;
   /** @type {import("../src/game/localMoves.ts").TurnConfirmation[]} */
   const prompts = [];
@@ -59,9 +60,6 @@ function harness(game = earlyTurn(), online = true) {
   const deps = {
     game,
     session,
-    isWatchOnly: false,
-    isGameWithBot: false,
-    isOnlineGame: online,
     playerSideColor: game.activeColor,
     getSessionGuard: () => () => gate.session,
     canHandleLiveBoardInput: () => gate.live,
@@ -141,9 +139,9 @@ test("expired confirmation callbacks cannot commit, even after the same match is
     history: (h) => (h.gate.live = false),
     render: (h) => h.session.boardRenderSessionId++,
     disconnected: (h) => (h.session.didConnect = false),
-    watch: (h) => (h.deps.isWatchOnly = true),
+    watch: (h) => h.session.transition({ mode: "spectator" }),
     side: (h) => (h.deps.playerSideColor = "white"),
-    terminal: (h) => (h.session.isGameOver = true),
+    terminal: (h) => h.session.transition({ isGameOver: true }),
     replacement: (h) => (h.deps.game = earlyTurn()),
     advance: (h) => assert.equal(h.game.playFen("l1,6;l2,5").kind, "complete"),
     superseded: (h) => h.play(mana, "automove", "m"),
@@ -224,7 +222,7 @@ test("only a player-requested automove prompts for a mana move with no remaining
   const manual = harness(earlyTurn(0), false);
   assert.equal(manual.play(mana, "manual", null).kind, "committed");
   const bots = harness(earlyTurn(), false);
-  bots.deps.isWatchOnly = true;
+  bots.session.transition({ mode: "watch" });
   assert.equal(bots.play(mana, "bot", null).kind, "committed");
   assert.deepEqual(bots.prompts, []);
 });

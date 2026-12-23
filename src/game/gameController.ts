@@ -1,7 +1,4 @@
-import {
-  createGameSessionContext,
-  createGameModelController,
-} from "./gameplaySession";
+import { createGameModelController } from "./gameplaySession";
 import { createBoardInput, createBoardOrientation } from "./boardOrientation";
 import {
   createBoardViewControls,
@@ -190,7 +187,6 @@ import {
   getMatchMovesByColor as resolveMatchMovesByColor,
   getTrustedGameFromMatchPair as resolveTrustedGameFromMatchPair,
   normalizePersistedMoveHistory,
-  toMonsColor,
   type TrustedMatchPairGame,
 } from "./historicalMatchModels";
 
@@ -198,14 +194,6 @@ export type { RematchSeriesNavigatorItem } from "./boardOrientation";
 
 const session = new GameSessionState(getCurrentRouteState());
 
-export let isWatchOnly = false;
-export let isOnlineGame = false;
-export let isGameWithBot = false;
-export let isWaitingForRematchResponse = false;
-
-export let puzzleMode = false;
-
-const watchOnlyListeners = new Set<(value: boolean) => void>();
 const displayedBoardSquareTypeListeners = new Set<
   (squareTypes: BoardSquareTypeGrid | null) => void
 >();
@@ -466,10 +454,10 @@ const loadCurrentGameFromFen = (fen: string): boolean => {
 let currentGameVariant: StoredGameVariant = legacyDefaultGameVariant;
 const matchTimers = createMatchTimerController({
   getContext: () => ({
-    isOnlineGame,
+    isOnlineGame: session.isOnlineGame,
     isReconnect: session.isReconnect,
     didConnect: session.didConnect,
-    isWatchOnly,
+    isWatchOnly: session.isWatchOnly,
     isGameOver: session.isGameOver,
     hasWinner: game.winner !== undefined,
     hasTimerWinner: session.winnerByTimerColor !== undefined,
@@ -509,84 +497,23 @@ const rematchViewing = createRematchViewing({
 });
 
 const boardViewDebugLogsEnabled = import.meta.env.DEV;
-const summarizeWagerState = (state: MatchWagerState | null) => {
-  const proposalKeys = Object.keys(state?.proposals || {});
-  const agreed = state?.agreed
-    ? {
-        material: state.agreed.material,
-        count: state.agreed.count,
-        total: state.agreed.total,
-        proposerId: state.agreed.proposerId,
-        accepterId: state.agreed.accepterId,
-      }
-    : null;
-  const resolved = state?.resolved
-    ? {
-        material: state.resolved.material,
-        count: state.resolved.count,
-        total: state.resolved.total,
-        winnerId: state.resolved.winnerId,
-        loserId: state.resolved.loserId,
-      }
-    : null;
-  return {
-    hasState: !!state,
-    proposalKeys,
-    agreed,
-    resolved,
-  };
-};
-const logWagerDebug = (
-  event: string,
-  payload: Record<string, unknown> = {},
-) => {
-  if (!boardViewDebugLogsEnabled) {
-    return;
-  }
-  console.log("wager-debug", {
-    event,
-    boardViewMode: session.boardViewMode,
-    activeMatchId: connection.getActiveMatchId(),
-    viewedRematchMatchId: rematchViewing.getSelection()?.matchId ?? null,
-    wagerMatchId: session.wagerMatchId,
-    isWatchOnly,
-    isGameOver: session.isGameOver,
-    isReconnect: session.isReconnect,
-    ...payload,
-  });
-};
-
 const isFirstLocalRematchSeriesMatchActive = () => {
   const descriptor = getLocalRematchSeriesDescriptor();
   return !descriptor || descriptor.activeMatchId === descriptor.inviteId;
 };
 
-const shouldShowInviteBotIntoLocalGameButton = () => {
-  if (
-    session.isInviteBotIntoLocalGameUnavailable ||
-    isOnlineGame ||
-    isGameWithBot ||
-    isWatchOnly ||
-    puzzleMode ||
-    session.isGameOver ||
-    !session.didStartLocalGame ||
-    !isCreateInviteRoute()
-  ) {
-    return false;
-  }
-  if (!session.didMakeFirstLocalPlayerMoveOnLocalBoard) {
-    return false;
-  }
-  if (!isFirstLocalRematchSeriesMatchActive()) {
-    return false;
-  }
-  return game.turnNumber <= 2;
-};
+const shouldShowInviteBotIntoLocalGameButton = () =>
+  session.mode === "local" &&
+  !session.isInviteBotIntoLocalGameUnavailable &&
+  !session.isGameOver &&
+  session.didStartLocalGame &&
+  session.didMakeFirstLocalPlayerMoveOnLocalBoard &&
+  isCreateInviteRoute() &&
+  isFirstLocalRematchSeriesMatchActive() &&
+  game.turnNumber <= 2;
 
 const shouldShowBotStrengthControlButton = () =>
-  !isOnlineGame &&
-  isGameWithBot &&
-  !isWatchOnly &&
+  session.isGameWithBot &&
   session.boardViewMode === "activeLive" &&
   !session.flashbackMode;
 
@@ -600,17 +527,9 @@ const syncInviteBotIntoLocalGameButton = () => {
   syncBotStrengthControlButton();
 };
 
-export const subscribeToWatchOnly = (listener: (value: boolean) => void) => {
-  watchOnlyListeners.add(listener);
-  listener(isWatchOnly);
-  return () => {
-    watchOnlyListeners.delete(listener);
-  };
-};
-
 export function didSyncTutorialProgress() {
   if (getTutorialCompleted()) {
-    dismissNotificationBannerIfNeeded();
+    hideNotificationBanner();
   }
   // TODO: update banner numbers if needed
 }
@@ -647,106 +566,40 @@ function resetLocalRematchSeriesState() {
   Board.resetLocalHumanSeriesOpponentAvatar();
 }
 
+function localPlayerUid() {
+  if (session.isWatchOnly) return null;
+  return Board.playerSideMetadata.uid || connection.getSameProfilePlayerUid();
+}
+
 function getViewedMatchPlayerColor(
   matchId: string,
   pair: HistoricalMatchPair,
 ): "white" | "black" | null {
-  if (isWatchOnly) {
-    return null;
-  }
-  const localPlayerUid =
-    Board.playerSideMetadata.uid || connection.getSameProfilePlayerUid();
-  if (localPlayerUid) {
-    const hostColorBySeries = connection.getHostColorForMatch(matchId);
-    if (hostColorBySeries) {
-      if (pair.hostPlayerId === localPlayerUid) {
-        return hostColorBySeries;
-      }
-      if (pair.guestPlayerId === localPlayerUid) {
-        return hostColorBySeries === "white" ? "black" : "white";
-      }
-    }
-  }
-  const colorBySeries = connection.getSameProfileColorForMatch(matchId);
-  if (colorBySeries) {
-    return colorBySeries;
-  }
-  if (!localPlayerUid) {
-    return null;
-  }
-  if (pair.hostPlayerId === localPlayerUid) {
-    if (
-      pair.hostMatch?.color === "white" ||
-      pair.hostMatch?.color === "black"
-    ) {
-      return pair.hostMatch.color;
-    }
-    return null;
-  }
-  if (pair.guestPlayerId === localPlayerUid) {
-    if (
-      pair.guestMatch?.color === "white" ||
-      pair.guestMatch?.color === "black"
-    ) {
-      return pair.guestMatch.color;
-    }
-    return null;
-  }
+  if (session.isWatchOnly) return null;
+  const uid = localPlayerUid();
+  const host = !!uid && uid === pair.hostPlayerId;
+  const guest = !!uid && uid === pair.guestPlayerId;
+  const hostColor = uid && connection.getHostColorForMatch(matchId);
+  if (hostColor && host) return hostColor;
+  if (hostColor && guest) return hostColor === "white" ? "black" : "white";
+  const seriesColor = connection.getSameProfileColorForMatch(matchId);
+  if (seriesColor) return seriesColor;
+  if (host) return pair.hostMatch?.color ?? null;
+  if (guest) return pair.guestMatch?.color ?? null;
   return null;
 }
 
-function getPreferredMatchFromHistoricalPair(
-  pair: HistoricalMatchPair,
-): Match | null {
-  const hostMatch = pair.hostMatch;
-  const guestMatch = pair.guestMatch;
-  if (hostMatch && !guestMatch) {
-    return isValidGameFen(hostMatch.fen) ? hostMatch : null;
-  }
-  if (!hostMatch && guestMatch) {
-    return isValidGameFen(guestMatch.fen) ? guestMatch : null;
-  }
-  if (!hostMatch || !guestMatch) {
-    return null;
-  }
-  const hostFenIsValid = isValidGameFen(hostMatch.fen);
-  const guestFenIsValid = isValidGameFen(guestMatch.fen);
-  if (hostFenIsValid && !guestFenIsValid) {
-    return hostMatch;
-  }
-  if (!hostFenIsValid && guestFenIsValid) {
-    return guestMatch;
-  }
-  if (!hostFenIsValid || !guestFenIsValid) {
-    return null;
-  }
-  const localPlayerUid = isWatchOnly
-    ? null
-    : Board.playerSideMetadata.uid || connection.getSameProfilePlayerUid();
-  if (localPlayerUid) {
-    if (pair.hostPlayerId === localPlayerUid) {
-      return hostMatch;
-    }
-    if (pair.guestPlayerId === localPlayerUid) {
-      return guestMatch;
-    }
-  }
-  const hostMovesLength =
-    typeof hostMatch.flatMovesString === "string"
-      ? hostMatch.flatMovesString.length
-      : 0;
-  const guestMovesLength =
-    typeof guestMatch.flatMovesString === "string"
-      ? guestMatch.flatMovesString.length
-      : 0;
-  if (guestMovesLength > hostMovesLength) {
-    return guestMatch;
-  }
-  return hostMatch;
-}
-
-function isValidGameFen(fen: unknown): boolean {
-  return gameModelFromFen(fen) !== null;
+function getPreferredHistoricalGame(pair: HistoricalMatchPair) {
+  const { hostMatch, guestMatch } = pair;
+  const host = gameModelFromFen(hostMatch?.fen);
+  const guest = gameModelFromFen(guestMatch?.fen);
+  if (!host || !guest) return host ?? guest;
+  const uid = localPlayerUid();
+  if (uid && pair.hostPlayerId === uid) return host;
+  if (uid && pair.guestPlayerId === uid) return guest;
+  const hostLength = hostMatch?.flatMovesString?.length ?? 0;
+  const guestLength = guestMatch?.flatMovesString?.length ?? 0;
+  return guestLength > hostLength ? guest : host;
 }
 
 function getTrustedGameFromMatchPair(
@@ -755,58 +608,26 @@ function getTrustedGameFromMatchPair(
   return resolveTrustedGameFromMatchPair(pair, gameModelFromFen);
 }
 
-function getReconstructedGameFromPair(
+function buildHistoricalGameModel(
   matchId: string,
   pair: HistoricalMatchPair,
 ): MonsRules.Game | null {
-  if (!pair.hostMatch || !pair.guestMatch) {
-    return null;
-  }
-  const { whiteMoves, blackMoves } = getMatchMovesByColor(matchId, pair);
-  if (whiteMoves === null || blackMoves === null) {
-    return null;
-  }
-  const normalizedWhiteMoves = normalizePersistedMoveHistory(whiteMoves);
-  const normalizedBlackMoves = normalizePersistedMoveHistory(blackMoves);
-  if (normalizedWhiteMoves === null || normalizedBlackMoves === null) {
-    return null;
-  }
-  return buildGameFromMoveStreams(
-    getHistoricalPairGameVariant(pair),
-    normalizedWhiteMoves,
-    normalizedBlackMoves,
-  );
-}
+  const saved =
+    getTrustedGameFromMatchPair(pair)?.gameModel ??
+    getPreferredHistoricalGame(pair);
+  if (saved || !pair.hostMatch || !pair.guestMatch) return saved;
 
-function getBestHistoricalGameModel(
-  matchId: string,
-  pair: HistoricalMatchPair,
-): MonsRules.Game | null {
-  const trustedGame = getTrustedGameFromMatchPair(pair);
-  if (trustedGame) {
-    return trustedGame.gameModel;
-  }
-  const preferredMatch = getPreferredMatchFromHistoricalPair(pair);
-  if (preferredMatch) {
-    const baseGame = gameModelFromFen(preferredMatch.fen);
-    if (baseGame) {
-      return baseGame;
-    }
-  }
-  const reconstructedGame = getReconstructedGameFromPair(matchId, pair);
-  if (reconstructedGame) {
-    return reconstructedGame;
-  }
-  return null;
-}
-
-function getMatchMovesByColor(
-  matchId: string,
-  pair: HistoricalMatchPair,
-): { whiteMoves: string | null; blackMoves: string | null } {
-  return resolveMatchMovesByColor(
+  const moves = resolveMatchMovesByColor(
     pair,
     connection.getHostColorForMatch(matchId),
+  );
+  const white = normalizePersistedMoveHistory(moves.whiteMoves);
+  const black = normalizePersistedMoveHistory(moves.blackMoves);
+  if (white === null || black === null) return null;
+  return buildGameFromMoveStreams(
+    getHistoricalPairGameVariant(pair),
+    white,
+    black,
   );
 }
 
@@ -818,13 +639,6 @@ function countRecordedMovesInHistoricalPair(
     pair,
     connection.getHostColorForMatch(matchId),
   );
-}
-
-function buildHistoricalGameModel(
-  matchId: string,
-  pair: HistoricalMatchPair,
-): MonsRules.Game | null {
-  return getBestHistoricalGameModel(matchId, pair);
 }
 
 function getHistoricalResignedColor(
@@ -925,7 +739,7 @@ function shouldHideBoardMoveStatuses(
 }
 
 export async function preloadRematchSeriesScores(): Promise<boolean> {
-  if (!isOnlineGame) {
+  if (!session.isOnlineGame) {
     return false;
   }
   const descriptor = connection.getRematchSeriesDescriptor();
@@ -967,50 +781,9 @@ export function getFenForMoveHistoryIndex(index: number): string | null {
   return entity.fen;
 }
 
-function updateWagerDisplayForMoveNavigation(
-  selectedIndex: number,
-  totalEntities: number,
-) {
-  if (shouldDeferWagerStateForUninstalledMatch()) {
-    return;
-  }
-  if (!session.currentWagerState || !session.currentWagerState.resolved) {
-    return;
-  }
-  const resolved = session.currentWagerState.resolved;
-  const material =
-    resolved.material || session.currentWagerState.agreed?.material || null;
-  if (!material) {
-    return;
-  }
-  const stakeCount = normalizeWagerStakeCount(
-    resolved.count,
-    resolved.total ?? session.currentWagerState.agreed?.total,
-  );
-  if (!stakeCount) {
-    return;
-  }
-  const isAtEnd = selectedIndex === totalEntities - 1;
-  if (isAtEnd) {
-    const winnerIsOpponent =
-      resolved.winnerId === Board.opponentSideMetadata.uid;
-    Board.showResolvedWager(winnerIsOpponent, material, stakeCount, true);
-  } else {
-    Board.suppressWagerPileTransition();
-    Board.setWagerPiles({
-      player: { material, count: stakeCount, pending: false },
-      opponent: { material, count: stakeCount, pending: false },
-    });
-  }
-}
-
-function dismissNotificationBannerIfNeeded() {
-  hideNotificationBanner();
-}
-
 export function didAttemptAuthentication() {
   if (
-    !isOnlineGame &&
+    !session.isOnlineGame &&
     !session.didStartLocalGame &&
     isCreateInviteRoute() &&
     !session.isWaitingForInviteToGetAccepted &&
@@ -1027,36 +800,6 @@ export function didAttemptAuthentication() {
 function withGameState<T extends object>(effects: T) {
   return {
     ...effects,
-    get isOnlineGame() {
-      return isOnlineGame;
-    },
-    set isOnlineGame(value: boolean) {
-      isOnlineGame = value;
-    },
-    get isWatchOnly() {
-      return isWatchOnly;
-    },
-    set isWatchOnly(value: boolean) {
-      isWatchOnly = value;
-    },
-    get isGameWithBot() {
-      return isGameWithBot;
-    },
-    set isGameWithBot(value: boolean) {
-      isGameWithBot = value;
-    },
-    get isWaitingForRematchResponse() {
-      return isWaitingForRematchResponse;
-    },
-    set isWaitingForRematchResponse(value: boolean) {
-      isWaitingForRematchResponse = value;
-    },
-    get puzzleMode() {
-      return puzzleMode;
-    },
-    set puzzleMode(value: boolean) {
-      puzzleMode = value;
-    },
     get playerSideColor() {
       return playerSideColor;
     },
@@ -1101,19 +844,15 @@ const common = {
   triggerMoveHistoryPopupReload,
 };
 
-const sessionActions = createGameSessionContext(
-  withGameState({
-    ...common,
-    watchOnlyListeners,
-    getCurrentSessionId,
-    isGameConnectionBound,
-    updateGameControlsContext,
-  }),
-);
-const { publishGameControlsContext, setWatchOnlyState } = sessionActions;
+session.bindControls({
+  getCurrentSessionId,
+  isSeriesEnded: () =>
+    isGameConnectionBound() && !!connection.rematchSeriesEndIsIndicated(),
+  updateGameControlsContext,
+});
 const model = createGameModelController(withGameState({ remoteMoveSync }));
 const { applyGameSeedToCurrentGame, installCurrentGameModel } = model;
-const appearance = createMatchAppearance(withGameState(common));
+const appearance = createMatchAppearance(common);
 const { getDisplayedMatchPresentation } = appearance;
 export const { didReceiveMatchPresentationUpdate } = appearance;
 const boardInput = createBoardInput(common);
@@ -1138,36 +877,31 @@ const {
 } = orientation;
 export const { canHandleUndo, getRematchSeriesNavigatorItems } = orientation;
 
-const rematchControls = createOnlineRematchControls(
-  withGameState({
-    ...common,
-    showPrimaryAction,
-    setEndMatchConfirmed,
-    setEndMatchVisible,
-    publishGameControlsContext,
-    restoreLiveBoardView: () => liveView.restoreLiveBoardView(),
-  }),
-);
+const rematchControls = createOnlineRematchControls({
+  ...common,
+  showPrimaryAction,
+  setEndMatchConfirmed,
+  setEndMatchVisible,
+  restoreLiveBoardView: () => liveView.restoreLiveBoardView(),
+});
 const { syncOnlineRematchControls } = rematchControls;
 export const { didReceiveRematchesSeriesEndIndicator, didClickEndMatchButton } =
   rematchControls;
-const viewControls = createBoardViewControls(
-  withGameState({
-    ...common,
-    boardViewDebugLogsEnabled,
-    syncInviteBotIntoLocalGameButton,
-    canEndOnlineMatch: rematchControls.canEndOnlineMatch,
-    disableAndHideUndoResignAndTimerControls,
-    hideTimerButtons,
-    setAutomoveActionVisible,
-    setEndMatchConfirmed,
-    setEndMatchVisible,
-    setUndoEnabled,
-    setUndoVisible,
-    showVoiceReactionButton,
-    showWaitingStateText,
-  }),
-);
+const viewControls = createBoardViewControls({
+  ...common,
+  boardViewDebugLogsEnabled,
+  syncInviteBotIntoLocalGameButton,
+  canEndOnlineMatch: rematchControls.canEndOnlineMatch,
+  disableAndHideUndoResignAndTimerControls,
+  hideTimerButtons,
+  setAutomoveActionVisible,
+  setEndMatchConfirmed,
+  setEndMatchVisible,
+  setUndoEnabled,
+  setUndoVisible,
+  showVoiceReactionButton,
+  showWaitingStateText,
+});
 const { applyBoardUiForCurrentView, ensureBoardViewInvariants } = viewControls;
 const viewing = {
   ...common,
@@ -1176,7 +910,6 @@ const viewing = {
   ...appearance,
   ...viewControls,
   boardViewDebugLogsEnabled,
-  publishGameControlsContext,
   isMoveHistoryPopupOpen,
   setMoveHistorySelection,
   setNewBoard,
@@ -1216,13 +949,12 @@ export const {
 
 const matchStart = {
   ...common,
-  ...sessionActions,
   ...model,
   ...liveView,
   ...orientation,
   applyGameplayControlsPreset,
   buildGameSeedForStoredVariant,
-  dismissNotificationBannerIfNeeded,
+  dismissNotificationBannerIfNeeded: hideNotificationBanner,
   loadCurrentGameFromFen,
   resetWagerStateForMatch,
   setEndMatchVisible,
@@ -1263,16 +995,14 @@ export const {
   didUpdateRematchSeriesMetadata,
   failedToCreateRematchProposal,
 } = onlineRematch;
-const puzzles = createPuzzleActions(
-  withGameState({
-    ...matchStart,
-    closeNavigationAndAppearancePopupIfAny,
-    playUndoSound: () => playSounds([Sound.Undo]),
-    setPlaySamePuzzleAgainButtonVisible,
-    showPrimaryAction,
-    showPuzzleInstructions,
-  }),
-);
+const puzzles = createPuzzleActions({
+  ...matchStart,
+  closeNavigationAndAppearancePopupIfAny,
+  playUndoSound: () => playSounds([Sound.Undo]),
+  setPlaySamePuzzleAgainButtonVisible,
+  showPrimaryAction,
+  showPuzzleInstructions,
+});
 const { resetToTheStartOfThePuzzle } = puzzles;
 export const { didSelectPuzzle, playSameCompletedPuzzleAgain } = puzzles;
 
@@ -1284,10 +1014,9 @@ const results = createMatchResults(
     getSessionGuard,
     playResultSound: (won: boolean) =>
       playSounds([won ? Sound.Victory : Sound.Defeat]),
-    publishGameControlsContext,
     showRematchInterface,
     syncInviteBotIntoLocalGameButton,
-    syncWagerOutcome,
+    syncWagerOutcome: applyWagerState,
     updateBoardMoveStatuses,
     updateRatings,
   }),
@@ -1297,6 +1026,7 @@ export const { didClickClaimVictoryByTimerButton } = results;
 export const { didClickConfirmResignButton } = createResignAction(
   withGameState({
     connection,
+    session,
     canHandleLiveBoardInput,
     handleResignStatus,
   }),
@@ -1317,7 +1047,6 @@ const matchEvents = {
   ...boardInput,
   ensureBoardViewInvariants,
   handleResignStatus,
-  publishGameControlsContext,
   applyWagerState,
   setAutomatchVisible,
   setInviteLinkActionVisible,
@@ -1340,7 +1069,6 @@ export const { didReceiveMatchUpdate, didReceiveMatchUpdates } =
       setNavigationListButtonVisible,
       showMoveHistoryButton,
       syncOnlineRematchControls,
-      syncWagerOutcome,
       updateUndoButtonBasedOnGameState,
     }),
   );
@@ -1360,7 +1088,6 @@ export const { setGameLoadStatus, didRecoverMyMatch } = createMatchRecovery(
     setAutomatchWaitingState,
     setEndMatchVisible,
     setHomeVisible,
-    setWatchOnlyState,
     setWatchOnlyVisible,
     shouldPreserveHistoricalViewForCurrentInvite,
     showPrimaryAction,
@@ -1378,37 +1105,15 @@ const lifecycle = createGameSessionLifecycle(session, {
   moves: remoteMoveSync,
   clearTimeouts: clearManagedGameTimeouts,
   resetRematchViewing: rematchViewing.reset,
-  updateMode(changes) {
-    isOnlineGame = changes.isOnlineGame ?? isOnlineGame;
-    isGameWithBot = changes.isGameWithBot ?? isGameWithBot;
-    isWaitingForRematchResponse =
-      changes.isWaitingForRematchResponse ?? isWaitingForRematchResponse;
-    puzzleMode = changes.puzzleMode ?? puzzleMode;
-  },
-  setWatchOnly: setWatchOnlyState,
-  publishContext: publishGameControlsContext,
   setIslandButtonDimmed,
   setAutomatchWaitingState,
   applyRouteControlsPreset,
   applyDisposedControlsPreset,
   applyGameplayControlsPreset,
-  dismissNotificationBanner: dismissNotificationBannerIfNeeded,
+  dismissNotificationBanner: hideNotificationBanner,
   reloadHistory: triggerMoveHistoryPopupReload,
   subscribeToWagerState,
-  onWagerChange() {
-    logWagerDebug("subscription:update", {
-      state: summarizeWagerState(session.currentWagerState),
-    });
-    applyWagerState();
-    if (
-      !shouldDeferWagerStateForUninstalledMatch() &&
-      session.isGameOver &&
-      !(isMoveHistoryPopupOpen() && session.flashbackMode)
-    ) {
-      const outcomeState = syncWagerOutcome();
-      logWagerDebug("subscription:sync-on-gameover", { outcomeState });
-    }
-  },
+  onWagerChange: applyWagerState,
   setCurrentWagerMatch,
   setupBotStrength: () => Board.setBotStrengthControlMode(botAutomoveMode),
   installSeed(route) {
@@ -1453,8 +1158,7 @@ export const { go, disposeGameSession } = lifecycle;
 
 function rematchInLoopMode() {
   return batchGameControlsUpdates(() => {
-    session.isGameOver = false;
-    publishGameControlsContext();
+    session.transition({ isGameOver: false });
     applyGameSeedToCurrentGame(buildRandomGameSeed());
     Board.toggleBoardFlipped();
     playerSideColor =
@@ -1490,8 +1194,7 @@ export function didClickInviteBotIntoLocalGameButton() {
       game.activeColor === MonsRules.Color.White && game.turnNumber === 1;
     session.botScoreReactionPlayedTurns.clear();
     session.isInviteBotIntoLocalGameUnavailable = true;
-    isGameWithBot = true;
-    publishGameControlsContext();
+    session.transition({ mode: "bot" });
     botPlayerColor = MonsRules.Color.Black;
     playerSideColor = MonsRules.Color.White;
     const boardWasFlippedBeforeTransition = Board.isFlipped;
@@ -1515,7 +1218,7 @@ export function didClickInviteBotIntoLocalGameButton() {
       const inviteReactionGuard = getSessionGuard();
       setManagedGameTimeout(
         () => {
-          if (!isGameWithBot || session.isGameOver) {
+          if (!session.isGameWithBot || session.isGameOver) {
             return;
           }
           const reaction = newReactionOfKind("yo");
@@ -1562,7 +1265,7 @@ export const {
   batch: batchGameControlsUpdates,
   showWaiting() {
     applyGameplayControlsPreset("automatchRequest");
-    dismissNotificationBannerIfNeeded();
+    hideNotificationBanner();
     setNavigationListButtonVisible(false);
     Board.hideBoardPlayersInfo();
     Board.removeHighlights();
@@ -1576,12 +1279,13 @@ export const {
 });
 
 function showRematchInterface() {
-  if (isOnlineGame) syncOnlineRematchControls();
-  else if (!isWatchOnly) showPrimaryAction(PrimaryActionType.Rematch);
+  if (session.isOnlineGame) syncOnlineRematchControls();
+  else if (!session.isWatchOnly) showPrimaryAction(PrimaryActionType.Rematch);
 }
 
 export function showItemsAfterChangingAssetsStyle() {
-  game.contentPositions().forEach((position) => {
+  const displayed = session.flashbackMode ? flashbackStateGame : game;
+  displayed.contentPositions().forEach((position) => {
     const location = new Location(position.row, position.column);
     updateLocation(location, session.flashbackMode);
   });
@@ -1700,7 +1404,8 @@ function automove(onAutomoveButtonClick: boolean = false) {
   }
   const sessionGuard = getSessionGuard();
   const isBotTurn =
-    isBotsRoute() || (isGameWithBot && game.activeColor === botPlayerColor);
+    isBotsRoute() ||
+    (session.isGameWithBot && game.activeColor === botPlayerColor);
   const preference: AutomovePreference = onAutomoveButtonClick
     ? "fast"
     : isBotTurn
@@ -1726,7 +1431,7 @@ function automove(onAutomoveButtonClick: boolean = false) {
     if (isBotsRoute()) {
       return;
     }
-    setAutomoveActionEnabled(!isGameWithBot || isPlayerSideTurn());
+    setAutomoveActionEnabled(!session.isGameWithBot || isPlayerSideTurn());
   };
   const pending = pendingAutomoves.get(gameBeforeAutomove);
   if (pending) {
@@ -1736,7 +1441,7 @@ function automove(onAutomoveButtonClick: boolean = false) {
           sessionGuard() &&
           stillCurrent() &&
           !session.isGameOver &&
-          isGameWithBot &&
+          session.isGameWithBot &&
           game.activeColor === botPlayerColor
         ) {
           automove();
@@ -1847,55 +1552,44 @@ export function didClickHomeButton() {
 }
 
 export function didClickStartTimerButton() {
-  if (!canHandleLiveBoardInput()) {
+  if (
+    !canHandleLiveBoardInput() ||
+    session.mode !== "onlinePlayer" ||
+    isPlayerSideTurn()
+  )
     return;
-  }
-  if (isOnlineGame && !isWatchOnly && !isPlayerSideTurn()) {
-    const requestedMatchId = matchTimers.getMatchId();
-    if (!requestedMatchId) {
-      return;
-    }
-    const requestedTurnNumber = game.turnNumber;
-    const sessionGuard = getSessionGuard();
-    connection
-      .startTimer()
-      .then((res) => {
-        if (!sessionGuard()) {
-          return;
-        }
-        if (res.ok) {
-          const activeMatchId = connection.getActiveMatchId();
-          if (activeMatchId && activeMatchId !== requestedMatchId) {
-            return;
-          }
-          if (
-            !activeMatchId &&
-            !connection.matchBelongsToCurrentInvite(requestedMatchId)
-          ) {
-            return;
-          }
-          if (
-            game.turnNumber !== requestedTurnNumber ||
-            isPlayerSideTurn() ||
-            session.isGameOver
-          ) {
-            return;
-          }
-          const timerColor =
-            playerSideColor === MonsRules.Color.White ? "white" : "black";
-          matchTimers.setStash(requestedMatchId, timerColor, res.timer);
-          if (session.boardViewMode === "activeLive") {
-            matchTimers.showCountdown(
-              false,
-              res.timer,
-              timerColor,
-              res.duration,
-            );
-          }
-        }
-      })
-      .catch(() => {});
-  }
+  const matchId = matchTimers.getMatchId();
+  if (!matchId) return;
+  const turn = game.turnNumber;
+  const isCurrent = getSessionGuard();
+  void connection
+    .startTimer()
+    .then((result) => {
+      if (
+        !result.ok ||
+        !isCurrent() ||
+        session.isGameOver ||
+        game.turnNumber !== turn ||
+        isPlayerSideTurn()
+      )
+        return;
+      const active = connection.getActiveMatchId();
+      if (
+        active
+          ? active !== matchId
+          : !connection.matchBelongsToCurrentInvite(matchId)
+      )
+        return;
+      matchTimers.setStash(matchId, playerSideColor, result.timer);
+      if (session.boardViewMode === "activeLive")
+        matchTimers.showCountdown(
+          false,
+          result.timer,
+          playerSideColor,
+          result.duration,
+        );
+    })
+    .catch(() => {});
 }
 
 export function didClickUndoButton() {
@@ -1915,8 +1609,8 @@ export function canChangeEmoji(opponents: boolean): boolean {
   if ((storage.getLoginId("") && !opponents) || isBotsRoute()) {
     return false;
   }
-  if (isOnlineGame || isGameWithBot) {
-    return opponents ? false : !isWatchOnly;
+  if (session.isOnlineGame || session.isGameWithBot) {
+    return opponents ? false : !session.isWatchOnly;
   } else {
     return true;
   }
@@ -1936,14 +1630,14 @@ export function didSelectInputModifier(inputModifier: InputModifier) {
 }
 
 export function didClickSquare(location: Location) {
-  if (puzzleMode) {
+  if (session.puzzleMode) {
     Board.fastForwardInstructionsIfNeeded();
   }
   processInput(AssistedInputKind.None, InputModifier.None, location);
 }
 
 export function didClickOutsideBoard() {
-  if (puzzleMode && Board.fastForwardInstructionsIfNeeded()) {
+  if (session.puzzleMode && Board.fastForwardInstructionsIfNeeded()) {
     return;
   }
   processInput(AssistedInputKind.None, InputModifier.None, undefined, true);
@@ -2041,7 +1735,7 @@ function showScoreReaction(move: CommittedMove) {
     session.winnerByTimerColor,
   );
   if (
-    !isGameWithBot ||
+    !session.isGameWithBot ||
     move.source === "remote" ||
     session.botScoreReactionPlayedTurns.has(game.turnNumber)
   )
@@ -2061,16 +1755,15 @@ function showScoreReaction(move: CommittedMove) {
 }
 
 function finishGame(isVictory: boolean) {
-  if (!isWatchOnly) updateRatings(isVictory);
+  updateRatings(isVictory);
   matchTimers.clearCooldown();
-  session.isGameOver = true;
-  publishGameControlsContext();
-  session.wagerOutcomeAnimationAllowed = !isWatchOnly;
+  session.transition({ isGameOver: true });
+  session.wagerOutcomeAnimationAllowed = !session.isWatchOnly;
   disableAndHideUndoResignAndTimerControls();
   Board.hideTimerCountdownDigits();
   showRematchInterface();
-  syncWagerOutcome();
-  if (puzzleMode) {
+  applyWagerState();
+  if (session.puzzleMode) {
     Board.flashPuzzleSuccess();
     setPlaySamePuzzleAgainButtonVisible(true);
     if (session.selectedProblem)
@@ -2080,12 +1773,12 @@ function finishGame(isVictory: boolean) {
 
 function scheduleBotAfterMove() {
   if (!session.isGameOver) {
-    if (isGameWithBot && game.activeColor === botPlayerColor) {
+    if (session.isGameWithBot && game.activeColor === botPlayerColor) {
       setManagedGameTimeout(
         () => {
           if (
             !session.isGameOver &&
-            isGameWithBot &&
+            session.isGameWithBot &&
             game.activeColor === botPlayerColor
           )
             automove();
@@ -2099,15 +1792,16 @@ function scheduleBotAfterMove() {
   } else if (isBotsRoute()) {
     setManagedGameTimeout(rematchInLoopMode, 1150, getSessionGuard());
   }
-  if (isGameWithBot && !isPlayerSideTurn()) setAutomoveActionEnabled(false);
+  if (session.isGameWithBot && !isPlayerSideTurn())
+    setAutomoveActionEnabled(false);
 }
 
 function handleCommittedMove(move: CommittedMove) {
-  lifecycle.prepareCompletedMove(isOnlineGame);
+  lifecycle.prepareCompletedMove();
   const effects = planMoveEffects(move, {
     flashback: session.flashbackMode,
-    playerColor: isOnlineGame ? playerSideColor : null,
-    puzzleInProgress: puzzleMode && game.winner === undefined,
+    playerColor: session.isOnlineGame ? playerSideColor : null,
+    puzzleInProgress: session.puzzleMode && game.winner === undefined,
   });
   for (const animation of effects.animations) {
     const at = location(animation.at);
@@ -2157,8 +1851,8 @@ function handleCommittedMove(move: CommittedMove) {
   if (effects.victory !== undefined) finishGame(effects.victory);
   if (
     move.source !== "remote" &&
-    !isOnlineGame &&
-    !isGameWithBot &&
+    !session.isOnlineGame &&
+    !session.isGameWithBot &&
     isCreateInviteRoute()
   ) {
     if (move.color === MonsRules.Color.White && game.turnNumber <= 2) {
@@ -2181,7 +1875,7 @@ function handleCommittedMove(move: CommittedMove) {
   if (
     !session.flashbackMode &&
     effects.nextTurn &&
-    ((isOnlineGame && !isWatchOnly) || isGameWithBot) &&
+    (session.mode === "onlinePlayer" || session.isGameWithBot) &&
     isPlayerSideTurn()
   ) {
     Board.popOpponentsEmoji();
@@ -2227,28 +1921,18 @@ function verifyMovesIfNeeded(
 }
 
 function updateRatings(isWin: boolean) {
-  if (!isOnlineGame) {
-    return;
-  }
+  if (session.mode !== "onlinePlayer") return;
 
   void connection.resolveWagerOutcome(isWin).catch(() => {});
 
-  if (!connection.isAutomatch()) {
-    return;
-  }
+  if (!connection.isAutomatch()) return;
 
   void connection.updateRatings().catch(() => {});
 
   const isEventGame =
     connection.isCurrentInviteEventOwned() ||
     !!connection.getCurrentInviteEventId();
-  if (isEventGame) {
-    return;
-  }
-
-  if (!hasBothEthOrSolAddresses()) {
-    return;
-  }
+  if (isEventGame || !hasBothEthOrSolAddresses()) return;
 
   const playerSide = Board.playerSideMetadata.uid;
   const opponentSide = Board.opponentSideMetadata.uid;
@@ -2280,10 +1964,9 @@ function resetWagerStateForMatch(matchId: string | null) {
     return;
   }
   session.wagerMatchId = matchId;
-  clearManagedGameTimeout(session.wagerOutcomeAnimTimer);
-  session.clearWagerOutcome();
+  session.wagerOutcomeAnimationAllowed = false;
+  if (shouldPreserveHistoricalViewForCurrentInvite()) return;
   setCurrentWagerMatch(matchId);
-  session.currentWagerState = getWagerState();
   Board.clearWagerPilesForNewMatch();
 }
 
@@ -2295,33 +1978,29 @@ function preloadRematchScoresAfterGameLoaded() {
   });
 }
 
-function normalizeWagerStakeCount(
-  countValue: unknown,
-  totalValue: unknown,
-): number {
-  const count = Math.round(Number(countValue));
-  if (Number.isFinite(count) && count > 0) {
-    return count;
-  }
-  const total = Math.round(Number(totalValue));
-  if (Number.isFinite(total) && total > 0) {
-    return Math.max(0, Math.round(total / 2));
-  }
-  return 0;
+function wagerStake(count?: number, total?: number) {
+  const stake = Math.round(Number(count));
+  if (Number.isFinite(stake) && stake > 0) return stake;
+  return total && Number.isFinite(total)
+    ? Math.max(0, Math.round(total / 2))
+    : 0;
 }
 
-function isWagerOutcomeAnimationBlocking() {
-  if (!session.wagerOutcomeAnimating) {
-    return false;
-  }
-  if (
-    session.wagerOutcomeAnimTimer !== null ||
-    Board.isWagerWinAnimationPendingOrActive()
-  ) {
-    return true;
-  }
-  session.wagerOutcomeAnimating = false;
-  return false;
+function wagerPayout(state: MatchWagerState) {
+  const { resolved, agreed } = state;
+  if (!resolved) return null;
+  const material = resolved.material || agreed?.material;
+  const countPerSide = wagerStake(
+    resolved.count,
+    resolved.total ?? agreed?.total,
+  );
+  if (!material || !countPerSide) return null;
+  return {
+    matchId: rematchViewing.getSelection()?.matchId ?? session.wagerMatchId,
+    winnerIsOpponent: resolved.winnerId === Board.opponentSideMetadata.uid,
+    material,
+    countPerSide,
+  };
 }
 
 function shouldDeferWagerStateForUninstalledMatch(): boolean {
@@ -2333,214 +2012,66 @@ function shouldDeferWagerStateForUninstalledMatch(): boolean {
   );
 }
 
-function applyWagerState() {
-  logWagerDebug("apply:start", {
-    state: summarizeWagerState(session.currentWagerState),
-  });
-  if (isMoveHistoryPopupOpen() && session.flashbackMode) {
-    logWagerDebug("apply:skip-move-navigation-active");
-    return;
-  }
-  if (session.boardViewMode === "waitingLive") {
-    logWagerDebug("apply:clear-waiting-live");
-    Board.clearWagerPilesForNewMatch();
-    return;
-  }
-  if (
-    session.boardViewMode !== "activeLive" &&
-    session.boardViewMode !== "historicalView"
-  ) {
-    logWagerDebug("apply:clear-non-live-view");
-    Board.clearWagerPilesForNewMatch();
-    return;
-  }
-  if (shouldDeferWagerStateForUninstalledMatch()) {
-    logWagerDebug("apply:skip-match-not-installed");
-    return;
-  }
-  const isHistoricalView = session.boardViewMode === "historicalView";
-  if (!session.currentWagerState) {
-    logWagerDebug("apply:clear-no-state");
-    Board.clearWagerPiles();
-    return;
-  }
-
-  if (session.currentWagerState.blocked) {
-    Board.clearWagerPiles();
-    return;
-  }
-  if (session.currentWagerState.resolved) {
-    if (
-      session.isGameOver ||
-      session.isReconnect ||
-      isWatchOnly ||
-      isHistoricalView
-    ) {
-      const outcomeState = syncWagerOutcome();
-      logWagerDebug("apply:resolved-branch", { outcomeState });
-      if (outcomeState === "shown" || outcomeState === "deferred") {
-        return;
-      }
-    } else {
-      logWagerDebug("apply:resolved-skipped-not-eligible");
-      return;
-    }
-  }
-
-  if (
-    session.currentWagerState.agreed &&
-    session.currentWagerState.agreed.material
-  ) {
-    const stakeCount = normalizeWagerStakeCount(
-      session.currentWagerState.agreed.count,
-      session.currentWagerState.agreed.total,
-    );
-    if (stakeCount > 0) {
-      logWagerDebug("apply:show-agreed", {
-        material: session.currentWagerState.agreed.material,
-        stakeCount,
-      });
-      Board.setWagerPiles({
-        player: {
-          material: session.currentWagerState.agreed.material,
-          count: stakeCount,
-          pending: false,
-        },
-        opponent: {
-          material: session.currentWagerState.agreed.material,
-          count: stakeCount,
-          pending: false,
-        },
-      });
-      return;
-    }
-  }
-  if (isHistoricalView) {
-    logWagerDebug("apply:clear-historical-non-settled");
-    Board.clearWagerPiles();
-    return;
-  }
-
-  const proposals = session.currentWagerState.proposals || {};
-  const playerUid = Board.playerSideMetadata.uid;
-  const opponentUid = Board.opponentSideMetadata.uid;
-  const playerProposal =
-    playerUid && proposals[playerUid] ? proposals[playerUid] : null;
-  const opponentProposal =
-    opponentUid && proposals[opponentUid] ? proposals[opponentUid] : null;
-  if (!playerProposal && !opponentProposal) {
-    logWagerDebug("apply:clear-no-proposals");
-    Board.clearWagerPiles();
-    return;
-  }
-  logWagerDebug("apply:show-proposals", {
-    playerProposal: playerProposal
-      ? { material: playerProposal.material, count: playerProposal.count }
-      : null,
-    opponentProposal: opponentProposal
-      ? { material: opponentProposal.material, count: opponentProposal.count }
-      : null,
-    playerUid,
-    opponentUid,
-  });
-  Board.setWagerPiles({
-    player: playerProposal
-      ? {
-          material: playerProposal.material,
-          count: playerProposal.count,
-          pending: true,
-        }
-      : null,
-    opponent: opponentProposal
-      ? {
-          material: opponentProposal.material,
-          count: opponentProposal.count,
-          pending: true,
-        }
-      : null,
-  });
+function updateWagerDisplayForMoveNavigation(index: number, total: number) {
+  if (shouldDeferWagerStateForUninstalledMatch()) return;
+  const state = getWagerState();
+  const payout = state && !state.blocked && wagerPayout(state);
+  if (!payout) return;
+  if (index === total - 1) return Board.showResolvedWager(payout, true);
+  Board.suppressWagerPileTransition();
+  const pile = { material: payout.material, count: payout.countPerSide };
+  Board.setWagerPiles({ player: pile, opponent: pile });
 }
 
-function syncWagerOutcome(): "shown" | "deferred" | "invalid" {
-  if (isMoveHistoryPopupOpen() && session.flashbackMode) return "deferred";
-  if (!session.currentWagerState || !session.currentWagerState.resolved) {
-    logWagerDebug("sync:invalid-missing-resolved");
-    return "invalid";
+function applyWagerState() {
+  if (session.flashbackMode && typeof getMoveHistorySelection() === "number")
+    return;
+  if (session.boardViewMode === "waitingLive")
+    return Board.clearWagerPilesForNewMatch();
+  if (shouldDeferWagerStateForUninstalledMatch()) return;
+
+  const state = getWagerState();
+  if (!state || state.blocked) return Board.clearWagerPiles();
+  const live = session.boardViewMode === "activeLive";
+  const payout = wagerPayout(state);
+  if (payout) {
+    if (
+      live &&
+      !session.isGameOver &&
+      !session.isReconnect &&
+      !session.isWatchOnly
+    )
+      return;
+    const animate =
+      live &&
+      session.isGameOver &&
+      session.wagerOutcomeAnimationAllowed &&
+      !session.isWatchOnly;
+    if (!animate && Board.isWagerWinAnimationPendingOrActive(payout)) return;
+    if (animate) session.wagerOutcomeAnimationAllowed = false;
+    return Board.showResolvedWager(payout, animate);
   }
-  const resolved = session.currentWagerState.resolved;
-  const material =
-    resolved.material || session.currentWagerState.agreed?.material || null;
-  if (!material) {
-    logWagerDebug("sync:invalid-missing-material", {
-      resolved: summarizeWagerState(session.currentWagerState).resolved,
-    });
-    return "invalid";
+
+  const { agreed, proposals } = state;
+  if (agreed?.material) {
+    const count = wagerStake(agreed.count, agreed.total);
+    if (count) {
+      const pile = { material: agreed.material, count };
+      return Board.setWagerPiles({ player: pile, opponent: pile });
+    }
   }
-  const stakeCount = normalizeWagerStakeCount(
-    resolved.count,
-    resolved.total ?? session.currentWagerState.agreed?.total,
-  );
-  if (!stakeCount) {
-    logWagerDebug("sync:invalid-zero-stake", {
-      resolved: summarizeWagerState(session.currentWagerState).resolved,
-    });
-    return "invalid";
-  }
-  const winnerIsOpponent = resolved.winnerId === Board.opponentSideMetadata.uid;
-  const shouldAnimate =
-    session.isGameOver &&
-    session.wagerOutcomeAnimationAllowed &&
-    !isWatchOnly &&
-    !session.wagerOutcomeShown;
-  const outcomeAnimationBlocking = isWagerOutcomeAnimationBlocking();
-  logWagerDebug("sync:computed", {
-    material,
-    stakeCount,
-    winnerIsOpponent,
-    shouldAnimate,
-    winnerId: resolved.winnerId,
-    boardOpponentUid: Board.opponentSideMetadata.uid,
-    boardPlayerUid: Board.playerSideMetadata.uid,
-    wagerOutcomeShown: session.wagerOutcomeShown,
-    wagerOutcomeAnimating: outcomeAnimationBlocking,
-    wagerOutcomeAnimationAllowed: session.wagerOutcomeAnimationAllowed,
+  if (!live || !proposals) return Board.clearWagerPiles();
+  const player = proposals[Board.playerSideMetadata.uid];
+  const opponent = proposals[Board.opponentSideMetadata.uid];
+  if (!player && !opponent) return Board.clearWagerPiles();
+  Board.setWagerPiles({
+    player: player ? { ...player, pending: true } : null,
+    opponent: opponent ? { ...opponent, pending: true } : null,
   });
-  if (shouldAnimate) {
-    if (outcomeAnimationBlocking) {
-      logWagerDebug("sync:deferred-animating");
-      return "deferred";
-    }
-    session.wagerOutcomeAnimating = true;
-    if (session.wagerOutcomeAnimTimer !== null) {
-      clearManagedGameTimeout(session.wagerOutcomeAnimTimer);
-    }
-    Board.showResolvedWager(winnerIsOpponent, material, stakeCount, true);
-    session.wagerOutcomeShown = true;
-    const wagerOutcomeGuard = getSessionGuard();
-    session.wagerOutcomeAnimTimer = setManagedGameTimeout(
-      () => {
-        session.wagerOutcomeAnimTimer = null;
-        if (!Board.isWagerWinAnimationPendingOrActive()) {
-          session.wagerOutcomeAnimating = false;
-        }
-      },
-      900,
-      wagerOutcomeGuard,
-    );
-    logWagerDebug("sync:shown-animated");
-    return "shown";
-  }
-  if (outcomeAnimationBlocking) {
-    logWagerDebug("sync:deferred-existing-animation");
-    return "deferred";
-  }
-  Board.showResolvedWager(winnerIsOpponent, material, stakeCount, false);
-  logWagerDebug("sync:shown-static");
-  return "shown";
 }
 
 function getMoveTargetOrReconnect(): { matchId: string | null } | null {
-  if (!isOnlineGame) {
+  if (!session.isOnlineGame) {
     session.resetReconnectRequest();
     return { matchId: null };
   }
@@ -2571,7 +2102,7 @@ function getMoveTargetOrReconnect(): { matchId: string | null } | null {
 }
 
 function handleStaleOnlineLocalOutput(expectedMatchId: string | null): boolean {
-  if (!isOnlineGame || !expectedMatchId) {
+  if (!session.isOnlineGame || !expectedMatchId) {
     return false;
   }
   const activeMatchId = connection.getActiveMatchId();
@@ -2681,80 +2212,17 @@ function location(positionModel: MonsRules.Position): Location {
   return new Location(positionModel.row, positionModel.column);
 }
 
-const getKnownObservedMatchOwnUid = (): string => {
-  const sameProfileUid = connection.getSameProfilePlayerUid();
-  if (sameProfileUid && sameProfileUid !== "") {
-    return sameProfileUid;
-  }
-  return Board.playerSideMetadata.uid || "";
-};
-
-const warnObservedMatchSideFallbackIfNeeded = (
-  matchId: string,
-  matchPlayerUid: string,
-  knownOwnUid: string,
-  knownOpponentUid: string,
-): void => {
-  if (!boardViewDebugLogsEnabled) {
-    return;
-  }
-  const warningKey = `${matchId}:${matchPlayerUid}:${knownOwnUid}:${knownOpponentUid}`;
-  if (warningKey === session.lastObservedMatchSideFallbackWarningKey) {
-    return;
-  }
-  session.lastObservedMatchSideFallbackWarningKey = warningKey;
-  console.warn(
-    "[board-view] fallback opponent-side classification for observed match",
-    {
-      matchId,
-      matchPlayerUid,
-      knownOwnUid,
-      knownOpponentUid,
-      isReconnect: session.isReconnect,
-    },
-  );
-};
-
-function isObservedMatchOpponentSide(
-  match: Match,
-  matchPlayerUid: string,
-  matchId: string,
-): boolean {
-  if (isWatchOnly) {
-    return match.color === "black";
-  }
-  if (!session.isReconnect) {
-    return true;
-  }
-  const knownOwnUid = getKnownObservedMatchOwnUid();
-  if (knownOwnUid && matchPlayerUid === knownOwnUid) {
-    return false;
-  }
-  const knownOpponentUid = Board.opponentSideMetadata.uid || "";
-  if (knownOpponentUid && matchPlayerUid === knownOpponentUid) {
-    return true;
-  }
-  const observedColor = toMonsColor(match.color);
-  if (observedColor !== undefined) {
-    return observedColor !== playerSideColor;
-  }
-  if (knownOwnUid && matchPlayerUid && matchPlayerUid !== knownOwnUid) {
-    return true;
-  }
-  warnObservedMatchSideFallbackIfNeeded(
-    matchId,
-    matchPlayerUid,
-    knownOwnUid,
-    knownOpponentUid,
-  );
-  return true;
+function isObservedMatchOpponentSide(match: Match, uid: string): boolean {
+  return session.isWatchOnly
+    ? match.color === MonsRules.Color.Black
+    : uid !== connection.getSameProfilePlayerUid();
 }
 
 function prepareInitialGameHydration(
   match: Match,
   matchId: string,
 ): InitialGameHydration | null {
-  if (session.isReconnect || isWatchOnly) {
+  if (session.isReconnect || session.isWatchOnly) {
     const pair = connection.getCachedHistoricalMatchPair(matchId);
     if (!pair) {
       return null;
@@ -2804,18 +2272,18 @@ function didConnectTo(
   const incomingIsOpponentSide = isObservedMatchOpponentSide(
     match,
     matchPlayerUid,
-    matchId,
   );
+  session.transition({
+    mode: session.isWatchOnly ? "spectator" : "onlinePlayer",
+    boardViewMode: shouldRenderLiveBoard ? "activeLive" : "historicalView",
+  });
   if (shouldRenderLiveBoard) {
     rematchViewing.clearSelection();
-    session.boardViewMode = "activeLive";
     nextBoardRenderSession();
   }
   resetWagerStateForMatch(matchId);
   session.botScoreReactionPlayedTurns.clear();
   resetLocalRematchSeriesState();
-  isOnlineGame = true;
-  publishGameControlsContext();
   session.currentInputs = [];
   if (shouldRenderLiveBoard) {
     applyBoardUiForCurrentView();
@@ -2824,23 +2292,21 @@ function didConnectTo(
     connection.setWagerViewMatchId(rematchViewing.getSelection()!.matchId);
   }
 
-  if (isWatchOnly) {
+  if (session.isWatchOnly) {
     playerSideColor = MonsRules.Color.White;
   } else {
     playerSideColor = incomingIsOpponentSide
       ? match.color === "white"
         ? MonsRules.Color.Black
         : MonsRules.Color.White
-      : match.color === "white"
-        ? MonsRules.Color.White
-        : MonsRules.Color.Black;
+      : match.color;
     if (shouldRenderLiveBoard) {
       Board.setupPlayerId(matchPlayerUid, incomingIsOpponentSide);
     }
   }
 
   if (shouldRenderLiveBoard) {
-    if (isWatchOnly && trustedPair) {
+    if (session.isWatchOnly && trustedPair) {
       setupWatchOnlyPlayersFromMatchPair(trustedPair);
     } else {
       Board.updateEmojiAndAuraIfNeeded(
@@ -2962,7 +2428,7 @@ export function didClickInviteActionButtonBeforeThereIsInviteReady() {
   setBrushAndNavigationButtonDimmed(true);
   setAutomatchVisible(false);
   setBotGameOptionVisible(false);
-  dismissNotificationBannerIfNeeded();
+  hideNotificationBanner();
   setNavigationListButtonVisible(false);
   setAutomoveActionVisible(false);
   showMoveHistoryButton(false);
@@ -3011,7 +2477,7 @@ export function didReceiveInviteReactionUpdate(
   ) {
     return;
   }
-  if (isWatchOnly) {
+  if (session.isWatchOnly) {
     const activeMatchId = connection.getActiveMatchId();
     if (!activeMatchId || reaction.matchId !== activeMatchId) {
       return;
@@ -3024,27 +2490,30 @@ export function didReceiveInviteReactionUpdate(
     return;
   }
   session.processedVoiceReactions.add(reaction.uuid);
-  if ((!session.didConnect && !isWaitingForRematchResponse) || !isOnlineGame) {
+  if (
+    (!session.didConnect && !session.isWaitingForRematchResponse) ||
+    !session.isOnlineGame
+  ) {
     return;
   }
-  if (!isWatchOnly) {
+  if (!session.isWatchOnly) {
     const myUid = connection.getSameProfilePlayerUid();
     if (myUid && senderUid === myUid) {
       return;
     }
   }
   const currentTime = Date.now();
-  const watchOnlyAllowed = isWatchOnly
+  const watchOnlyAllowed = session.isWatchOnly
     ? remoteMoveSync.hasInitializedBothSides()
     : false;
-  const regularAllowed = isWatchOnly
+  const regularAllowed = session.isWatchOnly
     ? false
     : currentTime - session.lastReactionTime > 5000;
   if (!watchOnlyAllowed && !regularAllowed) {
     return;
   }
   let showReactionAtOpponentSide = true;
-  if (isWatchOnly) {
+  if (session.isWatchOnly) {
     if (senderUid === Board.opponentSideMetadata.uid) {
       showReactionAtOpponentSide = true;
     } else if (senderUid === Board.playerSideMetadata.uid) {
@@ -3066,7 +2535,7 @@ export function didReceiveInviteReactionUpdate(
 
 export function enterWatchOnlyMode(reuseInitialIdentity = false) {
   batchGameControlsUpdates(() => {
-    setWatchOnlyState(true);
+    session.transition({ mode: "spectator" });
     setWatchOnlyVisible(true);
   });
   void refreshSpectatorMining(
@@ -3085,16 +2554,16 @@ export function enterWatchOnlyMode(reuseInitialIdentity = false) {
 
 bindGameInputRuntime({
   get isOnlineGame() {
-    return isOnlineGame;
+    return session.isOnlineGame;
   },
   get isWatchOnly() {
-    return isWatchOnly;
+    return session.isWatchOnly;
   },
   get isGameWithBot() {
-    return isGameWithBot;
+    return session.isGameWithBot;
   },
   get isWaitingForRematchResponse() {
-    return isWaitingForRematchResponse;
+    return session.isWaitingForRematchResponse;
   },
   didClickSquare,
   didClickOutsideBoard,

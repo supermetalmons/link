@@ -74,7 +74,6 @@ import { instructor } from "../assets/talkingDude";
 import { loadGameAssets } from "../assets/gameAssetsLoader";
 import { launchConfetti, stopConfetti } from "./confetti";
 import { soundPlayer } from "../utils/SoundPlayer";
-import type { MaterialName } from "../services/rocksMiningService";
 import {
   decrementLifecycleCounter,
   incrementLifecycleCounter,
@@ -92,7 +91,6 @@ import {
   setManagedBoardTimeout,
 } from "./boardRuntimeScheduler";
 import { createBoardAnimationRuntime } from "./boardAnimationRuntime";
-import type { WagerRenderState, WagerSlotLayoutMap } from "./boardWagerModels";
 import type { BotAutomoveMode } from "./botAutomoveMode";
 
 export { WAGER_WIN_PILE_SCALE } from "./boardWagerModels";
@@ -376,27 +374,17 @@ const boardAnimations = createBoardAnimationRuntime({
 
 const { wagers: wagerRuntime, instructions } = boardAnimations;
 
-export function setWagerRenderHandler(
-  handler: ((state: WagerRenderState) => void) | null,
-) {
-  wagerRuntime.setWagerRenderHandler(handler);
-}
-
-export function setWagerSlotLayouts(
-  layouts: WagerSlotLayoutMap,
-  layoutRevision: number,
-): void;
-export function setWagerSlotLayouts(layouts: null): void;
-export function setWagerSlotLayouts(
-  layouts: WagerSlotLayoutMap | null,
-  layoutRevision?: number,
-) {
-  if (layouts) {
-    wagerRuntime.setWagerSlotLayouts(layouts, layoutRevision!);
-  } else {
-    wagerRuntime.setWagerSlotLayouts(null);
-  }
-}
+export const {
+  setWagerRenderHandler,
+  setWagerSlotLayouts,
+  markWagerInitialStateReceived,
+  suppressWagerPileTransition,
+  isWagerWinAnimationPendingOrActive,
+  clearWagerPiles,
+  clearWagerPilesForNewMatch,
+  setWagerPiles,
+  showResolvedWager,
+} = wagerRuntime;
 
 const trackWavesInterval = (intervalId: number) => {
   wavesIntervalIds.add(intervalId);
@@ -2434,51 +2422,6 @@ const updateLayout = () => {
   wagerRuntime.updateLayout();
   emitBoardPlayerInfoOverlayState();
 };
-
-export function markWagerInitialStateReceived() {
-  wagerRuntime.markWagerInitialStateReceived();
-}
-
-export function suppressWagerPileTransition() {
-  wagerRuntime.suppressWagerPileTransition();
-}
-
-export function isWagerWinAnimationPendingOrActive() {
-  return wagerRuntime.isWagerWinAnimationPendingOrActive();
-}
-
-export function clearWagerPiles() {
-  wagerRuntime.clearWagerPiles();
-}
-
-export function clearWagerPilesForNewMatch() {
-  wagerRuntime.clearWagerPilesForNewMatch();
-}
-
-export function setWagerPiles(state: {
-  player?: { material: MaterialName; count: number; pending?: boolean } | null;
-  opponent?: {
-    material: MaterialName;
-    count: number;
-    pending?: boolean;
-  } | null;
-}) {
-  wagerRuntime.setWagerPiles(state);
-}
-
-export function showResolvedWager(
-  winnerIsOpponent: boolean,
-  material: MaterialName,
-  countPerSide: number,
-  animate: boolean,
-) {
-  wagerRuntime.showResolvedWager(
-    winnerIsOpponent,
-    material,
-    countPerSide,
-    animate,
-  );
-}
 
 function doNotShowAvatarPlaceholderAgain(opponent: boolean) {
   if (opponent) {

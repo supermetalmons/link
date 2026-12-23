@@ -59,7 +59,10 @@ function harness({
   const noop = () => {};
   const session = createTestSession();
   session.didConnect = connected;
-  session.boardViewMode = historical ? "historicalView" : "activeLive";
+  session.transition({
+    mode: isWatchOnly ? "spectator" : "onlinePlayer",
+    boardViewMode: historical ? "historicalView" : "activeLive",
+  });
   const dependencies = {
     /** @template T @param {() => T} work */
     batchGameControlsUpdates: (work) => work(),
@@ -67,8 +70,6 @@ function harness({
     currentGameVariant: new Game().variant,
     playerSideColor: Color.White,
     session,
-    isWaitingForRematchResponse: false,
-    publishGameControlsContext: noop,
     restoreLiveBoardView: noop,
     prepareLiveBoardView: noop,
     playConnectionSound: noop,
@@ -85,7 +86,6 @@ function harness({
       const captured = sessionVersion;
       return () => captured === sessionVersion;
     },
-    isWatchOnly,
     isMoveHistoryPopupOpen: () => false,
     getHistoricalWinnerByTimerColor: () => undefined,
     getHistoricalResignedColor: () => undefined,
@@ -100,7 +100,6 @@ function harness({
     ensureBoardViewInvariants: noop,
     isObservedMatchOpponentSide: () => true,
     applyWagerState: noop,
-    syncWagerOutcome: noop,
     triggerMoveHistoryPopupReload: () => popupReloads++,
     matchTimers: {
       setStash: noop,
@@ -117,7 +116,7 @@ function harness({
     ) => {
       assert.equal(onConnect, false);
       assert.equal(shouldRenderLiveBoard, !historical);
-      session.isGameOver = true;
+      session.transition({ isGameOver: true });
       surrendered.push({
         color: color === "self" ? dependencies.playerSideColor : color,
         fen: dependencies.game.toFen(),
@@ -209,7 +208,7 @@ function harness({
     install: (nextGame) => {
       model.installCurrentGameModel(nextGame);
       remoteMoveSync.setProcessedCounts(0, 0);
-      session.isGameOver = false;
+      session.transition({ isGameOver: false });
     },
   };
   const control = Object.assign(api, {

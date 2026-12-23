@@ -314,7 +314,13 @@ test("board disposal cancels all three owners once and allows new timers", (t) =
 test("board disposal cancels tutorial and win animation owners without leaking managed frames on reuse", (t) => {
   const h = harness(t);
   h.startTextAnimation("unfinished instructions");
-  h.showResolvedWager(false, "dust", 2, true);
+  const payout = {
+    matchId: "match",
+    winnerIsOpponent: false,
+    material: player.material,
+    countPerSide: player.count,
+  };
+  h.showResolvedWager(payout, true);
   assert.equal(h.pending(), 1);
   assert.equal(h.counter(), 1);
   assert.equal(h.pendingFrames(), 1);
@@ -330,7 +336,7 @@ test("board disposal cancels tutorial and win animation owners without leaking m
   assert.equal(h.renders.length, renderCount);
 
   h.attachPresentation();
-  h.showResolvedWager(true, "dust", 2, true);
+  h.showResolvedWager({ ...payout, winnerIsOpponent: true }, true);
   assert.equal(h.frameCounter(), 1);
   h.frame(400);
   assert.equal(required(h.latestRender()).winAnimationActive, true);

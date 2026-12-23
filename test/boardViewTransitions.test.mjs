@@ -21,8 +21,6 @@ const { createGameControlsState } =
   await import("../src/ui/controls/bottomControlsState.ts");
 const timerConfig = { duration: 60, progress: 15, requestDate: 1000 };
 
-const { createGameSessionContext } =
-  await import("../src/game/gameplaySession.ts");
 const { createBoardInput } = await import("../src/game/boardOrientation.ts");
 const { createBoardViewControls, createLiveBoardView } =
   await import("../src/game/boardViewController.ts");
@@ -38,7 +36,7 @@ const { createHistorySelection } =
  * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} MatchPair
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
  * @typedef {import("../src/ui/controls/bottomControlsState.ts").GameControlsState} ControlsState
- * @typedef {Pick<ControlsSnapshot["context"], "boardViewMode" | "isOnlineGame" | "isWatchOnly" | "isGameWithBot" | "isGameOver" | "puzzleMode"> & Pick<ReturnType<typeof createTestSession>, "flashbackMode" | "isReconnect" | "didStartLocalGame"> & { isWaitingForRematchResponse: boolean }} ViewOptions
+ * @typedef {Parameters<ReturnType<typeof createTestSession>["transition"]>[0] & Pick<ReturnType<typeof createTestSession>, "flashbackMode" | "isReconnect" | "didStartLocalGame">} ViewOptions
  * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "flashbackMode" | "currentInputs" | "moveHistoryFlipOverrideEnabled"> & { flashbackStateGame: Game | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
  * @typedef {{ state(): HarnessState, setWaiting(value: boolean): void, wait(): void, restore(): void, prepareLocal(): void, history(matchId: string, pair: MatchPair, game: Game, sessionId: number): boolean, applyUi(): void, selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity }} HarnessApi
  * @typedef {{ name: string, args: unknown[], state: HarnessState, snapshot: ControlsSnapshot, notifications: number }} RecordedEvent
@@ -62,11 +60,13 @@ function harness(
 ) {
   /** @type {RecordedEvent[]} */
   const events = [];
-  /** @type {(Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>)[]} */
-  const contexts = [];
   const session = createTestSession();
-  session.boardViewMode = overrides.boardViewMode ?? "historicalView";
-  session.isGameOver = overrides.isGameOver ?? true;
+  session.transition({
+    mode: overrides.mode ?? "onlinePlayer",
+    boardViewMode: overrides.boardViewMode ?? "historicalView",
+    isGameOver: overrides.isGameOver ?? true,
+    isWaitingForRematchResponse: overrides.isWaitingForRematchResponse ?? false,
+  });
   session.isReconnect = overrides.isReconnect ?? false;
   session.didStartLocalGame = overrides.didStartLocalGame ?? false;
   session.boardRenderSessionId = 5;
@@ -75,15 +75,11 @@ function harness(
   session.moveHistoryFlipOverrideEnabled = true;
   session.moveHistoryFlipOverrideSessionId = 5;
   session.moveHistoryFlipOverrideBaseBoardFlipped = false;
-  const isOnlineGame = overrides.isOnlineGame ?? true;
-  const isWatchOnly = overrides.isWatchOnly ?? false;
   const controlsStore = createGameControlsStore(timerConfig);
-  controlsStore.updateContext({
-    isOnlineGame,
-    isWatchOnly,
-    isGameOver: session.isGameOver,
-    boardViewMode: session.boardViewMode,
-    sessionId: 1,
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isSeriesEnded: () => false,
+    updateGameControlsContext: controlsStore.updateContext,
   });
   controlsStore.updatePresentation({ gameControls: initialControls });
   /**
@@ -119,11 +115,11 @@ function harness(
     };
   let seedingTimer = true;
   const timerHarness = createMatchTimerHarness(
-    { activeMatchId: "live", isOnlineGame },
+    { activeMatchId: "live", isOnlineGame: session.isOnlineGame },
     () => ({
       boardViewMode: seedingTimer ? "historicalView" : session.boardViewMode,
       isReconnect: session.isReconnect,
-      isWatchOnly,
+      isWatchOnly: session.isWatchOnly,
       isGameOver: session.isGameOver,
     }),
     (event) => {
@@ -181,25 +177,11 @@ function harness(
         timerHarness.controller.cancelVictoryClaim();
       },
     },
-    getCurrentSessionId: () => 1,
-    isGameConnectionBound: () => false,
     batchGameControlsUpdates: controlsStore.batchUpdates,
-    updateGameControlsContext: (
-      /** @type {Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>} */ context,
-    ) => {
-      controlsStore.updateContext(context);
-      contexts.push(context);
-    },
     session,
-    isOnlineGame,
-    isWatchOnly,
-    isWaitingForRematchResponse: overrides.isWaitingForRematchResponse ?? false,
-    puzzleMode: overrides.puzzleMode ?? false,
-    isGameWithBot: overrides.isGameWithBot ?? false,
     boardViewDebugLogsEnabled: false,
     flashbackStateGame: labelledGame("old"),
     game: new Game(),
-    watchOnlyListeners: new Set(),
     showPrimaryAction: record("showPrimaryAction"),
     showResignButton() {
       controlsStore.dispatchGameControls({ type: "showResign" });
@@ -303,23 +285,23 @@ function harness(
     },
   };
 
-  const context = Object.assign(
-    dependencies,
-    createGameSessionContext(dependencies),
-    createBoardInput(dependencies),
-  );
+  const context = Object.assign(dependencies, createBoardInput(dependencies));
   const rematch = Object.assign(context, createOnlineRematchControls(context));
   const controls = Object.assign(rematch, createBoardViewControls(rematch));
   const live = createLiveBoardView(controls);
   const navigation = createRematchNavigation(controls);
   api = {
     state: () => ({
-      ...session,
+      boardViewMode: session.boardViewMode,
+      boardRenderSessionId: session.boardRenderSessionId,
+      flashbackMode: session.flashbackMode,
+      currentInputs: session.currentInputs,
+      moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
       flashbackStateGame: controls.flashbackStateGame,
       selection: rematchViewing.getSelection(),
     }),
     setWaiting: (value) => {
-      controls.isWaitingForRematchResponse = value;
+      session.transition({ isWaitingForRematchResponse: value });
     },
     wait: live.enterWaitingLiveView,
     restore: live.restoreLiveBoardView,
@@ -342,7 +324,6 @@ function harness(
     endSeries: controls.didReceiveRematchesSeriesEndIndicator,
     controlsStore,
     observedSnapshots,
-    contexts,
     events,
     controls: () => controlsStore.getSnapshot().presentation.gameControls,
     names: () => events.map(({ name }) => name),
@@ -380,7 +361,10 @@ test("waiting entry clears historical input and orientation before waiting UI an
   assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
   assert.ok(h.events.every(({ notifications }) => notifications === 0));
   assertLivePreparation(h, "waitingLive");
-  assert.equal(required(h.contexts.at(-1)).boardViewMode, "waitingLive");
+  assert.equal(
+    h.controlsStore.getSnapshot().context.boardViewMode,
+    "waitingLive",
+  );
   assert.deepEqual(h.names().slice(5), [
     "cancelTimerVictoryClaim",
     "runMonsBoardAsDisplayWaitingAnimation",
@@ -412,7 +396,10 @@ test("active restoration refreshes appearance before rendering and restores time
     true,
   );
   assertLivePreparation(h, "activeLive");
-  assert.equal(required(h.contexts.at(-1)).boardViewMode, "activeLive");
+  assert.equal(
+    h.controlsStore.getSnapshot().context.boardViewMode,
+    "activeLive",
+  );
   const refreshIndex = h.names().indexOf("refreshDisplayedMatchPresentation");
   assert.deepEqual(h.names().slice(refreshIndex), [
     "refreshDisplayedMatchPresentation",
@@ -472,15 +459,15 @@ test("syncLiveControls restores the reconnect cooldown and publishes once per tu
 });
 
 test("spectator turns and inactive boards preserve existing controls", () => {
-  for (const overrides of [
-    { isWatchOnly: true, isGameOver: false },
-    { isOnlineGame: false, didStartLocalGame: false, isGameOver: false },
-    { isGameOver: true },
-  ]) {
+  for (const overrides of /** @type {const} */ ([
+    { mode: "spectator", isGameOver: false },
+    { mode: "local", didStartLocalGame: false, isGameOver: false },
+    { mode: "onlinePlayer", isGameOver: true },
+  ])) {
     const h = harness({ ...overrides, boardViewMode: "activeLive" });
     const before = h.controlsStore.getSnapshot();
     h.syncLiveControls({ type: "restore", timerRestored: false });
-    if (overrides.isWatchOnly) {
+    if (overrides.mode === "spectator") {
       h.syncLiveControls({ type: "connect", matchId: "live" });
       h.syncLiveControls({ type: "turn" });
     }
@@ -535,7 +522,10 @@ test("returning from history keeps timer controls hidden for future or malformed
 
 test("history restores a running countdown and follows a turn change without giving spectators controls", () => {
   for (const isWatchOnly of [false, true]) {
-    const h = harness({ isGameOver: false, isWatchOnly });
+    const h = harness({
+      isGameOver: false,
+      mode: isWatchOnly ? "spectator" : "onlinePlayer",
+    });
     const { controller, context, timers, events } = h.timerHarness;
     controller.seed("live", [
       { color: "white", timer: formatMatchTimer(context.turnNumber, 11_000) },
@@ -577,21 +567,21 @@ test("history restores a running countdown and follows a turn change without giv
 });
 
 test("local restoration hides Resign in puzzles and disables Automove during the bot's turn", () => {
-  for (const { bot, playerTurn, puzzle, enabled } of [
-    { bot: true, playerTurn: false, puzzle: false, enabled: false },
-    { bot: true, playerTurn: true, puzzle: false, enabled: true },
-    { bot: false, playerTurn: false, puzzle: false, enabled: true },
-    { bot: false, playerTurn: false, puzzle: true, enabled: true },
-  ]) {
+  for (const { mode, playerTurn, enabled } of /** @type {const} */ ([
+    { mode: "bot", playerTurn: false, enabled: false },
+    { mode: "bot", playerTurn: true, enabled: true },
+    { mode: "local", playerTurn: false, enabled: true },
+    { mode: "puzzle", playerTurn: false, enabled: true },
+  ])) {
     const h = harness({
-      isOnlineGame: false,
+      mode,
       isGameOver: false,
       didStartLocalGame: true,
-      isGameWithBot: bot,
-      puzzleMode: puzzle,
     });
     h.timerHarness.context.isPlayerSideTurn = playerTurn;
-    h.controlsStore.updatePresentation({ voiceReactionVisible: !bot });
+    h.controlsStore.updatePresentation({
+      voiceReactionVisible: mode !== "bot",
+    });
     h.controlsStore.dispatchGameControls({
       type: "setAutomoveEnabled",
       enabled: !enabled,
@@ -599,9 +589,9 @@ test("local restoration hides Resign in puzzles and disables Automove during the
     h.restore();
     const { presentation } = h.controlsStore.getSnapshot();
     assert.equal(presentation.moveHistoryVisible, true);
-    assert.equal(presentation.voiceReactionVisible, bot);
+    assert.equal(presentation.voiceReactionVisible, mode === "bot");
     assert.equal(h.controls().undo.visible, true);
-    assert.equal(h.controls().resignVisible, !puzzle);
+    assert.equal(h.controls().resignVisible, mode !== "puzzle");
     assert.deepEqual(h.controls().automove, { visible: true, enabled });
     assert.equal(h.controls().timer.mode, "hidden");
   }
@@ -633,10 +623,18 @@ test("ending a pending rematch restores the live view and timer in a single cont
   const h = harness({ isWaitingForRematchResponse: true });
   h.wait();
   assert.equal(h.state().boardViewMode, "waitingLive");
+  assert.equal(
+    h.controlsStore.getSnapshot().context.isWaitingForRematchResponse,
+    true,
+  );
   h.events.length = 0;
   h.observedSnapshots.length = 0;
   h.endSeries();
   assert.equal(h.state().boardViewMode, "activeLive");
+  assert.equal(
+    h.controlsStore.getSnapshot().context.isWaitingForRematchResponse,
+    false,
+  );
   assert.equal(h.state().selection, null);
   assert.equal(
     h.controlsStore.getSnapshot().presentation.endMatchConfirmed,
@@ -648,7 +646,7 @@ test("ending a pending rematch restores the live view and timer in a single cont
 });
 
 test("new local preparation stops after base UI without restoring the previous game's timer or appearance", () => {
-  const h = harness({ isOnlineGame: false });
+  const h = harness({ mode: "local" });
   h.prepareLocal();
   assertLivePreparation(h, "activeLive");
   assert.equal(h.names().at(-1), "syncInviteBotIntoLocalGameButton");
@@ -719,7 +717,7 @@ test("a stale historical entry cannot change state or emit effects", () => {
 });
 
 test("live local UI leaves existing end and reaction controls untouched", () => {
-  const h = harness({ boardViewMode: "activeLive", isOnlineGame: false });
+  const h = harness({ boardViewMode: "activeLive", mode: "local" });
   h.applyUi();
   assert.deepEqual(h.names(), [
     "stopMonsBoardAsDisplayAnimations",
@@ -750,7 +748,10 @@ test("historical UI clears timer claims before presentation and hides controls b
 
 test("active online UI changes only reaction visibility between board appearance and bot controls", () => {
   for (const isWatchOnly of [false, true]) {
-    const h = harness({ boardViewMode: "activeLive", isWatchOnly });
+    const h = harness({
+      boardViewMode: "activeLive",
+      mode: isWatchOnly ? "spectator" : "onlinePlayer",
+    });
     h.applyUi();
     assert.deepEqual(h.names(), [
       "stopMonsBoardAsDisplayAnimations",

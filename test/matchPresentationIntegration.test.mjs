@@ -28,8 +28,6 @@ registerTypeScriptTestHooks();
 const { createResignAction } = await import("../src/game/matchResults.ts");
 const { createMatchAppearance } =
   await import("../src/game/matchAppearance.ts");
-const { createGameSessionContext } =
-  await import("../src/game/gameplaySession.ts");
 const { createBoardInput } = await import("../src/game/boardOrientation.ts");
 const { createLiveBoardView } =
   await import("../src/game/boardViewController.ts");
@@ -1079,12 +1077,13 @@ test("resign confirmation retains immediate UI handling only when submission was
   for (const writable of [false, true]) {
     const h = surrenderHarness();
     if (!writable) h.live().board.own = null;
+    const session = createTestSession();
+    session.transition({ mode: "onlinePlayer" });
     /** @type {Array<[boolean, string]>} */
     const resignations = [];
     const { didClickConfirmResignButton: click } = createResignAction({
       canHandleLiveBoardInput: () => true,
-      isOnlineGame: true,
-      isGameWithBot: false,
+      session,
       game: new Game(),
       connection: h.connection,
       handleResignStatus: (onConnect, sender) =>
@@ -1353,6 +1352,7 @@ test("actual presentation callback is appearance-only and respects hydration, ac
     ) => rendered.push(args),
   };
   const session = createTestSession();
+  session.transition({ mode: "onlinePlayer" });
   const rematchViewing = createRematchViewingHarness();
   const {
     didReceiveMatchPresentationUpdate: notify,
@@ -1360,7 +1360,6 @@ test("actual presentation callback is appearance-only and respects hydration, ac
   } = createMatchAppearance({
     session,
     rematchViewing,
-    isOnlineGame: true,
     Board: board,
     connection: {
       getActiveMatchId: () => "invite1",
@@ -1375,7 +1374,7 @@ test("actual presentation callback is appearance-only and respects hydration, ac
   assert.deepEqual(rendered.pop(), [8, "none", false]);
   notify("invite1", "login-alias");
   assert.deepEqual(rendered, []);
-  session.boardViewMode = "historicalView";
+  session.transition({ boardViewMode: "historicalView" });
   rematchViewing.commitSelection(
     rematchViewing.beginSelection(() => true),
     {
@@ -1396,7 +1395,7 @@ test("actual presentation callback is appearance-only and respects hydration, ac
   assert.deepEqual(rendered.pop(), [5, "none", false]);
   notify("invite", "actor");
   assert.deepEqual(rendered, []);
-  session.boardViewMode = "activeLive";
+  session.transition({ boardViewMode: "activeLive" });
   rematchViewing.clearSelection();
   refresh();
   assert.deepEqual(rendered.pop(), [8, "none", false]);
@@ -1416,7 +1415,7 @@ function historyAppearanceHarness({
    * @type {string[]}
    */
   const order = [];
-  /** @type {Array<Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>>} */
+  /** @type {Array<import("../src/game/gameControlsModel.ts").GameControlsContext>} */
   const contexts = [];
   const noop = () => {};
   /** @type {BoardContract["getPlayersEmojiId"]} */
@@ -1440,23 +1439,21 @@ function historyAppearanceHarness({
   };
   const session = createTestSession();
   session.didConnect = true;
-  session.isGameOver = true;
-  session.boardViewMode = "historicalView";
+  session.transition({
+    mode: online ? "onlinePlayer" : bot ? "bot" : "local",
+    isGameOver: true,
+    boardViewMode: "historicalView",
+  });
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isSeriesEnded: () => false,
+    updateGameControlsContext: (context) => contexts.push(context),
+  });
   session.flashbackMode = true;
   const dependencies = {
     session,
-    isOnlineGame: online,
-    isGameWithBot: bot,
-    isWatchOnly: false,
-    isWaitingForRematchResponse: false,
-    puzzleMode: false,
     boardViewDebugLogsEnabled: false,
     batchGameControlsUpdates,
-    getCurrentSessionId: () => 1,
-    isGameConnectionBound: () => false,
-    updateGameControlsContext: (
-      /** @type {Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>} */ context,
-    ) => contexts.push(context),
     rematchViewing: createRematchViewingHarness({
       selection: {
         matchId: "old-match",
@@ -1475,7 +1472,7 @@ function historyAppearanceHarness({
     }),
     matchTimers: createMatchTimerHarness({
       activeMatchId: null,
-      isOnlineGame: online,
+      isOnlineGame: session.isOnlineGame,
     }).controller,
     Board: board,
     connection: {
@@ -1516,7 +1513,6 @@ function historyAppearanceHarness({
     applyWagerState: noop,
     markKnownWagerInitialStateReceived: noop,
     updateUndoButtonBasedOnGameState: noop,
-    watchOnlyListeners: new Set(),
     game: new Game(),
     botPlayerColor: new Game().activeColor,
     setMoveHistorySelection: noop,
@@ -1541,7 +1537,6 @@ function historyAppearanceHarness({
   };
   const context = Object.assign(
     dependencies,
-    createGameSessionContext(dependencies),
     createMatchAppearance(dependencies),
     createBoardInput(dependencies),
   );
@@ -1558,9 +1553,9 @@ function historyAppearanceHarness({
     createBoardAppearance({
       ...appearanceFixture(player, opponent),
       gameInputRuntime: {
-        isWatchOnly: false,
-        isGameWithBot: bot,
-        isOnlineGame: online,
+        isWatchOnly: session.isWatchOnly,
+        isGameWithBot: session.isGameWithBot,
+        isOnlineGame: session.isOnlineGame,
         getDisplayedMatchPresentation: controller.get,
       },
       syncAvatarForCurrentMetadata: noop,
@@ -1593,11 +1588,13 @@ test("local and bot synthetic history preserve the signed-in avatar through hist
 
 test("a blocked rematch leaves the historical board in place", () => {
   const h = historyAppearanceHarness({ canRematch: false });
+  const initial = required(h.contexts[0]);
+  assert.equal(initial.boardViewMode, "historicalView");
   h.controller.refresh();
   assert.equal(h.controller.rematch(), false);
   assert.equal(h.player.emojiId, 1);
   assert.deepEqual(h.order, []);
-  assert.deepEqual(h.contexts, []);
+  assert.deepEqual(h.contexts, [initial]);
 });
 
 test("proposing a rematch from online history restores current appearance before reading request seeds", () => {
@@ -1610,6 +1607,7 @@ test("proposing a rematch from online history restores current appearance before
   });
   assert.equal(h.controller.rematch(), true);
   assert.equal(required(h.contexts.at(-1)).boardViewMode, "waitingLive");
+  assert.equal(required(h.contexts.at(-1)).isWaitingForRematchResponse, true);
   assert.deepEqual(h.requests, [{ emojiId: 1001, aura: "rainbow" }]);
   assert.deepEqual(h.player, {
     uid: "signed-in-login",

@@ -76,10 +76,12 @@ export function createMatchHydration(deps: MatchHydrationDependencies) {
           hydration.pair,
         );
     }
-    session.isGameOver =
-      deps.game.winner !== undefined ||
-      session.winnerByTimerColor !== undefined ||
-      session.resignedColor !== undefined;
+    session.transition({
+      isGameOver:
+        deps.game.winner !== undefined ||
+        session.winnerByTimerColor !== undefined ||
+        session.resignedColor !== undefined,
+    });
     session.wagerOutcomeAnimationAllowed = false;
   }
 

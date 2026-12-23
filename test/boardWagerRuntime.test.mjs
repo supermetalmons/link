@@ -28,6 +28,12 @@ const layouts = {
 const player = { material: "dust", count: 2, pending: true };
 /** @type {NonNullable<Parameters<Runtime["setWagerPiles"]>[0]["opponent"]>} */
 const opponent = { material: "dust", count: 3, pending: false };
+const dust = /** @type {const} */ ({
+  matchId: "match",
+  winnerIsOpponent: false,
+  material: "dust",
+  countPerSide: 3,
+});
 const empty = {
   player: null,
   opponent: null,
@@ -286,7 +292,7 @@ for (const winnerIsOpponent of [false, true]) {
     const h = harness(t);
     h.setWagerPiles({ player, opponent: { ...opponent, count: 2 } });
     const source = h.latest()[winnerIsOpponent ? "opponent" : "player"];
-    h.showResolvedWager(winnerIsOpponent, "dust", 2, true);
+    h.showResolvedWager({ ...dust, winnerIsOpponent, countPerSide: 2 }, true);
     const initial = h.latest();
     assert.equal(initial.player, null);
     assert.equal(initial.opponent, null);
@@ -331,31 +337,68 @@ for (const winnerIsOpponent of [false, true]) {
   });
 }
 
-test("normal and winner caps preserve existing displayed and actual totals", (t) => {
+test("only the same payout can keep a deferred or active win animation", (t) => {
+  const h = harness(t, { commit: false });
+  const payout = { ...dust, countPerSide: 5 };
+  h.showResolvedWager(payout, true);
+  for (const commit of [false, true]) {
+    if (commit) h.setWagerSlotLayouts(layouts, h.getLayoutRevision());
+    assert.ok(h.isWagerWinAnimationPendingOrActive(payout));
+    for (const change of /** @type {const} */ ([
+      { matchId: "another" },
+      { winnerIsOpponent: true },
+      { material: "slime" },
+      { countPerSide: 2 },
+    ]))
+      assert.equal(
+        h.isWagerWinAnimationPendingOrActive({ ...payout, ...change }),
+        false,
+      );
+  }
+  h.invalidateLayout();
+  h.showResolvedWager(
+    { ...dust, winnerIsOpponent: true, material: "slime", countPerSide: 2 },
+    false,
+  );
+  assert.equal(h.pending().rafs, 0);
+  h.setWagerSlotLayouts(layouts, h.getLayoutRevision());
+  const winner = required(h.latest().winner);
+  assert.equal(winner.actualCount, 4);
+  assert.match(winner.materialUrl, /slime/);
+  assert.deepEqual(winner.rect, required(layouts).opponent.winner);
+});
+
+test("icon caps preserve actual totals during and after a win animation", (t) => {
   const h = harness(t);
   h.setWagerPiles({ player: { ...player, count: 40 }, opponent });
   assert.equal(required(h.latest().player).count, 13);
   assert.equal(required(h.latest().player).actualCount, 40);
   assert.equal(required(h.latest().player).frames.length, 13);
-  h.showResolvedWager(false, "dust", 40, false);
+  h.showResolvedWager({ ...dust, countPerSide: 40 }, false);
   assert.equal(required(h.latest().winner).count, 32);
   assert.equal(required(h.latest().winner).actualCount, 80);
   assert.equal(h.pending().rafs, 0);
-  h.showResolvedWager(true, "dust", 40, true);
+  h.showResolvedWager(
+    { ...dust, winnerIsOpponent: true, countPerSide: 40 },
+    true,
+  );
   assert.equal(required(h.latest().winner).count, 32);
-  assert.equal(required(h.latest().winner).actualCount, 32);
+  assert.equal(required(h.latest().winner).actualCount, 80);
   assert.equal(required(h.latest().winner).frames.length, 32);
   h.frameAt(400);
+  assert.equal(h.latest().winAnimationActive, true);
+  assert.equal(required(h.latest().winner).actualCount, 80);
   h.frameAt(800);
+  assert.equal(h.latest().winAnimationActive, false);
   assert.equal(required(h.latest().winner).count, 32);
-  assert.equal(required(h.latest().winner).actualCount, 32);
+  assert.equal(required(h.latest().winner).actualCount, 80);
 });
 
 test("resolution waits for a current layout and identical geometry still commits it", (t) => {
   const h = harness(t, { commit: false });
   h.setWagerPiles({ player, opponent });
   h.invalidateLayout();
-  h.showResolvedWager(false, "dust", 3, true);
+  h.showResolvedWager(dust, true);
   const pending = h.latest();
   assert.equal(h.isWagerWinAnimationPendingOrActive(), true);
   assert.equal(pending.winAnimationActive, false);
@@ -366,7 +409,10 @@ test("resolution waits for a current layout and identical geometry still commits
   assert.equal(h.latest().winAnimationActive, true);
   h.frameAt(800);
   h.invalidateLayout();
-  Reflect.apply(h.showResolvedWager, h, [true, "gold", 5, false]);
+  Reflect.apply(h.showResolvedWager, h, [
+    { ...dust, winnerIsOpponent: true, material: "gold", countPerSide: 5 },
+    false,
+  ]);
   const beforeCommit = h.latest();
   assert.equal(required(beforeCommit.winner).count, 6);
   h.setWagerSlotLayouts(structuredClone(layouts), h.getLayoutRevision());
@@ -383,7 +429,7 @@ for (const cancellation of ["piles", "clear", "newMatch", "dispose"]) {
   test(`${cancellation} cancels a resolution deferred across layout invalidation`, (t) => {
     const h = harness(t);
     h.invalidateLayout();
-    h.showResolvedWager(false, "dust", 3, true);
+    h.showResolvedWager(dust, true);
     assert.equal(h.isWagerWinAnimationPendingOrActive(), true);
     if (cancellation === "piles") h.setWagerPiles({ player });
     if (cancellation === "clear") h.clearWagerPiles();
@@ -400,7 +446,7 @@ for (const cancellation of ["piles", "clear", "newMatch", "dispose"]) {
 test("a newer layout invalidation keeps a deferred result pending until its own commit", (t) => {
   const h = harness(t);
   h.invalidateLayout();
-  h.showResolvedWager(false, "dust", 3, true);
+  h.showResolvedWager(dust, true);
   h.invalidateLayout();
   h.setWagerSlotLayouts(layouts, 1);
   assert.equal(h.pending().rafs, 0);
@@ -409,7 +455,10 @@ test("a newer layout invalidation keeps a deferred result pending until its own 
   assert.equal(h.pending().rafs, 1);
   h.frameAt(800);
   h.setWagerSlotLayouts(null);
-  h.showResolvedWager(true, "dust", 4, false);
+  h.showResolvedWager(
+    { ...dust, winnerIsOpponent: true, countPerSide: 4 },
+    false,
+  );
   assert.equal(required(h.latest().winner).count, 6);
   h.setWagerSlotLayouts(layouts, 2);
   assert.equal(required(h.latest().winner).count, 8);
@@ -417,7 +466,7 @@ test("a newer layout invalidation keeps a deferred result pending until its own 
 
 test("resize and flipped display slots retarget an active win without restarting its clock", (t) => {
   const h = harness(t);
-  h.showResolvedWager(false, "dust", 3, true);
+  h.showResolvedWager(dust, true);
   h.frameAt(400);
   const beforeResize = h.latest().winner;
   h.setAvatarSize(0.75);
@@ -470,7 +519,7 @@ test("resize and flipped display slots retarget an active win without restarting
 
 test("hidden target layout cancels a running win and prevents another frame", (t) => {
   const h = harness(t);
-  h.showResolvedWager(false, "dust", 3, true);
+  h.showResolvedWager(dust, true);
   h.frameAt(200);
   const hidden = structuredClone(layouts);
   required(hidden).player.winner.w = 0;
@@ -491,7 +540,7 @@ for (const duringFrame of [false, true]) {
       armed = false;
       h.clearWagerPilesForNewMatch();
     });
-    h.showResolvedWager(false, "dust", 3, true);
+    h.showResolvedWager(dust, true);
     if (duringFrame) {
       armed = true;
       h.frameAt(400);
@@ -507,12 +556,15 @@ for (const duringFrame of [false, true]) {
 
 test("a render callback can replace a win without letting the previous frame claim it", (t) => {
   const h = harness(t);
-  h.showResolvedWager(false, "dust", 3, true);
+  h.showResolvedWager(dust, true);
   let replace = true;
   h.onRender((state) => {
     if (!replace || !state.winAnimationActive) return;
     replace = false;
-    Reflect.apply(h.showResolvedWager, h, [true, "gold", 4, true]);
+    Reflect.apply(h.showResolvedWager, h, [
+      { ...dust, winnerIsOpponent: true, material: "gold", countPerSide: 4 },
+      true,
+    ]);
   });
   h.frameAt(400);
   assert.equal(h.pending().rafs, 1);
@@ -551,14 +603,17 @@ test("repeated disposal cancels work and permits reuse with the same handler and
     required(h.latest().player).rect,
     required(layouts).player.pile,
   );
-  h.showResolvedWager(true, "dust", 3, true);
+  h.showResolvedWager({ ...dust, winnerIsOpponent: true }, true);
   assert.equal(h.latest().winAnimationActive, true);
   assert.equal(h.pending().rafs, 1);
   h.dispose();
   h.dispose();
   assert.equal(h.getLayoutRevision(), 1);
   assert.deepEqual(h.pending(), { timers: 0, rafs: 0 });
-  Reflect.apply(h.showResolvedWager, h, [false, "gold", 2, false]);
+  Reflect.apply(h.showResolvedWager, h, [
+    { ...dust, winnerIsOpponent: false, material: "gold", countPerSide: 2 },
+    false,
+  ]);
   assert.equal(required(h.latest().winner).count, 4);
   assert.equal(h.latest().winAnimationActive, false);
 });

@@ -740,11 +740,12 @@ for (const [scenario, name] of [
       const original = await first.evaluate(async () => {
         const auth = globalThis.testSessionAuth;
         await auth.flushRevocations();
-        const { isWatchOnly } = await import("/src/game/gameController.ts");
+        const { getWatchOnlySnapshot } =
+          await import("/src/game/gameControlsStore.ts");
         return {
           uid: globalThis.requireSessionUser(auth).uid,
           sessionId: globalThis.requireSessionUser(auth).sessionId,
-          watching: isWatchOnly,
+          watching: getWatchOnlySnapshot(),
         };
       });
       assert.equal(original.watching, true);
@@ -935,7 +936,8 @@ for (const [scenario, name] of [
       );
       const restored = await first.evaluate(async () => {
         const { sessionAuth } = await import("/src/session/sessionAuth.ts");
-        const { isWatchOnly } = await import("/src/game/gameController.ts");
+        const { getWatchOnlySnapshot } =
+          await import("/src/game/gameControlsStore.ts");
         const { getCurrentRouteState } =
           await import("/src/navigation/routeState.ts");
         await globalThis.requireSessionUser(sessionAuth).getIdToken(true);
@@ -947,7 +949,7 @@ for (const [scenario, name] of [
           ),
           stopped: sessionAuth.isStoppedForLogout,
           inviteId: getCurrentRouteState().inviteId,
-          watching: isWatchOnly,
+          watching: getWatchOnlySnapshot(),
           marker: localStorage.getItem("new-session-marker"),
         };
       });

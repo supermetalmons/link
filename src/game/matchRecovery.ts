@@ -1,4 +1,4 @@
-import * as MonsRules from "mons-rules";
+import type * as MonsRules from "mons-rules";
 import { PrimaryActionType } from "../ui/controls/primaryAction";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
@@ -55,10 +55,8 @@ type MatchRecoveryDependencies = Pick<
   markMainGameError(): void;
   nextBoardRenderSession(): number;
   preloadRematchScoresAfterGameLoaded(): void;
-  publishGameControlsContext(): void;
   resetForOnlineRematch(): void;
   resetWagerStateForMatch(matchId: string): void;
-  setWatchOnlyState(watch: boolean): void;
   shouldPreserveHistoricalViewForCurrentInvite(): boolean;
   verifyMovesIfNeeded(
     matchId: string,
@@ -120,12 +118,11 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       deps.ensureBoardViewInvariants("didRecoverMyMatch:before");
       const shouldRenderLiveBoard =
         !deps.shouldPreserveHistoricalViewForCurrentInvite();
-      deps.setWatchOnlyState(false);
+      session.transition({ mode: "onlinePlayer" });
       deps.setWatchOnlyVisible(false);
       session.isReconnect = true;
       session.didConnect = false;
-      deps.playerSideColor =
-        match.color === "white" ? MonsRules.Color.White : MonsRules.Color.Black;
+      deps.playerSideColor = match.color;
       const recoveredGame = deps.gameModelFromFen(match.fen);
       if (!recoveredGame) {
         return;
@@ -138,8 +135,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
 
       if (shouldRenderLiveBoard) {
         rematchViewing.clearSelection();
-        session.boardViewMode = "activeLive";
-        deps.publishGameControlsContext();
+        session.transition({ boardViewMode: "activeLive" });
         deps.nextBoardRenderSession();
       }
       deps.resetWagerStateForMatch(matchId);

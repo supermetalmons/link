@@ -234,7 +234,7 @@ export const countRecordedMovesInHistoricalPair = (
   );
 };
 
-export const toMonsColor = (
+const toMonsColor = (
   color: string | null | undefined,
 ): MonsRules.Color | undefined => {
   if (color === "white") {

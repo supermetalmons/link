@@ -7,8 +7,6 @@ import type { GameSessionState } from "./gameSessionState";
 
 interface RematchControls {
   session: GameSessionState;
-  isWatchOnly: boolean;
-  isWaitingForRematchResponse: boolean;
   connection: Pick<
     GameConnectionPort,
     | "rematchSeriesEndIsIndicated"
@@ -27,15 +25,14 @@ interface RematchControls {
   setEndMatchConfirmed(confirmed: boolean): void;
   setEndMatchVisible(visible: boolean): void;
   restoreLiveBoardView(): void;
-  publishGameControlsContext(): void;
   triggerMoveHistoryPopupReload(): void;
 }
 
 export function createOnlineRematchControls(controls: RematchControls) {
   const { session, connection } = controls;
   function canEndOnlineMatch(): boolean {
-    if (controls.isWatchOnly) return false;
-    const waiting = controls.isWaitingForRematchResponse;
+    if (session.isWatchOnly) return false;
+    const waiting = session.isWaitingForRematchResponse;
     if (
       !waiting &&
       (!session.isGameOver || (session.isReconnect && !session.didConnect))
@@ -51,7 +48,7 @@ export function createOnlineRematchControls(controls: RematchControls) {
       (session.isGameOver && connection.isCurrentInviteEventOwned());
     const canEnd = !ended && canEndOnlineMatch();
     controls.showPrimaryAction(
-      canEnd && !controls.isWaitingForRematchResponse
+      canEnd && !session.isWaitingForRematchResponse
         ? PrimaryActionType.Rematch
         : PrimaryActionType.None,
     );
@@ -61,10 +58,9 @@ export function createOnlineRematchControls(controls: RematchControls) {
 
   function didReceiveRematchesSeriesEndIndicator() {
     controls.batchGameControlsUpdates(() => {
-      controls.isWaitingForRematchResponse = false;
+      session.transition({ isWaitingForRematchResponse: false });
       if (session.boardViewMode === "waitingLive" && session.isGameOver)
         controls.restoreLiveBoardView();
-      controls.publishGameControlsContext();
       syncOnlineRematchControls();
       controls.triggerMoveHistoryPopupReload();
     });
@@ -73,11 +69,10 @@ export function createOnlineRematchControls(controls: RematchControls) {
   function didClickEndMatchButton(): boolean {
     if (
       !canEndOnlineMatch() ||
-      !connection.sendEndMatchIndicator(controls.isWaitingForRematchResponse)
+      !connection.sendEndMatchIndicator(session.isWaitingForRematchResponse)
     )
       return false;
-    if (controls.isWaitingForRematchResponse)
-      controls.setEndMatchVisible(false);
+    if (session.isWaitingForRematchResponse) controls.setEndMatchVisible(false);
     else didReceiveRematchesSeriesEndIndicator();
     return true;
   }

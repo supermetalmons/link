@@ -24,9 +24,6 @@ export type TurnConfirmation = {
 
 type MoveDependencies = {
   game: Game;
-  isOnlineGame: boolean;
-  isWatchOnly: boolean;
-  isGameWithBot: boolean;
   playerSideColor: Color;
   session: GameSessionState;
   getSessionGuard(): () => boolean;
@@ -88,13 +85,14 @@ export function createLocalMoves(deps: MoveDependencies) {
   let pending: symbol | undefined;
 
   function acceptsPlayerInput() {
+    const { session } = deps;
     return (
       deps.canHandleLiveBoardInput() &&
-      !deps.isWatchOnly &&
-      !deps.session.isGameOver &&
-      !deps.session.isWaitingForInviteToGetAccepted &&
-      (!deps.isOnlineGame || deps.session.didConnect) &&
-      ((!deps.isGameWithBot && !deps.isOnlineGame) ||
+      !session.isWatchOnly &&
+      !session.isGameOver &&
+      !session.isWaitingForInviteToGetAccepted &&
+      (!session.isOnlineGame || session.didConnect) &&
+      ((!session.isGameWithBot && !session.isOnlineGame) ||
         deps.playerSideColor === deps.game.activeColor)
     );
   }
@@ -105,14 +103,13 @@ export function createLocalMoves(deps: MoveDependencies) {
       session.isGameOver ||
       game.winner !== undefined ||
       (session.isReconnect && !session.didConnect) ||
-      deps.isOnlineGame !== (matchId !== null)
+      session.isOnlineGame !== (matchId !== null)
     )
       return false;
     if (source === "bot") {
       return (
-        !deps.isOnlineGame &&
-        (deps.isWatchOnly ||
-          (deps.isGameWithBot && deps.playerSideColor !== game.activeColor))
+        session.mode === "watch" ||
+        (session.isGameWithBot && deps.playerSideColor !== game.activeColor)
       );
     }
     return acceptsPlayerInput() && !deps.handleStaleOnlineLocalOutput(matchId);

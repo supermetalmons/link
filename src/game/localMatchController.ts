@@ -37,7 +37,6 @@ type LocalMatchDependencies = Pick<
   botPlayerColor: MonsRules.Color;
   currentGameVariant: StoredGameVariant;
   game: MonsRules.Game;
-  isGameWithBot: boolean;
   playerSideColor: MonsRules.Color;
   activeBoardShouldBeFlipped(): boolean;
   applyGameSeedToCurrentGame(seed: GameSeed): void;
@@ -51,8 +50,6 @@ type LocalMatchDependencies = Pick<
   dismissNotificationBannerIfNeeded(): void;
   ensureLocalRematchSeriesInitialized(): void;
   prepareForNewLocalLiveMatch(): void;
-  publishGameControlsContext(): void;
-  resetMatchConnectionFlags(waiting: boolean): void;
   setNewBoard(flashback: boolean): void;
   syncInviteBotIntoLocalGameButton(): void;
   triggerMoveHistoryPopupReload(): void;
@@ -61,18 +58,6 @@ type LocalMatchDependencies = Pick<
 
 export function createLocalMatch(deps: LocalMatchDependencies) {
   const { Board, matchTimers, rematchViewing, remoteMoveSync, session } = deps;
-  function localColorFromMonsColor(
-    color: MonsRules.Color | undefined,
-  ): "white" | "black" | null {
-    if (color === MonsRules.Color.White) {
-      return "white";
-    }
-    if (color === MonsRules.Color.Black) {
-      return "black";
-    }
-    return null;
-  }
-
   function advanceLocalRematchSeriesToNextMatch() {
     if (!deps.canTrackLocalRematchSeries()) {
       return;
@@ -81,24 +66,15 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
       gameVariant: deps.currentGameVariant,
       gameModel: deps.game,
       boardFlipped: deps.baseBoardShouldBeFlipped(),
-      resignedColor: localColorFromMonsColor(session.resignedColor),
+      resignedColor: session.resignedColor ?? null,
     });
   }
 
   function initializeLocalMatch(mode: "local" | "bot") {
     deps.prepareForNewLocalLiveMatch();
-    session.botScoreReactionPlayedTurns.clear();
-    session.isGameOver = false;
-    deps.resetMatchConnectionFlags(false);
-    session.flashbackMode = false;
-    session.clearInputsAndResult();
-    session.isInviteBotIntoLocalGameUnavailable = mode === "bot";
-    session.didMakeFirstLocalPlayerMoveOnLocalBoard = false;
-    session.didStartLocalGame = true;
-    deps.isGameWithBot = mode === "bot";
+    session.beginLocalMatch(mode);
     remoteMoveSync.resetProgress();
     matchTimers.reset(null);
-    deps.publishGameControlsContext();
     deps.applyGameplayControlsPreset("localMatch");
   }
 
@@ -175,10 +151,6 @@ type RematchActionDependencies = Pick<
   connection: Pick<GameConnectionPort, "sendRematchProposal">;
   session: GameSessionState;
   botPlayerColor: MonsRules.Color;
-  isGameWithBot: boolean;
-  isOnlineGame: boolean;
-  isWaitingForRematchResponse: boolean;
-  puzzleMode: boolean;
   advanceLocalRematchSeriesToNextMatch(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   canEndOnlineMatch(): boolean;
@@ -198,7 +170,7 @@ export function createRematchAction(deps: RematchActionDependencies) {
       if (session.isReconnect && !session.didConnect) {
         return false;
       }
-      if (deps.puzzleMode) {
+      if (session.puzzleMode) {
         const nextProblem = deps.getNextProblem(session.selectedProblem!.id);
         if (nextProblem) {
           deps.showNextProblem(nextProblem);
@@ -206,7 +178,7 @@ export function createRematchAction(deps: RematchActionDependencies) {
         }
       }
 
-      if (deps.isGameWithBot) {
+      if (session.isGameWithBot) {
         deps.advanceLocalRematchSeriesToNextMatch();
         const nextBotColor =
           deps.botPlayerColor === MonsRules.Color.White
@@ -216,7 +188,7 @@ export function createRematchAction(deps: RematchActionDependencies) {
         return true;
       }
 
-      if (!deps.isOnlineGame) {
+      if (!session.isOnlineGame) {
         if (deps.canTrackLocalRematchSeries()) {
           deps.advanceLocalRematchSeriesToNextMatch();
           deps.startFreshLocalMatch();
@@ -226,10 +198,10 @@ export function createRematchAction(deps: RematchActionDependencies) {
         return true;
       }
 
-      if (deps.isWaitingForRematchResponse || !deps.canEndOnlineMatch())
+      if (session.isWaitingForRematchResponse || !deps.canEndOnlineMatch())
         return false;
       return connection.sendRematchProposal(() => {
-        deps.isWaitingForRematchResponse = true;
+        session.transition({ isWaitingForRematchResponse: true });
         deps.enterWaitingLiveView();
         deps.setEndMatchVisible(false);
       });

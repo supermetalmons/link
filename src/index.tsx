@@ -55,7 +55,7 @@ import {
   setAnimatedMonsEnabled,
   updateEmojiAndAuraIfNeeded,
 } from "./game/board";
-import { isWatchOnly } from "./game/gameController";
+import { getWatchOnlySnapshot } from "./game/gameControlsStore";
 import { updateProfileDisplayName } from "./ui/identity/profileUiPort";
 import { syncTutorialProgress } from "./content/problems";
 import { syncOwnProfileMiningState } from "./services/ownProfileMiningHydration";
@@ -77,7 +77,7 @@ bindPlayerMetadataRuntime({
   createSessionGuard: () => connection.createSessionGuard(),
   getProfileByLoginId: (loginId) => connection.getProfileByLoginId(loginId),
   updateEmojiAndAuraIfNeeded,
-  isWatchOnly: () => isWatchOnly,
+  isWatchOnly: getWatchOnlySnapshot,
   updateProfileDisplayName,
   syncTutorialProgress,
   syncOwnProfileMiningState,

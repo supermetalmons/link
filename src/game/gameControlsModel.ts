@@ -6,6 +6,7 @@ export type GameControlsContext = {
   isOnlineGame: boolean;
   isWatchOnly: boolean;
   isGameWithBot: boolean;
+  isWaitingForRematchResponse: boolean;
   puzzleMode: boolean;
   isGameOver: boolean;
   boardViewMode: BoardViewMode;
@@ -41,6 +42,7 @@ export const createGameControlsContext = (): GameControlsContext => ({
   isOnlineGame: false,
   isWatchOnly: false,
   isGameWithBot: false,
+  isWaitingForRematchResponse: false,
   puzzleMode: false,
   isGameOver: false,
   boardViewMode: "activeLive",

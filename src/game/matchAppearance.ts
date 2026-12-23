@@ -18,7 +18,6 @@ interface MatchAppearanceDependencies {
     "getSelection"
   >;
   session: GameSessionState;
-  isOnlineGame: boolean;
 }
 
 export function createMatchAppearance(deps: MatchAppearanceDependencies) {
@@ -37,7 +36,7 @@ export function createMatchAppearance(deps: MatchAppearanceDependencies) {
     if (session.boardViewMode !== "historicalView") {
       return connection.getMatchPresentation(matchId, actorUid);
     }
-    if (!deps.isOnlineGame || !selection) return null;
+    if (!session.isOnlineGame || !selection) return null;
     const { pair } = selection;
     const match =
       actorUid === pair.hostPlayerId

@@ -13,14 +13,12 @@ type PuzzleActionsDependencies = Pick<
     "hideItemSelectionOrConfirmationOverlay" | "removeHighlights"
   >;
   session: GameSessionState;
-  puzzleMode: boolean;
   applyGameplayControlsPreset(preset: "puzzle" | "localMatch"): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   clearMoveHistoryFlipOverrideForCurrentSession(): boolean;
   dismissNotificationBannerIfNeeded(): void;
   loadCurrentGameFromFen(fen: string): boolean;
   playUndoSound(): void;
-  publishGameControlsContext(): void;
   setNewBoard(flashback: boolean): void;
   showPuzzleInstructions(): void;
   triggerMoveHistoryPopupReload(): void;
@@ -56,8 +54,7 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
       deps.dismissNotificationBannerIfNeeded();
       deps.showPrimaryAction(PrimaryActionType.None);
       deps.setPlaySamePuzzleAgainButtonVisible(false);
-      session.isGameOver = false;
-      deps.publishGameControlsContext();
+      session.transition({ isGameOver: false });
       session.currentInputs = [];
 
       if (!deps.loadCurrentGameFromFen(problem.fen)) return;
@@ -69,9 +66,7 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
 
       deps.setNewBoard(false);
 
-      deps.puzzleMode = true;
-      session.selectedProblem = problem;
-      deps.publishGameControlsContext();
+      session.transition({ mode: "puzzle", selectedProblem: problem });
 
       if (!skipInstructions) {
         deps.showPuzzleInstructions();

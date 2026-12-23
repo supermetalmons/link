@@ -2,10 +2,8 @@ import { updateEmojiAndAuraIfNeeded } from "../game/board";
 import { connection } from "./connection";
 import { applyVerifiedProfile } from "./verifiedProfile";
 import { invalidateInitialIdentity } from "../services/initialIdentityBootstrap";
-import {
-  handleFreshlySignedInProfileInGameIfNeeded,
-  isWatchOnly,
-} from "../game/gameController";
+import { handleFreshlySignedInProfileInGameIfNeeded } from "../game/gameController";
+import { getWatchOnlySnapshot } from "../game/gameControlsStore";
 import { PlayerProfile } from "../connection/connectionModels";
 import type { AuthProfileResponse } from "@mons/shared/auth";
 import { isMiningSnapshot } from "@mons/shared/mining";
@@ -57,7 +55,7 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
   notifyOtherTabsAboutSignIn(profileId, res.uid);
   clearPendingLogoutWipeAfterSignIn();
 
-  if (!isWatchOnly) {
+  if (!getWatchOnlySnapshot()) {
     updateEmojiAndAuraIfNeeded(emoji, res.aura, false);
   }
 

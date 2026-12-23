@@ -68,11 +68,7 @@ type BoardOrientationDependencies = Pick<
   >;
   session: GameSessionState;
   game: MonsRules.Game;
-  isGameWithBot: boolean;
-  isOnlineGame: boolean;
-  isWatchOnly: boolean;
   playerSideColor: MonsRules.Color;
-  puzzleMode: boolean;
   getViewedMatchPlayerColor(
     matchId: string,
     pair: HistoricalMatchPair,
@@ -106,10 +102,10 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
   }
 
   function canTrackLocalRematchSeries(): boolean {
-    if (deps.isOnlineGame || deps.isWatchOnly || deps.puzzleMode) {
-      return false;
-    }
-    return deps.isCreateInviteRoute() || deps.isGameWithBot;
+    return (
+      session.isGameWithBot ||
+      (session.mode === "local" && deps.isCreateInviteRoute())
+    );
   }
 
   function ensureLocalRematchSeriesInitialized() {
@@ -127,7 +123,7 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
   }
 
   function getActiveRematchSeriesDescriptor(): RematchSeriesDescriptor | null {
-    if (deps.isOnlineGame) {
+    if (session.isOnlineGame) {
       return connection.getRematchSeriesDescriptor();
     }
     return getLocalRematchSeriesDescriptor();
@@ -229,13 +225,18 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
   }
 
   function canHandleUndo(): boolean {
-    if (!canHandleLiveBoardInput() || deps.isWatchOnly || session.isGameOver) {
+    if (
+      !canHandleLiveBoardInput() ||
+      session.isWatchOnly ||
+      session.isGameOver
+    ) {
       return false;
-    } else if (deps.isOnlineGame || deps.isGameWithBot) {
-      return deps.game.canTakeback(deps.playerSideColor);
-    } else {
-      return deps.game.canTakeback(deps.game.activeColor);
     }
+    const color =
+      session.isOnlineGame || session.isGameWithBot
+        ? deps.playerSideColor
+        : deps.game.activeColor;
+    return deps.game.canTakeback(color);
   }
 
   function updateUndoButtonBasedOnGameState() {

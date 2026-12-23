@@ -32,13 +32,10 @@ type MatchResultsDependencies = Pick<
   >;
   session: GameSessionState;
   game: MonsRules.Game;
-  isOnlineGame: boolean;
-  isWatchOnly: boolean;
   playerSideColor: MonsRules.Color;
   canHandleLiveBoardInput(): boolean;
   getSessionGuard(): () => boolean;
   playResultSound(won: boolean): void;
-  publishGameControlsContext(): void;
   showRematchInterface(): void;
   syncInviteBotIntoLocalGameButton(): void;
   syncWagerOutcome(): void;
@@ -49,11 +46,7 @@ type MatchResultsDependencies = Pick<
 export function createMatchResults(deps: MatchResultsDependencies) {
   const { Board, connection, matchTimers, remoteMoveSync, session } = deps;
   function didClickClaimVictoryByTimerButton() {
-    if (
-      !deps.canHandleLiveBoardInput() ||
-      !deps.isOnlineGame ||
-      deps.isWatchOnly
-    )
+    if (!deps.canHandleLiveBoardInput() || session.mode !== "onlinePlayer")
       return;
     const matchId = connection.getActiveMatchId();
     if (!matchId) return;
@@ -66,7 +59,7 @@ export function createMatchResults(deps: MatchResultsDependencies) {
           res.ok &&
           sessionGuard() &&
           connection.getActiveMatchId() === matchId &&
-          !deps.isWatchOnly &&
+          !session.isWatchOnly &&
           deps.playerSideColor === claimant
         )
           handleVictoryByTimer(false, claimant);
@@ -83,14 +76,13 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     }
 
     matchTimers.clearCooldown();
-    session.isGameOver = true;
-    deps.publishGameControlsContext();
+    session.transition({ isGameOver: true });
     session.wagerOutcomeAnimationAllowed = !onConnect;
 
     session.winnerByTimerColor = winnerColor;
     renderMatchResult(true);
 
-    if (!onConnect && !deps.isWatchOnly) {
+    if (!onConnect && !session.isWatchOnly) {
       const won = winnerColor === deps.playerSideColor;
       deps.playResultSound(won);
       deps.updateRatings(won);
@@ -110,13 +102,12 @@ export function createMatchResults(deps: MatchResultsDependencies) {
         deps.game.winner !== undefined ||
         session.winnerByTimerColor !== undefined,
       onConnect,
-      isWatchOnly: deps.isWatchOnly,
+      isWatchOnly: session.isWatchOnly,
     });
     if (!resignation) return;
 
     matchTimers.clearCooldown();
-    session.isGameOver = true;
-    deps.publishGameControlsContext();
+    session.transition({ isGameOver: true });
     deps.syncInviteBotIntoLocalGameButton();
     if (resignation.kind === "existing-winner") {
       session.resignedColor = undefined;
@@ -162,10 +153,9 @@ export function createMatchResults(deps: MatchResultsDependencies) {
 }
 
 interface ResignActionDependencies {
+  session: GameSessionState;
   connection: Pick<GameConnectionPort, "surrender">;
   game: MonsRules.Game;
-  isGameWithBot: boolean;
-  isOnlineGame: boolean;
   canHandleLiveBoardInput(): boolean;
   handleResignStatus(
     onConnect: boolean,
@@ -175,17 +165,19 @@ interface ResignActionDependencies {
 }
 
 export function createResignAction(deps: ResignActionDependencies) {
-  const { connection } = deps;
+  const { connection, session } = deps;
   function didClickConfirmResignButton() {
     if (!deps.canHandleLiveBoardInput()) {
       return;
     }
-    if (deps.isOnlineGame && !connection.surrender()) {
+    if (session.isOnlineGame && !connection.surrender()) {
       return;
     }
     deps.handleResignStatus(
       false,
-      deps.isOnlineGame || deps.isGameWithBot ? "self" : deps.game.activeColor,
+      session.isOnlineGame || session.isGameWithBot
+        ? "self"
+        : deps.game.activeColor,
     );
   }
   return { didClickConfirmResignButton };

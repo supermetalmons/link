@@ -73,27 +73,28 @@ function clickEndMatch(
   { reconnecting = false, waiting = false, historical = false } = {},
 ) {
   const session = createTestSession();
-  session.isGameOver = !waiting;
+  session.transition({
+    mode: "onlinePlayer",
+    isGameOver: !waiting,
+    isWaitingForRematchResponse: waiting,
+    boardViewMode: historical
+      ? "historicalView"
+      : waiting
+        ? "waitingLive"
+        : "activeLive",
+  });
   session.isReconnect = reconnecting;
   session.didConnect = !reconnecting;
-  session.boardViewMode = historical
-    ? "historicalView"
-    : waiting
-      ? "waitingLive"
-      : "activeLive";
   const dependencies = {
     batchGameControlsUpdates,
     connection: h.instance,
     session,
-    isWatchOnly: false,
-    isWaitingForRematchResponse: waiting,
     restoreLiveBoardView: () => {},
     showPrimaryAction: () => h.events.ui.push("hide-primary"),
     setEndMatchConfirmed: () => {
       assert.ok(h.instance.rematchSeriesEndIsIndicated());
       h.events.ui.push("optimistic-ended");
     },
-    publishGameControlsContext: () => {},
     setEndMatchVisible: () => {},
     triggerMoveHistoryPopupReload: () => {},
   };

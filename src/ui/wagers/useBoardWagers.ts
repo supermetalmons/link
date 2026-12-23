@@ -7,7 +7,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import type React from "react";
-import { isWatchOnly, subscribeToWatchOnly } from "../../game/gameController";
+import {
+  getGameControlsSnapshot,
+  subscribeGameControls,
+} from "../../game/gameControlsStore";
 import { setWagerRenderHandler, setWagerSlotLayouts } from "../../game/board";
 import type {
   WagerPileSide,
@@ -21,8 +24,8 @@ import {
   setWagerPanelVisibilityChecker,
 } from "../controls/bottomControlsPort";
 import { connection } from "../../connection/connection";
-import type { MatchWagerState } from "../../connection/connectionModels";
 import {
+  getWagerState,
   hasConfirmedWagerSnapshot,
   subscribeToWagerState,
 } from "../../game/wagerState";
@@ -34,6 +37,11 @@ import {
   getWagerSideForBoardRect,
 } from "../boardOverlayGeometry";
 import type { BoardWagerLayerProps } from "./BoardWagerLayer";
+
+function wagerActionsReadOnly() {
+  const { isWatchOnly, isGameOver } = getGameControlsSnapshot().context;
+  return isWatchOnly || isGameOver;
+}
 
 const wagerUiDebugLogsEnabled = import.meta.env.DEV;
 
@@ -133,14 +141,22 @@ export const useBoardWagers = ({
 }: BoardWagersOptions) => {
   injectPendingPulseKeyframes();
 
-  const [wagerState, setWagerState] = useState<MatchWagerState | null>(null);
+  const wagerState = useSyncExternalStore(
+    subscribeToWagerState,
+    getWagerState,
+    getWagerState,
+  );
   const wagerSnapshotConfirmed = useSyncExternalStore(
     subscribeToWagerState,
     hasConfirmedWagerSnapshot,
     hasConfirmedWagerSnapshot,
   );
   const { availableMaterials, frozenMaterialsStatus } = useAvailableMaterials();
-  const [watchOnlySnapshot, setWatchOnlySnapshot] = useState(isWatchOnly);
+  const readOnly = useSyncExternalStore(
+    subscribeGameControls,
+    wagerActionsReadOnly,
+    wagerActionsReadOnly,
+  );
   const [activeWagerPanelSide, setActiveWagerPanelSide] = useState<
     WagerPileSide | "winner" | null
   >(null);
@@ -206,10 +222,7 @@ export const useBoardWagers = ({
   const wagerAgreement = wagerState?.agreed ?? null;
   const wagerResolved = wagerState?.resolved ?? null;
   const wagerActionsLocked =
-    !wagerSnapshotConfirmed ||
-    watchOnlySnapshot ||
-    !!wagerAgreement ||
-    !!wagerResolved;
+    !wagerSnapshotConfirmed || readOnly || !!wagerAgreement || !!wagerResolved;
   const opponentMaterial = opponentProposal?.material ?? null;
   const opponentCount = opponentProposal?.count ?? 0;
   const extraAvailable =
@@ -241,24 +254,6 @@ export const useBoardWagers = ({
     !wagerActionsLocked &&
     activeWagerPanelSide === "player" &&
     !!playerProposal;
-  useEffect(() => {
-    const unsubscribe = subscribeToWagerState((state) => {
-      setWagerState(state);
-      setWatchOnlySnapshot(isWatchOnly);
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, []);
-
-  useEffect(() => {
-    const unsubscribe = subscribeToWatchOnly((value) => {
-      setWatchOnlySnapshot(value);
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, []);
 
   useEffect(() => {
     activeWagerPanelSideRef.current = activeWagerPanelSide;

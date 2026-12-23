@@ -42,14 +42,6 @@ interface SessionEffects {
   moves: { clearHistories(): void; resetProgress(): void };
   clearTimeouts(): void;
   resetRematchViewing(): void;
-  updateMode(changes: {
-    isOnlineGame?: boolean;
-    isGameWithBot?: boolean;
-    isWaitingForRematchResponse?: boolean;
-    puzzleMode?: boolean;
-  }): void;
-  setWatchOnly(value: boolean): void;
-  publishContext(): void;
   setIslandButtonDimmed(value: boolean): void;
   setAutomatchWaitingState(value: boolean): void;
   applyRouteControlsPreset(preset: RouteControlsPreset): void;
@@ -85,10 +77,7 @@ export function createGameSessionLifecycle(
     if (unsubscribe || subscribing) return;
     subscribing = true;
     try {
-      unsubscribe = effects.subscribeToWagerState((value) => {
-        session.currentWagerState = value;
-        effects.onWagerChange();
-      });
+      unsubscribe = effects.subscribeToWagerState(effects.onWagerChange);
     } finally {
       subscribing = false;
     }
@@ -98,31 +87,16 @@ export function createGameSessionLifecycle(
     effects.clearTimeouts();
     timers.cancelVictoryClaim();
     session.botScoreReactionPlayedTurns.clear();
-    effects.updateMode({ isGameWithBot: false });
     session.beginBoardRender(board.setBoardMetadataDisplaySwapped);
-    session.boardViewMode = "activeLive";
+    session.transition({
+      boardViewMode: "activeLive",
+      ...(session.isGameWithBot && { mode: "local" }),
+    });
     effects.resetRematchViewing();
     board.resetLocalHumanSeriesOpponentAvatar();
     board.resetPlayersMetadataForSession();
     board.setBoardFlipped(false);
-    effects.publishContext();
     effects.setIslandButtonDimmed(preserveAutomatch);
-  }
-
-  function resetMatch() {
-    session.resetMatch();
-    effects.updateMode({
-      isOnlineGame: false,
-      isGameWithBot: false,
-      isWaitingForRematchResponse: false,
-      puzzleMode: false,
-    });
-    effects.publishContext();
-  }
-
-  function setOnline() {
-    effects.updateMode({ isOnlineGame: true });
-    effects.publishContext();
   }
 
   function clearWagerView() {
@@ -131,8 +105,8 @@ export function createGameSessionLifecycle(
   }
 
   function startRoute(route: RouteState, automatch: boolean) {
+    if (route.mode === "invite") session.transition({ mode: "onlinePlayer" });
     if (automatch) {
-      setOnline();
       session.isWaitingForInviteToGetAccepted = true;
       effects.applyRouteControlsPreset("automatchTransition");
       board.runMonsBoardAsDisplayWaitingAnimation();
@@ -140,7 +114,6 @@ export function createGameSessionLifecycle(
 
     const { mode } = route;
     if (mode === "invite") {
-      setOnline();
       effects.applyRouteControlsPreset("invite");
       if (automatch) {
         session.isWaitingForInviteToGetAccepted = true;
@@ -163,7 +136,7 @@ export function createGameSessionLifecycle(
       if (!lobby) session.didStartLocalGame = true;
       effects.applyRouteControlsPreset(lobby ? "lobby" : mode);
       if (mode === "watch") {
-        effects.setWatchOnly(true);
+        session.transition({ mode: "watch" });
         session.lastBotMoveTimestamp = 0;
         session.consecutiveWatchAutomoveWorkerFailures = 0;
         effects.scheduleWatchAutomove();
@@ -183,16 +156,15 @@ export function createGameSessionLifecycle(
       const route = override ?? effects.currentRoute();
       session.activeRouteState = route;
       resetBoard(false);
-      resetMatch();
+      session.resetMatch();
       session.isWaitingForInviteToGetAccepted = false;
       const automatch = !skipAutojoin && session.isAutomatchTarget(route);
       session.pendingAutomatch = null;
       session.flashbackMode = false;
       session.clearInputsAndResult();
       clearWagerView();
-      effects.setWatchOnly(false);
+      session.transition({ mode: "local" });
       timers.reset(null);
-      session.lastObservedMatchSideFallbackWarningKey = "";
 
       board.setBotStrengthControlVisible(false);
       effects.reloadHistory();
@@ -233,19 +205,12 @@ export function createGameSessionLifecycle(
       resetBoard(automatch);
       unsubscribe?.();
       unsubscribe = null;
-      session.wagerOutcomeAnimTimer = null;
-      resetMatch();
-      session.selectedProblem = null;
-      effects.publishContext();
+      session.resetMatch();
       session.isWaitingForInviteToGetAccepted = automatch;
-      effects.setWatchOnly(false);
-      session.currentWagerState = null;
-      session.clearWagerOutcome();
+      session.transition({ mode: "local", selectedProblem: null });
       moves.resetProgress();
-      session.wagerMatchId = null;
       session.flashbackMode = false;
       session.clearInputsAndResult();
-      session.lastObservedMatchSideFallbackWarningKey = "";
       session.clearReactions();
       timers.reset(null);
       clearWagerView();
@@ -264,8 +229,8 @@ export function createGameSessionLifecycle(
     });
   }
 
-  function prepareCompletedMove(online: boolean) {
-    if (!online && !session.didStartLocalGame) {
+  function prepareCompletedMove() {
+    if (!session.isOnlineGame && !session.didStartLocalGame) {
       effects.batch(() => {
         effects.initializeLocalSeries();
         effects.dismissNotificationBanner();

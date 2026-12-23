@@ -13,8 +13,6 @@ const { countRecordedMovesInHistoricalPair, getTrustedGameFromMatchPair } =
 const { createGameControlsStore } =
   await import("../src/game/gameControlsStore.ts");
 
-const { createGameSessionContext } =
-  await import("../src/game/gameplaySession.ts");
 const { createBoardInput } = await import("../src/game/boardOrientation.ts");
 const { createArchiveRefresh, createRematchNavigation } =
   await import("../src/game/rematchNavigation.ts");
@@ -52,8 +50,6 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     progress: 0,
     requestDate: 1,
   });
-  /** @type {(Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>)[]} */
-  const contexts = [];
   /** @type {({ id: number; callback: () => void; delay: number; })[]} */
   const timers = [];
   /**
@@ -89,31 +85,24 @@ function harness(load = async () => null, buildGame = () => new Game()) {
       retryWaits.push(delay);
     },
   });
+  const session = createTestSession();
+  session.boardRenderSessionId = 1;
+  session.transition({ mode: "onlinePlayer" });
+  session.bindControls({
+    getCurrentSessionId: () => sessionVersion,
+    isSeriesEnded: () => false,
+    updateGameControlsContext: controlsStore.updateContext,
+  });
   const dependencies = {
     batchGameControlsUpdates: controlsStore.batchUpdates,
-    getCurrentSessionId: () => sessionVersion,
-    isGameConnectionBound: () => false,
-    updateGameControlsContext: (
-      /** @type {Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>} */ context,
-    ) => {
-      controlsStore.updateContext(context);
-      contexts.push(context);
-    },
-    isWatchOnly: false,
     isMoveHistoryPopupOpen: () => false,
-    isGameWithBot: false,
-    puzzleMode: false,
-    session: Object.assign(createTestSession(), { boardRenderSessionId: 1 }),
+    session,
     flashbackStateGame: new Game(),
-    watchOnlyListeners: new Set(),
-    isWaitingForRematchResponse: false,
     restoreLiveBoardView: () => assert.fail("unexpected live view"),
     setMoveHistorySelection: () => {},
     rematchViewing,
-    isOnlineGame: true,
     connection: {
       setWagerViewMatchId: () => {},
-      rematchSeriesEndIsIndicated: () => false,
     },
     refreshDisplayedMatchPresentation: () => {
       paints++;
@@ -136,12 +125,10 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   };
   const context = Object.assign(
     dependencies,
-    createGameSessionContext(dependencies),
     createBoardInput(dependencies),
     createArchiveRefresh(dependencies),
   );
   const navigation = createRematchNavigation(context);
-  const { session } = context;
   /** @type {HarnessApi} */
   const api = {
     select: (pair) => {
@@ -156,14 +143,25 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     navigate: navigation.didSelectRematchSeriesMatch,
     leave: () => {
       context.nextBoardRenderSession();
-      session.boardViewMode = "activeLive";
+      session.transition({ boardViewMode: "activeLive" });
       rematchViewing.clearSelection();
     },
   };
   return {
     ...api,
     session,
-    contexts,
+    state: () => ({
+      boardRenderSessionId: session.boardRenderSessionId,
+      boardViewMode: session.boardViewMode,
+      flashbackMode: session.flashbackMode,
+      currentInputs: [...session.currentInputs],
+      moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
+      moveHistoryFlipOverrideSessionId:
+        session.moveHistoryFlipOverrideSessionId,
+      moveHistoryFlipOverrideBaseBoardFlipped:
+        session.moveHistoryFlipOverrideBaseBoardFlipped,
+      context: controlsStore.getSnapshot().context,
+    }),
     provisional: rematchViewing.seedProvisional,
     cached: (/** @type {string} */ matchId) =>
       rematchViewing.getCachedSelection(matchId)?.pair ?? null,
@@ -193,9 +191,9 @@ test("a pending archive preserves the live board until a successful switch", asy
     const { session } = h;
     session.moveHistoryFlipOverrideEnabled = true;
     session.moveHistoryFlipOverrideSessionId = session.boardRenderSessionId;
-    const before = { ...session };
+    const before = h.state();
     const selection = h.navigate("invite");
-    assert.deepEqual({ ...session }, before);
+    assert.deepEqual(h.state(), before);
     pending.resolve(result);
     assert.equal(await selection, !!result);
     if (result) {
@@ -207,7 +205,7 @@ test("a pending archive preserves the live board until a successful switch", asy
       assert.equal(session.moveHistoryFlipOverrideEnabled, false);
       assert.equal(h.displayed(), result);
     } else {
-      assert.deepEqual({ ...session }, before);
+      assert.deepEqual(h.state(), before);
       assert.equal(h.displayed(), null);
     }
   }
@@ -218,10 +216,10 @@ test("a late archive cannot replace a newly rendered live board", async () => {
   const h = harness(() => pending.promise);
   const selection = h.navigate("invite");
   h.session.beginBoardRender(() => {});
-  const before = { ...h.session };
+  const before = h.state();
   pending.resolve(pair());
   assert.equal(await selection, false);
-  assert.deepEqual({ ...h.session }, before);
+  assert.deepEqual(h.state(), before);
   assert.equal(h.displayed(), null);
   assert.equal(h.paints(), 0);
 });
@@ -384,7 +382,7 @@ test("instant provisional history retries archival and refreshes frozen cosmetic
   const seed = pair();
   h.provisional(seed);
   assert.equal(h.select(seed), true);
-  assert.equal(required(h.contexts.at(-1)).boardViewMode, "historicalView");
+  assert.equal(h.state().context.boardViewMode, "historicalView");
   assert.equal(required(h.timers[0]).delay, 250);
   await h.runTimer();
   assert.equal(required(h.timers[0]).delay, 3000);

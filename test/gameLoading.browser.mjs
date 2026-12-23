@@ -2121,15 +2121,11 @@ test(
       async ({ page }) => {
         const readPuzzle = () =>
           page.evaluate(async () => {
-            const { puzzleMode } = await import("/src/game/gameController.ts");
             const { getGameControlsSnapshot } =
               await import("/src/game/gameControlsStore.ts");
-            const { context } = getGameControlsSnapshot();
-            return {
-              puzzleMode,
-              controlsPuzzleMode: context.puzzleMode,
-              selectedPuzzleId: context.selectedPuzzleId,
-            };
+            const { puzzleMode, selectedPuzzleId } =
+              getGameControlsSnapshot().context;
+            return { puzzleMode, selectedPuzzleId };
           });
         const navigation = page.getByRole("button", { name: "Navigation" });
         const automatch = page.getByRole("button", {
@@ -2142,7 +2138,6 @@ test(
         await page.getByRole("button", { name: "Undo" }).waitFor();
         assert.deepEqual(await readPuzzle(), {
           puzzleMode: true,
-          controlsPuzzleMode: true,
           selectedPuzzleId: "drainer",
         });
         await navigation.click();
@@ -2150,7 +2145,6 @@ test(
         await automatch.waitFor();
         assert.deepEqual(await readPuzzle(), {
           puzzleMode: false,
-          controlsPuzzleMode: false,
           selectedPuzzleId: null,
         });
       },
@@ -3912,7 +3906,7 @@ test(
 );
 
 test(
-  "leaving a pending rematch clears online and waiting modes in the controller",
+  "leaving a pending rematch clears online and waiting modes",
   {
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
     timeout: 60_000,
@@ -3922,8 +3916,10 @@ test(
       async ({ page }) => {
         const readMode = () =>
           page.evaluate(async () => {
+            const { getGameControlsSnapshot } =
+              await import("/src/game/gameControlsStore.ts");
             const { isOnlineGame, isWaitingForRematchResponse } =
-              await import("/src/game/gameController.ts");
+              getGameControlsSnapshot().context;
             return { isOnlineGame, isWaitingForRematchResponse };
           });
         await page
@@ -4823,11 +4819,9 @@ test(
             window.gameStateProbe().context.boardViewMode === "historicalView",
         );
         assert.equal(
-          await page.evaluate(async () => {
-            const { isWaitingForRematchResponse } =
-              await import("/src/game/gameController.ts");
-            return isWaitingForRematchResponse;
-          }),
+          await page.evaluate(
+            () => window.gameStateProbe().context.isWaitingForRematchResponse,
+          ),
           true,
         );
         assert.equal(
@@ -4846,6 +4840,12 @@ test(
             state.selectedMatchId === liveMatchId
           );
         }, `${inviteId}1`);
+        assert.equal(
+          await page.evaluate(
+            () => window.gameStateProbe().context.isWaitingForRematchResponse,
+          ),
+          false,
+        );
         assert.equal(
           (await page.locator("#itemsLayer .item").count()) >= 20,
           true,

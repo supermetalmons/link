@@ -25,6 +25,12 @@ export type WagerPile = {
 };
 
 export type WagerPileSide = "player" | "opponent";
+export type WagerPayout = {
+  matchId: string | null;
+  winnerIsOpponent: boolean;
+  material: MaterialName;
+  countPerSide: number;
+};
 export type WagerPileRect = { x: number; y: number; w: number; h: number };
 export type WagerSlotLayout = {
   pile: WagerPileRect;

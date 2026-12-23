@@ -38,9 +38,6 @@ type BoardViewControlsDependencies = Pick<
     "cancelVictoryClaim"
   >;
   session: GameSessionState;
-  isGameWithBot: boolean;
-  isOnlineGame: boolean;
-  isWatchOnly: boolean;
   canEndOnlineMatch(): boolean;
   syncInviteBotIntoLocalGameButton(): void;
 };
@@ -51,12 +48,12 @@ export function createBoardViewControls(deps: BoardViewControlsDependencies) {
   function applyBoardUiForCurrentView() {
     const mode = session.boardViewMode;
     const live = mode === "activeLive";
-    const participant = deps.isOnlineGame && !deps.isWatchOnly;
+    const participant = session.mode === "onlinePlayer";
     const controls = deriveBoardViewControls({
       mode,
-      isOnlineGame: deps.isOnlineGame,
-      isWatchOnly: deps.isWatchOnly,
-      isGameWithBot: deps.isGameWithBot,
+      isOnlineGame: session.isOnlineGame,
+      isWatchOnly: session.isWatchOnly,
+      isGameWithBot: session.isGameWithBot,
       canEndMatch: !live && participant && deps.canEndOnlineMatch(),
       isSeriesEnded:
         !live && participant && !!connection.rematchSeriesEndIsIndicated(),
@@ -136,11 +133,6 @@ type LiveBoardViewDependencies = Pick<
   >;
   session: GameSessionState;
   game: MonsRules.Game;
-  isGameWithBot: boolean;
-  isOnlineGame: boolean;
-  isWaitingForRematchResponse: boolean;
-  isWatchOnly: boolean;
-  puzzleMode: boolean;
   activeBoardShouldBeFlipped(): boolean;
   applyBoardUiForCurrentView(): void;
   applyWagerState(): void;
@@ -150,7 +142,6 @@ type LiveBoardViewDependencies = Pick<
   isPlayerSideTurn(): boolean;
   markKnownWagerInitialStateReceived(): void;
   nextBoardRenderSession(): number;
-  publishGameControlsContext(): void;
   refreshDisplayedMatchPresentation(): void;
   setMoveHistorySelection(value: "latest" | null): void;
   setNewBoard(flashback: boolean): void;
@@ -169,8 +160,7 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
   } = deps;
   function prepareLiveBoardView(mode: "activeLive" | "waitingLive") {
     deps.nextBoardRenderSession();
-    session.boardViewMode = mode;
-    deps.publishGameControlsContext();
+    session.transition({ boardViewMode: mode });
     rematchViewing.clearSelection();
     connection.setWagerViewMatchId(null);
     session.flashbackMode = false;
@@ -193,10 +183,10 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
   function syncLiveControls(update: LiveBoardUpdate) {
     const controls = deriveLiveBoardControls(
       {
-        isOnlineGame: deps.isOnlineGame,
-        isWatchOnly: deps.isWatchOnly,
-        isGameWithBot: deps.isGameWithBot,
-        puzzleMode: deps.puzzleMode,
+        isOnlineGame: session.isOnlineGame,
+        isWatchOnly: session.isWatchOnly,
+        isGameWithBot: session.isGameWithBot,
+        puzzleMode: session.puzzleMode,
         didStartLocalGame: session.didStartLocalGame,
         isGameOver: session.isGameOver || deps.game.winner !== undefined,
         isPlayerSideTurn: deps.isPlayerSideTurn(),
@@ -226,7 +216,7 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
   function restoreLiveBoardView() {
     return deps.batchGameControlsUpdates(() => {
       prepareLiveBoardView(
-        deps.isWaitingForRematchResponse ? "waitingLive" : "activeLive",
+        session.isWaitingForRematchResponse ? "waitingLive" : "activeLive",
       );
       deps.refreshDisplayedMatchPresentation();
       if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");

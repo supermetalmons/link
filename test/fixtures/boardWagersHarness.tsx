@@ -11,6 +11,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import BoardComponent from "../../src/ui/BoardComponent";
+import { updateGameControlsContext } from "../../src/game/gameControlsStore";
 import * as boardUi from "../../src/game/boardUiPort";
 import {
   createEmptyPlayerInfoOverlayState,
@@ -29,7 +30,6 @@ import {
   environment as e,
   getCurrentColorSet,
   materialImage,
-  setWatchOnly,
   playerSideMetadata,
   opponentSideMetadata,
 } from "./boardWagersEnvironment";
@@ -212,8 +212,8 @@ export const harness = {
     };
     run(() => e.materialSubscribers.forEach((callback) => callback()));
   },
-  watch(value: boolean) {
-    run(() => setWatchOnly(value));
+  watch(isWatchOnly: boolean, isGameOver = false) {
+    run(() => updateGameControlsContext({ isWatchOnly, isGameOver }));
   },
   squareTypes(grid: BoardSquareTypeGrid | null) {
     run(() => e.squareSubscribers.forEach((callback) => callback(grid)));
@@ -327,7 +327,6 @@ export const harness = {
   bindings() {
     return {
       wager: e.subscribers.size,
-      watch: e.watchSubscribers.size,
       material: e.materialSubscribers.size,
       styles: e.styleSubscribers.size,
       squares: e.squareSubscribers.size,

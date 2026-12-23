@@ -50,6 +50,7 @@ const stubbedModules = new Set(
 async function fixture(sourcePath, run) {
   const server = await createBrowserViteServer({
     configFile: false,
+    optimizeDeps: { include: ["@mons/shared/timers"] },
     plugins: [
       {
         name: "board-wager-browser-fixture",
@@ -750,7 +751,6 @@ async function scenarios(browser, origin, mode, snapshots) {
         );
         assert.deepEqual(await invoke(page, "bindings"), {
           wager: 0,
-          watch: 0,
           material: 0,
           styles: 0,
           squares: 0,
@@ -1108,7 +1108,7 @@ test(
 );
 
 test(
-  "wager actions follow confirmation readiness even when the proposal object is unchanged",
+  "wager actions follow role, game result and confirmation changes without a new proposal",
   { timeout: 60_000 },
   async () => {
     await fixture(null, async ({ browser, origin }) => {
@@ -1123,19 +1123,17 @@ test(
           await invoke(page, "proposals");
           await invoke(page, "emit");
           await interact(page, pile(page, "player"), mobile);
-          assert.equal(
-            await page
-              .getByRole("button", { name: "Cancel Proposal", exact: true })
-              .count(),
-            1,
-          );
+          const cancel = page.getByRole("button", {
+            name: "Cancel Proposal",
+            exact: true,
+          });
+          assert.equal(await cancel.count(), 1);
+          await invoke(page, "watch", true);
+          assert.equal(await cancel.count(), 0);
+          await invoke(page, "watch", false);
+          assert.equal(await cancel.count(), 1);
           await invoke(page, "confirmed", false);
-          assert.equal(
-            await page
-              .getByRole("button", { name: "Cancel Proposal", exact: true })
-              .count(),
-            0,
-          );
+          assert.equal(await cancel.count(), 0);
           await interact(page, pile(page, "opponent"), mobile);
           assert.equal(
             await page
@@ -1153,7 +1151,14 @@ test(
             await page.evaluate(() => window.boardWagersHarness.e.calls),
             [],
           );
+          await invoke(page, "watch", true);
           await invoke(page, "confirmed", true);
+          const actions = page.getByRole("button", { name: /Accept|Decline/ });
+          assert.equal(await actions.count(), 0);
+          await invoke(page, "watch", false, true);
+          assert.equal(await actions.count(), 0);
+          await invoke(page, "watch", false);
+          assert.equal(await actions.count(), 2);
           for (const [side, name, method] of /** @type {const} */ ([
             ["opponent", "Accept", "acceptWagerProposal"],
             ["opponent", "Decline", "declineWagerProposal"],

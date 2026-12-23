@@ -25,7 +25,7 @@ const randomVariant = required(
 );
 assert.ok(randomVariant);
 
-const { createGameSessionContext, createGameModelController } =
+const { createGameModelController } =
   await import("../src/game/gameplaySession.ts");
 const { createBoardInput, createBoardOrientation } =
   await import("../src/game/boardOrientation.ts");
@@ -36,10 +36,13 @@ const { createLocalMatch, createRematchAction } =
 
 function harness({ bot = false, reconnecting = false } = {}) {
   const originalGame = variants.createGameModelForStoredVariant(randomVariant);
-  /** @type {(Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>)[]} */
-  const contexts = [];
   const session = createTestSession();
-  session.isGameOver = true;
+  session.transition({
+    mode: bot ? "bot" : "local",
+    isGameOver: true,
+    isWaitingForRematchResponse: true,
+    boardViewMode: "historicalView",
+  });
   session.isReconnect = true;
   session.didConnect = !reconnecting;
   session.isWaitingForInviteToGetAccepted = true;
@@ -50,7 +53,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
   session.didMakeFirstLocalPlayerMoveOnLocalBoard = true;
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
   session.botScoreReactionPlayedTurns.add(1);
-  session.boardViewMode = "historicalView";
   session.boardRenderSessionId = 4;
   session.moveHistoryFlipOverrideEnabled = true;
   session.moveHistoryFlipOverrideSessionId = 4;
@@ -59,11 +61,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
   const initial = {
     game: originalGame,
     currentGameVariant: randomVariant,
-    isOnlineGame: false,
-    isWatchOnly: false,
-    puzzleMode: false,
-    isGameWithBot: bot,
-    isWaitingForRematchResponse: true,
     playerSideColor: bot ? MonsRules.Color.Black : MonsRules.Color.White,
     botPlayerColor: MonsRules.Color.White,
   };
@@ -72,14 +69,10 @@ function harness({ bot = false, reconnecting = false } = {}) {
     progress: 15,
     requestDate: 1000,
   });
-  controlsStore.updateContext({
-    isOnlineGame: initial.isOnlineGame,
-    isWatchOnly: initial.isWatchOnly,
-    isGameWithBot: initial.isGameWithBot,
-    puzzleMode: initial.puzzleMode,
-    isGameOver: session.isGameOver,
-    boardViewMode: session.boardViewMode,
-    sessionId: 1,
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isSeriesEnded: () => false,
+    updateGameControlsContext: controlsStore.updateContext,
   });
   /**
    * @type {import("../src/game/gameControlsModel.ts").GameControlsSnapshot[]}
@@ -92,7 +85,25 @@ function harness({ bot = false, reconnecting = false } = {}) {
   /** @type {UiState} */
   const ui = {};
   const sessionSnapshot = () => ({
-    ...session,
+    boardViewMode: session.boardViewMode,
+    boardRenderSessionId: session.boardRenderSessionId,
+    isGameOver: session.isGameOver,
+    isGameWithBot: session.isGameWithBot,
+    isWaitingForRematchResponse: session.isWaitingForRematchResponse,
+    isWaitingForInviteToGetAccepted: session.isWaitingForInviteToGetAccepted,
+    isReconnect: session.isReconnect,
+    didConnect: session.didConnect,
+    didStartLocalGame: session.didStartLocalGame,
+    flashbackMode: session.flashbackMode,
+    moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
+    currentInputs: session.currentInputs,
+    resignedColor: session.resignedColor,
+    winnerByTimerColor: session.winnerByTimerColor,
+    lastBotMoveTimestamp: session.lastBotMoveTimestamp,
+    isInviteBotIntoLocalGameUnavailable:
+      session.isInviteBotIntoLocalGameUnavailable,
+    didMakeFirstLocalPlayerMoveOnLocalBoard:
+      session.didMakeFirstLocalPlayerMoveOnLocalBoard,
     botScoreReactionPlayedTurnCount: session.botScoreReactionPlayedTurns.size,
   });
   /** @typedef {typeof initial & ReturnType<typeof sessionSnapshot> & {whiteProcessedMovesCount: number, blackProcessedMovesCount: number, remoteMovesInitialized: boolean, hasPendingRemoteMoves: boolean, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]>, localSeries: ReturnType<ReturnType<typeof createRematchViewingHarness>["getLocalSeriesDescriptor"]>}} LocalState */
@@ -144,7 +155,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
   ]);
   const timerHarness = createMatchTimerHarness({
     activeMatchId: null,
-    isOnlineGame: false,
+    isOnlineGame: session.isOnlineGame,
   });
   timerHarness.controller.setStash("previous-match", "white", {
     state: "running",
@@ -232,18 +243,9 @@ function harness({ bot = false, reconnecting = false } = {}) {
     remoteMoveSync,
     rematchViewing,
     matchTimers: timerHarness.controller,
-    getCurrentSessionId: () => 1,
-    isGameConnectionBound: () => false,
     batchGameControlsUpdates: controlsStore.batchUpdates,
-    updateGameControlsContext: (
-      /** @type {Partial<import("../src/game/gameControlsModel.ts").GameControlsContext>} */ context,
-    ) => {
-      controlsStore.updateContext(context);
-      contexts.push(context);
-    },
     ...initial,
     session,
-    watchOnlyListeners: new Set(),
     isTransitionInProgress: () => false,
     getViewedMatchPlayerColor: () => null,
     isMoveHistoryPopupOpen: () => false,
@@ -283,7 +285,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
       resetForNewGame: () => (ui.reset = true),
     },
     connection: {
-      rematchSeriesEndIsIndicated: () => false,
       getRematchSeriesDescriptor: () => null,
       sendRematchProposal: () => false,
       setWagerViewMatchId: (/** @type {string | null} */ value) =>
@@ -362,7 +363,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
   const context = Object.assign(
     dependencies,
     presenter,
-    createGameSessionContext(dependencies),
     createGameModelController(dependencies),
   );
   const orientation = createBoardOrientation(context);
@@ -380,11 +380,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
       ...sessionSnapshot(),
       game: local.game,
       currentGameVariant: local.currentGameVariant,
-      isOnlineGame: local.isOnlineGame,
-      isWatchOnly: local.isWatchOnly,
-      puzzleMode: local.puzzleMode,
-      isGameWithBot: local.isGameWithBot,
-      isWaitingForRematchResponse: local.isWaitingForRematchResponse,
       playerSideColor: local.playerSideColor,
       botPlayerColor: local.botPlayerColor,
       whiteProcessedMovesCount: remoteMoveSync.getProcessedCount("white"),
@@ -405,7 +400,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
     }),
     controlsStore,
     observedSnapshots,
-    contexts,
     originalGame,
     ui,
     renders,
@@ -521,8 +515,10 @@ test("white bot start opens with one automove only after the new model, colors a
     assert.equal(render.snapshot.context.isGameOver, false);
     assert.equal(render.snapshot.presentation.gameControls.resignVisible, true);
   }
-  assert.equal(required(h.contexts.at(-1)).isGameWithBot, true);
-  assert.equal(required(h.contexts.at(-1)).isGameOver, false);
+  const { context } = h.controlsStore.getSnapshot();
+  assert.equal(context.isGameWithBot, true);
+  assert.equal(context.isGameOver, false);
+  assert.equal(context.isWaitingForRematchResponse, false);
   assert.equal(h.automoves.length, 1);
   const started = required(h.automoves[0]);
   assert.equal(started.notifications, 0);

@@ -33,8 +33,6 @@ type OnlineRematchDependencies = Pick<
   >;
   session: GameSessionState;
   game: MonsRules.Game;
-  isWaitingForRematchResponse: boolean;
-  isWatchOnly: boolean;
   playerSideColor: MonsRules.Color;
   applyGameSeedToCurrentGame(seed: GameSeed): void;
   batchGameControlsUpdates<T>(work: () => T): T;
@@ -42,8 +40,6 @@ type OnlineRematchDependencies = Pick<
   enterWaitingLiveView(): void;
   loadCurrentGameFromFen(fen: string): boolean;
   markMainGameWaiting(): void;
-  publishGameControlsContext(): void;
-  resetMatchConnectionFlags(waiting: boolean): void;
   resetWagerStateForMatch(matchId: string): void;
   restoreLiveBoardView(): void;
   syncOnlineRematchControls(): void;
@@ -55,17 +51,16 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
     deps;
   function failedToCreateRematchProposal() {
     return deps.batchGameControlsUpdates(() => {
-      deps.isWaitingForRematchResponse = false;
+      session.transition({ isWaitingForRematchResponse: false });
       deps.restoreLiveBoardView();
       deps.syncOnlineRematchControls();
     });
   }
 
   function resetForOnlineRematch() {
-    session.isGameOver = false;
+    session.transition({ isGameOver: false });
     session.clearInputsAndResult();
     session.lastReactionTime = 0;
-    deps.publishGameControlsContext();
     deps.syncOnlineRematchControls();
     remoteMoveSync.resetProgress();
     matchTimers.reset(null);
@@ -96,7 +91,10 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
       session.botScoreReactionPlayedTurns.clear();
       deps.showWaitingStateText("");
 
-      deps.resetMatchConnectionFlags(true);
+      session.isReconnect = true;
+      session.didConnect = false;
+      session.isWaitingForInviteToGetAccepted = false;
+      session.transition({ isWaitingForRematchResponse: true });
       resetForOnlineRematch();
       deps.resetWagerStateForMatch(matchId);
       deps.playerSideColor =
@@ -119,7 +117,7 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
 
   function didDiscoverExistingRematchProposalWaitingForResponse() {
     return deps.batchGameControlsUpdates(() => {
-      deps.isWaitingForRematchResponse = true;
+      session.transition({ isWaitingForRematchResponse: true });
       deps.syncOnlineRematchControls();
       if (session.boardViewMode !== "historicalView") {
         deps.enterWaitingLiveView();
@@ -131,11 +129,11 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
 
   function didUpdateRematchSeriesMetadata() {
     return deps.batchGameControlsUpdates(() => {
-      deps.publishGameControlsContext();
-      if (session.isGameOver || deps.isWaitingForRematchResponse)
+      session.refreshControls();
+      if (session.isGameOver || session.isWaitingForRematchResponse)
         deps.syncOnlineRematchControls();
       if (
-        deps.isWatchOnly &&
+        session.isWatchOnly &&
         connection.tryNavigateWatchOnlyToLatestApprovedMatch()
       ) {
         session.didConnect = false;

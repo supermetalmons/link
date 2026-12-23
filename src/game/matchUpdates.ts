@@ -55,8 +55,6 @@ type MatchUpdatesDependencies = Pick<
   >;
   session: GameSessionState;
   game: MonsRules.Game;
-  isWaitingForRematchResponse: boolean;
-  isWatchOnly: boolean;
   playerSideColor: MonsRules.Color;
   applyWagerState(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
@@ -74,11 +72,7 @@ type MatchUpdatesDependencies = Pick<
     sender: MonsRules.Color | "self",
     shouldRenderLiveBoard?: boolean,
   ): void;
-  isObservedMatchOpponentSide(
-    match: Match,
-    playerUid: string,
-    matchId: string,
-  ): boolean;
+  isObservedMatchOpponentSide(match: Match, playerUid: string): boolean;
   markMainGameContentReady(canPlay: boolean): void;
   playConnectionSound(): void;
   prepareInitialGameHydration(
@@ -86,9 +80,7 @@ type MatchUpdatesDependencies = Pick<
     matchId: string,
   ): InitialGameHydration | null;
   prepareLiveBoardView(mode: "activeLive" | "waitingLive"): void;
-  publishGameControlsContext(): void;
   syncOnlineRematchControls(): void;
-  syncWagerOutcome(): void;
   triggerMoveHistoryPopupReload(): void;
   updateUndoButtonBasedOnGameState(): void;
 };
@@ -152,8 +144,9 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
           deps.setBotGameOptionVisible(false);
           deps.setNavigationListButtonVisible(false);
         }
-        const wasWaitingForRematchResponse = deps.isWaitingForRematchResponse;
-        deps.isWaitingForRematchResponse = false;
+        const wasWaitingForRematchResponse =
+          session.isWaitingForRematchResponse;
+        session.transition({ isWaitingForRematchResponse: false });
         if (
           wasWaitingForRematchResponse &&
           session.boardViewMode === "historicalView"
@@ -170,7 +163,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         remoteMoveSync.remember(match, matchId);
         session.didConnect = true;
         const canPlay = () =>
-          !deps.isWatchOnly &&
+          !session.isWatchOnly &&
           !session.isGameOver &&
           deps.game.winner === undefined;
         deps.markMainGameContentReady(canPlay());
@@ -182,7 +175,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         if (
           (!session.isReconnect || wasWaitingForRematchResponse) &&
           !session.isGameOver &&
-          !deps.isWatchOnly
+          !session.isWatchOnly
         ) {
           deps.playConnectionSound();
         }
@@ -197,7 +190,6 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     const isOpponentSide = deps.isObservedMatchOpponentSide(
       match,
       matchPlayerUid,
-      matchId,
     );
     if (shouldRenderLiveBoard) {
       Board.setupPlayerId(matchPlayerUid, isOpponentSide);
@@ -207,9 +199,6 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         isOpponentSide,
       );
       deps.applyWagerState();
-      if (session.isGameOver) {
-        deps.syncWagerOutcome();
-      }
     }
 
     if (session.isGameOver) {
@@ -230,14 +219,13 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
       didReplayMoves &&
       deps.game.winner !== undefined
     ) {
-      session.isGameOver = true;
-      deps.publishGameControlsContext();
+      session.transition({ isGameOver: true });
     }
 
     const surrenderedMatch = remoteMoveSync.getSurrenderedMatchWhenDrained();
     if (surrenderedMatch) {
       const sender =
-        !deps.isWatchOnly && surrenderedMatch.color === deps.playerSideColor
+        !session.isWatchOnly && surrenderedMatch.color === deps.playerSideColor
           ? "self"
           : surrenderedMatch.color;
       deps.handleResignStatus(false, sender, shouldRenderLiveBoard);

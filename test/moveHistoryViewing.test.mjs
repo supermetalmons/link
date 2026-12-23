@@ -70,7 +70,10 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
   /** @type {Array<[string, ...unknown[]]>} */
   const events = [];
   const session = createTestSession();
-  session.boardViewMode = historical ? "historicalView" : "activeLive";
+  session.transition({
+    mode: online ? "onlinePlayer" : "local",
+    boardViewMode: historical ? "historicalView" : "activeLive",
+  });
   session.boardRenderSessionId = 1;
   session.flashbackMode = true;
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
@@ -111,10 +114,6 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     },
     flashbackStateGame: earlierGame,
     game: liveGame,
-    isOnlineGame: online,
-    isWatchOnly: false,
-    puzzleMode: false,
-    isGameWithBot: false,
     Board: board,
     rematchViewing: viewer,
     connection: {
@@ -158,7 +157,12 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
   const history = createMoveHistoryViewing(context);
   api = {
     state: () => ({
-      ...session,
+      boardViewMode: session.boardViewMode,
+      currentInputs: session.currentInputs,
+      flashbackMode: session.flashbackMode,
+      moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
+      moveHistoryFlipOverrideBaseBoardFlipped:
+        session.moveHistoryFlipOverrideBaseBoardFlipped,
       isMoveHistoryPopupOpen: context.isMoveHistoryPopupOpen(),
       flashbackStateGame: context.flashbackStateGame,
       selection: viewer.getSelection(),

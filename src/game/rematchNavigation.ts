@@ -10,7 +10,6 @@ interface ArchiveRefreshDependencies {
     "refreshSelectedArchive"
   >;
   session: GameSessionState;
-  isOnlineGame: boolean;
   refreshDisplayedMatchPresentation(): void;
   triggerMoveHistoryPopupReload(): void;
 }
@@ -18,7 +17,7 @@ interface ArchiveRefreshDependencies {
 export function createArchiveRefresh(deps: ArchiveRefreshDependencies) {
   const { rematchViewing, session } = deps;
   function scheduleHistoricalMatchArchiveRefresh(): void {
-    if (!deps.isOnlineGame) return;
+    if (!session.isOnlineGame) return;
     rematchViewing.refreshSelectedArchive(
       () => session.boardViewMode === "historicalView",
       () => {
@@ -44,7 +43,6 @@ interface RematchNavigationDependencies {
   >;
   session: GameSessionState;
   flashbackStateGame: MonsRules.Game;
-  isOnlineGame: boolean;
   applyBoardUiForCurrentView(): void;
   applyWagerState(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
@@ -58,7 +56,6 @@ interface RematchNavigationDependencies {
   isBoardRenderSessionActive(id: number): boolean;
   isMoveHistoryPopupOpen(): boolean;
   nextBoardRenderSession(): number;
-  publishGameControlsContext(): void;
   refreshDisplayedMatchPresentation(): void;
   restoreLiveBoardView(): void;
   scheduleHistoricalMatchArchiveRefresh(): void;
@@ -84,8 +81,7 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
         return false;
       }
       const { matchId, pair, game: historicalGame } = selection;
-      session.boardViewMode = "historicalView";
-      deps.publishGameControlsContext();
+      session.transition({ boardViewMode: "historicalView" });
       deps.nextBoardRenderSession();
       if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");
       connection.setWagerViewMatchId(matchId);
@@ -138,7 +134,7 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
       deps.isBoardRenderSessionActive(renderSessionId),
     );
     const selection = await rematchViewing.loadSelection(request, matchId, {
-      online: deps.isOnlineGame,
+      online: session.isOnlineGame,
       localPlayerUid: Board.playerSideMetadata.uid,
     });
     return selection ? enterHistoricalView(selection, request) : false;

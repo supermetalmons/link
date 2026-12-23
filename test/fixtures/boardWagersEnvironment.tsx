@@ -21,7 +21,6 @@ export const environment = {
   botStrengthActivations: 0,
   boardSquareColorReads: 0,
   subscribers: new Set<WagerSubscriber>(),
-  watchSubscribers: new Set<(value: boolean) => void>(),
   styleSubscribers: new Set<() => void>(),
   materialSubscribers: new Set<() => void>(),
   squareSubscribers: new Set<SquareSubscriber>(),
@@ -64,16 +63,6 @@ export const materialImage = (gold = false) =>
 const subscribe = <Callback,>(set: Set<Callback>, callback: Callback) => {
   set.add(callback);
   return () => set.delete(callback);
-};
-export let isWatchOnly = false;
-export const setWatchOnly = (value: boolean) => {
-  isWatchOnly = value;
-  environment.watchSubscribers.forEach((callback) => callback(value));
-};
-export const subscribeToWatchOnly = (cb: (value: boolean) => void) => {
-  const unsubscribe = subscribe(environment.watchSubscribers, cb);
-  cb(isWatchOnly);
-  return unsubscribe;
 };
 export const getCurrentDisplayedBoardSquareTypes = () => null;
 export const subscribeToDisplayedBoardSquareTypes = (cb: SquareSubscriber) => {
@@ -134,6 +123,7 @@ export const subscribeToWagerState = (callback: WagerSubscriber) => {
   return unsubscribe;
 };
 export const hasConfirmedWagerSnapshot = () => environment.snapshotConfirmed;
+export const getWagerState = () => environment.state;
 const materialSubscribe = (cb: () => void) =>
   subscribe(environment.materialSubscribers, cb);
 export const useAvailableMaterials = () =>

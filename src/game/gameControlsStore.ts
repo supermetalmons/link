@@ -97,6 +97,8 @@ const gameControlsStore = createGameControlsStore({
 });
 
 export const getGameControlsSnapshot = gameControlsStore.getSnapshot;
+export const getWatchOnlySnapshot = () =>
+  getGameControlsSnapshot().context.isWatchOnly;
 export const batchGameControlsUpdates = gameControlsStore.batchUpdates;
 export const subscribeGameControls = gameControlsStore.subscribe;
 export const updateGameControlsContext = gameControlsStore.updateContext;

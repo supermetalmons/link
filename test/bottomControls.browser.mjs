@@ -95,11 +95,7 @@ export const didClickAutomatchButton = onPending => {
 export const didClickCancelAutomatchButton = flow.cancel;
 export const dismissPendingAutomatchTransition = flow.dismiss;
 export const canHandleUndo = () => true;
-export const isGameWithBot = false;
-export const puzzleMode = false;
-export let isOnlineGame = false;
-export const setOnlineGame = value => { isOnlineGame = value; updateGameControlsContext({ isOnlineGame: value }); };
-export const isWatchOnly = false;
+export const setOnlineGame = isOnlineGame => updateGameControlsContext({ isOnlineGame });
 export const getRematchSeriesNavigatorItems = () => environment.rematchItems;
 export const preloadRematchSeriesScores = () => new Promise((resolve, reject) => environment.rematchPreloads.push({ resolve, reject }));
 export const didClickUndoButton = () => invoke('undo');
@@ -583,7 +579,7 @@ environment.bootstraps = [];
 export const go = async target => {
   environment.bootstraps.push(target.inviteId);
   setOnlineGame(target.mode === 'invite');
-  setHomeVisible(isOnlineGame);
+  setHomeVisible(target.mode === 'invite');
   const gate = environment.bootstrapGate;
   if (gate?.inviteId === target.inviteId) await gate.promise;
 };

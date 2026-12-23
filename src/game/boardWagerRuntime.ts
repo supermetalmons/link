@@ -18,6 +18,7 @@ import {
 } from "./boardWagerModels";
 import type {
   WagerPile,
+  WagerPayout,
   WagerPileAnimation,
   WagerPileRect,
   WagerPileRenderState,
@@ -46,7 +47,7 @@ const WAGER_WIN_ANIM_DURATION_MS = 800;
 
 type WagerWinAnimationStartSpace =
   "winnerSource" | "winnerTarget" | "loserSource";
-type WagerWinAnimationState = {
+type WagerWinAnimationState = WagerPayout & {
   startTime: number;
   duration: number;
   iconSize: number;
@@ -55,15 +56,11 @@ type WagerWinAnimationState = {
   drifts: Array<{ x: number; y: number }>;
   delays: number[];
   startSpaces: WagerWinAnimationStartSpace[];
-  winnerIsOpponent: boolean;
   winnerSourceRect: WagerPileRect;
   loserSourceRect: WagerPileRect;
   winnerRect: WagerPileRect;
 };
-type DeferredResolvedWager = {
-  winnerIsOpponent: boolean;
-  material: MaterialName;
-  countPerSide: number;
+type DeferredResolvedWager = WagerPayout & {
   animate: boolean;
   requiredLayoutRevision: number;
 };
@@ -75,7 +72,6 @@ export function createBoardWagerRuntime(
   let opponentWagerPile: WagerPile | null = null;
   let winnerWagerPile: WagerPile | null = null;
   let wagerWinAnimRaf: number | null = null;
-  let wagerWinAnimActive = false;
   let winnerPileActive = false;
   let wagerWinAnimState: WagerWinAnimationState | null = null;
   let lastWagerWinnerIsOpponent = false;
@@ -144,7 +140,7 @@ export function createBoardWagerRuntime(
       return;
     }
     wagerSlotLayouts = layouts;
-    if (wagerWinAnimActive && layouts) {
+    if (wagerWinAnimState && layouts) {
       retargetActiveWagerWinAnimation();
     }
     updateWagerLayout({ emitWithoutHandler: false });
@@ -234,7 +230,7 @@ export function createBoardWagerRuntime(
     if (opponentWagerPile) {
       updateWagerPileLayout(opponentWagerPile, getWagerPileRect(true));
     }
-    if (winnerWagerPile && winnerPileActive && !wagerWinAnimActive) {
+    if (winnerWagerPile && winnerPileActive && !wagerWinAnimState) {
       updateWagerPileLayout(
         winnerWagerPile,
         getWagerWinnerRect(lastWagerWinnerIsOpponent),
@@ -288,7 +284,7 @@ export function createBoardWagerRuntime(
 
     if (
       wagerAnimationsReady &&
-      !wagerWinAnimActive &&
+      !wagerWinAnimState &&
       !winnerModeActive &&
       !suppressNextWagerPileTransition
     ) {
@@ -368,7 +364,7 @@ export function createBoardWagerRuntime(
       player: playerRenderState,
       opponent: opponentRenderState,
       winner: winnerRenderState,
-      winAnimationActive: wagerWinAnimActive,
+      winAnimationActive: wagerWinAnimState !== null,
       playerDisappearing: disappearingPlayerPile,
       opponentDisappearing: disappearingOpponentPile,
     };
@@ -404,7 +400,6 @@ export function createBoardWagerRuntime(
       dependencies.cancelAnimationFrame(wagerWinAnimRaf);
       wagerWinAnimRaf = null;
     }
-    wagerWinAnimActive = false;
     wagerWinAnimState = null;
   }
 
@@ -532,16 +527,13 @@ export function createBoardWagerRuntime(
     applyWagerWinAnimationFrame(dependencies.now());
   }
 
-  function startWagerWinAnimation(winnerIsOpponent: boolean): boolean {
+  function startWagerWinAnimation(payout: WagerPayout): boolean {
     if (!playerWagerPile || !opponentWagerPile) {
       return false;
     }
+    const { winnerIsOpponent, material } = payout;
     const winnerSource = winnerIsOpponent ? opponentWagerPile : playerWagerPile;
     const loserSource = winnerIsOpponent ? playerWagerPile : opponentWagerPile;
-    const material = winnerSource.material || loserSource.material;
-    if (!material) {
-      return false;
-    }
     const winnerCount = Math.max(
       0,
       winnerSource.actualCount || winnerSource.count,
@@ -559,8 +551,6 @@ export function createBoardWagerRuntime(
       return false;
     }
 
-    cancelWagerWinAnimation();
-
     const materialUrl =
       winnerSource.materialUrl || loserSource.materialUrl || null;
     const displayWinnerCount = Math.min(
@@ -574,9 +564,9 @@ export function createBoardWagerRuntime(
     syncWagerPileIcons(
       winnerPile,
       material,
-      displayTotal,
+      totalCount,
       materialUrl,
-      MAX_WAGER_WIN_PILE_ITEMS,
+      displayTotal,
     );
 
     const visibleCount = winnerPile.count;
@@ -686,6 +676,7 @@ export function createBoardWagerRuntime(
     clearDisappearingPile("opponent");
     const startTime = dependencies.now();
     const animationState: WagerWinAnimationState = {
+      ...payout,
       startTime,
       duration: WAGER_WIN_ANIM_DURATION_MS,
       iconSize,
@@ -694,32 +685,24 @@ export function createBoardWagerRuntime(
       drifts,
       delays,
       startSpaces,
-      winnerIsOpponent,
       winnerSourceRect,
       loserSourceRect: loserRect,
       winnerRect,
     };
     wagerWinAnimState = animationState;
-    wagerWinAnimActive = true;
-    lastWagerWinnerIsOpponent = winnerIsOpponent;
     emitWagerRenderState();
 
     const animate = (time: number) => {
       const activeState = wagerWinAnimState;
       const progress = applyWagerWinAnimationFrame(time);
       if (progress === null || !activeState || !winnerWagerPile) {
-        wagerWinAnimActive = false;
         wagerWinAnimState = null;
         wagerWinAnimRaf = null;
         return;
       }
       emitWagerRenderState();
 
-      if (
-        !wagerWinAnimActive ||
-        wagerWinAnimState !== activeState ||
-        !winnerWagerPile
-      ) {
+      if (wagerWinAnimState !== activeState || !winnerWagerPile) {
         return;
       }
       if (progress < 1) {
@@ -737,14 +720,13 @@ export function createBoardWagerRuntime(
             frame.y = target.y;
           }
         }
-        wagerWinAnimActive = false;
         wagerWinAnimState = null;
         wagerWinAnimRaf = null;
         emitWagerRenderState();
       }
     };
 
-    if (!wagerWinAnimActive || wagerWinAnimState !== animationState) {
+    if (wagerWinAnimState !== animationState) {
       return true;
     }
     wagerWinAnimRaf = dependencies.requestAnimationFrame(animate);
@@ -783,8 +765,18 @@ export function createBoardWagerRuntime(
     suppressNextWagerPileTransition = true;
   }
 
-  function isWagerWinAnimationPendingOrActive() {
-    return wagerWinAnimActive || deferredResolvedWager?.animate === true;
+  function isWagerWinAnimationPendingOrActive(payout?: WagerPayout) {
+    const current = deferredResolvedWager?.animate
+      ? deferredResolvedWager
+      : wagerWinAnimState;
+    return (
+      !!current &&
+      (!payout ||
+        (current.matchId === payout.matchId &&
+          current.winnerIsOpponent === payout.winnerIsOpponent &&
+          current.material === payout.material &&
+          current.countPerSide === payout.countPerSide))
+    );
   }
 
   function clearWagerPiles() {
@@ -862,25 +854,14 @@ export function createBoardWagerRuntime(
     }
     const request = deferredResolvedWager;
     deferredResolvedWager = null;
-    showResolvedWagerNow(
-      request.winnerIsOpponent,
-      request.material,
-      request.countPerSide,
-      request.animate,
-    );
+    showResolvedWagerNow(request, request.animate);
   }
 
-  function showResolvedWager(
-    winnerIsOpponent: boolean,
-    material: MaterialName,
-    countPerSide: number,
-    animate: boolean,
-  ) {
+  function showResolvedWager(payout: WagerPayout, animate: boolean) {
+    cancelWagerWinAnimation();
     if (committedWagerSlotLayoutRevision < wagerSlotLayoutRevision) {
       deferredResolvedWager = {
-        winnerIsOpponent,
-        material,
-        countPerSide,
+        ...payout,
         animate,
         requiredLayoutRevision: wagerSlotLayoutRevision,
       };
@@ -891,15 +872,11 @@ export function createBoardWagerRuntime(
       return;
     }
     deferredResolvedWager = null;
-    showResolvedWagerNow(winnerIsOpponent, material, countPerSide, animate);
+    showResolvedWagerNow(payout, animate);
   }
 
-  function showResolvedWagerNow(
-    winnerIsOpponent: boolean,
-    material: MaterialName,
-    countPerSide: number,
-    animate: boolean,
-  ) {
+  function showResolvedWagerNow(payout: WagerPayout, animate: boolean) {
+    const { winnerIsOpponent, material, countPerSide } = payout;
     dependencies.log("show-resolved:start", {
       winnerIsOpponent,
       material,
@@ -912,13 +889,12 @@ export function createBoardWagerRuntime(
       dependencies.log("show-resolved:skip-no-piles");
       return;
     }
-    cancelWagerWinAnimation();
     winnerPileActive = false;
     syncWagerPileIcons(playerPile, material, countPerSide);
     syncWagerPileIcons(opponentPile, material, countPerSide);
     updateWagerLayout();
     lastWagerWinnerIsOpponent = winnerIsOpponent;
-    if (animate && startWagerWinAnimation(winnerIsOpponent)) {
+    if (animate && startWagerWinAnimation(payout)) {
       dependencies.log("show-resolved:started-win-animation");
       return;
     }
