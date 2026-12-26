@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import type * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
@@ -20,7 +21,7 @@ type BoardViewControlsDependencies = Pick<
   | "showWaitingStateText"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     | "hasMonsBoardDisplayAnimationRunning"
     | "hideAllMoveStatuses"
     | "hideBoardPlayersInfo"
@@ -118,7 +119,7 @@ type LiveBoardViewDependencies = Pick<
   | "showResignButton"
   | "showVoiceReactionButton"
 > & {
-  Board: Pick<typeof import("./board"), "setBoardFlipped">;
+  Board: Pick<BoardRenderer, "setBoardFlipped">;
   boardViewDebugLogsEnabled: boolean;
   connection: Pick<GameConnectionPort, "setWagerViewMatchId">;
   matchTimers: Pick<

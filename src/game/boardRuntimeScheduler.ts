@@ -3,79 +3,77 @@ import {
   incrementLifecycleCounter,
 } from "../lifecycle/lifecycleDiagnostics";
 
-const timeoutIds = new Set<number>();
-const rafIds = new Set<number>();
+export type BoardRuntimeScheduler = ReturnType<
+  typeof createBoardRuntimeScheduler
+>;
 
-const trackBoardTimeout = (timeoutId: number): void => {
-  timeoutIds.add(timeoutId);
-  incrementLifecycleCounter("boardTimeouts");
-};
+export function createBoardRuntimeScheduler() {
+  let disposed = false;
 
-const releaseTrackedBoardTimeout = (timeoutId: number): void => {
-  if (!timeoutIds.has(timeoutId)) {
-    return;
-  }
-  timeoutIds.delete(timeoutId);
-  decrementLifecycleCounter("boardTimeouts");
-};
+  function track<Args extends number[]>(
+    counter: "boardTimeouts" | "boardIntervals" | "boardRaf",
+    clear: (id: number) => void,
+  ) {
+    type Callback = (...args: Args) => void;
+    const pending = new Map<number, Callback>();
 
-export const setManagedBoardTimeout = (
-  callback: () => void,
-  delay: number,
-): number => {
-  const timeoutId = window.setTimeout(() => {
-    releaseTrackedBoardTimeout(timeoutId);
-    callback();
-  }, delay);
-  trackBoardTimeout(timeoutId);
-  return timeoutId;
-};
-
-export const cancelManagedBoardTimeout = (timeoutId: number | null): void => {
-  if (timeoutId === null) {
-    return;
-  }
-  releaseTrackedBoardTimeout(timeoutId);
-  clearTimeout(timeoutId);
-};
-
-export const clearTrackedBoardTimeouts = (): void => {
-  timeoutIds.forEach((timeoutId) => {
-    clearTimeout(timeoutId);
-    decrementLifecycleCounter("boardTimeouts");
-  });
-  timeoutIds.clear();
-};
-
-export const setManagedBoardRaf = (callback: FrameRequestCallback): number => {
-  let rafId = 0;
-  rafId = window.requestAnimationFrame((timestamp) => {
-    if (rafIds.has(rafId)) {
-      rafIds.delete(rafId);
-      decrementLifecycleCounter("boardRaf");
+    function release(id: number) {
+      if (!pending.delete(id)) return false;
+      decrementLifecycleCounter(counter);
+      return true;
     }
-    callback(timestamp);
-  });
-  rafIds.add(rafId);
-  incrementLifecycleCounter("boardRaf");
-  return rafId;
-};
 
-export const cancelManagedBoardRaf = (rafId: number | null): void => {
-  if (rafId === null) {
-    return;
-  }
-  if (rafIds.has(rafId)) {
-    rafIds.delete(rafId);
-    decrementLifecycleCounter("boardRaf");
-  }
-  cancelAnimationFrame(rafId);
-};
+    function schedule(callback: Callback, register: (run: Callback) => number) {
+      if (disposed) return -1;
+      const run = (...args: Args) => {
+        if (pending.get(id) !== run) return;
+        if (counter !== "boardIntervals") release(id);
+        callback(...args);
+      };
+      const id = register(run);
+      pending.set(id, run);
+      incrementLifecycleCounter(counter);
+      return id;
+    }
 
-export const clearTrackedBoardRafs = (): void => {
-  rafIds.forEach((rafId) => {
-    cancelAnimationFrame(rafId);
-    decrementLifecycleCounter("boardRaf");
-  });
-  rafIds.clear();
-};
+    function cancel(id: number | null) {
+      if (id !== null && release(id)) clear(id);
+    }
+
+    function cancelAll() {
+      for (const id of pending.keys()) cancel(id);
+    }
+
+    return { schedule, cancel, cancelAll };
+  }
+
+  const timeouts = track<[]>("boardTimeouts", (id) => window.clearTimeout(id));
+  const intervals = track<[]>("boardIntervals", (id) =>
+    window.clearInterval(id),
+  );
+  const frames = track<[number]>("boardRaf", (id) =>
+    window.cancelAnimationFrame(id),
+  );
+
+  return {
+    get disposed() {
+      return disposed;
+    },
+    setManagedBoardTimeout: (callback: () => void, delay: number) =>
+      timeouts.schedule(callback, (run) => window.setTimeout(run, delay)),
+    cancelManagedBoardTimeout: timeouts.cancel,
+    setManagedBoardInterval: (callback: () => void, delay: number) =>
+      intervals.schedule(callback, (run) => window.setInterval(run, delay)),
+    cancelManagedBoardInterval: intervals.cancel,
+    setManagedBoardRaf: (callback: FrameRequestCallback) =>
+      frames.schedule(callback, (run) => window.requestAnimationFrame(run)),
+    cancelManagedBoardRaf: frames.cancel,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      timeouts.cancelAll();
+      intervals.cancelAll();
+      frames.cancelAll();
+    },
+  };
+}

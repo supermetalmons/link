@@ -1744,6 +1744,7 @@ test("sends exact structural game-session mutations with stable operation IDs", 
   const proposeRequest = {
     ...createRequest,
     operationId: required(operationIds[2]),
+    matchId: "abcdefghijk1",
   };
   const endRequest = {
     operationId: required(operationIds[3]),
@@ -1871,6 +1872,19 @@ test("sends exact structural game-session mutations with stable operation IDs", 
     isProposeRematchRequest({ ...proposeRequest, aura: null }),
     false,
   );
+  assert.equal(isProposeRematchRequest(joinRequest), true);
+  for (const matchId of [
+    "abcdefghijk",
+    "abcdefghijk0",
+    "abcdefghijk01",
+    "other1",
+    1,
+    null,
+  ])
+    assert.equal(
+      isProposeRematchRequest({ ...proposeRequest, matchId }),
+      false,
+    );
   assert.equal(isEnsureMatchRequest({ ...ensureRequest, aura: null }), false);
 });
 
@@ -2510,6 +2524,39 @@ for (const action of ["join", "ensure"]) {
     assert.equal(calls, 1);
   });
 }
+
+test("a rematch retry checks its match again after backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let active = true;
+  let sends = 0;
+  globalThis.fetch = async () => {
+    sends++;
+    return jsonResponse({ error: "aborted", message: "invite-busy" }, 409);
+  };
+  const proposal = proposeRematchViaApi(
+    {
+      operationId: AUTOMATCH_OPERATION_ID,
+      inviteId: "abcdefghijk",
+      emojiId: 1,
+      aura: "none",
+    },
+    async () => "session-token",
+    {
+      assertCanSend() {
+        if (!active) throw new GameplayApiError("aborted", "request-aborted");
+      },
+    },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sends, 1);
+  active = false;
+  t.mock.timers.tick(100);
+  await assert.rejects(proposal, {
+    code: "aborted",
+    message: "request-aborted",
+  });
+  assert.equal(sends, 1);
+});
 
 test("retries busy and ambiguous failures with the same operation ID", async () => {
   /** @type {unknown[]} */

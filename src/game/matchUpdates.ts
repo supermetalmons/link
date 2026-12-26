@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import type * as MonsRules from "mons-rules";
 import type { CompletedMove } from "./moveEffects";
 import type { GameConnectionPort } from "./gameConnectionPort";
@@ -34,7 +35,7 @@ type MatchUpdatesDependencies = Pick<
   | "showMoveHistoryButton"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     | "setupPlayerId"
     | "stopMonsBoardAsDisplayAnimations"
     | "updateEmojiAndAuraIfNeeded"

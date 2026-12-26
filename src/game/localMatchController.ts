@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
@@ -14,7 +15,7 @@ type LocalMatchDependencies = Pick<
   | "showWaitingStateText"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     "resetForNewGame" | "setBoardFlipped" | "showOpponentAsBotPlayer"
   >;
   matchTimers: Pick<

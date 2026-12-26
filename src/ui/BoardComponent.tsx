@@ -30,8 +30,8 @@ import {
   showRainbowAura as showAuraDom,
 } from "./rainbowAura";
 import {
-  playerSideMetadata,
-  opponentSideMetadata,
+  getPlayerUid,
+  getOpponentUid,
   openBoardPlayerInfoProfile,
   applyInviteBotButtonLayout,
 } from "../game/board";
@@ -378,12 +378,9 @@ const BoardComponent: React.FC = () => {
     ok?: () => void;
     cancel?: () => void;
   }>({ blurry: true, svgElement: null, withConfirmAndCancelButtons: false });
-  const [playerUidSnapshot, setPlayerUidSnapshot] = useState(
-    playerSideMetadata.uid,
-  );
-  const [opponentUidSnapshot, setOpponentUidSnapshot] = useState(
-    opponentSideMetadata.uid,
-  );
+  const [playerUidSnapshot, setPlayerUidSnapshot] = useState(getPlayerUid);
+  const [opponentUidSnapshot, setOpponentUidSnapshot] =
+    useState(getOpponentUid);
   const [boardPixelSize, setBoardPixelSize] = useState<{
     width: number;
     height: number;

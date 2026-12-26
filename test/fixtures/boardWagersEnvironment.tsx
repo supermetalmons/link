@@ -76,6 +76,8 @@ export const didClickBotStrengthControlButton = () => {
 export { WAGER_WIN_PILE_SCALE } from "../../src/game/boardWagerModels";
 export const playerSideMetadata = { uid: "p" };
 export const opponentSideMetadata = { uid: "o" };
+export const getPlayerUid = () => playerSideMetadata.uid;
+export const getOpponentUid = () => opponentSideMetadata.uid;
 export const setWagerRenderHandler = (
   callback: ((state: WagerRenderState) => void) | null,
 ) => {

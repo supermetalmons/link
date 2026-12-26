@@ -376,7 +376,7 @@ test("client match delivery does not depend on Firebase Database", () => {
 test("client mixed graph includes no-substitution template imports", () => {
   assert.ok(
     dependencySpecifiers(
-      resolve(sourceRoot, "game/board.ts"),
+      resolve(sourceRoot, "game/boardImages.ts"),
       "mixed",
     ).includes("../assets/monsSprites"),
   );

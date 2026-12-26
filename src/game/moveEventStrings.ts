@@ -1,5 +1,5 @@
 import * as MonsRules from "mons-rules";
-import * as Board from "./board";
+import { isBoardFlipped } from "./board";
 import { colors } from "../content/boardStyles";
 
 export type MoveHistoryToken =
@@ -37,7 +37,7 @@ function arrowForEvent(e: DirectionalGameEvent): {
 } {
   let di = e.to.row - e.from.row;
   let dj = e.to.column - e.from.column;
-  if (Board.isFlipped) {
+  if (isBoardFlipped()) {
     di = -di;
     dj = -dj;
   }

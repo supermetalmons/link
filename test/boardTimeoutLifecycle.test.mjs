@@ -6,7 +6,8 @@ import test from "node:test";
 
 registerTypeScriptTestHooks();
 
-const scheduler = await import("../src/game/boardRuntimeScheduler.ts");
+const { createBoardRuntimeScheduler } =
+  await import("../src/game/boardRuntimeScheduler.ts");
 const { createBoardAnimationRuntime } =
   await import("../src/game/boardAnimationRuntime.ts");
 const diagnostics = await import("../src/lifecycle/lifecycleDiagnostics.ts");
@@ -72,31 +73,46 @@ function harness(t) {
   });
   globalThis.clearTimeout = clearTimeout;
   const initialCounters = diagnostics.getLifecycleCounters();
-  /** @type {import("../src/game/boardWagerModels.ts").WagerRenderState[]} */
-  const renders = [];
-  const runtime = createBoardAnimationRuntime({
-    canLayout: () => Boolean(runtime.instructions.element),
-    getAvatarSize: () => 1,
-    getDisplaySlot: (opponent) => (opponent ? "opponent" : "player"),
-    getFallbackRect: () => ({ x: 0, y: 0, w: 2, h: 1 }),
-    now: () => now,
-    random: () => 0.5,
-    log: () => {},
-  });
-  function attachPresentation() {
+  const disposers = new Set();
+  function mount() {
+    const scheduler = createBoardRuntimeScheduler();
+    /** @type {import("../src/game/boardWagerModels.ts").WagerRenderState[]} */
+    const renders = [];
+    const runtime = createBoardAnimationRuntime(
+      {
+        canLayout: () => Boolean(runtime.instructions.element),
+        getAvatarSize: () => 1,
+        getDisplaySlot: (opponent) => (opponent ? "opponent" : "player"),
+        getFallbackRect: () => ({ x: 0, y: 0, w: 2, h: 1 }),
+        now: () => now,
+        random: () => 0.5,
+        log: () => {},
+      },
+      scheduler,
+    );
     runtime.instructions.element = { textContent: "" };
-    return runtime.instructions.element;
+    runtime.wagers.setWagerRenderHandler((state) =>
+      renders.push(structuredClone(state)),
+    );
+    runtime.wagers.setWagerSlotLayouts({}, 0);
+    function disposeBoardRuntime() {
+      runtime.dispose();
+      scheduler.dispose();
+    }
+    disposers.add(disposeBoardRuntime);
+    return {
+      ...runtime.wagers,
+      instructions: runtime.instructions,
+      startTextAnimation: runtime.startTextAnimation,
+      fastForwardInstructionsIfNeeded: runtime.fastForwardInstructionsIfNeeded,
+      disposeBoardRuntime,
+      renders,
+      latestRender: () => renders.at(-1),
+    };
   }
-  attachPresentation();
-  runtime.wagers.setWagerRenderHandler((state) =>
-    renders.push(structuredClone(state)),
-  );
-  runtime.wagers.setWagerSlotLayouts({}, 0);
   t.after(() => {
     try {
-      runtime.dispose();
-      scheduler.clearTrackedBoardTimeouts();
-      scheduler.clearTrackedBoardRafs();
+      for (const dispose of disposers) dispose();
       assert.equal(timers.size, 0);
       assert.equal(rafs.size, 0);
       assert.deepEqual(diagnostics.getLifecycleCounters(), initialCounters);
@@ -136,14 +152,8 @@ function harness(t) {
     now = until;
   };
   return {
-    ...runtime.wagers,
-    instructions: runtime.instructions,
-    startTextAnimation: runtime.startTextAnimation,
-    fastForwardInstructionsIfNeeded: runtime.fastForwardInstructionsIfNeeded,
-    disposeBoardRuntime: runtime.dispose,
-    attachPresentation,
-    renders,
-    latestRender: () => renders.at(-1),
+    ...mount(),
+    mount,
     pending: () => timers.size,
     pendingFrames: () => rafs.size,
     counter: () =>
@@ -168,7 +178,7 @@ const player = { material: "dust", count: 2 };
 /** @type {{material: import("../src/services/rocksMiningService.ts").MaterialName; count: number}} */
 const opponent = { material: "dust", count: 3 };
 
-/** @param {ReturnType<typeof harness>} h */
+/** @param {ReturnType<ReturnType<typeof harness>["mount"]>} h */
 function startDisappearingPiles(h) {
   h.setWagerPiles({ player, opponent });
   h.markWagerInitialStateReceived();
@@ -288,8 +298,8 @@ test("board disposal cancels all three owners once and allows new timers", (t) =
   assert.equal(h.pending(), 3);
   assert.equal(h.counter(), 3);
   h.disposeBoardRuntime();
-  h.disposeBoardRuntime();
   const renderCount = h.renders.length;
+  h.disposeBoardRuntime();
   assert.equal(h.instructions.element, null);
   assert.equal(h.fastForwardInstructionsIfNeeded(), false);
   assert.equal(h.pending(), 0);
@@ -298,20 +308,21 @@ test("board disposal cancels all three owners once and allows new timers", (t) =
   assert.equal(required(detachedText).textContent, "");
   assert.equal(h.renders.length, renderCount);
 
-  const freshText = h.attachPresentation();
-  h.startTextAnimation("Z");
-  startDisappearingPiles(h);
+  const fresh = h.mount();
+  fresh.startTextAnimation("Z");
+  startDisappearingPiles(fresh);
   assert.equal(h.pending(), 3);
   assert.equal(h.counter(), 3);
   h.advance(280);
-  assert.equal(freshText.textContent, "Z");
-  assert.equal(required(h.latestRender()).playerDisappearing, null);
-  assert.equal(required(h.latestRender()).opponentDisappearing, null);
+  assert.equal(required(fresh.instructions.element).textContent, "Z");
+  assert.equal(required(fresh.latestRender()).playerDisappearing, null);
+  assert.equal(required(fresh.latestRender()).opponentDisappearing, null);
+  assert.equal(h.renders.length, renderCount);
   assert.equal(h.pending(), 0);
   assert.equal(h.counter(), 0);
 });
 
-test("board disposal cancels tutorial and win animation owners without leaking managed frames on reuse", (t) => {
+test("board disposal cancels tutorial and win animation owners without leaking managed frames on remount", (t) => {
   const h = harness(t);
   h.startTextAnimation("unfinished instructions");
   const payout = {
@@ -335,14 +346,14 @@ test("board disposal cancels tutorial and win animation owners without leaking m
   h.frame(1000);
   assert.equal(h.renders.length, renderCount);
 
-  h.attachPresentation();
-  h.showResolvedWager({ ...payout, winnerIsOpponent: true }, true);
+  const fresh = h.mount();
+  fresh.showResolvedWager({ ...payout, winnerIsOpponent: true }, true);
   assert.equal(h.frameCounter(), 1);
   h.frame(400);
-  assert.equal(required(h.latestRender()).winAnimationActive, true);
+  assert.equal(required(fresh.latestRender()).winAnimationActive, true);
   assert.equal(h.frameCounter(), 1);
   h.frame(400);
-  assert.equal(required(h.latestRender()).winAnimationActive, false);
+  assert.equal(required(fresh.latestRender()).winAnimationActive, false);
   assert.equal(h.pendingFrames(), 0);
   assert.equal(h.frameCounter(), 0);
 });

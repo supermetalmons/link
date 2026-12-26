@@ -20,6 +20,10 @@ Wager mutations require a `WagerWriteRepository` supplied inside the reservation
 
 Rematch preparation reads both participants through the existing match-record batch API, sharing routing, authority checks, and room reads. Join and ensure-match operations retain their scalar reads so an existing participant match can return without reading the opponent.
 
+Play Again includes the intended `matchId` in `POST /rematches/propose`. The browser rechecks that round before each send. If a reply is lost and the socket already shows that round as pending or approved, the same session can retry the original operation ID and match ID to recover the receipt. Ending the series or moving to another round stops that retry.
+
+Under the invite lock the Worker replays an identical receipt or checks the target before creating a round. If another tab already advanced the series, the Worker returns HTTP 409 with `rematch-target-changed` and the browser reloads the current match. Older clients can still omit the target.
+
 To cancel a proposal, the browser includes its `pendingMatchId` in `POST /rematches/end` and preserves that condition on retry. The Worker checks the proposer and match under the invite lock. If acceptance won the race, the Worker returns HTTP 409 with `rematch-no-longer-pending` and the browser reopens the accepted match. Ending a completed series omits `pendingMatchId`.
 
 Preserve existing login IDs, applied SQL migrations, immutable snapshots, imported legacy match records, rating completions, source digests, and both event receipt stages. The data epoch is 1; the [canonical cleanup report](reports/canonical-cleanup-2026-11-01.md) records the completed cutover and retained evidence. Typed timestamp and counter commands resolve before persistence and digest calculation; stored compatibility formats do not authorize rewriting historical data.

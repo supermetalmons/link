@@ -1,6 +1,6 @@
 import type { ConnectionServices } from "./browserConnectionServices";
 import type { Match } from "./connectionModels";
-import type { LiveMatchSession } from "./liveMatchSession";
+import type { LiveMatchTransport } from "./liveMatchTransport";
 import { classifyGameReadFailure } from "./matchAdmission";
 import type { MatchRuntimeContext } from "./matchRuntimeContext";
 import {
@@ -11,6 +11,13 @@ import {
 } from "./moveDelivery";
 import { beginMoveRecovery } from "./moveRecovery";
 import type { AuthTokenProvider } from "../services/authApi";
+
+export type MoveJournalSession = {
+  readonly context: MatchRuntimeContext;
+  readonly transport: LiveMatchTransport;
+  readonly board: { own: Match | null };
+  recover(guard: () => boolean): void;
+};
 
 type Dependencies = {
   services: Pick<
@@ -24,7 +31,7 @@ type Dependencies = {
     | "readMatchSyncViaApi"
     | "readMatchSnapshotViaApi"
   >;
-  live(): LiveMatchSession | null;
+  live(): MoveJournalSession | null;
   tokenProvider(uid: string): AuthTokenProvider & { assertCurrentUser(): void };
 };
 

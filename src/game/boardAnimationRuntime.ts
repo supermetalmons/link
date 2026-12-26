@@ -1,9 +1,4 @@
-import {
-  cancelManagedBoardRaf,
-  cancelManagedBoardTimeout,
-  setManagedBoardRaf,
-  setManagedBoardTimeout,
-} from "./boardRuntimeScheduler";
+import type { BoardRuntimeScheduler } from "./boardRuntimeScheduler";
 import {
   createBoardWagerRuntime,
   type BoardWagerRuntimeDependencies,
@@ -19,7 +14,14 @@ type BoardAnimationDependencies = Omit<
 
 export function createBoardAnimationRuntime(
   dependencies: BoardAnimationDependencies,
+  scheduler: BoardRuntimeScheduler,
 ) {
+  const {
+    cancelManagedBoardRaf,
+    cancelManagedBoardTimeout,
+    setManagedBoardRaf,
+    setManagedBoardTimeout,
+  } = scheduler;
   const wagers = createBoardWagerRuntime({
     ...dependencies,
     setTimeout: setManagedBoardTimeout,
@@ -31,6 +33,7 @@ export function createBoardAnimationRuntime(
     element: Pick<HTMLElement, "textContent"> | null;
     talking: boolean;
   } = { element: null, talking: true };
+  let disposed = false;
   let timer: number | null = null;
   let pendingText: string | null = null;
 
@@ -50,7 +53,7 @@ export function createBoardAnimationRuntime(
 
   function startTextAnimation(text: string) {
     const element = instructions.element;
-    if (!element) return;
+    if (!element || disposed || scheduler.disposed) return;
     cancelTyping();
     pendingText = text;
     const chars = Array.from(text);
@@ -70,6 +73,8 @@ export function createBoardAnimationRuntime(
   }
 
   function dispose() {
+    if (disposed) return;
+    disposed = true;
     cancelTyping();
     instructions.element = null;
     instructions.talking = true;

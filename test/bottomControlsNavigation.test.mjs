@@ -531,7 +531,9 @@ test("control domains use neutral ports and contain no disabled badge path", () 
   const controller =
     readSource("../src/game/gameController.ts") +
     readSource("../src/game/gameSessionController.ts");
-  const board = readSource("../src/game/board.ts");
+  const board =
+    readSource("../src/game/board.ts") +
+    readSource("../src/game/boardRenderer.ts");
   const bottomControls = readSource("../src/ui/BottomControls.tsx");
   const bottomControlsStyles = readSource("../src/ui/BottomControlsStyles.tsx");
   const boardComponent = readSource("../src/ui/BoardComponent.tsx");

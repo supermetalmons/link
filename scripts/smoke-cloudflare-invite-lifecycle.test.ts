@@ -337,7 +337,11 @@ function harness(
       const playerId = url.searchParams.get("playerId");
       const matchId = url.searchParams.get("matchId");
       assert.ok(playerId === HOST || playerId === GUEST);
-      assert.ok(matchId === INVITE || matchId === `${INVITE}1`);
+      assert.ok(
+        matchId === INVITE ||
+          matchId === `${INVITE}1` ||
+          (playerId === HOST && matchId === `${INVITE}2`),
+      );
       return json(
         {
           ok: true,
@@ -506,6 +510,11 @@ function harness(
         "inviteId" in body,
     );
     assert.equal(body.inviteId, INVITE);
+    if (url.pathname === "/rematches/propose") {
+      if (uid === HOST)
+        assert.ok("matchId" in body && body.matchId === `${INVITE}1`);
+      else assert.ok(!("matchId" in body));
+    }
     const operationId = String(body.operationId);
     const prior = receipts.get(operationId);
     if (prior) {
@@ -546,6 +555,21 @@ function harness(
       payload = { ok: true, inviteId: INVITE, hostId: HOST, matchId: INVITE };
     } else {
       assert.ok(source);
+      if (
+        url.pathname === "/rematches/propose" &&
+        source.hostRematches.indices.length &&
+        source.guestRematches.indices.length
+      ) {
+        assert.equal(uid, HOST);
+        return json(
+          {
+            ok: false,
+            error: "failed-precondition",
+            message: "rematch-target-changed",
+          },
+          409,
+        );
+      }
       source.revision++;
       if (url.pathname === "/invites/join") {
         assert.equal(uid, GUEST);
@@ -1103,7 +1127,10 @@ test("runs the isolated lifecycle with API move and surrender replay", async () 
   const report = await runSmoke({ baseUrl: API }, state.dependencies);
   assert.equal(report.inviteId, INVITE);
   assert.deepEqual(report.matchIds, [INVITE, `${INVITE}1`]);
-  assert.equal(report.checks.length, 17);
+  assert.equal(report.checks.length, 18);
+  assert.ok(
+    report.checks.includes("stale-rematch-target-rejected-without-mutation"),
+  );
   assert.ok(report.checks.includes("pending-match-http-socket-and-heartbeat"));
   assert.ok(report.checks.includes("join-live-match-and-public-spectator"));
   assert.ok(
@@ -1160,13 +1187,35 @@ test("runs the isolated lifecycle with API move and surrender replay", async () 
     ),
   );
   assert.ok(state.timeoutDurations.includes(30_000));
-  const hostReplays = state.requests.filter(
-    (request) =>
-      request.url.pathname === "/rematches/propose" &&
-      request.headers.get("Authorization") === `Bearer ${TOKENS.get(HOST)}`,
+  const proposals = state.requests.filter(
+    (request) => request.url.pathname === "/rematches/propose",
   );
-  assert.equal(hostReplays.length, 3);
-  assert.deepEqual(hostReplays[0]!.body, hostReplays[2]!.body);
+  const hostProposal = {
+    inviteId: INVITE,
+    operationId: report.operationIds.hostRematch,
+    matchId: `${INVITE}1`,
+    emojiId: 1,
+    aura: "none",
+  };
+  const guestProposal = {
+    inviteId: INVITE,
+    operationId: report.operationIds.guestRematch,
+    emojiId: 2,
+    aura: "none",
+  };
+  assert.deepEqual(
+    proposals.map(({ body }) => body),
+    [
+      hostProposal,
+      hostProposal,
+      guestProposal,
+      guestProposal,
+      { ...hostProposal, operationId: report.operationIds.staleHostRematch },
+      hostProposal,
+    ],
+  );
+  assert.ok(!state.receipts.has(report.operationIds.staleHostRematch));
+  assert.equal(state.matches.size, 4);
   assert.equal(
     state.matches.get(`${HOST}/${INVITE}1`)?.value.status,
     "surrendered",
@@ -1174,6 +1223,50 @@ test("runs the isolated lifecycle with API move and surrender replay", async () 
   assert.ok(!state.logs.join("\n").includes("idToken"));
   for (const token of TOKENS.values())
     assert.ok(!state.logs.join("\n").includes(token));
+});
+
+test("a stale rematch must fail with the exact conflict and leave no new round", async (t) => {
+  for (const failure of ["status", "code", "message", "revision", "match"]) {
+    await t.test(failure, async () => {
+      const state = harness({
+        async intercept(request, respond) {
+          const response = respond();
+          if (
+            request.url.pathname !== "/rematches/propose" ||
+            response.status !== 409
+          )
+            return response;
+          const conflict = await response.json();
+          if (failure === "status") return json(conflict, 200);
+          if (failure === "code")
+            return json({ ...conflict, error: "aborted" }, 409);
+          if (failure === "message")
+            return json({ ...conflict, message: TOKENS.get(HOST) }, 409);
+          if (failure === "revision") state.source()!.revision++;
+          if (failure === "match")
+            state.matches.set(
+              `${HOST}/${INVITE}2`,
+              state.matches.get(`${HOST}/${INVITE}1`)!,
+            );
+          return json(conflict, 409);
+        },
+      });
+      await assert.rejects(
+        runSmoke({ baseUrl: API }, state.dependencies),
+        failure === "status"
+          ? /API request returned 200/
+          : /stale rematch proposal (returned an unexpected error|changed the series or created a match)/,
+      );
+      assert.deepEqual(state.source()?.hostRematches, {
+        state: "ended",
+        indices: [1],
+      });
+      assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
+      assert.ok(state.sockets.every((socket) => socket.terminated));
+      assert.equal(state.timers.size, 0);
+      assert.ok(!state.logs.join("\n").includes(TOKENS.get(HOST)!));
+    });
+  }
 });
 
 test("uncertain API move replays the identical request without applying it twice", async () => {
@@ -1829,7 +1922,7 @@ test("accepts unchanged or advancing reconnect revisions without changing match 
       });
       const report = await runSmoke({ baseUrl: API }, state.dependencies);
       assert.equal(reconnects, 2);
-      assert.equal(report.checks.length, 17);
+      assert.equal(report.checks.length, 18);
       assert.ok(state.source()?.hostRematches.state === "ended");
       assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
       assert.ok(state.sockets.every((socket) => socket.terminated));

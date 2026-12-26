@@ -1,6 +1,11 @@
 import * as SVG from "../utils/svg";
-import { Location } from "../utils/gameModels";
-import { getBoardEffectsRuntime } from "./boardEffectsPort";
+import type { Location } from "../utils/gameModels";
+
+type ParticleTarget = {
+  location: Location;
+  effectsLayer: HTMLElement;
+  requestFrame: (callback: FrameRequestCallback) => number;
+};
 
 type ElectricPathCommand =
   | { type: "M"; x: number; y: number }
@@ -53,29 +58,17 @@ type ParticleConfig = {
   ease?: (t: number) => number;
 };
 
-function inBoardCoordinates(location: Location): Location {
-  const { isFlipped } = getBoardEffectsRuntime();
-  if (isFlipped) {
-    return new Location(10 - location.i, 10 - location.j);
-  } else {
-    return new Location(location.i, location.j);
-  }
-}
-
 function spawnParticlesAt(
-  at: Location,
+  { location, effectsLayer, requestFrame }: ParticleTarget,
   config: ParticleConfig,
   insertAtBeginning: boolean,
 ) {
-  const location = inBoardCoordinates(at);
-  const { effectsLayer } = getBoardEffectsRuntime();
-
   const group = document.createElementNS(SVG.ns, "g");
   group.style.pointerEvents = "none";
-  if (insertAtBeginning && effectsLayer?.firstChild) {
+  if (insertAtBeginning && effectsLayer.firstChild) {
     effectsLayer.insertBefore(group, effectsLayer.firstChild);
   } else {
-    effectsLayer?.appendChild(group);
+    effectsLayer.appendChild(group);
   }
 
   const centerX = location.j + 0.5;
@@ -174,7 +167,7 @@ function spawnParticlesAt(
     }
 
     if (activeParticles > 0) {
-      requestAnimationFrame(animateAllParticles);
+      requestFrame(animateAllParticles);
     } else {
       if (group.parentNode) {
         group.parentNode.removeChild(group);
@@ -182,10 +175,10 @@ function spawnParticlesAt(
     }
   }
 
-  requestAnimationFrame(animateAllParticles);
+  requestFrame(animateAllParticles);
 }
 
-export function indicateElectricHit(at: Location) {
+export function indicateElectricHit(at: ParticleTarget) {
   spawnParticlesAt(
     at,
     {
@@ -440,7 +433,7 @@ export function indicateElectricHit(at: Location) {
   );
 }
 
-export function showPurpleBubbles(at: Location) {
+export function showPurpleBubbles(at: ParticleTarget) {
   spawnParticlesAt(
     at,
     {
@@ -550,7 +543,7 @@ export function showPurpleBubbles(at: Location) {
   );
 }
 
-export function indicateBombExplosion(at: Location) {
+export function indicateBombExplosion(at: ParticleTarget) {
   spawnParticlesAt(
     at,
     {
@@ -682,7 +675,7 @@ export function indicateBombExplosion(at: Location) {
   );
 }
 
-export function indicateFlameGround(at: Location) {
+export function indicateFlameGround(at: ParticleTarget) {
   spawnParticlesAt(
     at,
     {
@@ -833,7 +826,7 @@ export function indicateFlameGround(at: Location) {
   );
 }
 
-export function indicateSpiritAction(at: Location) {
+export function indicateSpiritAction(at: ParticleTarget) {
   spawnParticlesAt(
     at,
     {
@@ -1107,7 +1100,7 @@ export function indicateSpiritAction(at: Location) {
   );
 }
 
-export function indicateWaterSplash(at: Location) {
+export function indicateWaterSplash(at: ParticleTarget) {
   spawnParticlesAt(
     at,
     {

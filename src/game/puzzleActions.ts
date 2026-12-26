@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import { PrimaryActionType } from "../ui/controls/primaryAction";
 import type { GameSessionState } from "./gameSessionState";
 import type { Problem } from "../content/problems";
@@ -9,7 +10,7 @@ type PuzzleActionsDependencies = Pick<
   | "showPrimaryAction"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     "hideItemSelectionOrConfirmationOverlay" | "removeHighlights"
   >;
   session: GameSessionState;

@@ -471,6 +471,9 @@ export async function proposeRematch(
         role: participant.role,
       });
       const { matchId } = inspection;
+      if (request.matchId !== undefined && request.matchId !== matchId) {
+        throw failedPrecondition("rematch-target-changed");
+      }
       const [storedMatch, storedOpponent] = await repository.readMatchRecords([
         { playerId: participant.actorUid, matchId },
         { playerId: participant.opponentUid, matchId },

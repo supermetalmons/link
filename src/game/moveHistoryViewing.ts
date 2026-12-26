@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import * as MonsRules from "mons-rules";
 import type { GameSessionState } from "./gameSessionState";
 
@@ -39,7 +40,7 @@ export function createHistorySelection(deps: HistorySelectionDependencies) {
 
 interface MoveHistoryViewingDependencies {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     "isFlipped" | "setBoardFlipped" | "setBoardMetadataDisplaySwapped"
   >;
   rematchViewing: Pick<

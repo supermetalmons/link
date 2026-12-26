@@ -293,7 +293,6 @@ function surrenderHarness() {
     },
   };
   const connection = createTestConnection(services);
-  connection["flushPendingMoves"] = async () => {};
   connection.connectToGame = (...args) => {
     reconnects.push(args);
   };
@@ -332,6 +331,12 @@ function surrenderHarness() {
   return {
     connection,
     live,
+    delivery: required(
+      connection["journals"].find({
+        ...actorContext,
+        playerId: actorContext.actorUid,
+      }),
+    ),
     replace,
     pendingSurrender,
     eventRefreshes,
@@ -352,7 +357,7 @@ test("a final move refreshes only the event and navigation for the current match
   for (const change of ["none", "rematch", "teardown"]) {
     const h = surrenderHarness();
     const moves = deferred();
-    h.connection["flushPendingMoves"] = () => moves.promise;
+    h.delivery.flush = () => moves.promise;
     const completion = h.connection.finishMatch();
     await flush();
     assert.deepEqual(h.eventRefreshes, []);
@@ -580,7 +585,7 @@ test("surrender reconciliation cannot read or confirm under a replacement authen
 test("completion cannot refresh views under a replacement authentication session", async () => {
   const h = surrenderHarness();
   const moves = deferred();
-  h.connection["flushPendingMoves"] = () => moves.promise;
+  h.delivery.flush = () => moves.promise;
   const failure = assert.rejects(
     h.connection.finishMatch(),
     /authentication-changed/,

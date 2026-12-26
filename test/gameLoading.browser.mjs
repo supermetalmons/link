@@ -2457,8 +2457,9 @@ test(
         const start = await holdAutomatchStart(page);
         const waiting = () =>
           page.evaluate(async () => {
-            const board = await import("/src/game/board.ts");
-            return board.hasMonsBoardDisplayAnimationRunning();
+            const { hasMonsBoardDisplayAnimationRunning } =
+              await import("/src/game/board.ts");
+            return hasMonsBoardDisplayAnimationRunning();
           });
         await automatch.waitFor();
         await navigateWithinApp(page, snapshot);
@@ -5027,66 +5028,92 @@ const rematchWithArchive = {
   ],
 };
 
-test(
-  "Play Again can start the approved board when bootstrap is unavailable",
-  { skip: benchmark, timeout: 60_000 },
-  async () => {
-    await fixture(
-      async ({
-        page,
-        coreSocketsReady,
-        publishNextRematch,
-        approvePendingRematch,
-        publishMetadata,
-        publishMatch,
-      }) => {
-        await withinDeadline(coreSocketsReady);
-        const ready = deferred();
-        await page.route(`**/invites/${inviteId}/bootstrap**`, (route) =>
-          route.request().method() === "GET"
-            ? route.fulfill({
-                status: 503,
-                headers: { "Access-Control-Allow-Origin": "*" },
-                json: { ok: false, error: "unavailable" },
-              })
-            : route.fallback(),
-        );
-        await page.route("**/rematches/propose", async (route) => {
-          if (route.request().method() !== "POST") return route.fallback();
+for (const loseReceipt of [false, true]) {
+  test(
+    loseReceipt
+      ? "Play Again retries a lost receipt after socket confirmation when bootstrap is unavailable"
+      : "Play Again can start the approved board when bootstrap is unavailable",
+    { skip: benchmark, timeout: 60_000 },
+    async () => {
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          publishNextRematch,
+          approvePendingRematch,
+          publishMetadata,
+          publishMatch,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          const connected = deferred();
           const hostMatch = record("white");
-          const connected = publishNextRematch({ hostMatch, guestMatch: null });
-          await route.fulfill({
-            headers: { "Access-Control-Allow-Origin": "*" },
-            json: {
-              ok: true,
-              inviteId,
-              actorUid: hostId,
-              matchId: inviteId + "1",
-              rematches: { state: "open", indices: [1] },
-              match: hostMatch,
-            },
+          /** @type {Record<string, unknown>[]} */
+          const proposals = [];
+          let bootstrapReads = 0;
+          await page.route(`**/invites/${inviteId}/bootstrap**`, (route) => {
+            if (route.request().method() !== "GET") return route.fallback();
+            bootstrapReads++;
+            return route.fulfill({
+              status: 503,
+              headers: { "Access-Control-Allow-Origin": "*" },
+              json: { ok: false, error: "unavailable" },
+            });
           });
-          await connected;
-          ready.resolve();
-        });
-        await page
-          .getByRole("button", { name: "Play Again", exact: true })
-          .click();
-        await withinDeadline(ready.promise);
-        approvePendingRematch();
-        publishMetadata({});
-        publishMatch({});
-        await assertBoardAcceptsInput(page);
-      },
-      {
-        healthyCoreSockets: true,
-        holdExtras: false,
-        initialMetadata: { hostColor: "black" },
-        initialMatch: canonicalScoreMatchPair({ hostColor: "black" }),
-      },
-    );
-  },
-);
+          await page.route("**/rematches/propose", async (route) => {
+            if (route.request().method() !== "POST") return route.fallback();
+            proposals.push(jsonRecord(route.request().postDataJSON()));
+            if (proposals.length === 1) {
+              publishNextRematch({ hostMatch, guestMatch: null }).then(
+                connected.resolve,
+                connected.reject,
+              );
+              if (loseReceipt) {
+                await page
+                  .getByRole("group", { name: "Rematch series" })
+                  .waitFor({ timeout: 5_000 })
+                  .catch(connected.reject);
+                return route.abort("connectionreset");
+              }
+            }
+            return route.fulfill({
+              headers: { "Access-Control-Allow-Origin": "*" },
+              json: {
+                ok: true,
+                inviteId,
+                actorUid: hostId,
+                matchId: inviteId + "1",
+                rematches: { state: "open", indices: [1] },
+                match: hostMatch,
+              },
+            });
+          });
+          await page
+            .getByRole("button", { name: "Play Again", exact: true })
+            .click();
+          await withinDeadline(connected.promise);
+          const first = present(proposals[0]);
+          assert.equal(first.matchId, inviteId + "1");
+          assert.match(
+            stringValue(first.operationId),
+            GAME_SESSION_OPERATION_ID_PATTERN,
+          );
+          assert.deepEqual(proposals, loseReceipt ? [first, first] : [first]);
+          approvePendingRematch();
+          publishMetadata({});
+          publishMatch({});
+          await assertBoardAcceptsInput(page);
+          assert.equal(bootstrapReads, 0);
+        },
+        {
+          healthyCoreSockets: true,
+          holdExtras: false,
+          initialMetadata: { hostColor: "black" },
+          initialMatch: canonicalScoreMatchPair({ hostColor: "black" }),
+        },
+      );
+    },
+  );
+}
 
 test(
   "ending a series during Play Again restores the completed board before the proposal returns",

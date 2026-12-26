@@ -55,7 +55,7 @@ import {
   getWatchAutomoveWorkerRetryDelayMs,
   type AutomoveWorkerFailurePolicy,
 } from "./automoveWorkerFailurePolicy";
-import * as Board from "./board";
+import { createBoardRenderer } from "./board";
 import {
   tokensForSingleMoveEvents,
   MoveHistoryEntry,
@@ -243,6 +243,7 @@ export function createGameSessionController(session: GameSessionState) {
   let botAutomoveMode: BotAutomoveMode = normalizeBotAutomoveMode(
     storage.getBotAutomoveMode("normal"),
   );
+  const Board = createBoardRenderer(session.activeRouteState.inviteId);
   const offMainThreadAutomoveRetryDelayMs = 15_000;
   let offMainThreadAutomoveDisabledUntilMs = 0;
   const pendingAutomoves = new WeakMap<MonsRules.Game, PendingAutomove>();

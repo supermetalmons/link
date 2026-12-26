@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import type * as MonsRules from "mons-rules";
 import { PrimaryActionType } from "../ui/controls/primaryAction";
 import type { GameConnectionPort } from "./gameConnectionPort";
@@ -19,7 +20,7 @@ type MatchRecoveryDependencies = Pick<
   | "showWaitingStateText"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     | "hideTimerCountdownDigits"
     | "setBoardFlipped"
     | "stopMonsBoardAsDisplayAnimations"

@@ -240,30 +240,19 @@ function harness({ waiting = false, snapshotValid = true } = {}) {
         resetPlayersMetadataForSession: recordBoard(
           "resetPlayersMetadataForSession",
         ),
-        resetLocalHumanSeriesOpponentAvatar: recordBoard(
-          "resetLocalHumanSeriesOpponentAvatar",
-        ),
-        setBoardFlipped: recordBoard("setBoardFlipped"),
         setBotStrengthControlVisible: recordBoard(
           "setBotStrengthControlVisible",
         ),
-        hideTimerCountdownDigits: recordBoard("hideTimerCountdownDigits"),
-        hideAllMoveStatuses: recordBoard("hideAllMoveStatuses"),
-        setInviteBotButtonVisible: recordBoard("setInviteBotButtonVisible"),
-        removeHighlights: recordBoard("removeHighlights"),
-        hideItemSelectionOrConfirmationOverlay: recordBoard(
-          "hideItemSelectionOrConfirmationOverlay",
-        ),
         showRandomEmojisForLoopMode: recordBoard("showRandomEmojisForLoopMode"),
-        setupBoard: () => events.push(["setup-board", ui.preserveAnimation]),
-        hasMonsBoardDisplayAnimationRunning: () => waiting,
-        setPreserveDisplayAnimation(value) {
-          ui.preserveAnimation = value;
-          events.push(["preserve-animation", value]);
+        setupBoard() {
+          events.push(["setup-board", ui.preserveAnimation]);
+          ui.preserveAnimation = false;
         },
-        stopMonsBoardAsDisplayAnimations() {
-          events.push(["stop-animation"]);
-          if (!ui.preserveAnimation) waiting = false;
+        hasMonsBoardDisplayAnimationRunning: () => waiting,
+        dispose(target) {
+          ui.preserveAnimation = !!target;
+          events.push(["dispose-board", target]);
+          if (!target) waiting = false;
         },
         runMonsBoardAsDisplayWaitingAnimation() {
           waiting = true;
@@ -381,7 +370,10 @@ test("restarting the same route replaces the controller and its session state", 
     ...createGameControlsContext(),
     sessionId: 2,
   });
-  assert.equal(h.ui.setBoardFlipped, false);
+  assert.deepEqual(
+    h.events.filter(([name]) => name === "dispose-board"),
+    [["dispose-board", null]],
+  );
   assert.deepEqual(
     h.events.filter(([name]) =>
       ["dispose-resources", "subscribe", "cancel-preload"].includes(name),
@@ -1021,15 +1013,9 @@ for (const preserve of [false, true]) {
     const clearedPrimary = h.events.findIndex(
       ([name, method]) => name === "control" && method === "showPrimaryAction",
     );
-    const animation = h.events.findIndex(
-      ([name]) => name === "preserve-animation",
-    );
-    const cleanup = h.events.findIndex(
-      ([name, method]) =>
-        name === "board" && method === "hideTimerCountdownDigits",
-    );
+    const cleanup = h.events.findIndex(([name]) => name === "dispose-board");
     assert.ok(notifications < controls);
-    assert.ok(clearedPrimary < animation && animation < cleanup);
+    assert.ok(clearedPrimary < cleanup);
     assert.deepEqual(h.events.at(-1), ["reload-history"]);
   });
 }

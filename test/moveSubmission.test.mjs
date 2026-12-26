@@ -27,7 +27,8 @@ import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
 registerTypeScriptTestHooks();
 
-const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
+const gameplayApi = await import("../src/services/gameplayApi.ts");
+const { GameplayApiError } = gameplayApi;
 const { FrozenMaterialsPoller } =
   await import("../src/connection/frozenMaterialsPoller.ts");
 const { MatchSyncApiError } = await import("../src/services/matchSyncApi.ts");
@@ -795,19 +796,184 @@ for (const action of ["surrender", "timer claim"]) {
   }
 }
 
-test("a timer claim cannot follow an authentication wait into another game", async () => {
-  const h = harness();
-  const gate = deferred();
-  h.instance["ensureAuthenticated"] = () => gate.promise;
-  const pending = h.instance.claimVictoryByTimer();
-  h.activate({
-    ...h.live().context,
-    contextId: 5,
-    matchId: scope.inviteId + "2",
+for (const method of /** @type {const} */ ([
+  "startTimer",
+  "claimVictoryByTimer",
+])) {
+  test(`${method} cannot follow an immediate switch into another invite`, async () => {
+    const h = harness();
+    const pending = h.instance[method]();
+    h.activate({ ...h.live().context, ...otherGame, contextId: 5 });
+    assert.deepEqual(await pending, { ok: false });
+    assert.deepEqual(h.terminal, []);
+    assert.deepEqual(h.reconnects, []);
   });
-  gate.resolve();
-  assert.deepEqual(await pending, { ok: false });
-  assert.equal(h.terminal.length, 0);
+
+  for (const change of ["rematch", "readmission", "session"]) {
+    test(`${method} drops its original request after ${change} during authentication`, async () => {
+      const h = harness();
+      const gate = deferred();
+      h.instance["ensureAuthenticated"] = () => gate.promise;
+      const pending = h.instance[method]();
+      if (change === "session") h.sessionAuth.emit(user(scope.loginUid));
+      else
+        h.activate({
+          ...h.live().context,
+          contextId: 5,
+          ...(change === "rematch" && { matchId: scope.inviteId + "2" }),
+        });
+      gate.resolve();
+      assert.deepEqual(await pending, { ok: false });
+      assert.deepEqual(h.terminal, []);
+    });
+  }
+}
+
+for (const [method, api] of /** @type {const} */ ([
+  ["startTimer", "startMatchTimerViaApi"],
+  ["claimVictoryByTimer", "claimMatchVictoryByTimerViaApi"],
+  ["sendRematchProposal", "proposeRematchViaApi"],
+  ["surrender", "surrenderMatchViaApi"],
+])) {
+  for (const refresh of [false, true]) {
+    test(`${method} respects a board switch while the ${refresh ? "401 refresh" : "initial token"} is pending`, async (t) => {
+      const gate = deferred();
+      const token = t.mock.fn(async (forceRefresh = false) => {
+        if (forceRefresh === refresh) await gate.promise;
+        return "login-token";
+      });
+      const readMatchSyncViaApi = t.mock.fn(async () =>
+        assert.fail("unexpected reconciliation"),
+      );
+      const h = harness({ token, reads: { readMatchSyncViaApi } });
+      const cancelEnd = t.mock.fn();
+      t.mock.method(
+        h.instance["wagerClient"],
+        "trackMatchEnd",
+        () => cancelEnd,
+      );
+      t.mock.method(h.instance["services"], api, gameplayApi[api]);
+      const { inviteId, matchId, playerId } = scope;
+      const fetcher = t.mock.method(globalThis, "fetch", async () =>
+        method === "surrender"
+          ? Response.json({ ok: true, inviteId, matchId, actorUid: playerId })
+          : Response.json(
+              { ok: false, error: "invalid-argument" },
+              { status: 400 },
+            ),
+      );
+      if (refresh)
+        fetcher.mock.mockImplementationOnce(
+          async () => new Response(null, { status: 401 }),
+        );
+      const result = h.instance[method]();
+      if (typeof result === "boolean") assert.equal(result, true);
+      const done = method === "surrender" ? h.instance.finishMatch() : result;
+      await settle();
+      const sent = refresh ? 1 : 0;
+      assert.equal(token.mock.callCount(), sent + 1);
+      assert.equal(fetcher.mock.callCount(), sent);
+      h.activate({ ...h.live().context, ...otherGame, contextId: 5 });
+      gate.resolve();
+      if (method === "surrender") {
+        await done;
+        assert.equal(fetcher.mock.callCount(), sent + 1);
+        const [url, init] = required(fetcher.mock.calls[sent]).arguments;
+        assert.equal(new URL(String(url)).pathname, "/matches/surrender");
+        assert.equal(init?.method, "POST");
+        assert.deepEqual(JSON.parse(String(init?.body)), {
+          inviteId,
+          matchId,
+          playerId,
+        });
+        assert.equal(required(h.live().board.own).status, "active");
+      } else {
+        if (done instanceof Promise)
+          await assert.rejects(done, {
+            code: "aborted",
+            message: "request-aborted",
+          });
+        else await settle();
+        assert.equal(fetcher.mock.callCount(), sent);
+      }
+      assert.equal(
+        cancelEnd.mock.callCount(),
+        method === "claimVictoryByTimer" ? 1 : 0,
+      );
+      assert.equal(readMatchSyncViaApi.mock.callCount(), 0);
+    });
+  }
+}
+
+test("a stale proposal cannot block or submit a rematch on a replacement board", async () => {
+  const h = harness();
+  assert.equal(h.instance.sendRematchProposal(), true);
+  h.activate({ ...h.live().context, ...otherGame, contextId: 5 });
+  assert.equal(h.instance.sendRematchProposal(), true);
+  await settle();
+  assert.deepEqual(
+    h.terminal.map(({ kind, request }) => [kind, request.inviteId]),
+    [["rematch", otherGame.inviteId]],
+  );
+  assert.deepEqual(h.errors, []);
+});
+
+test("a late rematch receipt cannot unlock the replacement board's proposal", async () => {
+  const first = deferred();
+  const h = harness({
+    onTerminal: async (_, request) => {
+      if (request.inviteId === scope.inviteId) {
+        await first.promise;
+        return { ok: true };
+      }
+    },
+  });
+  assert.equal(h.instance.sendRematchProposal(), true);
+  await settle();
+  h.activate({ ...h.live().context, ...otherGame, contextId: 5 });
+  assert.equal(h.instance.sendRematchProposal(), true);
+  first.resolve();
+  await settle();
+  assert.equal(h.instance.getActiveMatchId(), otherGame.matchId);
+  assert.equal(h.instance.sendRematchProposal(), false);
+  assert.deepEqual(
+    h.terminal.map(({ request }) => request.inviteId),
+    [scope.inviteId, otherGame.inviteId],
+  );
+  assert.deepEqual(h.errors, []);
+});
+
+test("a surrender accepted immediately before a switch still finishes the original game", async (t) => {
+  const h = harness();
+  const tracked = t.mock.method(
+    h.instance["wagerClient"],
+    "trackMatchEnd",
+    () => undefined,
+  );
+  const original = h.live().context;
+  const navigation = t.mock.fn();
+  h.instance["navigationGamesRefreshListeners"].add(navigation);
+  assert.equal(h.instance.surrender(), true);
+  const done = h.instance.finishMatch();
+  h.activate({ ...h.live().context, ...otherGame, contextId: 5 });
+  await done;
+  assert.deepEqual(
+    tracked.mock.calls.map(({ arguments: [context] }) => context),
+    [original],
+  );
+  assert.deepEqual(h.terminal, [
+    {
+      kind: "surrender",
+      request: {
+        inviteId: scope.inviteId,
+        matchId: scope.matchId,
+        playerId: scope.playerId,
+      },
+    },
+  ]);
+  assert.equal(required(h.live().board.own).status, "active");
+  assert.equal(navigation.mock.callCount(), 0);
+  assert.deepEqual(h.reconnects, []);
 });
 
 test("an ongoing readmission only retires a provisional win after its move is resolved", async (t) => {
@@ -1009,7 +1175,7 @@ test("server settlement does not update a rematch or a replacement user", async 
   for (const replacement of ["session", "rematch"]) {
     const h = harness();
     const pending = deferred();
-    h.instance["flushPendingMoves"] = () => pending.promise;
+    required(h.journals.find(scope)).flush = () => pending.promise;
     const navigation = t.mock.fn();
     h.instance["navigationGamesRefreshListeners"].add(navigation);
     const done = h.instance.finishMatch();

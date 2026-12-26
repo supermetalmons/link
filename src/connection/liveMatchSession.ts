@@ -4,13 +4,16 @@ import type {
   InviteMetadataViewer,
 } from "@mons/shared/invite-metadata";
 import type { MatchPresentation } from "@mons/shared/match-presentation";
-import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import { rematchSeriesEnded } from "@mons/shared/rematches";
 import { createInviteMetadataSocketProtocols } from "../services/inviteMetadataApi";
 import type { PlayerProfile } from "./connectionModels";
 import type { InviteMetadataChannel } from "./inviteMetadataChannel";
 import { rematchSeriesEqual } from "./inviteMetadataState";
 import { LiveMatchBoard } from "./liveMatchBoard";
+import {
+  createLiveMatchCommands,
+  type LiveMatchCommandDependencies,
+} from "./liveMatchCommands";
 import { createLiveMatchReactions } from "./liveMatchReactions";
 import {
   createLiveMatchTransport,
@@ -30,39 +33,44 @@ export type LiveMatchSeed = Pick<
 >;
 type Recovery = { timer?: ReturnType<typeof setTimeout> };
 
-type Dependencies = LiveMatchAccess & {
-  wagers: Pick<
-    WagerClient,
-    | "cleanupWagerObserver"
-    | "observeWagers"
-    | "updateWagerStateForCurrentMatch"
-    | "hasConfirmedSnapshot"
-  >;
-  cache: Map<string, MatchPresentation>;
-  profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
-  observeCompletion(snapshot: MatchSyncSnapshot): void;
-  delivery: MoveDelivery | null;
-  rematchEnd(): Pick<RematchEndDelivery, "pending" | "refresh">;
-  reconcile(invite: InviteMetadataSnapshot, viewer: InviteMetadataViewer): void;
-  target(): { switching: boolean; hasPendingProposal: boolean } | null;
-  seriesEnded(): boolean;
-  admission(): { reading: boolean } | null;
-  cancelAdmission(): void;
-  signIn(): Promise<string | undefined>;
-  reconnect(): void;
-  onReadError(error: unknown): void;
-};
+type Dependencies = LiveMatchAccess &
+  LiveMatchCommandDependencies & {
+    wagers: Pick<
+      WagerClient,
+      | "cleanupWagerObserver"
+      | "observeWagers"
+      | "updateWagerStateForCurrentMatch"
+      | "hasConfirmedSnapshot"
+    >;
+    cache: Map<string, MatchPresentation>;
+    profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
+    delivery: MoveDelivery | null;
+    rematchEnd(): Pick<RematchEndDelivery, "pending" | "refresh">;
+    reconcile(
+      invite: InviteMetadataSnapshot,
+      viewer: InviteMetadataViewer,
+    ): void;
+    target(): { switching: boolean; hasPendingProposal: boolean } | null;
+    seriesEnded(): boolean;
+    admission(): { reading: boolean } | null;
+    cancelAdmission(): void;
+    signIn(): Promise<string | undefined>;
+    reconnect(): void;
+    onReadError(error: unknown): void;
+  };
 
 export class LiveMatchSession {
   readonly context;
   readonly metadataState;
   readonly board: LiveMatchBoard;
+  readonly commands: ReturnType<typeof createLiveMatchCommands>;
   readonly transport;
   private readonly deps: Dependencies;
   private disposed = false;
   private recovery: Recovery | null = null;
   private reconnectReason: "board" | "invite" | null = null;
   manualJoinPending = false;
+  pendingRematchProposal = false;
   nextRecoveryAt: number;
   metadata: InviteMetadataChannel | null = null;
   reactions: ReturnType<typeof createLiveMatchReactions> | null = null;
@@ -81,7 +89,8 @@ export class LiveMatchSession {
       transport: this.transport,
       invite: () => this.invite,
       profile: deps.profile,
-      observeCompletion: deps.observeCompletion,
+      observeCompletion: (snapshot) =>
+        this.commands?.observeCompletion(snapshot),
       delivery: deps.delivery,
       recover: () => this.recover(this.transport.isActive),
       onAdvance: (local) => {
@@ -96,6 +105,13 @@ export class LiveMatchSession {
         }
       },
     });
+    this.commands = createLiveMatchCommands(this, deps);
+  }
+
+  opponentId(actorUid: string) {
+    return this.invite.hostId === actorUid
+      ? (this.invite.guestId ?? "")
+      : this.invite.hostId;
   }
 
   dispose() {

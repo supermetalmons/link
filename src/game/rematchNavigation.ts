@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import type * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
@@ -32,7 +33,7 @@ export function createArchiveRefresh(deps: ArchiveRefreshDependencies) {
 }
 
 interface RematchNavigationDependencies {
-  Board: Pick<typeof import("./board"), "setBoardFlipped"> & {
+  Board: Pick<BoardRenderer, "setBoardFlipped"> & {
     playerSideMetadata: { uid: string };
   };
   boardViewDebugLogsEnabled: boolean;

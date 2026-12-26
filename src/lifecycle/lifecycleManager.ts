@@ -1,9 +1,6 @@
 import { closeTransientUi } from "../ui/uiSession";
 import { disposeGameSession } from "../game/gameController";
-import {
-  disposeBoardRuntime,
-  setPreserveDisplayAnimation,
-} from "../game/board";
+import { resetBoardRuntime } from "../game/board";
 import { connection } from "../connection/connection";
 import { resetWagerStore } from "../game/wagerState";
 import { resetMainGameLoadedState } from "../game/mainGameLoadState";
@@ -39,8 +36,7 @@ const reportMatchScopeCounterDrift = () => {
 export const teardownMatchScope = (nextRouteState?: RouteState) => {
   closeTransientUi();
   const waitingInviteId = disposeGameSession(nextRouteState);
-  if (!nextRouteState) setPreserveDisplayAnimation(false);
-  disposeBoardRuntime();
+  if (!nextRouteState) resetBoardRuntime();
   connection.beginMatchSessionTeardown();
   connection.detachFromMatchSession();
   resetWagerStore();

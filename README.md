@@ -24,7 +24,9 @@ The per-invite `InviteReactions` Durable Object owns active matches, timer claim
 
 The browser saves pending actions in the tab and sends them over the authenticated `mons-game-v2` socket. HTTP retries use the same command. The room checks the acting player's confirmed history and position before appending new actions. A separate match revision orders updates for both players and spectators. Joining or missing a revision triggers a full snapshot. The [gameplay checks](scripts/deploy-cloudflare.md#gameplay-and-delivery-verification) cover retries, reconnection, timer claims and delivery performance.
 
-Each full game route change creates a fresh browser controller. The outgoing controller releases its timers, bot worker, history, and wager subscription. A matching invite can keep its waiting animation, and the connection keeps pending move journals. Reconnecting to the current game preserves the controller and the selected move. Opening an event overlay keeps the controller. Clicking the Event button also dismisses move history and clears its selection.
+Each full game route change creates a fresh browser controller and SVG renderer. The renderer owns its layers, animations, timers and input listeners. A matching invite can resume the waiting animation from its last frame and deadline. Reconnecting to the current game preserves the controller and selected move. Opening an event overlay keeps the controller. Clicking the Event button also dismisses move history and clears its selection.
+
+Each writable live match owns its commands. Timer starts, victory claims and rematch proposals capture their match before waiting for authentication or queued moves. Switching matches cancels unsent commands. The connection retains move journals, pending surrenders and rematch endings so accepted writes can finish for the original match after navigation.
 
 Timer starts use verified local storage in the invite object. Fresh rooms initialize atomically; existing rooms require verified layout metadata and permanent writer guards. See [canonical timer storage](scripts/deploy-cloudflare.md#canonical-timer-storage) for its invariants and release checks.
 

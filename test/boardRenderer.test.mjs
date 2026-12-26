@@ -1,5 +1,6 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
@@ -25,8 +26,6 @@ const {
   showVideoReaction,
   unbindBoardVideoReactionHandler,
 } = await import("../src/ui/controls/boardReactionPort.ts");
-const { bindBoardEffectsRuntime, getBoardEffectsRuntime } =
-  await import("../src/game/boardEffectsPort.ts");
 const {
   MAX_WAGER_PILE_ITEMS,
   buildWagerRenderState,
@@ -40,14 +39,9 @@ const {
   updateWagerPileLayout,
   wagerSlotLayoutsEqual,
 } = await import("../src/game/boardWagerModels.ts");
-const {
-  cancelManagedBoardRaf,
-  cancelManagedBoardTimeout,
-  clearTrackedBoardRafs,
-  clearTrackedBoardTimeouts,
-  setManagedBoardRaf,
-  setManagedBoardTimeout,
-} = await import("../src/game/boardRuntimeScheduler.ts");
+const { createBoardRuntimeScheduler } =
+  await import("../src/game/boardRuntimeScheduler.ts");
+const { createConfetti } = await import("../src/game/confetti.ts");
 const { getLifecycleCounters } =
   await import("../src/lifecycle/lifecycleDiagnostics.ts");
 
@@ -242,21 +236,6 @@ test("board player info comparison checks state values", () => {
   );
 });
 
-test("board effects runtime is read lazily", () => {
-  let flipped = false;
-  const effectsLayer = { id: "effects" };
-  Reflect.apply(bindBoardEffectsRuntime, undefined, [
-    () => ({ isFlipped: flipped, effectsLayer }),
-  ]);
-
-  assert.deepEqual(getBoardEffectsRuntime(), {
-    isFlipped: false,
-    effectsLayer,
-  });
-  flipped = true;
-  assert.deepEqual(getBoardEffectsRuntime(), { isFlipped: true, effectsLayer });
-});
-
 test("wager stacks retain their exact column and center layout", () => {
   assert.deepEqual(
     [1, 3, 4, 8, 9, 18, 19].map(getWagerStackColumnCount),
@@ -317,78 +296,208 @@ test("wager slot comparison uses value geometry rather than object identity", ()
   );
 });
 
-test("board scheduler clears timeout and animation counters exactly once", () => {
+function schedulerHarness(/** @type {test.TestContext} */ t) {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const previousClearTimeout = globalThis.clearTimeout;
-  const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
+  const initial = getLifecycleCounters();
   /** @type {Map<number, () => void>} */
-  const timeoutCallbacks = new Map();
+  const timers = new Map();
   /** @type {Map<number, FrameRequestCallback>} */
-  const rafCallbacks = new Map();
-  /** @type {Array<Parameters<typeof clearTimeout>[0]>} */
-  const clearedTimeouts = [];
-  /** @type {number[]} */
-  const canceledRafs = [];
-  let nextTimeoutId = 10;
-  let nextRafId = 20;
+  const frames = new Map();
+  const events = new EventTarget();
+  let nextId = 0;
+  function scheduleTimer(/** @type {() => void} */ callback) {
+    const id = nextId++;
+    timers.set(id, callback);
+    return id;
+  }
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     value: {
-      setTimeout(/** @type {() => void} */ callback) {
-        const id = nextTimeoutId++;
-        timeoutCallbacks.set(id, callback);
-        return id;
-      },
+      setTimeout: scheduleTimer,
+      setInterval: scheduleTimer,
+      clearTimeout: timers.delete.bind(timers),
+      clearInterval: timers.delete.bind(timers),
       requestAnimationFrame(/** @type {FrameRequestCallback} */ callback) {
-        const id = nextRafId++;
-        rafCallbacks.set(id, callback);
+        const id = nextId++;
+        frames.set(id, callback);
         return id;
       },
+      cancelAnimationFrame: frames.delete.bind(frames),
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
     },
   });
-  globalThis.clearTimeout = (id) => clearedTimeouts.push(id);
-  globalThis.cancelAnimationFrame = (id) => canceledRafs.push(id);
-  const initial = getLifecycleCounters();
-
-  try {
-    const timeoutId = setManagedBoardTimeout(() => {}, 1);
-    const rafId = setManagedBoardRaf(() => {});
-    assert.equal(
-      getLifecycleCounters().boardTimeouts,
-      initial.boardTimeouts + 1,
-    );
-    assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf + 1);
-    cancelManagedBoardTimeout(timeoutId);
-    cancelManagedBoardRaf(rafId);
-    cancelManagedBoardTimeout(timeoutId);
-    cancelManagedBoardRaf(rafId);
-    assert.equal(getLifecycleCounters().boardTimeouts, initial.boardTimeouts);
-    assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf);
-
-    const firedTimeout = setManagedBoardTimeout(() => {}, 1);
-    const firedRaf = setManagedBoardRaf(() => {});
-    required(timeoutCallbacks.get(firedTimeout))();
-    required(rafCallbacks.get(firedRaf))(123);
-    assert.equal(getLifecycleCounters().boardTimeouts, initial.boardTimeouts);
-    assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf);
-
-    setManagedBoardTimeout(() => {}, 1);
-    setManagedBoardRaf(() => {});
-    clearTrackedBoardTimeouts();
-    clearTrackedBoardRafs();
-    assert.equal(getLifecycleCounters().boardTimeouts, initial.boardTimeouts);
-    assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf);
-    assert.ok(clearedTimeouts.length >= 2);
-    assert.ok(canceledRafs.length >= 2);
-  } finally {
-    clearTrackedBoardTimeouts();
-    clearTrackedBoardRafs();
-    globalThis.clearTimeout = previousClearTimeout;
-    globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
+  t.after(() => {
     if (previousWindow) {
       Object.defineProperty(globalThis, "window", previousWindow);
     } else {
       Reflect.deleteProperty(globalThis, "window");
     }
-  }
+    assert.deepEqual(getLifecycleCounters(), initial);
+    assert.equal(timers.size, 0);
+    assert.equal(frames.size, 0);
+    assert.equal(getEventListeners(events, "resize").length, 0);
+  });
+  return {
+    timers,
+    frames,
+    initial,
+    reuseIds: () => {
+      nextId = 0;
+    },
+  };
+}
+
+test("board scheduler releases one-shot callbacks once and keeps intervals until canceled", (t) => {
+  const { timers, frames, initial } = schedulerHarness(t);
+  const board = createBoardRuntimeScheduler();
+  const tick = t.mock.fn();
+  const timeout = board.setManagedBoardTimeout(tick, 1);
+  const raf = board.setManagedBoardRaf(tick);
+  const interval = board.setManagedBoardInterval(tick, 10);
+  assert.equal(getLifecycleCounters().boardTimeouts, initial.boardTimeouts + 1);
+  assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf + 1);
+  assert.equal(
+    getLifecycleCounters().boardIntervals,
+    initial.boardIntervals + 1,
+  );
+  const once = required(timers.get(timeout));
+  const frame = required(frames.get(raf));
+  timers.delete(timeout);
+  frames.delete(raf);
+  once();
+  once();
+  frame(123);
+  frame(456);
+  assert.equal(tick.mock.callCount(), 2);
+  assert.deepEqual(tick.mock.calls[1]?.arguments, [123]);
+  assert.equal(getLifecycleCounters().boardTimeouts, initial.boardTimeouts);
+  assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf);
+  const repeat = required(timers.get(interval));
+  repeat();
+  repeat();
+  assert.equal(
+    getLifecycleCounters().boardIntervals,
+    initial.boardIntervals + 1,
+  );
+  board.cancelManagedBoardInterval(interval);
+  board.cancelManagedBoardInterval(interval);
+  repeat();
+  assert.equal(tick.mock.callCount(), 4);
+  board.dispose();
+});
+
+test("a queued callback cannot consume a reused timer or frame ID", (t) => {
+  const { timers, frames, reuseIds } = schedulerHarness(t);
+  const board = createBoardRuntimeScheduler();
+  const tick = t.mock.fn();
+  const timeout = board.setManagedBoardTimeout(tick, 1);
+  const raf = board.setManagedBoardRaf(tick);
+  const staleTimer = required(timers.get(timeout));
+  const staleFrame = required(frames.get(raf));
+  board.cancelManagedBoardTimeout(timeout);
+  board.cancelManagedBoardRaf(raf);
+  reuseIds();
+  board.setManagedBoardTimeout(tick, 1);
+  board.setManagedBoardRaf(tick);
+  staleTimer();
+  staleFrame(42);
+  assert.equal(tick.mock.callCount(), 0);
+  required(timers.get(timeout))();
+  required(frames.get(raf))(43);
+  timers.delete(timeout);
+  frames.delete(raf);
+  assert.equal(tick.mock.callCount(), 2);
+  board.dispose();
+});
+
+test("disposing one board leaves the next board's scheduled work intact", (t) => {
+  const { timers, frames, initial } = schedulerHarness(t);
+  const old = createBoardRuntimeScheduler();
+  const next = createBoardRuntimeScheduler();
+  const tick = t.mock.fn();
+  const schedule = (/** @type {typeof old} */ board) => ({
+    timeout: board.setManagedBoardTimeout(tick, 1),
+    interval: board.setManagedBoardInterval(tick, 1),
+    raf: board.setManagedBoardRaf(tick),
+  });
+  schedule(old);
+  const staleTimers = [...timers.values()];
+  const staleFrames = [...frames.values()];
+  const current = schedule(next);
+  old.cancelManagedBoardTimeout(current.timeout);
+  old.cancelManagedBoardInterval(current.interval);
+  old.cancelManagedBoardRaf(current.raf);
+  old.dispose();
+  old.dispose();
+  schedule(old);
+  for (const callback of staleTimers) callback();
+  for (const callback of staleFrames) callback(42);
+  assert.equal(tick.mock.callCount(), 0);
+  assert.deepEqual([...timers.keys()], [current.timeout, current.interval]);
+  assert.deepEqual([...frames.keys()], [current.raf]);
+  assert.equal(getLifecycleCounters().boardTimeouts, initial.boardTimeouts + 1);
+  assert.equal(
+    getLifecycleCounters().boardIntervals,
+    initial.boardIntervals + 1,
+  );
+  assert.equal(getLifecycleCounters().boardRaf, initial.boardRaf + 1);
+  next.dispose();
+});
+
+test("each board stops its own confetti canvas, resize listener and animation", (t) => {
+  const { frames, initial } = schedulerHarness(t);
+  const previousDocument = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "document",
+  );
+  const canvases = new Set();
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      createElement() {
+        return {
+          style: {},
+          getContext: () => ({ clearRect() {} }),
+          remove() {
+            canvases.delete(this);
+          },
+        };
+      },
+      body: { appendChild: canvases.add.bind(canvases) },
+    },
+  });
+  t.after(() => {
+    if (previousDocument)
+      Object.defineProperty(globalThis, "document", previousDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  const old = createBoardRuntimeScheduler();
+  const next = createBoardRuntimeScheduler();
+  const first = createConfetti(old);
+  const second = createConfetti(next);
+  first.launchConfetti(0);
+  const staleFrame = required([...frames.values()][0]);
+  second.launchConfetti(0, 0);
+  assert.equal(canvases.size, 2);
+  assert.equal(
+    getLifecycleCounters().boardDomListeners,
+    initial.boardDomListeners + 2,
+  );
+  first.stopConfetti();
+  first.stopConfetti();
+  old.dispose();
+  first.launchConfetti(0);
+  staleFrame(0);
+  assert.equal(canvases.size, 1);
+  assert.equal(frames.size, 1);
+  assert.equal(
+    getLifecycleCounters().boardDomListeners,
+    initial.boardDomListeners + 1,
+  );
+  const [id, frame] = required([...frames][0]);
+  frames.delete(id);
+  frame(performance.now());
+  assert.equal(canvases.size, 0);
+  next.dispose();
 });

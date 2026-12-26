@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import type { RouteState } from "../navigation/routeState";
 import { INVALID_SNAPSHOT_ROUTE_ERROR } from "../session/sessionErrors";
 import type { GameConnectionPort } from "./gameConnectionPort";
@@ -19,24 +20,16 @@ interface SessionEffects {
     | "hasPendingInviteCreationFor"
   >;
   board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     | "hasMonsBoardDisplayAnimationRunning"
     | "runMonsBoardAsDisplayWaitingAnimation"
-    | "setPreserveDisplayAnimation"
-    | "stopMonsBoardAsDisplayAnimations"
+    | "dispose"
     | "setupBoard"
     | "setupGameInfoElements"
     | "setBoardMetadataDisplaySwapped"
     | "setBotStrengthControlVisible"
     | "showRandomEmojisForLoopMode"
-    | "hideTimerCountdownDigits"
-    | "hideAllMoveStatuses"
-    | "setInviteBotButtonVisible"
-    | "removeHighlights"
-    | "hideItemSelectionOrConfirmationOverlay"
-    | "resetLocalHumanSeriesOpponentAvatar"
     | "resetPlayersMetadataForSession"
-    | "setBoardFlipped"
   >;
   disposeResources(): void;
   setIslandButtonDimmed(value: boolean): void;
@@ -104,7 +97,7 @@ export function createGameSessionLifecycle(
       }
     }
 
-    void board.setupGameInfoElements(mode === "invite");
+    board.setupGameInfoElements(mode === "invite");
     if (mode === "snapshot" || mode === "watch") effects.updateScoreAndMoves();
     if (mode === "watch") board.showRandomEmojisForLoopMode();
     effects.syncBotControls();
@@ -121,7 +114,6 @@ export function createGameSessionLifecycle(
       board.resetPlayersMetadataForSession();
       clearWagerView();
       board.setupBoard();
-      board.setPreserveDisplayAnimation(false);
       effects.setupBotStrength();
       board.setBotStrengthControlVisible(false);
       effects.installSeed(route);
@@ -166,21 +158,11 @@ export function createGameSessionLifecycle(
       unsubscribe = undefined;
       session.dispose();
       effects.disposeResources();
-      board.setBoardMetadataDisplaySwapped(false);
-      board.resetLocalHumanSeriesOpponentAvatar();
-      board.setBoardFlipped(false);
       effects.setIslandButtonDimmed(automatch);
       clearWagerView();
       effects.applyDisposedControlsPreset(automatch);
-      board.setPreserveDisplayAnimation(preserveAnimation);
-      board.stopMonsBoardAsDisplayAnimations();
+      board.dispose(preserveAnimation ? next?.inviteId : null);
       effects.resetBoardVariant(preserveAnimation, waiting);
-      board.hideTimerCountdownDigits();
-      board.hideAllMoveStatuses();
-      board.setInviteBotButtonVisible(false);
-      board.setBotStrengthControlVisible(false);
-      board.removeHighlights();
-      board.hideItemSelectionOrConfirmationOverlay();
       effects.reloadHistory();
       return automatch ? (next?.inviteId ?? undefined) : undefined;
     });

@@ -29,6 +29,7 @@ import type {
 } from "./boardWagerModels";
 
 export type BoardWagerRuntimeDependencies = {
+  initialLayoutRevision?: number;
   canLayout(): boolean;
   getAvatarSize(): number;
   getDisplaySlot(metadataIsOpponent: boolean): WagerPileSide;
@@ -92,7 +93,7 @@ export function createBoardWagerRuntime(
   let playerPilePending = false;
   let opponentPilePending = false;
   let wagerSlotLayouts: WagerSlotLayoutMap | null = null;
-  let wagerSlotLayoutRevision = 0;
+  let wagerSlotLayoutRevision = dependencies.initialLayoutRevision ?? 0;
   let committedWagerSlotLayoutRevision = -1;
   let deferredResolvedWager: DeferredResolvedWager | null = null;
   let lastWagerEmitSignature = "";

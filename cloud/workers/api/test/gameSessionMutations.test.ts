@@ -1535,6 +1535,65 @@ test("proposes and ends rematches through participant-owned writes", async () =>
   );
 });
 
+test("Play Again cannot propose a different round after another session advances the series", async (t) => {
+  const inviteId = "abcdefghijk";
+  const state = repository({
+    [`invites/${inviteId}`]: {
+      hostId: identity.uid,
+      guestId: "guest-login",
+      hostColor: "white",
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: [1] },
+    },
+  });
+  const reads = t.mock.method(state.repository, "readMatchRecords");
+  const request = { operationId: ids.propose, inviteId, ...presentation() };
+  for (const matchId of [`${inviteId}1`, `${inviteId}3`]) {
+    await assert.rejects(
+      proposeRematch(identity, { ...request, matchId }, state.repository),
+      {
+        status: 409,
+        code: "failed-precondition",
+        message: "rematch-target-changed",
+      },
+    );
+  }
+  assert.equal(reads.mock.callCount(), 0);
+  assert.equal(state.patches.length, 0);
+  assert.equal(coordination(state.repository).lockRows.size, 0);
+});
+
+test("a rematch receipt replays only for the requested round", async () => {
+  const inviteId = "abcdefghijk";
+  const invite = {
+    hostId: identity.uid,
+    guestId: "guest-login",
+    hostColor: "white",
+  };
+  const state = repository({ [`invites/${inviteId}`]: invite });
+  const legacy = { operationId: ids.propose, inviteId, ...presentation() };
+  const request = { ...legacy, matchId: `${inviteId}1` };
+  const result = await proposeRematch(identity, request, state.repository);
+  assert.equal(result.matchId, request.matchId);
+  state.values.set(`invites/${inviteId}`, {
+    ...invite,
+    hostRematches: result.rematches,
+    guestRematches: result.rematches,
+  });
+  assert.deepEqual(
+    await proposeRematch(identity, request, state.repository),
+    result,
+  );
+  for (const changed of [legacy, { ...legacy, matchId: `${inviteId}2` }]) {
+    await assert.rejects(proposeRematch(identity, changed, state.repository), {
+      status: 409,
+      code: "failed-precondition",
+      message: "operation-conflict",
+    });
+  }
+  assert.equal(state.patches.length, 1);
+});
+
 test("only the proposer can cancel the exact pending rematch", async () => {
   const inviteId = "abcdefghijk";
   const guest = { uid: "guest-login" };

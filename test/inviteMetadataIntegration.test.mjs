@@ -32,8 +32,12 @@ const { InviteMetadataApiError } =
   await import("../src/services/inviteMetadataApi.ts");
 const { InviteMetadataChannel: ActualInviteMetadataChannel } =
   await import("../src/connection/inviteMetadataChannel.ts");
-const { GameplayApiError, joinInviteViaApi, ensureMatchViaApi } =
-  await import("../src/services/gameplayApi.ts");
+const {
+  GameplayApiError,
+  joinInviteViaApi,
+  ensureMatchViaApi,
+  proposeRematchViaApi,
+} = await import("../src/services/gameplayApi.ts");
 
 /**
  * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
@@ -2421,6 +2425,290 @@ test("Play Again adopts a rematch approved while the previous move is flushing",
   assert.deepEqual(h.events.errors, []);
   h.instance.detachFromMatchSession();
 });
+
+for (const state of ["pending", "approved"]) {
+  test(`Play Again replays a lost receipt when the socket shows the ${state} round`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = harness({ propose: proposeRematchViaApi });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const pending = state === "pending";
+    const next = snapshot({
+      revision: 2,
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: pending ? [] : [1] },
+    });
+    h.setResponse(response(next));
+    const send = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({
+        ok: true,
+        inviteId: "invite",
+        actorUid: "host",
+        matchId: "invite1",
+        rematches: next.hostRematches,
+        match,
+      }),
+    );
+    send.mock.mockImplementationOnce(async () => {
+      required(h.channel()).emit(next);
+      if (pending)
+        return Response.json({ error: "unavailable" }, { status: 503 });
+      throw new TypeError("lost reply");
+    });
+    assert.equal(h.instance.sendRematchProposal(), true);
+    await settle();
+    assert.equal(h.context()?.matchId, "invite");
+    t.mock.timers.tick(100);
+    await settle();
+    assert.equal(send.mock.callCount(), 2);
+    const [first, replay] = send.mock.calls.map(({ arguments: [, init] }) =>
+      JSON.parse(String(init?.body)),
+    );
+    assert.ok(first.operationId);
+    assert.equal(first.matchId, "invite1");
+    assert.deepEqual(replay, first);
+    assert.equal(h.events.bootstrapReads.length, 1);
+    const series = required(h.instance.getRematchSeriesDescriptor());
+    assert.equal(series.activeMatchId, "invite1");
+    assert.equal(series.matches.at(-1)?.isPendingResponse, pending);
+    assert.ok(h.events.ui.includes("proposal-created"));
+    assert.deepEqual(h.events.errors, []);
+  });
+
+  test(`a late receipt skips a round superseded by a newer ${state} rematch`, async (t) => {
+    const receipt = deferred();
+    const bootstrap = deferred();
+    const latest = snapshot({
+      revision: 3,
+      hostRematches: { state: "open", indices: [1, 2] },
+      guestRematches: {
+        state: "open",
+        indices: state === "pending" ? [1] : [1, 2],
+      },
+    });
+    const h = harness({
+      async read(attempt) {
+        if (attempt === 1) return response();
+        await bootstrap.promise;
+        return response(latest);
+      },
+      async propose() {
+        await receipt.promise;
+        return {
+          ok: true,
+          inviteId: "invite",
+          actorUid: "host",
+          matchId: "invite1",
+          rematches: { state: "open", indices: [1] },
+          match,
+        };
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const original = h.context();
+    assert.equal(h.instance.sendRematchProposal(), true);
+    await settle();
+    assert.ok(h.events.ui.includes("proposal-request"));
+    required(h.channel()).emit(latest);
+    receipt.resolve();
+    await settle();
+    assert.deepEqual(h.context(), original);
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.ok(!h.events.ui.includes("proposal-created"));
+    assert.ok(!h.events.ui.includes("proposal-failed"));
+
+    bootstrap.resolve();
+    await settle();
+    assert.equal(h.context()?.matchId, "invite2");
+    assert.equal(h.events.ui.includes("pending-rematch"), state === "pending");
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const change of ["readmission", "series end", "a newer round"]) {
+  test(`a lost rematch reply cannot trigger a replay after ${change}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = harness({ propose: proposeRematchViaApi });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const send = t.mock.method(globalThis, "fetch", async () => {
+      throw new TypeError("lost reply");
+    });
+    assert.equal(h.instance.sendRematchProposal(), true);
+    await settle();
+    assert.equal(send.mock.callCount(), 1);
+    if (change === "readmission") {
+      await h.connect();
+    } else {
+      const ended = change === "series end";
+      const indices = ended ? [1] : [1, 2];
+      const next = snapshot({
+        revision: 3,
+        hostRematches: { state: ended ? "ended" : "open", indices },
+        guestRematches: { state: "open", indices },
+      });
+      h.setResponse(response(next));
+      required(h.channel()).emit(next);
+    }
+    t.mock.timers.tick(100);
+    await settle();
+    assert.equal(send.mock.callCount(), 1);
+    if (change === "a newer round")
+      assert.equal(h.context()?.matchId, "invite2");
+    if (change === "series end")
+      assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+    assert.ok(!h.events.ui.includes("proposal-created"));
+    assert.ok(!h.events.ui.includes("proposal-failed"));
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const stage of ["initial token", "401 refresh", "invite-busy", "server"]) {
+  test(`Play Again adopts the approved round when another tab advances during ${stage}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = harness({ propose: proposeRematchViaApi });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const token = deferred();
+    const approved = snapshot({
+      revision: 2,
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: [1] },
+    });
+    const refresh = stage === "401 refresh";
+    const getToken = t.mock.method(
+      required(h.sessionAuth.currentUser),
+      "getIdToken",
+      async (forceRefresh = false) => {
+        if (stage !== "invite-busy" && forceRefresh === refresh)
+          await token.promise;
+        return "token";
+      },
+    );
+    const send = t.mock.method(globalThis, "fetch", async () =>
+      Response.json(
+        {
+          ok: false,
+          error: "failed-precondition",
+          message: "rematch-target-changed",
+        },
+        { status: 409 },
+      ),
+    );
+    if (refresh)
+      send.mock.mockImplementationOnce(
+        async () => new Response(null, { status: 401 }),
+      );
+    if (stage === "invite-busy")
+      send.mock.mockImplementationOnce(async () =>
+        Response.json(
+          { error: "aborted", message: "invite-busy" },
+          { status: 409 },
+        ),
+      );
+    assert.equal(h.instance.sendRematchProposal(), true);
+    await settle();
+    assert.equal(getToken.mock.callCount(), refresh ? 2 : 1);
+    h.setResponse(response(approved));
+    if (stage !== "server") required(h.channel()).emit(approved);
+    assert.equal(h.context()?.matchId, "invite");
+    token.resolve();
+    t.mock.timers.tick(100);
+    await settle();
+    assert.equal(send.mock.callCount(), stage === "initial token" ? 0 : 1);
+    for (const {
+      arguments: [, init],
+    } of send.mock.calls)
+      assert.equal(JSON.parse(String(init?.body)).matchId, "invite1");
+    assert.equal(h.context()?.matchId, "invite1");
+    assert.ok(!h.events.ui.includes("proposal-failed"));
+    assert.ok(!h.events.ui.includes("proposal-created"));
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const stage of [
+  "before sending",
+  "while waiting for a reply",
+  "after a lost reply without a commit",
+  "after a lost reply with a commit",
+]) {
+  test(`a same-UID session change reconciles a rematch ${stage}`, async (t) => {
+    const committed = stage === "after a lost reply with a commit";
+    const pending = deferred();
+    let first = true;
+    const h = harness({
+      metadataChannel: createMetadataFeed().metadataChannel,
+      async propose() {
+        if (first) {
+          first = false;
+          await pending.promise;
+        }
+        return {
+          ok: true,
+          inviteId: "invite",
+          actorUid: "host",
+          matchId: "invite1",
+          rematches: { state: "open", indices: [1] },
+          match,
+        };
+      },
+    });
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const original = h.context();
+    const read = t.mock.method(
+      h.instance["services"],
+      "readInviteMetadataViaApi",
+    );
+    assert.equal(
+      h.instance.sendRematchProposal(() => h.events.ui.push("waiting")),
+      true,
+    );
+    if (stage !== "before sending") await settle();
+    h.authChange({
+      uid: "login",
+      generation: "replacement",
+      getIdToken: async () => "new-token",
+    });
+    if (committed) {
+      h.setResponse(
+        response(
+          snapshot({
+            revision: 2,
+            hostRematches: { state: "open", indices: [1] },
+          }),
+        ),
+      );
+    }
+    if (stage.startsWith("after a lost reply"))
+      pending.reject(new Error("lost reply"));
+    else pending.resolve();
+    await settle();
+    assert.equal(
+      h.events.ui.includes("proposal-request"),
+      stage !== "before sending",
+    );
+    assert.equal(h.events.ui.includes("proposal-created"), false);
+    assert.equal(read.mock.callCount(), 1);
+    const provider = required(read.mock.calls[0]?.arguments[1]);
+    assert.equal(await provider(false), "new-token");
+    if (committed) {
+      assert.equal(h.context()?.matchId, "invite1");
+      assert.ok(h.events.ui.includes("pending-rematch"));
+      assert.equal(h.instance.sendRematchProposal(), false);
+    } else {
+      assert.deepEqual(h.context(), original);
+      assert.equal(h.events.ui.at(-1), "proposal-failed");
+      assert.equal(h.instance.sendRematchProposal(), true);
+      await settle();
+      assert.ok(h.events.ui.includes("proposal-created"));
+    }
+    assert.deepEqual(h.events.errors, []);
+  });
+}
 
 test("a pending local proposal defers context rotation and preserves a committed response against stale metadata", async () => {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ProposeRematchResponse>} */

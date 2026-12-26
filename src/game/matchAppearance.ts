@@ -1,9 +1,10 @@
+import type { BoardRenderer } from "./board";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
 import type { Aura } from "@mons/shared/appearance";
 
 interface MatchAppearanceDependencies {
-  Board: Pick<typeof import("./board"), "updateEmojiAndAuraIfNeeded"> & {
+  Board: Pick<BoardRenderer, "updateEmojiAndAuraIfNeeded"> & {
     playerSideMetadata: { uid: string };
     opponentSideMetadata: { uid: string };
   };

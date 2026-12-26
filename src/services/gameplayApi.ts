@@ -153,7 +153,11 @@ const WAGER_WRITE_PATHS = new Set([
 
 type GameplayMutationPath =
   GameplayPath | EventParticipationPath | EventControlPath;
-type GameplayMutationOptions = {
+export type MatchCommandOptions = {
+  assertCanSend?: () => void;
+};
+type GameplayMutationOptions = MatchCommandOptions & {
+  fetcher?: typeof fetch;
   signal?: AbortSignal;
   maxResponseBytes?: number;
   decodeResponse?: (value: unknown) => unknown;
@@ -181,16 +185,19 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
   timeoutMs = GAMEPLAY_API_TIMEOUT_MS,
   options: GameplayMutationOptions = {},
 ): Promise<GameplayResult<Path>> {
-  const post = (body: GameplayBody<Path>) => ({
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(WAGER_WRITE_PATHS.has(path)
-        ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
-        : {}),
-    },
-    body: JSON.stringify(body),
-  });
+  const post = (body: GameplayBody<Path>) => {
+    options.assertCanSend?.();
+    return {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(WAGER_WRITE_PATHS.has(path)
+          ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
+          : {}),
+      },
+      body: JSON.stringify(body),
+    };
+  };
   const delivery =
     typeof input === "function"
       ? {
@@ -210,6 +217,7 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
     timeoutMs,
     maxResponseBytes:
       options.maxResponseBytes ?? GAMEPLAY_API_MAX_RESPONSE_BYTES,
+    ...(options.fetcher && { fetcher: options.fetcher }),
     ...(options.signal ? { signal: options.signal } : {}),
     readJson: async (response, maxBytes) => {
       const value = await readGameplayJson(response, maxBytes);
@@ -326,7 +334,7 @@ async function retryGameSessionMutation<const Path extends GameplayPath>(
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
   retryUnavailable: boolean,
-  options: Pick<GameplayMutationOptions, "signal" | "maxResponseBytes"> = {},
+  options: Omit<GameplayMutationOptions, "decodeResponse"> = {},
 ): Promise<ApiPathResponse<"POST", Path>> {
   const deadlineAt = Date.now() + GAMEPLAY_API_TIMEOUT_MS;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -457,13 +465,34 @@ export function readInviteRoleViaApi(
 export function proposeRematchViaApi(
   request: ProposeRematchRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions & {
+    assertTarget?: (mayHaveCommitted: boolean) => void;
+  } = {},
 ): Promise<ProposeRematchResponse> {
+  const proposal = { ...request };
+  let mayHaveCommitted = false;
   return retryGameSessionMutation(
     "/rematches/propose",
-    request,
+    proposal,
     tokenProvider,
     isProposeRematchResponse,
     true,
+    {
+      assertCanSend() {
+        options.assertCanSend?.();
+        options.assertTarget?.(!!proposal.matchId && mayHaveCommitted);
+      },
+      async fetcher(input, init) {
+        try {
+          const response = await fetch(input, init);
+          if (response.ok || response.status >= 500) mayHaveCommitted = true;
+          return response;
+        } catch (error) {
+          mayHaveCommitted = true;
+          throw error;
+        }
+      },
+    },
   );
 }
 
@@ -733,24 +762,30 @@ export function toggleEventPrizeSelectionViaApi(
 export function startMatchTimerViaApi(
   request: StartMatchTimerRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<StartMatchTimerResponse> {
   return gameplayMutation(
     "/matches/timer/start",
     request,
     tokenProvider,
     isStartMatchTimerResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 
 export function claimMatchVictoryByTimerViaApi(
   request: ClaimMatchVictoryByTimerRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<ClaimMatchVictoryByTimerResponse> {
   return gameplayMutation(
     "/matches/timer/claim",
     request,
     tokenProvider,
     isClaimMatchVictoryByTimerResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 

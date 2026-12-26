@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
@@ -8,7 +9,7 @@ type MatchResultsDependencies = Pick<
   "disableAndHideUndoResignAndTimerControls"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     | "hideItemSelectionOrConfirmationOverlay"
     | "hideTimerCountdownDigits"
     | "removeHighlights"

@@ -1167,6 +1167,12 @@ for (const {
           );
           appGate.resolve();
           await assertVerifiedProfile(page);
+          if (label === "invite")
+            await page
+              .getByText(`${profile.username} • ${profile.rating}`, {
+                exact: true,
+              })
+              .waitFor();
           assertSingleIdentitySession(requests);
           assert.equal(
             requests.some(({ path }) => path === "/auth/identity"),
@@ -1484,6 +1490,45 @@ test(
         );
       },
       { quotaKey: "username", storedUsername },
+    );
+  },
+);
+
+test(
+  "an invite remains playable when the first player emoji cannot be saved",
+  { timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, requests }) => {
+        await page.waitForFunction(
+          () =>
+            performance.getEntriesByName("main-game:interaction-ready").length >
+            0,
+        );
+        await page.locator('.board-rect[x="500"][y="1000"]').click();
+        await page
+          .locator("#highlightsLayer > *")
+          .first()
+          .waitFor({ state: "attached" });
+        assert.equal(
+          await page.locator("#itemsLayer .board-rect").count(),
+          121,
+        );
+        assert.deepEqual(
+          await page.evaluate(() => ({
+            failures: globalThis.identityQuotaFailures,
+            emoji: localStorage.getItem("mons:data:v1:playerEmojiId"),
+          })),
+          { failures: 1, emoji: null },
+        );
+        assertSingleIdentitySession(requests, false);
+      },
+      {
+        path: `/${inviteId}`,
+        restored: false,
+        identity: { ok: true, profile: null },
+        quotaKey: "playerEmojiId",
+      },
     );
   },
 );

@@ -108,7 +108,7 @@ export type ResolveInviteRoleResponse = {
 };
 
 export type ProposeRematchRequest = GameSessionOperation &
-  GameSessionPresentation;
+  GameSessionPresentation & { matchId?: string };
 
 export type ProposeRematchResponse = {
   ok: true;
@@ -240,10 +240,6 @@ const isResolveInviteRoleRequest = (
   typeof value.inviteId === "string" &&
   isSafeRecordKey(value.inviteId);
 
-const isProposeRematchRequest: (
-  value: unknown,
-) => value is ProposeRematchRequest = isJoinInviteRequest;
-
 const isEndRematchRequest = (value: unknown): value is EndRematchRequest =>
   isBaseRequest(value, ["operationId", "inviteId"]) ||
   (isBaseRequest(value, ["operationId", "inviteId", "pendingMatchId"]) &&
@@ -262,6 +258,13 @@ const isEnsureMatchRequest = (value: unknown): value is EnsureMatchRequest =>
   typeof value.matchId === "string" &&
   isSafeRecordKey(value.matchId) &&
   isPresentation(value);
+
+const isProposeRematchRequest = (
+  value: unknown,
+): value is ProposeRematchRequest =>
+  isJoinInviteRequest(value) ||
+  (isEnsureMatchRequest(value) &&
+    (parseInviteMatchIndex(value.inviteId, value.matchId) ?? 0) > 0);
 
 const isSurrenderMatchKey = (value: unknown): value is string =>
   typeof value === "string" && value === value.trim() && isSafeRecordKey(value);

@@ -75,6 +75,7 @@ const OPERATION_NAMES = [
   "join",
   "hostRematch",
   "guestRematch",
+  "staleHostRematch",
   "end",
 ] as const;
 
@@ -288,8 +289,8 @@ async function retry<T>(work: () => Promise<T>): Promise<T> {
   throw new SmokeFailure("Lifecycle smoke request failed.");
 }
 
-function expectOk(result: HttpResult, label: string): void {
-  if (result.status !== 200)
+function expectStatus(result: HttpResult, label: string, status = 200): void {
+  if (result.status !== status)
     throw new SmokeFailure(
       `${label} returned ${result.status}.`,
       result.status >= 500,
@@ -302,8 +303,15 @@ async function apiRequest(
   session: Session,
   body: Record<string, unknown> | null,
   dependencies: Dependencies,
-  maxBytes = INVITE_METADATA_MAX_MESSAGE_BYTES,
-  validateHeaders?: (headers: Headers) => void,
+  {
+    maxBytes,
+    expectedStatus,
+    validateHeaders,
+  }: {
+    maxBytes?: number;
+    expectedStatus?: 200 | 409;
+    validateHeaders?: (headers: Headers) => void;
+  } = {},
 ): Promise<unknown> {
   return retry(async () => {
     await refreshSession(options, session, dependencies);
@@ -322,7 +330,7 @@ async function apiRequest(
       dependencies,
       maxBytes,
     );
-    expectOk(result, "Lifecycle API request");
+    expectStatus(result, "Lifecycle API request", expectedStatus);
     if (
       !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(
         result.headers.get("Cache-Control") || "",
@@ -728,7 +736,7 @@ async function verifyMatchChannels(
     host,
     null,
     dependencies,
-    MATCH_SYNC_MAX_MESSAGE_BYTES,
+    { maxBytes: MATCH_SYNC_MAX_MESSAGE_BYTES },
   );
   if (
     !isReadMatchSyncResponse(response) ||
@@ -963,22 +971,26 @@ async function verifyJoinedBootstrap(
         session,
         null,
         dependencies,
-        GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
-        (headers) => {
-          const total = /(?:^|,)\s*total;dur=(\d+(?:\.\d+)?)\s*(?:,|$)/.exec(
-            headers.get("Server-Timing") || "",
-          );
-          if (
-            !total ||
-            !Number.isFinite(Number(total[1])) ||
-            !(headers.get("Access-Control-Expose-Headers") || "")
-              .split(",")
-              .some((name) => name.trim().toLowerCase() === "server-timing") ||
-            headers.get("Timing-Allow-Origin") !== ORIGIN
-          )
-            throw new SmokeFailure(
-              "Lifecycle bootstrap response lacked valid exposed server timing.",
+        {
+          maxBytes: GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
+          validateHeaders(headers) {
+            const total = /(?:^|,)\s*total;dur=(\d+(?:\.\d+)?)\s*(?:,|$)/.exec(
+              headers.get("Server-Timing") || "",
             );
+            if (
+              !total ||
+              !Number.isFinite(Number(total[1])) ||
+              !(headers.get("Access-Control-Expose-Headers") || "")
+                .split(",")
+                .some(
+                  (name) => name.trim().toLowerCase() === "server-timing",
+                ) ||
+              headers.get("Timing-Allow-Origin") !== ORIGIN
+            )
+              throw new SmokeFailure(
+                "Lifecycle bootstrap response lacked valid exposed server timing.",
+              );
+          },
         },
       );
       if (
@@ -1014,7 +1026,7 @@ async function verifyJoinedBootstrap(
   if (failed) throw failed.reason;
 }
 
-async function readMatch(
+async function readMatchSnapshot(
   uid: string,
   matchId: string,
   dependencies: Dependencies,
@@ -1028,20 +1040,31 @@ async function readMatch(
       dependencies,
       MATCH_SYNC_MAX_MESSAGE_BYTES,
     );
-    expectOk(result, "Lifecycle canonical match read");
+    expectStatus(result, "Lifecycle canonical match read");
     if (
       !isReadMatchSnapshotResponse(result.payload) ||
       result.payload.playerId !== uid ||
       result.payload.matchId !== matchId ||
-      !result.payload.match ||
       result.headers.get("Access-Control-Allow-Origin") !== "*" ||
       !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(
         result.headers.get("Cache-Control") || "",
       )
     )
       throw new SmokeFailure("Lifecycle canonical match snapshot was invalid.");
-    return { value: result.payload.match };
+    return result.payload.match;
   });
+}
+
+async function readMatch(
+  uid: string,
+  matchId: string,
+  dependencies: Dependencies,
+  options: Options,
+) {
+  const value = await readMatchSnapshot(uid, matchId, dependencies, options);
+  if (!value)
+    throw new SmokeFailure("Lifecycle canonical match snapshot was invalid.");
+  return { value };
 }
 
 function playLegalMove(active: Game): string {
@@ -1603,11 +1626,15 @@ async function runSmoke(
     report.checks.push("cumulative-moves-takebacks-and-reordered-replay");
     report.checks.push("live-match-moves-takebacks-surrender-and-reconnect");
     report.checks.push("canonical-timer-start-and-original-deadline-replay");
+    const hostProposal = {
+      ...operationBody("hostRematch"),
+      matchId: `${inviteId}1`,
+    };
     const hostRematch = await mutation(
       validated,
       "/rematches/propose",
       host,
-      operationBody("hostRematch"),
+      hostProposal,
       isProposeRematchResponse,
       (value) =>
         value.inviteId === inviteId &&
@@ -1715,6 +1742,46 @@ async function runSmoke(
     report.checks.push("api-rematch-move-surrender-replay-and-opponent-read");
     report.checks.push("rematch-live-creation-moves-surrender-and-reconnect");
     report.checks.push("canonical-rematch-timer-deadline-replay");
+    const stale = await apiRequest(
+      validated,
+      "/rematches/propose",
+      host,
+      { ...hostProposal, operationId: operationIds.staleHostRematch },
+      dependencies,
+      { expectedStatus: 409 },
+    );
+    if (
+      !isDeepStrictEqual(stale, {
+        ok: false,
+        error: "failed-precondition",
+        message: "rematch-target-changed",
+      })
+    )
+      throw new SmokeFailure(
+        "Lifecycle stale rematch proposal returned an unexpected error.",
+      );
+    const afterStale = await readMetadata(
+      validated,
+      inviteId,
+      host,
+      "host",
+      expected,
+      snapshot.revision,
+      dependencies,
+    );
+    if (
+      !isDeepStrictEqual(afterStale, snapshot) ||
+      (await readMatchSnapshot(
+        host.uid,
+        `${inviteId}2`,
+        dependencies,
+        validated,
+      )) !== null
+    )
+      throw new SmokeFailure(
+        "Lifecycle stale rematch proposal changed the series or created a match.",
+      );
+    report.checks.push("stale-rematch-target-rejected-without-mutation");
     await mutation(
       validated,
       "/rematches/end",
@@ -1747,7 +1814,7 @@ async function runSmoke(
       validated,
       "/rematches/propose",
       host,
-      operationBody("hostRematch"),
+      hostProposal,
       dependencies,
     );
     if (!isDeepStrictEqual(replay, hostRematch))

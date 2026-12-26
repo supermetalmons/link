@@ -1,3 +1,4 @@
+import type { BoardRenderer } from "./board";
 import * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
@@ -19,7 +20,7 @@ export type RematchSeriesNavigatorItem = {
 
 interface BoardInputDependencies {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     | "hideItemSelectionOrConfirmationOverlay"
     | "removeHighlights"
     | "setBoardMetadataDisplaySwapped"
@@ -54,7 +55,7 @@ type BoardOrientationDependencies = Pick<
   "setUndoEnabled"
 > & {
   Board: Pick<
-    typeof import("./board"),
+    BoardRenderer,
     "isFlipped" | "setBoardFlipped" | "setBoardMetadataDisplaySwapped"
   >;
   connection: Pick<GameConnectionPort, "getRematchSeriesDescriptor">;
