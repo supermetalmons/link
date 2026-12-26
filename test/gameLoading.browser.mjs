@@ -2153,6 +2153,102 @@ test(
   },
 );
 
+test(
+  "Back restores one playable grid after repeated failed automatch handoffs",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 60_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page, requests, coreSocketsReady }) => {
+        const automatch = page.getByRole("button", {
+          name: "Automatch",
+          exact: true,
+        });
+        await automatch.waitFor();
+        const cells = page.locator("#itemsLayer .board-rect");
+        const cellCount = BOARD_GRID_SIZE ** 2;
+        assert.equal(await cells.count(), cellCount);
+        const readLayout = await page.evaluateHandle(
+          () => () =>
+            Array.from(
+              document.querySelectorAll("#board-grid > rect"),
+              (tile) => tile.getAttribute("fill"),
+            ),
+        );
+        const homeLayout = await readLayout.evaluate((read) => read());
+        assert.equal(homeLayout.length, cellCount);
+        const start = await holdAutomatchStart(page);
+        const failedHandoffs = 2;
+        for (let attempt = 0; attempt < failedHandoffs; attempt++) {
+          const failed = await page.evaluateHandle(async () => {
+            const { storage } = await import("/src/utils/storage.ts");
+            const { isTransitionInProgress } =
+              await import("/src/session/AppSessionManager.ts");
+            const original = storage.getBotAutomoveMode;
+            let failures = 0;
+            storage.getBotAutomoveMode = (fallback) => {
+              if (window.location.pathname !== "/auto_loading")
+                return original(fallback);
+              if (++failures === 2) storage.getBotAutomoveMode = original;
+              throw new Error("fixture-controller-construction-failed");
+            };
+            return () => failures === 2 && !isTransitionInProgress();
+          });
+          await automatch.click();
+          if (attempt === 0) {
+            try {
+              await withinDeadline(start.started);
+              await page.waitForFunction(
+                ({ read, initial }) =>
+                  read().some((fill, i) => fill !== initial[i]),
+                { read: readLayout, initial: homeLayout },
+              );
+            } finally {
+              start.release();
+            }
+          }
+          await page.waitForFunction((done) => done(), failed);
+          assert.equal(await cells.count(), 0);
+          assert.deepEqual(
+            await readLayout.evaluate((read) => read()),
+            homeLayout,
+          );
+          await page.goBack();
+          await page.getByRole("button", { name: "New Link Game" }).waitFor();
+          assert.equal(new URL(page.url()).pathname, "/");
+          assert.equal(
+            await page.getByRole("button", { name: "Automatching" }).count(),
+            0,
+          );
+          assert.equal(
+            await page.getByRole("button", { name: "Cancel" }).count(),
+            0,
+          );
+          assert.equal(await automatch.isEnabled(), true);
+          assert.equal(await cells.count(), cellCount);
+        }
+        await assertBoardAcceptsInput(page);
+        await automatch.click();
+        await withinDeadline(coreSocketsReady);
+        assert.equal(new URL(page.url()).pathname, "/auto_loading");
+        assert.equal(
+          requests.filter(({ path }) => path === "/automatch/start").length,
+          failedHandoffs + 1,
+        );
+        assert.equal(await cells.count(), cellCount);
+      },
+      {
+        inviteId: "auto_loading",
+        startFromHome: true,
+        paired: false,
+        healthyCoreSockets: true,
+      },
+    );
+  },
+);
+
 for (const status of [200, 503]) {
   test(
     `automatch failure (HTTP ${status}) restores a playable lobby and permits retry`,
@@ -3072,6 +3168,66 @@ async function openHistoryAt(page, index) {
     .waitFor();
   return popup;
 }
+
+test(
+  "Back closes the old move history while sign-in is loading and preserves the new one",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const identityRequested = deferred();
+    const releaseIdentity = deferred();
+    await fixture(
+      async ({ page }) => {
+        const home = page.getByRole("button", {
+          name: "Automatch",
+          exact: true,
+        });
+        const signIn = page.getByRole("button", {
+          name: "Sign In",
+          exact: true,
+        });
+        const selected = page.locator('[aria-current="step"]');
+        const playAndOpenHistory = async () => {
+          await assertBoardAcceptsInput(page);
+          await page.locator('.board-rect[x="500"][y="900"]').click();
+          await openHistoryAt(page, 0);
+        };
+        try {
+          await withinDeadline(identityRequested.promise);
+          await home.waitFor();
+          await navigateWithinApp(page, `/snapshot/${encodeURIComponent(fen)}`);
+          await playAndOpenHistory();
+          await page.goBack();
+          await home.waitFor();
+          assert.equal(await signIn.count(), 0);
+          assert.equal(await selected.count(), 0);
+          await playAndOpenHistory();
+        } finally {
+          releaseIdentity.resolve();
+        }
+        await signIn.waitFor();
+        await page.getByText("1.", { exact: true }).locator("../..").click();
+        await selected.getByText("1.", { exact: true }).waitFor();
+      },
+      {
+        startFromHome: true,
+        beforeNavigate: async (page) => {
+          await page.route("**/auth/identity", async (route) => {
+            if (route.request().method() !== "GET") return route.fallback();
+            identityRequested.resolve();
+            await releaseIdentity.promise;
+            await route.fulfill({
+              headers: { "Access-Control-Allow-Origin": "*" },
+              json: { ok: true, profile: null },
+            });
+          });
+        },
+      },
+    );
+  },
+);
 
 for (const { initial, replacement } of [
   { initial: ["l10,5;l9,5", "l9,5;l10,5"], replacement: ["z", "l9,5;l9,4"] },

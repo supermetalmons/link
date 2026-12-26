@@ -10,7 +10,7 @@ import test from "node:test";
 
 /**
  * @typedef {import("../src/navigation/routeState.ts").RouteState} Route
- * @typedef {{ bootstraps: Route[], teardowns: Route[], profileTeardowns: number, loaded: number, pushes: number, replaces: number, onBootstrap: ((target: Route, skipAutojoin: boolean) => void | Promise<void>) | undefined }} HarnessState
+ * @typedef {{ bootstraps: Route[], teardowns: (Route | undefined)[], profileTeardowns: number, loaded: number, pushes: number, replaces: number, onBootstrap: ((target: Route, skipAutojoin: boolean) => void | Promise<void>) | undefined, onTeardown?: () => void }} HarnessState
  * @typedef {Partial<Pick<Route, "mode" | "inviteId" | "eventId">>} ExpectedView
  */
 /** @type {Map<string, HarnessState>} */
@@ -45,7 +45,10 @@ registerTypeScriptTestHooks({
     let source;
     if (parsed.pathname.endsWith("/lifecycle/lifecycleManager.ts")) {
       source = `${harness}
-        export const teardownMatchScope = (target) => harness.teardowns.push(target);
+        export const teardownMatchScope = (target) => {
+          harness.teardowns.push(target);
+          harness.onTeardown?.();
+        };
         export const teardownProfileScope = () => { harness.profileTeardowns += 1; };`;
     } else if (parsed.pathname.endsWith("/game/gameController.ts")) {
       source = `${harness}
@@ -306,6 +309,202 @@ test("overlay navigation and browser history preserve the active game session", 
   assert.equal(h.replaces, 0);
 });
 
+test("failed startup and recovery release the match scope and allow an ordinary retry", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const h = await createHarness(t, "/ExactGameID", () => {
+    throw new Error("bootstrap failed");
+  });
+  await h.settled();
+  const route = h.routes.getCurrentRouteState();
+  assert.deepEqual(h.bootstraps, [route, route]);
+  assert.deepEqual(h.teardowns, [route, undefined, undefined]);
+  assert.equal(h.loaded, 0);
+  assert.equal(h.manager.getCurrentTarget(), null);
+  h.onBootstrap = undefined;
+  await h.manager.transition(route);
+  assert.equal(h.loaded, 1);
+  assert.equal(h.sessions.getCurrentSessionId(), 3);
+  await h.manager.transition(route);
+  assert.equal(h.bootstraps.length, 3);
+});
+
+test("home navigation rebuilds a lobby whose startup and recovery failed", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const h = await createHarness(t, "/", () => {
+    throw new Error("lobby unavailable");
+  });
+  await h.settled();
+  h.onBootstrap = undefined;
+  await h.manager.transitionToHome();
+  assert.equal(h.loaded, 1);
+  assert.equal(h.bootstraps.length, 3);
+});
+
+test("a profile reset queued during Home startup runs once without restarting the game", async (t) => {
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve(undefined));
+  const h = await createHarness(t, "/", () => gate.promise);
+  await until(() => h.bootstraps.length === 1, "Home did not start");
+  const reset = h.manager.transitionToHome({ resetProfileScope: true });
+  const sameRoute = h.manager.transitionToHome();
+  assert.equal(h.profileTeardowns, 0);
+  gate.resolve(undefined);
+  await Promise.all([reset, sameRoute]);
+  assert.equal(h.profileTeardowns, 1);
+  assert.equal(h.bootstraps.length, 1);
+  assert.equal(h.teardowns.length, 1);
+  assert.equal(h.loaded, 1);
+
+  await h.manager.transitionToHome({ resetProfileScope: true });
+  assert.equal(h.profileTeardowns, 2);
+  assert.equal(h.bootstraps.length, 1);
+});
+
+test("a queued profile reset follows the latest invite and rebuilds its match", async (t) => {
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve(undefined));
+  const h = await createHarness(t, "/ExactGameID", () => gate.promise);
+  await until(() => h.bootstraps.length === 1, "invite did not start");
+  const route = h.routes.getCurrentRouteState();
+  const reset = h.manager.transitionToHome({ resetProfileScope: true });
+  const reopen = h.manager.transition(route);
+  gate.resolve(undefined);
+  await Promise.all([reset, reopen]);
+  assert.equal(h.profileTeardowns, 1);
+  assert.deepEqual(h.teardowns, [route, undefined]);
+  assert.deepEqual(h.bootstraps, [route, route]);
+  assert.equal(h.loaded, 2);
+  assert.equal(h.pushes, 0);
+});
+
+test("opening an overlay rebuilds a missing game before resuming lightweight navigation", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const h = await createHarness(t, "/ExactGameID", () => {
+    throw new Error("game unavailable");
+  });
+  await h.settled();
+  h.onBootstrap = undefined;
+  h.modal.openEventModal("event-A");
+  await h.settled();
+  assert.equal(h.loaded, 1);
+  assert.deepEqual(h.bootstraps.at(-1), h.routes.getCurrentRouteState());
+  await h.modal.closeEventModal();
+  await h.settled();
+  assert.equal(h.bootstraps.length, 3);
+});
+
+test("a queued retry of the failed route gets a new controller", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const h = await createHarness(t, "/FirstGame");
+  await h.settled();
+  const target = inviteTarget("NextGame");
+  let failures = 0;
+  h.onBootstrap = () => {
+    if (failures++ < 2) throw new Error("temporarily unavailable");
+  };
+  const first = h.manager.transition(target);
+  const retry = h.manager.transition(target);
+  await Promise.all([first, retry]);
+  assert.equal(h.loaded, 2);
+  assert.deepEqual(h.bootstraps.slice(1), [target, target, target]);
+  assert.deepEqual(h.manager.getCurrentTarget(), target);
+});
+
+for (const nextInvite of ["auto_first", "auto_second"]) {
+  test(`a queued overlay after failed spectator recovery retries only the original invite as a spectator (${nextInvite})`, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const h = await createHarness(t, "/auto_first");
+    await h.settled();
+    /** @type {boolean[]} */
+    const admissions = [];
+    h.onBootstrap = (_, skipAutojoin) => {
+      admissions.push(skipAutojoin);
+      if (admissions.length <= 2) throw new Error("temporarily unavailable");
+    };
+    const refresh = h.manager.transition(h.routes.getCurrentRouteState(), {
+      force: true,
+      skipNavigation: true,
+      skipAutojoin: true,
+    });
+    h.navigation.pushRoutePath(`/${nextInvite}?event=event-A`);
+    await refresh;
+    assert.deepEqual(admissions, [
+      true,
+      nextInvite === "auto_first",
+      nextInvite === "auto_first",
+    ]);
+    assert.deepEqual(
+      h.manager.getCurrentTarget(),
+      h.routes.getCurrentRouteState(),
+    );
+  });
+}
+
+for (const overlay of ["before", "after", "both"]) {
+  test(`explicit autojoin survives an overlay queued ${overlay === "both" ? "before and after" : overlay} the request during failed spectator recovery`, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const h = await createHarness(t, "/auto_first");
+    await h.settled();
+    /** @type {boolean[]} */
+    const admissions = [];
+    h.onBootstrap = (_, skipAutojoin) => {
+      admissions.push(skipAutojoin);
+      if (admissions.length <= 2) throw new Error("temporarily unavailable");
+    };
+    const refresh = h.manager.transition(h.routes.getCurrentRouteState(), {
+      force: true,
+      skipNavigation: true,
+      skipAutojoin: true,
+    });
+    if (overlay !== "after") h.modal.openEventModal("event-A");
+    const join = h.manager.transition(h.routes.getCurrentRouteState(), {
+      skipAutojoin: false,
+    });
+    if (overlay !== "before") h.modal.openEventModal("event-B");
+    await Promise.all([refresh, join]);
+    assert.deepEqual(admissions, [true, true, false]);
+    assert.deepEqual(
+      h.manager.getCurrentTarget(),
+      h.routes.getCurrentRouteState(),
+    );
+  });
+}
+
+test("a cleanup error after failed recovery still runs the latest queued route and settles all callers", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const h = await createHarness(t, "/FirstGame");
+  await h.settled();
+  const failed = inviteTarget("FailedGame");
+  const latest = inviteTarget("LatestGame");
+  let attempts = 0;
+  h.onBootstrap = (route) => {
+    if (route.inviteId !== failed.inviteId) return;
+    if (++attempts === 2) {
+      h.onTeardown = () => {
+        delete h.onTeardown;
+        throw new Error("cleanup failed");
+      };
+    }
+    throw new Error("bootstrap failed");
+  };
+  const first = h.manager.transition(failed);
+  const intermediate = h.manager.transition(inviteTarget("IntermediateGame"));
+  const last = h.manager.transition(latest);
+  await Promise.all([first, intermediate, last]);
+  assert.deepEqual(h.bootstraps.slice(1), [failed, failed, latest]);
+  assert.deepEqual(h.manager.getCurrentTarget(), latest);
+  assert.equal(h.manager.isTransitionInProgress(), false);
+  assert.equal(h.loaded, 2);
+  assert.deepEqual(
+    errors.mock.calls.map(({ arguments: args }) => args[0]),
+    [
+      "session-transition-failed",
+      "session-transition-recovery-failed",
+      "session-transition-cleanup-failed",
+    ],
+  );
+});
+
 test("spectator sign-in keeps the shared automatch URL and the session behind the overlay", async (t) => {
   const h = await createHarness(
     t,
@@ -333,6 +532,7 @@ test("spectator sign-in keeps the shared automatch URL and the session behind th
   };
   await connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
   assert.equal(spectatorAdmissions, 1);
+  assert.deepEqual(h.teardowns, [route, undefined]);
   assert.equal(h.location.href, sharedUrl);
   assert.equal(h.pushes, 0);
   assert.deepEqual(h.manager.getCurrentTarget(), route);

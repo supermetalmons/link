@@ -16,13 +16,6 @@ type PendingRequestPromiseEntry = {
   promise: Promise<WorkerAutomoveResult>;
 };
 
-let automoveWorker: Worker | null = null;
-let nextAutomoveRequestId = 1;
-const pendingRequestsById = new Map<number, PendingAutomoveRequest>();
-const pendingRequestPromisesByFen = new Map<
-  string,
-  PendingRequestPromiseEntry
->();
 const isAutomoveWorkerClientDebugLoggingEnabled = import.meta.env?.DEV;
 const debugAutomoveWorkerClient = (
   message: string,
@@ -36,32 +29,6 @@ const debugAutomoveWorkerClient = (
     return;
   }
   console.debug(`[automove-worker-client] ${message}`);
-};
-
-const requestKeyFor = (fen: string): string => fen;
-
-const rejectAllPendingRequests = (error: Error): void => {
-  if (pendingRequestsById.size > 0) {
-    debugAutomoveWorkerClient("rejecting all pending requests", {
-      pendingRequests: pendingRequestsById.size,
-      errorMessage: error.message,
-    });
-  }
-  pendingRequestsById.forEach((pending) => pending.reject(error));
-  pendingRequestsById.clear();
-};
-
-const handleWorkerFailure = (worker: Worker, message: string): void => {
-  debugAutomoveWorkerClient("worker failure", {
-    message,
-    pendingRequests: pendingRequestsById.size,
-  });
-  worker.terminate();
-  if (automoveWorker !== worker) {
-    return;
-  }
-  automoveWorker = null;
-  rejectAllPendingRequests(new Error(message));
 };
 
 const isBoardIndex = (value: unknown): boolean =>
@@ -111,133 +78,179 @@ const isWorkerAutomoveResponse = (
   );
 };
 
-const handleWorkerMessage = (
-  worker: Worker,
-  event: MessageEvent<unknown>,
-): void => {
-  if (automoveWorker !== worker) {
-    return;
+export function createAutomoveWorkerClient() {
+  let automoveWorker: Worker | null = null;
+  let nextAutomoveRequestId = 1;
+  const pendingRequestsById = new Map<number, PendingAutomoveRequest>();
+  const pendingRequestPromisesByFen = new Map<
+    string,
+    PendingRequestPromiseEntry
+  >();
+
+  let cancellation: DOMException | null = null;
+
+  function stopWorker(error: Error) {
+    const worker = automoveWorker;
+    automoveWorker = null;
+    if (worker) {
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.onmessageerror = null;
+      worker.terminate();
+    }
+    pendingRequestsById.forEach((pending) => pending.reject(error));
+    pendingRequestsById.clear();
+    pendingRequestPromisesByFen.clear();
   }
-  if (!isWorkerAutomoveResponse(event.data)) {
-    handleWorkerFailure(
-      worker,
-      "received invalid response from automove worker",
+
+  function dispose() {
+    if (cancellation) return;
+    cancellation = new DOMException(
+      "Automove worker client disposed",
+      "AbortError",
     );
-    return;
+    stopWorker(cancellation);
   }
-  const response = event.data;
-  const pending = pendingRequestsById.get(response.id);
-  if (!pending) {
-    if (pendingRequestsById.size > 0) {
-      debugAutomoveWorkerClient("worker response had unknown id", {
-        id: response.id,
-        pendingRequests: pendingRequestsById.size,
-      });
+
+  function handleWorkerFailure(worker: Worker, message: string) {
+    if (automoveWorker !== worker) return;
+    debugAutomoveWorkerClient("worker failure", {
+      message,
+      pendingRequests: pendingRequestsById.size,
+    });
+    stopWorker(new Error(message));
+  }
+
+  const handleWorkerMessage = (
+    worker: Worker,
+    event: MessageEvent<unknown>,
+  ): void => {
+    if (automoveWorker !== worker) {
+      return;
+    }
+    if (!isWorkerAutomoveResponse(event.data)) {
       handleWorkerFailure(
         worker,
-        `received unknown automove worker response id: ${response.id}`,
+        "received invalid response from automove worker",
       );
+      return;
     }
-    return;
-  }
-  pendingRequestsById.delete(response.id);
-  if (response.type === "result") {
-    debugAutomoveWorkerClient("worker request resolved", {
-      id: response.id,
-      resultKind: response.result.kind,
-      pendingRequests: pendingRequestsById.size,
-    });
-    pending.resolve(response.result);
-    return;
-  }
-  debugAutomoveWorkerClient("worker request rejected", {
-    id: response.id,
-    errorMessage: response.message,
-    pendingRequests: pendingRequestsById.size,
-  });
-  pending.reject(new Error(response.message));
-};
-
-const ensureAutomoveWorker = (): Worker => {
-  if (automoveWorker) {
-    return automoveWorker;
-  }
-  debugAutomoveWorkerClient("creating worker instance");
-  const worker = new Worker(new URL("./automoveWorker.ts", import.meta.url), {
-    type: "module",
-  });
-  worker.onmessage = (event: MessageEvent<unknown>) => {
-    handleWorkerMessage(worker, event);
-  };
-  worker.onerror = (event: ErrorEvent) => {
-    const message = event.message || "automove worker crashed";
-    handleWorkerFailure(worker, message);
-  };
-  worker.onmessageerror = () => {
-    handleWorkerFailure(
-      worker,
-      "received malformed message from automove worker",
-    );
-  };
-  automoveWorker = worker;
-  return worker;
-};
-
-export const requestSmartAutomoveFromWorker = (
-  fen: string,
-  preference: WorkerAutomovePreference,
-): Promise<WorkerAutomoveResult> => {
-  const key = requestKeyFor(fen);
-  const pendingEntry = pendingRequestPromisesByFen.get(key);
-  if (pendingEntry) {
-    debugAutomoveWorkerClient("reusing pending worker request", {
-      preference,
-      pendingPreference: pendingEntry.preference,
-      didPreferenceChange: pendingEntry.preference !== preference,
-      fenLength: fen.length,
-    });
-    return pendingEntry.promise;
-  }
-  const worker = ensureAutomoveWorker();
-  const id = nextAutomoveRequestId;
-  nextAutomoveRequestId += 1;
-  const request: WorkerAutomoveRequest = {
-    id,
-    fen,
-    preference,
-  };
-
-  const promise = new Promise<WorkerAutomoveResult>((resolve, reject) => {
-    pendingRequestsById.set(id, {
-      resolve,
-      reject: (error: Error) => reject(error),
-    });
-    debugAutomoveWorkerClient("posting worker request", {
-      id,
-      preference,
-      fenLength: fen.length,
-      pendingRequests: pendingRequestsById.size,
-    });
-    try {
-      worker.postMessage(request);
-    } catch (error) {
-      pendingRequestsById.delete(id);
-      debugAutomoveWorkerClient("failed to post worker request", {
-        id,
-        errorMessage: error instanceof Error ? error.message : String(error),
+    const response = event.data;
+    const pending = pendingRequestsById.get(response.id);
+    if (!pending) {
+      if (pendingRequestsById.size > 0) {
+        debugAutomoveWorkerClient("worker response had unknown id", {
+          id: response.id,
+          pendingRequests: pendingRequestsById.size,
+        });
+        handleWorkerFailure(
+          worker,
+          `received unknown automove worker response id: ${response.id}`,
+        );
+      }
+      return;
+    }
+    pendingRequestsById.delete(response.id);
+    if (response.type === "result") {
+      debugAutomoveWorkerClient("worker request resolved", {
+        id: response.id,
+        resultKind: response.result.kind,
+        pendingRequests: pendingRequestsById.size,
       });
-      reject(error instanceof Error ? error : new Error(String(error)));
+      pending.resolve(response.result);
+      return;
     }
-  });
-  pendingRequestPromisesByFen.set(key, {
-    preference,
-    promise,
-  });
-  const removePendingPromise = () => {
-    if (pendingRequestPromisesByFen.get(key)?.promise === promise) {
-      pendingRequestPromisesByFen.delete(key);
-    }
+    debugAutomoveWorkerClient("worker request rejected", {
+      id: response.id,
+      errorMessage: response.message,
+      pendingRequests: pendingRequestsById.size,
+    });
+    pending.reject(new Error(response.message));
   };
-  void promise.then(removePendingPromise, removePendingPromise);
-  return promise;
-};
+
+  const ensureAutomoveWorker = (): Worker => {
+    if (automoveWorker) {
+      return automoveWorker;
+    }
+    debugAutomoveWorkerClient("creating worker instance");
+    const worker = new Worker(new URL("./automoveWorker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.onmessage = (event: MessageEvent<unknown>) => {
+      handleWorkerMessage(worker, event);
+    };
+    worker.onerror = (event: ErrorEvent) => {
+      const message = event.message || "automove worker crashed";
+      handleWorkerFailure(worker, message);
+    };
+    worker.onmessageerror = () => {
+      handleWorkerFailure(
+        worker,
+        "received malformed message from automove worker",
+      );
+    };
+    automoveWorker = worker;
+    return worker;
+  };
+
+  const requestSmartAutomoveFromWorker = (
+    fen: string,
+    preference: WorkerAutomovePreference,
+  ): Promise<WorkerAutomoveResult> => {
+    if (cancellation) return Promise.reject(cancellation);
+    const pendingEntry = pendingRequestPromisesByFen.get(fen);
+    if (pendingEntry) {
+      debugAutomoveWorkerClient("reusing pending worker request", {
+        preference,
+        pendingPreference: pendingEntry.preference,
+        didPreferenceChange: pendingEntry.preference !== preference,
+        fenLength: fen.length,
+      });
+      return pendingEntry.promise;
+    }
+    const worker = ensureAutomoveWorker();
+    const id = nextAutomoveRequestId;
+    nextAutomoveRequestId += 1;
+    const request: WorkerAutomoveRequest = {
+      id,
+      fen,
+      preference,
+    };
+
+    const promise = new Promise<WorkerAutomoveResult>((resolve, reject) => {
+      pendingRequestsById.set(id, {
+        resolve,
+        reject,
+      });
+      debugAutomoveWorkerClient("posting worker request", {
+        id,
+        preference,
+        fenLength: fen.length,
+        pendingRequests: pendingRequestsById.size,
+      });
+      try {
+        worker.postMessage(request);
+      } catch (error) {
+        pendingRequestsById.delete(id);
+        debugAutomoveWorkerClient("failed to post worker request", {
+          id,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+    pendingRequestPromisesByFen.set(fen, {
+      preference,
+      promise,
+    });
+    const removePendingPromise = () => {
+      if (pendingRequestPromisesByFen.get(fen)?.promise === promise) {
+        pendingRequestPromisesByFen.delete(fen);
+      }
+    };
+    void promise.then(removePendingPromise, removePendingPromise);
+    return promise;
+  };
+
+  return { requestSmartAutomoveFromWorker, dispose };
+}

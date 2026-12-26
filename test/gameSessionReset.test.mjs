@@ -1,11 +1,7 @@
-import { Color, Game } from "mons-rules";
-import { GameSessionState } from "../src/game/gameSessionState.ts";
-import { canonicalMatch } from "./fixtures/canonicalData.mjs";
+import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
-import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 
 registerTypeScriptTestHooks();
 
@@ -13,10 +9,10 @@ const { createGameControlsStore } =
   await import("../src/game/gameControlsStore.ts");
 const { createSessionControlsPresenter } =
   await import("../src/game/sessionControls.ts");
-const { createRemoteMoveSyncController } =
-  await import("../src/game/remoteMoveSyncController.ts");
-
-const { createGameSessionLifecycle } =
+const { createGameControlsContext } =
+  await import("../src/game/gameControlsModel.ts");
+const { GameSessionState } = await import("../src/game/gameSessionState.ts");
+const { createGameSessionHost, createGameSessionLifecycle } =
   await import("../src/game/gameSessionLifecycle.ts");
 
 const oldProblem = {
@@ -48,68 +44,23 @@ const invite = (inviteId = "next", autojoin = false) => ({
 });
 
 const automatchTarget = invite("auto_next", true);
-const resolvedAutomatch = { inviteId: automatchTarget.inviteId };
+const resolvedAutomatch = { inviteId: required(automatchTarget.inviteId) };
 
-/** @param {{pendingAutomatch?: GameSessionState["pendingAutomatch"]; route?: import("../src/navigation/routeState.ts").RouteState; waiting?: boolean; snapshotValid?: boolean}} [options] */
-function harness({
-  pendingAutomatch = null,
-  route = home,
-  waiting = false,
-  snapshotValid = true,
-} = {}) {
+function harness({ waiting = false, snapshotValid = true } = {}) {
   /** @type {Array<[string, ...unknown[]]>} */
   const events = [];
   /** @type {Record<string, unknown>} */
   const ui = {};
   /** @type {Set<(value: Wager | null) => void>} */
   const subscriptions = new Set();
-  const pendingTimeouts = new Set([1, 2]);
   /** @type {string | null} */
   let wagerMatch = "old";
   /** @type {Wager | null} */
   let wagerSnapshot = { state: "agreed" };
   /** @type {import("../src/game/gameControlsModel.ts").GameControlsContext[]} */
   const contexts = [];
-  const session = new GameSessionState(route);
-  const game = new Game();
-  session.transition({
-    mode: "spectator",
-    isWaitingForRematchResponse: true,
-    selectedProblem: oldProblem,
-    isGameOver: true,
-    boardViewMode: "historicalView",
-  });
-  Object.assign(
-    session,
-    /** @satisfies {Partial<GameSessionState>} */ ({
-      initialWagersMatchId: "old",
-      cancelRematchScoresPreload: () =>
-        events.push(["preload-cancel", session.initialWagersMatchId]),
-      didStartLocalGame: true,
-      isReconnect: true,
-      didConnect: true,
-      isWaitingForInviteToGetAccepted: true,
-      pendingAutomatch,
-      isInviteBotIntoLocalGameUnavailable: true,
-      didMakeFirstLocalPlayerMoveOnLocalBoard: true,
-      boardRenderSessionId: 4,
-      moveHistoryFlipOverrideEnabled: true,
-      moveHistoryFlipOverrideSessionId: 4,
-      moveHistoryFlipOverrideBaseBoardFlipped: true,
-      flashbackMode: true,
-      resignedColor: Color.White,
-      winnerByTimerColor: Color.Black,
-      currentInputs: [oldSelection],
-      wagerOutcomeAnimationAllowed: true,
-      wagerMatchId: "old",
-      lastReactionTime: 123,
-      lastBotMoveTimestamp: 123,
-      consecutiveWatchAutomoveWorkerFailures: 3,
-    }),
-  );
-  session.beginReconnect("old", 123);
-  session.botScoreReactionPlayedTurns.add(1);
-  session.processedVoiceReactions.add("old");
+  /** @type {InstanceType<typeof GameSessionState>[]} */
+  const sessions = [];
   const controlsStore = createGameControlsStore({
     duration: 60,
     progress: 15,
@@ -119,94 +70,6 @@ function harness({
    * @type {import("../src/game/gameControlsModel.ts").GameControlsSnapshot[]}
    */
   const observedSnapshots = [];
-  /** @type {Array<{ name: string; snapshot: import("../src/game/gameControlsModel.ts").GameControlsSnapshot; notifications: number; }>} */
-  const observerSnapshots = [];
-  const remoteMoveSync = createRemoteMoveSyncController({
-    getGame: () => game,
-    getActiveMatchId: () => "old",
-    createSessionGuard: () => () => true,
-    isGameOver: () => session.isGameOver,
-    onReplayOutput: () => assert.fail("unexpected replay during reset"),
-  });
-  remoteMoveSync.setProcessedCounts(5, 4);
-  remoteMoveSync.remember(
-    canonicalMatch({
-      color: "white",
-      flatMovesString: Array(6).fill("old").join("-"),
-    }),
-    "old",
-  );
-  remoteMoveSync.verifyHistory(
-    Object.defineProperty(new Game(), "historyVerified", { value: false }),
-    "old",
-    "old-white",
-    "white",
-  );
-  const rematchViewing = createRematchViewingHarness({
-    selection: {
-      matchId: "old",
-      pair: {
-        matchId: "old",
-        hostPlayerId: "host",
-        guestPlayerId: null,
-        hostMatch: canonicalMatch(),
-        guestMatch: null,
-      },
-      game: new Game(),
-    },
-  });
-  const timerHarness = createMatchTimerHarness({ activeMatchId: null }, () => ({
-    isOnlineGame: session.isOnlineGame,
-    isReconnect: session.isReconnect,
-    isWatchOnly: session.isWatchOnly,
-    boardViewMode: session.boardViewMode,
-    isGameOver: session.isGameOver,
-  }));
-  timerHarness.controller.setStash("old", "white", {
-    state: "running",
-    turnNumber: 4,
-    deadlineAtMs: 1000,
-  });
-  timerHarness.controller.setStash("old", "black", {
-    state: "running",
-    turnNumber: 4,
-    deadlineAtMs: 1000,
-  });
-  timerHarness.controller.startCooldown("old");
-  const capture = (/** @type {string} */ name) => {
-    observerSnapshots.push({
-      name,
-      snapshot: controlsStore.getSnapshot(),
-      notifications: observedSnapshots.length,
-    });
-    events.push([
-      name,
-      {
-        watchOnly: session.isWatchOnly,
-        flashback: session.flashbackMode,
-        inputs: [...session.currentInputs],
-        timer: timerHarness.controller.getMatchId(),
-        wager: wagerSnapshot,
-        selectedProblem: session.selectedProblem,
-        waiting: session.isWaitingForInviteToGetAccepted,
-      },
-    ]);
-  };
-  let watchOnly = session.isWatchOnly;
-  session.bindControls({
-    getCurrentSessionId: () => 1,
-    isSeriesEnded: () => false,
-    updateGameControlsContext(context) {
-      controlsStore.updateContext(context);
-      contexts.push(context);
-      events.push(["context", context]);
-      if (watchOnly !== context.isWatchOnly) {
-        watchOnly = context.isWatchOnly;
-        capture("watcher");
-      }
-    },
-  });
-  events.length = 0;
   controlsStore.subscribe(() =>
     observedSnapshots.push(controlsStore.getSnapshot()),
   );
@@ -317,125 +180,134 @@ function harness({
       ui[name] = args[0];
       events.push(["board", name, ...args]);
     };
-  const lifecycle = createGameSessionLifecycle(session, {
-    ...createSessionControlsPresenter(controls),
-    batch: controlsStore.batchUpdates,
-    currentRoute: () => route,
-    moves: remoteMoveSync,
-    timers: timerHarness.controller,
-    clearTimeouts() {
-      events.push(["timeouts-clear"]);
-      pendingTimeouts.clear();
-    },
-    resetRematchViewing: rematchViewing.reset,
-    setIslandButtonDimmed: controls.setIslandButtonDimmed,
-    setAutomatchWaitingState: controls.setAutomatchWaitingState,
-    reloadHistory: () => events.push(["reload-history"]),
-    setCurrentWagerMatch(matchId) {
-      events.push(["wager-match", matchId]);
-      if (wagerMatch === matchId) return;
-      wagerMatch = matchId;
-      wagerSnapshot = null;
-      subscriptions.forEach((listener) => listener(wagerSnapshot));
-    },
-    subscribeToWagerState(listener) {
-      events.push(["subscribe"]);
-      subscriptions.add(listener);
-      listener(wagerSnapshot);
-      return () => {
-        events.push(["unsubscribe"]);
-        subscriptions.delete(listener);
-      };
-    },
-    onWagerChange: () => capture("wager-notify"),
-    connection: {
-      setWagerViewMatchId(id) {
-        events.push(["wager-view", id]);
+  const host = createGameSessionHost((session) => {
+    const id = sessions.push(session);
+    let watchOnly = false;
+    const lifecycle = createGameSessionLifecycle(session, {
+      ...createSessionControlsPresenter(controls),
+      batch: controlsStore.batchUpdates,
+      controls: {
+        getCurrentSessionId: () => id,
+        isSeriesEnded: () => false,
+        updateGameControlsContext(context) {
+          controlsStore.updateContext(context);
+          contexts.push(context);
+          events.push(["context", context]);
+          if (watchOnly !== context.isWatchOnly) {
+            watchOnly = context.isWatchOnly;
+            events.push(["watcher", id, watchOnly]);
+          }
+        },
+      },
+      disposeResources: () => events.push(["dispose-resources", id]),
+      setIslandButtonDimmed: controls.setIslandButtonDimmed,
+      reloadHistory: () => events.push(["reload-history"]),
+      setCurrentWagerMatch(matchId) {
+        events.push(["wager-match", matchId]);
+        if (wagerMatch === matchId) return;
+        wagerMatch = matchId;
+        wagerSnapshot = null;
         subscriptions.forEach((listener) => listener(wagerSnapshot));
       },
-      setupConnection: (reconnect, target) =>
-        events.push(["setup-connection", reconnect, target]),
-      signInIfNeededAndConnectToGame: (id, autojoin) =>
-        events.push(["connect", id, autojoin]),
-      hasPendingInviteCreationFor: (id) => id === "next",
-    },
-    board: {
-      setBoardMetadataDisplaySwapped: recordBoard(
-        "setBoardMetadataDisplaySwapped",
-      ),
-      async setupGameInfoElements(online) {
-        recordBoard("setupGameInfoElements")(online);
+      subscribeToWagerState(listener) {
+        events.push(["subscribe", id]);
+        subscriptions.add(listener);
+        listener(wagerSnapshot);
+        return () => {
+          events.push(["unsubscribe", id]);
+          subscriptions.delete(listener);
+        };
       },
-      resetPlayersMetadataForSession: recordBoard(
-        "resetPlayersMetadataForSession",
-      ),
-      resetLocalHumanSeriesOpponentAvatar: recordBoard(
-        "resetLocalHumanSeriesOpponentAvatar",
-      ),
-      setBoardFlipped: recordBoard("setBoardFlipped"),
-      setBotStrengthControlVisible: recordBoard("setBotStrengthControlVisible"),
-      hideTimerCountdownDigits: recordBoard("hideTimerCountdownDigits"),
-      hideAllMoveStatuses: recordBoard("hideAllMoveStatuses"),
-      setInviteBotButtonVisible: recordBoard("setInviteBotButtonVisible"),
-      removeHighlights: recordBoard("removeHighlights"),
-      hideItemSelectionOrConfirmationOverlay: recordBoard(
-        "hideItemSelectionOrConfirmationOverlay",
-      ),
-      showRandomEmojisForLoopMode: recordBoard("showRandomEmojisForLoopMode"),
-      setupBoard: () => events.push(["setup-board", ui.preserveAnimation]),
-      hasMonsBoardDisplayAnimationRunning: () => waiting,
-      setPreserveDisplayAnimation(value) {
-        ui.preserveAnimation = value;
-        events.push(["preserve-animation", value]);
+      onWagerChange: () => events.push(["wager-notify", id, wagerSnapshot]),
+      connection: {
+        setWagerViewMatchId(id) {
+          events.push(["wager-view", id]);
+          subscriptions.forEach((listener) => listener(wagerSnapshot));
+        },
+        setupConnection: (reconnect, target) =>
+          events.push(["setup-connection", reconnect, target]),
+        signInIfNeededAndConnectToGame: (id, autojoin) =>
+          events.push(["connect", id, autojoin]),
+        hasPendingInviteCreationFor: (id) => id === "next",
       },
-      stopMonsBoardAsDisplayAnimations() {
-        events.push(["stop-animation"]);
-        if (!ui.preserveAnimation) waiting = false;
+      board: {
+        setBoardMetadataDisplaySwapped: recordBoard(
+          "setBoardMetadataDisplaySwapped",
+        ),
+        async setupGameInfoElements(online) {
+          recordBoard("setupGameInfoElements")(online);
+        },
+        resetPlayersMetadataForSession: recordBoard(
+          "resetPlayersMetadataForSession",
+        ),
+        resetLocalHumanSeriesOpponentAvatar: recordBoard(
+          "resetLocalHumanSeriesOpponentAvatar",
+        ),
+        setBoardFlipped: recordBoard("setBoardFlipped"),
+        setBotStrengthControlVisible: recordBoard(
+          "setBotStrengthControlVisible",
+        ),
+        hideTimerCountdownDigits: recordBoard("hideTimerCountdownDigits"),
+        hideAllMoveStatuses: recordBoard("hideAllMoveStatuses"),
+        setInviteBotButtonVisible: recordBoard("setInviteBotButtonVisible"),
+        removeHighlights: recordBoard("removeHighlights"),
+        hideItemSelectionOrConfirmationOverlay: recordBoard(
+          "hideItemSelectionOrConfirmationOverlay",
+        ),
+        showRandomEmojisForLoopMode: recordBoard("showRandomEmojisForLoopMode"),
+        setupBoard: () => events.push(["setup-board", ui.preserveAnimation]),
+        hasMonsBoardDisplayAnimationRunning: () => waiting,
+        setPreserveDisplayAnimation(value) {
+          ui.preserveAnimation = value;
+          events.push(["preserve-animation", value]);
+        },
+        stopMonsBoardAsDisplayAnimations() {
+          events.push(["stop-animation"]);
+          if (!ui.preserveAnimation) waiting = false;
+        },
+        runMonsBoardAsDisplayWaitingAnimation() {
+          waiting = true;
+          events.push(["waiting-animation"]);
+        },
       },
-      runMonsBoardAsDisplayWaitingAnimation() {
-        waiting = true;
-        events.push(["waiting-animation"]);
+      setupBotStrength: recordBoard("setBotStrengthControlMode"),
+      installSeed: (route) => events.push(["apply-seed", route]),
+      loadSnapshot(fen) {
+        events.push(["load-snapshot", fen]);
+        return snapshotValid;
       },
-    },
-    setupBotStrength: recordBoard("setBotStrengthControlMode"),
-    installSeed() {
-      remoteMoveSync.clearHistories();
-      events.push(["apply-seed"]);
-    },
-    loadSnapshot(fen) {
-      events.push(["load-snapshot", fen]);
-      return snapshotValid;
-    },
-    initializeLocalSeries: () => events.push(["local-history"]),
-    dismissNotificationBanner: () => events.push(["dismiss-banner"]),
-    renderPieces: noop,
-    updateSquareTypes: () => events.push(["display-square-types"]),
-    scheduleWatchAutomove: () => events.push(["schedule-watch"]),
-    updateScoreAndMoves: () => events.push(["update-move-statuses"]),
-    syncBotControls: noop,
-    markContentReady: (watch) => events.push(["content-ready", !watch]),
-    resetBoardVariant(preserve, wasWaiting) {
-      if (!preserve)
-        recordControl(
-          "setDisplayedBoardSquareTypes",
-          wasWaiting ? "legacy-grid" : null,
-        );
-    },
+      initializeLocalSeries: () => events.push(["local-history"]),
+      dismissNotificationBanner: () => events.push(["dismiss-banner"]),
+      renderPieces: noop,
+      updateSquareTypes: () => events.push(["display-square-types"]),
+      scheduleWatchAutomove: () => events.push(["schedule-watch"]),
+      updateScoreAndMoves: () => events.push(["update-move-statuses"]),
+      syncBotControls: noop,
+      markContentReady: (watch) => events.push(["content-ready", !watch]),
+      resetBoardVariant(preserve, wasWaiting) {
+        if (!preserve)
+          recordControl(
+            "setDisplayedBoardSquareTypes",
+            wasWaiting ? "legacy-grid" : null,
+          );
+      },
+    });
+    return { session, ...lifecycle };
   });
   return {
-    ...lifecycle,
-    session,
-    rematchViewing,
-    remoteMoveSync,
+    host,
+    go: host.go,
+    disposeGameSession: host.disposeGameSession,
+    get session() {
+      return required(host.current).session;
+    },
+    sessions,
     controlsStore,
     observedSnapshots,
-    observerSnapshots,
     contexts,
     events,
     ui,
     subscriptions,
-    pendingTimeouts,
-    timerHarness,
     publishWager: (/** @type {Wager} */ state) => {
       wagerMatch = "old";
       wagerSnapshot = state;
@@ -466,63 +338,57 @@ for (const action of /** @type {const} */ (["go", "disposeGameSession"])) {
       assert.equal(after.selectedPuzzleId, null);
     }
   });
-
-  test(`${action} clears the dirty session baseline and cancels old work`, async () => {
-    const h = harness();
-    assert.equal(h.remoteMoveSync.hasPendingMoves(), true);
-    await h[action](home);
-    assert.equal(h.remoteMoveSync.hasPendingMoves(), false);
-    const state = h.session;
-    assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-    assert.deepEqual(h.contexts.at(-1), {
-      sessionId: 1,
-      isOnlineGame: false,
-      isWatchOnly: false,
-      isGameWithBot: false,
-      isWaitingForRematchResponse: false,
-      puzzleMode: false,
-      isGameOver: false,
-      boardViewMode: "activeLive",
-      isSeriesEnded: false,
-      selectedPuzzleId: null,
-    });
-    assert.deepEqual(h.events.slice(0, 2), [
-      ["preload-cancel", null],
-      ["timeouts-clear"],
-    ]);
-    assert.equal(h.pendingTimeouts.size, 0);
-    for (const flag of /** @type {const} */ ([
-      "isOnlineGame",
-      "isGameWithBot",
-      "isWaitingForRematchResponse",
-      "puzzleMode",
-      "didStartLocalGame",
-      "isGameOver",
-      "isReconnect",
-      "didConnect",
-      "isWatchOnly",
-      "flashbackMode",
-    ])) {
-      assert.equal(state[flag], false, flag);
-    }
-    assert.equal(state.boardViewMode, "activeLive");
-    assert.equal(state.boardRenderSessionId, 5);
-    assert.equal(state.wagerMatchId, null);
-    assert.equal(state.wagerOutcomeAnimationAllowed, false);
-    assert.equal(h.rematchViewing.getSelection(), null);
-    assert.equal(state.moveHistoryFlipOverrideEnabled, false);
-    assert.equal(state.botScoreReactionPlayedTurns.size, 0);
-    assert.equal(h.session.beginReconnect("old", 124), true);
-    assert.deepEqual(state.currentInputs, []);
-    assert.equal(state.resignedColor, undefined);
-    assert.equal(state.winnerByTimerColor, undefined);
-    assert.equal(h.timerHarness.controller.getMatchId(), null);
-    assert.equal(h.timerHarness.controller.restore(), false);
-    assert.equal(state.cancelRematchScoresPreload, null);
-    assert.equal(h.ui.setBoardFlipped, false);
-    assert.equal(state.selectedProblem, action === "go" ? oldProblem : null);
-  });
 }
+
+test("restarting the same route replaces the controller and its session state", async () => {
+  const h = harness();
+  const initial = h.host.current;
+  assert.equal(initial, null);
+  await h.go(home);
+  const first = required(h.host.current);
+  const old = first.session;
+  old.transition({
+    mode: "spectator",
+    isWaitingForRematchResponse: true,
+    selectedProblem: oldProblem,
+    isGameOver: true,
+    boardViewMode: "historicalView",
+  });
+  old.beginReconnect("old", 123);
+  old.currentInputs.push(oldSelection);
+  old.botScoreReactionPlayedTurns.add(1);
+  old.processedVoiceReactions.add("old");
+  old.wagerMatchId = "old";
+  old.flashbackMode = true;
+  old.cancelRematchScoresPreload = () => h.events.push(["cancel-preload"]);
+  h.events.length = 0;
+
+  await h.go(home);
+  const current = required(h.host.current);
+  assert.notEqual(current, first);
+  assert.notEqual(current.session, old);
+  assert.equal(old.disposed, true);
+  assert.equal(current.session.disposed, false);
+  assert.equal(current.session.activeRouteState, home);
+  assert.equal(current.session.beginReconnect("old", 124), true);
+  assert.deepEqual(current.session.currentInputs, []);
+  assert.equal(current.session.processedVoiceReactions.size, 0);
+  assert.equal(current.session.botScoreReactionPlayedTurns.size, 0);
+  assert.equal(current.session.wagerMatchId, null);
+  assert.equal(current.session.flashbackMode, false);
+  assert.equal(current.session.selectedProblem, null);
+  assert.deepEqual(h.controlsStore.getSnapshot().context, {
+    ...createGameControlsContext(),
+    sessionId: 2,
+  });
+  assert.equal(h.ui.setBoardFlipped, false);
+  assert.deepEqual(
+    h.events.filter(([name]) =>
+      ["dispose-resources", "subscribe", "cancel-preload"].includes(name),
+    ),
+    [["cancel-preload"], ["dispose-resources", 1], ["subscribe", 2]],
+  );
+});
 
 test("reconnect attempts share a cooldown only within the same invite and session", () => {
   const session = new GameSessionState(home);
@@ -535,177 +401,104 @@ test("reconnect attempts share a cooldown only within the same invite and sessio
   assert.equal(session.beginReconnect("other", 3_002), true);
 });
 
-test("wager subscriptions survive repeated startup and are replaced once after disposal", async () => {
+test("disposal releases subscriptions and resets controls once with the outgoing session ID", async () => {
   const h = harness();
-  await h.go(home);
-  await h.go(home);
-  assert.equal(h.subscriptions.size, 1);
-  assert.equal(h.events.filter(([name]) => name === "subscribe").length, 1);
+  await h.go(invite("old"));
+  h.session.transition({ mode: "spectator", isGameOver: true });
+  h.publishWager({ state: "agreed" });
+  const old = h.session;
+  h.events.length = 0;
+  h.observedSnapshots.length = 0;
   h.disposeGameSession(home);
-  h.disposeGameSession(home);
+  assert.equal(old.disposed, true);
+  assert.equal(h.host.current, null);
   assert.equal(h.subscriptions.size, 0);
-  assert.equal(h.events.filter(([name]) => name === "unsubscribe").length, 1);
-  assert.equal(
-    h.events.filter(([name]) => name === "preload-cancel").length,
-    1,
-  );
-  assert.equal(h.pendingTimeouts.size, 0);
-  assert.equal(h.remoteMoveSync.hasPendingMoves(), false);
-  assert.equal(h.remoteMoveSync.getProcessedCount("white"), 0);
-  assert.equal(h.remoteMoveSync.getProcessedCount("black"), 0);
-  assert.equal(h.remoteMoveSync.hasInitializedBothSides(), false);
-  assert.equal(h.session.processedVoiceReactions.size, 0);
-  h.remoteMoveSync.verifyHistory(
-    Object.defineProperties(new Game(), {
-      historyVerified: { value: false },
-      verifyHistory: {
-        value: () => assert.fail("disposed history was retained"),
-      },
-    }),
-    "old",
-    "new-black",
-    "black",
-  );
-  await h.go(home);
-  assert.equal(h.subscriptions.size, 1);
-  assert.equal(h.events.filter(([name]) => name === "subscribe").length, 2);
-});
-
-test("startup retains move progress until the disposal lifecycle resets it", async () => {
-  const h = harness();
-  await h.go(home);
-  assert.equal(h.remoteMoveSync.getProcessedCount("white"), 5);
-  assert.equal(h.remoteMoveSync.getProcessedCount("black"), 4);
-  assert.equal(h.remoteMoveSync.hasInitializedBothSides(), true);
-  /** @type {Array<Parameters<Game["verifyHistory"]>[0]>} */
-  const histories = [];
-  h.remoteMoveSync.verifyHistory(
-    Object.defineProperties(new Game(), {
-      historyVerified: { value: false },
-      verifyHistory: {
-        value: (/** @type {Parameters<Game["verifyHistory"]>[0]} */ value) => {
-          histories.push(value);
-          return false;
-        },
-      },
-    }),
-    "old",
-    "new-black",
-    "black",
-  );
-  assert.deepEqual(histories, [
-    { white: ["old", "white"], black: ["new", "black"] },
-  ]);
-  h.disposeGameSession(home);
-  await h.go(home);
-  assert.equal(h.remoteMoveSync.getProcessedCount("white"), 0);
-  assert.equal(h.remoteMoveSync.getProcessedCount("black"), 0);
-  assert.equal(h.remoteMoveSync.hasInitializedBothSides(), false);
-});
-
-for (const [action, pendingAutomatch] of /** @type {const} */ ([
-  ["go", false],
-  ["go", true],
-  ["disposeGameSession", false],
-  ["disposeGameSession", true],
-])) {
-  test(`${action} preserves synchronous wager and watch-only notification ordering with pending automatch ${pendingAutomatch}`, async () => {
-    const h = harness();
-    await h.go(home);
-    const wager = /** @type {const} */ ({ state: "agreed" });
-    h.publishWager(wager);
-    h.timerHarness.controller.setStash("old", "white", {
-      state: "running",
-      turnNumber: 4,
-      deadlineAtMs: 1000,
-    });
-    h.session.transition({ mode: "watch", selectedProblem: oldProblem });
-    Object.assign(h.session, {
-      pendingAutomatch: pendingAutomatch ? resolvedAutomatch : null,
-      isWaitingForInviteToGetAccepted: pendingAutomatch,
-      flashbackMode: true,
-      currentInputs: [oldSelection],
-    });
-    h.observedSnapshots.length = 0;
-    h.observerSnapshots.length = 0;
-    h.events.length = 0;
-    await h[action](pendingAutomatch ? automatchTarget : home);
-    assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-    assert.ok(
-      h.observerSnapshots.every(({ notifications }) => notifications === 0),
-    );
-    assert.deepEqual(
-      h.observerSnapshots.map(({ name, snapshot }) => [
-        name,
-        snapshot.context.isWatchOnly,
-      ]),
-      action === "go"
-        ? [
-            ["wager-notify", true],
-            ["wager-notify", true],
-            ["watcher", false],
-          ]
-        : [["watcher", false]],
-    );
-    const meaningful = h.events.filter(([name]) =>
-      [
-        "unsubscribe",
-        "wager-match",
-        "wager-view",
-        "wager-notify",
-        "watcher",
-      ].includes(name),
-    );
-    if (action === "go") {
-      const cleared = {
-        watchOnly: true,
-        flashback: false,
-        inputs: [],
-        timer: "old",
-        wager: null,
-        selectedProblem: oldProblem,
-        waiting: false,
-      };
-      assert.deepEqual(meaningful, [
-        ["wager-match", null],
-        ["wager-notify", cleared],
-        ["wager-view", null],
-        ["wager-notify", cleared],
-        ["watcher", { ...cleared, watchOnly: false }],
-      ]);
-    } else {
-      assert.deepEqual(meaningful, [
-        ["unsubscribe"],
-        [
-          "watcher",
-          {
-            watchOnly: false,
-            flashback: true,
-            inputs: [oldSelection],
-            timer: "old",
-            wager,
-            selectedProblem: null,
-            waiting: pendingAutomatch,
-          },
-        ],
-        ["wager-match", null],
-        ["wager-view", null],
-      ]);
-    }
+  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
+  assert.deepEqual(h.controlsStore.getSnapshot().context, {
+    ...createGameControlsContext(),
+    sessionId: 1,
   });
-}
+  assert.deepEqual(
+    h.events.filter(([name]) =>
+      ["unsubscribe", "wager-match", "wager-view", "wager-notify"].includes(
+        name,
+      ),
+    ),
+    [
+      ["unsubscribe", 1],
+      ["wager-match", null],
+      ["wager-view", null],
+    ],
+  );
+  assert.deepEqual(
+    h.events.filter(([name]) => name === "dispose-resources"),
+    [["dispose-resources", 1]],
+  );
+  h.events.length = 0;
+  h.disposeGameSession(home);
+  assert.deepEqual(h.events, []);
+  assert.equal(h.observedSnapshots.length, 1);
+});
 
-test("automatch waiting survives disposal and is consumed by startup once", async () => {
-  const h = harness({ pendingAutomatch: resolvedAutomatch });
-  h.disposeGameSession(automatchTarget);
-  assert.equal(h.session.pendingAutomatch, resolvedAutomatch);
-  assert.equal(h.session.isWaitingForInviteToGetAccepted, true);
+test("late wager and control notifications cannot affect the next route", async () => {
+  const h = harness();
+  await h.go(invite("old"));
+  const old = h.session;
+  const stale = required(h.subscriptions.values().next().value);
+  h.publishWager({ state: "agreed" });
+  h.events.length = 0;
+  await h.go(invite("new"));
+  assert.equal(h.subscriptions.size, 1);
+  assert.equal(h.subscriptions.has(stale), false);
+  assert.deepEqual(
+    h.events.filter(([name]) =>
+      ["subscribe", "unsubscribe", "wager-notify"].includes(name),
+    ),
+    [
+      ["unsubscribe", 1],
+      ["subscribe", 2],
+      ["wager-notify", 2, null],
+    ],
+  );
+  const current = h.controlsStore.getSnapshot();
+  h.events.length = 0;
+  h.observedSnapshots.length = 0;
+  old.transition({ mode: "watch", isGameOver: true });
+  old.refreshControls();
+  stale({ state: "settled" });
+  assert.deepEqual(h.events, []);
+  assert.deepEqual(h.observedSnapshots, []);
+  assert.equal(h.controlsStore.getSnapshot(), current);
+  h.publishWager({ state: "proposed" });
+  assert.deepEqual(h.events, [["wager-notify", 2, { state: "proposed" }]]);
+});
+
+test("automatch handoff transfers only the waiting invite ID to one new session", async () => {
+  const h = harness({ waiting: true });
+  await h.go(home);
+  const old = h.session;
+  old.pendingAutomatch = {
+    ...resolvedAutomatch,
+    cancellation: Promise.resolve(),
+  };
+  old.isWaitingForInviteToGetAccepted = true;
+  h.events.length = 0;
+  const waitingInviteId = h.disposeGameSession(automatchTarget);
+  assert.equal(waitingInviteId, resolvedAutomatch.inviteId);
+  assert.equal(h.host.current, null);
   assert.equal(h.ui.preserveAnimation, true);
   assert.equal(h.ui.setHomeVisible, true);
   assert.equal(h.ui.setIslandButtonDimmed, true);
-  assert.equal(Object.hasOwn(h.ui, "setAutomatchWaitingState"), false);
-  assert.equal(Object.hasOwn(h.ui, "setAutomatchVisible"), false);
-  await h.go(automatchTarget);
+  assert.ok(
+    !h.events.some(
+      ([, method]) =>
+        method === "setAutomatchWaitingState" ||
+        method === "setAutomatchVisible",
+    ),
+  );
+  h.events.length = 0;
+  await h.go(automatchTarget, false, waitingInviteId);
+  assert.notEqual(h.session, old);
   assert.deepEqual(
     h.events.find(([name]) => name === "setup-board"),
     ["setup-board", true],
@@ -714,29 +507,61 @@ test("automatch waiting survives disposal and is consumed by startup once", asyn
   assert.equal(h.session.pendingAutomatch, null);
   assert.equal(h.session.isWaitingForInviteToGetAccepted, true);
   assert.equal(h.ui.setAutomatchWaitingState, true);
-  const animationStarts = h.events.filter(
-    ([name]) => name === "waiting-animation",
-  ).length;
-  assert.ok(animationStarts > 0);
-  h.disposeGameSession(home);
-  assert.equal(h.ui.setAutomatchWaitingState, false);
-  await h.go(home);
-  assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
-  assert.equal(
-    h.events.filter(([name]) => name === "waiting-animation").length,
-    animationStarts,
+  assert.deepEqual(controlCalls(h.events), [
+    ["setIslandButtonDimmed", false],
+    ...automatchControls,
+  ]);
+  const setup = h.events.findIndex(([name]) => name === "setup-connection");
+  assert.ok(setup >= 0);
+  assert.deepEqual(
+    h.events
+      .slice(setup + 1)
+      .filter(([name]) => name === "control" || name === "waiting-animation"),
+    [
+      ...automatchControls.map((call) => ["control", ...call]),
+      ["waiting-animation"],
+    ],
   );
+  assert.equal(h.controlsStore.getSnapshot().context.isOnlineGame, true);
+  assert.equal(h.disposeGameSession(automatchTarget), undefined);
+  assert.equal(h.ui.setAutomatchWaitingState, false);
+  h.events.length = 0;
+  await h.go(automatchTarget);
+  assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
+  assert.deepEqual(controlCalls(h.events), [
+    ["setIslandButtonDimmed", false],
+    ...inviteControls,
+  ]);
+  assert.ok(!h.events.some(([name]) => name === "waiting-animation"));
 });
 
 test("an immediate match keeps the loading animation and clears queue controls", async () => {
-  const h = harness({ pendingAutomatch: resolvedAutomatch, waiting: true });
-  h.session.isWaitingForInviteToGetAccepted = false;
-  h.disposeGameSession(automatchTarget);
+  const h = harness({ waiting: true });
+  await h.go(home);
+  h.session.pendingAutomatch = resolvedAutomatch;
+  const waitingInviteId = h.disposeGameSession(automatchTarget);
+  assert.equal(waitingInviteId, undefined);
   assert.equal(h.ui.preserveAnimation, true);
-  assert.equal(h.session.pendingAutomatch, null);
-  await h.go(automatchTarget);
+  await h.go(automatchTarget, false, waitingInviteId);
   assert.equal(h.ui.setAutomatchWaitingState, false);
   assert.equal(h.ui.setAutomatchVisible, false);
+  assert.ok(!h.events.some(([name]) => name === "waiting-animation"));
+});
+
+test("direct route replacement carries waiting only when joining the queued invite", async () => {
+  for (const skipAutojoin of [false, true]) {
+    const h = harness({ waiting: true });
+    await h.go(home);
+    h.session.pendingAutomatch = resolvedAutomatch;
+    h.session.isWaitingForInviteToGetAccepted = true;
+    await h.go(automatchTarget, skipAutojoin);
+    assert.equal(h.session.isWaitingForInviteToGetAccepted, !skipAutojoin);
+    assert.equal(h.ui.setAutomatchWaitingState, !skipAutojoin);
+    assert.equal(
+      h.events.filter(([name]) => name === "waiting-animation").length,
+      skipAutojoin ? 0 : 1,
+    );
+  }
 });
 
 test("unrelated routes drop automatch waiting even when the request has resolved", async () => {
@@ -745,9 +570,11 @@ test("unrelated routes drop automatch waiting even when the request has resolved
     invite("auto_other", true),
     invite("auto_next", false),
   ]) {
-    const h = harness({ pendingAutomatch: resolvedAutomatch, waiting: true });
-    h.disposeGameSession(target);
-    assert.equal(h.session.pendingAutomatch, null);
+    const h = harness({ waiting: true });
+    await h.go(home);
+    h.session.pendingAutomatch = resolvedAutomatch;
+    h.session.isWaitingForInviteToGetAccepted = true;
+    assert.equal(h.disposeGameSession(target), undefined);
     assert.equal(h.ui.preserveAnimation, false);
     assert.equal(h.ui.setAutomatchWaitingState, false);
     await h.go(target);
@@ -757,8 +584,8 @@ test("unrelated routes drop automatch waiting even when the request has resolved
 });
 
 test("spectator admission suppresses autojoin once without changing the invite route", async () => {
-  const h = harness({ pendingAutomatch: resolvedAutomatch });
-  await h.go(automatchTarget, true);
+  const h = harness();
+  await h.go(automatchTarget, true, resolvedAutomatch.inviteId);
   assert.equal(h.session.activeRouteState, automatchTarget);
   assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
   await h.go(automatchTarget);
@@ -773,13 +600,10 @@ test("spectator admission suppresses autojoin once without changing the invite r
   );
 });
 
-test("startup consumes only the exact resolved automatch invite", async () => {
-  for (const pendingAutomatch of [
-    { inviteId: null },
-    { inviteId: "auto_other" },
-  ]) {
-    const h = harness({ pendingAutomatch });
-    await h.go(automatchTarget);
+test("startup consumes only the exact resolved autojoin invite", async () => {
+  for (const target of [automatchTarget, invite("auto_other"), home]) {
+    const h = harness();
+    await h.go(target, false, "auto_other");
     assert.equal(h.session.pendingAutomatch, null);
     assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
     assert.ok(!h.events.some(([name]) => name === "waiting-animation"));
@@ -797,21 +621,22 @@ test("manual invite animation is preserved only for a matching pending creation 
     { route: home, waiting: true, next: undefined, preserve: false },
   ];
   for (const scenario of cases) {
-    const h = harness(scenario);
-    h.disposeGameSession(scenario.next);
+    const h = harness({ waiting: scenario.waiting });
+    await h.go(scenario.route);
+    h.events.length = 0;
+    assert.equal(h.disposeGameSession(scenario.next), undefined);
     assert.equal(
       h.ui.preserveAnimation,
       scenario.preserve,
       JSON.stringify(scenario),
     );
-    assert.equal(h.session.isWaitingForInviteToGetAccepted, false);
     assert.equal(h.ui.setAutomatchWaitingState, false);
     assert.equal(
       Object.hasOwn(h.ui, "setDisplayedBoardSquareTypes"),
       !scenario.preserve,
     );
     if (scenario.preserve) {
-      await h.go(scenario.next);
+      await h.go(required(scenario.next));
       assert.deepEqual(
         h.events.find(([name]) => name === "setup-board"),
         ["setup-board", true],
@@ -835,7 +660,7 @@ test("first local move publishes controls once before clearing inputs", async ()
     assert.equal(h.session.didStartLocalGame, true);
     assert.deepEqual(h.session.currentInputs, [oldSelection]);
   });
-  h.prepareCompletedMove();
+  required(h.host.current).prepareCompletedMove();
   const snapshot = h.controlsStore.getSnapshot();
   assert.deepEqual(h.observedSnapshots, [snapshot]);
   assert.deepEqual(h.events.slice(0, 2), [
@@ -854,7 +679,7 @@ test("first local move publishes controls once before clearing inputs", async ()
   assert.equal(presentation.gameControls.resignVisible, true);
   h.events.length = 0;
   h.session.currentInputs.push(oldSelection);
-  h.prepareCompletedMove();
+  required(h.host.current).prepareCompletedMove();
   assert.strictEqual(h.controlsStore.getSnapshot(), snapshot);
   assert.equal(h.observedSnapshots.length, 1);
   assert.deepEqual(h.events, []);
@@ -867,7 +692,7 @@ test("online moves clear inputs without starting a local game", async () => {
   h.events.length = 0;
   const snapshot = h.controlsStore.getSnapshot();
   h.session.currentInputs.push(oldSelection);
-  h.prepareCompletedMove();
+  required(h.host.current).prepareCompletedMove();
   assert.equal(h.session.didStartLocalGame, false);
   assert.deepEqual(h.session.currentInputs, []);
   assert.strictEqual(h.controlsStore.getSnapshot(), snapshot);
@@ -939,109 +764,94 @@ const routeCases = [
 ];
 
 for (const scenario of routeCases) {
-  test(`${scenario.name} startup preserves ordered controls and unrelated dirty presentation on repeated calls`, async () => {
-    const h = harness({ route: scenario.route });
-    for (let iteration = 0; iteration < 2; iteration += 1) {
-      h.events.length = 0;
-      Object.assign(h.ui, {
-        setEndMatchVisible: true,
-        setEndMatchConfirmed: true,
-        setAutomoveActionEnabled: false,
-        setUndoEnabled: true,
-        setAutomatchEnabled: false,
-        showWaitingStateText: "retained",
-        showPrimaryAction: "rematch",
-      });
-      h.controlsStore.updatePresentation({
-        endMatchVisible: true,
-        endMatchConfirmed: true,
-        waitingText: "retained",
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setAutomoveEnabled",
-        enabled: false,
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setUndoEnabled",
-        enabled: true,
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setPrimaryAction",
-        action: "rematch",
-      });
-      h.observedSnapshots.length = 0;
-      const before = h.controlsStore.getSnapshot();
-      await h.go(scenario.route);
-      const after = h.controlsStore.getSnapshot();
-      assert.deepEqual(h.observedSnapshots, after === before ? [] : [after]);
-      assert.deepEqual(after.context, h.contexts.at(-1));
-      assert.equal(after.presentation.endMatchVisible, true);
-      assert.equal(after.presentation.endMatchConfirmed, true);
-      assert.equal(after.presentation.waitingText, "retained");
-      assert.equal(after.presentation.gameControls.automove.enabled, false);
-      assert.equal(after.presentation.gameControls.undo.enabled, true);
-      assert.equal(after.presentation.gameControls.primaryAction, "rematch");
-      assert.equal(
-        after.presentation.gameControls.timer.config,
-        before.presentation.gameControls.timer.config,
+  test(`${scenario.name} startup publishes one ordered route preset`, async () => {
+    const h = harness();
+    const before = h.controlsStore.getSnapshot();
+    await h.go(scenario.route);
+    const after = h.controlsStore.getSnapshot();
+    assert.deepEqual(h.observedSnapshots, [after]);
+    assert.deepEqual(after.context, h.contexts.at(-1));
+    assert.equal(after.context.isOnlineGame, scenario.name === "invite");
+    assert.equal(after.context.isWatchOnly, scenario.name === "watch");
+    assert.equal(
+      h.session.didStartLocalGame,
+      scenario.name === "snapshot" || scenario.name === "watch",
+    );
+    assert.deepEqual(
+      h.events.filter(
+        ([name]) => name === "apply-seed" || name === "setup-connection",
+      ),
+      [
+        ["apply-seed", scenario.route],
+        ["setup-connection", false, scenario.route],
+      ],
+    );
+    assert.equal(
+      after.presentation.gameControls.timer.config,
+      before.presentation.gameControls.timer.config,
+    );
+    assert.deepEqual(controlCalls(h.events), [
+      ["setIslandButtonDimmed", false],
+      ...scenario.controls,
+    ]);
+    const setup = h.events.findIndex(([name]) => name === "setup-connection");
+    const firstControl = h.events.findIndex(
+      ([name], /** @type {number} */ index) =>
+        index > setup && name === "control",
+    );
+    const lastControl = h.events.findLastIndex(([name]) => name === "control");
+    const info = h.events.findIndex(
+      ([name, method]) =>
+        name === "board" && method === "setupGameInfoElements",
+    );
+    assert.ok(setup < firstControl);
+    assert.ok(lastControl < info);
+    if (scenario.local) {
+      const squares = h.events.findIndex(
+        ([name]) => name === "display-square-types",
       );
-      assert.deepEqual(controlCalls(h.events), [
-        ["setIslandButtonDimmed", false],
-        ...scenario.controls,
-      ]);
-      assert.equal(h.ui.setEndMatchVisible, true);
-      assert.equal(h.ui.setEndMatchConfirmed, true);
-      assert.equal(h.ui.setAutomoveActionEnabled, false);
-      assert.equal(h.ui.setUndoEnabled, true);
-      assert.equal(h.ui.setAutomatchEnabled, false);
-      assert.equal(h.ui.showWaitingStateText, "retained");
-      assert.equal(h.ui.showPrimaryAction, "rematch");
-      const setup = h.events.findIndex(([name]) => name === "setup-connection");
-      const firstControl = h.events.findIndex(
-        ([name], /** @type {number} */ index) =>
-          index > setup && name === "control",
+      assert.ok(setup < squares && squares < firstControl);
+    } else {
+      const squares = h.events.findIndex(
+        ([name]) => name === "display-square-types",
       );
-      const lastControl = h.events.findLastIndex(
-        ([name]) => name === "control",
+      assert.ok(lastControl < squares && squares < info);
+    }
+    if (scenario.name === "watch") {
+      const watchNotification = h.events.findLastIndex(
+        ([name]) => name === "watcher",
       );
-      const info = h.events.findIndex(
-        ([name, method]) =>
-          name === "board" && method === "setupGameInfoElements",
+      const schedule = h.events.findIndex(
+        ([name]) => name === "schedule-watch",
       );
-      assert.ok(setup < firstControl);
-      assert.ok(lastControl < info);
-      if (scenario.local) {
-        const squares = h.events.findIndex(
-          ([name]) => name === "display-square-types",
-        );
-        assert.ok(setup < squares && squares < firstControl);
-      } else {
-        const squares = h.events.findIndex(
-          ([name]) => name === "display-square-types",
-        );
-        assert.ok(lastControl < squares && squares < info);
-      }
-      if (scenario.name === "watch") {
-        const watchNotification = h.events.findLastIndex(
-          ([name]) => name === "watcher",
-        );
-        const schedule = h.events.findIndex(
-          ([name]) => name === "schedule-watch",
-        );
-        assert.ok(
-          lastControl < watchNotification && watchNotification < schedule,
-        );
-        assert.equal(h.session.isWatchOnly, true);
-      }
-      if (scenario.name === "snapshot") {
-        const load = h.events.findIndex(([name]) => name === "load-snapshot");
-        assert.ok(setup < load && load < firstControl);
-      }
+      assert.ok(
+        lastControl < watchNotification && watchNotification < schedule,
+      );
+      assert.equal(h.session.isWatchOnly, true);
+    }
+    if (scenario.name === "snapshot") {
+      const load = h.events.findIndex(([name]) => name === "load-snapshot");
+      assert.ok(setup < load && load < firstControl);
     }
   });
 }
 
-test("invalid snapshot startup throws before route controls and board completion", async () => {
+test("single-use lifecycles reject a second start even after their session is disposed", async () => {
+  const h = harness();
+  await h.go(home);
+  const first = required(h.host.current);
+  h.events.length = 0;
+  assert.throws(() => first.start(), /game-session-already-used/);
+  assert.deepEqual(h.events, []);
+  h.disposeGameSession();
+  h.events.length = 0;
+  assert.throws(() => first.start(), /game-session-already-used/);
+  first.dispose();
+  assert.deepEqual(h.events, []);
+  assert.equal(h.subscriptions.size, 0);
+});
+
+test("invalid snapshot startup disposes the failed controller before recovery", async () => {
   /** @type {import("../src/navigation/routeState.ts").RouteState} */
   const route = {
     ...home,
@@ -1049,11 +859,29 @@ test("invalid snapshot startup throws before route controls and board completion
     path: "snapshot/bad",
     snapshotId: "bad",
   };
-  const h = harness({ route, snapshotValid: false });
+  const h = harness({ snapshotValid: false });
   await assert.rejects(h.go(route), /invalid-snapshot-route/);
-  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-  assert.deepEqual(controlCalls(h.events), [["setIslandButtonDimmed", false]]);
-  assert.deepEqual(h.events.at(-1), ["load-snapshot", "bad"]);
+  assert.equal(h.host.current, null);
+  const failed = required(h.sessions[0]);
+  assert.equal(failed.disposed, true);
+  assert.equal(h.subscriptions.size, 0);
+  assert.deepEqual(
+    h.events.filter(([name]) =>
+      [
+        "load-snapshot",
+        "subscribe",
+        "unsubscribe",
+        "dispose-resources",
+      ].includes(name),
+    ),
+    [
+      ["subscribe", 1],
+      ["load-snapshot", "bad"],
+      ["unsubscribe", 1],
+      ["dispose-resources", 1],
+    ],
+  );
+  assert.ok(!h.events.some(([name]) => name === "display-square-types"));
   assert.equal(
     h.events.some(
       ([name, method]) =>
@@ -1067,6 +895,9 @@ test("invalid snapshot startup throws before route controls and board completion
   );
   h.observedSnapshots.length = 0;
   await h.go(home);
+  assert.notEqual(h.session, failed);
+  assert.equal(h.subscriptions.size, 1);
+  assert.equal(h.controlsStore.getSnapshot().context.sessionId, 2);
   assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
   assert.equal(
     h.controlsStore.getSnapshot().presentation.inviteLinkVisible,
@@ -1074,175 +905,131 @@ test("invalid snapshot startup throws before route controls and board completion
   );
 });
 
-test("automatch invite startup retains both waiting commands and their animation boundaries", async () => {
-  const h = harness({
-    route: automatchTarget,
-    pendingAutomatch: resolvedAutomatch,
-  });
-  await h.go(automatchTarget);
-  assert.deepEqual(controlCalls(h.events), [
-    ["setIslandButtonDimmed", false],
-    ...automatchControls,
-    ...inviteControls,
-    ["setAutomatchWaitingState", true],
-  ]);
-  const connection = h.events.findIndex(
-    ([name]) => name === "setup-connection",
-  );
-  const controlsAndAnimations = h.events
-    .slice(connection + 1)
-    .filter(([name]) => name === "control" || name === "waiting-animation");
-  assert.deepEqual(controlsAndAnimations, [
-    ...automatchControls.map((call) => ["control", ...call]),
-    ["waiting-animation"],
-    ...inviteControls.map((call) => ["control", ...call]),
-    ["control", "setAutomatchWaitingState", true],
-    ["waiting-animation"],
-  ]);
-  const contexts = h.events
-    .slice(connection + 1)
-    .filter(([name]) => name === "context");
-  const { context } = h.controlsStore.getSnapshot();
-  assert.deepEqual(contexts, [["context", context]]);
-  assert.equal(context.isOnlineGame, true);
-  assert.equal(h.session.pendingAutomatch, null);
-  h.events.length = 0;
-  await h.go(automatchTarget);
-  assert.deepEqual(controlCalls(h.events), [
-    ["setIslandButtonDimmed", false],
-    ...inviteControls,
-  ]);
-  assert.equal(
-    h.events.some(([name]) => name === "waiting-animation"),
-    false,
-  );
-});
-
 for (const preserve of [false, true]) {
   test(`disposal preserves command order and cleanup boundaries with automatch preservation ${preserve}`, async () => {
     const h = harness();
     await h.go(home);
-    for (let iteration = 0; iteration < 2; iteration += 1) {
-      h.session.pendingAutomatch = preserve ? resolvedAutomatch : null;
-      h.session.isWaitingForInviteToGetAccepted = preserve;
-      h.session.transition({ mode: "watch" });
-      Object.assign(h.ui, {
-        setAutomatchVisible: true,
-        setAutomatchWaitingState: true,
-        setAutomatchEnabled: false,
-        setUndoVisible: true,
-        setAutomoveActionVisible: true,
-        setAutomoveActionEnabled: false,
-        setUndoEnabled: true,
-        setWatchOnlyVisible: true,
-        showVoiceReactionButton: true,
-        showMoveHistoryButton: true,
-        setEndMatchVisible: true,
-        setEndMatchConfirmed: true,
-        showWaitingStateText: "old",
-        showPrimaryAction: "rematch",
-      });
-      h.controlsStore.updatePresentation({
-        watchOnlyVisible: true,
-        voiceReactionVisible: true,
-        moveHistoryVisible: true,
-        endMatchVisible: true,
-        endMatchConfirmed: true,
-        waitingText: "old",
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setUndoVisible",
-        visible: true,
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setUndoEnabled",
-        enabled: true,
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setAutomoveVisible",
-        visible: true,
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setAutomoveEnabled",
-        enabled: false,
-      });
-      h.controlsStore.dispatchGameControls({
-        type: "setPrimaryAction",
-        action: "rematch",
-      });
-      h.observedSnapshots.length = 0;
-      h.events.length = 0;
-      h.disposeGameSession(automatchTarget);
-      assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-      const { presentation } = h.controlsStore.getSnapshot();
-      assert.equal(presentation.watchOnlyVisible, false);
-      assert.equal(presentation.voiceReactionVisible, false);
-      assert.equal(presentation.moveHistoryVisible, false);
-      assert.equal(presentation.endMatchVisible, false);
-      assert.equal(presentation.endMatchConfirmed, false);
-      assert.equal(presentation.waitingText, "");
-      assert.deepEqual(presentation.gameControls.undo, {
-        visible: false,
-        enabled: false,
-      });
-      assert.deepEqual(presentation.gameControls.automove, {
-        visible: false,
-        enabled: true,
-      });
-      assert.equal(presentation.gameControls.primaryAction, "none");
-      assert.deepEqual(controlCalls(h.events), [
-        ["setIslandButtonDimmed", preserve],
-        ["setHomeVisible", preserve],
-        ["setInviteLinkActionVisible", false],
-        ...(!preserve ? [["setAutomatchVisible", false]] : []),
-        ["setBotGameOptionVisible", false],
-        ["setNavigationListButtonVisible", false],
-        ["setPlaySamePuzzleAgainButtonVisible", false],
-        ...(!preserve
-          ? [
-              ["setAutomatchWaitingState", false],
-              ["setAutomatchEnabled", true],
-            ]
-          : []),
-        ["setBrushAndNavigationButtonDimmed", preserve],
-        ["setUndoVisible", false],
-        ["setAutomoveActionVisible", false],
-        ["setAutomoveActionEnabled", true],
-        ["setUndoEnabled", false],
-        ["setWatchOnlyVisible", false],
-        ["showVoiceReactionButton", false],
-        ["showMoveHistoryButton", false],
-        ["hideTimerButtons"],
-        ["disableAndHideUndoResignAndTimerControls"],
-        ["setEndMatchVisible", false],
-        ["setEndMatchConfirmed", false],
-        ["showWaitingStateText", ""],
-        ["showPrimaryAction", "none"],
-        ...(!preserve ? [["setDisplayedBoardSquareTypes", null]] : []),
-      ]);
-      assert.equal(h.ui.setAutomatchVisible, preserve);
-      assert.equal(h.ui.setAutomatchWaitingState, preserve);
-      assert.equal(h.ui.setAutomatchEnabled, !preserve);
-      const notifications = h.events.findLastIndex(
-        ([name]) => name === "watcher" || name === "wager-view",
-      );
-      const controls = h.events.findIndex(
-        ([name, method]) => name === "control" && method === "setHomeVisible",
-      );
-      const clearedPrimary = h.events.findIndex(
-        ([name, method]) =>
-          name === "control" && method === "showPrimaryAction",
-      );
-      const animation = h.events.findIndex(
-        ([name]) => name === "preserve-animation",
-      );
-      const cleanup = h.events.findIndex(
-        ([name, method]) =>
-          name === "board" && method === "hideTimerCountdownDigits",
-      );
-      assert.ok(notifications < controls);
-      assert.ok(clearedPrimary < animation && animation < cleanup);
-      assert.deepEqual(h.events.at(-1), ["reload-history"]);
-    }
+    h.session.pendingAutomatch = preserve ? resolvedAutomatch : null;
+    h.session.isWaitingForInviteToGetAccepted = preserve;
+    h.session.transition({ mode: "watch" });
+    Object.assign(h.ui, {
+      setAutomatchVisible: true,
+      setAutomatchWaitingState: true,
+      setAutomatchEnabled: false,
+      setUndoVisible: true,
+      setAutomoveActionVisible: true,
+      setAutomoveActionEnabled: false,
+      setUndoEnabled: true,
+      setWatchOnlyVisible: true,
+      showVoiceReactionButton: true,
+      showMoveHistoryButton: true,
+      setEndMatchVisible: true,
+      setEndMatchConfirmed: true,
+      showWaitingStateText: "old",
+      showPrimaryAction: "rematch",
+    });
+    h.controlsStore.updatePresentation({
+      watchOnlyVisible: true,
+      voiceReactionVisible: true,
+      moveHistoryVisible: true,
+      endMatchVisible: true,
+      endMatchConfirmed: true,
+      waitingText: "old",
+    });
+    h.controlsStore.dispatchGameControls({
+      type: "setUndoVisible",
+      visible: true,
+    });
+    h.controlsStore.dispatchGameControls({
+      type: "setUndoEnabled",
+      enabled: true,
+    });
+    h.controlsStore.dispatchGameControls({
+      type: "setAutomoveVisible",
+      visible: true,
+    });
+    h.controlsStore.dispatchGameControls({
+      type: "setAutomoveEnabled",
+      enabled: false,
+    });
+    h.controlsStore.dispatchGameControls({
+      type: "setPrimaryAction",
+      action: "rematch",
+    });
+    h.observedSnapshots.length = 0;
+    h.events.length = 0;
+    assert.equal(
+      h.disposeGameSession(automatchTarget),
+      preserve ? resolvedAutomatch.inviteId : undefined,
+    );
+    assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
+    const { presentation } = h.controlsStore.getSnapshot();
+    assert.equal(presentation.watchOnlyVisible, false);
+    assert.equal(presentation.voiceReactionVisible, false);
+    assert.equal(presentation.moveHistoryVisible, false);
+    assert.equal(presentation.endMatchVisible, false);
+    assert.equal(presentation.endMatchConfirmed, false);
+    assert.equal(presentation.waitingText, "");
+    assert.deepEqual(presentation.gameControls.undo, {
+      visible: false,
+      enabled: false,
+    });
+    assert.deepEqual(presentation.gameControls.automove, {
+      visible: false,
+      enabled: true,
+    });
+    assert.equal(presentation.gameControls.primaryAction, "none");
+    assert.deepEqual(controlCalls(h.events), [
+      ["setIslandButtonDimmed", preserve],
+      ["setHomeVisible", preserve],
+      ["setInviteLinkActionVisible", false],
+      ...(!preserve ? [["setAutomatchVisible", false]] : []),
+      ["setBotGameOptionVisible", false],
+      ["setNavigationListButtonVisible", false],
+      ["setPlaySamePuzzleAgainButtonVisible", false],
+      ...(!preserve
+        ? [
+            ["setAutomatchWaitingState", false],
+            ["setAutomatchEnabled", true],
+          ]
+        : []),
+      ["setBrushAndNavigationButtonDimmed", preserve],
+      ["setUndoVisible", false],
+      ["setAutomoveActionVisible", false],
+      ["setAutomoveActionEnabled", true],
+      ["setUndoEnabled", false],
+      ["setWatchOnlyVisible", false],
+      ["showVoiceReactionButton", false],
+      ["showMoveHistoryButton", false],
+      ["hideTimerButtons"],
+      ["disableAndHideUndoResignAndTimerControls"],
+      ["setEndMatchVisible", false],
+      ["setEndMatchConfirmed", false],
+      ["showWaitingStateText", ""],
+      ["showPrimaryAction", "none"],
+      ...(!preserve ? [["setDisplayedBoardSquareTypes", null]] : []),
+    ]);
+    assert.equal(h.ui.setAutomatchVisible, preserve);
+    assert.equal(h.ui.setAutomatchWaitingState, preserve);
+    assert.equal(h.ui.setAutomatchEnabled, !preserve);
+    const notifications = h.events.findLastIndex(
+      ([name]) => name === "watcher" || name === "wager-view",
+    );
+    const controls = h.events.findIndex(
+      ([name, method]) => name === "control" && method === "setHomeVisible",
+    );
+    const clearedPrimary = h.events.findIndex(
+      ([name, method]) => name === "control" && method === "showPrimaryAction",
+    );
+    const animation = h.events.findIndex(
+      ([name]) => name === "preserve-animation",
+    );
+    const cleanup = h.events.findIndex(
+      ([name, method]) =>
+        name === "board" && method === "hideTimerCountdownDigits",
+    );
+    assert.ok(notifications < controls);
+    assert.ok(clearedPrimary < animation && animation < cleanup);
+    assert.deepEqual(h.events.at(-1), ["reload-history"]);
   });
 }

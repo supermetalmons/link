@@ -2724,6 +2724,7 @@ export function disposeBoardRuntime() {
   hideItemSelectionOrConfirmationOverlay();
   if (!preserveDisplayAnimation && itemsLayer) {
     itemsLayer.innerHTML = "";
+    itemsLayer = null;
   }
   if (controlsLayer) {
     controlsLayer.innerHTML = "";
@@ -2770,7 +2771,6 @@ export function disposeBoardRuntime() {
   emitBoardPlayerInfoOverlayState();
   controlsLayer = null;
   avatarLayer = null;
-  itemsLayer = null;
   effectsLayer = null;
   highlightsLayer = null;
   boardBackgroundLayer = null;

@@ -5,6 +5,9 @@ import test from "node:test";
 
 registerTypeScriptTestHooks();
 
+const { createAutomoveWorkerClient } =
+  await import("../src/game/automoveWorkerClient.ts");
+
 class FakeWorker {
   /** @type {FakeWorker[]} */
   static instances = [];
@@ -31,6 +34,7 @@ class FakeWorker {
   }
 
   terminate() {
+    assert.equal(this.terminated, false);
     this.terminated = true;
   }
 
@@ -54,12 +58,83 @@ class FakeWorker {
   }
 }
 
-test("uses module workers, cleans up rejections, and restarts after failure", async () => {
-  const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+const previousWorker = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+
+test.beforeEach(() => {
+  FakeWorker.instances.length = 0;
   Object.defineProperty(globalThis, "Worker", {
     configurable: true,
     value: FakeWorker,
   });
+});
+
+test.afterEach(() => {
+  if (previousWorker) {
+    Object.defineProperty(globalThis, "Worker", previousWorker);
+  } else {
+    Reflect.deleteProperty(globalThis, "Worker");
+  }
+});
+
+test("disposing an unused client permanently prevents worker creation", async () => {
+  const client = createAutomoveWorkerClient();
+  client.dispose();
+  client.dispose();
+  await assert.rejects(client.requestSmartAutomoveFromWorker("fen", "fast"), {
+    name: "AbortError",
+  });
+  assert.equal(FakeWorker.instances.length, 0);
+});
+
+test("a session shares pending requests by FEN and cancels only its own work on disposal", async () => {
+  const first = createAutomoveWorkerClient();
+  const second = createAutomoveWorkerClient();
+  const pending = first.requestSmartAutomoveFromWorker("fen", "pro");
+  assert.equal(first.requestSmartAutomoveFromWorker("fen", "fast"), pending);
+  const other = first.requestSmartAutomoveFromWorker("other", "normal");
+  const current = second.requestSmartAutomoveFromWorker("fen", "fast");
+  assert.notEqual(current, pending);
+  const oldWorker = required(FakeWorker.instances[0]);
+  const newWorker = required(FakeWorker.instances[1]);
+  assert.deepEqual(
+    oldWorker.messages.map(({ preference }) => preference),
+    ["pro", "normal"],
+  );
+  assert.equal(newWorker.messages.length, 1);
+  const lateReply = required(oldWorker.onmessage);
+  const lateError = required(oldWorker.onerror);
+  first.dispose();
+  first.dispose();
+  assert.equal(oldWorker.terminated, true);
+  assert.equal(oldWorker.onmessage, null);
+  assert.equal(oldWorker.onerror, null);
+  assert.equal(oldWorker.onmessageerror, null);
+  for (const request of [
+    pending,
+    other,
+    first.requestSmartAutomoveFromWorker("fen", "fast"),
+  ]) {
+    await assert.rejects(request, { name: "AbortError", message: /disposed/ });
+  }
+  assert.equal(FakeWorker.instances.length, 2);
+  lateReply(
+    new MessageEvent("message", {
+      data: {
+        type: "error",
+        id: required(oldWorker.messages[0]).id,
+        message: "obsolete reply",
+      },
+    }),
+  );
+  lateError({ message: "obsolete failure" });
+  assert.equal(newWorker.terminated, false);
+  newWorker.resolveLast({ kind: "other" });
+  assert.deepEqual(await current, { kind: "other" });
+  second.dispose();
+  assert.equal(newWorker.terminated, true);
+});
+
+test("uses module workers, cleans up rejections, and restarts after failure", async (t) => {
   /** @type {unknown[]} */
   const unhandledRejections = [];
   const handleUnhandledRejection = (/** @type {unknown} */ reason) => {
@@ -68,8 +143,9 @@ test("uses module workers, cleans up rejections, and restarts after failure", as
   process.on("unhandledRejection", handleUnhandledRejection);
 
   try {
-    const { requestSmartAutomoveFromWorker } =
-      await import("../src/game/automoveWorkerClient.ts");
+    const { requestSmartAutomoveFromWorker, dispose } =
+      createAutomoveWorkerClient();
+    t.after(dispose);
 
     const firstRequest = requestSmartAutomoveFromWorker("fen-1", "normal");
     const firstWorker = required(FakeWorker.instances[0]);
@@ -122,10 +198,5 @@ test("uses module workers, cleans up rejections, and restarts after failure", as
     }
   } finally {
     process.off("unhandledRejection", handleUnhandledRejection);
-    if (previousWorker) {
-      Object.defineProperty(globalThis, "Worker", previousWorker);
-    } else {
-      Reflect.deleteProperty(globalThis, "Worker");
-    }
   }
 });

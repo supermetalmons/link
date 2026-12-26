@@ -31,7 +31,6 @@ import {
   type TransitionToHomeOptions,
 } from "./sessionTransitionPort";
 
-type AppSessionTarget = RouteState;
 type PendingTransitionRequest = {
   target: RouteState;
   options: SessionTransitionOptions | undefined;
@@ -41,7 +40,8 @@ type PendingTransitionRequest = {
 let initialized = false;
 let isTransitioning = false;
 let isApplyingNavigation = false;
-let currentTarget: AppSessionTarget = getCurrentRouteState();
+let currentTarget: RouteState | null = null;
+let spectatorRetry: RouteState | undefined;
 let pendingTransitionRequest: PendingTransitionRequest | null = null;
 
 const waitForBoardRoot = async (timeoutMs = 30000) => {
@@ -74,6 +74,15 @@ const routeStatesMatch = (a: RouteState, b: RouteState) => {
   );
 };
 
+const canInheritAutojoin = (
+  previous: RouteState,
+  target: RouteState,
+  options?: SessionTransitionOptions,
+) =>
+  !options?.force &&
+  !options?.resetProfileScope &&
+  isSameBackgroundRoute(previous, target);
+
 const mergeQueuedTransitionOptions = (
   pending: PendingTransitionRequest,
   target: RouteState,
@@ -93,13 +102,13 @@ const mergeQueuedTransitionOptions = (
   if (existing?.resetProfileScope || incoming?.resetProfileScope) {
     merged.resetProfileScope = true;
   }
-  if (
-    incoming?.skipAutojoin ??
-    (existing?.skipAutojoin &&
-      !incoming?.force &&
-      isSameBackgroundRoute(pending.target, target))
+  if (incoming?.skipAutojoin !== undefined) {
+    merged.skipAutojoin = incoming.skipAutojoin;
+  } else if (
+    existing?.skipAutojoin !== undefined &&
+    canInheritAutojoin(pending.target, target, incoming)
   ) {
-    merged.skipAutojoin = true;
+    merged.skipAutojoin = existing.skipAutojoin;
   }
   return Object.keys(merged).length > 0 ? merged : undefined;
 };
@@ -151,9 +160,13 @@ const applyPathForTarget = (target: RouteState, replace = false) => {
   }
 };
 
-const bootstrapForRoute = async (target: RouteState, skipAutojoin = false) => {
+const bootstrapForRoute = async (
+  target: RouteState,
+  skipAutojoin = false,
+  waitingInviteId?: string,
+) => {
   await waitForBoardRoot();
-  await go(target, skipAutojoin);
+  await go(target, skipAutojoin, waitingInviteId);
   markMainGameRoutePrepared();
 };
 
@@ -176,61 +189,53 @@ const runTransition = async (
       }
     });
   }
-  const from = currentTarget;
-  if (!options?.force && routeStatesMatch(from, target)) {
-    return;
+  const from = currentTarget ?? getCurrentRouteState();
+  const canReuse = currentTarget !== null && !options?.force;
+  if (canReuse && routeStatesMatch(from, target)) {
+    if (!options?.resetProfileScope) return;
+    if (target.mode === "home") {
+      teardownProfileScope();
+      return;
+    }
   }
-  const shouldUseLightweightTransition =
-    !options?.force &&
+  const lightweight =
+    canReuse &&
     !options?.resetProfileScope &&
     isSameBackgroundRoute(from, target);
+  const skipAutojoin =
+    options?.skipAutojoin ??
+    (!!spectatorRetry && canInheritAutojoin(spectatorRetry, target, options));
   isTransitioning = true;
-  if (shouldUseLightweightTransition) {
-    try {
-      if (!options?.skipNavigation) {
-        applyPathForTarget(target, options?.replace === true);
-      }
-      syncEventModalToRoute(target);
-      currentTarget = target;
-      logTransition(from, target);
-    } catch (error) {
+  try {
+    if (!lightweight) {
+      currentTarget = null;
+      spectatorRetry = undefined;
+      incrementSessionEpoch();
+    }
+    if (!options?.skipNavigation) {
+      applyPathForTarget(target, options?.replace === true);
+    }
+    syncEventModalToRoute(target);
+    if (!lightweight) {
+      const waitingInviteId = teardownMatchScope(
+        skipAutojoin || options?.resetProfileScope ? undefined : target,
+      );
+      if (options?.resetProfileScope) teardownProfileScope();
+      beginMatchSession();
+      await bootstrapForRoute(target, skipAutojoin, waitingInviteId);
+    }
+    currentTarget = target;
+    logTransition(from, target);
+  } catch (error) {
+    if (lightweight) {
       currentTarget = getCurrentRouteState();
       console.error("session-transition-light-failed", {
         from: from.path,
         to: target.path,
         error,
       });
-    } finally {
-      isTransitioning = false;
+      return;
     }
-    const queuedRequest = pendingTransitionRequest;
-    pendingTransitionRequest = null;
-    if (queuedRequest) {
-      if (
-        queuedRequest.options?.force ||
-        !routeStatesMatch(queuedRequest.target, currentTarget)
-      ) {
-        await runTransition(queuedRequest.target, queuedRequest.options);
-      }
-      queuedRequest.waiters.forEach((resolve) => resolve());
-    }
-    return;
-  }
-  incrementSessionEpoch();
-  try {
-    if (!options?.skipNavigation) {
-      applyPathForTarget(target, options?.replace === true);
-    }
-    syncEventModalToRoute(target);
-    teardownMatchScope(target);
-    if (options?.resetProfileScope) {
-      teardownProfileScope();
-    }
-    beginMatchSession();
-    await bootstrapForRoute(target, options?.skipAutojoin);
-    currentTarget = target;
-    logTransition(from, target);
-  } catch (error) {
     console.error("session-transition-failed", {
       from: from.path,
       to: target.path,
@@ -250,35 +255,42 @@ const runTransition = async (
       beginMatchSession();
       await bootstrapForRoute(
         recoveryTarget,
-        options?.skipAutojoin && isSameBackgroundRoute(target, recoveryTarget),
+        skipAutojoin && isSameBackgroundRoute(target, recoveryTarget),
       );
       currentTarget = recoveryTarget;
       logTransition(from, recoveryTarget);
     } catch (recoveryError) {
-      currentTarget = getCurrentRouteState();
+      currentTarget = null;
+      if (skipAutojoin) spectatorRetry = target;
       console.error("session-transition-recovery-failed", {
         from: from.path,
         to: target.path,
         recoveryError,
       });
+      try {
+        teardownMatchScope();
+      } catch (cleanupError) {
+        console.error("session-transition-cleanup-failed", {
+          from: from.path,
+          to: target.path,
+          cleanupError,
+        });
+      }
     }
   } finally {
     isTransitioning = false;
-  }
-  const queuedRequest = pendingTransitionRequest;
-  pendingTransitionRequest = null;
-  if (queuedRequest) {
-    if (
-      queuedRequest.options?.force ||
-      !routeStatesMatch(queuedRequest.target, currentTarget)
-    ) {
-      await runTransition(queuedRequest.target, queuedRequest.options);
+    const queued = pendingTransitionRequest;
+    pendingTransitionRequest = null;
+    if (queued) {
+      try {
+        await runTransition(queued.target, queued.options);
+      } finally {
+        queued.waiters.forEach((resolve) => resolve());
+      }
     }
-    queuedRequest.waiters.forEach((resolve) => resolve());
   }
 };
 
-/** @knipExternal Imported by browser-injected fixtures in test/bottomControls.browser.mjs. */
 export const transition = async (
   target: RouteState,
   options?: SessionTransitionOptions,
@@ -286,33 +298,17 @@ export const transition = async (
   await runTransition(target, options);
 };
 
-export const transitionToHome = async (options?: TransitionToHomeOptions) => {
-  const homeTarget = createHomeTarget();
-  const shouldForceMatchScopeReset = options?.forceMatchScopeReset === true;
-  const activeTarget = currentTarget;
-  if (
-    !routeStatesMatch(activeTarget, homeTarget) ||
-    shouldForceMatchScopeReset
-  ) {
-    await transition(homeTarget, {
-      ...(options?.resetProfileScope === undefined
-        ? {}
-        : { resetProfileScope: options.resetProfileScope }),
-      force: shouldForceMatchScopeReset,
-      ...(options?.replace === undefined ? {} : { replace: options.replace }),
-    });
-  } else if (options?.resetProfileScope) {
-    teardownProfileScope();
-  }
-};
+export const transitionToHome = ({
+  forceMatchScopeReset = false,
+  ...options
+}: TransitionToHomeOptions = {}) =>
+  transition(createHomeTarget(), { ...options, force: forceMatchScopeReset });
 
 export const isTransitionInProgress = (): boolean => {
   return isTransitioning;
 };
 
-export const getCurrentTarget = (): RouteState => {
-  return currentTarget;
-};
+export const getCurrentTarget = () => currentTarget;
 
 export const initializeAppSessionManager = () => {
   if (initialized) {
@@ -320,7 +316,6 @@ export const initializeAppSessionManager = () => {
   }
   initialized = true;
   initializeNavigation();
-  currentTarget = getCurrentRouteState();
   subscribeToNavigationState((routeState, source) => {
     if (source !== "push" && source !== "replace" && source !== "popstate") {
       return;
@@ -329,12 +324,12 @@ export const initializeAppSessionManager = () => {
       return;
     }
     syncEventModalToRoute(routeState);
-    if (!isTransitioning && routeStatesMatch(routeState, currentTarget)) {
-      return;
-    }
     void transition(routeState, { skipNavigation: true });
   });
-  void transition(currentTarget, { skipNavigation: true, force: true });
+  void transition(getCurrentRouteState(), {
+    skipNavigation: true,
+    force: true,
+  });
 };
 
 bindSessionTransitionRuntime({

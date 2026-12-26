@@ -23,11 +23,8 @@ const {
   movesArrayFromFlatString,
   normalizePersistedMoveHistory,
 } = await import("../src/game/historicalMatchModels.ts");
-const {
-  clearAllManagedGameTimeouts,
-  clearManagedGameTimeout,
-  setManagedGameTimeout,
-} = await import("../src/game/managedGameTimeouts.ts");
+const { createManagedGameTimeouts } =
+  await import("../src/game/managedGameTimeouts.ts");
 const { getLifecycleCounters } =
   await import("../src/lifecycle/lifecycleDiagnostics.ts");
 
@@ -257,54 +254,103 @@ test("derives historical terminal colors from records and series fallback", () =
   );
 });
 
-test("managed game timeouts retain guard and lifecycle behavior", () => {
+/** @param {import("node:test").TestContext} t */
+function installGameClock(t) {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   /** @type {Map<number, () => void>} */
   const callbacks = new Map();
-  let nextId = 1;
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     value: {
       setTimeout(/** @type {() => void} */ callback) {
-        const id = nextId;
-        nextId += 1;
+        let id = 1;
+        while (callbacks.has(id)) id++;
         callbacks.set(id, callback);
         return id;
       },
+      clearTimeout: (/** @type {number} */ id) => callbacks.delete(id),
     },
   });
   const initialCount = getLifecycleCounters().gameTimeouts;
-  try {
-    let calls = 0;
-    const clearedId = setManagedGameTimeout(() => {
-      calls += 1;
-    }, 10);
-    assert.equal(getLifecycleCounters().gameTimeouts, initialCount + 1);
-    clearManagedGameTimeout(clearedId);
-    assert.equal(getLifecycleCounters().gameTimeouts, initialCount);
-
-    const guardedId = setManagedGameTimeout(
-      () => {
-        calls += 1;
-      },
-      10,
-      () => false,
-    );
-    required(callbacks.get(guardedId))();
-    assert.equal(calls, 0);
-    assert.equal(getLifecycleCounters().gameTimeouts, initialCount);
-
-    setManagedGameTimeout(() => {}, 10);
-    setManagedGameTimeout(() => {}, 10);
-    assert.equal(getLifecycleCounters().gameTimeouts, initialCount + 2);
-    clearAllManagedGameTimeouts();
-    assert.equal(getLifecycleCounters().gameTimeouts, initialCount);
-  } finally {
-    clearAllManagedGameTimeouts();
+  t.after(() => {
     if (previousWindow) {
       Object.defineProperty(globalThis, "window", previousWindow);
     } else {
       Reflect.deleteProperty(globalThis, "window");
     }
-  }
+    assert.equal(getLifecycleCounters().gameTimeouts, initialCount);
+    assert.equal(callbacks.size, 0);
+  });
+  return {
+    callbacks,
+    count: () => getLifecycleCounters().gameTimeouts - initialCount,
+    fire(/** @type {number} */ id) {
+      const callback = required(callbacks.get(id));
+      callbacks.delete(id);
+      callback();
+    },
+  };
+}
+
+test("game timers release once and ignore canceled callbacks after ID reuse", (t) => {
+  const clock = installGameClock(t);
+  const { setManagedGameTimeout, clearManagedGameTimeout } =
+    createManagedGameTimeouts();
+  const run = t.mock.fn();
+  const guard = t.mock.fn(() => true);
+  const id = setManagedGameTimeout(run, 10, guard);
+  const stale = required(clock.callbacks.get(id));
+  assert.equal(clock.count(), 1);
+  clearManagedGameTimeout(id);
+  clearManagedGameTimeout(id);
+  assert.equal(clock.count(), 0);
+
+  assert.equal(
+    setManagedGameTimeout(run, 10, () => false),
+    id,
+  );
+  stale();
+  assert.equal(guard.mock.callCount(), 0);
+  assert.equal(clock.count(), 1);
+  clock.fire(id);
+  assert.equal(run.mock.callCount(), 0);
+  assert.equal(clock.count(), 0);
+
+  const next = setManagedGameTimeout(run, 10, guard);
+  const duplicate = required(clock.callbacks.get(next));
+  clock.fire(next);
+  duplicate();
+  assert.equal(run.mock.callCount(), 1);
+  assert.equal(guard.mock.callCount(), 1);
+});
+
+test("disposing game timers leaves other sessions active and releases rematch waits", async (t) => {
+  const clock = installGameClock(t);
+  const first = createManagedGameTimeouts();
+  const second = createManagedGameTimeouts();
+  const run = t.mock.fn();
+  const old = first.setManagedGameTimeout(run, 10);
+  const stale = required(clock.callbacks.get(old));
+  const wait = first.wait(250);
+  const active = second.setManagedGameTimeout(run, 10);
+  first.clearManagedGameTimeout(active);
+  assert.equal(clock.count(), 3);
+  first.dispose();
+  first.dispose();
+  await wait;
+  assert.deepEqual([...clock.callbacks.keys()], [active]);
+  assert.equal(clock.count(), 1);
+
+  const reused = second.setManagedGameTimeout(run, 10);
+  assert.equal(reused, old);
+  first.clearManagedGameTimeout(old);
+  stale();
+  first.setManagedGameTimeout(run, 10);
+  await first.wait(250);
+  assert.equal(clock.count(), 2);
+  assert.equal(run.mock.callCount(), 0);
+  clock.fire(reused);
+  clock.fire(active);
+  assert.equal(run.mock.callCount(), 2);
+  second.dispose();
 });

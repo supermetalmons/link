@@ -3,43 +3,60 @@ import {
   incrementLifecycleCounter,
 } from "../lifecycle/lifecycleDiagnostics";
 
-const activeTimeoutIds = new Set<number>();
+export function createManagedGameTimeouts() {
+  const cancellations = new Map<number, () => void>();
+  let disposed = false;
 
-export const setManagedGameTimeout = (
-  callback: () => void,
-  delay: number,
-  guard?: () => boolean,
-): number => {
-  incrementLifecycleCounter("gameTimeouts");
-  const timeoutId = window.setTimeout(() => {
-    if (activeTimeoutIds.has(timeoutId)) {
-      activeTimeoutIds.delete(timeoutId);
+  function schedule(
+    callback: () => void,
+    delay: number,
+    onCancel?: () => void,
+  ) {
+    if (disposed) {
+      onCancel?.();
+      return 0;
+    }
+    function release() {
+      if (cancellations.get(id) !== cancel) return false;
+      cancellations.delete(id);
       decrementLifecycleCounter("gameTimeouts");
+      return true;
     }
-    if (guard && !guard()) {
-      return;
+    function cancel() {
+      if (!release()) return;
+      window.clearTimeout(id);
+      onCancel?.();
     }
-    callback();
-  }, delay);
-  activeTimeoutIds.add(timeoutId);
-  return timeoutId;
-};
-
-export const clearManagedGameTimeout = (timeoutId: number | null): void => {
-  if (timeoutId === null) {
-    return;
+    const id = window.setTimeout(() => {
+      if (release()) callback();
+    }, delay);
+    cancellations.set(id, cancel);
+    incrementLifecycleCounter("gameTimeouts");
+    return id;
   }
-  if (activeTimeoutIds.has(timeoutId)) {
-    activeTimeoutIds.delete(timeoutId);
-    decrementLifecycleCounter("gameTimeouts");
-  }
-  clearTimeout(timeoutId);
-};
 
-export const clearAllManagedGameTimeouts = (): void => {
-  activeTimeoutIds.forEach((timeoutId) => {
-    clearTimeout(timeoutId);
-    decrementLifecycleCounter("gameTimeouts");
-  });
-  activeTimeoutIds.clear();
-};
+  function setManagedGameTimeout(
+    callback: () => void,
+    delay: number,
+    guard?: () => boolean,
+  ) {
+    return schedule(() => {
+      if (!guard || guard()) callback();
+    }, delay);
+  }
+
+  function clearManagedGameTimeout(id: number | null) {
+    if (id !== null) cancellations.get(id)?.();
+  }
+
+  function wait(delay: number) {
+    return new Promise<void>((resolve) => schedule(resolve, delay, resolve));
+  }
+
+  function dispose() {
+    disposed = true;
+    for (const cancel of cancellations.values()) cancel();
+  }
+
+  return { setManagedGameTimeout, clearManagedGameTimeout, wait, dispose };
+}

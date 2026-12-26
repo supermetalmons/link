@@ -9,6 +9,7 @@ import {
   getFenForMoveHistoryIndex,
   didToggleMoveHistoryBoardFlip,
 } from "../game/gameController";
+import { getSessionGuard } from "../game/matchSession";
 import { useGameAssets } from "../hooks/useGameAssets";
 import type {
   MoveHistoryEntry,
@@ -311,6 +312,7 @@ function selectedMoveIndex(latest: number): number {
 
 const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const { assets } = useGameAssets();
+  const [isCurrent] = React.useState(getSessionGuard);
   const [items, setItems] = React.useState(readHistory);
   const [selectedIndex, setSelectedIndex] = React.useState(items.length - 1);
   const scrollRef = React.useRef<HTMLDivElement>(null);
@@ -322,7 +324,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
 
   React.useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (!el) {
+    if (!el || !isCurrent()) {
       return;
     }
     const latest = items.length - 1;
@@ -333,11 +335,11 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
       if (getMoveHistorySelection() === "latest")
         didSelectVerboseTrackingEntity(latest);
     }
-  }, [items]);
+  }, [isCurrent, items]);
 
   const handleScroll = React.useCallback(() => {
     const el = scrollRef.current;
-    if (!el || items.length === 0) return;
+    if (!isCurrent() || !el || items.length === 0) return;
     const atTop = el.scrollTop <= 1;
     setIsAtTop((prev) => (prev === atTop ? prev : atTop));
     const newIndex = Math.round(el.scrollTop / ITEM_HEIGHT);
@@ -350,7 +352,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
       setSnapshotIndex(null);
       didSelectVerboseTrackingEntity(clamped);
     }
-  }, [items.length]);
+  }, [isCurrent, items.length]);
 
   const handleMouseDown = React.useCallback((e: React.MouseEvent) => {
     isDraggingRef.current = true;
@@ -379,6 +381,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
     document.addEventListener("mouseup", handleMouseUp);
 
     return () => {
+      handleMouseUp();
       document.removeEventListener("mousemove", handleMouseMove);
       document.removeEventListener("mouseup", handleMouseUp);
     };
@@ -392,6 +395,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const handleSnapshotOpen = React.useCallback(
     (e: React.MouseEvent, index: number) => {
       e.stopPropagation();
+      if (!isCurrent()) return;
       const fen = getFenForMoveHistoryIndex(index);
       if (fen) {
         const link =
@@ -400,20 +404,20 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
       }
       setSnapshotIndex(null);
     },
-    [],
+    [isCurrent],
   );
 
   const handleFlipBoard = React.useCallback(
     (e: React.MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      didToggleMoveHistoryBoardFlip(selectedIndex);
+      if (isCurrent()) didToggleMoveHistoryBoardFlip(selectedIndex);
     },
-    [selectedIndex],
+    [isCurrent, selectedIndex],
   );
 
   const handleItemClick = React.useCallback(
     (index: number) => {
-      if (isDraggingRef.current) return;
+      if (!isCurrent() || isDraggingRef.current) return;
 
       if (snapshotIndex !== null) {
         setSnapshotIndex(null);
@@ -446,15 +450,17 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
       }
       didSelectVerboseTrackingEntity(index);
     },
-    [items.length, snapshotIndex],
+    [isCurrent, items.length, snapshotIndex],
   );
 
   React.useEffect(() => {
+    if (!isCurrent()) return;
     try {
       didOpenMoveHistoryPopup();
     } catch {}
 
     const unsubscribe = subscribeMoveHistoryPopupReload(() => {
+      if (!isCurrent()) return;
       const nextItems = readHistory();
       const latest = nextItems.length - 1;
       const index = selectedMoveIndex(latest);
@@ -468,11 +474,12 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
 
     return () => {
       unsubscribe();
+      if (!isCurrent()) return;
       try {
         didDismissMoveHistoryPopup();
       } catch {}
     };
-  }, []);
+  }, [isCurrent]);
 
   const getDistance = (index: number) => Math.abs(index - selectedIndex);
 

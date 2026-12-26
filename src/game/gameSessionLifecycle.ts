@@ -1,7 +1,7 @@
 import type { RouteState } from "../navigation/routeState";
 import { INVALID_SNAPSHOT_ROUTE_ERROR } from "../session/sessionErrors";
 import type { GameConnectionPort } from "./gameConnectionPort";
-import type { GameSessionState } from "./gameSessionState";
+import { GameSessionState, type SessionControls } from "./gameSessionState";
 import type {
   GameplayControlsPreset,
   RouteControlsPreset,
@@ -10,7 +10,7 @@ import type { subscribeToWagerState } from "./wagerState";
 
 interface SessionEffects {
   batch: <T>(work: () => T) => T;
-  currentRoute: () => RouteState;
+  controls: SessionControls;
   connection: Pick<
     GameConnectionPort,
     | "setupConnection"
@@ -38,12 +38,8 @@ interface SessionEffects {
     | "resetPlayersMetadataForSession"
     | "setBoardFlipped"
   >;
-  timers: { cancelVictoryClaim(): void; reset(matchId: null): void };
-  moves: { clearHistories(): void; resetProgress(): void };
-  clearTimeouts(): void;
-  resetRematchViewing(): void;
+  disposeResources(): void;
   setIslandButtonDimmed(value: boolean): void;
-  setAutomatchWaitingState(value: boolean): void;
   applyRouteControlsPreset(preset: RouteControlsPreset): void;
   applyGameplayControlsPreset(preset: GameplayControlsPreset): void;
   dismissNotificationBanner(): void;
@@ -69,59 +65,26 @@ export function createGameSessionLifecycle(
   session: GameSessionState,
   effects: SessionEffects,
 ) {
-  const { board, connection, timers, moves } = effects;
-  let unsubscribe: (() => void) | null = null;
-  let subscribing = false;
-
-  function subscribe() {
-    if (unsubscribe || subscribing) return;
-    subscribing = true;
-    try {
-      unsubscribe = effects.subscribeToWagerState(effects.onWagerChange);
-    } finally {
-      subscribing = false;
-    }
-  }
-
-  function resetBoard(preserveAutomatch: boolean) {
-    effects.clearTimeouts();
-    timers.cancelVictoryClaim();
-    session.botScoreReactionPlayedTurns.clear();
-    session.beginBoardRender(board.setBoardMetadataDisplaySwapped);
-    session.transition({
-      boardViewMode: "activeLive",
-      ...(session.isGameWithBot && { mode: "local" }),
-    });
-    effects.resetRematchViewing();
-    board.resetLocalHumanSeriesOpponentAvatar();
-    board.resetPlayersMetadataForSession();
-    board.setBoardFlipped(false);
-    effects.setIslandButtonDimmed(preserveAutomatch);
-  }
+  const { board, connection } = effects;
+  const route = session.activeRouteState;
+  let unsubscribe: (() => void) | undefined;
 
   function clearWagerView() {
     effects.setCurrentWagerMatch(null);
     connection.setWagerViewMatchId(null);
   }
 
-  function startRoute(route: RouteState, automatch: boolean) {
-    if (route.mode === "invite") session.transition({ mode: "onlinePlayer" });
-    if (automatch) {
-      session.isWaitingForInviteToGetAccepted = true;
-      effects.applyRouteControlsPreset("automatchTransition");
-      board.runMonsBoardAsDisplayWaitingAnimation();
-    }
-
+  function startRoute(automatch: boolean) {
     const { mode } = route;
     if (mode === "invite") {
-      effects.applyRouteControlsPreset("invite");
-      if (automatch) {
-        session.isWaitingForInviteToGetAccepted = true;
-        effects.setAutomatchWaitingState(true);
-        board.runMonsBoardAsDisplayWaitingAnimation();
-      } else if (!board.hasMonsBoardDisplayAnimationRunning()) {
+      session.transition({ mode: "onlinePlayer" });
+      session.isWaitingForInviteToGetAccepted = automatch;
+      effects.applyRouteControlsPreset(
+        automatch ? "automatchTransition" : "invite",
+      );
+      if (automatch) board.runMonsBoardAsDisplayWaitingAnimation();
+      else if (!board.hasMonsBoardDisplayAnimationRunning())
         effects.updateSquareTypes();
-      }
     } else {
       if (
         mode === "snapshot" &&
@@ -137,8 +100,6 @@ export function createGameSessionLifecycle(
       effects.applyRouteControlsPreset(lobby ? "lobby" : mode);
       if (mode === "watch") {
         session.transition({ mode: "watch" });
-        session.lastBotMoveTimestamp = 0;
-        session.consecutiveWatchAutomoveWorkerFailures = 0;
         effects.scheduleWatchAutomove();
       }
     }
@@ -150,49 +111,48 @@ export function createGameSessionLifecycle(
     if (mode !== "invite") effects.markContentReady(mode === "watch");
   }
 
-  async function go(override?: RouteState, skipAutojoin = false) {
+  function start(skipAutojoin = false, waitingInviteId?: string) {
+    if (session.disposed || unsubscribe)
+      throw new Error("game-session-already-used");
     effects.batch(() => {
-      session.cancelPreload();
-      const route = override ?? effects.currentRoute();
-      session.activeRouteState = route;
-      resetBoard(false);
-      session.resetMatch();
-      session.isWaitingForInviteToGetAccepted = false;
-      const automatch = !skipAutojoin && session.isAutomatchTarget(route);
-      session.pendingAutomatch = null;
-      session.flashbackMode = false;
-      session.clearInputsAndResult();
+      session.bindControls(effects.controls);
+      effects.setIslandButtonDimmed(false);
+      session.beginBoardRender(board.setBoardMetadataDisplaySwapped);
+      board.resetPlayersMetadataForSession();
       clearWagerView();
-      session.transition({ mode: "local" });
-      timers.reset(null);
-
-      board.setBotStrengthControlVisible(false);
-      effects.reloadHistory();
-      subscribe();
       board.setupBoard();
       board.setPreserveDisplayAnimation(false);
       effects.setupBotStrength();
       board.setBotStrengthControlVisible(false);
       effects.installSeed(route);
+      effects.reloadHistory();
+      const stop = effects.subscribeToWagerState(() => {
+        if (!session.disposed) effects.onWagerChange();
+      });
+      if (session.disposed) {
+        stop();
+        return;
+      }
+      unsubscribe = stop;
       if (skipAutojoin && route.mode === "invite" && route.inviteId) {
         connection.signInIfNeededAndConnectToGame(route.inviteId, false);
       } else {
         connection.setupConnection(false, route);
       }
-      startRoute(route, automatch);
+      startRoute(
+        !skipAutojoin && route.autojoin && route.inviteId === waitingInviteId,
+      );
     });
   }
 
-  function disposeGameSession(next?: RouteState) {
-    effects.batch(() => {
-      session.cancelPreload();
-      moves.clearHistories();
+  function dispose(next?: RouteState) {
+    if (session.disposed) return;
+    return effects.batch(() => {
       const automatchTarget = session.isAutomatchTarget(next);
       const automatch =
         automatchTarget && session.isWaitingForInviteToGetAccepted;
-      if (!automatch) session.pendingAutomatch = null;
       const waiting = board.hasMonsBoardDisplayAnimationRunning();
-      const { mode } = session.activeRouteState;
+      const { mode } = route;
       const manual =
         waiting &&
         (mode === "home" || mode === "event") &&
@@ -202,19 +162,15 @@ export function createGameSessionLifecycle(
         connection.hasPendingInviteCreationFor(next.inviteId);
       const preserveAnimation = automatchTarget || manual;
 
-      resetBoard(automatch);
       unsubscribe?.();
-      unsubscribe = null;
-      session.resetMatch();
-      session.isWaitingForInviteToGetAccepted = automatch;
-      session.transition({ mode: "local", selectedProblem: null });
-      moves.resetProgress();
-      session.flashbackMode = false;
-      session.clearInputsAndResult();
-      session.clearReactions();
-      timers.reset(null);
+      unsubscribe = undefined;
+      session.dispose();
+      effects.disposeResources();
+      board.setBoardMetadataDisplaySwapped(false);
+      board.resetLocalHumanSeriesOpponentAvatar();
+      board.setBoardFlipped(false);
+      effects.setIslandButtonDimmed(automatch);
       clearWagerView();
-
       effects.applyDisposedControlsPreset(automatch);
       board.setPreserveDisplayAnimation(preserveAnimation);
       board.stopMonsBoardAsDisplayAnimations();
@@ -226,6 +182,7 @@ export function createGameSessionLifecycle(
       board.removeHighlights();
       board.hideItemSelectionOrConfirmationOverlay();
       effects.reloadHistory();
+      return automatch ? (next?.inviteId ?? undefined) : undefined;
     });
   }
 
@@ -241,5 +198,47 @@ export function createGameSessionLifecycle(
     session.currentInputs = [];
   }
 
-  return { go, disposeGameSession, prepareCompletedMove };
+  return { start, dispose, prepareCompletedMove };
+}
+
+type SessionController = Pick<
+  ReturnType<typeof createGameSessionLifecycle>,
+  "start" | "dispose"
+>;
+
+export function createGameSessionHost<T extends SessionController>(
+  createController: (session: GameSessionState) => T,
+) {
+  let current: T | null = null;
+
+  function disposeGameSession(next?: RouteState) {
+    const previous = current;
+    current = null;
+    return previous?.dispose(next);
+  }
+
+  async function go(
+    route: RouteState,
+    skipAutojoin = false,
+    waitingInviteId?: string,
+  ) {
+    if (current)
+      waitingInviteId = disposeGameSession(skipAutojoin ? undefined : route);
+    const controller = createController(new GameSessionState(route));
+    current = controller;
+    try {
+      controller.start(skipAutojoin, waitingInviteId);
+    } catch (error) {
+      if (current === controller) disposeGameSession();
+      throw error;
+    }
+  }
+
+  return {
+    get current() {
+      return current;
+    },
+    go,
+    disposeGameSession,
+  };
 }

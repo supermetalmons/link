@@ -1,4 +1,6 @@
 import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { manaTurn } from "./fixtures/completedMatchPair.mjs";
+import { createEmptyMaterials } from "@mons/shared/mining";
 import { isSessionCreateRequest } from "@mons/shared/session-auth";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -598,6 +600,335 @@ test(
   },
 );
 
+/**
+ * @param {import("playwright").BrowserContext} context
+ * @param {string} origin
+ * @param {string} inviteId
+ * @param {string} [playerId]
+ */
+async function mockInvite(context, origin, inviteId, playerId) {
+  const hostId = playerId ?? "host";
+  const guestId = "guest";
+  const { hostMatch, guestMatch } = playerId
+    ? manaTurn(4)
+    : { hostMatch: null, guestMatch: null };
+  const metadata = {
+    inviteId,
+    revision: 1,
+    hostId,
+    guestId,
+    hostColor: hostMatch?.color ?? "white",
+    hostRematches: { state: "open", indices: [] },
+    guestRematches: { state: "open", indices: [] },
+    automatchStateHint: null,
+    eventId: null,
+    eventOwned: false,
+  };
+  const viewer = {
+    role: playerId ? "host" : "watch",
+    actorUid: playerId ?? null,
+    automatchOperationId: null,
+  };
+  const match = {
+    inviteId,
+    matchId: inviteId,
+    revision: 1,
+    hostPlayerId: hostId,
+    guestPlayerId: guestId,
+    hostMatch,
+    guestMatch,
+  };
+  const base = `/invites/${inviteId}`;
+  const reads = {
+    [`${base}/metadata`]: { ok: true, snapshot: metadata, viewer },
+    [`${base}/wagers`]: {
+      ok: true,
+      snapshot: { inviteId, revision: 1, wagers: {} },
+    },
+    [`${base}/matches/${inviteId}/snapshot`]: { ok: true, snapshot: match },
+  };
+  await context.route(`https://api.mons.link${base}/**`, (route) => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    const headers = {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Headers":
+        "Content-Type, Authorization, X-Mons-Data-Epoch",
+      "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+    };
+    if (request.method() === "OPTIONS")
+      return route.fulfill({ status: 204, headers });
+    const json =
+      pathname === `${base}/bootstrap`
+        ? {
+            ok: true,
+            schemaVersion: 1,
+            metadata,
+            viewer,
+            hasPendingProposal: false,
+            match,
+          }
+        : reads[pathname];
+    return json ? route.fulfill({ headers, json }) : route.fallback();
+  });
+  return Object.keys(reads);
+}
+
+test(
+  "resetting the profile on the same invite restarts the player session and frozen balance polling",
+  { timeout: 30_000 },
+  async () => {
+    await fixture(async ({ context, open, origin }) => {
+      await context.routeWebSocket("**/*", (socket) => socket.close());
+      const page = await open();
+      const inviteId = "profile-reset";
+      const hostId = await page.evaluate(
+        () => globalThis.requireSessionUser().uid,
+      );
+      await mockInvite(context, origin, inviteId, hostId);
+      let revision = 1;
+      await page.route("**/wagers/frozen/read?inventory=1", (route) => {
+        if (route.request().method() === "OPTIONS") return route.fallback();
+        return route.fulfill({
+          headers: { "Access-Control-Allow-Origin": origin },
+          json: {
+            ok: true,
+            playerUid: hostId,
+            revision,
+            frozen: { ...createEmptyMaterials(), dust: revision },
+          },
+        });
+      });
+      const app = await page.evaluateHandle(async (inviteId) => {
+        const { connection } = await import("/src/connection/connection.ts");
+        const { getGameControlsSnapshot } =
+          await import("/src/game/gameControlsStore.ts");
+        const { getCurrentRouteState } =
+          await import("/src/navigation/routeState.ts");
+        const { readFrozenMaterials } =
+          await import("/src/services/wagerMaterialsService.ts");
+        const { transition } =
+          await import("/src/session/AppSessionManager.ts");
+        connection.connectToInvite(inviteId);
+        return {
+          sessionId: () => getGameControlsSnapshot().context.sessionId,
+          reset: () =>
+            transition(getCurrentRouteState(), { resetProfileScope: true }),
+          readyDust: () => {
+            const context = connection.getActiveContextSnapshot();
+            const balance = readFrozenMaterials();
+            if (
+              context?.inviteId === inviteId &&
+              context.canWrite &&
+              balance.status === "ready"
+            )
+              return balance.materials.dust;
+          },
+        };
+      }, inviteId);
+      await page.waitForFunction((app) => app.readyDust() === 1, app);
+      const initial = await app.evaluate((app) => app.sessionId());
+      revision = 2;
+      await app.evaluate((app) => app.reset());
+      assert.notEqual(await app.evaluate((app) => app.sessionId()), initial);
+      await page.waitForFunction((app) => app.readyDust() === 2, app);
+    });
+  },
+);
+
+test(
+  "overlays and reconnects preserve play while a full transition discards history and late timer claims",
+  { timeout: 60_000 },
+  async () => {
+    await fixture(async ({ context, open, origin }) => {
+      await context.routeWebSocket("**/*", (socket) => socket.close());
+      const page = await open();
+      const inviteId = "session-invite";
+      const hostId = await page.evaluate(
+        () => globalThis.requireSessionUser().uid,
+      );
+      await mockInvite(context, origin, inviteId, hostId);
+      /** @type {string[]} */
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (
+          /match-scope-counters-not-baseline|lifecycle-counter-negative/.test(
+            message.text(),
+          )
+        )
+          errors.push(message.text());
+      });
+      const app = await page.evaluateHandle(
+        async ({ hostId, inviteId }) => {
+          const { connection } = await import("/src/connection/connection.ts");
+          const controller = await import("/src/game/gameController.ts");
+          const { getGameControlsSnapshot } =
+            await import("/src/game/gameControlsStore.ts");
+          const { getMoveHistorySelection } =
+            await import("/src/ui/controls/moveHistoryPopupStore.ts");
+          const { openEventModal, closeEventModal } =
+            await import("/src/ui/event/modalState.ts");
+          const { getLifecycleCounters } =
+            await import("/src/lifecycle/lifecycleDiagnostics.ts");
+          const { transitionToHome } =
+            await import("/src/session/AppSessionManager.ts");
+          /** @type {PromiseWithResolvers<{ok: true}>} */
+          const claim = Promise.withResolvers();
+          let claims = 0;
+          connection.claimVictoryByTimer = () => {
+            claims++;
+            return claim.promise;
+          };
+          return {
+            enter: () => connection.connectToInvite(inviteId),
+            reconnect: () => connection.connectToGame(hostId, inviteId, false),
+            contextId: () => connection.getActiveContextSnapshot()?.contextId,
+            home: () => transitionToHome(),
+            openEventModal,
+            closeEventModal,
+            request: () => {
+              controller.didClickClaimVictoryByTimerButton();
+              return claims;
+            },
+            resolve: () => claim.resolve({ ok: true }),
+            state: () => {
+              const { sessionId, isGameOver } =
+                getGameControlsSnapshot().context;
+              return {
+                sessionId,
+                isGameOver,
+                selected: getMoveHistorySelection(),
+                firstMove: controller.getFenForMoveHistoryIndex(1),
+              };
+            },
+            counters: getLifecycleCounters,
+          };
+        },
+        { hostId, inviteId },
+      );
+      const baseline = await app.evaluate((app) => app.counters());
+      const state = () => app.evaluate((app) => app.state());
+      const enter = async () => {
+        await app.evaluate((app) => app.enter());
+        await page
+          .getByRole("button", { name: "Resign", exact: true })
+          .waitFor();
+      };
+      await enter();
+      const initial = await state();
+      assert.ok(initial.firstMove);
+      await app.evaluate((app) => app.openEventModal("tournament"));
+      await page.waitForURL(`${origin}/${inviteId}?event=tournament`);
+      assert.deepEqual(await state(), initial);
+      await app.evaluate((app) => app.closeEventModal());
+      assert.equal(await app.evaluate((app) => app.request()), 1);
+      await page
+        .getByRole("button", { name: "Move History", exact: true })
+        .click();
+      await page.getByText("1.", { exact: true }).locator("../..").click();
+      const prior = await app.evaluate((app) => app.contextId());
+      await app.evaluate((app) => app.reconnect());
+      await page.waitForFunction(
+        ({ app, prior }) => {
+          const id = app.contextId();
+          return id !== undefined && id !== prior;
+        },
+        { app, prior },
+      );
+      assert.deepEqual(await state(), { ...initial, selected: 1 });
+      const selectedMove = page.locator('[aria-current="step"]');
+      await selectedMove.waitFor();
+      await app.evaluate((app) => app.home());
+      await selectedMove.waitFor({ state: "detached" });
+      const home = await state();
+      assert.notEqual(home.sessionId, initial.sessionId);
+      assert.equal(home.selected, null);
+      assert.equal(home.firstMove, null);
+      const counters = await app.evaluate((app) => app.counters());
+      assert.equal(counters.connectionObservers, baseline.connectionObservers);
+      assert.equal(counters.boardDomListeners, baseline.boardDomListeners);
+      assert.equal(counters.gameTimeouts, baseline.gameTimeouts);
+      await enter();
+      const reopened = await state();
+      assert.notEqual(reopened.sessionId, initial.sessionId);
+      assert.deepEqual(reopened, { ...initial, sessionId: reopened.sessionId });
+      await app.evaluate((app) => app.resolve());
+      assert.deepEqual(await state(), reopened);
+      assert.equal(await app.evaluate((app) => app.request()), 2);
+      assert.equal((await state()).isGameOver, true);
+      assert.deepEqual(errors, []);
+    });
+  },
+);
+
+test(
+  "resetting the same starting position terminates its pending bot worker and accepts a fresh move",
+  { timeout: 30_000 },
+  async () => {
+    await fixture(async ({ open }) => {
+      const page = await open();
+      await page.route("**/automoveWorker.ts*", (route) =>
+        route.fulfill({
+          contentType: "text/javascript",
+          body: `self.onmessage = async ({data: {id, fen}}) => {
+            const response = await fetch("/__suggestion", {method: "POST", body: fen});
+            if (response.status === 204) return;
+            const inputs = await response.json();
+            self.postMessage({type: "result", id, result: {kind: "suggestion", inputs}});
+          };`,
+        }),
+      );
+      let requests = 0;
+      await page.route("**/__suggestion", (route) =>
+        ++requests === 1
+          ? route.fulfill({ status: 204 })
+          : route.fulfill({
+              json: [
+                { kind: "position", position: { row: 10, column: 5 } },
+                { kind: "position", position: { row: 9, column: 4 } },
+              ],
+            }),
+      );
+      const app = await page.evaluateHandle(async () => {
+        const controller = await import("/src/game/gameController.ts");
+        const { transitionToHome } =
+          await import("/src/session/AppSessionManager.ts");
+        return {
+          play: controller.didClickAutomoveButton,
+          reset: () => transitionToHome({ forceMatchScopeReset: true }),
+          firstMove: () => controller.getFenForMoveHistoryIndex(1),
+        };
+      });
+      const play = () =>
+        Promise.all([
+          page.waitForEvent("worker", (worker) =>
+            worker.url().includes("automoveWorker"),
+          ),
+          page.waitForResponse("**/__suggestion"),
+          app.evaluate((app) => app.play()),
+        ]);
+      const [first, pending] = await play();
+      assert.equal(pending.status(), 204);
+      const fen = pending.request().postData();
+      assert.ok(fen);
+      await Promise.all([
+        first.waitForEvent("close", { timeout: 3_000 }),
+        app.evaluate((app) => app.reset()),
+      ]);
+      assert.equal(await app.evaluate((app) => app.firstMove()), null);
+      const [second, response] = await play();
+      assert.notEqual(first, second);
+      assert.equal(response.request().postData(), fen);
+      await page
+        .locator('#itemsLayer [data-asset-type="drainer"][x="400"][y="900"]')
+        .waitFor();
+      assert.ok(await app.evaluate((app) => app.firstMove()));
+      assert.equal(requests, 2);
+    });
+  },
+);
+
 for (const [scenario, name] of [
   [
     "failed",
@@ -623,102 +954,8 @@ for (const [scenario, name] of [
   test(name, { timeout: 60_000 }, async () => {
     await fixture(async ({ context, open, origin, revoked }) => {
       const inviteId = "recovery-invite";
-      const bootstrapPath = `/invites/${inviteId}/bootstrap`;
-      const metadataPath = `/invites/${inviteId}/metadata`;
-      const wagersPath = `/invites/${inviteId}/wagers`;
-      const matchPath = `/invites/${inviteId}/matches/${inviteId}/snapshot`;
       await context.routeWebSocket("**/*", (socket) => socket.close());
-      await context.route(
-        `https://api.mons.link/invites/${inviteId}/**`,
-        async (route) => {
-          const request = route.request();
-          const pathname = new URL(request.url()).pathname;
-          const headers = {
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Headers":
-              "Content-Type, Authorization, X-Mons-Data-Epoch",
-            "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-          };
-          if (request.method() === "OPTIONS")
-            return route.fulfill({ status: 204, headers });
-          let json;
-          if (pathname === bootstrapPath) {
-            json = {
-              ok: true,
-              schemaVersion: 1,
-              metadata: {
-                inviteId,
-                revision: 1,
-                hostId: "host",
-                guestId: "guest",
-                hostColor: "white",
-                hostRematches: { state: "open", indices: [] },
-                guestRematches: { state: "open", indices: [] },
-                automatchStateHint: null,
-                eventId: null,
-                eventOwned: false,
-              },
-              viewer: {
-                role: "watch",
-                actorUid: null,
-                automatchOperationId: null,
-              },
-              hasPendingProposal: false,
-              match: {
-                inviteId,
-                matchId: inviteId,
-                revision: 1,
-                hostPlayerId: "host",
-                guestPlayerId: "guest",
-                hostMatch: null,
-                guestMatch: null,
-              },
-            };
-          } else if (pathname === metadataPath) {
-            json = {
-              ok: true,
-              snapshot: {
-                inviteId,
-                revision: 1,
-                hostId: "host",
-                guestId: "guest",
-                hostColor: "white",
-                hostRematches: { state: "open", indices: [] },
-                guestRematches: { state: "open", indices: [] },
-                automatchStateHint: null,
-                eventId: null,
-                eventOwned: false,
-              },
-              viewer: {
-                role: "watch",
-                actorUid: null,
-                automatchOperationId: null,
-              },
-            };
-          } else if (pathname === wagersPath) {
-            json = {
-              ok: true,
-              snapshot: { inviteId, revision: 1, wagers: {} },
-            };
-          } else if (pathname === matchPath) {
-            json = {
-              ok: true,
-              snapshot: {
-                inviteId,
-                matchId: inviteId,
-                revision: 1,
-                hostPlayerId: "host",
-                guestPlayerId: "guest",
-                hostMatch: null,
-                guestMatch: null,
-              },
-            };
-          } else {
-            return route.fallback();
-          }
-          return route.fulfill({ status: 200, headers, json });
-        },
-      );
+      const readPaths = await mockInvite(context, origin, inviteId);
       const first = await open();
       /** @type {string[]} */
       const errors = [];
@@ -889,7 +1126,7 @@ for (const [scenario, name] of [
       const firstReload = first.waitForEvent("framenavigated", {
         predicate: (frame) => frame === first.mainFrame(),
       });
-      const resumedReads = [metadataPath, wagersPath, matchPath].map((path) =>
+      const resumedReads = readPaths.map((path) =>
         first.waitForResponse(
           (response) =>
             new URL(response.url()).pathname === path &&

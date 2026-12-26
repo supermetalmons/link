@@ -5,9 +5,11 @@ import {
   preloadRematchSeriesScores,
   type RematchSeriesNavigatorItem,
 } from "../../game/gameController";
+import { getSessionGuard } from "../../game/matchSession";
 import { subscribeMoveHistoryPopupReload } from "./moveHistoryPopupStore";
 
 type RematchSeriesOptions = {
+  sessionId: number;
   setMatchScopedTimeout: (callback: () => void, delay: number) => number;
   clearTrackedMatchScopedTimeout: (timeoutId: number | null) => void;
 };
@@ -29,12 +31,13 @@ const hasMissingHistoricalScores = (items: RematchSeriesNavigatorItem[]) =>
   );
 
 export function useRematchSeries({
+  sessionId,
   setMatchScopedTimeout,
   clearTrackedMatchScopedTimeout,
 }: RematchSeriesOptions) {
   const [, setHistoryUiVersion] = useState(0);
-  const [isSelecting, setIsSelecting] = useState(false);
-  const selectionLockRef = useRef(false);
+  const [selectingSession, setSelectingSession] = useState<number | null>(null);
+  const selectionLockRef = useRef<number | null>(null);
 
   useEffect(() => {
     return subscribeMoveHistoryPopupReload(() => {
@@ -48,6 +51,7 @@ export function useRematchSeries({
   useEffect(() => {
     if (matchesKey === "") return;
 
+    const isCurrent = getSessionGuard();
     let isDisposed = false;
     let retryTimeoutId: number | null = null;
     let retryCount = 0;
@@ -59,7 +63,7 @@ export function useRematchSeries({
       } catch {
         didChange = false;
       }
-      if (isDisposed) return;
+      if (isDisposed || !isCurrent()) return;
       if (didChange) setHistoryUiVersion((value) => value + 1);
       if (!hasMissingHistoricalScores(readRematchSeriesItems())) return;
       if (retryCount >= 8) return;
@@ -78,20 +82,30 @@ export function useRematchSeries({
         clearTrackedMatchScopedTimeout(retryTimeoutId);
       }
     };
-  }, [clearTrackedMatchScopedTimeout, matchesKey, setMatchScopedTimeout]);
+  }, [
+    clearTrackedMatchScopedTimeout,
+    matchesKey,
+    sessionId,
+    setMatchScopedTimeout,
+  ]);
 
-  const selectMatch = useCallback(async (matchId: string) => {
-    if (selectionLockRef.current) return;
+  const selectMatch = useCallback(
+    async (matchId: string) => {
+      if (selectionLockRef.current === sessionId) return;
 
-    selectionLockRef.current = true;
-    setIsSelecting(true);
-    try {
-      await didSelectRematchSeriesMatch(matchId);
-    } finally {
-      selectionLockRef.current = false;
-      setIsSelecting(false);
-    }
-  }, []);
+      selectionLockRef.current = sessionId;
+      setSelectingSession(sessionId);
+      try {
+        await didSelectRematchSeriesMatch(matchId);
+      } finally {
+        if (selectionLockRef.current === sessionId) {
+          selectionLockRef.current = null;
+          setSelectingSession(null);
+        }
+      }
+    },
+    [sessionId],
+  );
 
-  return { items, isSelecting, selectMatch };
+  return { items, isSelecting: selectingSession === sessionId, selectMatch };
 }

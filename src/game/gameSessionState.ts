@@ -3,7 +3,10 @@ import type { Problem } from "../content/problems";
 import type { RouteState } from "../navigation/routeState";
 import type { Location } from "../utils/gameModels";
 import type { BoardViewMode } from "./boardViewPolicy";
-import type { GameControlsContext } from "./gameControlsModel";
+import {
+  createGameControlsContext,
+  type GameControlsContext,
+} from "./gameControlsModel.ts";
 
 const reconnectCooldownMs = 3_000;
 
@@ -20,7 +23,7 @@ type SessionView = {
   isGameOver: boolean;
 };
 
-type SessionControls = {
+export type SessionControls = {
   getCurrentSessionId(): number;
   isSeriesEnded(): boolean;
   updateGameControlsContext(context: GameControlsContext): void;
@@ -34,7 +37,8 @@ export class GameSessionState {
     isWaitingForRematchResponse: false,
     isGameOver: false,
   };
-  private controls?: SessionControls;
+  private controls: SessionControls | undefined;
+  private closed = false;
   activeRouteState: RouteState;
   pendingAutomatch: PendingAutomatch | null = null;
   isWaitingForInviteToGetAccepted = false;
@@ -107,7 +111,26 @@ export class GameSessionState {
     return this.view.isWaitingForRematchResponse;
   }
 
+  get disposed() {
+    return this.closed;
+  }
+
+  dispose() {
+    if (this.closed) return;
+    this.closed = true;
+    const controls = this.controls;
+    this.controls = undefined;
+    this.cancelRematchScoresPreload?.();
+    this.cancelRematchScoresPreload = null;
+    if (controls)
+      controls.updateGameControlsContext({
+        ...createGameControlsContext(),
+        sessionId: controls.getCurrentSessionId(),
+      });
+  }
+
   bindControls(controls: SessionControls) {
+    if (this.closed) throw new Error("game-session-disposed");
     this.controls = controls;
     this.refreshControls();
   }
@@ -144,12 +167,6 @@ export class GameSessionState {
       route.autojoin &&
       route.inviteId === inviteId
     );
-  }
-
-  cancelPreload() {
-    this.initialWagersMatchId = null;
-    this.cancelRematchScoresPreload?.();
-    this.cancelRematchScoresPreload = null;
   }
 
   beginReconnect(inviteId: string, now: number): boolean {
@@ -197,31 +214,9 @@ export class GameSessionState {
     });
   }
 
-  resetMatch() {
-    this.wagerOutcomeAnimationAllowed = false;
-    this.wagerMatchId = null;
-    this.didStartLocalGame = false;
-    this.isReconnect = false;
-    this.didConnect = false;
-    this.resetReconnectRequest();
-    this.isInviteBotIntoLocalGameUnavailable = false;
-    this.didMakeFirstLocalPlayerMoveOnLocalBoard = false;
-    this.transition({
-      mode: this.isWatchOnly ? "watch" : "local",
-      isWaitingForRematchResponse: false,
-      isGameOver: false,
-    });
-  }
-
   clearInputsAndResult() {
     this.resignedColor = undefined;
     this.winnerByTimerColor = undefined;
     this.currentInputs = [];
-  }
-
-  clearReactions() {
-    this.lastReactionTime = 0;
-    this.lastBotMoveTimestamp = 0;
-    this.processedVoiceReactions.clear();
   }
 }

@@ -1267,6 +1267,82 @@ test(
 );
 
 test(
+  "reopening the same series isolates pending selections and score retries by session",
+  { timeout: 60000 },
+  async () => {
+    await fixture(async (page) => {
+      await page.evaluate(
+        (items) => window.bottomControlsHarness.publishRematches(items),
+        [
+          rematchItem("previous"),
+          rematchItem("live", {
+            index: 1,
+            isActiveMatch: true,
+            isSelected: true,
+          }),
+        ],
+      );
+      const previous = rematchButtons(page).first();
+      const select = () =>
+        previous.evaluate(
+          /** @param {HTMLButtonElement} button */ (button) =>
+            window.bottomControlsHarness.run(() => button.click()),
+        );
+      await select();
+      assert.equal(await previous.isDisabled(), true);
+      const timers = await page.evaluate(async () => {
+        const { incrementSessionEpoch } =
+          await import("/src/game/matchSession.ts");
+        const harness = window.bottomControlsHarness;
+        incrementSessionEpoch();
+        harness.resetMatch();
+        await harness.respondRematchPreload(0);
+        return harness.counters().uiTimeouts;
+      });
+      assert.equal(timers, 0);
+      await page.evaluate(async () => {
+        const { beginMatchSession } = await import("/src/game/matchSession.ts");
+        const { run, controlsStore } = window.bottomControlsHarness;
+        const { sessionId } = beginMatchSession();
+        run(() => controlsStore.updateGameControlsContext({ sessionId }));
+      });
+      assert.equal(await previous.isDisabled(), false);
+      await select();
+      assert.equal(await previous.isDisabled(), true);
+      await page.evaluate(() =>
+        window.bottomControlsHarness.respondRematchSelection(0, false),
+      );
+      assert.equal(await previous.isDisabled(), true);
+      await page.clock.runFor(650);
+      const requests = await page.evaluate(() => {
+        const { rematchSelections, rematchPreloads } =
+          window.bottomControlsHarness.environment;
+        return {
+          selections: rematchSelections.map(({ matchId }) => matchId),
+          preloads: rematchPreloads.length,
+        };
+      });
+      assert.deepEqual(requests, {
+        selections: ["previous", "previous"],
+        preloads: 2,
+      });
+      await page.evaluate(async () => {
+        const harness = window.bottomControlsHarness;
+        await harness.respondRematchSelection(1, true);
+        await harness.respondRematchPreload(1, [
+          { matchId: "previous", whiteScore: 15, blackScore: 9 },
+        ]);
+      });
+      assert.equal(await previous.isDisabled(), false);
+      assert.deepEqual(await previous.locator("span").allTextContents(), [
+        "9",
+        "15",
+      ]);
+    });
+  },
+);
+
+test(
   "rematch selection locks simultaneous clicks and only changes the active indicator on success",
   { timeout: 60000 },
   async () => {

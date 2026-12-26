@@ -607,6 +607,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   useEffect(() => clearAllMatchScopedTimeouts, [clearAllMatchScopedTimeouts]);
 
   const rematchSeries = useRematchSeries({
+    sessionId: context.sessionId,
     setMatchScopedTimeout,
     clearTrackedMatchScopedTimeout,
   });
@@ -944,7 +945,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
         return;
       }
       const currentTarget = getCurrentTarget();
-      if (currentTarget.mode !== "home" || currentTarget.path !== "") {
+      if (currentTarget?.mode !== "home" || currentTarget.path !== "") {
         return;
       }
       didSelectPuzzle(selectedProblem);

@@ -528,7 +528,9 @@ test("toolbar delegates automatch state, deadlines, and requests to its feature 
 test("control domains use neutral ports and contain no disabled badge path", () => {
   const readSource = (/** @type {string | URL} */ path) =>
     readFileSync(new URL(path, import.meta.url), "utf8");
-  const controller = readSource("../src/game/gameController.ts");
+  const controller =
+    readSource("../src/game/gameController.ts") +
+    readSource("../src/game/gameSessionController.ts");
   const board = readSource("../src/game/board.ts");
   const bottomControls = readSource("../src/ui/BottomControls.tsx");
   const bottomControlsStyles = readSource("../src/ui/BottomControlsStyles.tsx");
