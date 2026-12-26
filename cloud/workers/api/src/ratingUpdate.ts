@@ -6,7 +6,8 @@ import {
   inviteProjectionState,
 } from "@mons/shared/invite-records";
 import { isAutoInviteId } from "@mons/shared/ids";
-import { readGameplayMatchPair } from "./gameplayMatchReads.ts";
+import { CompletionReviewRequired } from "./matchCompletionReview.ts";
+import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
 import {
   type RatingUpdateRequest,
   type RatingUpdateResponse,
@@ -16,10 +17,12 @@ import { TELEGRAM_AUTOMATCH_VERSION } from "../../../runtime/telegram/automatchS
 import { AuthApiFailure } from "./authErrors.ts";
 import { buildHistoricalMatchPair } from "./historicalMatches.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
-import type {
-  RatingRepairData,
-  RatingRepository,
-  RatingUpdateData,
+import {
+  ratingParticipantOrder,
+  type RatingCommitGuard,
+  type RatingRepairData,
+  type RatingRepository,
+  type RatingUpdateData,
 } from "./ratingContracts.ts";
 import type {
   RatingTelegramProjectionTask,
@@ -31,7 +34,7 @@ import type {
 } from "./profileGameProjectionTasks.ts";
 import { authorizeMatchPlayer } from "./matchAdmission.ts";
 import {
-  buildEventProgressPlan,
+  buildRatingEventProgressPlan,
   type EventProgressPlan,
 } from "./eventProgressCodec.ts";
 import {
@@ -39,12 +42,14 @@ import {
   FEB_CHALLENGE_START_UTC,
   buildRatingPlan,
   readMatchRecord,
+  selectScoreGame,
   resolveRatingResult,
 } from "./ratingPlan.ts";
 
 const RATING_UPDATE_LEASE_MS = 30_000;
 export type RatingUpdateDependencies = {
   assertMutationAllowed?: () => Promise<void>;
+  commitIfCurrent?: RatingCommitGuard;
   createOwnerToken?: (uid: string) => string;
   enqueueEventProgress?: (plan: EventProgressPlan) => Promise<void>;
   enqueueProfileGameProjection?: (
@@ -125,14 +130,7 @@ async function repairRatingSideEffects(
   nowMs: number,
 ): Promise<EventProgressPlan | null> {
   const progress = eventId
-    ? await buildEventProgressPlan(
-        {
-          eventId,
-          sourceKey: `rating:${request.inviteId}:${request.matchId}`,
-          reason: "match-rating-updated",
-        },
-        nowMs,
-      )
+    ? await buildRatingEventProgressPlan(eventId, request, nowMs)
     : null;
   if (progress) {
     await assertMutationAllowed?.();
@@ -241,14 +239,6 @@ export async function updateRatings(
   ) {
     throw new AuthApiFailure(403, "permission-denied", "permission-denied");
   }
-  const eventMetadata = inviteRatingEvent(invite);
-  const progressEventId =
-    eventMetadata.isEventMatch &&
-    eventMetadata.eventOwned &&
-    eventMetadata.eventId
-      ? eventMetadata.eventId
-      : null;
-  const now = dependencies.now || Date.now;
   const existing = await repository.readRatingUpdate(operationId);
   if (existing?.status === "blocked")
     throw new AuthApiFailure(
@@ -256,30 +246,42 @@ export async function updateRatings(
       "failed-precondition",
       "rating-operation-blocked",
     );
-  if (
-    existing &&
-    (existing.inviteId !== request.inviteId ||
-      existing.matchId !== request.matchId)
-  ) {
-    throw new AuthApiFailure(503, "unavailable", "rating-completion-conflict");
-  }
   if (completed === true || existing?.status === "done") {
+    if (existing && ratingParticipantOrder(existing, request) === "conflict")
+      throw new CompletionReviewRequired(
+        "rating-identity-conflict",
+        "rating-completion-conflict",
+      );
     return finishRatingUpdate(
       request,
       operationId,
       { kind: "observed", data: existing },
       repository,
       dependencies,
-      progressEventId,
-      now(),
+      inviteRatingEvent(invite).eventId,
+      (dependencies.now || Date.now)(),
     );
   }
-  const [playerValue, opponentValue] = await readGameplayMatchPair(repository, {
+  if (!isRegisteredMatch(invite, request.inviteId, request.matchId))
+    throw new AuthApiFailure(404, "not-found", "match-not-found");
+  const {
+    playerMatch: playerValue,
+    opponentMatch: opponentValue,
+    ratingDisposition,
+  } = await repository.readMatchPair({
     inviteId: request.inviteId,
     matchId: request.matchId,
     playerId: request.playerId,
     opponentId: request.opponentId,
+    forRating: true,
   });
+  if (ratingDisposition === "waiting") return { ok: true, skipped: true };
+  if (ratingDisposition === "review")
+    throw new AuthApiFailure(
+      409,
+      "failed-precondition",
+      "rating-operation-blocked",
+    );
   const playerMatch = readMatchRecord(playerValue);
   const opponentMatch = readMatchRecord(opponentValue);
   const { hostId: hostPlayerId, guestId: guestPlayerId } =
@@ -304,20 +306,70 @@ export async function updateRatings(
   if (!historicalMatchPair) {
     throw failedPrecondition("something is wrong with the game state.");
   }
-  const result = resolveRatingResult(playerMatch, opponentMatch);
+  return commitResolvedRating(
+    {
+      historicalMatchPair,
+      invite,
+      playerMatch,
+      opponentMatch,
+      request,
+      result: resolveRatingResult(playerMatch, opponentMatch),
+    },
+    { kind: "participant", uid: identity.uid },
+    repository,
+    dependencies,
+  );
+}
+
+type ResolvedRating = Pick<
+  Parameters<typeof buildRatingPlan>[0],
+  | "historicalMatchPair"
+  | "invite"
+  | "playerMatch"
+  | "opponentMatch"
+  | "request"
+  | "result"
+>;
+
+export async function commitResolvedRating(
+  match: ResolvedRating,
+  origin: { kind: "participant"; uid: string } | { kind: "match-effect" },
+  repository: RatingRepository,
+  dependencies: RatingUpdateDependencies,
+): Promise<RatingUpdateResponse> {
+  const { request, invite } = match;
+  const operationId = `${request.inviteId}__${request.matchId}`;
+  const eventMetadata = inviteRatingEvent(invite);
+  const progressEventId =
+    origin.kind === "participant" ? eventMetadata.eventId : null;
+  const ownerUid =
+    origin.kind === "participant" ? origin.uid : "system:match-completion";
+  const now = dependencies.now || Date.now;
   const ownerToken = (
     dependencies.createOwnerToken ||
     ((uid: string) => `${uid}_${crypto.randomUUID()}`)
-  )(identity.uid);
+  )(ownerUid);
+  const scoreGame = selectScoreGame(match.playerMatch, match.opponentMatch);
   const lease = await repository.tryAcquireRatingLease({
     inviteId: request.inviteId,
     matchId: request.matchId,
     opponentId: request.opponentId,
     ownerToken,
-    ownerUid: identity.uid,
+    ownerUid,
     playerId: request.playerId,
     leaseMs: RATING_UPDATE_LEASE_MS,
   });
+  const order = lease.data && ratingParticipantOrder(lease.data, request);
+  if (lease.status === "identity-conflict" || order === "conflict")
+    throw new CompletionReviewRequired(
+      "rating-identity-conflict",
+      "rating-completion-conflict",
+    );
+  if (lease.status === "blocked" || lease.data?.status === "blocked")
+    throw new CompletionReviewRequired(
+      "rating-blocked",
+      "rating-operation-blocked",
+    );
   if (lease.status === "done") {
     return finishRatingUpdate(
       request,
@@ -329,15 +381,23 @@ export async function updateRatings(
       now(),
     );
   }
-  if (lease.status === "blocked")
-    throw new AuthApiFailure(
-      409,
-      "failed-precondition",
-      "rating-operation-blocked",
-    );
   if (lease.status !== "acquired") {
     return { ok: true, skipped: true };
   }
+  const ordered: ResolvedRating =
+    order === "reversed"
+      ? {
+          ...match,
+          request: {
+            ...request,
+            playerId: request.opponentId,
+            opponentId: request.playerId,
+          },
+          playerMatch: match.opponentMatch,
+          opponentMatch: match.playerMatch,
+          result: match.result === "win" ? "gg" : "win",
+        }
+      : match;
   const wager = await repository.readWagerAgreement(
     request.inviteId,
     request.matchId,
@@ -346,26 +406,24 @@ export async function updateRatings(
     {
       inviteId: request.inviteId,
       matchId: request.matchId,
-      opponentId: request.opponentId,
+      opponentId: ordered.request.opponentId,
       operationId,
       ownerToken,
-      playerId: request.playerId,
+      playerId: ordered.request.playerId,
     },
     (player, opponent) => {
       return buildRatingPlan({
-        historicalMatchPair,
-        invite,
+        ...ordered,
+        scoreGame,
         wager,
         matchId: request.matchId,
         nowMs: now(),
         opponent,
-        opponentMatch,
         player,
-        playerMatch,
-        request,
-        result,
+        recordEventProgress: origin.kind === "participant",
       });
     },
+    dependencies.commitIfCurrent,
   );
   if (finalized.status === "lost") {
     return { ok: true, skipped: true };

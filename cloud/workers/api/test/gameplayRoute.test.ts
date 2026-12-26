@@ -7,6 +7,7 @@ import type { TestGameplayRepository as GameplayRepository } from "./wagerFrozen
 import {
   attachMemoryWagerFrozenStore,
   createTestWagerReservationRuntime,
+  readOpenWagerPair,
 } from "./wagerFrozenTestUtils.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -243,7 +244,7 @@ function repository(
 function wagerRepository(
   overrides: Partial<GameplayRepository> = {},
 ): GameplayRepository {
-  const value = repository(overrides);
+  const value = repository({ readMatchPair: readOpenWagerPair, ...overrides });
   const transactState = value.transactState;
   value.transactState = async (path, updater, signal) => {
     assert.doesNotMatch(path, /^(?:gameplayMutationLocks|matchTimerStarts)\//);
@@ -290,7 +291,7 @@ async function modernWagerProposal(
     operationId: await createOperationId(
       "send",
       "invite",
-      "match",
+      "invite",
       uid,
       material,
       String(count),
@@ -298,7 +299,7 @@ async function modernWagerProposal(
     reservationOperationId: await createWagerReservationOperationId(
       "send",
       "invite",
-      "match",
+      "invite",
       uid,
     ),
   };
@@ -2100,45 +2101,31 @@ test("routes wager cancellation and decline to their exact proposal owners", asy
   const run = async (
     path: "/wagers/proposals/cancel" | "/wagers/proposals/decline",
   ) => {
-    const transactionPaths: string[] = [];
+    const writes: Record<string, unknown>[] = [];
     const hostProposal = await modernWagerProposal("host", "dust", 1);
     const guestProposal = await modernWagerProposal("guest", "ice", 2);
-    let wager: unknown = wagerRecordFixture({
-      proposals: { host: hostProposal, guest: guestProposal },
-    });
-    const mining: Record<string, unknown> = {
-      host: miningWithProposal(hostProposal),
-      guest: miningWithProposal(guestProposal),
+    const values: Record<string, unknown> = {
+      "invites/invite": { hostId: "host", guestId: "guest" },
+      "invites/invite/wagers/invite": wagerRecordFixture({
+        proposals: { host: hostProposal, guest: guestProposal },
+      }),
+      "reservations/host": miningWithProposal(hostProposal),
+      "reservations/guest": miningWithProposal(guestProposal),
     };
     const response = await handleGameplayRoute(
-      request(path, { body: { inviteId: "invite", matchId: "match" } }),
+      request(path, { body: { inviteId: "invite", matchId: "invite" } }),
       env,
       context(),
       {
         repository: wagerRepository({
           readProfileOwnershipSnapshot: async (query) =>
             ownershipForLogins(query, (uid) => `profile-${uid}`),
-          readState: async (readPath) => {
-            if (readPath === "invites/invite") {
-              return { hostId: "host", guestId: "guest" };
-            }
-            if (readPath === "reservations/host") return mining.host;
-            if (readPath === "reservations/guest") return mining.guest;
-            return wager;
+          readState: async (key) => values[key] ?? null,
+          patchStateRoot: async (updates) => {
+            writes.push(updates);
+            Object.assign(values, updates);
           },
-          transactState: async (transactionPath, updater) => {
-            transactionPaths.push(transactionPath);
-            const uid = transactionPath.includes("/host/") ? "host" : "guest";
-            const current = transactionPath.startsWith("invites/")
-              ? wager
-              : mining[uid];
-            const result = applyTransaction(updater, current);
-            if (result.committed) {
-              if (transactionPath.startsWith("invites/")) wager = result.value;
-              else mining[uid] = result.value;
-            }
-            return result;
-          },
+          transactState: async () => assert.fail("split wager write"),
         }),
         verifyIdentity: async () => ({
           uid: "host",
@@ -2147,123 +2134,70 @@ test("routes wager cancellation and decline to their exact proposal owners", asy
     );
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { ok: true });
-    return transactionPaths;
+    const target = path.endsWith("cancel") ? "host" : "guest";
+    const key = "reservations/" + target;
+    assert.equal(writes.length, 1);
+    assert.deepEqual(Object.keys(writes[0]!).sort(), [
+      "invites/invite/wagers/invite",
+      key,
+    ]);
+    assert.deepEqual(values[key], {
+      frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
+      operations: {},
+    });
   };
 
-  assert.deepEqual(await run("/wagers/proposals/cancel"), [
-    "invites/invite/wagers/match",
-    "reservations/host",
-    "reservations/host",
-  ]);
-  assert.deepEqual(await run("/wagers/proposals/decline"), [
-    "invites/invite/wagers/match",
-    "reservations/guest",
-    "reservations/guest",
-  ]);
+  await run("/wagers/proposals/cancel");
+  await run("/wagers/proposals/decline");
 });
 
 test("routes wager send and accept through the authenticated gameplay surface", async () => {
-  const send = await handleGameplayRoute(
-    request("/wagers/proposals/send", {
-      body: {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 2,
-      },
-    }),
-    env,
-    context(),
-    {
-      repository: wagerRepository({
-        readProfileOwnershipSnapshot: async (query) =>
-          ownershipForLogins(query, (uid) => `profile-${uid}`),
-        getMiningMaterials: async (_profileId) => {
-          return { dust: 2, slime: 0, gum: 0, metal: 0, ice: 0 };
-        },
-        readState: async (path) =>
-          path === "invites/invite"
-            ? { hostId: "host", guestId: "guest" }
-            : null,
-        transactState: async (path, updater) =>
-          applyTransaction(
-            updater,
-            path.startsWith("reservations/")
-              ? {
-                  frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-                }
-              : null,
-          ),
-      }),
-      verifyIdentity: async () => ({
-        uid: "host",
-      }),
-      wager: { now: () => 100 },
-    },
-  );
-  assert.equal(send.status, 200);
-  assert.deepEqual(await send.json(), { ok: true, count: 2 });
-
-  const guestProposal = await modernWagerProposal("guest", "dust", 2);
-  let acceptWager: unknown = wagerRecordFixture({
-    proposals: { guest: guestProposal },
-  });
-  let acceptMining: unknown = {
-    frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
+  const values: Record<string, unknown> = {
+    "invites/invite": { hostId: "host", guestId: "guest" },
   };
-  let guestMining: unknown = miningWithProposal(guestProposal);
-  const accept = await handleGameplayRoute(
-    request("/wagers/proposals/accept", {
-      body: { inviteId: "invite", matchId: "match" },
+  const writes: string[][] = [];
+  const repository = wagerRepository({
+    readProfileOwnershipSnapshot: async (query) =>
+      ownershipForLogins(query, (uid) => "profile-" + uid),
+    getMiningMaterials: async () => ({
+      dust: 2,
+      slime: 0,
+      gum: 0,
+      metal: 0,
+      ice: 0,
     }),
-    env,
-    context(),
-    {
-      repository: wagerRepository({
-        readProfileOwnershipSnapshot: async (query) =>
-          ownershipForLogins(query, (uid) => `profile-${uid}`),
-        getMiningMaterials: async () => ({
-          dust: 2,
-          slime: 0,
-          gum: 0,
-          metal: 0,
-          ice: 0,
-        }),
-        readState: async (path) => {
-          if (path === "invites/invite") {
-            return { hostId: "host", guestId: "guest" };
-          }
-          if (path === "reservations/host") return acceptMining;
-          if (path === "reservations/guest") return guestMining;
-          return acceptWager;
-        },
-        transactState: async (path, updater) => {
-          const isGuestMining = path === "reservations/guest";
-          const result = applyTransaction(
-            updater,
-            isGuestMining
-              ? guestMining
-              : path.startsWith("reservations/")
-                ? acceptMining
-                : acceptWager,
-          );
-          if (result.committed) {
-            if (isGuestMining) guestMining = result.value;
-            else if (path.startsWith("reservations/"))
-              acceptMining = result.value;
-            else acceptWager = result.value;
-          }
-          return result;
-        },
-      }),
-      verifyIdentity: async () => ({
-        uid: "host",
-      }),
-      wager: { now: () => 200 },
+    readState: async (path) => values[path] ?? null,
+    patchStateRoot: async (updates) => {
+      writes.push(Object.keys(updates).sort());
+      Object.assign(values, updates);
     },
-  );
-  assert.equal(accept.status, 200);
-  assert.deepEqual(await accept.json(), { ok: true, count: 2 });
+    transactState: async () => assert.fail("split wager write"),
+  });
+  for (const action of ["send", "accept"]) {
+    const sending = action === "send";
+    const result = await handleGameplayRoute(
+      request("/wagers/proposals/" + action, {
+        body: {
+          inviteId: "invite",
+          matchId: "invite",
+          ...(sending && { material: "dust", count: 2 }),
+        },
+      }),
+      env,
+      context(),
+      {
+        repository,
+        verifyIdentity: async () => ({ uid: sending ? "guest" : "host" }),
+        wager: { now: () => (sending ? 100 : 200) },
+      },
+    );
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), { ok: true, count: 2 });
+  }
+  assert.deepEqual(writes, [
+    ["invites/invite/wagers/invite", "reservations/guest"],
+    ["invites/invite/wagers/invite", "reservations/host"],
+  ]);
 });
 
 test("rejects an unsafe wager count before repository work", async () => {
@@ -2272,7 +2206,7 @@ test("rejects an unsafe wager count before repository work", async () => {
     request("/wagers/proposals/send", {
       body: {
         inviteId: "invite",
-        matchId: "match",
+        matchId: "invite",
         material: "dust",
         count: Number.MAX_SAFE_INTEGER + 1,
       },
@@ -2296,7 +2230,7 @@ test("rejects an unsafe wager count before repository work", async () => {
 test("returns wager permission and infrastructure failures without details", async () => {
   const forbidden = await handleGameplayRoute(
     request("/wagers/proposals/cancel", {
-      body: { inviteId: "invite", matchId: "match" },
+      body: { inviteId: "invite", matchId: "invite" },
     }),
     env,
     context(),
@@ -2321,133 +2255,57 @@ test("returns wager permission and infrastructure failures without details", asy
     message: "permission-denied",
   });
 
-  const routeFailures: string[] = [];
-  const materialFailures: Array<Record<string, unknown>> = [];
-  let transactions = 0;
-  const failureProposal = await modernWagerProposal("host", "dust", 1);
-  let failureWager: unknown = wagerRecordFixture({
-    proposals: { host: failureProposal },
-  });
-  let failureMining: unknown = miningWithProposal(failureProposal);
-  const unavailable = await handleGameplayRoute(
-    request("/wagers/proposals/cancel", {
-      body: { inviteId: "invite", matchId: "match" },
-    }),
-    env,
-    context(),
-    {
-      logFailure: (kind) => routeFailures.push(kind),
-      repository: wagerRepository({
-        readProfileOwnershipSnapshot: async (query) =>
-          ownershipForLogins(query, (uid) => `profile-${uid}`),
-        readState: async (path) => {
-          if (path === "invites/invite") {
-            return { hostId: "host", guestId: "guest" };
-          }
-          if (path === "reservations/host") return failureMining;
-          return failureWager;
-        },
-        transactState: async (path, updater) => {
-          transactions++;
-          if (transactions === 3) {
-            throw new Error("private-upstream-detail");
-          }
-          const current = path.startsWith("reservations/")
-            ? failureMining
-            : failureWager;
-          const result = applyTransaction(updater, current);
-          if (result.committed) {
-            if (path.startsWith("reservations/")) failureMining = result.value;
-            else failureWager = result.value;
-          }
-          return result;
-        },
-      }),
-      verifyIdentity: async () => ({
-        uid: "host",
-      }),
-      wager: {
-        logMaterialReleaseFailure: (record) => materialFailures.push(record),
-      },
-    },
-  );
-  assert.equal(unavailable.status, 503);
-  const payload = await unavailable.json();
-  assert.deepEqual(payload, {
-    ok: false,
-    error: "unavailable",
-    message: "gameplay-service-unavailable",
-  });
-  assert.doesNotMatch(JSON.stringify(payload), /private|token|host/);
-  assert.deepEqual(routeFailures, ["gameplay-service-unavailable"]);
-  assert.equal(materialFailures.length, 1);
-
-  let sendTransactions = 0;
-  let sendMining: unknown = {
-    frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  };
-  const sendFailure = await handleGameplayRoute(
-    request("/wagers/proposals/send", {
-      body: {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 1,
-      },
-    }),
-    env,
-    context(),
-    {
-      repository: wagerRepository({
-        readProfileOwnershipSnapshot: async (query) =>
-          ownershipForLogins(query, (uid) => `profile-${uid}`),
-        getMiningMaterials: async () => ({
-          dust: 1,
-          slime: 0,
-          gum: 0,
-          metal: 0,
-          ice: 0,
+  const proposal = await modernWagerProposal("host", "dust", 1);
+  for (const action of ["cancel", "send"]) {
+    const sending = action === "send";
+    const routeFailures: string[] = [];
+    const values: Record<string, unknown> = {
+      "invites/invite": { hostId: "host", guestId: "guest" },
+      ...(!sending && {
+        "invites/invite/wagers/invite": wagerRecordFixture({
+          proposals: { host: proposal },
         }),
-        readState: async (path) => {
-          if (path === "invites/invite") {
-            return { hostId: "host", guestId: "guest" };
-          }
-          if (path === "reservations/host") return sendMining;
-          if (path === "invites/invite/wagers/match") {
-            return wagerRecordFixture({ proposedBy: { host: true } });
-          }
-          return null;
-        },
-        transactState: async (path, updater) => {
-          sendTransactions++;
-          if (sendTransactions === 3) {
-            throw new Error("private-rollback-detail");
-          }
-          if (path === "reservations/host") {
-            const result = applyTransaction(updater, sendMining);
-            if (result.committed) sendMining = result.value;
-            return result;
-          }
-          return applyTransaction(
-            updater,
-            wagerRecordFixture({ proposedBy: { host: true } }),
-          );
+        "reservations/host": miningWithProposal(proposal),
+      }),
+    };
+    const before = structuredClone(values);
+    let writes = 0;
+    const unavailable = await handleGameplayRoute(
+      request("/wagers/proposals/" + action, {
+        body: {
+          inviteId: "invite",
+          matchId: "invite",
+          ...(sending && { material: "dust", count: 1 }),
         },
       }),
-      verifyIdentity: async () => ({
-        uid: "host",
-      }),
-    },
-  );
-  assert.equal(sendTransactions, 3);
-  assert.equal(sendFailure.status, 503);
-  const sendPayload = await sendFailure.json();
-  assert.deepEqual(sendPayload, {
-    ok: false,
-    error: "unavailable",
-    message: "gameplay-service-unavailable",
-  });
-  assert.doesNotMatch(JSON.stringify(sendPayload), /private|rollback|host/);
+      env,
+      context(),
+      {
+        logFailure: (kind) => routeFailures.push(kind),
+        repository: wagerRepository({
+          readProfileOwnershipSnapshot: async (query) =>
+            ownershipForLogins(query, (uid) => "profile-" + uid),
+          readState: async (path) => values[path] ?? null,
+          patchStateRoot: async () => {
+            writes++;
+            throw new Error("private-upstream-detail");
+          },
+        }),
+        verifyIdentity: async () => ({ uid: "host" }),
+      },
+    );
+    assert.equal(writes, 1);
+    assert.deepEqual(values, before);
+    assert.equal(unavailable.status, 503);
+    const payload = await unavailable.json();
+    assert.deepEqual(payload, {
+      ok: false,
+      error: "unavailable",
+      message: "gameplay-service-unavailable",
+    });
+    assert.doesNotMatch(JSON.stringify(payload), /private|token|host/);
+    assert.deepEqual(routeFailures, ["gameplay-service-unavailable"]);
+  }
 });
 
 test("authenticates before body parsing and sanitizes route failures", async () => {

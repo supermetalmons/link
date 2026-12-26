@@ -7,6 +7,7 @@ import type {
 } from "./matchTimerRecords.ts";
 
 type StoredTimer = {
+  player_id: string;
   opponent_id: string;
   deadline_at_ms: number;
   turn_number: number;
@@ -15,6 +16,27 @@ type StoredTimer = {
 
 function invalid(): never {
   throw new AuthApiFailure(503, "unavailable", "match-timer-storage-invalid");
+}
+
+function decodeMarker(row: StoredTimer) {
+  if (
+    !isCanonicalLoginUid(row.player_id) ||
+    !isCanonicalLoginUid(row.opponent_id) ||
+    row.opponent_id === row.player_id ||
+    !Number.isSafeInteger(row.turn_number) ||
+    row.turn_number < 0 ||
+    !Number.isSafeInteger(row.deadline_at_ms) ||
+    row.deadline_at_ms <= 0 ||
+    !Number.isSafeInteger(row.updated_at_ms) ||
+    row.updated_at_ms < 0
+  )
+    invalid();
+  return {
+    playerId: row.player_id,
+    opponentId: row.opponent_id,
+    timer: formatMatchTimer(row.turn_number, row.deadline_at_ms),
+    updatedAtMs: row.updated_at_ms,
+  };
 }
 
 export class LocalMatchTimerStore {
@@ -63,6 +85,21 @@ export class LocalMatchTimerStore {
     );
   }
 
+  readMarkers(matchId: string, playerId?: string) {
+    if (this.mode(matchId) !== "local") invalid();
+    const rows = this.sql
+      .exec<StoredTimer>(
+        `SELECT player_id, opponent_id, deadline_at_ms, turn_number, updated_at_ms
+         FROM match_state_timer_starts_canonical WHERE match_id = ?
+         ${playerId === undefined ? "LIMIT 3" : "AND player_id = ?"}`,
+        matchId,
+        ...(playerId === undefined ? [] : [playerId]),
+      )
+      .toArray();
+    if (rows.length > 2) invalid();
+    return rows.map(decodeMarker);
+  }
+
   getOrAdvance(
     matchId: string,
     playerId: string,
@@ -70,38 +107,18 @@ export class LocalMatchTimerStore {
     candidate: MatchTimerStartCandidate,
     updatedAtMs: number,
   ): MatchTimerStartMarker {
-    if (this.mode(matchId) !== "local") invalid();
-    const [row] = this.sql
-      .exec<StoredTimer>(
-        "SELECT opponent_id, deadline_at_ms, turn_number, updated_at_ms FROM match_state_timer_starts_canonical WHERE match_id = ? AND player_id = ?",
-        matchId,
-        playerId,
-      )
-      .toArray();
-    if (row) {
+    const [marker] = this.readMarkers(matchId, playerId);
+    if (marker && marker.timer.turnNumber >= candidate.turnNumber) {
       if (
-        !isCanonicalLoginUid(row.opponent_id) ||
-        row.opponent_id === playerId ||
-        !Number.isSafeInteger(row.turn_number) ||
-        row.turn_number < 0 ||
-        !Number.isSafeInteger(row.deadline_at_ms) ||
-        row.deadline_at_ms <= 0 ||
-        !Number.isSafeInteger(row.updated_at_ms) ||
-        row.updated_at_ms < 0
+        marker.timer.turnNumber === candidate.turnNumber &&
+        marker.opponentId !== opponentId
       )
         invalid();
-      if (row.turn_number >= candidate.turnNumber) {
-        if (
-          row.turn_number === candidate.turnNumber &&
-          row.opponent_id !== opponentId
-        )
-          invalid();
-        return {
-          timer: formatMatchTimer(row.turn_number, row.deadline_at_ms),
-          turnNumber: row.turn_number,
-          updatedAtMs: row.updated_at_ms,
-        };
-      }
+      return {
+        timer: marker.timer,
+        turnNumber: marker.timer.turnNumber,
+        updatedAtMs: marker.updatedAtMs,
+      };
     }
     this.sql.exec(
       "INSERT INTO match_state_timer_starts_canonical(match_id, player_id, opponent_id, deadline_at_ms, turn_number, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(match_id, player_id) DO UPDATE SET opponent_id = excluded.opponent_id, deadline_at_ms = excluded.deadline_at_ms, turn_number = excluded.turn_number, updated_at_ms = excluded.updated_at_ms",

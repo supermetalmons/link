@@ -1,5 +1,34 @@
 type AlarmTransaction = Pick<DurableObjectTransaction, "getAlarm" | "setAlarm">;
 
+async function scheduleEarlier(storage: AlarmTransaction, atMs: number) {
+  const current = await storage.getAlarm();
+  if (current === null || current > atMs) await storage.setAlarm(atMs);
+}
+
+export async function recoverInviteAlarm(storage: DurableObjectStorage) {
+  await storage.transaction(async (transaction) => {
+    const tables = storage.sql
+      .exec<{ name: string }>(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('match_completions_canonical','match_completion_recovery_canonical','match_state_effects_canonical')",
+      )
+      .toArray();
+    let deadline = Infinity;
+    for (const { name } of tables) {
+      const { due } = storage.sql
+        .exec<{ due: number | null }>(
+          `SELECT MIN(next_at_ms) AS due FROM ${name} WHERE next_at_ms IS NOT NULL`,
+        )
+        .one();
+      if (due !== null) deadline = Math.min(deadline, due);
+    }
+    if (Number.isFinite(deadline))
+      await scheduleEarlier(
+        transaction,
+        Math.max(deadline, Date.now() + 30_000),
+      );
+  });
+}
+
 export type InviteAlarmWork = {
   schedule: () => Promise<void>;
   metadata: () => Promise<void>;
@@ -29,15 +58,9 @@ export class InviteAlarmCoordinator {
   }
 
   schedule(atMs: number, transaction?: AlarmTransaction): Promise<void> {
-    const schedule = async (storage: AlarmTransaction) => {
-      const current = await storage.getAlarm();
-      if (current === null || current > atMs) {
-        await storage.setAlarm(atMs);
-      }
-    };
-    if (transaction) return schedule(transaction);
+    if (transaction) return scheduleEarlier(transaction, atMs);
     const pending = this.sequence.then(() =>
-      this.storage.transaction(schedule),
+      this.storage.transaction((tx) => scheduleEarlier(tx, atMs)),
     );
     this.sequence = pending.catch(() => undefined);
     return pending;

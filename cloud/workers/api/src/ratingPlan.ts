@@ -10,7 +10,7 @@ import type {
   GameSessionMatch,
 } from "@mons/shared/game-sessions";
 import {
-  buildOrderedMoveHistory,
+  resolveMatchOutcome,
   parseGameFromMatchData,
   selectLaterGame,
 } from "@mons/shared/match-protocol";
@@ -22,6 +22,7 @@ import { readMatchDocument } from "./matchRecordCodec.ts";
 import { Color, Game, resolveMatch } from "mons-rules";
 import { TELEGRAM_AUTOMATCH_VERSION } from "../../../runtime/telegram/automatchSource.js";
 import { AuthApiFailure } from "./authErrors.ts";
+import { CompletionReviewRequired } from "./matchCompletionReview.ts";
 import { HISTORICAL_MATCH_ARCHIVE_VERSION } from "./historicalMatches.ts";
 import type {
   RatingCommitPlan,
@@ -69,43 +70,22 @@ function resolveRatingResult(
   player: RatingMatchRecord,
   opponent: RatingMatchRecord,
 ): RatingResult {
-  if (player.status === "surrendered" || opponent.timer.state === "finished") {
-    return "gg";
-  }
-  if (opponent.status === "surrendered" || player.timer.state === "finished") {
-    return "win";
-  }
-  if (player.color === opponent.color) {
-    throw failedPrecondition("something is wrong with the game state.");
-  }
-  if (!player.fen || !opponent.fen) {
-    throw failedPrecondition("Could not confirm victory.");
-  }
   let resolution;
   try {
-    const ordered = buildOrderedMoveHistory(player, opponent);
-    resolution = resolveMatch(
-      player.color === "white"
-        ? {
-            white: { fen: player.fen, moves: ordered.white },
-            black: { fen: opponent.fen, moves: ordered.black },
-          }
-        : {
-            white: { fen: opponent.fen, moves: ordered.white },
-            black: { fen: player.fen, moves: ordered.black },
-          },
-    );
+    resolution = resolveMatchOutcome(player, opponent, { Game, resolveMatch });
   } catch {
     throw failedPrecondition("Could not confirm victory.");
   }
-  if (resolution.kind !== "winner") {
+  if (resolution.reason === "invalid-colors") {
+    throw failedPrecondition("something is wrong with the game state.");
+  }
+  if (!resolution.winner) {
     throw failedPrecondition("Could not confirm victory.");
   }
-  const playerColor = player.color === "white" ? Color.White : Color.Black;
-  return resolution.winner === playerColor ? "win" : "gg";
+  return resolution.winner === "player" ? "win" : "gg";
 }
 
-function selectScoreGame(
+export function selectScoreGame(
   player: RatingMatchRecord,
   opponent: RatingMatchRecord,
 ): Game {
@@ -120,7 +100,10 @@ function selectScoreGame(
   const opponentGame = parse(opponent);
   const game = selectLaterGame(playerGame, opponentGame);
   if (!game) {
-    throw failedPrecondition("Could not validate the game score.");
+    throw new CompletionReviewRequired(
+      "unscorable",
+      "Could not validate the game score.",
+    );
   }
   return game;
 }
@@ -151,6 +134,8 @@ function buildRatingPlan({
   opponentMatch,
   player,
   playerMatch,
+  scoreGame: game = selectScoreGame(playerMatch, opponentMatch),
+  recordEventProgress = true,
   request,
   result,
   wager,
@@ -163,6 +148,8 @@ function buildRatingPlan({
   opponentMatch: RatingMatchRecord;
   player: RatingProfile | null;
   playerMatch: RatingMatchRecord;
+  scoreGame?: Game;
+  recordEventProgress?: boolean;
   request: RatingUpdateRequest;
   result: RatingResult;
   wager: Pick<WagerAgreement, "material" | "count"> | null;
@@ -175,7 +162,6 @@ function buildRatingPlan({
   const eventMetadata = inviteRatingEvent(invite);
   const shouldApplyRatingDelta =
     canUpdateRatings && !eventMetadata.isEventMatch;
-  const game = selectScoreGame(playerMatch, opponentMatch);
   const playerManaPoints =
     playerMatch.color === "white"
       ? game.scores[Color.White]
@@ -313,7 +299,9 @@ function buildRatingPlan({
             telegramProjectionReason: null,
           } satisfies Partial<RatingCompletionPatch>)
         : {}),
-      ...(eventMetadata.eventOwned && eventMetadata.eventId
+      ...(recordEventProgress &&
+      eventMetadata.eventOwned &&
+      eventMetadata.eventId
         ? ({
             eventProgressVersion: 1,
             eventProgressState: "pending",

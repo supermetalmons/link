@@ -55,6 +55,7 @@ function harness({
   /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
   const dependencies = {
     sessionAuth,
+    rocksMiningService: { getPendingMine: () => undefined },
     setupPlayerId: () => {},
     peekInitialIdentity: (/** @type {SessionUser} */ owner) => {
       assert.equal(owner, user);

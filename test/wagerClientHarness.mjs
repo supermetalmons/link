@@ -154,6 +154,7 @@ export function createWagerClientHarness(overrides = {}) {
       },
     },
     materialStore: {
+      onInventoryOpen: () => () => {},
       getFrozenMaterials: () => ({ ...frozen }),
       getFrozenMaterialsStatus: () => frozenStatus,
       setFrozenMaterials: (value, status = frozenStatus) => {
@@ -171,11 +172,20 @@ export function createWagerClientHarness(overrides = {}) {
       computeAvailableMaterials,
     },
     mining: {
+      getRevision: () => events.inventory.length,
+      getInventoryRevision: () => events.inventory.length,
+      hasUnpairedTotal: () => false,
+      getPendingMine: () => undefined,
       getSnapshot: () => ({
         materials: { ...emptyMaterials, dust: 8 },
         lastRockDate: null,
       }),
-      setFromServer: (value) => events.inventory.push(value),
+      setFromServer: (value, options) => {
+        if (!value || options?.ifRevision !== dependencies.mining.getRevision())
+          return false;
+        events.inventory.push(value);
+        return true;
+      },
     },
     api: {
       readInviteWagersViaApi: async (inviteId) => ({

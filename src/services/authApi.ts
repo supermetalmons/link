@@ -3,6 +3,7 @@ import type {
   ApiPathRequest,
   ApiPathResponse,
 } from "@mons/shared/api-contracts";
+import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 import {
   isAuthVerificationResponse,
   isLinkedAuthMethodsResponse,
@@ -142,20 +143,23 @@ async function authRequest<T>(
   });
 }
 
-function authMutationRequest<const Path extends AuthPostPath>(
+async function authMutationRequest<const Path extends AuthPostPath>(
   path: Path,
   request: ApiPathRequest<"POST", NoInfer<Path>>,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
   timeoutMs = AUTH_MUTATION_TIMEOUT_MS,
 ): Promise<ApiPathResponse<"POST", Path>> {
-  return authRequest(
+  const revision = nextMiningRevision();
+  const result = await authRequest(
     path,
     { method: "POST", body: JSON.stringify(request) },
     tokenProvider,
     validate,
     timeoutMs,
   );
+  if ("mining" in result) recordMiningRead(result.mining, revision);
+  return result;
 }
 
 export function beginAuthIntentViaApi(

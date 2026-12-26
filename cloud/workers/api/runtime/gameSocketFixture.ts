@@ -28,7 +28,10 @@ const env = canonicalMatchEnvironment(rawEnv);
 const rooms: DurableObjectStub<InviteReactions>[] = [];
 const sockets: WebSocket[] = [];
 
-export async function gameSocketFixture({ guestId = "guest-login" } = {}) {
+export async function gameSocketFixture({
+  guestId = "guest-login",
+  fen = "initial",
+} = {}) {
   const inviteId = `game-${crypto.randomUUID()}`;
   const matchId = inviteId;
   const room = env.INVITE_REACTIONS.getByName(inviteId);
@@ -76,7 +79,7 @@ export async function gameSocketFixture({ guestId = "guest-login" } = {}) {
           emojiId,
           aura: "none",
           gameVariant: "standard",
-          fen: "initial",
+          fen,
           status: "",
           flatMovesString: "",
           timer: "",

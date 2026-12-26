@@ -6,6 +6,7 @@ import {
 } from "../src/wagerStateRepository.ts";
 import type { SendWagerProposalCommand } from "../src/wagerStateCommands.ts";
 import { createWagerStateD1Store } from "../src/wagerStateD1.ts";
+import { ReservationDeficit } from "../src/wagerReservationOperations.ts";
 
 function fixture() {
   let accesses = 0;
@@ -34,6 +35,8 @@ test("read-only wager capability exposes no writer or generic state operations",
   const f = fixture();
   const reader = createWagerStateReader(f.db);
   assert.deepEqual(Object.keys(reader).sort(), [
+    "needsReservationRepair",
+    "readAgreementFunding",
     "readWager",
     "readWagerSnapshot",
   ]);
@@ -48,6 +51,17 @@ test("wager writers expose only concrete domain commands and reject missing admi
   assert.equal("transactPath" in writer, false);
   const key = { inviteId: "invite", matchId: "match" };
   for (const mutation of [
+    () =>
+      writer.blockDeficit(
+        key,
+        "a".repeat(64),
+        new ReservationDeficit("dust", 1, 2),
+      ),
+    () =>
+      writer.prepareSettlement(
+        key,
+        {} as Parameters<typeof writer.prepareSettlement>[1],
+      ),
     () => writer.sendProposal(key, proposal),
     () =>
       writer.acceptProposal(
@@ -83,6 +97,30 @@ test("wager writers expose only concrete domain commands and reject missing admi
 test("typed keys reject unsafe IDs before touching D1", async () => {
   const f = fixture();
   const reader = createWagerStateReader(f.db);
+  assert.equal(await reader.needsReservationRepair([]), false);
+  const candidate = { uid: "host", operationId: "a".repeat(64) };
+  await assert.rejects(
+    reader.readAgreementFunding("invalid", [candidate]),
+    /invalid-wager-reservations/,
+  );
+  await assert.rejects(
+    reader.readAgreementFunding(candidate.operationId, []),
+    /invalid-wager-reservations/,
+  );
+  for (const invalid of [
+    [{ ...candidate, uid: "bad/uid" }],
+    [{ ...candidate, operationId: "invalid" }],
+    Array(5).fill(candidate),
+  ]) {
+    await assert.rejects(
+      reader.needsReservationRepair(invalid),
+      /invalid-wager-reservations/,
+    );
+    await assert.rejects(
+      reader.readAgreementFunding(candidate.operationId, invalid),
+      /invalid-wager-reservations/,
+    );
+  }
   for (const key of [
     { inviteId: "invite/child", matchId: "match" },
     { inviteId: "invite", matchId: "match/child" },

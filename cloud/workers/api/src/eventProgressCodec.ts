@@ -66,6 +66,20 @@ export async function buildEventProgressPlan(
     params: paramsFor(outboxId, outbox),
   };
 }
+export function buildRatingEventProgressPlan(
+  eventId: string,
+  match: { inviteId: string; matchId: string },
+  nowMs: number,
+): Promise<EventProgressPlan> {
+  return buildEventProgressPlan(
+    {
+      eventId,
+      sourceKey: `rating:${match.inviteId}:${match.matchId}`,
+      reason: "match-rating-updated",
+    },
+    nowMs,
+  );
+}
 export function workflowIdFromOutboxId(outboxId: string): string | null {
   return /^ep_[0-9a-f]{64}$/.test(outboxId)
     ? `data1_event-progress-${outboxId.slice(3)}`

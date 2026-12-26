@@ -13,14 +13,19 @@ type FrozenMaterialsPollerDependencies = {
   addOnlineListener: (listener: () => void) => () => void;
   clearTimer: (timer: Timer) => void;
   isActive: () => boolean;
+  isSnapshotCurrent?: () => boolean;
   isVisible: () => boolean;
-  load: (signal: AbortSignal) => Promise<WagerFrozenReadResponse>;
+  load: (
+    signal: AbortSignal,
+    previous: WagerFrozenReadResponse | null,
+    resumed: boolean,
+  ) => Promise<{ snapshot: WagerFrozenReadResponse; commit: () => void }>;
   onPending: () => void;
-  onSnapshot: (snapshot: WagerFrozenReadResponse) => void;
   onError: (
     error: unknown,
     lastConfirmed: WagerFrozenReadResponse | null,
     refreshRequired: boolean,
+    delayMs: number,
   ) => void;
   setTimer: (callback: () => void, delayMs: number) => Timer;
 };
@@ -42,16 +47,24 @@ export class FrozenMaterialsPoller {
   private mutationTail: Promise<unknown> = Promise.resolve();
   private lastConfirmed: WagerFrozenReadResponse | null = null;
   private refreshRequired = true;
+  private resumed = false;
 
   constructor(dependencies: FrozenMaterialsPollerDependencies) {
     this.dependencies = dependencies;
+    const resume = () => {
+      if (!this.isActive()) return;
+      if (this.lastConfirmed && !this.resumed) {
+        this.resumed = true;
+        this.refreshRequired = true;
+        dependencies.onPending();
+      }
+      this.refresh();
+    };
     this.removeVisibilityListener = dependencies.addVisibilityListener(() => {
-      if (dependencies.isVisible()) this.refresh();
+      if (dependencies.isVisible()) resume();
       else this.invalidate();
     });
-    this.removeOnlineListener = dependencies.addOnlineListener(() =>
-      this.refresh(),
-    );
+    this.removeOnlineListener = dependencies.addOnlineListener(resume);
     dependencies.onPending();
     this.schedule(0);
   }
@@ -68,13 +81,10 @@ export class FrozenMaterialsPoller {
   ): Promise<T> {
     const run = async () => {
       this.assertActive(options.isCurrent);
-      if (
-        options.requiresSnapshot &&
-        (!this.lastConfirmed || this.refreshRequired)
-      ) {
+      if (options.requiresSnapshot && !this.hasCurrentSnapshot()) {
         const loaded = await this.poll();
         this.assertActive(options.isCurrent);
-        if (!loaded || !this.lastConfirmed || this.refreshRequired) {
+        if (!loaded || !this.hasCurrentSnapshot()) {
           throw new Error("wager-balance-unavailable");
         }
       }
@@ -104,6 +114,14 @@ export class FrozenMaterialsPoller {
 
   private isActive(): boolean {
     return !this.stopped && this.dependencies.isActive();
+  }
+
+  private hasCurrentSnapshot(): boolean {
+    return (
+      !!this.lastConfirmed &&
+      !this.refreshRequired &&
+      this.dependencies.isSnapshotCurrent?.() !== false
+    );
   }
 
   private assertActive(isCurrent: () => boolean): void {
@@ -164,7 +182,11 @@ export class FrozenMaterialsPoller {
     const run = async () => {
       let delay = FROZEN_MATERIALS_POLL_INTERVAL_MS;
       try {
-        const snapshot = await this.dependencies.load(controller.signal);
+        const { snapshot, commit } = await this.dependencies.load(
+          controller.signal,
+          this.lastConfirmed,
+          this.resumed,
+        );
         if (!current()) return false;
         if (
           snapshot.playerUid !== this.dependencies.playerUid ||
@@ -172,16 +194,19 @@ export class FrozenMaterialsPoller {
         ) {
           throw new Error("invalid-wager-balance-snapshot");
         }
-        this.lastConfirmed = {
-          ...snapshot,
-          frozen: { ...snapshot.frozen },
-        };
+        this.refreshRequired = true;
+        commit();
+        this.lastConfirmed = snapshot;
+        this.resumed = false;
         this.refreshRequired = false;
         this.consecutiveFailures = 0;
-        this.dependencies.onSnapshot(snapshot);
         return true;
       } catch (error) {
         if (!current()) return false;
+        if (this.dependencies.isSnapshotCurrent?.() === false) {
+          this.lastConfirmed = null;
+          this.refreshRequired = true;
+        }
         this.consecutiveFailures += 1;
         delay =
           FROZEN_MATERIALS_BACKOFF_MS[
@@ -194,6 +219,7 @@ export class FrozenMaterialsPoller {
           error,
           this.lastConfirmed,
           this.refreshRequired,
+          delay,
         );
         return false;
       } finally {

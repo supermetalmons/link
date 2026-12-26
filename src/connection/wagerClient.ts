@@ -3,14 +3,12 @@ import type {
   WagerProposal,
   WagerAgreement,
   MiningMaterialName,
-  PlayerMiningData,
   PlayerMiningMaterials,
 } from "./connectionModels";
 import type {
   MatchRuntimeContext,
   WritableMatchRuntimeContext,
 } from "./matchRuntimeContext";
-import type { SessionUser } from "../session/sessionAuth";
 import type { AuthTokenProvider } from "../services/authApi";
 import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
 import type {
@@ -21,13 +19,13 @@ import type {
 } from "@mons/shared/wagers";
 import { InviteWagersChannel } from "./inviteWagersChannel";
 import type { SocketFeed } from "./socketChannel";
-import { FrozenMaterialsPoller } from "./frozenMaterialsPoller";
+import {
+  WagerInventory,
+  type WagerInventoryDependencies,
+} from "./wagerInventory";
 import { createInviteWagersSocketProtocols } from "../services/inviteWagersApi";
 import { isWagerClientUpdateRequired, retryWagerApi } from "./wagerApiRetry";
 
-type BoundAuthTokenProvider = AuthTokenProvider & {
-  readonly assertCurrentUser: () => void;
-};
 type WagerApiResponse =
   | WagerOutcomeResolveResponse
   | WagerProposalAcceptResponse
@@ -35,39 +33,26 @@ type WagerApiResponse =
   | WagerProposalSendResponse;
 export type WagerOwner = { inviteId: string; loginUid: string };
 type WagerChannel = Pick<InviteWagersChannel, "stop" | "requestRefresh">;
-type FrozenPoller = Pick<
-  FrozenMaterialsPoller,
-  "stop" | "refresh" | "runMutation"
->;
-export type WagerClientDependencies = {
+export type WagerClientDependencies = WagerInventoryDependencies & {
   auth: {
-    readonly currentUser: SessionUser | null;
     getTokenRemainingMs: (token: string) => number;
   };
   getActiveContext: () => MatchRuntimeContext | null;
   getWagerFeed?: () => SocketFeed<InviteWagersSnapshot> | undefined;
-  getSessionEpoch: () => number;
-  getSameProfilePlayerUid: () => string | null;
-  getProfileId: () => string;
   requireWritableContext: (
     expectedMatchId?: string | null,
     reason?: string,
   ) => WritableMatchRuntimeContext | null;
   ensureAuthenticated: () => Promise<void>;
-  getUserBoundAuthTokenProvider: (
-    expectedUid?: string,
-  ) => BoundAuthTokenProvider;
   createSessionGuard: () => () => boolean;
   createMatchContextGuard: (inviteId: string, matchId: string) => () => boolean;
   isContextActive: (contextId: number, epoch: number) => boolean;
   isCurrentAuthUser: (uid: string) => boolean;
-  isSessionEpochActive: (epoch: number) => boolean;
   getOpponentId: (actorUid?: string | null) => string;
   flushPendingMoves: (
     context: WritableMatchRuntimeContext,
     options: { requireCurrentContext: false },
   ) => Promise<void>;
-  changeObserverCount: (delta: 1 | -1) => void;
   wagerStore: Pick<
     typeof import("../game/wagerState"),
     | "getWagerState"
@@ -75,22 +60,7 @@ export type WagerClientDependencies = {
     | "syncCurrentWagerMatchState"
     | "setCurrentWagerMatch"
   >;
-  materialStore: Pick<
-    typeof import("../services/wagerMaterialsService"),
-    | "applyFrozenMaterialsDelta"
-    | "computeAvailableMaterials"
-    | "getFrozenMaterials"
-    | "getFrozenMaterialsStatus"
-    | "setFrozenMaterials"
-    | "setFrozenMaterialsStatus"
-  >;
-  mining: {
-    getSnapshot: () => PlayerMiningData;
-    setFromServer: (
-      mining: PlayerMiningData,
-      options: { persist: true },
-    ) => void;
-  };
+  serverSettlesMatches?: boolean;
   api: Pick<
     typeof import("../services/gameplayApi"),
     | "resolveWagerOutcomeViaApi"
@@ -98,36 +68,16 @@ export type WagerClientDependencies = {
     | "cancelWagerProposalViaApi"
     | "declineWagerProposalViaApi"
     | "acceptWagerProposalViaApi"
-    | "readWagerFrozenViaApi"
-  > &
-    Pick<
-      typeof import("../services/inviteWagersApi"),
-      "readInviteWagersViaApi"
-    >;
+  >;
   onInitialWagers: () => void;
   onReloadRequired: () => void;
-  now: () => number;
-  setTimer: (
-    callback: () => void,
-    delayMs: number,
-  ) => ReturnType<typeof setTimeout>;
-  clearTimer: (timer: ReturnType<typeof setTimeout>) => void;
   createSocket: (url: string, protocols?: string[]) => WebSocket;
-  isOnline: () => boolean;
-  isVisible: () => boolean;
-  addWakeListener: (listener: () => void) => () => void;
-  addVisibilityListener: (listener: () => void) => () => void;
-  addOnlineListener: (listener: () => void) => () => void;
   random: () => number;
   log: (...values: unknown[]) => void;
-  logError: (...values: unknown[]) => void;
   debug: boolean;
   createWagerChannel?: (
     dependencies: ConstructorParameters<typeof InviteWagersChannel>[0],
   ) => WagerChannel;
-  createFrozenPoller?: (
-    dependencies: ConstructorParameters<typeof FrozenMaterialsPoller>[0],
-  ) => FrozenPoller;
 };
 
 const summarizeWagerState = (state: MatchWagerState | null) => {
@@ -169,9 +119,7 @@ export class WagerClient {
     channel: WagerChannel;
     stop: () => void;
   } | null = null;
-  private miningFrozenPoller: FrozenPoller | null = null;
-  private miningFrozenLoginUid: string | null = null;
-  private optimisticResolvedMatchIds = new Set<string>();
+  private readonly inventory: WagerInventory;
   private wagerViewMatchId: string | null = null;
 
   private owner: WagerOwner | null = null;
@@ -180,18 +128,13 @@ export class WagerClient {
   private readonly createWagerChannel: NonNullable<
     WagerClientDependencies["createWagerChannel"]
   >;
-  private readonly createFrozenPoller: NonNullable<
-    WagerClientDependencies["createFrozenPoller"]
-  >;
 
   constructor(dependencies: WagerClientDependencies) {
     this.dependencies = dependencies;
+    this.inventory = new WagerInventory(dependencies);
     this.createWagerChannel =
       dependencies.createWagerChannel ??
       ((options) => new InviteWagersChannel(options));
-    this.createFrozenPoller =
-      dependencies.createFrozenPoller ??
-      ((options) => new FrozenMaterialsPoller(options));
   }
 
   private get activeContext() {
@@ -224,10 +167,9 @@ export class WagerClient {
   }
 
   public handleAuthChange(loginUid: string | null): boolean {
+    const changed = this.inventory.handleAuthChange(loginUid);
     if (this.owner && this.owner.loginUid !== loginUid) this.resetMatch();
-    return (
-      this.miningFrozenPoller !== null && loginUid !== this.miningFrozenLoginUid
-    );
+    return changed;
   }
 
   public resetMatch(options: { preserveInvite?: WagerOwner } = {}): void {
@@ -238,6 +180,7 @@ export class WagerClient {
       this.owner.loginUid === options.preserveInvite.loginUid;
     this.wagerSnapshotGeneration += 1;
     if (!preserve) {
+      this.inventory.detach();
       this.owner = null;
       this.wagers = null;
       this.inviteWagersSnapshot = null;
@@ -246,11 +189,11 @@ export class WagerClient {
       this.pendingWagerMutations.clear();
     }
     this.wagerViewMatchId = null;
-    this.optimisticResolvedMatchIds.clear();
     this.dependencies.wagerStore.setCurrentWagerMatch(null);
   }
 
   public resetProfile(): void {
+    this.inventory.clear();
     this.observeMiningFrozen(null);
   }
 
@@ -344,8 +287,9 @@ export class WagerClient {
 
   private async runWagerMutation<T>(
     action: (tokenProvider: AuthTokenProvider) => Promise<T>,
-    requiresSnapshot: boolean,
+    kind: "send" | "accept" | "cancel" | "decline",
   ): Promise<T | { ok: false }> {
+    const requiresSnapshot = kind === "send" || kind === "accept";
     const requestedContext = this.activeContext;
     if (requestedContext && this.wagers?.[requestedContext.matchId]?.blocked)
       return { ok: false };
@@ -355,7 +299,7 @@ export class WagerClient {
       undefined,
       "wager-mutation",
     );
-    const poller = this.miningFrozenPoller;
+    const poller = this.inventory.poller;
     if (
       !context ||
       !poller ||
@@ -385,12 +329,19 @@ export class WagerClient {
           tokenProvider.assertCurrentUser();
           if (
             this.inviteWagersSnapshot?.inviteId !== context.inviteId ||
-            this.wagerSnapshotNeedsReconciliation
+            this.wagerSnapshotNeedsReconciliation ||
+            (requiresSnapshot && this.inventory.needsInventory)
           )
             return { ok: false as const };
           const finish = this.beginWagerSnapshotMutation(context);
           try {
-            return await action(tokenProvider);
+            const write = action(tokenProvider);
+            if (kind === "decline") return await write;
+            return await this.inventory.mutation(
+              context.actorUid,
+              write,
+              isCurrent,
+            );
           } finally {
             finish();
           }
@@ -439,83 +390,47 @@ export class WagerClient {
       this.dependencies.getSameProfilePlayerUid() === context.actorUid;
   }
 
-  private applyOptimisticWagerResolution(isWin?: boolean): boolean {
-    const writableContext = this.dependencies.requireWritableContext(
-      undefined,
-      "applyOptimisticWagerResolution",
-    );
-    if (!writableContext) {
-      return false;
-    }
-    const matchId = writableContext.matchId;
-    if (this.optimisticResolvedMatchIds.has(matchId)) {
-      return false;
-    }
-    const state = this.dependencies.wagerStore.getWagerState();
-    if (!state) {
-      return false;
-    }
-    const agreed = state.agreed ?? null;
-    if (state.resolved || !agreed?.material || typeof isWin !== "boolean") {
-      return false;
-    }
-    const rawCount =
-      agreed.count ??
-      (agreed.total ? Math.max(0, Math.round(agreed.total / 2)) : 0);
-    const count = Math.max(0, Math.round(rawCount));
-    const opponentId = this.dependencies.getOpponentId(
-      writableContext.actorUid,
-    );
-    if (!count || !opponentId) {
-      return false;
-    }
-    const winnerId = isWin ? writableContext.actorUid : opponentId;
-    const loserId = isWin ? opponentId : writableContext.actorUid;
-    const nextState: MatchWagerState = {
+  private previewLegacySettlement(
+    { actorUid, matchId }: WritableMatchRuntimeContext,
+    opponentId: string,
+    isWin?: boolean,
+  ) {
+    if (
+      this.dependencies.serverSettlesMatches ||
+      typeof isWin !== "boolean" ||
+      (this.wagerViewMatchId && this.wagerViewMatchId !== matchId)
+    )
+      return;
+    const { wagerStore } = this.dependencies;
+    const state = wagerStore.getWagerState();
+    if (
+      !state ||
+      state.blocked ||
+      state.state === "settling" ||
+      state.state === "settled" ||
+      state.resolved
+    )
+      return;
+    const { agreed } = state;
+    if (!agreed?.material || !agreed.count) return;
+    const preview: MatchWagerState = {
       ...state,
       resolved: {
-        winnerId,
-        loserId,
+        winnerId: isWin ? actorUid : opponentId,
+        loserId: isWin ? opponentId : actorUid,
         material: agreed.material,
-        count,
-        total: count * 2,
+        count: agreed.count,
+        total: agreed.count * 2,
         resolvedAt: this.dependencies.now(),
         optimistic: true,
       },
     };
-    delete nextState.proposals;
-    this.setLocalWagerState(nextState);
-    this.optimisticResolvedMatchIds.add(matchId);
-    return true;
-  }
-
-  private restoreOptimisticWagerResolution(
-    matchId: string,
-    previousState: MatchWagerState | null,
-    isActive: () => boolean,
-    isInviteActive: () => boolean,
-  ): void {
-    if (!isInviteActive()) return;
-    let restored = false;
-    const wagers = this.wagers;
-    if (wagers?.[matchId]?.resolved?.optimistic) {
-      if (previousState) {
-        wagers[matchId] = previousState;
-      } else {
-        delete wagers[matchId];
-      }
-      restored = true;
-    }
-    if (
-      isActive() &&
-      this.dependencies.wagerStore.getWagerState()?.resolved?.optimistic
-    ) {
-      this.dependencies.wagerStore.setWagerState(matchId, previousState);
-      restored = true;
-    }
-    if (restored) {
-      this.optimisticResolvedMatchIds.delete(matchId);
-    }
+    delete preview.proposals;
+    wagerStore.setWagerState(matchId, preview);
+    return (voided = false) => {
+      if (wagerStore.getWagerState() === preview)
+        wagerStore.setWagerState(matchId, voided ? null : state);
+    };
   }
 
   public async resolveWagerOutcome(
@@ -535,16 +450,16 @@ export class WagerClient {
     const { inviteId, matchId, loginUid } = writableContext;
     const isCurrentSession = this.dependencies.createSessionGuard();
     const profileIdAtRequest = this.dependencies.getProfileId();
+    const sameOwner = this.inventory.guard();
     const isCurrentProfile = () =>
-      this.dependencies.auth.currentUser?.uid === loginUid &&
-      this.dependencies.getProfileId() === profileIdAtRequest;
+      sameOwner() && this.dependencies.auth.currentUser?.uid === loginUid;
     const isCurrentInvite = () =>
       isCurrentSession() &&
       isCurrentProfile() &&
       this.activeContext?.inviteId === inviteId;
     const matchGuard = this.createWagerContextGuard(writableContext);
     let finishSnapshotMutation = () => {};
-    let restoreOptimisticState = (_state?: MatchWagerState | null) => {};
+    let restorePreview: ((voided?: boolean) => void) | undefined;
     try {
       await this.dependencies.ensureAuthenticated();
       if (!isCurrentProfile()) return { ok: false };
@@ -558,60 +473,51 @@ export class WagerClient {
         requireCurrentContext: false,
       });
       tokenProvider.assertCurrentUser();
-      const previousWagerState = matchGuard()
-        ? this.cloneWagerState(this.dependencies.wagerStore.getWagerState())
-        : null;
-      const optimisticApplied =
-        matchGuard() && this.applyOptimisticWagerResolution(isWin);
-      restoreOptimisticState = (state = previousWagerState) => {
-        if (!optimisticApplied) {
-          return;
-        }
-        this.restoreOptimisticWagerResolution(
-          matchId,
-          state,
-          matchGuard,
-          isCurrentInvite,
+      if (matchGuard())
+        restorePreview = this.previewLegacySettlement(
+          writableContext,
+          opponentId,
+          isWin,
         );
-      };
       this.dependencies.log("wager:resolve:start", {
         inviteId,
         matchId,
         opponentId,
       });
-      const data = await this.callWagerApiWithRetry("wager:resolve", () =>
-        this.dependencies.api.resolveWagerOutcomeViaApi(
-          {
-            inviteId,
-            matchId,
-          },
-          tokenProvider,
-        ),
+      const { mining } = this.dependencies;
+      const ifRevision = mining.getRevision();
+      const responseData = await this.callWagerApiWithRetry(
+        "wager:resolve",
+        () =>
+          this.dependencies.api.resolveWagerOutcomeViaApi(
+            {
+              inviteId,
+              matchId,
+            },
+            tokenProvider,
+          ),
       );
-      const responseData = data;
       this.dependencies.log("wager:resolve:done", responseData);
-      if (responseData?.ok === false) {
-        restoreOptimisticState();
-      } else if (
-        responseData &&
-        "reason" in responseData &&
-        responseData.reason === "no-wager"
-      ) {
-        restoreOptimisticState(null);
+      if (restorePreview && matchGuard()) {
+        if (!responseData.ok) restorePreview();
+        else if ("reason" in responseData && responseData.reason === "no-wager")
+          restorePreview(true);
       }
-      if (
-        responseData?.ok === true &&
-        responseData.mining &&
-        isCurrentInvite()
-      ) {
-        this.dependencies.mining.setFromServer(responseData.mining, {
-          persist: true,
-        });
+      if (responseData.ok && isCurrentProfile()) {
+        if (this.inventory.poller && this.dependencies.readSettlementProfile)
+          this.inventory.invalidate();
+        else if (!isCurrentInvite()) this.inventory.restart();
+        else if (
+          responseData.mining &&
+          (mining.getPendingMine(profileIdAtRequest) ||
+            !mining.setFromServer(responseData.mining, { ifRevision }))
+        )
+          this.inventory.invalidate();
       }
       return responseData;
     } catch (error) {
       if (!isCurrentProfile()) return { ok: false };
-      restoreOptimisticState();
+      if (matchGuard()) restorePreview?.();
       if (isWagerClientUpdateRequired(error)) {
         this.dependencies.onReloadRequired();
       }
@@ -619,7 +525,7 @@ export class WagerClient {
       throw error;
     } finally {
       finishSnapshotMutation();
-      if (isCurrentProfile()) this.miningFrozenPoller?.refresh();
+      if (isCurrentProfile()) this.inventory.poller?.refresh();
     }
   }
 
@@ -656,7 +562,7 @@ export class WagerClient {
     return this.runWagerMutation(
       (tokenProvider) =>
         this.performSendWagerProposal(material, count, tokenProvider),
-      true,
+      "send",
     );
   }
 
@@ -809,7 +715,7 @@ export class WagerClient {
     return this.runWagerMutation(
       (tokenProvider) =>
         this.performRemoveWagerProposal("cancel", tokenProvider),
-      false,
+      "cancel",
     );
   }
 
@@ -819,7 +725,7 @@ export class WagerClient {
     return this.runWagerMutation(
       (tokenProvider) =>
         this.performRemoveWagerProposal("decline", tokenProvider),
-      false,
+      "decline",
     );
   }
 
@@ -894,7 +800,7 @@ export class WagerClient {
   > {
     return this.runWagerMutation(
       (tokenProvider) => this.performAcceptWagerProposal(tokenProvider),
-      true,
+      "accept",
     );
   }
 
@@ -1075,12 +981,29 @@ export class WagerClient {
     );
   }
 
+  public trackMatchEnd(
+    context: WritableMatchRuntimeContext,
+    write?: Promise<unknown>,
+  ) {
+    return this.inventory.end(
+      context,
+      this.hasConfirmedSnapshot() ? this.inviteWagersSnapshot : null,
+      this.wagerSnapshotRevisionFloor,
+      write,
+    );
+  }
+
+  public cancelProvisionalEnd(context: WritableMatchRuntimeContext) {
+    this.inventory.cancel(context);
+  }
+
   public observeWagers(
     context: MatchRuntimeContext | null = this.activeContext,
   ): void {
     if (!context) return;
     if (this.inviteWagersSubscription?.contextId === context.contextId) return;
     this.cleanupWagerObserver();
+    this.inventory.resume();
     let stopped = false;
     const isActive = () =>
       !stopped &&
@@ -1104,12 +1027,10 @@ export class WagerClient {
         tokenProvider.assertCurrentUser();
         return createInviteWagersSocketProtocols(token);
       },
+      httpRetryDelayMs: () =>
+        this.inventory.wagerRetryDelayMs(context.loginUid),
       readWagers: (signal) =>
-        this.dependencies.api.readInviteWagersViaApi(
-          context.inviteId,
-          this.dependencies.getUserBoundAuthTokenProvider(context.loginUid),
-          { signal },
-        ),
+        this.inventory.readWagers(context.loginUid, context.inviteId, signal),
       captureGeneration: () => this.wagerSnapshotGeneration,
       needsHttpRefresh: () => this.wagerSnapshotNeedsReconciliation,
       isActive,
@@ -1127,23 +1048,29 @@ export class WagerClient {
           this.pendingWagerMutations.size > 0 ||
           delivery.requestGeneration !== this.wagerSnapshotGeneration ||
           snapshot.revision < this.wagerSnapshotRevisionFloor ||
-          (this.wagerSnapshotNeedsReconciliation &&
-            delivery.source !== "http") ||
-          (!this.wagerSnapshotNeedsReconciliation &&
-            snapshot.revision === this.inviteWagersSnapshot?.revision)
+          (this.wagerSnapshotNeedsReconciliation && delivery.source !== "http")
         ) {
           return;
         }
+        if (
+          !this.wagerSnapshotNeedsReconciliation &&
+          snapshot.revision === this.inviteWagersSnapshot?.revision
+        ) {
+          this.inventory.resume();
+          return;
+        }
+        const previous = this.inviteWagersSnapshot;
         this.inviteWagersSnapshot = snapshot;
         this.wagerSnapshotNeedsReconciliation = false;
         this.wagers = { ...snapshot.wagers };
+        this.inventory.observe(context, previous, snapshot);
         this.logWagerDebug("observe-wagers:update", {
           availableMatchIds: Object.keys(snapshot.wagers),
           revision: snapshot.revision,
         });
         this.updateWagerStateForCurrentMatch();
         this.dependencies.onInitialWagers();
-        this.miningFrozenPoller?.refresh();
+        this.inventory.poller?.refresh();
       },
       onError: (error) =>
         this.dependencies.logError("Error receiving invite wagers:", error),
@@ -1183,57 +1110,6 @@ export class WagerClient {
   }
 
   public observeMiningFrozen(uid: string | null) {
-    if (this.miningFrozenPoller) {
-      this.miningFrozenPoller.stop();
-      this.miningFrozenPoller = null;
-      this.miningFrozenLoginUid = null;
-      this.dependencies.changeObserverCount(-1);
-    }
-    this.dependencies.materialStore.setFrozenMaterials(
-      null,
-      uid ? "loading" : "idle",
-    );
-    if (!uid) return;
-    const observeEpoch = this.dependencies.getSessionEpoch();
-    const loginUid = this.dependencies.auth.currentUser?.uid;
-    if (!loginUid) return;
-    this.miningFrozenLoginUid = loginUid;
-    this.miningFrozenPoller = this.createFrozenPoller({
-      playerUid: uid,
-      addVisibilityListener: this.dependencies.addVisibilityListener,
-      addOnlineListener: this.dependencies.addOnlineListener,
-      clearTimer: (timer) => this.dependencies.clearTimer(timer),
-      isActive: () =>
-        this.dependencies.isSessionEpochActive(observeEpoch) &&
-        this.dependencies.getSameProfilePlayerUid() === uid &&
-        this.dependencies.auth.currentUser?.uid === loginUid,
-      isVisible: this.dependencies.isVisible,
-      load: (signal) =>
-        this.dependencies.api.readWagerFrozenViaApi(
-          { playerUid: uid },
-          this.dependencies.getUserBoundAuthTokenProvider(loginUid),
-          { signal },
-        ),
-      onPending: () =>
-        this.dependencies.materialStore.setFrozenMaterialsStatus(
-          this.dependencies.materialStore.getFrozenMaterialsStatus() ===
-            "loading"
-            ? "loading"
-            : "updating",
-        ),
-      onSnapshot: (snapshot) =>
-        this.dependencies.materialStore.setFrozenMaterials(
-          snapshot.frozen,
-          "ready",
-        ),
-      onError: (_error, confirmed, refreshRequired) =>
-        this.dependencies.materialStore.setFrozenMaterials(
-          confirmed?.frozen,
-          confirmed && !refreshRequired ? "ready" : "unavailable",
-        ),
-      setTimer: (callback, delayMs) =>
-        this.dependencies.setTimer(callback, delayMs),
-    });
-    this.dependencies.changeObserverCount(1);
+    this.inventory.attach(uid);
   }
 }

@@ -5,6 +5,7 @@ import {
 } from "@mons/shared/mining";
 import {
   commitCanonicalPlan,
+  readCanonicalProfileOwnershipSnapshot,
   readCanonicalWagerSettlement,
   resolveCanonicalPublicProfile,
   CanonicalProfileConflict,
@@ -14,6 +15,9 @@ import {
 } from "./profileCanonicalD1.ts";
 import { resolveMutableProfiles } from "./profileMutableD1.ts";
 import { buildMutableGameplayProfileMutation } from "./profileMutableGameplay.ts";
+import { readTransferReleases } from "./wagerFrozenD1.ts";
+import { ReservationDeficit } from "./wagerReservationOperations.ts";
+import { WagerReservationLineageError } from "./wagerModel.ts";
 import {
   deleteD1NavigationGame,
   getD1NavigationGame,
@@ -45,6 +49,29 @@ function replayWagerSettlement(
     : "replayed";
 }
 
+async function resolveTransferMismatch(
+  db: D1Database,
+  releases: Awaited<ReturnType<typeof readTransferReleases>>["releases"],
+  profileIds: readonly string[],
+): Promise<never> {
+  // A merge can land between the parallel profile and reservation reads.
+  const ownership = await readCanonicalProfileOwnershipSnapshot(db, {
+    loginUids: releases.map(({ owner }) => owner.loginUid),
+    profileIds,
+  });
+  for (const [index, { owner }] of releases.entries()) {
+    const canonical = ownership.canonicalProfileIdByProfileId.get(
+      profileIds[index]!,
+    );
+    if (
+      !canonical ||
+      canonical !== ownership.loginOwnerByUid.get(owner.loginUid)?.profileId
+    )
+      throw new WagerReservationLineageError();
+  }
+  throw new CanonicalProfileConflict();
+}
+
 export function createCanonicalGameplayRepository(
   db: D1Database,
   profileGamesDb: D1Database,
@@ -63,7 +90,11 @@ export function createCanonicalGameplayRepository(
   return {
     ...createD1LoginProfileReader(db, options),
     ...createD1ProfileOwnershipReader(db, options),
-    async applyWagerTransferOnce(input: WagerTransferInput) {
+    async applyWagerTransferOnce(
+      input: WagerTransferInput,
+      beforeFirstTransfer,
+      reservations,
+    ) {
       if (
         !input.operationId ||
         !input.fingerprint ||
@@ -88,17 +119,34 @@ export function createCanonicalGameplayRepository(
       } catch (error) {
         throw options.createFailure("applyWagerTransferOnce", { cause: error });
       }
+      await beforeFirstTransfer?.();
+      const profileIds = [input.winnerProfileId, input.loserProfileId];
       let lastConflict: CanonicalProfileConflict | undefined;
       for (let attempt = 0; attempt < attempts; attempt++) {
         try {
-          const [winner, loser] = await resolveMutableProfiles(db, [
-            input.winnerProfileId,
-            input.loserProfileId,
+          const [[winner, loser], funding] = await Promise.all([
+            resolveMutableProfiles(db, profileIds),
+            reservations &&
+              readTransferReleases(
+                db,
+                reservations.key,
+                input,
+                reservations.releases,
+              ),
           ]);
+          const releases = funding?.releases;
+          // The settlement codec orders releases winner first, loser second.
+          if (
+            releases &&
+            (releases[0]!.owner.profileId !== winner?.profileId ||
+              releases[1]!.owner.profileId !== loser?.profileId)
+          )
+            await resolveTransferMismatch(db, releases, profileIds);
           if (!winner || !loser) throw new Error("wager-profile-unavailable");
           const mutations: CanonicalMutation[] = [];
           const expectations: CanonicalExpectation[] = [
             { kind: "wager-settlement-absent", operationId: input.operationId },
+            ...(releases?.map(({ owner }) => owner) ?? []),
           ];
           let outcome: "applied" | "insufficient-materials" = "applied";
           if (winner.profileId !== loser.profileId) {
@@ -165,6 +213,15 @@ export function createCanonicalGameplayRepository(
           }
           mutations.push({
             kind: "insert-wager-settlement",
+            ...(reservations &&
+              funding && {
+                reservations: {
+                  admission: reservations.admission,
+                  key: reservations.key,
+                  ...funding,
+                  nowMs: options.now(),
+                },
+              }),
             value: {
               operationId: input.operationId,
               fingerprint: input.fingerprint,
@@ -180,6 +237,8 @@ export function createCanonicalGameplayRepository(
           await commitCanonicalPlan(db, { expectations, mutations });
           return outcome;
         } catch (error) {
+          if (error instanceof ReservationDeficit && reservations)
+            await reservations.blockDeficit(error);
           try {
             const existing = await readCanonicalWagerSettlement(
               db,
@@ -193,6 +252,7 @@ export function createCanonicalGameplayRepository(
               cause: reconciliationFailure(error, readError),
             });
           }
+          if (error instanceof WagerReservationLineageError) throw error;
           if (!(error instanceof CanonicalProfileConflict)) {
             throw options.createFailure("applyWagerTransferOnce", {
               cause: error,

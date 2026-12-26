@@ -110,8 +110,9 @@ export async function processAutomatchProfileGameProjection(
             state,
             runtime,
           );
+          const review = status === "outcome-under-review";
           const retryNotBeforeMs =
-            status === "archived"
+            status === "archived" || review
               ? undefined
               : now() + PROFILE_GAME_PROJECTION_RECOVERY_DELAY_MS;
           if (
@@ -124,17 +125,20 @@ export async function processAutomatchProfileGameProjection(
           ) {
             return "superseded";
           }
-          if (status !== "archived")
-            logger.info(
-              JSON.stringify({
-                event: "historical_match_archive_descriptor_deferred",
-                inviteId: task.inviteId,
-                matchId: descriptor.matchId,
-                requestId: task.requestId,
-                reason: status,
-                retryNotBeforeMs,
-              }),
-            );
+          if (status !== "archived") {
+            const entry = JSON.stringify({
+              event: review
+                ? "historical_match_archive_descriptor_review"
+                : "historical_match_archive_descriptor_deferred",
+              inviteId: task.inviteId,
+              matchId: descriptor.matchId,
+              requestId: task.requestId,
+              reason: status,
+              retryNotBeforeMs,
+            });
+            if (review) logger.error(entry);
+            else logger.info(entry);
+          }
         } catch (error) {
           logger.error(
             JSON.stringify({

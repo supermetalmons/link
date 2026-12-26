@@ -15,6 +15,7 @@ export interface WagerFrozenReadResponse {
   playerUid: string;
   revision: number;
   frozen: MiningMaterials;
+  inventory?: { profileId: string; mining: MiningSnapshot } | null;
 }
 
 export type WagerOutcomeResolveFailureReason =
@@ -146,11 +147,21 @@ const isWagerFrozenReadRequest = (
   isSafeRecordKey(value.playerUid) &&
   value.playerUid === value.playerUid.trim();
 
+const frozenKeys = ["ok", "playerUid", "revision", "frozen"];
+const inventoryKeys = [...frozenKeys, "inventory"];
+
 const isWagerFrozenReadResponse = (
   value: unknown,
 ): value is WagerFrozenReadResponse =>
   isRecord(value) &&
-  hasExactKeys(value, ["ok", "playerUid", "revision", "frozen"]) &&
+  (hasExactKeys(value, frozenKeys) ||
+    (hasExactKeys(value, inventoryKeys) &&
+      (value.inventory === null ||
+        (isRecord(value.inventory) &&
+          hasExactKeys(value.inventory, ["profileId", "mining"]) &&
+          isSafeRecordKey(value.inventory.profileId) &&
+          value.inventory.profileId === value.inventory.profileId.trim() &&
+          isMiningSnapshot(value.inventory.mining))))) &&
   value.ok === true &&
   isSafeRecordKey(value.playerUid) &&
   value.playerUid === value.playerUid.trim() &&

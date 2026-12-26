@@ -84,6 +84,7 @@ type MatchRoomDependencies = {
   sourceEpoch: () => number;
   readSyncState: (
     input: MatchStateSyncReadRequest,
+    metadata: MatchSyncMetadata,
   ) => MatchStateSyncReadResult | Promise<MatchStateSyncReadResult>;
   scheduleAlarm: (atMs: number) => Promise<void>;
   capacityFull: SocketCapacityCheck;
@@ -333,7 +334,7 @@ export class MatchSyncRoom {
       state.inviteGeneration === this.dependencies.inviteGeneration()
         ? projectMove(reusable, move)
         : undefined;
-    const pair = await this.readSyncState({
+    const request = {
       inviteId,
       epoch: sourceEpoch,
       matchId,
@@ -342,7 +343,8 @@ export class MatchSyncRoom {
       ...(reusable
         ? { knownRevision: projected?.revision ?? reusable.matchRevision }
         : {}),
-    });
+    };
+    const pair = await this.readSyncState(request, metadata);
     if (
       projected &&
       pair.status === "unchanged" &&

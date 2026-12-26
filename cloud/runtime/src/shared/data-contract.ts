@@ -3,6 +3,8 @@ export const APPLICATION_DATA_HEADER = "X-Mons-Data-Epoch";
 export const APPLICATION_DATA_STATUS_HEADER = "X-Mons-Data-Status";
 export const APPLICATION_DATA_SOCKET_PROTOCOL = "mons-data-v1";
 export const APPLICATION_RELEASE_PATH = "/release";
+export const MATCH_SETTLEMENT_HEADER = "X-Mons-Match-Settlement";
+export const SERVER_MATCH_SETTLEMENT = "server-v1";
 
 export type ApplicationDataEpoch = typeof APPLICATION_DATA_EPOCH;
 

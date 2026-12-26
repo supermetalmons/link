@@ -1,4 +1,8 @@
 import { createEmptyWager, type WagerRecord } from "../src/wagerModel.ts";
+import { createEmptyMaterials } from "@mons/shared/mining";
+import { createWagerFrozenD1Store } from "../src/wagerFrozenD1.ts";
+import { reserveFrozenMaterialsOnce } from "../src/wagerReservationOperations.ts";
+import { buildWagerClaim } from "../src/wagerOutcome.ts";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import type { D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
@@ -62,9 +66,9 @@ const claim = {
   },
   operationId: "f".repeat(64),
   now: now(),
-  acceptReservationOperationIdByUid: {
-    host: "a".repeat(64),
-    guest: "b".repeat(64),
+  reservationOperationIdsByUid: {
+    host: { accept: "a".repeat(64), send: "c".repeat(64) },
+    guest: { accept: "b".repeat(64), send: "d".repeat(64) },
   },
 };
 async function withWriter<T>(
@@ -491,6 +495,271 @@ describe("canonical wager state", () => {
       });
     },
   );
+  it.each([false, true])(
+    "stops a legacy first send between reservation read and write (existing balance=%s)",
+    async (existing) => {
+      await withWriter(async (writeGuards) => {
+        const id = key("legacy-racing-send-" + existing);
+        const sender = "host-" + existing;
+        const command = await buildWagerClaim(
+          id,
+          { winnerUid: sender, loserUid: "guest-" + existing },
+          now(),
+        );
+        const live = createWagerStateRepository(db, { writeGuards, now });
+        const observed = observeD1FailureDatabase(db, {
+          beforeBatch: async (attempt) => {
+            if (attempt === 1) await live.prepareSettlement(id, command);
+          },
+        });
+        const frozen = createWagerFrozenD1Store(observed.database, {
+          writeGuards,
+          now,
+        });
+        const reserve = (store: typeof frozen, operationId: string) =>
+          reserveFrozenMaterialsOnce(
+            { wagerFrozen: store },
+            sender,
+            operationId,
+            "dust",
+            2,
+            { ...createEmptyMaterials(), dust: 10 },
+            now,
+            new AbortController().signal,
+          );
+        if (existing) {
+          const other = createWagerFrozenD1Store(db, { writeGuards, now });
+          expect(await reserve(other, "9".repeat(64))).toBe(2);
+        }
+        const sendId = command.reservationOperationIdsByUid[sender]!.send;
+        expect(await reserve(frozen, sendId)).toBe(0);
+        expect(observed.errors.map(classifyD1Failure)).toEqual([
+          "wager-frozen-conflict",
+        ]);
+        expect(await frozen.read(sender, sendId)).toMatchObject({
+          operation: { status: "consumed" },
+          frozen: { dust: existing ? 2 : 0 },
+        });
+        const closed = await frozen.readBalance(sender);
+        expect(closed.revision).toBe(existing ? 2 : 1);
+        await live.prepareSettlement(id, command);
+        expect(await frozen.readBalance(sender)).toEqual(closed);
+        expect(await live.readWagerSnapshot(id)).toEqual({
+          wager: null,
+          resolutionMarker: true,
+        });
+      });
+    },
+  );
+  it("rolls the marker and both balance revisions back if the legacy send fence fails", async () => {
+    await withWriter(async (writeGuards) => {
+      const id = key("empty-rollback");
+      const live = createWagerStateRepository(db, { writeGuards, now });
+      const frozen = createWagerFrozenD1Store(db, { writeGuards, now });
+      const command = await buildWagerClaim(
+        id,
+        {
+          winnerUid: "rollback-host",
+          loserUid: "rollback-guest",
+        },
+        now(),
+      );
+      await db
+        .prepare(
+          `CREATE TRIGGER interrupt_empty_close BEFORE INSERT ON wager_frozen_operations_canonical
+         WHEN NEW.player_uid = 'rollback-guest' BEGIN SELECT RAISE(ABORT, 'interrupted'); END`,
+        )
+        .run();
+      try {
+        await expect(live.prepareSettlement(id, command)).rejects.toThrow(
+          "interrupted",
+        );
+      } finally {
+        await db.prepare("DROP TRIGGER interrupt_empty_close").run();
+      }
+      expect(await live.readWagerSnapshot(id)).toEqual({
+        wager: null,
+        resolutionMarker: null,
+      });
+      for (const [uid, ids] of Object.entries(
+        command.reservationOperationIdsByUid,
+      )) {
+        expect((await frozen.readBalance(uid)).revision).toBe(0);
+        expect((await frozen.read(uid, ids.send)).operation.status).toBe(
+          "absent",
+        );
+      }
+      expect(await live.prepareSettlement(id, command)).toEqual({
+        wager: null,
+        resolutionMarker: true,
+      });
+      for (const [uid, ids] of Object.entries(
+        command.reservationOperationIdsByUid,
+      ))
+        expect((await frozen.read(uid, ids.send)).operation.status).toBe(
+          "consumed",
+        );
+    });
+  });
+  it("prevents a racing first proposal from reopening an empty completed match", async () => {
+    await withWriter(async (writeGuards) => {
+      const id = key("close-racing-send");
+      const live = createWagerStateRepository(db, { writeGuards, now });
+      const observed = observeD1FailureDatabase(db, {
+        beforeBatch: async (attempt) => {
+          if (attempt === 1) await live.prepareSettlement(id, claim);
+        },
+      });
+      const writer = createWagerStateRepository(observed.database, {
+        writeGuards,
+        now,
+      });
+      expect(await writer.sendProposal(id, proposal())).toEqual({
+        committed: false,
+        decision: "unavailable",
+        value: null,
+      });
+      expect(await live.readWagerSnapshot(id)).toEqual({
+        wager: null,
+        resolutionMarker: true,
+      });
+      expect(observed.batches).toHaveLength(1);
+    });
+  });
+  it("closes a first proposal committed just before the settlement batch", async () => {
+    await withWriter(async (writeGuards) => {
+      const id = key("send-racing-close");
+      const live = createWagerStateRepository(db, { writeGuards, now });
+      const observed = observeD1FailureDatabase(db, {
+        beforeBatch: async (attempt) => {
+          if (attempt === 1) await live.sendProposal(id, proposal());
+        },
+      });
+      const writer = createWagerStateRepository(observed.database, {
+        writeGuards,
+        now,
+      });
+      expect(await writer.prepareSettlement(id, claim)).toMatchObject({
+        resolutionMarker: null,
+        wager: {
+          state: "settling",
+          settlement: { kind: "proposals", state: "pending" },
+          proposals: { host: { material: "dust" } },
+        },
+      });
+      expect(observed.sessions).toHaveLength(0);
+      expect(observed.batches).toHaveLength(1);
+    });
+  });
+  it.each(["send", "accept"] as const)(
+    "cannot publish an in-flight %s after the settlement batch closes its proposal",
+    async (action) => {
+      await withWriter(async (writeGuards) => {
+        const id = key(`closing-${action}`);
+        const live = createWagerStateRepository(db, { writeGuards, now });
+        const host = proposal();
+        await live.sendProposal(id, host);
+        const observed = observeD1FailureDatabase(db, {
+          beforeBatch: async (attempt) => {
+            if (attempt !== 1) throw new Error("unexpected-write-retry");
+            expect(
+              (await live.prepareSettlement(id, claim)).wager,
+            ).toMatchObject({
+              state: "settling",
+              agreed: null,
+              settlement: { kind: "proposals" },
+            });
+          },
+        });
+        const writer = createWagerStateRepository(observed.database, {
+          writeGuards,
+          now,
+        });
+        const guest = {
+          ...proposal("guest"),
+          selfAdjustmentOperationId: "9".repeat(64),
+          reservationOperationId: claim.reservationOperationIdsByUid.guest.send,
+        };
+        const result =
+          action === "send"
+            ? await writer.sendProposal(id, {
+                ...guest,
+                opponentProposal: { ...host, count: host.reservedCount },
+              })
+            : await writer.acceptProposal(id, {
+                ...guest,
+                proposedCount: host.reservedCount,
+                acceptedCount: host.reservedCount,
+                opponentProposalOperationId: host.operationId,
+                opponentReservationOperationId: host.reservationOperationId,
+                ownProposalOperationId: "",
+                ownReservationOperationId: "",
+                ownCount: 0,
+                hasOwnProposal: false,
+                ownMaterial: "",
+                proposerAdjustmentOperationId:
+                  guest.opponentAdjustmentOperationId,
+              });
+        expect(result.committed).toBe(false);
+        expect(result.value).toMatchObject({
+          state: "settling",
+          agreed: null,
+          settlement: { kind: "proposals" },
+        });
+        expect(observed.errors.map(classifyD1Failure)).toEqual([
+          "wager-state-conflict",
+        ]);
+        const store = createWagerStateD1Store(db);
+        const before = await store.read(id);
+        expect(before.revision).toBe(2);
+        expect(
+          (await live.prepareSettlement(id, { ...claim, now: claim.now + 5 }))
+            .wager,
+        ).toEqual(before.wager);
+        expect(await store.read(id)).toEqual(before);
+      });
+    },
+  );
+  it("does not rewrite a proposal carrying an unrelated reservation", async () => {
+    await withWriter(async (writeGuards) => {
+      const id = key("bad-proposal");
+      const live = createWagerStateRepository(db, { writeGuards, now });
+      await live.sendProposal(id, {
+        ...proposal(),
+        reservationOperationId: "0".repeat(64),
+      });
+      const store = createWagerStateD1Store(db);
+      const before = await store.read(id);
+      await expect(live.prepareSettlement(id, claim)).rejects.toThrow(
+        "wager-reservation-lineage-invalid",
+      );
+      expect(await store.read(id)).toEqual(before);
+    });
+  });
+  it("retains the original proposal claim after losing the cutoff acknowledgement", async () => {
+    await withWriter(async (writeGuards) => {
+      const id = key("lost-proposal-closure");
+      const live = createWagerStateRepository(db, { writeGuards, now });
+      const store = createWagerStateD1Store(db);
+      await live.sendProposal(id, proposal());
+      const writer = createWagerStateRepository(responseLost(db), {
+        writeGuards,
+        now,
+      });
+      await expect(writer.prepareSettlement(id, claim)).rejects.toThrow(
+        "response-lost-after-commit",
+      );
+      const pending = await store.read(id);
+      expect(pending.wager?.settlement).toMatchObject({
+        kind: "proposals",
+        state: "pending",
+        claimedAtMs: claim.now,
+        operationId: claim.operationId,
+      });
+      await live.prepareSettlement(id, { ...claim, now: claim.now + 100 });
+      expect(await store.read(id)).toEqual(pending);
+    });
+  });
   it("stops after 25 wager-state conflicts without notifying or changing state", async () => {
     await withWriter(async (writeGuards) => {
       const observed = observeD1FailureDatabase(db);

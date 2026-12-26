@@ -61,10 +61,10 @@ function harness(load = async () => snapshot()) {
     isVisible: () => visible,
     load: async (signal) => {
       signals.push(signal);
-      return load(signal);
+      const snapshot = await load(signal);
+      return { snapshot, commit: () => updates.push(snapshot) };
     },
     onPending: () => (pending += 1),
-    onSnapshot: (value) => updates.push(value),
     onError: (error, confirmed, refreshRequired) =>
       errors.push({ error, confirmed, refreshRequired }),
     setTimer(callback, delayMs) {

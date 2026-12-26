@@ -2,6 +2,7 @@ import type {
   GameplayRepository,
   WagerWriteRepository,
 } from "../src/gameplayRepository.ts";
+import type { StakeCommand } from "../src/wagerProposalPlan.ts";
 import type { WagerFrozenStore } from "../src/wagerFrozenStore.ts";
 import type { ensureWagerAgreementLineageReady } from "../src/wagerAgreementLineage.ts";
 import type {
@@ -19,8 +20,6 @@ import type {
 import type {
   consumeWagerReservationOperation,
   readFrozenOperationForUid,
-  recoverUnreferencedWagerReservation,
-  releaseUnreferencedWagerReservation,
   reserveAcceptedMaterialsOnce,
   reserveFrozenMaterialsOnce,
   updateFrozenMaterialsOnce,
@@ -36,6 +35,7 @@ type AdmittedRepository = Parameters<
 >[0];
 
 type MutationRepositories = {
+  publish: Pick<WagerWriteRepository, "publishWagerStake">;
   send: Parameters<typeof sendWagerProposal>[2];
   accept: Parameters<typeof acceptWagerProposal>[2];
   remove: Parameters<typeof removeWagerProposal>[3];
@@ -43,8 +43,6 @@ type MutationRepositories = {
   resume: Parameters<typeof resumeWagerSettlement>[1];
   lineage: Parameters<typeof ensureWagerAgreementLineageReady>[0];
   consume: Parameters<typeof consumeWagerReservationOperation>[0];
-  recover: Parameters<typeof recoverUnreferencedWagerReservation>[0];
-  release: Parameters<typeof releaseUnreferencedWagerReservation>[0];
   reserve: Parameters<typeof reserveFrozenMaterialsOnce>[0];
   acceptReservation: Parameters<typeof reserveAcceptedMaterialsOnce>[0];
   updateFrozen: Parameters<typeof updateFrozenMaterialsOnce>[0];
@@ -70,6 +68,21 @@ export type WagerCapabilityAssertions = [
   AssertFalse<AcceptsMutations<GameplayRepository>>,
   AssertFalse<AcceptsMutations<FrozenReader>>,
   Assert<Assignable<AdmittedRepository, WagerWriteRepository>>,
+  AssertFalse<
+    Assignable<
+      StakeCommand,
+      Parameters<AdmittedRepository["wagerWriter"]["applyProposal"]>[1]
+    >
+  >,
+  Assert<
+    Assignable<
+      Extract<
+        keyof AdmittedRepository["wagerWriter"],
+        "sendProposal" | "acceptProposal" | "removeProposal"
+      >,
+      never
+    >
+  >,
   Assert<AcceptsMutations<AdmittedRepository>>,
   Assert<
     Assignable<
@@ -85,7 +98,7 @@ export type WagerCapabilityAssertions = [
   >,
   Assert<
     Assignable<
-      Pick<GameplayRepository, "wagers">,
+      Pick<GameplayRepository, "wagers" | "readInviteMetadata">,
       Parameters<typeof classifyWagerSettlementRetry>[1]
     >
   >,

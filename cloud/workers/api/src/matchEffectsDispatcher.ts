@@ -5,9 +5,7 @@ import {
   prepareMatchEffectProgress,
   type DueMatchEffect,
 } from "./matchEffectCodec.ts";
-import { commitEventMutations } from "./eventD1.ts";
-import { withEventWriteAdmission } from "./eventWriteAdmission.ts";
-import { ensureRetainedEventProgressWorkflow } from "./eventProgressDispatch.ts";
+import { deliverMatchEventProgress } from "./eventProgressDispatch.ts";
 import { summarizeError } from "./errorSummary.ts";
 import { logRecoveryEvent } from "./recoveryReporting.ts";
 import { assertProfileBackgroundMutationsEnabled } from "./profileCanonicalActivation.ts";
@@ -30,24 +28,7 @@ export function createMatchEffectDelivery(env: Env) {
     await assertProfileBackgroundMutationsEnabled(env);
     const prepared = prepareMatchEffectProgress(effect);
     if (!prepared) return;
-    const plan = await prepared;
-    await withEventWriteAdmission(
-      env.EVENT_DB,
-      { kind: "match-effect" },
-      (admission) =>
-        commitEventMutations(
-          env.EVENT_DB,
-          [
-            {
-              kind: "progress-outbox",
-              outboxId: plan.outboxId,
-              value: plan.outbox,
-            },
-          ],
-          { admission },
-        ),
-    );
-    await ensureRetainedEventProgressWorkflow(env, plan);
+    await deliverMatchEventProgress(env, await prepared);
   };
 }
 

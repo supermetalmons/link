@@ -12,6 +12,7 @@ import {
   decideMatchStateTimerClaim,
   decideMatchStateTimerStartCommit,
   prepareMatchStateTimerStart,
+  validateEventTimer,
   type TimerPair,
 } from "../src/matchStateTimerPolicy.ts";
 import type { MatchStateClaimTimerRequest } from "../src/matchStateTypes.ts";
@@ -235,6 +236,42 @@ test("timer claim honors pending fences until their exact expiry", () => {
   );
 });
 
+test("only matching pending clocks or expired earlier turns permit a live claim", () => {
+  const current = timerPair({ timer: marker.timer });
+  const pending = {
+    status: "pending",
+    inviteId: request.inviteId,
+    playerId: request.playerId,
+    opponentId: request.opponentId,
+    ...marker,
+    expiresAtMs: nowMs,
+  };
+  for (const change of [
+    { inviteId: "other" },
+    { playerId: request.opponentId, opponentId: request.playerId },
+    { timer: formatMatchTimer(7, nowMs - 1) },
+    { timer: formatMatchTimer(7, nowMs + 1) },
+    { timer: formatMatchTimer(8, nowMs), turnNumber: 8 },
+  ]) {
+    current.pair.claim = timerClaimFixture({ ...pending, ...change });
+    const before = structuredClone(current);
+    assert.throws(() => decideMatchStateTimerClaim(current, request, nowMs), {
+      message: "match-state-event-claim-conflict",
+    });
+    assert.deepEqual(current, before);
+  }
+  for (const turnNumber of [6, 7]) {
+    current.pair.claim = timerClaimFixture({
+      ...pending,
+      timer: formatMatchTimer(turnNumber, nowMs),
+      turnNumber,
+    });
+    const { claim } = decideMatchStateTimerClaim(current, request, nowMs);
+    assert.deepEqual(claim.timer, marker.timer);
+    assert.equal(claim.turnNumber, marker.turnNumber);
+  }
+});
+
 test("terminal claim replay retains the committed timestamp and original timer", () => {
   const initial = timerPair({ timer: marker.timer });
   const first = decideMatchStateTimerClaim(initial, request, nowMs);
@@ -251,4 +288,174 @@ test("terminal claim replay retains the committed timestamp and original timer",
   assert.deepEqual(decision.claim, first.claim);
   assert.deepEqual(decision.playerMatch, replay.pair.playerMatch);
   assert.deepEqual(replay, before);
+});
+
+test("an expired timer repair requires the same game, winner, opponent and turn", () => {
+  const sealedAtMs = nowMs - 5;
+  const pending = {
+    status: "pending",
+    inviteId: request.inviteId,
+    playerId: request.playerId,
+    opponentId: request.opponentId,
+    ...marker,
+    expiresAtMs: nowMs,
+  };
+  for (const change of [
+    { inviteId: "other" },
+    { playerId: "other" },
+    { opponentId: "other" },
+    { timer: formatMatchTimer(6, nowMs), turnNumber: 6 },
+    { expiresAtMs: nowMs + 1 },
+  ]) {
+    const replay = timerPair({ timer: MATCH_TIMER_TERMINAL });
+    replay.pair.claim = timerClaimFixture({ ...pending, ...change });
+    const before = structuredClone(replay);
+    assert.throws(
+      () => decideMatchStateTimerClaim(replay, request, nowMs, sealedAtMs),
+      { message: "match-state-event-claim-conflict" },
+    );
+    assert.deepEqual(replay, before);
+  }
+});
+
+test("event timers require the defending player to be on move with valid history and compatible timing evidence", () => {
+  const { player, opponent, game } = timerPair({ timer: marker.timer });
+  const claim = decideMatchStateTimerClaim(
+    timerPair({ timer: marker.timer }),
+    request,
+    nowMs,
+  ).claim;
+  const validate = (
+    state = game,
+    local: typeof marker.timer | null = marker.timer,
+    evidence = claim,
+    actor = player,
+  ) => validateEventTimer(actor, opponent, state, local, evidence, nowMs);
+  assert.deepEqual(validate(), marker.timer);
+  assert.deepEqual(validate(game, null), marker.timer);
+  for (const reject of [
+    () => validate({ ...game, activeColor: player.color }),
+    () => validate({ ...game, historyValid: false }),
+    () => validate({ ...game, winner: opponent.color }),
+    () => validate({ ...game, turnNumber: 9 }),
+    () => validate(game, formatMatchTimer(7, nowMs - 1)),
+    () =>
+      validate(game, null, { ...claim, timer: formatMatchTimer(7, nowMs - 1) }),
+    () => validate(game, null, { ...claim, claimedAtMs: nowMs - 1 }),
+    () => validate(game, null, { ...claim, claimedAtMs: nowMs + 1 }),
+    () => validate(game, null, claim, { ...player, timer: { state: "idle" } }),
+    () =>
+      validate(
+        game,
+        null,
+        { ...claim, turnNumber: 8, timer: MATCH_TIMER_TERMINAL },
+        { ...player, timer: MATCH_TIMER_TERMINAL },
+      ),
+  ])
+    assert.throws(reject, { message: "match-state-event-claim-conflict" });
+});
+
+test("event timers reject competing clocks without confusing an earlier turn for the current one", () => {
+  const { player, opponent, game } = timerPair({ timer: marker.timer });
+  const validate = (turn: number, source: "record" | "marker") => {
+    const competing = formatMatchTimer(turn, nowMs + 500);
+    return validateEventTimer(
+      player,
+      source === "record" ? { ...opponent, timer: competing } : opponent,
+      game,
+      marker.timer,
+      null,
+      nowMs,
+      source === "marker" ? competing : undefined,
+    );
+  };
+  for (const source of ["record", "marker"] as const) {
+    assert.equal(validate(6, source), marker.timer);
+    for (const turn of [7, 8])
+      assert.throws(() => validate(turn, source), {
+        message: "match-state-event-claim-conflict",
+      });
+  }
+});
+
+test("the opponent's clock alone can never establish an elapsed timeout", () => {
+  const { player, opponent, game } = timerPair({ timer: MATCH_TIMER_TERMINAL });
+  const terminal = decideMatchStateTimerClaim(
+    timerPair({ timer: MATCH_TIMER_TERMINAL }),
+    request,
+    nowMs,
+  ).claim;
+  for (const source of ["event", "local"] as const) {
+    for (const claim of [null, terminal]) {
+      for (const deadline of [nowMs - 1, nowMs + 1]) {
+        const old = formatMatchTimer(game.turnNumber - 1, deadline);
+        for (const form of ["marker", "document", "both"] as const) {
+          const validate = (own: typeof marker.timer | null) =>
+            validateEventTimer(
+              player,
+              form === "marker" ? opponent : { ...opponent, timer: old },
+              game,
+              own,
+              claim,
+              nowMs,
+              form === "document" ? undefined : old,
+              source,
+            );
+          assert.throws(() => validate(null), {
+            message: "match-state-event-claim-conflict",
+          });
+          assert.equal(validate(marker.timer), marker.timer);
+        }
+      }
+    }
+  }
+});
+
+test("only a matching local timeout can disambiguate copied same-turn markers", () => {
+  const pair = timerPair({ timer: marker.timer });
+  const { game, opponent, player } = pair;
+  const { claim } = decideMatchStateTimerClaim(pair, request, nowMs);
+  for (const timer of [marker.timer, MATCH_TIMER_TERMINAL]) {
+    const validate = (
+      evidence: Parameters<typeof validateEventTimer>[4],
+      own: typeof marker.timer | null = marker.timer,
+      other = marker.timer,
+      defender = opponent,
+      source: "event" | "local" = "local",
+    ) =>
+      validateEventTimer(
+        { ...player, timer },
+        defender,
+        game,
+        own,
+        evidence,
+        nowMs,
+        other,
+        source,
+      );
+    assert.deepEqual(validate(claim), marker.timer);
+    for (const reject of [
+      () => validate(null),
+      () =>
+        validate({
+          ...claim,
+          status: "pending",
+          claimedAtMs: null,
+          expiresAtMs: nowMs,
+          timer: marker.timer,
+        }),
+      () => validate({ ...claim, timer: MATCH_TIMER_TERMINAL }),
+      () => validate({ ...claim, claimedAtMs: nowMs - 1 }),
+      () => validate(claim, null),
+      () => validate(claim, formatMatchTimer(7, nowMs - 1)),
+      () => validate(claim, marker.timer, formatMatchTimer(8, nowMs)),
+      () =>
+        validate(claim, marker.timer, marker.timer, {
+          ...opponent,
+          timer: marker.timer,
+        }),
+      () => validate(claim, marker.timer, marker.timer, opponent, "event"),
+    ])
+      assert.throws(reject, { message: "match-state-event-claim-conflict" });
+  }
 });

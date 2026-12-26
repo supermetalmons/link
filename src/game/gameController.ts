@@ -145,6 +145,7 @@ import {
 import { createRematchViewing } from "./rematchViewing";
 import { refreshSpectatorMining } from "../island/miningHydration";
 import { syncOwnProfileMiningState } from "../services/ownProfileMiningHydration";
+import { rocksMiningService } from "../services/rocksMiningService";
 import { sessionAuth } from "../session/sessionAuth";
 import {
   peekInitialIdentity,
@@ -1923,11 +1924,9 @@ function verifyMovesIfNeeded(
 function updateRatings(isWin: boolean) {
   if (session.mode !== "onlinePlayer") return;
 
-  void connection.resolveWagerOutcome(isWin).catch(() => {});
+  void connection.finishMatch(isWin).catch(() => {});
 
   if (!connection.isAutomatch()) return;
-
-  void connection.updateRatings().catch(() => {});
 
   const isEventGame =
     connection.isCurrentInviteEventOwned() ||
@@ -2543,6 +2542,7 @@ export function enterWatchOnlyMode(reuseInitialIdentity = false) {
       storage,
       sessionAuth,
       getSessionGuard,
+      getPendingMine: rocksMiningService.getPendingMine,
       wasInitialIdentityConsumed,
       peekInitialIdentity,
       connection,

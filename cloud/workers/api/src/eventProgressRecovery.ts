@@ -1,5 +1,6 @@
 import {
   buildEventProgressPlan,
+  buildRatingEventProgressPlan,
   parseEventProgressOutbox,
   type EventProgressPlan,
   workflowIdFromOutboxId,
@@ -308,12 +309,9 @@ async function recoverRatingEventProgress(
           return;
         }
         phase = "enqueue";
-        const plan = await buildEventProgressPlan(
-          {
-            eventId: record.eventId,
-            sourceKey: `rating:${record.inviteId}:${record.matchId}`,
-            reason: "match-rating-updated",
-          },
+        const plan = await buildRatingEventProgressPlan(
+          record.eventId,
+          record,
           nowMs,
         );
         await execute(plan.workflowId, async () => {

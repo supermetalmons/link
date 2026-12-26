@@ -306,10 +306,6 @@
   ],
   "gameSessionChanges.js": [],
   "gameVariants.js": ["buildRandomGameSeed"],
-  "gameplay/matchReconstruction.js": [
-    "buildOrderedMatchSubmissions",
-    "buildOrderedMoveHistory"
-  ],
   "matchOutcome.js": ["resolveMatchWinner"],
   "monsRules.js": ["loadMonsRules"],
   "profileGameProjectionRecords.js": [
@@ -401,6 +397,8 @@
     "APPLICATION_DATA_STATUS_HEADER",
     "APPLICATION_RELEASE_PATH",
     "GAME_PROTOCOL_ACCEPT",
+    "MATCH_SETTLEMENT_HEADER",
+    "SERVER_MATCH_SETTLEMENT",
     "applicationDataHeaders",
     "hasApplicationDataEpoch",
     "hasApplicationSocketEpoch",
@@ -679,6 +677,7 @@
     "isMatchHistoryWithinLimits",
     "movesFromFlatString",
     "parseGameFromMatchData",
+    "resolveMatchOutcome",
     "selectLaterGame"
   ],
   "shared/match-sync.js": [

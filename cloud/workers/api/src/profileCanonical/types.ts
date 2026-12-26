@@ -10,6 +10,9 @@ import { type MiningMaterialName } from "@mons/shared/mining";
 import type { EmojiId } from "@mons/shared/appearance";
 import { type AuthMethodKey, type AuthCooldownScope } from "@mons/shared/auth";
 import type { AuthErrorCode } from "../authErrors.ts";
+import type { ReservationChange } from "../wagerProposalPlan.ts";
+import type { WagerKey } from "../wagerStateCommands.ts";
+import type { WagerReservationAdmission } from "../wagerReservationControl.ts";
 
 export const CANONICAL_PROFILE_REDIRECT_LIMIT = 4;
 
@@ -708,7 +711,17 @@ export type CanonicalMutation =
       value: CanonicalRatingUpdateValue;
     }
   | { kind: "delete-rating-update"; operationId: string }
-  | { kind: "insert-wager-settlement"; value: CanonicalWagerSettlement };
+  | {
+      kind: "insert-wager-settlement";
+      value: CanonicalWagerSettlement;
+      reservations?: {
+        admission: WagerReservationAdmission;
+        key: WagerKey;
+        wagerRevision: number;
+        nowMs: number;
+        releases: readonly { revision: number; change: ReservationChange }[];
+      };
+    };
 
 export type CanonicalCommitPlan = {
   expectations: readonly CanonicalExpectation[];

@@ -1,11 +1,12 @@
 import {
-  wagerReferencesReservationOperation,
+  WagerReservationLineageError,
+  type ReservationAdjustment,
   type WagerProposal,
+  type WagerRecord,
 } from "./wagerModel.ts";
 import type { WagerKey } from "./wagerStateRepository.ts";
 import {
   MATERIAL_KEYS,
-  applyMaterialDeltasWithCap,
   computeAcceptedReservation,
   computeAvailableCount,
   type MiningMaterialName,
@@ -14,6 +15,8 @@ import {
 import type { WagerWriteRepository } from "./gameplayRepository.ts";
 import type { WagerFrozenReadRepository } from "./wagerFrozenStore.ts";
 import {
+  createOperationId,
+  createWagerReservationOperationId,
   operationFingerprint,
   parseFrozenOperation,
   type FrozenDeltaOperationKind,
@@ -26,7 +29,6 @@ export {
   createWagerReservationOperationId,
   operationFingerprint,
   type ParsedFrozenOperation,
-  type FrozenDeltaOperationKind,
 } from "./wagerFrozenRecords.ts";
 
 export type WagerMutationContext = {
@@ -34,15 +36,65 @@ export type WagerMutationContext = {
   refreshLease: () => Promise<void>;
 };
 
-function applyExactFrozenDeltas(
+export type WagerTransferRelease = {
+  uid: string;
+  operations: readonly { id: string; listed: boolean }[];
+};
+
+export class InvalidReservation extends Error {
+  constructor() {
+    super("wager-operation-unavailable");
+  }
+}
+
+export class ReservationDeficit extends WagerReservationLineageError {
+  readonly material: MiningMaterialName;
+  readonly frozen: number;
+  readonly required: number;
+
+  constructor(material: MiningMaterialName, frozen: number, required: number) {
+    super("wager-operation-unavailable");
+    this.material = material;
+    this.frozen = frozen;
+    this.required = required;
+  }
+}
+
+export function assertFrozenStake(
+  frozen: MiningMaterials,
+  { material, count }: Pick<WagerProposal, "material" | "count">,
+) {
+  if (frozen[material] < count)
+    throw new ReservationDeficit(material, frozen[material], count);
+}
+
+export async function reservationReview(
+  operationId: string,
+  detectedAtMs: number,
+  evidence: unknown,
+  knownResolution: WagerRecord["resolved"] = null,
+): Promise<NonNullable<WagerRecord["blocked"]>> {
+  return {
+    reason: "legacy-settlement-incomplete",
+    requiresManualReview: true,
+    detectedAtMs,
+    sourceDigest: await createOperationId(JSON.stringify(evidence)),
+    knownResolution,
+    operationIds: [operationId],
+  };
+}
+
+export function applyExactFrozenDeltas(
   current: MiningMaterials,
   deltas: Partial<MiningMaterials>,
 ): MiningMaterials {
   const materials = { ...current };
   for (const material of MATERIAL_KEYS) {
-    const next = materials[material] + (deltas[material] ?? 0);
-    if (!Number.isSafeInteger(next) || next < 0)
-      throw new Error("wager-operation-unavailable");
+    const delta = deltas[material] ?? 0;
+    const next = materials[material] + delta;
+    if (!Number.isSafeInteger(next)) throw new InvalidReservation();
+    if (next < 0)
+      throw new ReservationDeficit(material, materials[material], -delta);
     materials[material] = next;
   }
   return materials;
@@ -74,6 +126,7 @@ async function applyFrozenOperation(
   } | null,
   now: () => number,
   signal?: AbortSignal,
+  proposal?: WagerKey,
 ): Promise<ParsedFrozenOperation | null> {
   const store = repository.wagerFrozen;
   let expectedAppliedAtMs: number | null = null;
@@ -141,8 +194,10 @@ async function applyFrozenOperation(
         };
       },
       signal,
+      proposal,
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof ReservationDeficit) throw error;
     const current = await store.read(uid, operationId);
     const state = current.operation;
     if (state.status === "consumed") return null;
@@ -184,7 +239,7 @@ function isReversibleReservationKind(
   );
 }
 
-function invertFrozenDeltas(
+export function invertFrozenDeltas(
   operation: ParsedFrozenOperation,
 ): Partial<MiningMaterials> {
   if (!isReversibleReservationKind(operation.kind)) {
@@ -274,29 +329,23 @@ export async function consumeWagerReservationOperation(
 
 export async function updateFrozenMaterialsOnce(
   repository: Pick<WagerWriteRepository, "wagerFrozen">,
-  uid: string,
-  operationId: string,
-  kind: FrozenDeltaOperationKind,
-  deltas: Partial<MiningMaterials>,
+  { uid, operationId, kind, material, delta }: ReservationAdjustment,
+  stake: Pick<WagerProposal, "material" | "count">,
   now: () => number,
-  totalMaterials?: MiningMaterials,
-  signal?: AbortSignal,
 ): Promise<void> {
+  const deltas = { [material]: delta };
   const fingerprint = operationFingerprint(kind, "", 0, deltas);
   await applyFrozenOperation(
     repository,
     uid,
     operationId,
     fingerprint,
-    (current) => ({
-      materials: totalMaterials
-        ? applyMaterialDeltasWithCap(current, deltas, totalMaterials)
-        : applyExactFrozenDeltas(current, deltas),
-      deltas,
-      identity: { kind },
-    }),
+    (current) => {
+      const materials = applyExactFrozenDeltas(current, deltas);
+      assertFrozenStake(materials, stake);
+      return { materials, deltas, identity: { kind } };
+    },
     now,
-    signal,
   );
 }
 
@@ -312,54 +361,27 @@ export async function readFrozenOperationForUid(
   return state.status === "active" ? state.operation : null;
 }
 
-export async function releaseUnreferencedWagerReservation(
-  repository: Pick<WagerWriteRepository, "wagers" | "wagerFrozen">,
-  input: {
-    mutation: WagerMutationContext;
-    playerUid: string;
-    reservationOperationId: string;
-    wagerKey: WagerKey;
-  },
-): Promise<"missing" | "referenced" | "released"> {
+export async function readUnlistedReservation(
+  repository: WagerFrozenReadRepository,
+  { inviteId, matchId }: WagerKey,
+  uid: string,
+  kind: "send" | "accept",
+  listed: readonly string[] = [],
+  reservationId?: string,
+): Promise<string | null> {
+  const id =
+    reservationId ??
+    (await createWagerReservationOperationId(kind, inviteId, matchId, uid));
+  if (listed.includes(id)) return null;
+  const { operation } = await repository.wagerFrozen.read(uid, id);
+  if (operation.status === "absent") return kind === "send" ? id : null;
+  if (operation.status === "consumed") return null;
   if (
-    wagerReferencesReservationOperation(
-      await repository.wagers.readWager(input.wagerKey),
-      input.playerUid,
-      input.reservationOperationId,
-    )
-  ) {
-    return "referenced";
-  }
-  await input.mutation.refreshLease();
-  return consumeWagerReservationOperation(
-    repository,
-    input.playerUid,
-    input.reservationOperationId,
-    false,
-    input.mutation.createCriticalPhaseSignal(),
-  );
-}
-
-export async function recoverUnreferencedWagerReservation(
-  repository: Pick<WagerWriteRepository, "wagers" | "wagerFrozen">,
-  input: {
-    mutation: WagerMutationContext;
-    playerUid: string;
-    reservationOperationId: string;
-    wagerKey: WagerKey;
-  },
-  expectedKind: "accept-reserve" | "send-reserve",
-): Promise<void> {
-  const operation = await readFrozenOperationForUid(
-    repository,
-    input.playerUid,
-    input.reservationOperationId,
-  );
-  if (!operation) return;
-  if (operation.kind !== expectedKind) {
-    throw new Error("wager-operation-unavailable");
-  }
-  await releaseUnreferencedWagerReservation(repository, input);
+    operation.status === "malformed" ||
+    operation.operation.kind !== `${kind}-reserve`
+  )
+    throw new WagerReservationLineageError();
+  return id;
 }
 
 export async function reserveFrozenMaterialsOnce(
@@ -371,6 +393,7 @@ export async function reserveFrozenMaterialsOnce(
   totalMaterials: MiningMaterials,
   now: () => number,
   signal: AbortSignal,
+  proposal?: WagerKey,
 ): Promise<number> {
   const fingerprint = operationFingerprint("send-reserve", material, count);
   const operation = await applyFrozenOperation(
@@ -395,6 +418,7 @@ export async function reserveFrozenMaterialsOnce(
     },
     now,
     signal,
+    proposal,
   );
   return operation && "count" in operation ? operation.count : 0;
 }
@@ -409,6 +433,7 @@ export async function reserveAcceptedMaterialsOnce(
   totalMaterials: MiningMaterials,
   now: () => number,
   signal: AbortSignal,
+  proposal?: WagerKey,
 ): Promise<{
   acceptedCount: number;
   appliedDelta: Partial<MiningMaterials> | null;
@@ -450,6 +475,7 @@ export async function reserveAcceptedMaterialsOnce(
     },
     now,
     signal,
+    proposal,
   );
   return operation
     ? {

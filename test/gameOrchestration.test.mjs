@@ -82,9 +82,8 @@ test("requires explicit game connection binding and forwards with receiver conte
       return matchId === this.activeMatchId;
     },
     sendMove: () => assert.fail("unexpected sendMove"),
-    resolveWagerOutcome: () => assert.fail("unexpected resolveWagerOutcome"),
+    finishMatch: () => assert.fail("unexpected finishMatch"),
     isAutomatch: () => assert.fail("unexpected isAutomatch"),
-    updateRatings: () => assert.fail("unexpected updateRatings"),
     isCurrentInviteEventOwned: () =>
       assert.fail("unexpected isCurrentInviteEventOwned"),
     getCurrentInviteEventId: () =>

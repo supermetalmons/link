@@ -2,6 +2,7 @@ import {
   applyMaterialDeltas,
   computeAvailableMaterials as computeSharedAvailableMaterials,
   createEmptyMaterials as createSharedEmptyMaterials,
+  MATERIAL_KEYS,
   parseMiningMaterials,
 } from "@mons/shared/mining";
 import type { MaterialName } from "./rocksMiningService";
@@ -22,28 +23,72 @@ const createEmptyMaterials = (): FrozenMaterials =>
 
 let frozenMaterials = createEmptyMaterials();
 let status: FrozenMaterialsStatus = "idle";
-let hasConfirmedSnapshot = false;
+let confirmation: (() => boolean) | null = null;
+type RetainedHolds = {
+  materials: FrozenMaterials;
+  current: () => boolean;
+  status: "idle" | "updating";
+};
+let retainedHolds: RetainedHolds | null = null;
 
 const listeners = new Set<FrozenListener>();
 
+const inventoryListeners = new Set<() => void>();
+
+export function onInventoryOpen(refresh: () => void): () => void {
+  inventoryListeners.add(refresh);
+  return () => {
+    inventoryListeners.delete(refresh);
+  };
+}
+
+export function refreshRetainedHolds() {
+  for (const refresh of inventoryListeners) refresh();
+}
+
+export function readFrozenMaterials() {
+  if (confirmation && !confirmation()) {
+    frozenMaterials = createEmptyMaterials();
+    status = "unavailable";
+    confirmation = null;
+  }
+  if (retainedHolds && !retainedHolds.current()) retainedHolds = null;
+  const retained = !confirmation && retainedHolds;
+  const materials = retained ? retained.materials : frozenMaterials;
+  return {
+    materials: { ...materials },
+    status: retained && status === "idle" ? retained.status : status,
+    hasConfirmedSnapshot: !!confirmation,
+    hasRetainedHolds:
+      !!retainedHolds && MATERIAL_KEYS.some((key) => materials[key] > 0),
+  };
+}
+
 const notify = () => {
-  const snapshot = getFrozenMaterials();
+  const snapshot = readFrozenMaterials();
   listeners.forEach((listener) =>
-    listener(snapshot, status, hasConfirmedSnapshot),
+    listener(
+      snapshot.materials,
+      snapshot.status,
+      snapshot.hasConfirmedSnapshot,
+    ),
   );
 };
 
-export const getFrozenMaterials = (): FrozenMaterials => {
-  return { ...frozenMaterials };
-};
+export const getFrozenMaterials = (): FrozenMaterials =>
+  readFrozenMaterials().materials;
 
-export const getFrozenMaterialsStatus = (): FrozenMaterialsStatus => status;
+export const getFrozenMaterialsStatus = (): FrozenMaterialsStatus =>
+  readFrozenMaterials().status;
 
-export const hasConfirmedFrozenMaterials = (): boolean => hasConfirmedSnapshot;
+export const hasConfirmedFrozenMaterials = (): boolean =>
+  readFrozenMaterials().hasConfirmedSnapshot;
 
 export const setFrozenMaterials = (
   source?: FrozenMaterials | null,
   nextStatus = status,
+  isCurrent?: () => boolean,
+  retainOnDetach?: () => boolean,
 ): void => {
   const next =
     source === null || source === undefined
@@ -52,23 +97,30 @@ export const setFrozenMaterials = (
   if (!next) throw new TypeError("invalid-mining-materials");
   frozenMaterials = next;
   status = nextStatus;
-  if (status === "ready") hasConfirmedSnapshot = true;
-  else if (status === "loading" || status === "idle") {
-    hasConfirmedSnapshot = false;
+  if (status === "ready") {
+    confirmation = isCurrent ?? (() => true);
+    retainedHolds = retainOnDetach
+      ? { materials: next, status: "idle", current: retainOnDetach }
+      : null;
+  } else if (source == null || status === "loading" || status === "idle") {
+    confirmation = null;
   }
   notify();
 };
 
 export const setFrozenMaterialsStatus = (
   nextStatus: FrozenMaterialsStatus,
+  retain?: RetainedHolds,
 ): void => {
+  if (retain) retainedHolds = retain;
   status = nextStatus;
   notify();
 };
 
 export const subscribeToFrozenMaterials = (listener: FrozenListener) => {
   listeners.add(listener);
-  listener(getFrozenMaterials(), status, hasConfirmedSnapshot);
+  const snapshot = readFrozenMaterials();
+  listener(snapshot.materials, snapshot.status, snapshot.hasConfirmedSnapshot);
   return () => {
     listeners.delete(listener);
   };
@@ -90,6 +142,6 @@ export const computeAvailableMaterials = (
 export const resetWagerMaterialsState = () => {
   frozenMaterials = createEmptyMaterials();
   status = "idle";
-  hasConfirmedSnapshot = false;
+  confirmation = null;
   notify();
 };

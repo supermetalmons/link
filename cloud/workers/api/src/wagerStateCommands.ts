@@ -1,5 +1,10 @@
 import {
+  assertProposalReservations,
+  type RoundReservations,
+} from "./wagerReservationLineage.ts";
+import {
   lineageFingerprint,
+  WagerReservationLineageError,
   readStoredSettlement,
   readWagerProposal,
   readWagerCount,
@@ -26,7 +31,7 @@ export type { WagerSettlement, SettlementRelease } from "./wagerModel.ts";
 
 export type WagerKey = { inviteId: string; matchId: string };
 export type { WagerRecord } from "./wagerModel.ts";
-export type ModernProposalLineage = {
+type ModernProposalLineage = {
   count: number;
   material: MiningMaterialName;
   operationId: string;
@@ -82,10 +87,12 @@ export type WagerSettlementResolution = {
   winnerUid: string;
 };
 export type ClaimWagerSettlementCommand = {
-  resolution: WagerSettlementResolution;
+  resolution:
+    | WagerSettlementResolution
+    | Pick<WagerSettlementResolution, "winnerUid" | "loserUid">;
   operationId: string;
   now: number;
-  acceptReservationOperationIdByUid: Readonly<Record<string, string>>;
+  reservationOperationIdsByUid: RoundReservations;
 };
 export type CompleteWagerSettlementCommand = {
   settlement: WagerSettlement;
@@ -449,10 +456,10 @@ function createLineageRelease(
 
 function createSettlement(
   wager: DecodedWager,
-  resolution: WagerSettlementResolution,
+  resolution: ClaimWagerSettlementCommand["resolution"],
   operationId: string,
   nowMs: number,
-  acceptReservationOperationIdByUid: Readonly<Record<string, string>>,
+  reservationOperationIdsByUid: ClaimWagerSettlementCommand["reservationOperationIdsByUid"],
 ): WagerSettlement {
   const base = {
     version: 2 as const,
@@ -467,9 +474,11 @@ function createSettlement(
   const proposerUid = normalizeString(agreement?.proposerId);
   const accepterUid = normalizeString(agreement?.accepterId);
   if (isMaterialName(material) && count > 0) {
+    if (!("winnerProfileId" in resolution))
+      throw new Error("wager-settlement-profiles-required");
     const agreementOperation = wager.agreementOperation;
     if (agreementOperation?.reservationLineageVersion !== 1) {
-      throw new Error("wager-reservation-lineage-invalid");
+      throw new WagerReservationLineageError();
     }
     if (agreementOperation.reservationLineageReady !== true) {
       throw new Error("wager-reservation-lineage-pending");
@@ -479,7 +488,7 @@ function createSettlement(
     const accepterOperationIds =
       agreementOperation.accepterReservationOperationIds;
     if (!proposerOperationIds || !accepterOperationIds) {
-      throw new Error("wager-reservation-lineage-invalid");
+      throw new WagerReservationLineageError();
     }
     const proposerRelease = createLineageRelease(
       proposerUid,
@@ -496,7 +505,7 @@ function createSettlement(
     const winnerRelease = releaseByUid.get(resolution.winnerUid);
     const loserRelease = releaseByUid.get(resolution.loserUid);
     if (!winnerRelease || !loserRelease) {
-      throw new Error("wager-reservation-lineage-invalid");
+      throw new WagerReservationLineageError();
     }
     const releases = [winnerRelease, loserRelease];
     const candidate = {
@@ -513,27 +522,11 @@ function createSettlement(
       fingerprint: settlementFingerprint(candidate),
     };
   }
+  assertProposalReservations(wager, reservationOperationIdsByUid);
   const releases = [resolution.winnerUid, resolution.loserUid].map((uid) => {
-    const proposal = readWagerProposal(wager, uid);
-    const proposalReservationOperationId = normalizeString(
-      proposal?.reservationOperationId,
-    );
-    const proposalOperationId = normalizeString(proposal?.operationId);
-    if (
-      proposal &&
-      (!/^[a-f0-9]{64}$/.test(proposalReservationOperationId) ||
-        !/^[a-f0-9]{64}$/.test(proposalOperationId))
-    ) {
-      throw new Error("wager-reservation-lineage-invalid");
-    }
-    const acceptanceId = acceptReservationOperationIdByUid[uid];
-    if (!acceptanceId) throw new Error("wager-reservation-lineage-invalid");
-    return createLineageRelease(uid, [
-      acceptanceId,
-      ...(proposalReservationOperationId
-        ? [proposalReservationOperationId]
-        : []),
-    ]);
+    const ids = reservationOperationIdsByUid[uid];
+    if (!ids) throw new WagerReservationLineageError();
+    return createLineageRelease(uid, [ids.accept, ids.send]);
   });
   const candidate = {
     ...base,
@@ -551,8 +544,7 @@ export function claimSettlementDecision(
   value: DecodedWager | null,
   input: ClaimWagerSettlementCommand,
 ): TransactionDecision<WagerRecord> {
-  const { resolution, operationId, now, acceptReservationOperationIdByUid } =
-    input;
+  const { resolution, operationId, now, reservationOperationIdsByUid } = input;
 
   const wager = value;
   if (wager?.state === "blocked")
@@ -581,7 +573,7 @@ export function claimSettlementDecision(
     resolution,
     operationId,
     now,
-    acceptReservationOperationIdByUid,
+    reservationOperationIdsByUid,
   );
   return {
     value: parseWagerRecord({ ...wager, state: "settling", settlement }),

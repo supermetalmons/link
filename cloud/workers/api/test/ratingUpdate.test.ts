@@ -1218,17 +1218,68 @@ test("fails closed when D1 completion evidence is unavailable", async () => {
   assert.deepEqual(state.patches, []);
 });
 
-test("rejects a done record belonging to another invite or match", async () => {
-  const state = createRepository();
-  state.repository.readRatingUpdate = async () =>
-    completedData({ matchId: "another-match" });
-  await assert.rejects(
-    updateRatings(identity, request, state.repository),
-    /rating-completion-conflict/,
-  );
+test("rating replay checks the round and both participants before repairing side effects", async () => {
+  for (const change of [
+    { inviteId: "another-invite" },
+    { matchId: "another-match" },
+    { playerId: "another-player" },
+    { opponentId: "another-opponent" },
+    { playerId: request.opponentId, opponentId: "replacement" },
+  ]) {
+    const state = createRepository({ completed: true, failMatchReads: true });
+    state.repository.readRatingUpdate = async () =>
+      completedData({ ...change, profileGameProjectionState: "pending" });
+    let projections = 0;
+    await assert.rejects(
+      updateRatings(identity, request, state.repository, {
+        enqueueProfileGameProjection: async () => {
+          projections++;
+        },
+      }),
+      {
+        status: 409,
+        reason: "rating-identity-conflict",
+        message: "rating-completion-conflict",
+      },
+    );
+    assert.equal(projections, 0);
+    assert.equal(state.getAttempts(), 0);
+    assert.equal(state.getFinalized(), 0);
+    assert.deepEqual(state.patches, []);
+  }
+});
+
+test("legacy requests respect queued and quarantined ratings before acquiring a lease", async () => {
+  for (const disposition of ["waiting", "review"] as const) {
+    const state = createRepository();
+    const read = state.repository.readMatchPair.bind(state.repository);
+    state.repository.readMatchPair = async (input) => {
+      assert.equal(input.forRating, true);
+      return { ...(await read(input)), ratingDisposition: disposition };
+    };
+    const result = updateRatings(identity, request, state.repository);
+    if (disposition === "waiting")
+      assert.deepEqual(await result, { ok: true, skipped: true });
+    else await assert.rejects(result, /rating-operation-blocked/);
+    assert.equal(state.getAttempts(), 0);
+    assert.equal(state.getFinalized(), 0);
+  }
+});
+
+test("an unscorable surrender never leaves a processing lease", async () => {
+  const state = createRepository({
+    playerMatchValue: match("white", { fen: "malformed" }),
+    opponentMatchValue: match("black", {
+      fen: "malformed",
+      status: "surrendered",
+    }),
+  });
+  await assert.rejects(updateRatings(identity, request, state.repository), {
+    status: 409,
+    reason: "unscorable",
+  });
   assert.equal(state.getAttempts(), 0);
   assert.equal(state.getFinalized(), 0);
-  assert.deepEqual(state.patches, []);
 });
 
 test("bounds busy leases and preserves the skipped response", async () => {
@@ -1324,6 +1375,37 @@ test("rating ownership failures precede invite and completion reads", async () =
     assert.equal(state.getAttempts(), 0);
     assert.equal(state.getFinalized(), 0);
   }
+});
+
+test("an unregistered round cannot initiate recovery or acquire a rating lease", async () => {
+  const state = createRepository({
+    invite: inviteDocumentFixture({
+      hostRematches: "1;3",
+      guestRematches: "1;3",
+    }),
+  });
+  state.repository.hasCompletedRatingUpdate = async () => false;
+  const read = state.repository.readMatchPair.bind(state.repository);
+  const calls: string[] = [];
+  state.repository.readMatchPair = async (input) => {
+    calls.push(input.matchId);
+    return read(input);
+  };
+  const round = (index: number) =>
+    updateRatings(
+      identity,
+      {
+        ...request,
+        matchId: request.inviteId + index,
+      },
+      state.repository,
+    );
+  await assert.rejects(round(2), { status: 404, message: "match-not-found" });
+  assert.equal(state.getAttempts(), 0);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await round(3), { ok: true });
+  assert.deepEqual(calls, [request.inviteId + "3"]);
+  assert.equal(state.getFinalized(), 1);
 });
 
 test("completed rating rematches replay without rematch-list membership", async () => {

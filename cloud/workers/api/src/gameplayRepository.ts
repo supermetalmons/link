@@ -24,9 +24,21 @@ import type {
 } from "./profileOwnership.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
 import type { WagerFrozenStore } from "./wagerFrozenStore.ts";
+import type {
+  ReservationDeficit,
+  WagerTransferRelease,
+} from "./wagerReservationOperations.ts";
+import type { WagerReservationAdmission } from "./wagerReservationControl.ts";
+import type { WagerStake } from "./wagerPublication.ts";
+import type {
+  ProposalResult,
+  ProposalCommand,
+  StakeCommand,
+} from "./wagerProposalPlan.ts";
 import {
   createWagerStateReader,
   type WagerReader,
+  type WagerKey,
   type WagerWriter,
 } from "./wagerStateRepository.ts";
 
@@ -62,6 +74,13 @@ export type GameplayRepository = ProfileOwnershipReader &
     automatchPersistence: AutomatchPersistence;
     applyWagerTransferOnce: (
       input: WagerTransferInput,
+      beforeFirstTransfer?: () => Promise<void>,
+      reservations?: {
+        admission: WagerReservationAdmission;
+        key: WagerKey;
+        blockDeficit: (error: ReservationDeficit) => Promise<void>;
+        releases: readonly WagerTransferRelease[];
+      },
     ) => Promise<WagerTransferResult>;
     deleteNavigationGame: (
       profileId: string,
@@ -76,7 +95,29 @@ export type GameplayRepository = ProfileOwnershipReader &
   };
 
 export type WagerWriteRepository = GameplayRepository & {
-  wagerWriter: WagerWriter;
+  transferWager(
+    input: WagerTransferInput & WagerKey,
+    releases: readonly WagerTransferRelease[],
+    beforeFirstTransfer?: () => Promise<void>,
+  ): Promise<WagerTransferResult>;
+  publishWagerStake(
+    stake: WagerStake,
+    signal: AbortSignal,
+  ): Promise<ProposalResult>;
+  wagerWriter: Pick<
+    WagerWriter,
+    | "blockDeficit"
+    | "prepareSettlement"
+    | "markLineageReady"
+    | "claimSettlement"
+    | "completeSettlement"
+  > & {
+    applyProposal(
+      key: WagerKey,
+      command: Exclude<ProposalCommand, StakeCommand>,
+      signal: AbortSignal,
+    ): Promise<ProposalResult>;
+  };
   wagerFrozen: WagerFrozenStore;
 };
 

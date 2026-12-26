@@ -2,6 +2,12 @@ import { isMaterialName, type MiningMaterialName } from "@mons/shared/mining";
 import type { WagerAgreement } from "@mons/shared/wagers";
 import { normalizeRecordKey } from "@mons/shared/ids";
 
+export class WagerReservationLineageError extends Error {
+  constructor(message = "wager-reservation-lineage-invalid") {
+    super(message);
+  }
+}
+
 export type WagerProposal = {
   material: MiningMaterialName;
   count: number;
@@ -476,6 +482,29 @@ export function readStoredSettlement(
   wager: WagerRecord | null,
 ): WagerSettlement | null {
   return wager?.settlement ?? null;
+}
+
+export function hasUncertainWagerMarker(
+  wager: WagerRecord | null,
+  resolutionMarker: boolean | null,
+): boolean {
+  return (
+    resolutionMarker === true &&
+    (wager?.state === "agreed" ||
+      (wager?.state === "proposed" && Object.keys(wager.proposals).length > 0))
+  );
+}
+export function canRepairWagerHolds(
+  wager: WagerRecord | null,
+  resolutionMarker: boolean | null,
+): boolean {
+  return (
+    !wager ||
+    wager.state === "settled" ||
+    (resolutionMarker === true &&
+      wager.state === "proposed" &&
+      Object.keys(wager.proposals).length === 0)
+  );
 }
 export function lineageFingerprint(wager: WagerRecord | null): string {
   const { reservationLineageReady: _ready, ...operation } =

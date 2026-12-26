@@ -14,6 +14,7 @@ import type { UsernameEditResponse } from "@mons/shared/usernames";
 import type { AuthTokenProvider } from "../services/apiTransport";
 import type { PlayerProfile } from "./connectionModels";
 import { resolvePlayerProfileWithRetry } from "./playerProfileLookup";
+import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 
 type BoundAuthTokenProvider = AuthTokenProvider & {
   readonly assertCurrentUser: () => void;
@@ -54,12 +55,19 @@ export class ProfileClient {
     this.dependencies = dependencies;
   }
 
+  private async readLoginProfile(loginId: string, token: AuthTokenProvider) {
+    const revision = nextMiningRevision();
+    const profile = await this.dependencies.api.getProfileByLoginIdViaApi(
+      loginId,
+      token,
+    );
+    recordMiningRead(profile.mining, revision);
+    return profile;
+  }
+
   public async getProfileByLoginId(loginId: string): Promise<PlayerProfile> {
     await this.dependencies.ensureAuthenticated();
-    return this.dependencies.api.getProfileByLoginIdViaApi(
-      loginId,
-      this.dependencies.getAuthApiToken,
-    );
+    return this.readLoginProfile(loginId, this.dependencies.getAuthApiToken);
   }
 
   public async getProfileById(
@@ -106,7 +114,7 @@ export class ProfileClient {
       loginId,
       {
         getProfileByLoginId: async (playerLoginId) => {
-          const profile = await this.dependencies.api.getProfileByLoginIdViaApi(
+          const profile = await this.readLoginProfile(
             playerLoginId,
             tokenProvider,
           );

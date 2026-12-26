@@ -1,13 +1,9 @@
 import {
   readInviteDocument,
   inviteTrimmedParticipants,
+  type InviteDocument,
 } from "@mons/shared/invite-records";
-import type {
-  WagerKey,
-  ModernProposalLineage,
-} from "./wagerStateRepository.ts";
-import type { WagerFrozenReadRepository } from "./wagerFrozenStore.ts";
-import { isMaterialName } from "@mons/shared/mining";
+import type { WagerKey } from "./wagerStateRepository.ts";
 import {
   type WagerProposalAcceptRequest,
   type WagerProposalAcceptResponse,
@@ -17,11 +13,12 @@ import {
   type WagerProposalSendResponse,
 } from "@mons/shared/wagers";
 import {
+  WagerReservationLineageError,
+  hasUncertainWagerMarker,
   readWagerProposal,
-  readWagerCount,
   readWagerRemovalReceipt,
-  type WagerProposal,
-  type WagerRemovalReceipt,
+  wagerReferencesReservationOperation,
+  type WagerRecord,
 } from "./wagerModel.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
@@ -32,7 +29,12 @@ import type {
   WagerWriteRepository,
 } from "./gameplayRepository.ts";
 import { withGameSessionMutationLease } from "./gameSessionMutationRunner.ts";
+import {
+  canPublishStake,
+  WAGER_CRITICAL_PHASE_TIMEOUT_MS,
+} from "./wagerPublication.ts";
 import { resolveInviteActor } from "./inviteAccess.ts";
+import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
 import { ensureWagerAgreementLineageReady } from "./wagerAgreementLineage.ts";
 import { observeProposalWrite } from "./wagerProposalWrite.ts";
 import {
@@ -44,12 +46,6 @@ import {
   consumeWagerReservationOperation,
   createOperationId,
   createWagerReservationOperationId,
-  operationFingerprint,
-  readFrozenOperationForUid,
-  recoverUnreferencedWagerReservation,
-  releaseUnreferencedWagerReservation,
-  reserveAcceptedMaterialsOnce,
-  reserveFrozenMaterialsOnce,
   type WagerMutationContext,
 } from "./wagerReservationOperations.ts";
 
@@ -58,7 +54,6 @@ export type WagerProposalAction = "cancel" | "decline";
 export type WagerProposalDependencies = {
   assertMutationAllowed?: () => Promise<void>;
   createCriticalPhaseSignal?: () => AbortSignal;
-  logMaterialReleaseFailure?: (record: Record<string, unknown>) => void;
   mutationLocks: GameSessionMutationLockStore;
   now?: () => number;
   wait?: (milliseconds: number) => Promise<void>;
@@ -89,62 +84,21 @@ type WagerParticipantFailure = {
   reason: "invite-not-found" | "missing-opponent" | "profile-not-found";
 };
 
-const WAGER_CRITICAL_PHASE_TIMEOUT_MS = 30_000;
-
 function validOperationId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
-async function readModernProposalLineage(
-  repository: WagerFrozenReadRepository,
-  input: {
-    inviteId: string;
-    matchId: string;
-    proposal: WagerProposal | null;
-    uid: string;
-  },
-): Promise<ModernProposalLineage | null> {
-  const proposal = input.proposal;
-  const material = proposal?.material;
-  const count = readWagerCount(proposal);
-  if (!proposal || !isMaterialName(material) || count <= 0) return null;
-  const reservationOperationId = await createWagerReservationOperationId(
-    "send",
-    input.inviteId,
-    input.matchId,
-    input.uid,
-  );
-  if (proposal.reservationOperationId !== reservationOperationId) return null;
-  const reservation = await readFrozenOperationForUid(
-    repository,
-    input.uid,
-    reservationOperationId,
-  );
-  if (
-    reservation?.kind !== "send-reserve" ||
-    reservation.material !== material ||
-    reservation.count !== count
-  ) {
-    return null;
-  }
-  const operationId = await createOperationId(
-    "send",
-    input.inviteId,
-    input.matchId,
-    input.uid,
-    material,
-    String(reservation.requestedCount),
-  );
-  return proposal.operationId === operationId
-    ? { material, count, operationId, reservationOperationId }
-    : null;
-}
-
-export async function resolveWagerParticipantUids(
+async function readWagerParticipants(
   identity: RequestIdentity,
   inviteId: string,
   repository: WagerParticipantReader,
-): Promise<WagerParticipantUids | WagerParticipants | WagerParticipantFailure> {
+): Promise<
+  | {
+      invite: InviteDocument;
+      participants: WagerParticipantUids | WagerParticipants;
+    }
+  | WagerParticipantFailure
+> {
   const invite = readInviteDocument(
     await repository.readInviteMetadata(inviteId),
   );
@@ -161,11 +115,12 @@ export async function resolveWagerParticipantUids(
   const actor = await resolveInviteActor(identity, hostId, guestId, repository);
   const { ownership } = actor;
   const isHost = actor.role === "host";
-  if (ownership === null) {
-    return isHost
-      ? { opponentUid: guestId, ownership, playerUid: hostId }
-      : { opponentUid: hostId, ownership, playerUid: guestId };
-  }
+  const participants = {
+    playerUid: isHost ? hostId : guestId,
+    opponentUid: isHost ? guestId : hostId,
+    ownership,
+  };
+  if (ownership === null) return { invite, participants };
   const hostProfileId = getLoginProfileId(ownership, hostId);
   const guestProfileId = getLoginProfileId(ownership, guestId);
   if (actor.role === "watch") {
@@ -174,26 +129,25 @@ export async function resolveWagerParticipantUids(
     }
     throw new AuthApiFailure(403, "permission-denied", "permission-denied");
   }
-  if (!hostProfileId || !guestProfileId) {
-    return isHost
-      ? { opponentUid: guestId, ownership, playerUid: hostId }
-      : { opponentUid: hostId, ownership, playerUid: guestId };
-  }
-  return isHost
-    ? {
-        opponentProfileId: guestProfileId,
-        opponentUid: guestId,
-        ownership,
-        playerProfileId: hostProfileId,
-        playerUid: hostId,
-      }
-    : {
-        opponentProfileId: hostProfileId,
-        opponentUid: hostId,
-        ownership,
-        playerProfileId: guestProfileId,
-        playerUid: guestId,
-      };
+  if (!hostProfileId || !guestProfileId) return { invite, participants };
+  return {
+    invite,
+    participants: {
+      ...participants,
+      ownership,
+      playerProfileId: isHost ? hostProfileId : guestProfileId,
+      opponentProfileId: isHost ? guestProfileId : hostProfileId,
+    },
+  };
+}
+
+export async function resolveWagerParticipantUids(
+  identity: RequestIdentity,
+  inviteId: string,
+  repository: WagerParticipantReader,
+): Promise<WagerParticipantUids | WagerParticipants | WagerParticipantFailure> {
+  const result = await readWagerParticipants(identity, inviteId, repository);
+  return "ok" in result ? result : result.participants;
 }
 
 export async function resolveWagerParticipantProfiles(
@@ -222,18 +176,22 @@ export async function resolveWagerParticipantProfiles(
 
 async function resolveWagerParticipants(
   identity: RequestIdentity,
-  inviteId: string,
+  { inviteId, matchId }: WagerKey,
   repository: WagerParticipantReader,
-): Promise<WagerParticipants | WagerParticipantFailure> {
-  const participants = await resolveWagerParticipantUids(
-    identity,
-    inviteId,
+): Promise<
+  (WagerParticipants & { registered: boolean }) | WagerParticipantFailure
+> {
+  const result = await readWagerParticipants(identity, inviteId, repository);
+  if ("ok" in result) return result;
+  const profiles = await resolveWagerParticipantProfiles(
+    result.participants,
     repository,
   );
-  if ("ok" in participants) {
-    return participants;
-  }
-  return resolveWagerParticipantProfiles(participants, repository);
+  if ("ok" in profiles) return profiles;
+  return {
+    ...profiles,
+    registered: isRegisteredMatch(result.invite, inviteId, matchId),
+  };
 }
 
 async function runWagerMutationWithLease<T>(
@@ -242,7 +200,7 @@ async function runWagerMutationWithLease<T>(
   kind: string,
   dependencies: WagerProposalDependencies,
   work: (mutation: WagerMutationContext) => Promise<T>,
-): Promise<T> {
+): Promise<T | { ok: false; reason: "manual-review-required" }> {
   const operationId = await createOperationId(
     "wager-mutation",
     kind,
@@ -275,6 +233,8 @@ async function runWagerMutationWithLease<T>(
         dependencies.now === undefined ? {} : { now: dependencies.now },
       );
     } catch (error) {
+      if (error instanceof WagerReservationLineageError)
+        return { ok: false, reason: "manual-review-required" };
       if (
         attempt === 2 ||
         !(error instanceof AuthApiFailure) ||
@@ -288,508 +248,211 @@ async function runWagerMutationWithLease<T>(
   throw new Error("wager-mutation-unavailable");
 }
 
+type ProposalInput =
+  | {
+      kind: "send";
+      material: WagerProposalSendRequest["material"];
+      count: number;
+    }
+  | { kind: "accept" };
+
+async function placeProposal(
+  identity: RequestIdentity,
+  key: WagerKey,
+  input: ProposalInput,
+  repository: WagerWriteRepository,
+  dependencies: WagerProposalDependencies,
+): Promise<WagerProposalSendResponse | WagerProposalAcceptResponse> {
+  const authorization = await resolveWagerParticipantUids(
+    identity,
+    key.inviteId,
+    repository,
+  );
+  if ("ok" in authorization) return authorization;
+  return runWagerMutationWithLease(
+    identity,
+    key,
+    input.kind,
+    dependencies,
+    async (mutation) => {
+      const participants = await resolveWagerParticipants(
+        identity,
+        key,
+        repository,
+      );
+      if ("ok" in participants) return participants;
+      const { playerUid, opponentUid, playerProfileId, opponentProfileId } =
+        participants;
+      const now = dependencies.now || Date.now;
+      const [operationId, snapshot] = await Promise.all([
+        createOperationId(
+          input.kind,
+          key.inviteId,
+          key.matchId,
+          playerUid,
+          ...(input.kind === "send"
+            ? [input.material, String(input.count)]
+            : []),
+        ),
+        repository.wagers.readWagerSnapshot(key),
+      ]);
+      const { wager, resolutionMarker } = snapshot;
+      if (
+        wager?.state === "blocked" ||
+        hasUncertainWagerMarker(wager, resolutionMarker)
+      )
+        return { ok: false, reason: "manual-review-required" };
+      function observed(value: WagerRecord | null) {
+        const agreement = value?.agreementOperation;
+        if (
+          value?.agreed &&
+          (agreement?.id === operationId ||
+            (input.kind === "send" &&
+              agreement?.proposerOperationId === operationId))
+        ) {
+          return {
+            ok: true as const,
+            count: value.agreed.count,
+            ...(input.kind === "send" && { agreed: value.agreed }),
+          };
+        }
+        const proposal = readWagerProposal(value, playerUid);
+        if (
+          input.kind === "send" &&
+          value?.state === "proposed" &&
+          proposal?.operationId === operationId
+        )
+          return { ok: true as const, count: proposal.count };
+        return null;
+      }
+      const sameProfile = playerProfileId === opponentProfileId;
+      const reconcileReplay = async () => {
+        await mutation.refreshLease();
+        const checked = await repository.wagerWriter.applyProposal(
+          key,
+          {
+            kind: "cleanup",
+            playerUid,
+            opponentUid,
+            operationId,
+            now: now(),
+          },
+          mutation.createCriticalPhaseSignal(),
+        );
+        if (checked === "insufficient-materials") return null;
+        if (checked?.state === "blocked")
+          throw new WagerReservationLineageError();
+        if (sameProfile && input.kind === "send") return null;
+        const receipt = observed(checked);
+        if (
+          receipt &&
+          checked?.state === "agreed" &&
+          !checked.agreementOperation?.reservationLineageReady
+        )
+          await ensureWagerAgreementLineageReady(
+            repository,
+            key,
+            now,
+            dependencies.assertMutationAllowed,
+          );
+        return receipt;
+      };
+      const replay = observed(wager);
+      if (!participants.registered && !replay)
+        return { ok: false, reason: "proposal-unavailable" };
+      const missing =
+        input.kind === "accept" && !readWagerProposal(wager, opponentUid);
+      const closed =
+        resolutionMarker === true || (wager && wager.state !== "proposed");
+      if (sameProfile || missing || closed || replay) {
+        const receipt = await reconcileReplay();
+        if (receipt) return receipt;
+        return {
+          ok: false,
+          reason:
+            sameProfile || input.kind === "send"
+              ? "proposal-unavailable"
+              : "proposal-missing",
+        };
+      }
+      const pair = await repository.readMatchPair({
+        ...key,
+        playerId: playerUid,
+        opponentId: opponentUid,
+      });
+      if (!canPublishStake(pair, key, participants))
+        return { ok: false, reason: "proposal-unavailable" };
+      await mutation.refreshLease();
+      let result;
+      try {
+        result = await repository.publishWagerStake(
+          {
+            key,
+            epoch: pair.epoch,
+            command: {
+              ...input,
+              playerUid,
+              opponentUid,
+              playerProfileId,
+              opponentProfileId,
+              loginUid: identity.uid,
+              operationId,
+              now: now(),
+            },
+          },
+          mutation.createCriticalPhaseSignal(),
+        );
+      } catch (error) {
+        if (error instanceof WagerReservationLineageError) throw error;
+        const receipt = await reconcileReplay();
+        if (!receipt) throw error;
+        return receipt;
+      }
+      if (result === "insufficient-materials")
+        return { ok: false, reason: result };
+      if (result?.state === "blocked")
+        return { ok: false, reason: "manual-review-required" };
+      return observed(result) ?? { ok: false, reason: "proposal-unavailable" };
+    },
+  );
+}
+
 export async function sendWagerProposal(
   identity: RequestIdentity,
-  request: WagerProposalSendRequest,
+  { inviteId, matchId, material, count }: WagerProposalSendRequest,
   repository: WagerWriteRepository,
   dependencies: WagerProposalDependencies,
 ): Promise<WagerProposalSendResponse> {
-  const authorization = await resolveWagerParticipantUids(
+  const result = await placeProposal(
     identity,
-    request.inviteId,
+    { inviteId, matchId },
+    { kind: "send", material, count },
     repository,
-  );
-  if ("ok" in authorization) return authorization;
-  return runWagerMutationWithLease(
-    identity,
-    request,
-    "send",
     dependencies,
-    (mutation) =>
-      sendWagerProposalUnlocked(
-        identity,
-        request,
-        repository,
-        dependencies,
-        mutation,
-      ),
   );
-}
-
-async function sendWagerProposalUnlocked(
-  identity: RequestIdentity,
-  request: WagerProposalSendRequest,
-  repository: WagerWriteRepository,
-  dependencies: WagerProposalDependencies,
-  mutation: WagerMutationContext,
-): Promise<WagerProposalSendResponse> {
-  const participants = await resolveWagerParticipants(
-    identity,
-    request.inviteId,
-    repository,
-  );
-  if ("ok" in participants) {
-    return participants;
-  }
-  const now = dependencies.now || Date.now;
-  const requestedCount = request.count;
-  const operationId = await createOperationId(
-    "send",
-    request.inviteId,
-    request.matchId,
-    participants.playerUid,
-    request.material,
-    String(requestedCount),
-  );
-  const reservationOperationId = await createWagerReservationOperationId(
-    "send",
-    request.inviteId,
-    request.matchId,
-    participants.playerUid,
-  );
-  const selfAdjustmentOperationId = await createOperationId(
-    operationId,
-    "self-adjustment",
-  );
-  const opponentAdjustmentOperationId = await createOperationId(
-    operationId,
-    "proposer-adjustment",
-  );
-  const wagerKey: WagerKey = {
-    inviteId: request.inviteId,
-    matchId: request.matchId,
+  if (result.ok) return result;
+  return {
+    ok: false,
+    reason:
+      result.reason === "proposal-missing"
+        ? "proposal-unavailable"
+        : result.reason,
   };
-  const wagerBefore = await repository.wagers.readWager(wagerKey);
-  if (wagerBefore?.state === "blocked") {
-    return { ok: false, reason: "manual-review-required" };
-  }
-  if (participants.playerProfileId === participants.opponentProfileId) {
-    await recoverUnreferencedWagerReservation(
-      repository,
-      {
-        playerUid: participants.playerUid,
-        mutation,
-        reservationOperationId,
-        wagerKey,
-      },
-      "send-reserve",
-    );
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-  const existingReservationState = (
-    await repository.wagerFrozen.read(
-      participants.playerUid,
-      reservationOperationId,
-    )
-  ).operation;
-  if (existingReservationState.status === "malformed") {
-    throw new Error("wager-operation-unavailable");
-  }
-  const existingReservation =
-    existingReservationState.status === "active"
-      ? existingReservationState.operation
-      : null;
-  if (existingReservation && existingReservation.kind !== "send-reserve") {
-    throw new Error("wager-operation-unavailable");
-  }
-  if (existingReservationState.status === "consumed") {
-    const wager = wagerBefore;
-    const agreementOperation = wager?.agreementOperation;
-    const agreement = wager?.agreed;
-    if (
-      agreement &&
-      (agreementOperation?.id === operationId ||
-        agreementOperation?.proposerOperationId === operationId)
-    ) {
-      return { ok: true, count: agreement.count, agreed: agreement };
-    }
-    const proposal = readWagerProposal(wager, participants.playerUid);
-    if (proposal?.operationId === operationId) {
-      return { ok: true, count: readWagerCount(proposal) };
-    }
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-  const opponentProposalBefore = readWagerProposal(
-    wagerBefore,
-    participants.opponentUid,
-  );
-  const opponentProposalCount = readWagerCount(opponentProposalBefore);
-  let opponentProposal: ModernProposalLineage | null = null;
-  if (
-    opponentProposalBefore?.material === request.material &&
-    opponentProposalCount > 0
-  ) {
-    opponentProposal = await readModernProposalLineage(repository, {
-      inviteId: request.inviteId,
-      matchId: request.matchId,
-      proposal: opponentProposalBefore,
-      uid: participants.opponentUid,
-    });
-    if (!opponentProposal) {
-      return { ok: false, reason: "proposal-unavailable" };
-    }
-  }
-  const expectedReservationFingerprint = operationFingerprint(
-    "send-reserve",
-    request.material,
-    requestedCount,
-  );
-  if (
-    existingReservation &&
-    existingReservation.fingerprint !== expectedReservationFingerprint
-  ) {
-    const cleanup = await releaseUnreferencedWagerReservation(repository, {
-      playerUid: participants.playerUid,
-      mutation,
-      reservationOperationId,
-      wagerKey,
-    });
-    if (cleanup === "referenced") {
-      return { ok: false, reason: "proposal-unavailable" };
-    }
-  }
-  const totalMaterials = await repository.getMiningMaterials(
-    participants.playerProfileId,
-  );
-  await mutation.refreshLease();
-  const reservedCount = await reserveFrozenMaterialsOnce(
-    repository,
-    participants.playerUid,
-    reservationOperationId,
-    request.material,
-    requestedCount,
-    totalMaterials,
-    now,
-    mutation.createCriticalPhaseSignal(),
-  );
-  if (reservedCount <= 0) {
-    return { ok: false, reason: "insufficient-materials" };
-  }
-
-  const { wager: wagerAfter } = await observeProposalWrite({
-    refreshLease: () => mutation.refreshLease(),
-    command: async () => {
-      const result = await repository.wagerWriter.sendProposal(
-        wagerKey,
-        {
-          playerUid: participants.playerUid,
-          opponentUid: participants.opponentUid,
-          material: request.material,
-          opponentAdjustmentOperationId,
-          opponentProposal,
-          reservedCount,
-          operationId,
-          now: now(),
-          reservationOperationId,
-          selfAdjustmentOperationId,
-        },
-        mutation.createCriticalPhaseSignal(),
-      );
-      return result.value;
-    },
-    readback: () => repository.wagers.readWager(wagerKey),
-  });
-  const agreementOperation = wagerAfter?.agreementOperation;
-  const removalOperations = wagerAfter?.proposalRemovalOperations;
-  const ownProposal = readWagerProposal(wagerAfter, participants.playerUid);
-  const agreementMatchesAsAccepter = agreementOperation?.id === operationId;
-  const agreementMatchesAsProposer =
-    agreementOperation?.proposerOperationId === operationId;
-  const proposalMatches = ownProposal?.operationId === operationId;
-  const removalMatches = Object.values(removalOperations || {}).some(
-    (receipt) => receipt.proposalOperationId === operationId,
-  );
-  if (
-    !agreementMatchesAsAccepter &&
-    !agreementMatchesAsProposer &&
-    !proposalMatches &&
-    !removalMatches
-  ) {
-    await releaseUnreferencedWagerReservation(repository, {
-      playerUid: participants.playerUid,
-      mutation,
-      reservationOperationId,
-      wagerKey,
-    });
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-  if (proposalMatches) {
-    return { ok: true, count: readWagerCount(ownProposal) };
-  }
-  if (removalMatches) {
-    await releaseUnreferencedWagerReservation(repository, {
-      playerUid: participants.playerUid,
-      mutation,
-      reservationOperationId,
-      wagerKey,
-    });
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-  const agreement = wagerAfter?.agreed;
-  if (!agreement) {
-    throw new Error("wager-agreement-unavailable");
-  }
-  await dependencies.assertMutationAllowed?.();
-  await ensureWagerAgreementLineageReady(
-    repository,
-    wagerKey,
-    now,
-    dependencies.assertMutationAllowed,
-  );
-  return { ok: true, count: agreement.count, agreed: agreement };
 }
 
-export async function acceptWagerProposal(
+export function acceptWagerProposal(
   identity: RequestIdentity,
-  request: WagerProposalAcceptRequest,
+  { inviteId, matchId }: WagerProposalAcceptRequest,
   repository: WagerWriteRepository,
   dependencies: WagerProposalDependencies,
 ): Promise<WagerProposalAcceptResponse> {
-  const authorization = await resolveWagerParticipantUids(
+  return placeProposal(
     identity,
-    request.inviteId,
+    { inviteId, matchId },
+    { kind: "accept" },
     repository,
-  );
-  if ("ok" in authorization) return authorization;
-  return runWagerMutationWithLease(
-    identity,
-    request,
-    "accept",
     dependencies,
-    (mutation) =>
-      acceptWagerProposalUnlocked(
-        identity,
-        request,
-        repository,
-        dependencies,
-        mutation,
-      ),
   );
-}
-
-async function acceptWagerProposalUnlocked(
-  identity: RequestIdentity,
-  request: WagerProposalAcceptRequest,
-  repository: WagerWriteRepository,
-  dependencies: WagerProposalDependencies,
-  mutation: WagerMutationContext,
-): Promise<WagerProposalAcceptResponse> {
-  const participants = await resolveWagerParticipants(
-    identity,
-    request.inviteId,
-    repository,
-  );
-  if ("ok" in participants) {
-    return participants;
-  }
-  const now = dependencies.now || Date.now;
-  const operationId = await createOperationId(
-    "accept",
-    request.inviteId,
-    request.matchId,
-    participants.playerUid,
-  );
-  const reservationOperationId = await createWagerReservationOperationId(
-    "accept",
-    request.inviteId,
-    request.matchId,
-    participants.playerUid,
-  );
-  const proposerAdjustmentOperationId = await createOperationId(
-    operationId,
-    "proposer-adjustment",
-  );
-  const wagerKey: WagerKey = {
-    inviteId: request.inviteId,
-    matchId: request.matchId,
-  };
-  const wager = await repository.wagers.readWager(wagerKey);
-  if (wager?.state === "blocked")
-    return { ok: false, reason: "manual-review-required" };
-  const replayOperation = wager?.agreementOperation;
-  const replayAgreement = wager?.agreed;
-  if (replayOperation?.id === operationId && replayAgreement) {
-    await dependencies.assertMutationAllowed?.();
-    await ensureWagerAgreementLineageReady(
-      repository,
-      wagerKey,
-      now,
-      dependencies.assertMutationAllowed,
-    );
-    return { ok: true, count: replayAgreement.count };
-  }
-  await recoverUnreferencedWagerReservation(
-    repository,
-    {
-      playerUid: participants.playerUid,
-      mutation,
-      reservationOperationId,
-      wagerKey,
-    },
-    "accept-reserve",
-  );
-  if (participants.playerProfileId === participants.opponentProfileId) {
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-  if (!wager || wager.resolved || wager.agreed || wager.settlement) {
-    return { ok: false, reason: "proposal-missing" };
-  }
-  const opponentProposal = readWagerProposal(wager, participants.opponentUid);
-  if (!opponentProposal) {
-    return { ok: false, reason: "proposal-missing" };
-  }
-  const material = opponentProposal.material;
-  const proposedCount = readWagerCount(opponentProposal);
-  if (!isMaterialName(material) || proposedCount <= 0) {
-    return { ok: false, reason: "insufficient-materials" };
-  }
-  const ownProposal = readWagerProposal(wager, participants.playerUid);
-  const opponentLineage = await readModernProposalLineage(repository, {
-    inviteId: request.inviteId,
-    matchId: request.matchId,
-    proposal: opponentProposal,
-    uid: participants.opponentUid,
-  });
-  const ownLineage = ownProposal
-    ? await readModernProposalLineage(repository, {
-        inviteId: request.inviteId,
-        matchId: request.matchId,
-        proposal: ownProposal,
-        uid: participants.playerUid,
-      })
-    : null;
-  if (!opponentLineage || (ownProposal && !ownLineage)) {
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-  const opponentReservationOperationId = opponentLineage.reservationOperationId;
-  const opponentProposalOperationId = opponentLineage.operationId;
-  const ownReservationOperationId = ownLineage?.reservationOperationId || "";
-  const ownProposalOperationId = ownLineage?.operationId || "";
-  const totalMaterials = await repository.getMiningMaterials(
-    participants.playerProfileId,
-  );
-  await mutation.refreshLease();
-  const reservation = await reserveAcceptedMaterialsOnce(
-    repository,
-    participants.playerUid,
-    reservationOperationId,
-    material,
-    proposedCount,
-    ownProposal ?? null,
-    totalMaterials,
-    now,
-    mutation.createCriticalPhaseSignal(),
-  );
-  if (reservation.acceptedCount <= 0 || !reservation.appliedDelta) {
-    return { ok: false, reason: "insufficient-materials" };
-  }
-
-  const ownMaterial = ownProposal?.material ?? "";
-  const ownCount = readWagerCount(ownProposal);
-  const { wager: wagerAfter } = await observeProposalWrite({
-    refreshLease: () => mutation.refreshLease(),
-    command: async () => {
-      const result = await repository.wagerWriter.acceptProposal(
-        wagerKey,
-        {
-          playerUid: participants.playerUid,
-          opponentUid: participants.opponentUid,
-          operationId,
-          material,
-          proposedCount,
-          opponentProposalOperationId,
-          opponentReservationOperationId,
-          hasOwnProposal: Boolean(ownProposal),
-          ownMaterial,
-          ownCount,
-          ownProposalOperationId,
-          ownReservationOperationId,
-          acceptedCount: reservation.acceptedCount,
-          now: now(),
-          proposerAdjustmentOperationId,
-          reservationOperationId,
-        },
-        mutation.createCriticalPhaseSignal(),
-      );
-      return result.value;
-    },
-    readback: () => repository.wagers.readWager(wagerKey),
-  });
-  const agreementOperation = wagerAfter?.agreementOperation;
-  const agreement = wagerAfter?.agreed;
-  if (agreementOperation?.id !== operationId || !agreement) {
-    await releaseUnreferencedWagerReservation(repository, {
-      playerUid: participants.playerUid,
-      mutation,
-      reservationOperationId,
-      wagerKey,
-    });
-    return { ok: false, reason: "proposal-unavailable" };
-  }
-
-  await dependencies.assertMutationAllowed?.();
-  await ensureWagerAgreementLineageReady(
-    repository,
-    wagerKey,
-    now,
-    dependencies.assertMutationAllowed,
-  );
-  return { ok: true, count: agreement.count };
-}
-
-async function removeProposal(
-  repository: WagerWriteRepository,
-  inviteId: string,
-  matchId: string,
-  proposalUid: string,
-  operationId: string,
-  expectedReservationOperationId: string,
-  mutation: WagerMutationContext,
-): Promise<WagerRemovalReceipt | "blocked" | null> {
-  const wagerKey: WagerKey = { inviteId, matchId };
-  const wagerBefore = await repository.wagers.readWager(wagerKey);
-  if (wagerBefore?.state === "blocked") return "blocked";
-  const proposalBefore = readWagerProposal(wagerBefore, proposalUid);
-  if (
-    !wagerBefore?.agreed &&
-    !wagerBefore?.resolved &&
-    !wagerBefore?.settlement &&
-    proposalBefore &&
-    !(await readModernProposalLineage(repository, {
-      inviteId,
-      matchId,
-      proposal: proposalBefore,
-      uid: proposalUid,
-    }))
-  ) {
-    throw new Error("wager-removal-operation-invalid");
-  }
-  const observation = await observeProposalWrite({
-    refreshLease: () => mutation.refreshLease(),
-    command: async () => {
-      const result = await repository.wagerWriter.removeProposal(
-        wagerKey,
-        {
-          proposalUid,
-          operationId,
-          expectedReservationOperationId,
-        },
-        mutation.createCriticalPhaseSignal(),
-      );
-      if (result.decision === "proposal-invalid") {
-        throw new Error("wager-removal-operation-invalid");
-      }
-      return result.value;
-    },
-    readback: () => repository.wagers.readWager(wagerKey),
-  });
-  if (
-    observation.source === "readback" &&
-    !readWagerRemovalReceipt(observation.wager, operationId)
-  ) {
-    throw new Error("wager-removal-unavailable");
-  }
-  return readWagerRemovalReceipt(observation.wager, operationId);
 }
 
 export async function removeWagerProposal(
@@ -840,72 +503,62 @@ async function removeWagerProposalUnlocked(
   }
   const proposalUid =
     action === "cancel" ? participants.playerUid : participants.opponentUid;
-  const operationId = await createOperationId(
-    action,
-    request.inviteId,
-    request.matchId,
-    proposalUid,
-  );
-  const proposalReservationOperationId =
-    await createWagerReservationOperationId(
+  const opponentUid =
+    action === "cancel" ? participants.opponentUid : participants.playerUid;
+  const [operationId, expectedReservation] = await Promise.all([
+    createOperationId(action, request.inviteId, request.matchId, proposalUid),
+    createWagerReservationOperationId(
       "send",
       request.inviteId,
       request.matchId,
       proposalUid,
+    ),
+  ]);
+  const apply = async (kind: "remove" | "cleanup") => {
+    const result = await repository.wagerWriter.applyProposal(
+      request,
+      {
+        kind,
+        playerUid: proposalUid,
+        opponentUid,
+        operationId,
+        now: (dependencies.now ?? Date.now)(),
+      },
+      mutation.createCriticalPhaseSignal(),
     );
-  const proposal = await removeProposal(
-    repository,
-    request.inviteId,
-    request.matchId,
-    proposalUid,
-    operationId,
-    proposalReservationOperationId,
-    mutation,
-  );
-  if (proposal === "blocked") {
+    if (result === "insufficient-materials")
+      throw new Error("wager-removal-unavailable");
+    if (result?.state === "blocked") throw new WagerReservationLineageError();
+    return result;
+  };
+  const observation = await observeProposalWrite({
+    refreshLease: mutation.refreshLease,
+    command: () => apply("remove"),
+    readback: () => repository.wagers.readWager(request),
+  });
+  if (observation.wager?.state === "blocked")
     return { ok: false, reason: "manual-review-required" };
-  }
-  if (!proposal) {
+  const receipt = readWagerRemovalReceipt(observation.wager, operationId);
+  if (!receipt) {
+    if (observation.source === "readback")
+      throw new Error("wager-removal-unavailable");
     return { ok: false, reason: "proposal-missing" };
   }
   if (
-    proposal.reservationOperationId !== proposalReservationOperationId ||
-    !validOperationId(proposal.proposalOperationId)
-  ) {
+    receipt.reservationOperationId !== expectedReservation ||
+    !validOperationId(receipt.proposalOperationId)
+  )
     throw new Error("wager-removal-operation-invalid");
-  }
-  try {
-    const acceptReservationOperationId =
-      await createWagerReservationOperationId(
-        "accept",
-        request.inviteId,
-        request.matchId,
-        proposalUid,
-      );
-    await releaseUnreferencedWagerReservation(repository, {
-      playerUid: proposalUid,
-      mutation,
-      reservationOperationId: acceptReservationOperationId,
-      wagerKey: { inviteId: request.inviteId, matchId: request.matchId },
-    });
-    await releaseUnreferencedWagerReservation(repository, {
-      playerUid: proposalUid,
-      mutation,
-      reservationOperationId: proposalReservationOperationId,
-      wagerKey: { inviteId: request.inviteId, matchId: request.matchId },
-    });
-  } catch {
-    (
-      dependencies.logMaterialReleaseFailure ||
-      ((record) => console.error(JSON.stringify(record)))
-    )({
-      event: "wager_proposal_material_release_failed",
-      action,
-      inviteId: request.inviteId,
-      matchId: request.matchId,
+  if (
+    observation.source === "readback" &&
+    !wagerReferencesReservationOperation(
+      observation.wager,
       proposalUid,
-    });
-    throw new Error("wager-material-release-failed");
+      expectedReservation,
+    )
+  ) {
+    await mutation.refreshLease();
+    await apply("cleanup");
   }
   return { ok: true };
 }
@@ -914,6 +567,5 @@ export {
   consumeWagerReservationOperation,
   createWagerReservationOperationId,
   ensureWagerAgreementLineageReady,
-  removeProposal,
   resolveWagerParticipants,
 };

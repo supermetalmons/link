@@ -1,4 +1,7 @@
-import type { DecodedWager } from "./wagerModel.ts";
+import {
+  WagerReservationLineageError,
+  type DecodedWager,
+} from "./wagerModel.ts";
 
 export type ProposalWriteObservation =
   | { source: "command"; wager: DecodedWager | null }
@@ -16,7 +19,8 @@ export async function observeProposalWrite({
   await refreshLease();
   try {
     return { source: "command", wager: await command() };
-  } catch {
+  } catch (error) {
+    if (error instanceof WagerReservationLineageError) throw error;
     return { source: "readback", wager: await readback() };
   }
 }

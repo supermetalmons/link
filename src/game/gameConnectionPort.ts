@@ -1,5 +1,3 @@
-import type { RatingUpdateResponse } from "@mons/shared/ratings";
-import type { WagerOutcomeResolveResponse } from "@mons/shared/wagers";
 import type { Aura } from "@mons/shared/appearance";
 import type { PlayerColor } from "@mons/shared/ids";
 import type {
@@ -43,11 +41,8 @@ export interface GameConnectionPort {
   updateEmoji(newId: number, matchOnly: boolean, aura: Aura | undefined): void;
   canSendMove(expectedMatchId: string): boolean;
   sendMove(moveFen: string, newBoardFen: string, expectedMatchId: string): void;
-  resolveWagerOutcome(
-    isWin?: boolean,
-  ): Promise<WagerOutcomeResolveResponse | { ok: false }>;
+  finishMatch(won: boolean): Promise<void>;
   isAutomatch(): boolean;
-  updateRatings(): Promise<RatingUpdateResponse>;
   isCurrentInviteEventOwned(): boolean;
   getCurrentInviteEventId(): string | null;
   getCachedHistoricalMatchPair(matchId: string): HistoricalMatchPair | null;
@@ -160,17 +155,13 @@ export const gameConnection: GameConnectionPort = {
     const connection = requireGameConnection();
     return connection.sendMove.bind(connection);
   },
-  get resolveWagerOutcome() {
+  get finishMatch() {
     const connection = requireGameConnection();
-    return connection.resolveWagerOutcome.bind(connection);
+    return connection.finishMatch.bind(connection);
   },
   get isAutomatch() {
     const connection = requireGameConnection();
     return connection.isAutomatch.bind(connection);
-  },
-  get updateRatings() {
-    const connection = requireGameConnection();
-    return connection.updateRatings.bind(connection);
   },
   get isCurrentInviteEventOwned() {
     const connection = requireGameConnection();

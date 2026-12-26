@@ -1,11 +1,22 @@
 import { createWorkflowBatchFixture } from "../test/workflowFixture.ts";
+import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
+import type { MatchCompletion } from "../src/matchCompletion.ts";
+import {
+  settleMatchEvent,
+  settleMatchRatings,
+} from "../src/matchRatingSettlement.ts";
+import { createRatingRepository } from "../src/ratingRepository.ts";
+import { createGameplayRepository } from "../src/gameplayRepository.ts";
+import { createEventProgressOutboxWriter } from "../src/eventRepository.ts";
+import { readCanonicalRatingUpdate } from "../src/profileCanonicalD1.ts";
+import { Game } from "mons-rules";
 import { runInCanonicalMatchWriterFixture as runInDurableObject } from "./canonicalMatchTestFixture.ts";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import { matchEffectFixture } from "../test/matchClaimFixture.ts";
 import { env } from "cloudflare:workers";
 import { type D1Migration } from "cloudflare:test";
-import { beforeAll, beforeEach, expect, it } from "vitest";
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { formatMatchTimer } from "@mons/shared/timers";
 import {
   createMatchEffectDelivery,
@@ -80,6 +91,7 @@ function environment(onDispatch: () => Promise<void>) {
     },
   };
   return {
+    value,
     deliver: createMatchEffectDelivery(value),
     dispatched: () => dispatched,
   };
@@ -107,7 +119,7 @@ async function localTimerEffect(
     playerId: effect.playerId,
     opponentId: effect.opponentId,
   };
-  store.createRecords({
+  await store.createRecords({
     ...input,
     records: [input.playerId, input.opponentId].map((playerId, index) => ({
       matchId: input.matchId,
@@ -216,6 +228,97 @@ it("commits the event outbox and releases its admission before Workflow dispatch
   await f.deliver(effect);
   expect(f.dispatched()).toBe(1);
   expect(await admissionCount()).toBe(0);
+});
+
+it("progresses a completed event even when a participant holds the rating lease", async () => {
+  const inviteId = "auto_eventleased";
+  const fen = new Game().toFen();
+  const match: MatchCompletion = {
+    inviteId,
+    matchId: inviteId,
+    hostId: "host",
+    guestId: "guest",
+    winnerUid: "guest",
+    loserUid: "host",
+    invite: inviteDocumentFixture({
+      hostId: "host",
+      guestId: "guest",
+      eventId: "event",
+    }),
+    hostMatch: matchDocumentFixture({
+      fen,
+      color: "white",
+      status: "surrendered",
+    }),
+    guestMatch: matchDocumentFixture({ fen, color: "black" }),
+    completedAtMs: 100,
+  };
+  const plan = await buildEventProgressPlan(
+    {
+      eventId: "event",
+      sourceKey: `rating:${inviteId}:${inviteId}`,
+      reason: "match-rating-updated",
+    },
+    100,
+  );
+  const f = environment(async () => {
+    expect(
+      await readEventProgressOutbox(testEnv.EVENT_DB, plan.outboxId),
+    ).toEqual(plan.outbox);
+  });
+  const ratings = createRatingRepository(
+    testEnv.PROFILE_DB,
+    createGameplayRepository(f.value),
+    createEventProgressOutboxWriter(testEnv.EVENT_DB),
+  );
+  const lease = await ratings.tryAcquireRatingLease({
+    inviteId,
+    matchId: inviteId,
+    playerId: "guest",
+    opponentId: "host",
+    ownerUid: "guest",
+    ownerToken: "participant-lease",
+    leaseMs: 30_000,
+  });
+  expect(lease.status).toBe("acquired");
+  await expect(settleMatchRatings(f.value, match)).rejects.toThrow(
+    "match-rating-lease-contended",
+  );
+  await settleMatchEvent(f.value, match);
+  expect(f.dispatched()).toBe(1);
+  expect(await admissionCount()).toBe(0);
+  expect(
+    await ratings.readRatingUpdate(`${inviteId}__${inviteId}`),
+  ).toMatchObject({
+    status: "processing",
+    ownerToken: "participant-lease",
+  });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+  try {
+    await settleMatchRatings(f.value, match);
+    await settleMatchRatings(f.value, match);
+  } finally {
+    clock.mockRestore();
+  }
+  expect(
+    await readCanonicalRatingUpdate(
+      testEnv.PROFILE_DB,
+      `${inviteId}__${inviteId}`,
+    ),
+  ).toMatchObject({
+    status: "done",
+    ownerUid: "system:match-completion",
+    playerId: "guest",
+    opponentId: "host",
+    payload: {
+      eventId: "event",
+      result: "win",
+      historicalMatchPair: { hostPlayerId: "host", guestPlayerId: "guest" },
+    },
+    eventProgressState: null,
+    telegramProjectionState: null,
+  });
+  expect(f.dispatched()).toBe(1);
 });
 
 it("retains the committed outbox without dispatch when admission release is unconfirmed", async () => {

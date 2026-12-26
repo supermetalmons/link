@@ -485,6 +485,12 @@ export class EventClient {
     return this.requestEventSync(eventId, false);
   }
 
+  public refreshAfterMatch(eventId: string): void {
+    this.synchronizeEventAuthOwner();
+    this.clearEventSyncCacheForId(eventId);
+    this.eventPollingRegistry.invalidateEvent(eventId);
+  }
+
   public async syncEventStateAfterMatch(
     eventId: string,
     matchId: string,

@@ -21,7 +21,7 @@ export type MatchStatePort = {
     signal?: AbortSignal,
   ): Promise<RetainedMatchValue[]>;
   readMatchPair(
-    input: Omit<MatchStatePairRequest, "epoch">,
+    input: Omit<MatchStatePairRequest, "epoch"> & { forRating?: true },
     signal?: AbortSignal,
   ): Promise<MatchStatePair>;
   readMatchPairs(

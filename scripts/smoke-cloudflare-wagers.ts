@@ -7,6 +7,10 @@ import type { SessionCreateRequest } from "@mons/shared/session-auth";
 import {
   applicationDataHeaders,
   APPLICATION_DATA_SOCKET_PROTOCOL,
+  APPLICATION_RELEASE_PATH,
+  isApplicationReleaseStatus,
+  MATCH_SETTLEMENT_HEADER,
+  SERVER_MATCH_SETTLEMENT,
 } from "@mons/shared/data-contract";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
@@ -390,14 +394,14 @@ function createFixture(now: number): Fixture {
   };
 }
 
-async function requestJson(
+async function requestJsonWithHeaders(
   dependencies: Dependencies,
   label: string,
   url: string,
   init: RequestInit = {},
   maxBytes = MAX_HTTP_BYTES,
   allowMissing = false,
-): Promise<unknown> {
+): Promise<{ headers: Headers; payload: unknown }> {
   const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
@@ -414,7 +418,7 @@ async function requestJson(
   }
   if (allowMissing && response.status === 404) {
     void response.body?.cancel().catch(() => undefined);
-    return undefined;
+    return { headers: response.headers, payload: undefined };
   }
   if (
     !response.ok ||
@@ -440,9 +444,10 @@ async function requestJson(
       if (size > maxBytes) throw new Error();
       chunks.push(result.value);
     }
-    return JSON.parse(
+    const payload: unknown = JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
-    ) as unknown;
+    );
+    return { headers: response.headers, payload };
   } catch {
     cancel();
     fail(`${label} returned invalid or oversized JSON.`);
@@ -450,6 +455,30 @@ async function requestJson(
     signal.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
+}
+
+async function requestJson(
+  ...args: Parameters<typeof requestJsonWithHeaders>
+): Promise<unknown> {
+  return (await requestJsonWithHeaders(...args)).payload;
+}
+
+async function serverSettlesMatches(
+  dependencies: Dependencies,
+): Promise<boolean> {
+  const { headers, payload } = await requestJsonWithHeaders(
+    dependencies,
+    "Application release",
+    API_ROOT + APPLICATION_RELEASE_PATH,
+    { headers: { Origin: ORIGIN, Accept: "application/json" } },
+    1024,
+  );
+  if (!isApplicationReleaseStatus(payload) || payload.state !== "active")
+    fail("The API release is not active.");
+  const capability = headers.get(MATCH_SETTLEMENT_HEADER);
+  if (capability !== null && capability !== SERVER_MATCH_SETTLEMENT)
+    fail("Unrecognized match settlement capability.");
+  return capability === SERVER_MATCH_SETTLEMENT;
 }
 
 async function refreshActor(
@@ -1193,7 +1222,16 @@ async function activeLifecycle(
               snapshot.wagers[inviteId]?.agreed?.accepterId === guest.uid,
           );
         });
+        const waitForSettlement = () =>
+          socket.wait(
+            (snapshot) =>
+              snapshot.wagers[inviteId]?.state === "settled" &&
+              snapshot.wagers[inviteId]?.resolved?.winnerId === host.uid &&
+              snapshot.wagers[inviteId]?.resolved?.loserId === guest.uid &&
+              snapshot.wagers[inviteId]?.resolved?.count === 1,
+          );
         await step("settle:surrender", async () => {
+          const server = await serverSettlesMatches(dependencies);
           const match = await readMatchSnapshot(
             guest.uid!,
             inviteId,
@@ -1220,6 +1258,16 @@ async function activeLifecycle(
               { ...match, status: "surrendered" },
               "Guest surrender preserved match state",
             );
+            if (server && replay === 0) {
+              await waitForSettlement();
+              await assertBalances(fixture, dependencies, [2, 0], [0, 0]);
+            }
+          }
+          if (server) {
+            fixture.steps.push("settle:server");
+            dependencies.log(
+              "[wager-smoke] Server settlement verified before client replay.",
+            );
           }
         });
         await step("settle:resolve", async () => {
@@ -1233,17 +1281,14 @@ async function activeLifecycle(
             if (
               !isWagerOutcomeResolveResponse(result) ||
               !result.ok ||
+              (fixture.steps.includes("settle:server") &&
+                !("reason" in result)) ||
               ("reason" in result && result.reason !== "already-resolved")
             )
               fail("Wager settlement/replay failed.");
             await assertBalances(fixture, dependencies, [2, 0], [0, 0]);
           }
-          await socket.wait(
-            (snapshot) =>
-              snapshot.wagers[inviteId]?.resolved?.winnerId === host.uid &&
-              snapshot.wagers[inviteId]?.resolved?.loserId === guest.uid &&
-              snapshot.wagers[inviteId]?.resolved?.count === 1,
-          );
+          await waitForSettlement();
         });
       }
     } finally {

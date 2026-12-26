@@ -22,6 +22,7 @@ export const APPLICATION_ROOM_RPC_ARITY = {
   notifyMetadataChanged: 1,
   notifySessionCommitted: 1,
   notifyWagersChanged: 1,
+  publishWagerStake: 1,
   notifyEventChanged: 3,
   publish: 2,
   registerPresentationSeeds: 2,

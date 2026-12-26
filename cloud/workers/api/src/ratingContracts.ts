@@ -15,7 +15,6 @@ import type { ProfileOwnershipReader } from "./profileOwnership.ts";
 export type {
   RatingProfile,
   RatingUpdateData,
-  RatingLeaseInput,
   RatingProfilePatch,
   RatingCompletionPatch,
 } from "./ratingStateContracts.ts";
@@ -75,8 +74,33 @@ type RatingRecoveryRepository = {
 
 export type RatingLeaseResult = {
   data: RatingUpdateData | null;
-  status: "acquired" | "busy" | "done" | "blocked";
+  status: "acquired" | "busy" | "done" | "blocked" | "identity-conflict";
 };
+
+type RatingIdentity = Pick<
+  RatingLeaseInput,
+  "inviteId" | "matchId" | "playerId" | "opponentId"
+>;
+
+export function ratingParticipantOrder(
+  stored: RatingIdentity,
+  requested: RatingIdentity,
+): "same" | "reversed" | "conflict" {
+  if (
+    stored.inviteId !== requested.inviteId ||
+    stored.matchId !== requested.matchId
+  )
+    return "conflict";
+  if (
+    stored.playerId === requested.playerId &&
+    stored.opponentId === requested.opponentId
+  )
+    return "same";
+  return stored.playerId === requested.opponentId &&
+    stored.opponentId === requested.playerId
+    ? "reversed"
+    : "conflict";
+}
 
 export type RatingCommitPlan = {
   opponentUpdate: RatingProfilePatch | null;
@@ -104,6 +128,10 @@ export type RatingFinalizeResult =
   | { data: RatingRepairData; status: "committed" }
   | { status: "lost" };
 
+export type RatingCommitGuard = (
+  commit: () => Promise<void>,
+) => Promise<boolean>;
+
 export type RatingGameplayReader = Pick<GameSessionPort, "readInviteMetadata"> &
   Pick<MatchStatePort, "readMatchRecord" | "readMatchPair"> &
   ProfileOwnershipReader;
@@ -127,6 +155,7 @@ export type RatingRepository = RatingGameplayReader & {
       player: RatingProfile | null,
       opponent: RatingProfile | null,
     ) => RatingCommitPlan,
+    commitIfCurrent?: RatingCommitGuard,
   ) => Promise<RatingFinalizeResult>;
   readRatingUpdate: (operationId: string) => Promise<RatingUpdateData | null>;
   hasCompletedRatingUpdate: (

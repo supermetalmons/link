@@ -1,22 +1,17 @@
-import {
-  PlayerMiningData,
-  PlayerProfile,
-} from "../connection/connectionModels";
+import type { PlayerProfile } from "../connection/connectionModels";
+import { miningReadRevision } from "../island/miningRevision";
 import {
   decidePendingMiningHydration,
   decideProfileMiningHydration,
 } from "../island/miningHydration";
 import { rocksMiningService } from "./rocksMiningService";
+import { readFrozenMaterials } from "./wagerMaterialsService";
 import { storage } from "../utils/storage";
 import {
   getPendingOwnProfileMiningState,
   resetPendingOwnProfileMiningState,
   setPendingOwnProfileMiningState,
 } from "../utils/playerMetadataCache";
-
-const applyOwnProfileMiningState = (mining: PlayerMiningData): void => {
-  rocksMiningService.setFromServer(mining, { persist: true });
-};
 
 export function flushPendingOwnProfileMiningState(): void {
   const pendingOwnProfileMiningState = getPendingOwnProfileMiningState();
@@ -35,7 +30,10 @@ export function flushPendingOwnProfileMiningState(): void {
     resetPendingOwnProfileMiningState();
     return;
   }
-  applyOwnProfileMiningState(decision.mining);
+  rocksMiningService.setFromServer(decision.mining, {
+    readRevision: pendingOwnProfileMiningState.readRevision,
+    retainHolds: readFrozenMaterials().hasRetainedHolds,
+  });
   resetPendingOwnProfileMiningState();
 }
 
@@ -50,13 +48,27 @@ export function syncOwnProfileMiningState(profile: PlayerProfile): void {
   if (decision.action === "ignore") {
     return;
   }
+  const readRevision = miningReadRevision(profile.mining);
+  const pending = getPendingOwnProfileMiningState();
+  if (
+    pending &&
+    pending.profileId === profile.id &&
+    pending.readRevision > readRevision
+  ) {
+    flushPendingOwnProfileMiningState();
+    return;
+  }
   if (decision.action === "cache") {
     setPendingOwnProfileMiningState({
       profileId: decision.profileId,
       mining: decision.mining,
+      readRevision,
     });
     return;
   }
   resetPendingOwnProfileMiningState();
-  applyOwnProfileMiningState(decision.mining);
+  rocksMiningService.setFromServer(decision.mining, {
+    readRevision,
+    retainHolds: readFrozenMaterials().hasRetainedHolds,
+  });
 }

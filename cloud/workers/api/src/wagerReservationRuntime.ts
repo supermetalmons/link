@@ -1,3 +1,6 @@
+import { decodeWager, WagerReservationLineageError } from "./wagerModel.ts";
+import type { WagerPublication } from "./wagerPublication.ts";
+import type { WagerWriter } from "./wagerStateRepository.ts";
 import {
   WAGER_STORAGE_VERSION,
   WAGER_STORAGE_VERSION_HEADER,
@@ -13,7 +16,6 @@ import {
 } from "./wagerFrozenD1.ts";
 import { createWagerStateRepository } from "./wagerStateRepository.ts";
 import { notifyInviteRooms } from "./inviteRoomNotifications.ts";
-import type { WagerFrozenBalance } from "./wagerFrozenStore.ts";
 import {
   acquireWagerReservationAdmission,
   assertWagerReservationAdmission,
@@ -37,7 +39,10 @@ export function assertWagerClientVersion(request: Request): void {
 }
 
 export type WagerReservationRuntime = {
-  readBalance: (playerUid: string) => Promise<WagerFrozenBalance>;
+  readBalance: (
+    playerUid: string,
+    inventoryLoginUid?: string,
+  ) => ReturnType<typeof readWagerReservationBalance>;
   run: <T>(
     kind: string,
     work: (
@@ -50,7 +55,30 @@ export type WagerReservationRuntime = {
 export function createWagerReservationRuntime(
   env: Env,
   repository: GameplayRepository,
-  { now = Date.now, logFailure = console.error } = {},
+  {
+    now = Date.now,
+    publish = async (
+      input: WagerPublication,
+      _writer: WagerWriter,
+      signal: AbortSignal,
+    ) => {
+      signal.throwIfAborted();
+      const result = await env.INVITE_REACTIONS.getByName(
+        input.key.inviteId,
+      ).publishWagerStake(input);
+      if (result === "manual-review-required")
+        throw new WagerReservationLineageError();
+      return result === "insufficient-materials" ? result : decodeWager(result);
+    },
+    logFailure = console.error,
+    notify = (inviteId: string) =>
+      notifyInviteRooms(
+        env,
+        [inviteId],
+        "notifyWagersChanged",
+        "invite_wagers_notify_failed",
+      ),
+  } = {},
 ): WagerReservationRuntime {
   const db = env.PROFILE_DB;
   const assertAdmission = async (admission: WagerReservationAdmission) => {
@@ -59,7 +87,8 @@ export function createWagerReservationRuntime(
   };
 
   return {
-    readBalance: (playerUid) => readWagerReservationBalance(db, playerUid),
+    readBalance: (playerUid, inventoryLoginUid) =>
+      readWagerReservationBalance(db, playerUid, inventoryLoginUid),
     async run(kind, work) {
       const admission = await acquireWagerReservationAdmission(db, kind, now());
       try {
@@ -72,13 +101,7 @@ export function createWagerReservationRuntime(
         const wagerState = createWagerStateRepository(db, {
           now,
           writeGuards,
-          notify: (inviteId) =>
-            notifyInviteRooms(
-              env,
-              [inviteId],
-              "notifyWagersChanged",
-              "invite_wagers_notify_failed",
-            ),
+          notify,
         });
         await assertAdmission(admission);
         const admittedRepository: WagerWriteRepository = {
@@ -86,6 +109,16 @@ export function createWagerReservationRuntime(
           wagerFrozen: store,
           wagers: wagerState,
           wagerWriter: wagerState,
+          transferWager: (input, releases, verify) =>
+            admittedRepository.applyWagerTransferOnce(input, verify, {
+              admission,
+              key: { inviteId: input.inviteId, matchId: input.matchId },
+              blockDeficit: (error) =>
+                wagerState.blockDeficit(input, input.operationId, error),
+              releases,
+            }),
+          publishWagerStake: (stake, signal) =>
+            publish({ ...stake, admission }, wagerState, signal),
         };
         return await work(admittedRepository, () => assertAdmission(admission));
       } finally {

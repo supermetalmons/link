@@ -150,6 +150,12 @@ npm run test:api:runtime -- projectionRecoveryScheduledBudget.test.ts scheduledR
 
 Changes to shared event/profile repositories may affect both owned Workflow definitions. Use the routine API release path and publish affected definitions. Verify authenticated current/ended event reads and affected metadata, wager, or gameplay behavior without adding a Cron observation wait.
 
+## Server-side match completion
+
+Promote the API before the frontend. Active `GET /release` responses expose `X-Mons-Match-Settlement: server-v1` to browsers. Older clients can still submit their authenticated requests. The new browser uses the legacy requests when the header is absent. Open tabs keep their startup capability, so use a rollback build that still delivers server-side completions and respects completed revisions.
+
+Verified invite rooms add local SQLite completion and recovery tables with their guards on first use. This change preserves existing timer effects and needs no D1 migration, Queue change, or write freeze. Preserve `invite-room:completion-version` and both tables on future releases. Check [match completion recovery](../cloud/README.md#match-completion) for repeated delivery failures. On a supporting API, `smoke:wagers` verifies settlement and balance release before replaying authenticated requests.
+
 ## Wager settlement delivery
 
 `WAGER_SETTLEMENT_QUEUE` sends initial and deferred retries to `mons-link-wager-settlement-data1`, with exhausted work retained in `mons-link-wager-settlement-data1-dlq`. Its consumer runs independently of Telegram delivery and preserves wager payloads, replay, profile admissions, and reservation checks.

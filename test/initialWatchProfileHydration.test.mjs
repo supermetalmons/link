@@ -15,8 +15,8 @@ const profile = canonicalProfile({
 const deferred = () =>
   /** @type {PromiseWithResolvers<InitialRead>} */ (Promise.withResolvers());
 
-/** @param {{pending?: Promise<InitialRead> | null; consumed?: boolean}} [options] */
-function harness({ pending = null, consumed = false } = {}) {
+/** @param {{pending?: Promise<InitialRead> | null; consumed?: boolean; mine?: Promise<void>}} [options] */
+function harness({ pending = null, consumed = false, mine } = {}) {
   /** @type {SessionUser} */
   const user = {
     uid: "login",
@@ -38,6 +38,7 @@ function harness({ pending = null, consumed = false } = {}) {
       getProfileId: () => state.profileId,
     },
     sessionAuth: auth,
+    getPendingMine: () => mine,
     getSessionGuard: () => {
       const epoch = state.epoch;
       return () => state.epoch === epoch;
@@ -120,6 +121,20 @@ test("stored alias identities cannot reuse startup mining", async () => {
   h.state.loginId = "alias";
   await h.enter(true);
   assert.deepEqual(h.reads, ["alias"]);
+});
+
+test("a spectator waiting for mining skips the profile read after session replacement", async () => {
+  const mine = /** @type {PromiseWithResolvers<void>} */ (
+    Promise.withResolvers()
+  );
+  const h = harness({ mine: mine.promise });
+  const entering = h.enter();
+  assert.deepEqual(h.reads, []);
+  h.auth.currentUser = { ...h.user, generation: "replacement" };
+  mine.resolve();
+  await entering;
+  assert.deepEqual(h.reads, []);
+  assert.deepEqual(h.applied, []);
 });
 
 test("late spectator identity cannot hydrate after logout, same-UID replacement, route teardown or changed profile", async () => {

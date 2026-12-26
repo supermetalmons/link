@@ -191,6 +191,46 @@ afterEach(async () => {
 });
 
 describe("canonical match room integration", () => {
+  it("recovers an unacknowledged result on reconnect without a command replay", async () => {
+    const { room, inviteId, input } = await fixture();
+    await createMatches(input);
+    await runInCanonicalMatchWriterFixture(room, (_, { storage }) => {
+      storage.sql.exec(
+        "UPDATE match_state_records_canonical SET value_json = json_set(value_json, '$.status', 'surrendered') WHERE match_id = ? AND player_id = ?",
+        inviteId,
+        "guest-login",
+      );
+      storage.sql.exec(
+        "UPDATE match_state_revisions_canonical SET revision = 2 WHERE match_id = ?",
+        inviteId,
+      );
+    });
+    await evictDurableObject(room);
+    await installMetadata(room);
+    const read = await admittedApplicationRoom(room).readMatches(
+      inviteId,
+      inviteId,
+    );
+    expect(read).toMatchObject({
+      status: "ok",
+      snapshot: { guestMatch: { status: "surrendered" } },
+    });
+    await runInDurableObject(room, (_, { storage }) => {
+      expect(
+        storage.sql.exec("SELECT * FROM match_completions_canonical").one(),
+      ).toMatchObject({
+        revision: 2,
+        winner_uid: "host-login",
+        loser_uid: "guest-login",
+      });
+      expect(
+        storage.sql
+          .exec("SELECT count(*) AS n FROM timer_handoff_writers")
+          .one().n,
+      ).toBe(0);
+    });
+  });
+
   it("preserves mutation notification targets and synchronous ordering", async () => {
     const { room, inviteId, input } = await fixture();
     await runInDurableObject(room, async (instance) => {
@@ -236,13 +276,13 @@ describe("canonical match room integration", () => {
       } as const;
       const claimed = { ok: true as const };
       const applied = { records: [], changedMatchIds: [] };
-      vi.spyOn(target.matchState, "createRecords").mockImplementation(() =>
-        mutated(creation),
+      vi.spyOn(target.matchState, "createRecords").mockImplementation(
+        async () => mutated(creation),
       );
-      vi.spyOn(target.matchState, "move").mockImplementation(() =>
+      vi.spyOn(target.matchState, "move").mockImplementation(async () =>
         mutated(moved),
       );
-      vi.spyOn(target.matchState, "surrender").mockImplementation(() =>
+      vi.spyOn(target.matchState, "surrender").mockImplementation(async () =>
         mutated(surrendered),
       );
       vi.spyOn(target.matchState, "startTimer").mockImplementation(async () =>
@@ -348,9 +388,11 @@ describe("canonical match room integration", () => {
         "failed-precondition",
         "mutation-conflict",
       );
-      vi.spyOn(target.matchState, "createRecords").mockImplementation(() => {
-        throw failure;
-      });
+      vi.spyOn(target.matchState, "createRecords").mockImplementation(
+        async () => {
+          throw failure;
+        },
+      );
       vi.spyOn(target.matchState, "startTimer").mockRejectedValue(failure);
       const notify = vi.spyOn(target.matchSync, "notify");
       const expected = {
@@ -714,7 +756,7 @@ describe("canonical match room integration", () => {
   );
 
   it.each(["before", "after"] as const)(
-    "reloads both records when a deferred timer update commits %s the move",
+    "respects the terminal revision when a deferred timer update commits %s the move",
     async (order) => {
       const { room, inviteId, input } = await fixture();
       await createMatches(input);
@@ -752,16 +794,23 @@ describe("canonical match room integration", () => {
             },
           );
         }
-        expect(
-          await instance.submitCanonicalMove(move(inviteId)),
-        ).toMatchObject({
+        const outcome = await instance.submitCanonicalMove(move(inviteId));
+        if (order === "before") {
+          expect(outcome).toMatchObject({
+            ok: false,
+            status: 409,
+            message: "match-move-finished",
+          });
+          expect(publish).not.toHaveBeenCalled();
+          await instance.notifyMatchesChanged(inviteId, [inviteId]);
+          return;
+        }
+        expect(outcome).toMatchObject({
           ok: true,
           value: { outcome: "applied" },
         });
         await publish.mock.results[0]!.value;
-        expect(reads.mock.calls[0]![0].knownRevision).toBe(
-          order === "before" ? 1 : 2,
-        );
+        expect(reads.mock.calls[0]![0].knownRevision).toBe(2);
         expect(reads.mock.results[0]!.value).toMatchObject({
           status: "changed",
           revision: 3,
@@ -771,7 +820,7 @@ describe("canonical match room integration", () => {
         type: "snapshot",
         snapshot: {
           revision: 2,
-          hostMatch: { fen: "moved" },
+          hostMatch: { fen: order === "before" ? match.fen : "moved" },
           guestMatch: { timer: MATCH_TIMER_TERMINAL },
         },
       });
@@ -883,7 +932,8 @@ describe("canonical match room integration", () => {
       state.storage.getAlarm(),
     );
     expect(alarm).not.toBeNull();
-    clock.mockReturnValue(alarm!);
+    expect(alarm).toBe(Date.now());
+    clock.mockReturnValue(alarm! + MATCH_SYNC_REPAIR_MS);
     await runDurableObjectAlarm(room);
     expect(await repaired).toMatchObject({
       type: "snapshot",
@@ -1148,10 +1198,14 @@ describe("canonical match room integration", () => {
           )
           .one(),
         alarm: await state.storage.getAlarm(),
+        pending: state.storage.sql
+          .exec("SELECT next_at_ms, attempts FROM match_completions_canonical")
+          .one(),
       })),
     ).toMatchObject({
       effect: { next_at_ms: null, completed_at_ms: expect.any(Number) },
-      alarm: null,
+      alarm: saved.effect.next_at_ms + 2000,
+      pending: { next_at_ms: saved.effect.next_at_ms + 2000, attempts: 2 },
     });
   });
 });

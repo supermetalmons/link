@@ -652,6 +652,27 @@ test("auth replacement rejects a pending sync and permits the new owner to retry
   assert.equal(calls, 2);
 });
 
+test("server match completion refreshes a subscribed event without issuing mutations or polling idle events", async () => {
+  const h = harness();
+  await h.publish();
+  const freshness = /** @type {boolean[]} */ ([]);
+  const stop = h.client.subscribeToEventFreshness(eventId, (value) =>
+    freshness.push(value),
+  );
+  const close = h.client.subscribeToEvent(eventId, () => {});
+  h.client.refreshAfterMatch(eventId);
+  h.client.refreshAfterMatch(eventId);
+  assert.deepEqual(freshness, [false, true, false]);
+  await h.runNext();
+  assert.deepEqual(freshness, [false, true, false, true]);
+  assert.equal(h.callsTo("readEventSnapshotViaApi").length, 1);
+  assert.equal(h.callsTo("syncEventStateViaApi").length, 0);
+  stop();
+  close();
+  h.client.refreshAfterMatch(eventId);
+  assert.equal(h.timers.size, 0);
+});
+
 test("match completion waits for an earlier sync, bypasses its cooldown, and deduplicates across navigation", async () => {
   const earlier = deferred();
   let calls = 0;

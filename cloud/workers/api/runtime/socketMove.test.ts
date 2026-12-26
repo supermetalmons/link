@@ -8,6 +8,8 @@ import {
 } from "@mons/shared/game-sessions";
 import { MATCH_SYNC_LEGACY_SOCKET_PROTOCOL } from "@mons/shared/match-sync";
 import { env } from "cloudflare:workers";
+import { Game } from "mons-rules";
+import { manaTurn } from "../../../../test/fixtures/completedMatchPair.mjs";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { collectD1Telemetry } from "../src/d1Telemetry.ts";
 import { commitCanonicalPlan } from "../src/profileCanonicalD1.ts";
@@ -43,8 +45,11 @@ afterEach(async () => {
   await closeGameSockets();
 });
 
-async function connect(headers: Record<string, string | null> = {}) {
-  const game = await gameSocketFixture();
+async function connect(
+  headers: Record<string, string | null> = {},
+  initialFen = "initial",
+) {
+  const game = await gameSocketFixture({ fen: initialFen });
   const { inviteId, matchId, invite, room } = game;
   if (headers["Sec-WebSocket-Protocol"] === GAME_SOCKET_LEGACY_PROTOCOL)
     await enableLegacyMatchSockets(room);
@@ -58,7 +63,7 @@ async function connect(headers: Record<string, string | null> = {}) {
       flatMovesString: "l0,0;l0,1",
       fen: "moved",
     },
-    "initial",
+    initialFen,
   );
   const replies: SocketMoveReply[] = [];
   const matches: string[] = [];
@@ -168,9 +173,34 @@ it("accepts pipelined cumulative commands once even when a short prefix arrives 
 });
 
 it("a timer claim allows an exact retry but fences the next queued action", async () => {
-  const { room, playerId, inviteId, matchId, invite, submit } = await connect();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  const game = new Game();
+  const initialFen = game.toFen();
+  const { room, playerId, inviteId, matchId, invite, submit } = await connect(
+    {},
+    initialFen,
+  );
   const opponentId = invite.guestId!;
-  expect(await submit("first")).toMatchObject({ ok: true, outcome: "applied" });
+  const actions: MoveCommand["actions"] = manaTurn(0)
+    .guestMatch.flatMovesString.split("-")
+    .map((move) => {
+      expect(game.playFen(move).kind).toBe("complete");
+      return [move, game.toFen()];
+    });
+  expect(await submit("first", { actions })).toMatchObject({
+    ok: true,
+    outcome: "applied",
+  });
+  const { timer } = unwrapMatchStateWireFixture(
+    await room.startCanonicalMatchTimer({
+      inviteId,
+      matchId,
+      playerId,
+      opponentId,
+      epoch: 2,
+    }),
+  );
+  clock.mockReturnValue(timer.deadlineAtMs);
   unwrapMatchStateWireFixture(
     await room.applyCanonicalMatchEventEffects(
       matchEventEffectsFixture({
@@ -182,22 +212,26 @@ it("a timer claim allows an exact retry but fences the next queued action", asyn
             matchId,
             playerId,
             opponentId,
-            claim: timerClaimFixture({ inviteId, playerId, opponentId }),
+            claim: timerClaimFixture({
+              inviteId,
+              playerId,
+              opponentId,
+              timer,
+              turnNumber: timer.turnNumber,
+              claimedAtMs: timer.deadlineAtMs,
+            }),
           },
         ],
       }),
     ),
   );
-  expect(await submit("retry")).toMatchObject({
+  expect(await submit("retry", { actions })).toMatchObject({
     ok: true,
     outcome: "already-applied",
   });
   expect(
     await submit("finished", {
-      actions: [
-        ["l0,0;l0,1", "moved"],
-        ["z", "initial"],
-      ],
+      actions: [...actions, ["z", initialFen]],
     }),
   ).toMatchObject({
     ok: false,

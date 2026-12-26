@@ -26,7 +26,7 @@ type InviteWagersChannelDependencies =
         InviteWagersSnapshot,
         ReadInviteWagersResponse
       >,
-      "captureGeneration" | "needsHttpRefresh"
+      "captureGeneration" | "needsHttpRefresh" | "httpRetryDelayMs"
     > & {
       inviteId: string;
       readWagers: (signal: AbortSignal) => Promise<ReadInviteWagersResponse>;

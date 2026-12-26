@@ -138,6 +138,15 @@ export function decodeMatchStatePair(value: unknown): MatchStatePair {
     typeof value.matchId !== "string" ||
     typeof value.playerId !== "string" ||
     !(value.opponentId === null || typeof value.opponentId === "string") ||
+    !(
+      value.outcomeUnderReview === undefined ||
+      value.outcomeUnderReview === true
+    ) ||
+    !(
+      value.ratingDisposition === undefined ||
+      value.ratingDisposition === "waiting" ||
+      value.ratingDisposition === "review"
+    ) ||
     typeof value.epoch !== "number" ||
     typeof value.revision !== "number"
   )

@@ -75,7 +75,7 @@ describe("local timer cohorts", () => {
       let clock = now;
       const settings = options({ now: () => clock });
       const store = new MatchStateStore(ctx.storage, settings);
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       expect(cohorts(ctx.storage)).toEqual([
         { match_id: input.matchId, mode: "local", schema_version: 1 },
       ]);
@@ -109,7 +109,7 @@ describe("local timer cohorts", () => {
       records[0]!.value.timer = formatMatchTimer(7, now + 100);
       const settings = options();
       const store = new MatchStateStore(ctx.storage, settings);
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       const before = store.readPair(input);
       expect((await store.startTimer(input)).timer).toEqual(
         records[0]!.value.timer,
@@ -120,14 +120,14 @@ describe("local timer cohorts", () => {
 
   it("rolls back cohort creation when a later record conflicts", async () => {
     const { room, input, records } = fixture();
-    await runInDurableObject(room, (_instance, ctx) => {
+    await runInDurableObject(room, async (_instance, ctx) => {
       const store = new MatchStateStore(ctx.storage, options());
-      expect(() =>
+      await expect(
         store.createRecords({
           ...input,
           records: [...records, { ...records[0]!, marker: "conflicting" }],
         }),
-      ).toThrow("match-creation-conflict");
+      ).rejects.toThrow("match-creation-conflict");
       expect(cohorts(ctx.storage)).toEqual([]);
       expect(markers(ctx.storage)).toEqual([]);
       expect(
@@ -143,7 +143,7 @@ describe("local timer cohorts", () => {
     await runInDurableObject(room, async (_instance, ctx) => {
       const settings = options();
       const store = new MatchStateStore(ctx.storage, settings);
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       ctx.storage.sql.exec(
         "UPDATE match_state_revisions_canonical SET revision = ? WHERE match_id = ?",
         Number.MAX_SAFE_INTEGER,
@@ -162,11 +162,11 @@ describe("local timer cohorts", () => {
     const { room, input, records } = fixture();
     await runInDurableObject(room, async (_instance, ctx) => {
       const store = new MatchStateStore(ctx.storage, options());
-      store.createRecords({ ...input, records: [records[0]!] });
-      store.createRecords({ ...input, records });
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records: [records[0]!] });
+      await store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       const next = `${input.matchId}1`;
-      store.createRecords({
+      await store.createRecords({
         ...input,
         records: records.map((record) => ({ ...record, matchId: next })),
       });
@@ -220,7 +220,7 @@ describe("local timer cohorts", () => {
         }),
       });
       const store = new MatchStateStore(ctx.storage, settings);
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       await store.startTimer(input);
       const moveInput = {
         inviteId: input.inviteId,
@@ -228,7 +228,7 @@ describe("local timer cohorts", () => {
         playerId: input.playerId,
         epoch: input.epoch,
       };
-      store.move({
+      await store.move({
         ...moveInput,
         previousFlatMovesString: "",
         flatMovesString: "a",
@@ -238,7 +238,7 @@ describe("local timer cohorts", () => {
       const advanced = await store.startTimer(input);
       expect(advanced.timer).toEqual(formatMatchTimer(9, clock + 90_500));
       const saved = markers(ctx.storage);
-      store.move({
+      await store.move({
         ...moveInput,
         previousFlatMovesString: "a",
         flatMovesString: "a-takeback",
@@ -268,7 +268,7 @@ describe("local timer cohorts", () => {
       let clock = now;
       const settings = options({ now: () => clock });
       const store = new MatchStateStore(ctx.storage, settings);
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       const started = await store.startTimer(input);
       const saved = markers(ctx.storage);
       clock += 100_000;
@@ -318,7 +318,7 @@ describe("local timer cohorts", () => {
         }
         if (condition === "surrendered")
           records[1]!.value.status = "surrendered";
-        store.createRecords({ ...input, records });
+        await store.createRecords({ ...input, records });
         const before = store.readPair(input);
         await expect(store.startTimer(input)).rejects.toMatchObject({
           status: 409,
@@ -343,7 +343,7 @@ describe("local timer cohorts", () => {
       await runInDurableObject(room, async (_instance, ctx) => {
         const settings = options();
         const store = new MatchStateStore(ctx.storage, settings);
-        store.createRecords({ ...input, records });
+        await store.createRecords({ ...input, records });
         await store.startTimer(input);
         if (corruption === "missing-cohort")
           ctx.storage.sql.exec(
@@ -397,7 +397,7 @@ describe("local timer cohorts", () => {
     await runInDurableObject(room, async (_instance, ctx) => {
       const settings = options();
       const store = new MatchStateStore(ctx.storage, settings);
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       ctx.storage.sql.exec("DROP TABLE match_state_timer_cohorts_canonical");
       ctx.storage.sql.exec(
         "CREATE TABLE match_state_timer_cohorts_canonical(match_id TEXT PRIMARY KEY, mode TEXT, schema_version INTEGER)",
@@ -416,7 +416,7 @@ describe("local timer cohorts", () => {
     const { room, input, records } = fixture();
     const first = await runInDurableObject(room, async (_instance, ctx) => {
       const store = new MatchStateStore(ctx.storage, options());
-      store.createRecords({ ...input, records });
+      await store.createRecords({ ...input, records });
       return store.startTimer(input);
     });
     await evictDurableObject(room);

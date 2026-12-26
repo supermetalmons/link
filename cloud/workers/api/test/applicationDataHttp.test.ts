@@ -4,6 +4,8 @@ import {
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_STATUS_HEADER,
   APPLICATION_DATA_SOCKET_PROTOCOL,
+  MATCH_SETTLEMENT_HEADER,
+  SERVER_MATCH_SETTLEMENT,
   isApplicationReleaseStatus,
 } from "@mons/shared/data-contract";
 import { gateApplicationRequest } from "../src/applicationDataHttp.ts";
@@ -17,6 +19,31 @@ const active: ApplicationDataControl = {
 };
 const request = (path: string, init?: RequestInit) =>
   new Request(`https://api.mons.link${path}`, init);
+
+test("only an active release advertises server settlement across origins", async () => {
+  const response = gateApplicationRequest(request("/release"), active);
+  assert.ok(response);
+  assert.equal(
+    response.headers.get(MATCH_SETTLEMENT_HEADER),
+    SERVER_MATCH_SETTLEMENT,
+  );
+  assert.equal(
+    response.headers.get("Access-Control-Expose-Headers"),
+    MATCH_SETTLEMENT_HEADER,
+  );
+  assert.deepEqual(await response.json(), {
+    state: "active",
+    dataEpoch: active.dataEpoch,
+    generation: active.generation,
+  });
+  for (const closed of [
+    gateApplicationRequest(request("/release"), { ...active, dataEpoch: 0 }),
+    gateApplicationRequest(request("/release", { method: "POST" }), active),
+  ]) {
+    assert.ok(closed);
+    assert.equal(closed.headers.has(MATCH_SETTLEMENT_HEADER), false);
+  }
+});
 
 test("first-party reads, writes, sessions and operator requests require the exact epoch", () => {
   for (const path of [

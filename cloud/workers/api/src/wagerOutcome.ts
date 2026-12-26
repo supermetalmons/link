@@ -1,32 +1,54 @@
-import type { DecodedWager } from "./wagerModel.ts";
-import type { WagerKey } from "./wagerStateRepository.ts";
+import {
+  assertWagerReservations,
+  matchesPendingRelease,
+  reservationIdsFor,
+  type RoundReservations,
+} from "./wagerReservationLineage.ts";
+import {
+  WagerReservationLineageError,
+  canRepairWagerHolds,
+  hasUncertainWagerMarker,
+  wagerReferencesReservationOperation,
+  type DecodedWager,
+} from "./wagerModel.ts";
+import { WAGER_CRITICAL_PHASE_TIMEOUT_MS } from "./wagerPublication.ts";
+import { createOperationId } from "./wagerFrozenRecords.ts";
+import {
+  readUnlistedReservation,
+  type WagerTransferRelease,
+} from "./wagerReservationOperations.ts";
+import type { WagerKey, WagerReadSnapshot } from "./wagerStateRepository.ts";
 import {
   readStoredSettlement,
   WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON,
   type WagerSettlement,
   type SettlementRelease,
   type WagerSettlementResolution,
+  type ClaimWagerSettlementCommand,
 } from "./wagerStateCommands.ts";
-import { readGameplayMatchPair } from "./gameplayMatchReads.ts";
-import { movesFromFlatString } from "@mons/shared/match-protocol";
+import { resolveMatchOutcome } from "@mons/shared/match-protocol";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
+import {
+  inviteMatchesParticipants,
+  readInviteDocument,
+} from "@mons/shared/invite-records";
+import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
 import type {
   WagerOutcomeResolveRequest,
   WagerOutcomeResolveResponse,
 } from "@mons/shared/wagers";
 import type { GameSessionMatch } from "@mons/shared/game-sessions";
 import { readMatchDocument } from "./matchRecordCodec.ts";
-import { resolveMatch } from "mons-rules";
+import { Game, resolveMatch } from "mons-rules";
 import { AuthApiFailure } from "./authErrors.ts";
 import { enforceRateLimit } from "./rateLimit.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import type {
   GameplayRepository,
+  WagerTransferResult,
   WagerWriteRepository,
 } from "./gameplayRepository.ts";
 import {
-  consumeWagerReservationOperation,
-  createWagerReservationOperationId,
   ensureWagerAgreementLineageReady,
   resolveWagerParticipants,
 } from "./wagerProposal.ts";
@@ -79,58 +101,12 @@ export function resolveWagerMatchResult(
   player: MatchRecord,
   opponent: MatchRecord,
 ): "gg" | "none" | "win" {
-  if (player.status === "surrendered" || opponent.timer.state === "finished") {
-    return "gg";
-  }
-  if (opponent.status === "surrendered" || player.timer.state === "finished") {
-    return "win";
-  }
-  if (
-    !player.color ||
-    !opponent.color ||
-    player.color === opponent.color ||
-    !player.fen ||
-    !opponent.fen
-  ) {
-    return "none";
-  }
-  const playerSubmission = {
-    fen: player.fen,
-    moves: movesFromFlatString(player.flatMovesString),
-  };
-  const opponentSubmission = {
-    fen: opponent.fen,
-    moves: movesFromFlatString(opponent.flatMovesString),
-  };
-  const resolution = resolveMatch(
-    player.color === "white"
-      ? { white: playerSubmission, black: opponentSubmission }
-      : { white: opponentSubmission, black: playerSubmission },
-  );
-  if (resolution.kind !== "winner") {
-    return "none";
-  }
-  return resolution.winner === player.color ? "win" : "gg";
-}
-
-function bytesToHex(value: ArrayBuffer): string {
-  return Array.from(new Uint8Array(value), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-async function createSettlementId(
-  inviteId: string,
-  matchId: string,
-): Promise<string> {
-  return bytesToHex(
-    await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(
-        `wager-settlement\u0000${inviteId}\u0000${matchId}`,
-      ),
-    ),
-  );
+  const { winner } = resolveMatchOutcome(player, opponent, {
+    Game,
+    resolveMatch,
+  });
+  if (!winner) return "none";
+  return winner === "player" ? "win" : "gg";
 }
 
 async function readMatchPair(
@@ -141,8 +117,7 @@ async function readMatchPair(
   repository: Pick<GameplayRepository, "readMatchPair">,
   signal?: AbortSignal,
 ): Promise<[MatchRecord | null, MatchRecord | null]> {
-  const values = await readGameplayMatchPair(
-    repository,
+  const pair = await repository.readMatchPair(
     {
       inviteId,
       matchId,
@@ -151,35 +126,45 @@ async function readMatchPair(
     },
     signal,
   );
-  return [parseMatchRecord(values[0]), parseMatchRecord(values[1])];
+  if (pair.outcomeUnderReview)
+    throw new AuthApiFailure(
+      409,
+      "failed-precondition",
+      "match-result-unavailable",
+    );
+  return [
+    parseMatchRecord(pair.playerMatch),
+    parseMatchRecord(pair.opponentMatch),
+  ];
 }
 
-async function createAcceptReservationOperationIdByUid(
-  inviteId: string,
-  matchId: string,
-  uids: readonly string[],
-): Promise<Record<string, string>> {
-  return Object.fromEntries(
-    await Promise.all(
-      [...new Set(uids)].map(async (uid) => [
-        uid,
-        await createWagerReservationOperationId(
-          "accept",
-          inviteId,
-          matchId,
-          uid,
-        ),
-      ]),
-    ),
-  );
+export async function buildWagerClaim(
+  wagerKey: WagerKey,
+  resolution: ClaimWagerSettlementCommand["resolution"],
+  nowMs: number,
+  existingId?: string,
+): Promise<ClaimWagerSettlementCommand> {
+  const [operationId, winner, loser] = await Promise.all([
+    existingId ??
+      createOperationId(
+        "wager-settlement",
+        wagerKey.inviteId,
+        wagerKey.matchId,
+      ),
+    reservationIdsFor(wagerKey, resolution.winnerUid),
+    reservationIdsFor(wagerKey, resolution.loserUid),
+  ]);
+  const reservationOperationIdsByUid = {
+    [resolution.winnerUid]: winner,
+    [resolution.loserUid]: loser,
+  };
+  return { resolution, operationId, now: nowMs, reservationOperationIdsByUid };
 }
 
 async function claimSettlement(
   wagerKey: WagerKey,
-  resolution: WagerSettlementResolution,
-  operationId: string,
-  nowMs: number,
-  acceptReservationOperationIdByUid: Readonly<Record<string, string>>,
+  command: ClaimWagerSettlementCommand,
+  verified: DecodedWager | null,
   repository: WagerWriteRepository,
   signal?: AbortSignal,
   assertMutationAllowed?: () => Promise<void>,
@@ -188,6 +173,7 @@ async function claimSettlement(
   | "insufficient-materials"
   | "no-wager"
   | "manual-required"
+  | "settlement-conflict"
   | WagerSettlement
 > {
   let current: DecodedWager | null;
@@ -195,49 +181,64 @@ async function claimSettlement(
   try {
     const transaction = await repository.wagerWriter.claimSettlement(
       wagerKey,
-      {
-        resolution,
-        operationId,
-        now: nowMs,
-        acceptReservationOperationIdByUid,
-      },
+      command,
       signal,
     );
     if (transaction.decision === "manual-required") return "manual-required";
     if (transaction.decision === "no-wager") {
       return "no-wager";
     }
-    if (transaction.decision === "already-resolved") {
-      return "already-resolved";
-    }
-    if (
-      transaction.decision === WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
-    ) {
-      return WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON;
-    }
     current = transaction.value;
-  } catch {
+  } catch (error) {
+    if (error instanceof WagerReservationLineageError) throw error;
     current = await repository.wagers.readWager(wagerKey, signal);
   }
   if (current?.state === "blocked") return "manual-required";
   const settlement = readStoredSettlement(current);
-  if (
-    settlement?.operationId === operationId &&
-    settlement.state === "completed"
-  ) {
+  if (!settlement) throw new Error("wager-settlement-unavailable");
+  if (!matchesClaim(settlement, command)) return "settlement-conflict";
+  if (current)
+    await assertWagerReservations(
+      wagerKey,
+      current,
+      command.reservationOperationIdsByUid,
+      { reader: repository.wagers, operationId: command.operationId, verified },
+    );
+  if (settlement.state === "completed") {
     return settlement.failureReason ===
       WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
       ? WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
       : "already-resolved";
   }
-  if (
-    !settlement ||
-    settlement.operationId !== operationId ||
-    settlement.state !== "pending"
-  ) {
-    throw new Error("wager-settlement-unavailable");
-  }
   return settlement;
+}
+
+async function settlementRelease(
+  repository: WagerWriteRepository,
+  key: WagerKey,
+  { uid, reservationOperationIds }: SettlementRelease,
+  ids?: ClaimWagerSettlementCommand["reservationOperationIdsByUid"],
+): Promise<WagerTransferRelease> {
+  const unlisted = (kind: "accept" | "send") =>
+    readUnlistedReservation(
+      repository,
+      key,
+      uid,
+      kind,
+      reservationOperationIds,
+      ids?.[uid]?.[kind],
+    );
+  const [accept, send] = await Promise.all([
+    unlisted("accept"),
+    unlisted("send"),
+  ]);
+  const operations = reservationOperationIds.map((id) => ({
+    id,
+    listed: true,
+  }));
+  if (accept) operations.unshift({ id: accept, listed: false });
+  if (send) operations.push({ id: send, listed: false });
+  return { uid, operations };
 }
 
 async function completeSettlement(
@@ -248,60 +249,254 @@ async function completeSettlement(
   now: () => number,
   signal?: AbortSignal,
   assertMutationAllowed?: () => Promise<void>,
+  ids?: ClaimWagerSettlementCommand["reservationOperationIdsByUid"],
+  beforeFirstTransfer?: () => Promise<void>,
 ): Promise<null | typeof WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON> {
   const wagerKey: WagerKey = { inviteId, matchId };
-  let insufficientMaterials = false;
-  const release = async (entry: SettlementRelease) => {
-    for (const reservationOperationId of entry.reservationOperationIds) {
-      await assertMutationAllowed?.();
-      await consumeWagerReservationOperation(
-        repository,
-        entry.uid,
-        reservationOperationId,
-        true,
-      );
-    }
-  };
+  let transfer: WagerTransferResult | undefined;
   if (settlement.kind === "agreed") {
+    const releases = await Promise.all(
+      settlement.releases.map((entry) =>
+        settlementRelease(repository, wagerKey, entry, ids),
+      ),
+    );
     await assertMutationAllowed?.();
-    const transfer = await repository.applyWagerTransferOnce({
-      operationId: settlement.operationId,
-      fingerprint: settlement.fingerprint,
-      winnerProfileId: settlement.winnerProfileId,
-      loserProfileId: settlement.loserProfileId,
-      material: settlement.material,
-      count: settlement.count,
-      appliedAtMs: now(),
-    });
-    insufficientMaterials = transfer === "insufficient-materials";
-    for (const entry of settlement.releases) await release(entry);
-  } else {
-    for (const entry of settlement.releases) await release(entry);
+    transfer = await repository.transferWager(
+      {
+        ...wagerKey,
+        operationId: settlement.operationId,
+        fingerprint: settlement.fingerprint,
+        winnerProfileId: settlement.winnerProfileId,
+        loserProfileId: settlement.loserProfileId,
+        material: settlement.material,
+        count: settlement.count,
+        appliedAtMs: now(),
+      },
+      releases,
+      async () => {
+        if (!matchesPendingRelease(settlement))
+          throw new WagerReservationLineageError();
+        await beforeFirstTransfer?.();
+      },
+    );
   }
-
+  const insufficientMaterials = transfer === "insufficient-materials";
   const completedAtMs = now();
   await assertMutationAllowed?.();
-  await repository.wagerWriter.completeSettlement(
-    wagerKey,
-    {
-      settlement,
-      completedAtMs,
-      insufficientMaterials,
-    },
-    signal,
-  );
+  if (transfer === "applied") {
+    await repository.wagerWriter.completeSettlement(
+      wagerKey,
+      { settlement, completedAtMs, insufficientMaterials },
+      signal,
+    );
+  } else {
+    // Older transfer receipts can predate the release of either player's reservations.
+    const result = await repository.wagerWriter.applyProposal(
+      wagerKey,
+      {
+        kind: "settle",
+        playerUid: settlement.releases[0]!.uid,
+        opponentUid: settlement.releases[1]!.uid,
+        operationId: settlement.operationId,
+        settlement,
+        insufficientMaterials,
+        now: completedAtMs,
+      },
+      signal ?? AbortSignal.timeout(WAGER_CRITICAL_PHASE_TIMEOUT_MS),
+    );
+    if (
+      !result ||
+      result === "insufficient-materials" ||
+      result.state !== "settled" ||
+      result.settlement?.operationId !== settlement.operationId ||
+      result.settlement.fingerprint !== settlement.fingerprint
+    )
+      throw new WagerReservationLineageError();
+  }
   return insufficientMaterials
     ? WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
     : null;
 }
 
+type RepairSource = {
+  operationId: string;
+  resolution?: ClaimWagerSettlementCommand["resolution"];
+  reservationOperationIdsByUid?: ClaimWagerSettlementCommand["reservationOperationIdsByUid"];
+};
+type WagerRetryReader = Pick<
+  GameplayRepository,
+  "wagers" | "readInviteMetadata"
+>;
+
+async function planSettlementRepair(
+  key: WagerKey,
+  wager: DecodedWager | null,
+  repository: WagerRetryReader,
+  source: RepairSource,
+  signal?: AbortSignal,
+) {
+  const settlement = wager?.settlement;
+  let players: string[];
+  if (settlement?.state === "completed") {
+    players = settlement.releases.map(({ uid }) => uid);
+  } else if (source.resolution) {
+    players = [source.resolution.winnerUid, source.resolution.loserUid];
+  } else {
+    const invite = await registeredInvite(key, repository);
+    if (!invite?.guestId) return null;
+    players = [invite.hostId, invite.guestId];
+  }
+  if (players.length !== 2 || players[0] === players[1]) return null;
+  const candidates = await Promise.all(
+    players.map(async (uid) => {
+      const ids =
+        source.reservationOperationIdsByUid?.[uid] ??
+        (await reservationIdsFor(key, uid));
+      return [ids.accept, ids.send].flatMap((operationId) =>
+        wagerReferencesReservationOperation(wager, uid, operationId)
+          ? []
+          : [
+              {
+                uid,
+                operationId,
+                fenceMissing:
+                  settlement?.state === "completed" && operationId === ids.send,
+              },
+            ],
+      );
+    }),
+  );
+  const unlisted = candidates.flat();
+  if (
+    !unlisted.length ||
+    !(await repository.wagers.needsReservationRepair(unlisted, signal))
+  )
+    return null;
+  return {
+    kind: "repair" as const,
+    playerUid: players[0]!,
+    opponentUid: players[1]!,
+    operationId: source.operationId,
+  };
+}
+
+type SettlementRepair = NonNullable<
+  Awaited<ReturnType<typeof planSettlementRepair>>
+>;
+
+async function repairLegacySettlement(
+  key: WagerKey,
+  repair: SettlementRepair,
+  repository: WagerWriteRepository,
+  now: () => number,
+  assertMutationAllowed?: () => Promise<void>,
+  signal?: AbortSignal,
+) {
+  await assertMutationAllowed?.();
+  const result = await repository.wagerWriter.applyProposal(
+    key,
+    { ...repair, now: now() },
+    signal ?? AbortSignal.timeout(WAGER_CRITICAL_PHASE_TIMEOUT_MS),
+  );
+  if (
+    result &&
+    result !== "insufficient-materials" &&
+    result.state === "blocked"
+  )
+    throw new WagerReservationLineageError();
+}
+
+async function registeredInvite(
+  { inviteId, matchId }: WagerKey,
+  repository: Pick<GameplayRepository, "readInviteMetadata">,
+) {
+  const invite = readInviteDocument(
+    await repository.readInviteMetadata(inviteId),
+  );
+  return invite && isRegisteredMatch(invite, inviteId, matchId) ? invite : null;
+}
+
+class StaleQueuedResult extends Error {}
+
+function matchesClaim(
+  settlement: WagerSettlement,
+  claim: ClaimWagerSettlementCommand,
+) {
+  return (
+    settlement.operationId === claim.operationId &&
+    (settlement.kind !== "agreed" ||
+      (settlement.winnerUid === claim.resolution.winnerUid &&
+        settlement.loserUid === claim.resolution.loserUid))
+  );
+}
+
+async function matchesQueuedResult(
+  task: WagerSettlementRetryTask,
+  repository: WagerWriteRepository,
+  repair?: SettlementRepair,
+): Promise<boolean> {
+  const { inviteId, matchId, resolution } = task;
+  const playerUid = resolution?.winnerUid ?? repair?.playerUid;
+  const opponentUid = resolution?.loserUid ?? repair?.opponentUid;
+  if (!playerUid || !opponentUid) return false;
+  if (
+    resolution &&
+    !inviteMatchesParticipants(
+      await registeredInvite(task, repository),
+      playerUid,
+      opponentUid,
+    )
+  )
+    return false;
+  try {
+    const [player, opponent] = await readMatchPair(
+      inviteId,
+      playerUid,
+      opponentUid,
+      matchId,
+      repository,
+    );
+    if (!player || !opponent) return false;
+    const result = resolveWagerMatchResult(player, opponent);
+    return resolution ? result === "win" : result !== "none";
+  } catch (error) {
+    if (
+      error instanceof AuthApiFailure &&
+      error.status === 409 &&
+      error.message === "match-result-unavailable"
+    )
+      return false;
+    throw error;
+  }
+}
+
+async function reservationsForRelease(
+  key: WagerKey,
+  settlement: WagerSettlement,
+) {
+  return Object.fromEntries(
+    await Promise.all(
+      settlement.releases.map(
+        async ({ uid }) => [uid, await reservationIdsFor(key, uid)] as const,
+      ),
+    ),
+  );
+}
+
 async function readWagerSettlementRetry(
   task: WagerSettlementRetryTask,
-  repository: Pick<GameplayRepository, "wagers">,
+  repository: WagerRetryReader,
+  now: () => number = Date.now,
 ): Promise<
-  | { state: "completed" | "stale" }
-  | { state: "unclaimed" }
-  | { settlement: WagerSettlement; state: "pending" }
+  | { state: "completed" }
+  | { state: "repair"; repair: SettlementRepair; verify: boolean }
+  | { state: "stale" }
+  | {
+      state: "unclaimed";
+      claim: ClaimWagerSettlementCommand;
+      wager: DecodedWager | null;
+    }
+  | { settlement: WagerSettlement; state: "pending"; ids: RoundReservations }
 > {
   if (
     parseInviteMatchIndex(task.inviteId, task.matchId) === null ||
@@ -309,30 +504,70 @@ async function readWagerSettlementRetry(
   ) {
     return { state: "stale" };
   }
-  const wager = await repository.wagers.readWager({
-    inviteId: task.inviteId,
-    matchId: task.matchId,
-  });
-  if (wager === null || wager.state === "blocked") {
+  const { wager, resolutionMarker } = await repository.wagers.readWagerSnapshot(
+    {
+      inviteId: task.inviteId,
+      matchId: task.matchId,
+    },
+  );
+  if (
+    wager?.state === "blocked" ||
+    hasUncertainWagerMarker(wager, resolutionMarker)
+  )
+    return { state: "stale" };
+  const settlement = readStoredSettlement(wager);
+  if (settlement) {
+    if (settlement.operationId !== task.operationId) return { state: "stale" };
+    if (settlement.state === "pending" && wager) {
+      const ids = await reservationsForRelease(task, settlement);
+      await assertWagerReservations(task, wager, ids, {
+        reader: repository.wagers,
+        operationId: task.operationId,
+      });
+      return { settlement, state: "pending", ids };
+    }
+  } else if (
+    (task.resolution &&
+      task.resolution.winnerUid === task.resolution.loserUid) ||
+    task.operationId !==
+      (await createOperationId("wager-settlement", task.inviteId, task.matchId))
+  ) {
     return { state: "stale" };
   }
-  const settlement = readStoredSettlement(wager);
-  if (!settlement) {
-    if (wager.resolved) return { state: "stale" };
-    return task.resolution ? { state: "unclaimed" } : { state: "stale" };
+  if (!canRepairWagerHolds(wager, resolutionMarker)) {
+    if (!task.resolution) return { state: "stale" };
+    const claim = await buildWagerClaim(
+      task,
+      task.resolution,
+      now(),
+      task.operationId,
+    );
+    if (wager)
+      await assertWagerReservations(
+        task,
+        wager,
+        claim.reservationOperationIdsByUid,
+        { reader: repository.wagers, operationId: task.operationId },
+      );
+    return { state: "unclaimed", claim, wager };
   }
-  if (settlement.operationId !== task.operationId) return { state: "stale" };
-  if (settlement.state === "completed") {
-    return { state: "completed" };
-  }
-  return { settlement, state: "pending" };
+  const repair = await planSettlementRepair(task, wager, repository, task);
+  if (repair) return { state: "repair", repair, verify: !settlement };
+  return { state: wager || resolutionMarker ? "completed" : "stale" };
 }
 
 export async function classifyWagerSettlementRetry(
   task: WagerSettlementRetryTask,
-  repository: Pick<GameplayRepository, "wagers">,
+  repository: WagerRetryReader,
 ): Promise<WagerSettlementRetryState> {
-  return (await readWagerSettlementRetry(task, repository)).state;
+  try {
+    const retry = await readWagerSettlementRetry(task, repository);
+    if (retry.state === "repair") return "pending";
+    return retry.state;
+  } catch (error) {
+    if (error instanceof WagerReservationLineageError) return "stale";
+    throw error;
+  }
 }
 
 export async function resumeWagerSettlement(
@@ -341,56 +576,91 @@ export async function resumeWagerSettlement(
   now: () => number = Date.now,
   assertMutationAllowed?: () => Promise<void>,
 ): Promise<"completed" | "stale"> {
-  const retry = await readWagerSettlementRetry(task, repository);
-  let settlement: WagerSettlement;
-  if (retry.state === "unclaimed") {
-    if (!task.resolution) return "stale";
-    await ensureWagerAgreementLineageReady(
-      repository,
-      { inviteId: task.inviteId, matchId: task.matchId },
-      now,
-      assertMutationAllowed,
-    );
-    const claimed = await claimSettlement(
-      { inviteId: task.inviteId, matchId: task.matchId },
-      task.resolution,
-      task.operationId,
-      now(),
-      await createAcceptReservationOperationIdByUid(
-        task.inviteId,
-        task.matchId,
-        [task.resolution.winnerUid, task.resolution.loserUid],
-      ),
-      repository,
-      undefined,
-      assertMutationAllowed,
-    );
-    if (claimed === WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON) {
+  try {
+    const retry = await readWagerSettlementRetry(task, repository, now);
+    let settlement: WagerSettlement;
+    if (
+      (retry.state === "unclaimed" ||
+        (retry.state === "repair" && retry.verify)) &&
+      !(await matchesQueuedResult(
+        task,
+        repository,
+        retry.state === "repair" ? retry.repair : undefined,
+      ))
+    )
+      return "stale";
+    if (retry.state === "repair") {
+      await repairLegacySettlement(
+        task,
+        retry.repair,
+        repository,
+        now,
+        assertMutationAllowed,
+      );
       return "completed";
     }
-    if (
-      claimed === "already-resolved" ||
-      claimed === "no-wager" ||
-      claimed === "manual-required"
-    ) {
-      return "stale";
+    if (retry.state === "unclaimed") {
+      await ensureWagerAgreementLineageReady(
+        repository,
+        { inviteId: task.inviteId, matchId: task.matchId },
+        now,
+        assertMutationAllowed,
+      );
+      const claimed = await claimSettlement(
+        { inviteId: task.inviteId, matchId: task.matchId },
+        retry.claim,
+        retry.wager,
+        repository,
+        undefined,
+        assertMutationAllowed,
+      );
+      if (claimed === WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON) {
+        return "completed";
+      }
+      if (typeof claimed === "string") return "stale";
+      settlement = claimed;
+    } else if (retry.state === "pending") {
+      settlement = retry.settlement;
+    } else {
+      return retry.state;
     }
-    settlement = claimed;
-  } else if (retry.state === "pending") {
-    settlement = retry.settlement;
-  } else {
-    return retry.state;
+    const pending =
+      retry.state === "pending" && settlement.kind === "agreed"
+        ? settlement
+        : null;
+    await completeSettlement(
+      task.inviteId,
+      task.matchId,
+      settlement,
+      repository,
+      now,
+      undefined,
+      assertMutationAllowed,
+      retry.state === "unclaimed"
+        ? retry.claim.reservationOperationIdsByUid
+        : retry.ids,
+      pending
+        ? async () => {
+            if (
+              !(await matchesQueuedResult(
+                { ...task, resolution: pending },
+                repository,
+              ))
+            )
+              throw new StaleQueuedResult();
+            await assertMutationAllowed?.();
+          }
+        : undefined,
+    );
+    return "completed";
+  } catch (error) {
+    if (
+      error instanceof StaleQueuedResult ||
+      error instanceof WagerReservationLineageError
+    )
+      return "stale";
+    throw error;
   }
-  await completeSettlement(
-    task.inviteId,
-    task.matchId,
-    settlement,
-    repository,
-    now,
-    undefined,
-    assertMutationAllowed,
-  );
-  return "completed";
 }
 
 export async function enforceWagerOutcomeRateLimit(
@@ -404,18 +674,21 @@ export async function enforceWagerOutcomeRateLimit(
   );
 }
 
+function denyUnregisteredRound(): never {
+  throw new AuthApiFailure(403, "permission-denied", "permission-denied");
+}
+
 export async function resolveWagerOutcome(
   identity: RequestIdentity,
   request: WagerOutcomeResolveRequest,
   repository: WagerWriteRepository,
   dependencies: WagerOutcomeDependencies = {},
 ): Promise<WagerOutcomeResolveResponse> {
-  if (parseInviteMatchIndex(request.inviteId, request.matchId) === null) {
-    throw new AuthApiFailure(403, "permission-denied", "permission-denied");
-  }
+  if (parseInviteMatchIndex(request.inviteId, request.matchId) === null)
+    denyUnregisteredRound();
   const participants = await resolveWagerParticipants(
     identity,
-    request.inviteId,
+    request,
     repository,
   );
   if ("ok" in participants) {
@@ -445,55 +718,6 @@ export async function resolveWagerOutcome(
   }
   await dependencies.assertMutationAllowed?.();
 
-  const mining = () =>
-    repository.getMiningSnapshot(participants.playerProfileId);
-  const wagerKey: WagerKey = {
-    inviteId: request.inviteId,
-    matchId: request.matchId,
-  };
-  const snapshot = await repository.wagers.readWagerSnapshot(
-    wagerKey,
-    dependencies.signal,
-  );
-  if (snapshot.wager?.state === "blocked")
-    return { ok: false, reason: "manual-review-required" };
-  if (snapshot.resolutionMarker === true) {
-    const markedWager = snapshot.wager;
-    const markedSettlement = readStoredSettlement(markedWager);
-    const proposals = markedWager?.proposals;
-    if (
-      markedSettlement?.state === "completed" &&
-      markedSettlement.failureReason ===
-        WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
-    ) {
-      return {
-        ok: true,
-        reason: "no-wager",
-        mining: await mining(),
-      };
-    }
-    if (
-      !markedWager ||
-      markedWager.resolved ||
-      markedSettlement?.state === "completed" ||
-      (!markedWager.agreed && Object.keys(proposals || {}).length === 0)
-    ) {
-      return { ok: true, reason: "already-resolved", mining: await mining() };
-    }
-    if (!markedSettlement || markedSettlement.state !== "pending") {
-      throw new AuthApiFailure(
-        503,
-        "unavailable",
-        "wager-settlement-uncertain",
-      );
-    }
-  }
-
-  const operationId = await createSettlementId(
-    request.inviteId,
-    request.matchId,
-  );
-  const now = dependencies.now || Date.now;
   const resolution: WagerSettlementResolution =
     result === "win"
       ? {
@@ -508,61 +732,137 @@ export async function resolveWagerOutcome(
           loserUid: participants.playerUid,
           loserProfileId: participants.playerProfileId,
         };
-  const task: WagerSettlementRetryTask = {
-    kind: "wager-settlement",
-    inviteId: request.inviteId,
-    matchId: request.matchId,
-    operationId,
-    resolution,
-  };
-  const acceptReservationOperationIdByUid =
-    await createAcceptReservationOperationIdByUid(
-      request.inviteId,
-      request.matchId,
-      [participants.playerUid, participants.opponentUid],
-    );
-  await dependencies.scheduleRetry?.(task);
-  await ensureWagerAgreementLineageReady(
+
+  const [claim, snapshot] = await Promise.all([
+    buildWagerClaim(request, resolution, (dependencies.now ?? Date.now)()),
+    repository.wagers.readWagerSnapshot(request, dependencies.signal),
+  ]);
+  const status = await settleVerifiedWager(
+    request,
+    claim,
+    snapshot,
     repository,
-    wagerKey,
-    now,
-    dependencies.assertMutationAllowed,
-  );
-  const settlement = await claimSettlement(
-    wagerKey,
-    resolution,
-    operationId,
-    now(),
-    acceptReservationOperationIdByUid,
-    repository,
-    dependencies.signal,
-    dependencies.assertMutationAllowed,
-  );
-  if (settlement === "manual-required")
+    { ...dependencies, registered: participants.registered },
+  ).catch((error: unknown) => {
+    if (error instanceof WagerReservationLineageError)
+      return "manual-review-required" as const;
+    throw error;
+  });
+  if (status === "manual-review-required" || status === "settlement-conflict")
     return { ok: false, reason: "manual-review-required" };
-  if (settlement === "no-wager") {
-    return { ok: true, reason: "no-wager", mining: await mining() };
+  const mining = await repository.getMiningSnapshot(
+    participants.playerProfileId,
+  );
+  return status ? { ok: true, reason: status, mining } : { ok: true, mining };
+}
+
+export async function settleVerifiedWager(
+  key: WagerKey,
+  claim: ClaimWagerSettlementCommand,
+  snapshot: WagerReadSnapshot,
+  repository: WagerWriteRepository,
+  dependencies: Pick<
+    WagerOutcomeDependencies,
+    "now" | "signal" | "assertMutationAllowed" | "scheduleRetry"
+  > & { registered: boolean },
+): Promise<
+  | "manual-review-required"
+  | "settlement-conflict"
+  | "no-wager"
+  | "already-resolved"
+  | null
+> {
+  const { wager, resolutionMarker } = snapshot;
+  if (wager?.state === "blocked") return "manual-review-required";
+  if (hasUncertainWagerMarker(wager, resolutionMarker))
+    throw new AuthApiFailure(503, "unavailable", "wager-settlement-uncertain");
+  const { inviteId, matchId } = key;
+  const { operationId, resolution } = claim;
+  const now = dependencies.now || Date.now;
+  let settlement = readStoredSettlement(wager);
+  if (!dependencies.registered && !settlement) denyUnregisteredRound();
+  if (settlement?.state === "pending" && !matchesClaim(settlement, claim))
+    return "settlement-conflict";
+  if (wager)
+    await assertWagerReservations(
+      key,
+      wager,
+      claim.reservationOperationIdsByUid,
+      { reader: repository.wagers, operationId },
+    );
+  const terminal = canRepairWagerHolds(wager, resolutionMarker);
+  const repair = terminal
+    ? await planSettlementRepair(
+        key,
+        wager,
+        repository,
+        claim,
+        dependencies.signal,
+      )
+    : null;
+  if (
+    dependencies.registered &&
+    dependencies.scheduleRetry &&
+    (!terminal || (repair && !wager?.settlement))
+  ) {
+    if (!("winnerProfileId" in resolution))
+      throw new Error("wager-settlement-profiles-required");
+    await dependencies.scheduleRetry({
+      kind: "wager-settlement",
+      inviteId,
+      matchId,
+      operationId,
+      resolution,
+    });
   }
-  if (settlement === "already-resolved") {
-    return { ok: true, reason: "already-resolved", mining: await mining() };
+  if (terminal) {
+    if (repair)
+      await repairLegacySettlement(
+        key,
+        repair,
+        repository,
+        now,
+        dependencies.assertMutationAllowed,
+        dependencies.signal,
+      );
+    return (!wager && !resolutionMarker) ||
+      wager?.settlement?.failureReason ===
+        WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
+      ? "no-wager"
+      : "already-resolved";
   }
-  if (settlement === WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON) {
-    return {
-      ok: true,
-      reason: "no-wager",
-      mining: await mining(),
-    };
+  if (!settlement) {
+    if (wager?.agreementOperation?.reservationLineageReady === false)
+      await ensureWagerAgreementLineageReady(
+        repository,
+        key,
+        now,
+        dependencies.assertMutationAllowed,
+      );
+    const claimed = await claimSettlement(
+      key,
+      claim,
+      wager,
+      repository,
+      dependencies.signal,
+      dependencies.assertMutationAllowed,
+    );
+    if (claimed === "manual-required") return "manual-review-required";
+    if (claimed === WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON)
+      return "no-wager";
+    if (typeof claimed === "string") return claimed;
+    settlement = claimed;
   }
   const completion = await completeSettlement(
-    request.inviteId,
-    request.matchId,
+    inviteId,
+    matchId,
     settlement,
     repository,
     now,
     dependencies.signal,
     dependencies.assertMutationAllowed,
+    claim.reservationOperationIdsByUid,
+    dependencies.registered ? undefined : denyUnregisteredRound,
   );
-  return completion
-    ? { ok: true, reason: "no-wager", mining: await mining() }
-    : { ok: true, mining: await mining() };
+  return completion ? "no-wager" : null;
 }

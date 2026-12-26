@@ -1,4 +1,10 @@
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
+import {
+  APPLICATION_DATA_EPOCH,
+  APPLICATION_RELEASE_PATH,
+  MATCH_SETTLEMENT_HEADER,
+  SERVER_MATCH_SETTLEMENT,
+} from "@mons/shared/data-contract";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
@@ -71,7 +77,11 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-function model({ fresh = false, failFirstResolve = false } = {}) {
+function model({
+  fresh = false,
+  failFirstResolve = false,
+  serverSettlement = false,
+} = {}) {
   const fixture = createFixture(NOW);
   if (!fresh) {
     fixture.stage = "prepared";
@@ -153,6 +163,25 @@ function model({ fresh = false, failFirstResolve = false } = {}) {
           false,
         ),
       );
+  };
+  const settle = (inviteId: string) => {
+    const wager = states.get(inviteId)!.wagers[inviteId]!;
+    if (wager.resolved) return;
+    totals.host++;
+    totals.guest--;
+    frozen.host = 0;
+    frozen.guest = 0;
+    transfers++;
+    wager.state = "settled";
+    wager.resolved = {
+      material: "dust",
+      count: 1,
+      total: 2,
+      winnerId: fixture.actors.host.uid!,
+      loserId: fixture.actors.guest.uid!,
+      resolvedAt: NOW,
+    };
+    publish(inviteId);
   };
   const mining = (role: Role) => ({
     lastRockDate: miningDates[role],
@@ -291,6 +320,18 @@ function model({ fresh = false, failFirstResolve = false } = {}) {
       assert.equal(url.origin, API_ROOT);
       assert.equal(headers.get("Origin"), "https://mons.link");
       const role = roleFromToken(headers);
+      if (url.pathname === APPLICATION_RELEASE_PATH) {
+        assert.equal(method, "GET");
+        assert.equal(headers.has("Authorization"), false);
+        const release = response({
+          state: "active",
+          dataEpoch: APPLICATION_DATA_EPOCH,
+          generation: 1,
+        });
+        if (serverSettlement)
+          release.headers.set(MATCH_SETTLEMENT_HEADER, SERVER_MATCH_SETTLEMENT);
+        return release;
+      }
       if (url.pathname === "/auth/methods") {
         assert.ok(role);
         return response({
@@ -431,6 +472,7 @@ function model({ fresh = false, failFirstResolve = false } = {}) {
           playerId: fixture.actors.guest.uid,
         });
         surrendered = true;
+        if (serverSettlement) settle(inviteId);
         return response({
           ok: true,
           inviteId,
@@ -506,23 +548,7 @@ function model({ fresh = false, failFirstResolve = false } = {}) {
         assert.equal(role, "host");
         assert.equal(surrendered, true);
         const replay = !!wager.resolved;
-        if (!replay) {
-          totals.host++;
-          totals.guest--;
-          frozen.host = 0;
-          frozen.guest = 0;
-          transfers++;
-          wager.state = "settled";
-          wager.resolved = {
-            material: "dust",
-            count: 1,
-            total: 2,
-            winnerId: fixture.actors.host.uid!,
-            loserId: fixture.actors.guest.uid!,
-            resolvedAt: NOW,
-          };
-          publish(inviteId);
-        }
+        settle(inviteId);
         if (failFirstResolve && !failedResolve) {
           failedResolve = true;
           return response({ credential: "never-log-this-body" }, 503);
@@ -963,6 +989,46 @@ test("active lifecycle uses separate proposal lineages, verifies broadcasts and 
       ),
   );
   assert.ok(before > 0);
+});
+
+test("server settlement must transfer the stake and release both reservations before legacy replay", async () => {
+  const h = model({ serverSettlement: true });
+  await activeLifecycle(h.fixture, () => undefined, h.dependencies);
+  const paths = h.requests.map((request) => request.url.pathname);
+  const surrender = paths.indexOf("/matches/surrender");
+  const resolve = paths.indexOf("/wagers/outcomes/resolve");
+  assert.ok(surrender >= 0 && resolve > surrender);
+  const verification = paths.slice(surrender + 1, resolve);
+  for (const path of ["/profiles/lookup", "/wagers/frozen/read"])
+    assert.equal(
+      verification.filter((candidate) => candidate === path).length,
+      2,
+    );
+  assert.ok(h.fixture.steps.includes("settle:server"));
+  assert.equal(h.transfers, 1);
+  assert.equal(h.fixture.stage, "complete");
+});
+
+test("a broken server settlement cannot be masked by the legacy endpoint", async () => {
+  const h = model({ serverSettlement: true });
+  const fetch = h.dependencies.fetch;
+  h.dependencies.fetch = async (input, init) => {
+    const result = await fetch(input, init);
+    if (new URL(String(input)).pathname === "/matches/surrender")
+      h.frozen.host = 1;
+    return result;
+  };
+  await assert.rejects(
+    activeLifecycle(h.fixture, () => undefined, h.dependencies),
+    /host frozen materials did not match/,
+  );
+  assert.equal(
+    h.requests.some(
+      (request) => request.url.pathname === "/wagers/outcomes/resolve",
+    ),
+    false,
+  );
+  assert.equal(h.fixture.steps.includes("settle:server"), false);
 });
 
 test("long lifecycle runs renew HTTP and socket credentials without repeating settlement", async () => {

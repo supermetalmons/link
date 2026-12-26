@@ -30,6 +30,7 @@ export type SnapshotChannelDependencies<
   captureGeneration?: () => number;
   needsHttpRefresh?: (reading?: boolean) => boolean;
   initialSnapshotAccepted?: boolean;
+  httpRetryDelayMs?: () => number;
   retryAfterMs: (error: unknown) => number;
   readError: (error: unknown) => unknown;
   channelError: () => unknown;
@@ -110,7 +111,11 @@ export class SnapshotChannel<
   }
 
   get retryDelayMs(): number {
-    return Math.max(0, this.nextHttpAt - this.now());
+    return Math.max(
+      0,
+      this.nextHttpAt - this.now(),
+      this.dependencies.httpRetryDelayMs?.() ?? 0,
+    );
   }
 
   requestRefresh(): void {

@@ -12,16 +12,17 @@ import {
   type CanonicalOwnedMutableProfileSnapshot,
 } from "../profileMutableD1.ts";
 import { buildMutableGameplayProfileMutation } from "../profileMutableGameplay.ts";
-import type {
-  RatingCommitPlan,
-  RatingFinalizeInput,
-  RatingFinalizeResult,
-  RatingLeaseInput,
-  RatingLeaseResult,
-  RatingProfile,
-  RatingProfilePatch,
-  RatingProjectionRepository,
-  RatingUpdateData,
+import {
+  ratingParticipantOrder,
+  type RatingCommitGuard,
+  type RatingCommitPlan,
+  type RatingFinalizeInput,
+  type RatingFinalizeResult,
+  type RatingLeaseResult,
+  type RatingProfile,
+  type RatingProfilePatch,
+  type RatingProjectionRepository,
+  type RatingUpdateData,
 } from "../ratingContracts.ts";
 import {
   type CanonicalRepositoryOptions,
@@ -38,22 +39,6 @@ import {
   mergedRatingValue,
   ratingProfileFromSnapshot,
 } from "./codec.ts";
-
-function sameRatingOperation(
-  data: RatingUpdateData | null,
-  input: Pick<
-    RatingLeaseInput,
-    "inviteId" | "matchId" | "opponentId" | "playerId"
-  >,
-): data is RatingUpdateData {
-  return (
-    data !== null &&
-    data.inviteId === input.inviteId &&
-    data.matchId === input.matchId &&
-    data.playerId === input.playerId &&
-    data.opponentId === input.opponentId
-  );
-}
 
 export function mapFailure(
   error: unknown,
@@ -107,15 +92,19 @@ export function createRatingOperations(
             ? initial.snapshot
             : await readCanonicalRatingUpdate(db, operationId);
         const data = snapshot ? ratingData(snapshot) : null;
-        if (
-          data &&
-          (data.inviteId !== input.inviteId || data.matchId !== input.matchId)
-        ) {
-          throw options.createFailure("tryAcquireRatingLease");
-        }
+        const order = data && ratingParticipantOrder(data, input);
+        if (order === "conflict") return { status: "identity-conflict", data };
         if (initial.legacyCompleted || data?.status === "done")
           return { status: "done", data };
         if (data?.status === "blocked") return { status: "blocked", data };
+        const lease =
+          order === "reversed"
+            ? {
+                ...input,
+                playerId: input.opponentId,
+                opponentId: input.playerId,
+              }
+            : input;
         const attemptNowMs = options.now();
         if (
           data?.status === "processing" &&
@@ -125,7 +114,7 @@ export function createRatingOperations(
         ) {
           return { status: "busy", data };
         }
-        const value = ratingLeaseValue(snapshot, input, attemptNowMs);
+        const value = ratingLeaseValue(snapshot, lease, attemptNowMs);
         try {
           await commitCanonicalPlan(db, {
             expectations: [
@@ -159,7 +148,11 @@ export function createRatingOperations(
               reconciliationFailure(error, readError),
             );
           }
-          if (sameRatingOperation(durable, input)) {
+          if (durable) {
+            if (ratingParticipantOrder(durable, lease) === "conflict")
+              return { status: "identity-conflict", data: durable };
+            if (durable.status === "blocked")
+              return { status: "blocked", data: durable };
             if (durable.status === "done") {
               return { status: "done", data: durable };
             }
@@ -194,6 +187,7 @@ export function createRatingOperations(
         player: RatingProfile | null,
         opponent: RatingProfile | null,
       ) => RatingCommitPlan,
+      commitIfCurrent?: RatingCommitGuard,
     ): Promise<RatingFinalizeResult> {
       let lastConflict: CanonicalProfileConflict | undefined;
       for (let attempt = 0; attempt < attempts; attempt++) {
@@ -203,17 +197,12 @@ export function createRatingOperations(
         );
         if (!operation) return { status: "lost" };
         const data = ratingData(operation);
-        if (
-          data.inviteId !== input.inviteId ||
-          data.matchId !== input.matchId
-        ) {
-          throw options.createFailure("finalizeRatingUpdate");
-        }
+        if (ratingParticipantOrder(data, input) !== "same")
+          return { status: "lost" };
         if (data.status === "done") return { status: "replayed", data };
         if (
           data.status !== "processing" ||
-          data.ownerToken !== input.ownerToken ||
-          !sameRatingOperation(data, input)
+          data.ownerToken !== input.ownerToken
         ) {
           return { status: "lost" };
         }
@@ -299,7 +288,11 @@ export function createRatingOperations(
         const nextRating = mergedRatingValue(operation, plan.ratingUpdate);
         mutations.push({ kind: "update-rating-update", value: nextRating });
         try {
-          await commitCanonicalPlan(db, { expectations, mutations });
+          const commit = () =>
+            commitCanonicalPlan(db, { expectations, mutations });
+          if (commitIfCurrent) {
+            if (!(await commitIfCurrent(commit))) return { status: "lost" };
+          } else await commit();
           return { status: "committed", data: plan.repairData };
         } catch (error) {
           let replay: RatingUpdateData | null;
@@ -313,7 +306,10 @@ export function createRatingOperations(
               reconciliationFailure(error, readError),
             );
           }
-          if (replay?.status === "done" && sameRatingOperation(replay, input)) {
+          if (
+            replay?.status === "done" &&
+            ratingParticipantOrder(replay, input) === "same"
+          ) {
             return { status: "replayed", data: replay };
           }
           if (!(error instanceof CanonicalProfileConflict)) {

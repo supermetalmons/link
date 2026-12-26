@@ -1,6 +1,10 @@
+import type { FrozenOperationState } from "./wagerFrozenRecords.ts";
+import type { ReservationDeficit } from "./wagerReservationOperations.ts";
+import type { ProposalCommand, ProposalResult } from "./wagerProposalPlan.ts";
 import {
+  createEmptyWager,
   decodeWager,
-  parseWagerRecord,
+  hasUncertainWagerMarker,
   type DecodedWager,
 } from "./wagerModel.ts";
 import type {
@@ -11,6 +15,7 @@ import { runOptimisticTransaction } from "./optimisticTransaction.ts";
 import {
   createWagerStateD1Store,
   WagerStateD1Failure,
+  type ReservationRepairCandidate,
   type WagerStateD1Options,
 } from "./wagerStateD1.ts";
 import {
@@ -29,16 +34,24 @@ import {
   type ClaimWagerSettlementCommand,
   type CompleteWagerSettlementCommand,
 } from "./wagerStateCommands.ts";
-export type {
-  WagerKey,
-  WagerRecord,
-  ModernProposalLineage,
-} from "./wagerStateCommands.ts";
-type WagerReadSnapshot = {
+export type { WagerKey, WagerRecord } from "./wagerStateCommands.ts";
+export type WagerReadSnapshot = {
   wager: DecodedWager | null;
   resolutionMarker: boolean | null;
 };
+type WagerFunding = {
+  operations: ReadonlyMap<string, FrozenOperationState>;
+  transferFingerprint: string | null;
+};
 export type WagerReader = {
+  readAgreementFunding(
+    settlementId: string,
+    reservations: readonly { uid: string; operationId: string }[],
+  ): Promise<WagerFunding>;
+  needsReservationRepair(
+    candidates: readonly ReservationRepairCandidate[],
+    signal?: AbortSignal,
+  ): Promise<boolean>;
   readWager(key: WagerKey, signal?: AbortSignal): Promise<DecodedWager | null>;
   readWagerSnapshot(
     key: WagerKey,
@@ -46,6 +59,21 @@ export type WagerReader = {
   ): Promise<WagerReadSnapshot>;
 };
 export type WagerWriter = WagerReader & {
+  blockDeficit(
+    key: WagerKey,
+    operationId: string,
+    deficit: ReservationDeficit,
+  ): Promise<void>;
+  applyProposal(
+    key: WagerKey,
+    command: ProposalCommand,
+    signal: AbortSignal,
+  ): Promise<ProposalResult>;
+
+  prepareSettlement(
+    key: WagerKey,
+    proposalClaim: ClaimWagerSettlementCommand,
+  ): Promise<WagerReadSnapshot>;
   sendProposal(
     key: WagerKey,
     input: SendWagerProposalCommand,
@@ -93,6 +121,8 @@ export function createWagerStateReader(db: D1Database): WagerReader {
     };
   };
   return {
+    readAgreementFunding: store.readAgreementFunding,
+    needsReservationRepair: store.needsReservationRepair,
     readWager: async (key, signal) =>
       (await readWagerSnapshot(key, signal)).wager,
     readWagerSnapshot,
@@ -110,58 +140,105 @@ export function createWagerStateRepository(
   };
   async function commitDecision(
     key: WagerKey,
-    reduce: (current: DecodedWager | null) => TransactionDecision<WagerRecord>,
+    reduce: (
+      current: DecodedWager | null,
+      marker: boolean | null,
+    ) => TransactionDecision<WagerRecord>,
     signal?: AbortSignal,
     complete = false,
   ): Promise<TransactionResult<DecodedWager>> {
     if (!options.writeGuards)
       throw new WagerStateD1Failure("wager-state-read-only");
-    return runOptimisticTransaction({
+    const result = await runOptimisticTransaction({
       maxAttempts: 25,
       ...(signal === undefined ? {} : { signal }),
       read: () => store.read(key, signal),
-      getValue: (current) => decodeWager(current.wager),
-      decide: (current) => reduce(structuredClone(current)),
+      getValue: ({ wager, resolutionMarker }) => ({ wager, resolutionMarker }),
+      decide: ({ wager, resolutionMarker }) =>
+        reduce(structuredClone(wager), resolutionMarker),
       async write(current, next) {
-        const wager = parseWagerRecord(next);
+        const value = {
+          wager: decodeWager(next),
+          resolutionMarker: complete ? true : current.resolutionMarker,
+        };
         let committed: boolean;
         try {
-          committed = await store.commit(
-            [
-              {
-                current,
-                value: {
-                  wager,
-                  resolutionMarker: complete ? true : current.resolutionMarker,
-                },
-              },
-            ],
-            signal,
-          );
+          committed = await store.commit([{ current, value }], signal);
         } catch (error) {
-          await notify(key.inviteId, false);
+          if (value.wager) await notify(key.inviteId, false);
           throw error;
         }
-        if (committed) {
+        if (committed && value.wager) {
           await notify(key.inviteId, true);
         }
-        return { applied: committed, value: decodeWager(wager) };
+        return { applied: committed, value };
       },
       conflictError: () => new WagerStateD1Failure("wager-state-conflict"),
     });
+    return { ...result, value: result.value.wager };
   }
   return {
     ...createWagerStateReader(db),
+    async blockDeficit(key, operationId, deficit) {
+      if (await store.blockDeficit(key, operationId, deficit))
+        await notify(key.inviteId, true);
+    },
+    async applyProposal(key, command, signal) {
+      try {
+        const { result, changed } = await store.applyProposal(
+          key,
+          command,
+          signal,
+        );
+        if (changed) await notify(key.inviteId, true);
+        return result;
+      } catch (error) {
+        await notify(key.inviteId, false);
+        throw error;
+      }
+    },
+    async prepareSettlement(key, proposalClaim) {
+      if (!options.writeGuards)
+        throw new WagerStateD1Failure("wager-state-read-only");
+      const decision = claimSettlementDecision(
+        createEmptyWager(),
+        proposalClaim,
+      );
+      if (
+        "commit" in decision ||
+        decision.value?.settlement?.kind !== "proposals" ||
+        decision.value.settlement.state !== "pending"
+      )
+        throw new WagerStateD1Failure("invalid-proposal-settlement");
+      try {
+        const { wager, resolutionMarker, changed } = await store.closeProposals(
+          key,
+          decision.value.settlement,
+          proposalClaim.reservationOperationIdsByUid,
+        );
+        if (changed && wager) await notify(key.inviteId, true);
+        return { wager, resolutionMarker };
+      } catch (error) {
+        await notify(key.inviteId, false);
+        throw error;
+      }
+    },
     sendProposal: (key, input, signal) =>
       commitDecision(
         key,
-        (current) => sendProposalDecision(current, input),
+        (current, marker) =>
+          marker
+            ? { commit: false, decision: "unavailable" }
+            : sendProposalDecision(current, input),
         signal,
       ),
     acceptProposal: (key, input, signal) =>
       commitDecision(
         key,
-        (current) => acceptProposalDecision(current, input),
+        (current, marker) =>
+          marker
+            ? { commit: false, decision: "proposal-unavailable" }
+            : acceptProposalDecision(current, input),
         signal,
       ),
     removeProposal: (key, input, signal) =>
@@ -179,7 +256,10 @@ export function createWagerStateRepository(
     claimSettlement: (key, input, signal) =>
       commitDecision(
         key,
-        (current) => claimSettlementDecision(current, input),
+        (current, marker) =>
+          hasUncertainWagerMarker(current, marker)
+            ? { commit: false, decision: "manual-required" }
+            : claimSettlementDecision(current, input),
         signal,
       ),
     completeSettlement: (key, input, signal) =>

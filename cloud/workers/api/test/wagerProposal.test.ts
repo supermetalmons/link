@@ -5,7 +5,10 @@ import {
   pendingProposalSettlementFixture,
 } from "./wagerRecordFixture.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
-import { attachMemoryWagerFrozenStore } from "./wagerFrozenTestUtils.ts";
+import {
+  attachMemoryWagerFrozenStore,
+  readOpenWagerPair,
+} from "./wagerFrozenTestUtils.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -27,9 +30,7 @@ import type {
 } from "../src/profileOwnership.ts";
 import {
   acceptWagerProposal as acceptWagerProposalImpl,
-  consumeWagerReservationOperation,
   createWagerReservationOperationId,
-  removeProposal as removeProposalRecord,
   removeWagerProposal as removeWagerProposalImpl,
   resolveWagerParticipantProfiles,
   resolveWagerParticipantUids,
@@ -171,6 +172,7 @@ function repository(
     overrides.transactState ||
     (async () => ({ committed: false, value: null }));
   const value: Parameters<typeof attachMemoryWagerFrozenStore>[0] = {
+    readMatchPair: readOpenWagerPair,
     applyWagerTransferOnce: async () => "applied",
     deleteNavigationGame: async () => "deleted",
     getNavigationGame: async () => null,
@@ -450,31 +452,6 @@ function applyTransaction(
       };
 }
 
-function applyMiningTransaction(
-  updater: (current: unknown) => unknown,
-  current: unknown,
-) {
-  const record = current as Record<string, unknown>;
-  return applyTransaction(
-    updater,
-    record && typeof record === "object" && "frozen" in record
-      ? record
-      : { frozen: current },
-  );
-}
-
-function materialsOnly(value: unknown) {
-  const record = value as Record<string, unknown>;
-  const source = (record.frozen as Record<string, unknown>) || record;
-  return {
-    dust: source.dust,
-    slime: source.slime,
-    gum: source.gum,
-    metal: source.metal,
-    ice: source.ice,
-  };
-}
-
 function createEmptyMaterials() {
   return { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 };
 }
@@ -485,7 +462,7 @@ async function modernProposal(
   count: number,
   createdAt = 1,
   inviteId = "invite",
-  matchId = "match",
+  matchId = inviteId,
 ) {
   return {
     material,
@@ -688,198 +665,679 @@ test("wager contracts require exact request and response shapes", () => {
   );
 });
 
-test("send reserves materials and persists an exact proposal", async () => {
-  const transactions: Array<{ path: string; value: unknown }> = [];
-  const result = await sendWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match", material: "dust", count: 4 },
-    repository({
-      transactState: async (path, updater) => {
-        const transaction = path.startsWith("reservations/")
-          ? applyMiningTransaction(updater, {
-              dust: 1,
-              slime: 0,
-              gum: 0,
-              metal: 0,
-              ice: 0,
-            })
-          : applyTransaction(updater, null);
-        transactions.push({ path, value: transaction.value });
-        return transaction;
-      },
-    }),
-    { now: () => 100 },
-  );
-  assert.deepEqual(result, { ok: true, count: 4 });
-  assert.deepEqual(
-    transactions.map(({ path }) => path),
-    ["reservations/host", "invites/invite/wagers/match"],
-  );
-  assert.deepEqual(materialsOnly(transactions[0]!.value), {
-    dust: 5,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  });
-  const wager = transactions[1]!.value as {
-    proposals: Record<string, Record<string, unknown>>;
-    proposedBy: Record<string, boolean>;
-  };
-  assert.equal(wager.proposals.host!.material, "dust");
-  assert.equal(wager.proposals.host!.count, 4);
-  assert.equal(wager.proposals.host!.createdAt, 100);
-  assert.equal(typeof wager.proposals.host!.operationId, "string");
-  assert.deepEqual(wager.proposedBy, { host: true });
-});
+const key = { inviteId: "invite", matchId: "invite" };
+const wagerPath = "invites/invite/wagers/invite";
 
-test("send fences its initial reservation with a fresh critical-phase signal", async () => {
-  const controller = new AbortController();
-  const miningSignals: Array<AbortSignal | undefined> = [];
-  await sendWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match", material: "dust", count: 1 },
-    repository({
-      transactState: async (path, updater, signal) => {
-        if (path.startsWith("reservations/")) {
-          miningSignals.push(signal);
-          return applyMiningTransaction(updater, {
-            dust: 0,
-            slime: 0,
-            gum: 0,
-            metal: 0,
-            ice: 0,
-          });
-        }
-        return applyTransaction(updater, null);
-      },
-    }),
-    { createCriticalPhaseSignal: () => controller.signal },
-  );
-  assert.deepEqual(miningSignals, [controller.signal]);
-});
-
-test("send creates an automatic agreement and normalizes both reservations", async () => {
-  const transactions: Array<{ path: string; value: unknown }> = [];
-  const guestProposal = await modernProposal("guest", "dust", 6, 50);
-  const mining: Record<string, unknown> = {
-    host: { frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 } },
-    guest: { frozen: { dust: 6, slime: 0, gum: 0, metal: 0, ice: 0 } },
-  };
-  mining.guest = installSendReservation(mining.guest, guestProposal);
-  let wager: unknown = {
-    proposals: {
-      guest: guestProposal,
-    },
-    proposedBy: { guest: true },
-  };
-  const result = await sendWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match", material: "dust", count: 4 },
-    repository({
-      readState: async (path) => {
-        if (path === "invites/invite") {
-          return { hostId: "host", guestId: "guest" };
-        }
-        const uid =
-          path.split("/")[1] === "host"
-            ? "host"
-            : path.split("/")[1] === "guest"
-              ? "guest"
-              : null;
-        return uid ? mining[uid] : wager;
-      },
-      transactState: async (path, updater) => {
-        const uid =
-          path.split("/")[1] === "host"
-            ? "host"
-            : path.split("/")[1] === "guest"
-              ? "guest"
-              : null;
-        const current = uid ? mining[uid] : wager;
-        const transaction = path.startsWith("reservations/")
-          ? applyMiningTransaction(updater, current)
-          : applyTransaction(updater, current);
-        if (transaction.committed) {
-          if (uid) mining[uid] = transaction.value;
-          else wager = transaction.value;
-        }
-        transactions.push({ path, value: transaction.value });
-        return transaction;
-      },
-    }),
-    { now: () => 200 },
-  );
-  assert.deepEqual(result, {
-    ok: true,
-    count: 4,
-    agreed: {
-      material: "dust",
-      count: 4,
-      total: 8,
-      proposerId: "guest",
-      accepterId: "host",
-      acceptedAt: 200,
-    },
-  });
-  assert.deepEqual(
-    transactions.map(({ path }) => path),
-    [
-      "reservations/host",
-      "invites/invite/wagers/match",
-      "reservations/guest",
-      "invites/invite/wagers/match",
-    ],
-  );
-  assert.deepEqual(materialsOnly(transactions[2]!.value), {
-    dust: 4,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  });
-});
-
-test("send rolls back its reservation when the proposal is unavailable", async () => {
-  const frozenValues: unknown[] = [];
-  let frozen = { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 };
-  const repo = repository({
-    transactState: async (path, updater) => {
-      if (path.startsWith("reservations/")) {
-        const transaction = applyMiningTransaction(updater, frozen);
-        frozen = transaction.value as typeof frozen;
-        frozenValues.push(frozen);
-        return transaction;
-      }
-      return applyTransaction(updater, { proposedBy: { host: true } });
-    },
-  });
-  const result = await sendWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match", material: "dust", count: 3 },
-    repo,
-  );
-  assert.deepEqual(result, { ok: false, reason: "proposal-unavailable" });
-  assert.deepEqual(frozenValues.map(materialsOnly), [
-    { dust: 3, slime: 0, gum: 0, metal: 0, ice: 0 },
-    { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
+function proposalFixture(matchId = key.matchId) {
+  const target = { ...key, matchId };
+  const rows = new Map<string, unknown>([
+    ["invites/invite", { hostId: "host", guestId: "guest" }],
   ]);
-  assert.deepEqual(
-    await sendWagerProposal(
-      identity,
-      { inviteId: "invite", matchId: "match", material: "dust", count: 2 },
-      repo,
+  const writes: string[][] = [];
+  const repo = repository({
+    readState: async (path) => structuredClone(rows.get(path) ?? null),
+    patchStateRoot: async (updates, signal) => {
+      signal?.throwIfAborted();
+      writes.push(Object.keys(updates).sort());
+      for (const [path, row] of Object.entries(structuredClone(updates)))
+        rows.set(path, row);
+    },
+    transactState: async (path, update, signal) => {
+      signal?.throwIfAborted();
+      const change = applyTransaction(
+        update,
+        structuredClone(rows.get(path) ?? null),
+      );
+      if (change.committed) rows.set(path, change.value);
+      return change;
+    },
+  });
+  const send = (
+    uid = "host",
+    count = 3,
+    material: "dust" | "slime" = "dust",
+    dependencies: Partial<WagerProposalDependencies> = {},
+  ) =>
+    sendWagerProposal({ uid }, { ...target, count, material }, repo, {
+      now: () => 100,
+      ...dependencies,
+    });
+  const accept = (
+    uid = "host",
+    dependencies: Partial<WagerProposalDependencies> = {},
+  ) =>
+    acceptWagerProposal({ uid }, target, repo, {
+      now: () => 200,
+      ...dependencies,
+    });
+  const remove = (
+    uid = "host",
+    action: WagerProposalAction = "cancel",
+    dependencies: Partial<WagerProposalDependencies> = {},
+  ) =>
+    removeWagerProposal({ uid }, target, action, repo, {
+      now: () => 300,
+      ...dependencies,
+    });
+  const wager = () => repo.wagers.readWager(target);
+  const frozen = async (uid: string) =>
+    (await repo.wagerFrozen.readBalance(uid)).frozen;
+  return { repo, rows, writes, send, accept, remove, wager, frozen };
+}
+
+for (const action of ["send", "match offer", "accept"] as const) {
+  test(`${action} requires a registered round after acquiring the invite lease`, async () => {
+    const s = proposalFixture("invite2");
+    const rematches = (indices: string) =>
+      retainedInviteSourceFixture({
+        hostId: "host",
+        guestId: "guest",
+        hostRematches: indices,
+        guestRematches: indices,
+      });
+    s.repo.readInviteMetadata = async () => rematches("1;2;3");
+    if (action !== "send")
+      assert.deepEqual(await s.send("guest"), { ok: true, count: 3 });
+    const before = structuredClone(s.rows);
+    let reads = 0;
+    s.repo.readInviteMetadata = async () =>
+      rematches(++reads === 1 ? "1;2;3" : "1;3");
+    s.repo.readMatchPair = async () => assert.fail("unregistered match read");
+    s.repo.publishWagerStake = async () =>
+      assert.fail("unregistered publication");
+    assert.deepEqual(await (action === "accept" ? s.accept() : s.send()), {
+      ok: false,
+      reason: "proposal-unavailable",
+    });
+    assert.equal(reads, 2);
+    assert.deepEqual(s.rows, before);
+    if (action !== "send") {
+      assert.deepEqual(await s.send("guest"), { ok: true, count: 3 });
+      assert.deepEqual(s.rows, before);
+      assert.deepEqual(await s.remove("guest"), { ok: true });
+      assert.deepEqual(await s.frozen("guest"), createEmptyMaterials());
+    }
+  });
+}
+
+test("an unlisted rematch can replay its exact agreement without a new stake", async () => {
+  const s = proposalFixture("invite3");
+  const metadata = (indices: string) => ({
+    hostId: "host",
+    guestId: "guest",
+    hostRematches: indices,
+    guestRematches: indices,
+  });
+  s.rows.set("invites/invite", metadata("1;3"));
+  await s.send("guest");
+  const accepted = await s.accept();
+  assert.deepEqual(accepted, { ok: true, count: 3 });
+  s.rows.set("invites/invite", metadata("1"));
+  const before = structuredClone(s.rows);
+  s.repo.readMatchPair = async () => assert.fail("unexpected replay read");
+  assert.deepEqual(await s.accept(), accepted);
+  assert.deepEqual(s.rows, before);
+});
+
+test("publishes the capped reservation and proposal in the same write", async () => {
+  const s = proposalFixture();
+  s.rows.set("reservations/host", {
+    frozen: { ...createEmptyMaterials(), dust: 8 },
+  });
+  assert.deepEqual(await s.send(), { ok: true, count: 2 });
+  assert.deepEqual(s.writes, [[wagerPath, "reservations/host"]]);
+  const proposal = await modernProposal("host", "dust", 3, 100);
+  assert.deepEqual((await s.wager())?.proposals.host, {
+    ...proposal,
+    count: 2,
+  });
+  assert.equal((await s.frozen("host")).dust, 10);
+  assert.deepEqual(await s.send(), { ok: true, count: 2 });
+  assert.deepEqual(await s.send("host", 4), {
+    ok: false,
+    reason: "proposal-unavailable",
+  });
+  assert.equal(s.writes.length, 1);
+});
+
+for (const kind of ["send", "accept"] as const) {
+  for (const [offered, available] of [
+    [2, 3],
+    [3, 2],
+    [3, 3],
+  ] as const) {
+    test(`${kind} publishes exactly matched reservations for ${offered} offered and ${available} available`, async () => {
+      const s = proposalFixture();
+      await s.send("guest", offered);
+      if (kind === "accept") await s.send("host", 2, "slime");
+      s.repo.getMiningMaterials = async (id) => ({
+        ...createEmptyMaterials(),
+        dust: id === "profile-host" ? available : 10,
+        slime: 10,
+      });
+      const confirm = () =>
+        kind === "accept" ? s.accept() : s.send("host", available);
+      const count = Math.min(offered, available);
+      const before = s.writes.length;
+      const response = await confirm();
+      assert.ok(response.ok);
+      assert.equal(response.count, count);
+      assert.deepEqual(await confirm(), response);
+      assert.equal(s.writes.length, before + 1);
+      const wager = await s.wager();
+      assert.equal(wager?.state, "agreed");
+      assert.equal(wager?.agreed?.count, count);
+      assert.equal(wager?.agreementOperation?.reservationLineageReady, true);
+      assert.deepEqual(wager?.proposals, {});
+      for (const uid of ["host", "guest"])
+        assert.deepEqual(await s.frozen(uid), {
+          ...createEmptyMaterials(),
+          dust: count,
+        });
+      assert.deepEqual(await s.remove(), {
+        ok: false,
+        reason: "proposal-missing",
+      });
+      assert.equal(s.writes.length, before + 1);
+    });
+  }
+
+  test(`a surrender before ${kind} enters the room prevents any new hold`, async () => {
+    const s = proposalFixture();
+    await s.send("guest");
+    const before = structuredClone(s.rows);
+    let reads = 0;
+    s.repo.readMatchPair = async (input) => {
+      const pair = await readOpenWagerPair(input);
+      if (++reads > 1) pair.playerMatch!.status = "surrendered";
+      return pair;
+    };
+    assert.deepEqual(await (kind === "accept" ? s.accept() : s.send()), {
+      ok: false,
+      reason: "proposal-unavailable",
+    });
+    assert.equal(reads, 2);
+    assert.deepEqual(s.rows, before);
+  });
+
+  for (const interruption of [
+    "lost reply",
+    "before commit",
+    "lost reply and readback",
+  ] as const) {
+    test(`${kind} survives interruption at ${interruption} without partial or duplicate writes`, async () => {
+      const s = proposalFixture();
+      if (kind === "accept") {
+        await s.send("guest", 4);
+        s.repo.getMiningMaterials = async (id) => ({
+          ...createEmptyMaterials(),
+          dust: id === "profile-host" ? 3 : 10,
+        });
+      }
+      const before = structuredClone(s.rows);
+      const count = s.writes.length;
+      const publish = s.repo.patchStateRoot;
+      const read = s.repo.wagers.readWagerSnapshot;
+      s.repo.patchStateRoot = async (...args) => {
+        if (interruption !== "before commit") await publish(...args);
+        if (interruption === "lost reply and readback")
+          s.repo.wagers.readWagerSnapshot = async () => {
+            throw new Error("readback lost");
+          };
+        throw new Error("reply lost");
+      };
+      const run = () => (kind === "accept" ? s.accept() : s.send());
+      if (interruption === "lost reply") assert.ok((await run()).ok);
+      else await assert.rejects(run, /lost/);
+      if (interruption === "before commit") assert.deepEqual(s.rows, before);
+      s.repo.patchStateRoot = publish;
+      s.repo.wagers.readWagerSnapshot = read;
+      assert.ok((await run()).ok);
+      assert.equal(s.writes.length, count + 1);
+      assert.equal((await s.frozen("host")).dust, 3);
+      assert.equal((await s.frozen("guest")).dust, kind === "accept" ? 3 : 0);
+    });
+  }
+
+  for (const failure of ["lease", "timeout"] as const) {
+    test(`a failed ${failure} before ${kind} leaves the entire proposal unchanged`, async () => {
+      const s = proposalFixture();
+      if (kind === "accept") await s.send("guest");
+      const before = structuredClone(s.rows);
+      const deps =
+        failure === "lease"
+          ? {
+              assertMutationAllowed: async () => {
+                throw new Error("invite-lease-lost");
+              },
+            }
+          : {
+              createCriticalPhaseSignal: () =>
+                AbortSignal.abort(new Error("phase-timeout")),
+            };
+      await assert.rejects(
+        () =>
+          kind === "accept"
+            ? s.accept("host", deps)
+            : s.send("host", 3, "dust", deps),
+        failure === "lease" ? /invite-lease-lost/ : /phase-timeout/,
+      );
+      assert.deepEqual(s.rows, before);
+    });
+  }
+
+  test(`cleans up abandoned ${kind} reservations after profile linking`, async () => {
+    const s = proposalFixture();
+    const id = await createWagerReservationOperationId(
+      kind,
+      key.inviteId,
+      key.matchId,
+      "host",
+    );
+    const operation =
+      kind === "send"
+        ? {
+            kind: "send-reserve",
+            fingerprint: operationFingerprint("send-reserve", "dust", 2),
+          }
+        : {
+            kind: "accept-reserve",
+            ownCount: 0,
+            ownMaterial: null,
+            fingerprint: operationFingerprint("accept-reserve", "dust:", 2),
+          };
+    s.rows.set("reservations/host", {
+      frozen: { ...createEmptyMaterials(), dust: 2 },
+      operations: {
+        [id]: {
+          schemaVersion: 1,
+          status: "active",
+          operation: {
+            ...operation,
+            material: "dust",
+            requestedCount: 2,
+            count: 2,
+            appliedAtMs: 10,
+            deltas: { dust: 2 },
+          },
+        },
+      },
+    });
+    s.repo.readProfileOwnershipSnapshot = async (query) =>
+      ownershipSnapshot(query, () => "same-owner");
+    assert.deepEqual(await (kind === "send" ? s.send() : s.accept()), {
+      ok: false,
+      reason: "proposal-unavailable",
+    });
+    assert.deepEqual(await s.frozen("host"), createEmptyMaterials());
+    assert.equal(await s.wager(), null);
+  });
+}
+
+test("a profile merge preserves only the original acceptance receipt", async () => {
+  const s = proposalFixture();
+  await s.send("guest");
+  const receipt = await s.accept("host");
+  assert.deepEqual(receipt, { ok: true, count: 3 });
+  const before = structuredClone(s.rows);
+  s.repo.readProfileOwnershipSnapshot = async (query) =>
+    ownershipSnapshot(query, () => "same-owner");
+  const unavailable = { ok: false, reason: "proposal-unavailable" };
+  assert.deepEqual(await s.accept("guest"), unavailable);
+  assert.deepEqual(await s.send("guest"), unavailable);
+  assert.deepEqual(await s.accept("host"), receipt);
+  assert.deepEqual(s.rows, before);
+});
+
+test("a changed send replaces an unlisted reservation and preserves unrelated holds", async () => {
+  const s = proposalFixture();
+  s.rows.set(
+    "reservations/host",
+    installSendReservation(
+      { ...createEmptyMaterials(), dust: 6 },
+      await modernProposal("host", "dust", 4),
     ),
-    { ok: false, reason: "proposal-unavailable" },
   );
-  assert.equal(materialsOnly(frozen).dust, 0);
+  assert.deepEqual(await s.send("host", 3, "slime"), { ok: true, count: 3 });
+  assert.deepEqual(await s.frozen("host"), {
+    ...createEmptyMaterials(),
+    dust: 2,
+    slime: 3,
+  });
+  assert.equal(s.writes.length, 1);
+});
+
+for (const mismatch of ["proposal", "counteroffer", "acceptance"] as const) {
+  test(`replay checks the active ${mismatch} before removing any hold`, async () => {
+    const s = proposalFixture();
+    await s.send("guest", 3);
+    await s.send("host", 2, "slime");
+    await s.accept();
+    const wager = (await s.wager())!;
+    if (mismatch === "counteroffer") {
+      wager.agreementOperation!.accepterReservationOperationIds.pop();
+      s.rows.set(wagerPath, wager);
+    } else {
+      s.rows.delete(
+        mismatch === "proposal" ? "reservations/guest" : "reservations/host",
+      );
+    }
+    const before = structuredClone(s.rows);
+    const writes = s.writes.length;
+    const manual = { ok: false, reason: "manual-review-required" };
+    assert.deepEqual(await s.accept(), manual);
+    assert.deepEqual(await s.send("guest", 3), manual);
+    assert.deepEqual(s.rows, before);
+    assert.equal(s.writes.length, writes);
+  });
+}
+
+for (const problem of [
+  "missing",
+  "consumed",
+  "material",
+  "count",
+  "underfunded",
+  "lost reply",
+] as const) {
+  test(`send replay requires matching funding (${problem})`, async () => {
+    const s = proposalFixture();
+    const path = "reservations/host";
+    if (problem === "lost reply") {
+      const commit = s.repo.patchStateRoot;
+      s.repo.patchStateRoot = async (...args) => {
+        await commit(...args);
+        s.rows.delete(path);
+        throw new Error("lost reply");
+      };
+    } else {
+      assert.deepEqual(await s.send(), { ok: true, count: 3 });
+      const proposal = await modernProposal(
+        "host",
+        problem === "material" ? "slime" : "dust",
+        problem === "count" ? 2 : 3,
+      );
+      if (problem === "missing") s.rows.delete(path);
+      else if (problem === "consumed")
+        s.rows.set(path, {
+          frozen: createEmptyMaterials(),
+          operations: {
+            [proposal.reservationOperationId]: {
+              schemaVersion: 1,
+              status: "consumed",
+            },
+          },
+        });
+      else
+        s.rows.set(
+          path,
+          installSendReservation(
+            {
+              ...createEmptyMaterials(),
+              [proposal.material]: problem === "underfunded" ? 2 : 3,
+            },
+            proposal,
+          ),
+        );
+    }
+    const before = structuredClone(s.rows);
+    assert.deepEqual(await s.send(), {
+      ok: false,
+      reason: "manual-review-required",
+    });
+    if (problem === "underfunded") {
+      assert.equal((await s.wager())?.state, "blocked");
+      assert.deepEqual(s.rows.get(path), before.get(path));
+      assert.deepEqual(s.writes.slice(1), [[wagerPath]]);
+      return;
+    }
+    if (problem !== "lost reply") assert.deepEqual(s.rows, before);
+    assert.equal(s.writes.length, 1);
+  });
+}
+
+test("a competing proposal cannot be released when the input changes", async () => {
+  const s = proposalFixture();
+  await s.send("host", 4);
+  const before = structuredClone(s.rows);
+  assert.deepEqual(await s.send("host", 1, "slime"), {
+    ok: false,
+    reason: "proposal-unavailable",
+  });
+  assert.deepEqual(s.rows, before);
+});
+
+test("reuse of a canceled operation leaves unrelated inventory alone", async () => {
+  const s = proposalFixture();
+  s.rows.set("reservations/host", {
+    frozen: { ...createEmptyMaterials(), dust: 4 },
+  });
+  await s.send();
+  await s.remove();
+  assert.deepEqual(await s.send(), {
+    ok: false,
+    reason: "proposal-unavailable",
+  });
+  assert.equal((await s.frozen("host")).dust, 4);
+  await s.send("guest", 3, "slime");
+  await s.accept();
+  assert.deepEqual(await s.remove(), { ok: true });
+  assert.equal((await s.frozen("host")).slime, 3);
+  assert.equal((await s.frozen("host")).dust, 4);
+});
+
+for (const action of ["cancel", "decline"] as const) {
+  const actor = action === "cancel" ? "host" : "guest";
+  test(`${action} replay repairs an unlisted legacy hold without touching referenced stake or paid evidence`, async () => {
+    const s = proposalFixture();
+    await s.send();
+    await s.send("guest", 4, "slime");
+    const held = s.rows.get("reservations/host");
+    await s.remove(actor, action);
+    s.rows.set("reservations/host", held);
+    const wager = await s.wager();
+    const guestSend = wager!.proposals.guest!.reservationOperationId;
+    const accepted = (uid: string) =>
+      createWagerReservationOperationId(
+        "accept",
+        key.inviteId,
+        key.matchId,
+        uid,
+      );
+    s.rows.set(wagerPath, {
+      ...wager,
+      state: "settled",
+      proposals: {},
+      settlement: {
+        ...pendingProposalSettlementFixture(),
+        state: "completed",
+        completedAtMs: 2,
+        releases: [
+          { uid: "host", reservationOperationIds: [await accepted("host")] },
+          {
+            uid: "guest",
+            reservationOperationIds: [await accepted("guest"), guestSend],
+          },
+        ],
+      },
+    });
+    const before = await s.wager();
+    const write = s.repo.patchStateRoot;
+    s.repo.patchStateRoot = async () => {
+      throw new Error("repair unavailable");
+    };
+    await assert.rejects(s.remove(actor, action), /repair unavailable/);
+    assert.equal((await s.frozen("host")).dust, 3);
+    s.repo.patchStateRoot = write;
+    const priorWrites = s.writes.length;
+    assert.deepEqual(await s.remove(actor, action), { ok: true });
+    assert.deepEqual(await s.remove(actor, action), { ok: true });
+    assert.deepEqual(s.writes.slice(priorWrites), [["reservations/host"]]);
+    assert.deepEqual(await s.frozen("host"), createEmptyMaterials());
+    assert.equal((await s.frozen("guest")).slime, 4);
+    assert.deepEqual(await s.wager(), before);
+  });
+  test(`${action} releases only its proposal and commits each removal exactly once`, async () => {
+    const s = proposalFixture();
+    await s.send();
+    await s.send("guest", 4, "slime");
+    const confirm = () => s.remove(actor, action);
+    assert.deepEqual(await confirm(), { ok: true });
+    assert.deepEqual(await confirm(), { ok: true });
+    assert.equal(s.writes.length, 3);
+    assert.deepEqual(s.writes[2], [wagerPath, "reservations/host"]);
+    assert.deepEqual(await s.frozen("host"), createEmptyMaterials());
+    assert.equal((await s.frozen("guest")).slime, 4);
+    assert.deepEqual(Object.keys((await s.wager())!.proposals), ["guest"]);
+  });
+  for (const stage of ["before", "after"] as const) {
+    test(`${action} interruption ${stage} the batch preserves consistent reservations`, async () => {
+      const s = proposalFixture();
+      await s.send();
+      const before = structuredClone(s.rows);
+      const patch = s.repo.patchStateRoot;
+      s.repo.patchStateRoot = async (...args) => {
+        if (stage === "after") await patch(...args);
+        throw new Error("internal-detail");
+      };
+      const run = () => s.remove(actor, action);
+      if (stage === "before") {
+        await assert.rejects(run, /wager-removal-unavailable/);
+        assert.deepEqual(s.rows, before);
+      } else assert.deepEqual(await run(), { ok: true });
+      s.repo.patchStateRoot = patch;
+      assert.deepEqual(await run(), { ok: true });
+      assert.equal(s.writes.length, 2);
+      assert.deepEqual(await s.frozen("host"), createEmptyMaterials());
+    });
+  }
+  for (const failure of ["lease", "signal"] as const) {
+    test(`${action} ${failure} failure cannot release a competing hold`, async () => {
+      const s = proposalFixture();
+      await s.send();
+      const before = structuredClone(s.rows);
+      const deps =
+        failure === "lease"
+          ? {
+              assertMutationAllowed: async () => {
+                throw new Error("lost-lease");
+              },
+            }
+          : {
+              createCriticalPhaseSignal: () => {
+                throw new Error("signal-unavailable");
+              },
+            };
+      await assert.rejects(
+        () => s.remove(actor, action, deps),
+        failure === "lease" ? /lost-lease/ : /wager-removal-unavailable/,
+      );
+      assert.deepEqual(s.rows, before);
+    });
+  }
+}
+
+test("linked users can remove their own offers and strangers cannot", async () => {
+  const s = proposalFixture();
+  await s.send();
+  s.repo.readProfileOwnershipSnapshot = async (query) =>
+    ownershipSnapshot(query, (uid) =>
+      uid === "linked" ? "profile-host" : "profile-" + uid,
+    );
+  await assert.rejects(
+    () => s.remove("stranger"),
+    (error) => error instanceof AuthApiFailure && error.status === 403,
+  );
+  assert.deepEqual(await s.remove("linked"), { ok: true });
+  assert.equal((await s.frozen("host")).dust, 0);
+});
+
+for (const condition of [
+  "wrong match",
+  "undercollateralized",
+  "missing",
+] as const) {
+  test(`cancellation fails closed when a proposal hold is ${condition}`, async () => {
+    const s = proposalFixture();
+    const proposal = await modernProposal(
+      "host",
+      "dust",
+      2,
+      1,
+      "invite",
+      condition === "wrong match" ? "other" : "invite",
+    );
+    s.rows.set(wagerPath, { proposals: { host: proposal } });
+    if (condition !== "missing")
+      s.rows.set(
+        "reservations/host",
+        installSendReservation(
+          {
+            ...createEmptyMaterials(),
+            dust: condition === "undercollateralized" ? 1 : 2,
+          },
+          proposal,
+        ),
+      );
+    const before = structuredClone(s.rows);
+    if (condition !== "missing")
+      assert.deepEqual(await s.remove(), {
+        ok: false,
+        reason: "manual-review-required",
+      });
+    else await assert.rejects(() => s.remove(), /wager-removal-unavailable/);
+    if (condition === "undercollateralized") {
+      assert.equal((await s.wager())?.state, "blocked");
+      assert.deepEqual(
+        s.rows.get("reservations/host"),
+        before.get("reservations/host"),
+      );
+      assert.deepEqual(s.writes, [[wagerPath]]);
+      return;
+    }
+    assert.deepEqual(s.rows, before);
+    assert.equal(s.writes.length, 0);
+  });
+}
+
+test("operation replay remains deterministic after many later wagers", async () => {
+  const s = proposalFixture();
+  s.repo.getMiningMaterials = async () => ({
+    ...createEmptyMaterials(),
+    dust: 1000,
+  });
+  const rematches = {
+    state: "open",
+    indices: Array.from({ length: 128 }, (_, i) => i + 1),
+  };
+  s.rows.set("invites/invite", {
+    hostId: "host",
+    guestId: "guest",
+    hostRematches: rematches,
+    guestRematches: rematches,
+  });
+  const submit = (index: number) =>
+    sendWagerProposal(
+      identity,
+      {
+        ...key,
+        matchId: index ? key.inviteId + index : key.inviteId,
+        material: "dust",
+        count: 1,
+      },
+      s.repo,
+    );
+  for (let index = 0; index < 129; index++) assert.ok((await submit(index)).ok);
+  assert.deepEqual(await submit(0), { ok: true, count: 1 });
+  assert.equal((await s.frozen("host")).dust, 129);
+  assert.equal(s.writes.length, 129);
 });
 
 test("send rejects a canonical reservation ID with the wrong operation kind", async () => {
   const reservationOperationId = await createWagerReservationOperationId(
     "send",
     "invite",
-    "match",
+    "invite",
     "host",
   );
   const mining = {
@@ -915,7 +1373,7 @@ test("send rejects a canonical reservation ID with the wrong operation kind", as
   await assert.rejects(
     sendWagerProposal(
       identity,
-      { inviteId: "invite", matchId: "match", material: "dust", count: 1 },
+      { inviteId: "invite", matchId: "invite", material: "dust", count: 1 },
       repository({
         readState: async (path) =>
           path === "invites/invite"
@@ -939,7 +1397,7 @@ test("automatic agreement rejects a proposal without its active reservation", as
   let transactions = 0;
   const result = await sendWagerProposal(
     identity,
-    { inviteId: "invite", matchId: "match", material: "dust", count: 2 },
+    { inviteId: "invite", matchId: "invite", material: "dust", count: 2 },
     repository({
       readState: async (path) => {
         if (path === "invites/invite") {
@@ -965,152 +1423,12 @@ test("automatic agreement rejects a proposal without its active reservation", as
   assert.equal(transactions, 0);
 });
 
-test("accept reserves the available count and clears both proposals", async () => {
-  const transactions: Array<{ path: string; value: unknown }> = [];
-  const patches: Array<Record<string, unknown>> = [];
-  const guestProposal = await modernProposal("guest", "dust", 4);
-  const hostProposal = await modernProposal("host", "ice", 2, 2);
-  const mining: Record<string, unknown> = {
-    host: { frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 2 } },
-    guest: { frozen: { dust: 4, slime: 0, gum: 0, metal: 0, ice: 0 } },
-  };
-  mining.host = installSendReservation(mining.host, hostProposal);
-  mining.guest = installSendReservation(mining.guest, guestProposal);
-  let wager: unknown = {
-    proposals: {
-      guest: guestProposal,
-      host: hostProposal,
-    },
-  };
-  const result = await acceptWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match" },
-    repository({
-      getMiningMaterials: async () => ({
-        dust: 3,
-        slime: 0,
-        gum: 0,
-        metal: 0,
-        ice: 2,
-      }),
-      readState: async (path) => {
-        if (path === "invites/invite") {
-          return { hostId: "host", guestId: "guest" };
-        }
-        if (path === "reservations/host") return mining.host;
-        if (path === "reservations/guest") return mining.guest;
-        return wager;
-      },
-      patchStateRoot: async (updates) => {
-        patches.push(updates);
-      },
-      transactState: async (path, updater) => {
-        const uid =
-          path.split("/")[1] === "host"
-            ? "host"
-            : path.split("/")[1] === "guest"
-              ? "guest"
-              : null;
-        const current = uid ? mining[uid] : wager;
-        const transaction = path.startsWith("reservations/")
-          ? applyMiningTransaction(updater, current)
-          : applyTransaction(updater, current);
-        if (transaction.committed) {
-          if (uid) mining[uid] = transaction.value;
-          else wager = transaction.value;
-        }
-        transactions.push({ path, value: transaction.value });
-        return transaction;
-      },
-    }),
-    { now: () => 300 },
-  );
-  assert.deepEqual(result, { ok: true, count: 3 });
-  assert.deepEqual(
-    transactions.map(({ path }) => path),
-    [
-      "reservations/host",
-      "invites/invite/wagers/match",
-      "reservations/guest",
-      "invites/invite/wagers/match",
-    ],
-  );
-  assert.deepEqual(materialsOnly(transactions[0]!.value), {
-    dust: 3,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  });
-  assert.deepEqual((transactions[1]!.value as Record<string, unknown>).agreed, {
-    material: "dust",
-    count: 3,
-    total: 6,
-    proposerId: "guest",
-    accepterId: "host",
-    acceptedAt: 300,
-  });
-  assert.deepEqual(
-    (transactions[1]!.value as Record<string, unknown>).proposals,
-    {},
-  );
-  assert.deepEqual(materialsOnly(transactions[2]!.value), {
-    dust: 3,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  });
-  assert.deepEqual(patches, []);
-});
-
-test("accept rolls back its exact reservation after an agreement race", async () => {
-  const frozenValues: unknown[] = [];
-  let frozen = { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 };
-  const guestProposal = await modernProposal("guest", "dust", 3);
-  const guestMining = installSendReservation(
-    { frozen: { dust: 3, slime: 0, gum: 0, metal: 0, ice: 0 } },
-    guestProposal,
-  );
-  const result = await acceptWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match" },
-    repository({
-      readState: async (path) => {
-        if (path === "invites/invite") {
-          return { hostId: "host", guestId: "guest" };
-        }
-        if (path === "reservations/host") return frozen;
-        if (path === "reservations/guest") return guestMining;
-        return { proposals: { guest: guestProposal } };
-      },
-      transactState: async (path, updater) => {
-        if (!path.startsWith("reservations/")) {
-          return applyTransaction(updater, {
-            agreed: { material: "dust", count: 3 },
-            proposals: { guest: guestProposal },
-          });
-        }
-        const transaction = applyMiningTransaction(updater, frozen);
-        frozen = transaction.value as typeof frozen;
-        frozenValues.push(frozen);
-        return transaction;
-      },
-    }),
-  );
-  assert.deepEqual(result, { ok: false, reason: "proposal-unavailable" });
-  assert.deepEqual(frozenValues.map(materialsOnly), [
-    { dust: 3, slime: 0, gum: 0, metal: 0, ice: 0 },
-    { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  ]);
-});
-
 test("accept rejects a proposal without its active reservation", async () => {
   const guestProposal = await modernProposal("guest", "dust", 2);
   let transactions = 0;
   const result = await acceptWagerProposal(
     identity,
-    { inviteId: "invite", matchId: "match" },
+    { inviteId: "invite", matchId: "invite" },
     repository({
       readState: async (path) => {
         if (path === "invites/invite") {
@@ -1177,7 +1495,7 @@ test("send and accept preserve exact domain failure reasons", async () => {
         identity,
         {
           inviteId: "invite",
-          matchId: "match",
+          matchId: "invite",
           material: "dust",
           count: 2,
         },
@@ -1187,16 +1505,22 @@ test("send and accept preserve exact domain failure reasons", async () => {
     );
   }
 
+  const agreed = proposalFixture();
+  await agreed.send("guest");
+  await agreed.send();
+  assert.deepEqual(await agreed.accept(), {
+    ok: false,
+    reason: "proposal-missing",
+  });
   for (const wager of [
     null,
-    agreedWagerFixture(),
     settledWagerFixture(),
     { proposals: { host: await modernProposal("host", "dust", 1) } },
   ]) {
     assert.deepEqual(
       await acceptWagerProposal(
         identity,
-        { inviteId: "invite", matchId: "match" },
+        { inviteId: "invite", matchId: "invite" },
         repository({
           readState: async (path) => {
             return path === "invites/invite"
@@ -1219,7 +1543,7 @@ test("send and accept preserve exact domain failure reasons", async () => {
   assert.deepEqual(
     await acceptWagerProposal(
       identity,
-      { inviteId: "invite", matchId: "match" },
+      { inviteId: "invite", matchId: "invite" },
       repository({
         getMiningMaterials: async () => ({
           dust: 0,
@@ -1267,7 +1591,7 @@ test("same-canonical participants cannot create or accept a wager", async () => 
       identity,
       {
         inviteId: "invite",
-        matchId: "match",
+        matchId: "invite",
         material: "dust",
         count: 1,
       },
@@ -1278,795 +1602,13 @@ test("same-canonical participants cannot create or accept a wager", async () => 
   assert.deepEqual(
     await acceptWagerProposal(
       identity,
-      { inviteId: "invite", matchId: "match" },
+      { inviteId: "invite", matchId: "invite" },
       value,
     ),
     { ok: false, reason: "proposal-unavailable" },
   );
   assert.equal(miningReads, 0);
   assert.equal(transactions, 0);
-});
-
-test("releases a stranded send reservation after participants merge", async () => {
-  let merged = false;
-  let failWagerRead = true;
-  let ownershipReads = 0;
-  let wagerReads = 0;
-  let wagerTransactions = 0;
-  let miningState: unknown = {
-    frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  };
-  const value = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return miningState;
-      if (path === "invites/invite/wagers/match") {
-        wagerReads += 1;
-        if (failWagerRead && wagerReads > 1) {
-          throw new Error("wager-read-unavailable");
-        }
-        return null;
-      }
-      return null;
-    },
-    readProfileOwnershipSnapshot: async (query) => {
-      ownershipReads++;
-      return ownershipSnapshot(query, (uid) =>
-        merged ? "shared-profile" : `profile-${uid}`,
-      );
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        const transaction = applyMiningTransaction(updater, miningState);
-        if (transaction.committed) miningState = transaction.value;
-        return transaction;
-      }
-      wagerTransactions++;
-      throw new Error("wager-write-unavailable");
-    },
-  });
-  const input = {
-    inviteId: "invite",
-    matchId: "match",
-    material: "dust" as const,
-    count: 3,
-  };
-
-  await assert.rejects(() => sendWagerProposal(identity, input, value));
-  assert.equal(materialsOnly(miningState).dust, 3);
-
-  merged = true;
-  failWagerRead = false;
-  assert.deepEqual(await sendWagerProposal(identity, input, value), {
-    ok: false,
-    reason: "proposal-unavailable",
-  });
-  assert.equal(materialsOnly(miningState).dust, 0);
-  assert.deepEqual(await sendWagerProposal(identity, input, value), {
-    ok: false,
-    reason: "proposal-unavailable",
-  });
-  assert.equal(materialsOnly(miningState).dust, 0);
-  assert.equal(ownershipReads, 3);
-  assert.equal(wagerTransactions, 1);
-});
-
-test("changed send input replaces an unreferenced stranded reservation", async () => {
-  let miningState: unknown = {
-    frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  };
-  let wager: unknown = null;
-  let failWagerWrite = true;
-  let failWagerRead = true;
-  let wagerReads = 0;
-  const value = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return miningState;
-      if (path === "invites/invite/wagers/match") {
-        wagerReads += 1;
-        if (failWagerRead && wagerReads > 1) {
-          throw new Error("wager-read-unavailable");
-        }
-        return wager;
-      }
-      return null;
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        const transaction = applyMiningTransaction(updater, miningState);
-        if (transaction.committed) miningState = transaction.value;
-        return transaction;
-      }
-      if (failWagerWrite) throw new Error("wager-write-unavailable");
-      const transaction = applyTransaction(updater, wager);
-      if (transaction.committed) wager = transaction.value;
-      return transaction;
-    },
-  });
-
-  await assert.rejects(() =>
-    sendWagerProposal(
-      identity,
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 3,
-      },
-      value,
-    ),
-  );
-  assert.equal(materialsOnly(miningState).dust, 3);
-
-  failWagerWrite = false;
-  failWagerRead = false;
-  assert.deepEqual(
-    await sendWagerProposal(
-      identity,
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 1,
-      },
-      value,
-    ),
-    { ok: true, count: 1 },
-  );
-  assert.equal(materialsOnly(miningState).dust, 1);
-  assert.deepEqual(
-    await removeWagerProposal(
-      identity,
-      { inviteId: "invite", matchId: "match" },
-      "cancel",
-      value,
-    ),
-    { ok: true },
-  );
-  assert.equal(materialsOnly(miningState).dust, 0);
-});
-
-test("changed send cleanup cannot release a competing proposal", async () => {
-  const reservationOperationId = await createWagerReservationOperationId(
-    "send",
-    "invite",
-    "match",
-    "host",
-  );
-  let wager: unknown = null;
-  let miningState: unknown = {
-    frozen: { dust: 3, slime: 0, gum: 0, metal: 0, ice: 0 },
-    operations: {
-      [reservationOperationId]: {
-        schemaVersion: 1,
-        status: "active",
-        operation: {
-          kind: "send-reserve",
-          material: "dust",
-          requestedCount: 3,
-          appliedAtMs: 1,
-          count: 3,
-          deltas: { dust: 3 },
-          fingerprint: JSON.stringify([
-            "send-reserve",
-            "dust",
-            3,
-            0,
-            0,
-            0,
-            0,
-            0,
-          ]),
-        },
-      },
-    },
-  };
-  let resumeCleanup: (() => void) | undefined;
-  const cleanupGate = new Promise<void>((resolve) => {
-    resumeCleanup = resolve;
-  });
-  let cleanupStarted: (() => void) | undefined;
-  const sawCleanup = new Promise<void>((resolve) => {
-    cleanupStarted = resolve;
-  });
-  let pauseCleanup = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return miningState;
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        if (pauseCleanup) {
-          cleanupStarted?.();
-          await cleanupGate;
-          pauseCleanup = false;
-        }
-        const result = applyMiningTransaction(updater, miningState);
-        if (result.committed) miningState = result.value;
-        return result;
-      }
-      const result = applyTransaction(updater, wager);
-      if (result.committed) wager = result.value;
-      return result;
-    },
-  });
-  const changed = sendWagerProposal(
-    identity,
-    {
-      inviteId: "invite",
-      matchId: "match",
-      material: "dust",
-      count: 1,
-    },
-    repo,
-  );
-  await sawCleanup;
-  let resumeRetry: (() => void) | undefined;
-  const retryGate = new Promise<void>((resolve) => {
-    resumeRetry = resolve;
-  });
-  let retryStarted: (() => void) | undefined;
-  const sawRetry = new Promise<void>((resolve) => {
-    retryStarted = resolve;
-  });
-  const competing = sendWagerProposal(
-    identity,
-    {
-      inviteId: "invite",
-      matchId: "match",
-      material: "dust",
-      count: 3,
-    },
-    repo,
-    {
-      wait: async () => {
-        retryStarted?.();
-        await retryGate;
-      },
-    },
-  );
-  await sawRetry;
-  resumeCleanup?.();
-  assert.deepEqual(await changed, { ok: true, count: 1 });
-  resumeRetry?.();
-  assert.deepEqual(await competing, {
-    ok: false,
-    reason: "proposal-unavailable",
-  });
-  assert.equal(materialsOnly(miningState).dust, 1);
-});
-
-test("replay fences a reservation against a delayed cleanup commit", async () => {
-  const reservationOperationId = await createWagerReservationOperationId(
-    "send",
-    "invite",
-    "match",
-    "host",
-  );
-  let wager: unknown = null;
-  let miningState: unknown = {
-    frozen: { dust: 3, slime: 0, gum: 0, metal: 0, ice: 0 },
-    operations: {
-      [reservationOperationId]: {
-        schemaVersion: 1,
-        status: "active",
-        operation: {
-          kind: "send-reserve",
-          material: "dust",
-          requestedCount: 3,
-          appliedAtMs: 1,
-          count: 3,
-          deltas: { dust: 3 },
-          fingerprint: JSON.stringify([
-            "send-reserve",
-            "dust",
-            3,
-            0,
-            0,
-            0,
-            0,
-            0,
-          ]),
-        },
-      },
-    },
-  };
-  let miningRevision = 0;
-  let delayedCleanup: { expectedRevision: number; value: unknown } | undefined;
-  let delayNextMiningCommit = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return miningState;
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        const result = applyMiningTransaction(updater, miningState);
-        if (delayNextMiningCommit) {
-          delayNextMiningCommit = false;
-          delayedCleanup = {
-            expectedRevision: miningRevision,
-            value: result.value,
-          };
-          throw new Error("ambiguous-cleanup");
-        }
-        if (result.committed) {
-          miningState = result.value;
-          miningRevision += 1;
-        }
-        return result;
-      }
-      const result = applyTransaction(updater, wager);
-      if (result.committed) wager = result.value;
-      return result;
-    },
-  });
-
-  await assert.rejects(
-    sendWagerProposal(
-      identity,
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 1,
-      },
-      repo,
-      { now: () => 100 },
-    ),
-    /ambiguous-cleanup/,
-  );
-
-  assert.deepEqual(
-    await sendWagerProposal(
-      identity,
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 3,
-      },
-      repo,
-      { now: () => 100 },
-    ),
-    { ok: true, count: 3 },
-  );
-
-  assert.ok(delayedCleanup);
-  const delayedCleanupCommitted =
-    miningRevision === delayedCleanup.expectedRevision;
-  if (delayedCleanupCommitted) {
-    miningState = delayedCleanup.value;
-    miningRevision += 1;
-  }
-  assert.equal(delayedCleanupCommitted, false);
-  assert.equal(materialsOnly(miningState).dust, 3);
-  assert.ok(
-    (
-      (miningState as Record<string, unknown>).operations as Record<
-        string,
-        unknown
-      >
-    )[reservationOperationId],
-  );
-  assert.equal(
-    (wager as { proposals: Record<string, Record<string, unknown>> }).proposals
-      .host!.reservationOperationId,
-    reservationOperationId,
-  );
-});
-
-test("ambiguous replay accepts a newer exact reservation fence", async () => {
-  const reservationOperationId = await createWagerReservationOperationId(
-    "send",
-    "invite",
-    "match",
-    "host",
-  );
-  let wager: unknown = null;
-  let miningState: unknown = {
-    frozen: { dust: 1, slime: 0, gum: 0, metal: 0, ice: 0 },
-    operations: {
-      [reservationOperationId]: {
-        schemaVersion: 1,
-        status: "active",
-        operation: {
-          kind: "send-reserve",
-          material: "dust",
-          requestedCount: 1,
-          appliedAtMs: 1,
-          count: 1,
-          deltas: { dust: 1 },
-          fingerprint: JSON.stringify([
-            "send-reserve",
-            "dust",
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-          ]),
-        },
-      },
-    },
-  };
-  let loseReplayResponse = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return miningState;
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        const result = applyMiningTransaction(updater, miningState);
-        if (result.committed) miningState = result.value;
-        if (loseReplayResponse) {
-          loseReplayResponse = false;
-          const operations = (miningState as Record<string, unknown>)
-            .operations as Record<string, Record<string, unknown>> | undefined;
-          assert.ok(operations?.[reservationOperationId]);
-          (
-            operations[reservationOperationId].operation as Record<
-              string,
-              unknown
-            >
-          ).appliedAtMs =
-            Number(
-              (
-                operations[reservationOperationId].operation as Record<
-                  string,
-                  unknown
-                >
-              ).appliedAtMs,
-            ) + 1;
-          throw new Error("ambiguous-replay");
-        }
-        return result;
-      }
-      const result = applyTransaction(updater, wager);
-      if (result.committed) wager = result.value;
-      return result;
-    },
-  });
-
-  assert.deepEqual(
-    await sendWagerProposal(
-      identity,
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "dust",
-        count: 1,
-      },
-      repo,
-      { now: () => 100 },
-    ),
-    { ok: true, count: 1 },
-  );
-  assert.equal(materialsOnly(miningState).dust, 1);
-  assert.equal(
-    (wager as { proposals: Record<string, Record<string, unknown>> }).proposals
-      .host!.reservationOperationId,
-    reservationOperationId,
-  );
-});
-
-test("expired wager holder cannot clean up after a lease takeover", async () => {
-  const reservationOperationId = await createWagerReservationOperationId(
-    "send",
-    "invite",
-    "match",
-    "host",
-  );
-  let nowMs = 0;
-  let wager: unknown = null;
-  const mining: Record<string, unknown> = {
-    host: {
-      frozen: { dust: 3, slime: 0, gum: 0, metal: 0, ice: 0 },
-      operations: {
-        [reservationOperationId]: {
-          schemaVersion: 1,
-          status: "active",
-          operation: {
-            kind: "send-reserve",
-            material: "dust",
-            requestedCount: 3,
-            appliedAtMs: 1,
-            count: 3,
-            deltas: { dust: 3 },
-            fingerprint: JSON.stringify([
-              "send-reserve",
-              "dust",
-              3,
-              0,
-              0,
-              0,
-              0,
-              0,
-            ]),
-          },
-        },
-      },
-    },
-    guest: {
-      frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-    },
-  };
-  let resumeStaleRead: (() => void) | undefined;
-  const staleReadGate = new Promise<void>((resolve) => {
-    resumeStaleRead = resolve;
-  });
-  let staleReadStarted: (() => void) | undefined;
-  const sawStaleRead = new Promise<void>((resolve) => {
-    staleReadStarted = resolve;
-  });
-  let pauseStaleRead = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "invites/invite/wagers/match") {
-        if (pauseStaleRead) {
-          pauseStaleRead = false;
-          const snapshot = structuredClone(wager);
-          staleReadStarted?.();
-          await staleReadGate;
-          return snapshot;
-        }
-        return wager;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      return mining[uid];
-    },
-    transactState: async (path, updater) => {
-      if (path === "invites/invite/wagers/match") {
-        const result = applyTransaction(updater, wager);
-        if (result.committed) wager = result.value;
-        return result;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      const result = applyMiningTransaction(updater, mining[uid]);
-      if (result.committed) mining[uid] = result.value;
-      return result;
-    },
-  });
-  const stale = sendWagerProposal(
-    identity,
-    {
-      inviteId: "invite",
-      matchId: "match",
-      material: "dust",
-      count: 1,
-    },
-    repo,
-    { now: () => nowMs },
-  );
-  await sawStaleRead;
-  nowMs = 60_001;
-  assert.deepEqual(
-    await sendWagerProposal(
-      { uid: "guest" },
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "slime",
-        count: 1,
-      },
-      repo,
-      { now: () => nowMs },
-    ),
-    { ok: true, count: 1 },
-  );
-  resumeStaleRead?.();
-  await assert.rejects(stale, /invite-lease-lost/);
-  assert.equal(materialsOnly(mining.host).dust, 3);
-  assert.equal(
-    (
-      (mining.host as Record<string, unknown>).operations as Record<
-        string,
-        unknown
-      >
-    )[reservationOperationId] !== undefined,
-    true,
-  );
-  const guestProposal = (wager as { proposals: Record<string, unknown> })
-    .proposals.guest as Record<string, unknown>;
-  assert.equal(guestProposal.material, "slime");
-  assert.equal(guestProposal.count, 1);
-  assert.equal(typeof guestProposal.reservationOperationId, "string");
-});
-
-test("timed out wager phase cannot commit after a lease takeover", async () => {
-  let nowMs = 0;
-  let wager: unknown = null;
-  const mining: Record<string, unknown> = {
-    host: { frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 } },
-    guest: { frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 } },
-  };
-  const phaseController = new AbortController();
-  let phaseStarted: (() => void) | undefined;
-  const sawPhase = new Promise<void>((resolve) => {
-    phaseStarted = resolve;
-  });
-  let recoveryStarted: (() => void) | undefined;
-  const sawRecovery = new Promise<void>((resolve) => {
-    recoveryStarted = resolve;
-  });
-  let resumeRecovery: (() => void) | undefined;
-  const recoveryGate = new Promise<void>((resolve) => {
-    resumeRecovery = resolve;
-  });
-  let pauseRecovery = false;
-  let stallPhase = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "invites/invite/wagers/match") {
-        if (pauseRecovery) {
-          pauseRecovery = false;
-          const snapshot = structuredClone(wager);
-          recoveryStarted?.();
-          await recoveryGate;
-          return snapshot;
-        }
-        return wager;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      return mining[uid];
-    },
-    transactState: async (path, updater, signal) => {
-      if (path === "invites/invite/wagers/match") {
-        if (stallPhase) {
-          stallPhase = false;
-          assert.equal(signal, phaseController.signal);
-          pauseRecovery = true;
-          phaseStarted?.();
-          await new Promise<never>((_resolve, reject) => {
-            signal?.addEventListener("abort", () => reject(signal.reason), {
-              once: true,
-            });
-          });
-        }
-        const result = applyTransaction(updater, wager);
-        if (result.committed) wager = result.value;
-        return result;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      const result = applyMiningTransaction(updater, mining[uid]);
-      if (result.committed) mining[uid] = result.value;
-      return result;
-    },
-  });
-  const stale = sendWagerProposal(
-    identity,
-    {
-      inviteId: "invite",
-      matchId: "match",
-      material: "dust",
-      count: 1,
-    },
-    repo,
-    {
-      createCriticalPhaseSignal: () => phaseController.signal,
-      now: () => nowMs,
-    },
-  );
-  await sawPhase;
-  nowMs = 30_000;
-  phaseController.abort(new DOMException("phase-timeout", "TimeoutError"));
-  await sawRecovery;
-  nowMs = 60_001;
-  assert.deepEqual(
-    await sendWagerProposal(
-      { uid: "guest" },
-      {
-        inviteId: "invite",
-        matchId: "match",
-        material: "slime",
-        count: 1,
-      },
-      repo,
-      { now: () => nowMs },
-    ),
-    { ok: true, count: 1 },
-  );
-  resumeRecovery?.();
-  await assert.rejects(stale, /invite-lease-lost/);
-  assert.equal(materialsOnly(mining.host).dust, 1);
-  const proposals = (wager as { proposals: Record<string, unknown> }).proposals;
-  assert.equal(proposals.host, undefined);
-  assert.equal((proposals.guest as Record<string, unknown>).material, "slime");
-});
-
-test("releases a stranded accept reservation after participants merge", async () => {
-  let merged = false;
-  let failReplayRead = true;
-  let ownershipReads = 0;
-  let wagerReads = 0;
-  let wagerTransactions = 0;
-  let miningState: unknown = {
-    frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  };
-  const guestProposal = await modernProposal("guest", "dust", 2);
-  const guestMining = installSendReservation(
-    { frozen: { dust: 2, slime: 0, gum: 0, metal: 0, ice: 0 } },
-    guestProposal,
-  );
-  const wager = {
-    proposals: {
-      guest: guestProposal,
-    },
-  };
-  const value = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return miningState;
-      if (path === "reservations/guest") return guestMining;
-      if (path === "invites/invite/wagers/match") {
-        wagerReads++;
-        if (failReplayRead && wagerReads > 1) {
-          throw new Error("wager-read-unavailable");
-        }
-        return wager;
-      }
-      return null;
-    },
-    readProfileOwnershipSnapshot: async (query) => {
-      ownershipReads++;
-      return ownershipSnapshot(query, (uid) =>
-        merged ? "shared-profile" : `profile-${uid}`,
-      );
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        const transaction = applyMiningTransaction(updater, miningState);
-        if (transaction.committed) miningState = transaction.value;
-        return transaction;
-      }
-      wagerTransactions++;
-      throw new Error("wager-write-unavailable");
-    },
-  });
-  const input = { inviteId: "invite", matchId: "match" };
-
-  await assert.rejects(() => acceptWagerProposal(identity, input, value));
-  assert.equal(materialsOnly(miningState).dust, 2);
-
-  merged = true;
-  failReplayRead = false;
-  assert.deepEqual(await acceptWagerProposal(identity, input, value), {
-    ok: false,
-    reason: "proposal-unavailable",
-  });
-  assert.equal(materialsOnly(miningState).dust, 0);
-  assert.deepEqual(await acceptWagerProposal(identity, input, value), {
-    ok: false,
-    reason: "proposal-unavailable",
-  });
-  assert.equal(materialsOnly(miningState).dust, 0);
-  assert.equal(ownershipReads, 3);
-  assert.equal(wagerTransactions, 1);
 });
 
 test("ownership failure stops a wager before reservations", async () => {
@@ -2086,7 +1628,7 @@ test("ownership failure stops a wager before reservations", async () => {
         identity,
         {
           inviteId: "invite",
-          matchId: "match",
+          matchId: "invite",
           material: "dust",
           count: 1,
         },
@@ -2100,190 +1642,11 @@ test("ownership failure stops a wager before reservations", async () => {
   assert.equal(transactions, 0);
 });
 
-test("cancel removes the caller proposal and releases only its materials", async () => {
-  const transactions: Array<{ path: string; value: unknown }> = [];
-  const hostProposal = await modernProposal("host", "dust", 3);
-  const guestProposal = await modernProposal("guest", "ice", 2, 2);
-  const mining = installSendReservation(
-    { dust: 5, slime: 1, gum: 0, metal: 0, ice: 4 },
-    hostProposal,
-  );
-  const result = await removeWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match" },
-    "cancel",
-    repository({
-      readProfileOwnershipSnapshot: async () => {
-        throw new Error("D1 should not be read for a direct participant");
-      },
-      transactState: async (path, updater) => {
-        const current = path.startsWith("invites/")
-          ? {
-              proposals: {
-                host: hostProposal,
-                guest: guestProposal,
-              },
-              proposedBy: { host: true, guest: true },
-            }
-          : mining;
-        const transaction = path.startsWith("reservations/")
-          ? applyMiningTransaction(updater, current)
-          : applyTransaction(updater, current);
-        transactions.push({ path, value: transaction.value });
-        return transaction;
-      },
-    }),
-  );
-  assert.deepEqual(result, { ok: true });
-  assert.deepEqual(
-    transactions.map(({ path }) => path),
-    ["invites/invite/wagers/match", "reservations/host", "reservations/host"],
-  );
-  const wager = transactions[0]!.value as {
-    proposals: Record<string, unknown>;
-    proposedBy: Record<string, boolean>;
-    proposalRemovalOperations: Record<string, unknown>;
-  };
-  assert.deepEqual(wager.proposals, {
-    guest: guestProposal,
-  });
-  assert.deepEqual(wager.proposedBy, { host: true, guest: true });
-  assert.equal(Object.keys(wager.proposalRemovalOperations).length, 1);
-  assert.deepEqual(materialsOnly(transactions[2]!.value), {
-    dust: 2,
-    slime: 1,
-    gum: 0,
-    metal: 0,
-    ice: 4,
-  });
-});
-
-test("decline fails closed when the stored hold cannot cover its reservation", async () => {
-  const proposal = await modernProposal("host", "metal", 9);
-  const mining = installSendReservation(
-    { dust: 0, slime: 0, gum: 0, metal: 2, ice: 0 },
-    proposal,
-  );
-  const before = structuredClone(mining);
-  const state = repository({
-    readState: async (path) =>
-      path === "invites/invite"
-        ? { hostId: "host", guestId: "guest" }
-        : path.startsWith("reservations/")
-          ? mining
-          : null,
-    transactState: async (path, update) =>
-      applyTransaction(
-        update,
-        path.startsWith("invites/")
-          ? { proposals: { host: proposal } }
-          : mining,
-      ),
-  });
-  await assert.rejects(
-    removeWagerProposal(
-      { uid: "guest" },
-      { inviteId: "invite", matchId: "match" },
-      "decline",
-      state,
-    ),
-    /wager-material-release-failed/,
-  );
-  assert.deepEqual(mining, before);
-});
-
-test("canonical D1 ownership authorizes linked logins with host precedence", async () => {
-  const paths: string[] = [];
-  let ownershipReads = 0;
-  const hostProposal = await modernProposal("host", "dust", 1);
-  const mining = installSendReservation(
-    { dust: 1, slime: 0, gum: 0, metal: 0, ice: 0 },
-    hostProposal,
-  );
-  const result = await removeWagerProposal(
-    { uid: "linked-login" },
-    { inviteId: "invite", matchId: "match" },
-    "cancel",
-    repository({
-      readProfileOwnershipSnapshot: async (query) => {
-        ownershipReads++;
-        assert.deepEqual(query.loginUids, ["linked-login", "host", "guest"]);
-        return ownershipSnapshot(query, (uid) =>
-          uid === "linked-login" || uid === "host"
-            ? "shared-profile"
-            : "guest-profile",
-        );
-      },
-      transactState: async (path, updater) => {
-        paths.push(path);
-        return applyTransaction(
-          updater,
-          path.startsWith("invites/")
-            ? { proposals: { host: hostProposal } }
-            : mining,
-        );
-      },
-    }),
-  );
-  assert.deepEqual(result, { ok: true });
-  assert.equal(ownershipReads, 2);
-  assert.deepEqual(paths.slice(1), ["reservations/host", "reservations/host"]);
-});
-
-test("cancellation rejects cross-match reservation IDs", async () => {
-  const otherProposal = await modernProposal(
-    "host",
-    "dust",
-    1,
-    1,
-    "invite",
-    "other",
-  );
-  const currentReservationOperationId = await createWagerReservationOperationId(
-    "send",
-    "invite",
-    "match",
-    "host",
-  );
-  let domainTransactions = 0;
-  await assert.rejects(
-    removeWagerProposal(
-      identity,
-      { inviteId: "invite", matchId: "match" },
-      "cancel",
-      repository({
-        readState: async (path) => {
-          if (path === "invites/invite") {
-            return { hostId: "host", guestId: "guest" };
-          }
-          if (path === "reservations/host") {
-            return installSendReservation(
-              { frozen: { ...createEmptyMaterials(), dust: 1 } },
-              otherProposal,
-            );
-          }
-          return { proposals: { host: otherProposal } };
-        },
-        transactState: async () => {
-          domainTransactions += 1;
-          return { committed: false, value: null };
-        },
-      }),
-    ),
-    /wager-removal-operation-invalid/,
-  );
-  assert.notEqual(
-    otherProposal.reservationOperationId,
-    currentReservationOperationId,
-  );
-  assert.equal(domainTransactions, 0);
-});
-
 test("cancellation rejects a cross-match replay receipt", async () => {
   const removalOperationId = await createOperationId(
     "cancel",
     "invite",
-    "match",
+    "invite",
     "host",
   );
   const otherReservationOperationId = await createWagerReservationOperationId(
@@ -2304,7 +1667,7 @@ test("cancellation rejects a cross-match replay receipt", async () => {
   await assert.rejects(
     removeWagerProposal(
       identity,
-      { inviteId: "invite", matchId: "match" },
+      { inviteId: "invite", matchId: "invite" },
       "cancel",
       repository({
         readState: async (path) =>
@@ -2358,34 +1721,13 @@ test("returns exact domain outcomes without debug data", async () => {
     assert.deepEqual(
       await removeWagerProposal(
         identity,
-        { inviteId: "invite", matchId: "match" },
+        { inviteId: "invite", matchId: "invite" },
         "cancel",
         repository(entry.repo),
       ),
       entry.expected,
     );
   }
-});
-
-test("does not remove or release a proposal after agreement", async () => {
-  let transactions = 0;
-  const result = await removeWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match" },
-    "cancel",
-    repository({
-      readState: async (path) =>
-        path === "invites/invite" ? { hostId: "host", guestId: "guest" } : null,
-      transactState: async (_path, updater) => {
-        transactions++;
-        return applyTransaction(updater, {
-          ...agreedWagerFixture(),
-        });
-      },
-    }),
-  );
-  assert.deepEqual(result, { ok: false, reason: "proposal-missing" });
-  assert.equal(transactions, 1);
 });
 
 test("cancellation returns missing while settlement consumes a proposal", async () => {
@@ -2397,7 +1739,7 @@ test("cancellation returns missing while settlement consumes a proposal", async 
   let playerTransactions = 0;
   const result = await removeWagerProposal(
     identity,
-    { inviteId: "invite", matchId: "match" },
+    { inviteId: "invite", matchId: "invite" },
     "cancel",
     repository({
       readState: async (path) => {
@@ -2427,658 +1769,11 @@ test("cancellation returns missing while settlement consumes a proposal", async 
   assert.equal(playerTransactions, 0);
 });
 
-test("send reconciles an ambiguous wager write without reserving twice", async () => {
-  let wager: unknown = null;
-  let frozen: unknown = {
-    dust: 0,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  };
-  let throwAfterCommit = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite")
-        return { hostId: "host", guestId: "guest" };
-      if (path.startsWith("reservations/")) return frozen;
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path.startsWith("reservations/")) {
-        const result = applyMiningTransaction(updater, frozen);
-        if (result.committed) frozen = result.value;
-        return result;
-      }
-      const result = applyTransaction(updater, wager);
-      if (result.committed) wager = result.value;
-      if (throwAfterCommit) {
-        throwAfterCommit = false;
-        throw new Error("ambiguous-write");
-      }
-      return result;
-    },
-  });
-  const request = {
-    inviteId: "invite",
-    matchId: "match",
-    material: "dust" as const,
-    count: 3,
-  };
-  assert.deepEqual(await sendWagerProposal(identity, request, repo), {
-    ok: true,
-    count: 3,
-  });
-  assert.deepEqual(await sendWagerProposal(identity, request, repo), {
-    ok: true,
-    count: 3,
-  });
-  assert.equal(materialsOnly(frozen).dust, 3);
-});
-
-test("old operation markers remain idempotent after many later wagers", async () => {
-  let mining: unknown = {
-    frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  };
-  const wagers = new Map<string, unknown>();
-  const repo = repository({
-    getMiningMaterials: async () => ({
-      dust: 1000,
-      slime: 0,
-      gum: 0,
-      metal: 0,
-      ice: 0,
-    }),
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") {
-        return mining;
-      }
-      return wagers.get(path.split("/").at(-1) || "") || null;
-    },
-    transactState: async (path, updater) => {
-      if (path === "reservations/host") {
-        const result = applyTransaction(updater, mining);
-        if (result.committed) mining = result.value;
-        return result;
-      }
-      const matchId = path.split("/").at(-1) || "";
-      const result = applyTransaction(updater, wagers.get(matchId) || null);
-      if (result.committed) wagers.set(matchId, result.value);
-      return result;
-    },
-  });
-  for (let index = 0; index < 129; index++) {
-    await sendWagerProposal(
-      identity,
-      {
-        inviteId: "invite",
-        matchId: `match${index}`,
-        material: "dust",
-        count: 1,
-      },
-      repo,
-      { now: () => index + 1 },
-    );
-  }
-  const before = materialsOnly(mining).dust;
-  await sendWagerProposal(
-    identity,
-    { inviteId: "invite", matchId: "match0", material: "dust", count: 1 },
-    repo,
-  );
-  assert.equal(materialsOnly(mining).dust, before);
-});
-
-test("send replay does not release a proposal already canceled", async () => {
-  let wager: unknown = null;
-  const frozen: Record<string, unknown> = {
-    host: { dust: 5, slime: 0, gum: 0, metal: 0, ice: 0 },
-    guest: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-  };
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return frozen.host;
-      if (path === "reservations/guest") return frozen.guest;
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path.startsWith("invites/")) {
-        const result = applyTransaction(updater, wager);
-        if (result.committed) wager = result.value;
-        return result;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      const result = applyMiningTransaction(updater, frozen[uid]);
-      if (result.committed) frozen[uid] = result.value;
-      return result;
-    },
-  });
-  const request = {
-    inviteId: "invite",
-    matchId: "match",
-    material: "dust" as const,
-    count: 3,
-  };
-  assert.deepEqual(await sendWagerProposal(identity, request, repo), {
-    ok: true,
-    count: 3,
-  });
-  assert.deepEqual(
-    await removeWagerProposal(
-      identity,
-      { inviteId: "invite", matchId: "match" },
-      "cancel",
-      repo,
-    ),
-    { ok: true },
-  );
-  assert.deepEqual(await sendWagerProposal(identity, request, repo), {
-    ok: false,
-    reason: "proposal-unavailable",
-  });
-  assert.equal(materialsOnly(frozen.host).dust, 5);
-});
-
-test("cancel retry preserves a later accepted reservation", async () => {
-  const sendReservationOperationId = await createWagerReservationOperationId(
-    "send",
-    "invite",
-    "match",
-    "host",
-  );
-  const acceptReservationOperationId = await createWagerReservationOperationId(
-    "accept",
-    "invite",
-    "match",
-    "host",
-  );
-  const hostProposal = await modernProposal("host", "ice", 2);
-  const guestProposal = await modernProposal("guest", "dust", 2);
-  assert.equal(hostProposal.reservationOperationId, sendReservationOperationId);
-  let wager: Record<string, unknown> = {
-    proposals: {
-      host: hostProposal,
-      guest: guestProposal,
-    },
-  };
-  const frozen: Record<string, unknown> = {
-    host: {
-      frozen: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 2 },
-      operations: {
-        [sendReservationOperationId]: {
-          schemaVersion: 1,
-          status: "active",
-          operation: {
-            kind: "send-reserve",
-            material: "ice",
-            requestedCount: 2,
-            appliedAtMs: 1,
-            count: 2,
-            deltas: { ice: 2 },
-            fingerprint: JSON.stringify([
-              "send-reserve",
-              "ice",
-              2,
-              0,
-              0,
-              0,
-              0,
-              0,
-            ]),
-          },
-        },
-      },
-    },
-    guest: installSendReservation(
-      { frozen: { dust: 2, slime: 0, gum: 0, metal: 0, ice: 0 } },
-      guestProposal,
-    ),
-  };
-  let failRelease = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return frozen.host;
-      if (path === "reservations/guest") return frozen.guest;
-      return structuredClone(wager);
-    },
-    transactState: async (path, updater) => {
-      if (path === "invites/invite/wagers/match") {
-        const result = applyTransaction(updater, wager);
-        if (result.committed) wager = result.value as Record<string, unknown>;
-        return result;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      if (path === "reservations/host" && failRelease) {
-        const preview = applyMiningTransaction(updater, frozen[uid]);
-        if (preview.committed) {
-          failRelease = false;
-          throw new Error("release-unavailable");
-        }
-        return preview;
-      }
-      const result = applyMiningTransaction(updater, frozen[uid]);
-      if (result.committed) frozen[uid] = result.value;
-      return result;
-    },
-  });
-  const request = { inviteId: "invite", matchId: "match" };
-  await assert.rejects(
-    removeWagerProposal(identity, request, "cancel", repo, {
-      logMaterialReleaseFailure: () => undefined,
-    }),
-    /wager-material-release-failed/,
-  );
-
-  assert.deepEqual(
-    await acceptWagerProposal(identity, request, repo, { now: () => 2 }),
-    { ok: true, count: 2 },
-  );
-  assert.deepEqual(
-    await removeWagerProposal(identity, request, "cancel", repo),
-    { ok: true },
-  );
-
-  const agreementOperation = wager.agreementOperation as Record<
-    string,
-    unknown
-  >;
-  assert.equal(agreementOperation.reservationLineageReady, true);
-  assert.deepEqual(agreementOperation.accepterReservationOperationIds, [
-    acceptReservationOperationId,
-  ]);
-  const operations = (frozen.host as Record<string, unknown>)
-    .operations as Record<string, unknown>;
-  assert.ok(operations[acceptReservationOperationId]);
-  assert.equal(operations[sendReservationOperationId], undefined);
-  assert.deepEqual(materialsOnly(frozen.host), {
-    dust: 2,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  });
-  assert.equal(
-    await consumeWagerReservationOperation(
-      repo,
-      "host",
-      acceptReservationOperationId,
-      true,
-    ),
-    "released",
-  );
-  assert.deepEqual(materialsOnly(frozen.host), {
-    dust: 0,
-    slime: 0,
-    gum: 0,
-    metal: 0,
-    ice: 0,
-  });
-});
-
-test("cancellation retries a failed material release from its durable record", async () => {
-  const hostProposal = await modernProposal("host", "dust", 2);
-  let wager: unknown = {
-    proposals: { host: hostProposal },
-  };
-  let frozen: unknown = installSendReservation(
-    { dust: 2, slime: 0, gum: 0, metal: 0, ice: 0 },
-    hostProposal,
-  );
-  let failRelease = true;
-  const repo = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path === "reservations/host") return frozen;
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path.startsWith("invites/")) {
-        const result = applyTransaction(updater, wager);
-        if (result.committed) wager = result.value;
-        return result;
-      }
-      const result = applyMiningTransaction(updater, frozen);
-      if (failRelease && result.committed) {
-        failRelease = false;
-        throw new Error("release-unavailable");
-      }
-      if (result.committed) frozen = result.value;
-      return result;
-    },
-  });
-  const request = { inviteId: "invite", matchId: "match" };
-  await assert.rejects(
-    removeWagerProposal(identity, request, "cancel", repo, {
-      logMaterialReleaseFailure: () => undefined,
-    }),
-    /wager-material-release-failed/,
-  );
-  assert.deepEqual(
-    await removeWagerProposal(identity, request, "cancel", repo),
-    { ok: true },
-  );
-  assert.equal(materialsOnly(frozen).dust, 0);
-});
-
-test("accept replay completes a failed proposer adjustment once", async () => {
-  const guestProposal = await modernProposal("guest", "dust", 4);
-  let wager: unknown = {
-    proposals: { guest: guestProposal },
-  };
-  const frozen: Record<string, unknown> = {
-    host: { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 },
-    guest: installSendReservation(
-      { dust: 4, slime: 0, gum: 0, metal: 0, ice: 0 },
-      guestProposal,
-    ),
-  };
-  let failAdjustment = true;
-  const repo = repository({
-    getMiningMaterials: async () => ({
-      dust: 3,
-      slime: 0,
-      gum: 0,
-      metal: 0,
-      ice: 0,
-    }),
-    readState: async (path) => {
-      if (path === "invites/invite")
-        return { hostId: "host", guestId: "guest" };
-      if (path.startsWith("reservations/")) {
-        return frozen[path.split("/")[1] === "host" ? "host" : "guest"];
-      }
-      return wager;
-    },
-    transactState: async (path, updater) => {
-      if (path.startsWith("invites/")) {
-        const result = applyTransaction(updater, wager);
-        if (result.committed) wager = result.value;
-        return result;
-      }
-      const uid = path.split("/")[1] === "host" ? "host" : "guest";
-      if (uid === "guest" && failAdjustment) {
-        failAdjustment = false;
-        throw new Error("adjustment-unavailable");
-      }
-      const result = applyMiningTransaction(updater, frozen[uid]);
-      if (result.committed) frozen[uid] = result.value;
-      return result;
-    },
-  });
-  const request = { inviteId: "invite", matchId: "match" };
-  await assert.rejects(
-    acceptWagerProposal(identity, request, repo),
-    /wager-operation-unavailable/,
-  );
-  assert.deepEqual(await acceptWagerProposal(identity, request, repo), {
-    ok: true,
-    count: 3,
-  });
-  assert.equal(materialsOnly(frozen.host).dust, 3);
-  assert.equal(materialsOnly(frozen.guest).dust, 3);
-});
-
-test("rejects non-participants and sanitizes material release failures", async () => {
-  const outsiderPaths: string[] = [];
-  await assert.rejects(
-    () =>
-      removeWagerProposal(
-        { uid: "other" },
-        { inviteId: "invite", matchId: "match" },
-        "cancel",
-        repository({
-          transactState: async (path) => {
-            outsiderPaths.push(path);
-            return { committed: false, value: null };
-          },
-        }),
-      ),
-    (error: unknown) => error instanceof AuthApiFailure && error.status === 403,
-  );
-  assert.deepEqual(outsiderPaths, []);
-
-  const logs: Array<Record<string, unknown>> = [];
-  let transactions = 0;
-  const hostProposal = await modernProposal("host", "dust", 1);
-  const mining = installSendReservation(
-    { dust: 1, slime: 0, gum: 0, metal: 0, ice: 0 },
-    hostProposal,
-  );
-  let wager: unknown = { proposals: { host: hostProposal } };
-  await assert.rejects(
-    () =>
-      removeWagerProposal(
-        identity,
-        { inviteId: "invite", matchId: "match" },
-        "cancel",
-        repository({
-          readState: async (path) => {
-            if (path === "invites/invite") {
-              return { hostId: "host", guestId: "guest" };
-            }
-            if (path === "reservations/host") return mining;
-            return wager;
-          },
-          transactState: async (path, updater) => {
-            transactions++;
-            if (transactions === 3) {
-              throw new Error("private-upstream-detail");
-            }
-            if (path.startsWith("invites/")) {
-              const result = applyTransaction(updater, wager);
-              if (result.committed) wager = result.value;
-              return result;
-            }
-            return applyMiningTransaction(updater, mining);
-          },
-        }),
-        { logMaterialReleaseFailure: (record) => logs.push(record) },
-      ),
-    (error: unknown) =>
-      error instanceof Error &&
-      error.message === "wager-material-release-failed" &&
-      !error.message.includes("private"),
-  );
-  assert.deepEqual(logs, [
-    {
-      event: "wager_proposal_material_release_failed",
-      action: "cancel",
-      inviteId: "invite",
-      matchId: "match",
-      proposalUid: "host",
-    },
-  ]);
-});
-
-async function proposalWriteFixture(operation: "send" | "accept") {
-  const guestProposal = await modernProposal("guest", "dust", 3);
-  const state: { wager: unknown; frozen: Record<string, unknown> } = {
-    wager:
-      operation === "accept" ? { proposals: { guest: guestProposal } } : null,
-    frozen: {
-      host: createEmptyMaterials(),
-      guest:
-        operation === "accept"
-          ? installSendReservation(
-              { ...createEmptyMaterials(), dust: 3 },
-              guestProposal,
-            )
-          : createEmptyMaterials(),
-    },
-  };
-  const frozenWrites: string[] = [];
-  const value = repository({
-    readState: async (path) => {
-      if (path === "invites/invite") {
-        return { hostId: "host", guestId: "guest" };
-      }
-      if (path.startsWith("reservations/")) {
-        return state.frozen[path.split("/")[1]!];
-      }
-      return state.wager;
-    },
-    transactState: async (path, update) => {
-      if (path.startsWith("reservations/")) {
-        const uid = path.split("/")[1]!;
-        frozenWrites.push(uid);
-        const result = applyMiningTransaction(update, state.frozen[uid]);
-        if (result.committed) state.frozen[uid] = result.value;
-        return result;
-      }
-      const result = applyTransaction(update, state.wager);
-      if (result.committed) state.wager = result.value;
-      return result;
-    },
-  });
-  return {
-    repository: value,
-    state,
-    frozenWrites,
-    run(dependencies: Partial<WagerProposalDependencies> = {}) {
-      const request = { inviteId: "invite", matchId: "match" };
-      return operation === "send"
-        ? sendWagerProposal(
-            identity,
-            { ...request, material: "dust", count: 3 },
-            value,
-            dependencies,
-          )
-        : acceptWagerProposal(identity, request, value, dependencies);
-    },
-  };
-}
-
-for (const operation of ["send", "accept"] as const) {
-  test(`${operation} retains its reservation when the wager command and readback both fail`, async () => {
-    const fixture = await proposalWriteFixture(operation);
-    const value = fixture.repository;
-    const writeFailure = new Error("wager-write-unconfirmed");
-    const readFailure = new Error("wager-readback-unavailable");
-    const commandSignals: Array<AbortSignal | undefined> = [];
-    const phaseSignals: AbortSignal[] = [];
-    const readbackSignals: Array<AbortSignal | undefined> = [];
-    let writes = 0;
-    const failWrite = async (
-      _key: unknown,
-      _input: unknown,
-      signal?: AbortSignal,
-    ): Promise<never> => {
-      writes++;
-      commandSignals.push(signal);
-      throw writeFailure;
-    };
-    if (operation === "send") value.wagerWriter.sendProposal = failWrite;
-    else value.wagerWriter.acceptProposal = failWrite;
-    const read = value.wagers.readWager;
-    value.wagers.readWager = async (key, signal) => {
-      if (writes > 0) {
-        readbackSignals.push(signal);
-        throw readFailure;
-      }
-      return read(key, signal);
-    };
-
-    await assert.rejects(
-      fixture.run({
-        createCriticalPhaseSignal: () => {
-          const signal = new AbortController().signal;
-          phaseSignals.push(signal);
-          return signal;
-        },
-      }),
-      (error) => error === readFailure,
-    );
-    assert.equal(writes, 1);
-    assert.equal(phaseSignals.length, 2);
-    assert.deepEqual(commandSignals, [phaseSignals[1]]);
-    assert.notEqual(phaseSignals[0], phaseSignals[1]);
-    assert.deepEqual(readbackSignals, [undefined]);
-    assert.deepEqual(fixture.frozenWrites, ["host"]);
-    assert.equal(materialsOnly(fixture.state.frozen.host).dust, 3);
-    const reservation = await value.wagerFrozen.read(
-      identity.uid,
-      await createWagerReservationOperationId(
-        operation,
-        "invite",
-        "match",
-        identity.uid,
-      ),
-    );
-    assert.equal(reservation.operation.status, "active");
-  });
-}
-
-test("accept reconciles a committed agreement after losing its command response without releasing materials", async () => {
-  const fixture = await proposalWriteFixture("accept");
-  const value = fixture.repository;
-  const accept = value.wagerWriter.acceptProposal;
-  const read = value.wagers.readWager;
-  const readbackSignals: Array<AbortSignal | undefined> = [];
-  let writes = 0;
-  let needsReadback = false;
-  value.wagerWriter.acceptProposal = async (...args) => {
-    writes++;
-    await accept(...args);
-    needsReadback = true;
-    throw new Error("accept-response-lost");
-  };
-  value.wagers.readWager = async (key, signal) => {
-    if (needsReadback) {
-      needsReadback = false;
-      readbackSignals.push(signal);
-    }
-    return read(key, signal);
-  };
-
-  assert.deepEqual(await fixture.run(), { ok: true, count: 3 });
-  assert.deepEqual(await fixture.run(), { ok: true, count: 3 });
-  assert.equal(writes, 1);
-  assert.deepEqual(readbackSignals, [undefined]);
-  assert.deepEqual(fixture.frozenWrites, ["host"]);
-  assert.equal(materialsOnly(fixture.state.frozen.host).dust, 3);
-  assert.equal(materialsOnly(fixture.state.frozen.guest).dust, 3);
-});
-
-for (const action of ["cancel", "decline"] as const) {
-  test(`${action} reads the wager once before removing the proposal`, async () => {
-    const { repository: value } = await proposalWriteFixture("accept");
-    const read = value.wagers.readWager;
-    const remove = value.wagerWriter.removeProposal;
-    const events: string[] = [];
-    value.wagers.readWager = async (...args) => {
-      events.push("read");
-      return read(...args);
-    };
-    value.wagerWriter.removeProposal = async (...args) => {
-      events.push("remove");
-      return remove(...args);
-    };
-    const result = await removeWagerProposal(
-      { uid: action === "cancel" ? "guest" : "host" },
-      { inviteId: "invite", matchId: "match" },
-      action,
-      value,
-    );
-    assert.deepEqual(result, { ok: true });
-    assert.deepEqual(events, ["read", "remove", "read", "read"]);
-  });
-}
-
 test("blocked wager removal requires manual review without a write", async () => {
   const value = repository();
-  value.wagers.readWager = async () =>
-    decodeWager(
+  value.wagers.readWagerSnapshot = async () => ({
+    resolutionMarker: null,
+    wager: decodeWager(
       wagerRecordFixture({
         blocked: {
           reason: "legacy-partial",
@@ -3089,159 +1784,16 @@ test("blocked wager removal requires manual review without a write", async () =>
           operationIds: [],
         },
       }),
-    );
-  value.wagerWriter.removeProposal = async () =>
-    assert.fail("unexpected removal");
+    ),
+  });
+  value.patchStateRoot = async () => assert.fail("unexpected removal");
   assert.deepEqual(
     await removeWagerProposal(
       identity,
-      { inviteId: "invite", matchId: "match" },
+      { inviteId: "invite", matchId: "invite" },
       "cancel",
       value,
     ),
     { ok: false, reason: "manual-review-required" },
   );
 });
-
-for (const failureStage of ["lease", "signal"] as const) {
-  test(`removal ${failureStage} failure preserves the write recovery boundary`, async () => {
-    const proposal = await modernProposal("host", "dust", 2);
-    const operationId = await createOperationId(
-      "cancel",
-      "invite",
-      "match",
-      "host",
-    );
-    const receipt = {
-      proposalOperationId: proposal.operationId,
-      reservationOperationId: proposal.reservationOperationId,
-    };
-    const recovered = decodeWager(
-      wagerRecordFixture({
-        proposalRemovalOperations: { [operationId]: receipt },
-      }),
-    );
-    const value = repository();
-    const failure = new Error(`${failureStage}-unavailable`);
-    const events: string[] = [];
-    const readbackSignals: Array<AbortSignal | undefined> = [];
-    let reads = 0;
-    let writes = 0;
-    value.wagers.readWager = async (_key, signal) => {
-      events.push("read");
-      if (++reads === 1) return null;
-      readbackSignals.push(signal);
-      return recovered;
-    };
-    value.wagerWriter.removeProposal = async () => {
-      writes++;
-      return { committed: false, value: null };
-    };
-    const result = removeProposalRecord(
-      value,
-      "invite",
-      "match",
-      "host",
-      operationId,
-      proposal.reservationOperationId,
-      {
-        refreshLease: async () => {
-          events.push("refresh");
-          if (failureStage === "lease") throw failure;
-        },
-        createCriticalPhaseSignal: () => {
-          events.push("signal");
-          throw failure;
-        },
-      },
-    );
-
-    if (failureStage === "lease") {
-      await assert.rejects(result, (error) => error === failure);
-      assert.deepEqual(events, ["read", "refresh"]);
-      assert.deepEqual(readbackSignals, []);
-    } else {
-      assert.deepEqual(await result, receipt);
-      assert.deepEqual(events, ["read", "refresh", "signal", "read"]);
-      assert.deepEqual(readbackSignals, [undefined]);
-    }
-    assert.equal(writes, 0);
-  });
-}
-
-for (const outcome of [
-  "missing",
-  "invalid-recovered",
-  "invalid-unconfirmed",
-] as const) {
-  test(`removal ${outcome} distinguishes command absence from unconfirmed recovery`, async () => {
-    const proposal = await modernProposal("host", "dust", 2);
-    const operationId = await createOperationId(
-      "cancel",
-      "invite",
-      "match",
-      "host",
-    );
-    const receipt = {
-      proposalOperationId: proposal.operationId,
-      reservationOperationId: proposal.reservationOperationId,
-    };
-    const recovered = decodeWager(
-      wagerRecordFixture({
-        proposalRemovalOperations: { [operationId]: receipt },
-      }),
-    );
-    const value = repository();
-    const events: string[] = [];
-    const controller = new AbortController();
-    const commandSignals: Array<AbortSignal | undefined> = [];
-    let reads = 0;
-    value.wagers.readWager = async () => {
-      events.push("read");
-      return ++reads > 1 && outcome === "invalid-recovered" ? recovered : null;
-    };
-    value.wagerWriter.removeProposal = async (_key, _input, signal) => {
-      events.push("command");
-      commandSignals.push(signal);
-      return {
-        committed: false,
-        decision:
-          outcome === "missing" ? "proposal-missing" : "proposal-invalid",
-        value: null,
-      };
-    };
-    const result = removeProposalRecord(
-      value,
-      "invite",
-      "match",
-      "host",
-      operationId,
-      proposal.reservationOperationId,
-      {
-        refreshLease: async () => {
-          events.push("refresh");
-        },
-        createCriticalPhaseSignal: () => {
-          events.push("signal");
-          return controller.signal;
-        },
-      },
-    );
-
-    if (outcome === "invalid-unconfirmed") {
-      await assert.rejects(result, /wager-removal-unavailable/);
-    } else if (outcome === "missing") {
-      assert.equal(await result, null);
-    } else {
-      assert.deepEqual(await result, receipt);
-    }
-    assert.deepEqual(events, [
-      "read",
-      "refresh",
-      "signal",
-      "command",
-      ...(outcome === "missing" ? [] : ["read"]),
-    ]);
-    assert.deepEqual(commandSignals, [controller.signal]);
-  });
-}

@@ -9,6 +9,7 @@ import {
   computeAvailableMaterials,
   getFrozenMaterials,
   getFrozenMaterialsStatus,
+  onInventoryOpen,
   setFrozenMaterials,
   setFrozenMaterialsStatus,
 } from "../services/wagerMaterialsService";
@@ -106,6 +107,7 @@ const wager: Pick<
     computeAvailableMaterials,
     getFrozenMaterials,
     getFrozenMaterialsStatus,
+    onInventoryOpen,
     setFrozenMaterials,
     setFrozenMaterialsStatus,
   },

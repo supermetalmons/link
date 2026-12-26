@@ -1,4 +1,4 @@
-import { readGameplayMatchPair } from "../gameplayMatchReads.ts";
+import type { MatchStatePair } from "../matchStateTypes.ts";
 import {
   buildHistoricalMatchPair,
   classifyTransitionHistoricalMatchPair,
@@ -14,14 +14,13 @@ export async function archiveHistoricalDescriptor(
   inviteId: string,
   state: AutomatchProjectionState,
   runtime: ProfileGameProjectionRuntime,
-): Promise<"archived" | "unready" | "unavailable"> {
+): Promise<"archived" | "unready" | "unavailable" | "outcome-under-review"> {
   const alreadyArchived = runtime.hasHistoricalMatch
     ? await runtime.hasHistoricalMatch(inviteId, descriptor.matchId)
     : false;
-  let hostMatch: unknown;
-  let guestMatch: unknown;
+  let records: MatchStatePair;
   try {
-    [hostMatch, guestMatch] = await readGameplayMatchPair(state, {
+    records = await state.readMatchPair({
       inviteId,
       matchId: descriptor.matchId,
       playerId: descriptor.hostPlayerId,
@@ -31,6 +30,9 @@ export async function archiveHistoricalDescriptor(
     if (alreadyArchived) return "archived";
     throw error;
   }
+  if (records.outcomeUnderReview)
+    return alreadyArchived ? "archived" : "outcome-under-review";
+  const { playerMatch: hostMatch, opponentMatch: guestMatch } = records;
   if (hostMatch == null && guestMatch == null && alreadyArchived)
     return "archived";
   const input = {

@@ -8,6 +8,8 @@ import {
   type MatchWriterMutation,
 } from "./matchWriterRecords.ts";
 import {
+  MATCH_COMPLETION_SCHEMA,
+  completionLayout,
   MATCH_WRITER_SCHEMA,
   matchWriterGuardDrops,
   matchWriterWriteGuards,
@@ -161,6 +163,16 @@ export class MatchWriterStore {
           unavailable("invite-writer-layout-unavailable");
       }
       this.storage.sql.exec(MATCH_WRITER_SCHEMA);
+      const completionVersion = this.storage.kv.get(
+        "invite-room:completion-version",
+      );
+      const layout = completionLayout(this.storage);
+      if (completionVersion === undefined && layout === "absent") {
+        this.storage.sql.exec(MATCH_COMPLETION_SCHEMA);
+        this.storage.kv.put("invite-room:completion-version", 1);
+      } else if (completionVersion !== 1 || layout !== "verified") {
+        unavailable("invite-room-completion-layout-unavailable");
+      }
       this.storage.sql.exec(
         "INSERT INTO timer_handoff_control(singleton, revision, phase, incarnation) VALUES (1, 0, 'open', ?) ON CONFLICT(singleton) DO UPDATE SET incarnation = excluded.incarnation",
         this.incarnation,
@@ -169,6 +181,8 @@ export class MatchWriterStore {
         this.storage.sql.exec(matchWriterGuardDrops());
         this.storage.sql.exec(matchWriterWriteGuards());
         this.storage.kv.put("invite-room:writer-fence-version", 2);
+      } else if (completionVersion === undefined) {
+        this.storage.sql.exec(matchWriterWriteGuards());
       }
     });
     this.initialized = true;
@@ -265,12 +279,13 @@ export class MatchWriterStore {
               ...mutation.request.claims.map((row) => row.matchId),
             ]
           : mutation.kind === "alarm"
-            ? this.storage.sql
+            ? (mutation.request.matchIds ??
+              this.storage.sql
                 .exec<{ match_id: string }>(
                   "SELECT match_id FROM match_state_timer_cohorts_canonical ORDER BY match_id",
                 )
                 .toArray()
-                .map((row) => row.match_id)
+                .map((row) => row.match_id))
             : [mutation.request.matchId];
     return [...new Set(matches)].sort();
   }
@@ -490,6 +505,7 @@ export class MatchWriterStore {
       "match_state_timer_cohorts_canonical",
       "match_state_timer_starts_canonical",
       "match_state_effects_canonical",
+      "match_completions_canonical",
       "match_state_event_receipts_canonical",
     ])
       if (

@@ -99,27 +99,17 @@ function normalizeMatch(value: unknown): GameSessionMatch | null {
   return match?.fen ? match : null;
 }
 
-function buildMirroredMatch(
+function buildJoiningMatch(
   source: GameSessionMatch,
   emojiId: number,
   aura: Aura,
 ): GameSessionMatch {
-  const color = source.color === "white" ? "black" : "white";
-  return {
-    ...buildFreshMatchRecord({
-      color,
-      emojiId,
-      aura,
-      seed: {
-        gameVariant: source.gameVariant,
-        fen: source.fen,
-      },
-    }),
-    color,
-    status: source.status,
-    flatMovesString: source.flatMovesString,
-    timer: source.timer,
-  };
+  return buildFreshMatchRecord({
+    color: source.color === "white" ? "black" : "white",
+    emojiId,
+    aura,
+    seed: source,
+  });
 }
 
 function ensureMutableInvite(invite: InviteDocument): void {
@@ -360,11 +350,7 @@ export async function joinInvite(
       if (!hostMatch) {
         throw failedPrecondition("host-match-not-found");
       }
-      const match = buildMirroredMatch(
-        hostMatch,
-        request.emojiId,
-        request.aura,
-      );
+      const match = buildJoiningMatch(hostMatch, request.emojiId, request.aura);
       const changes: GameSessionChange[] = [
         {
           kind: "invite-fields",
@@ -613,7 +599,7 @@ export async function ensureParticipantMatch(
       if (!opponent) {
         throw failedPrecondition("opponent-match-not-found");
       }
-      const match = buildMirroredMatch(opponent, request.emojiId, request.aura);
+      const match = buildJoiningMatch(opponent, request.emojiId, request.aura);
       return {
         response: {
           ok: true,

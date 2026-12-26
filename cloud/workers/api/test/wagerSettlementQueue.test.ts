@@ -39,6 +39,8 @@ function handleWagerSettlementQueueMessage(
         ...repository,
         wagers: wagerState,
         wagerWriter: wagerState,
+        publishWagerStake: unexpected,
+        transferWager: unexpected,
         wagerFrozen: createMemoryWagerFrozenStore(),
       });
     },

@@ -1,5 +1,7 @@
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import { matchDocumentFixture } from "./matchRecordFixture.ts";
+import { manaTurn } from "../../../../test/fixtures/completedMatchPair.mjs";
+import { resolveMatchTimerGame } from "../src/matchTimer.ts";
 import {
   attachGameplayTestPorts,
   type LegacyGameplayTestMethods,
@@ -2010,19 +2012,23 @@ test("linked rematch participants reuse one ownership snapshot for the original 
   }
 });
 
-test("ensures a missing match for an alternate login on the same profile", async () => {
+test("ensures a missing match for an alternate login without duplicating the opponent's opening or timer", async () => {
   const alternate: RequestIdentity = {
     uid: "alternate-login",
   };
+  const opening = matchDocumentFixture({
+    ...manaTurn(0).guestMatch,
+    timer: { state: "running", turnNumber: 2, deadlineAtMs: 10_000 },
+  });
   const state = repository({
     "invites/abcdefghijk": {
       hostId: "host-login",
-      hostColor: "white",
+      hostColor: "black",
       guestId: "guest-login",
     },
     "players/host-login/profile": "profile-host",
     "players/guest-login/profile": "profile-guest",
-    "players/guest-login/matches/abcdefghijk": match("black"),
+    "players/guest-login/matches/abcdefghijk": opening,
   });
   state.repository.readProfileOwnershipSnapshot = async (query) =>
     ownershipSnapshot(query, {
@@ -2044,6 +2050,13 @@ test("ensures a missing match for an alternate login on the same profile", async
   );
   assert.equal(response.actorUid, "host-login");
   assert.equal(response.created, true);
+  assert.equal(response.match.fen, opening.fen);
+  assert.equal(response.match.flatMovesString, "");
+  assert.deepEqual(response.match.timer, { state: "idle" });
+  assert.equal(
+    resolveMatchTimerGame(response.match, opening).historyValid,
+    true,
+  );
   assert.ok(state.patches[0]!["players/host-login/matches/abcdefghijk"]);
 });
 

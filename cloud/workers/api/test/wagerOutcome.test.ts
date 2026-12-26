@@ -25,6 +25,7 @@ import {
   sendWagerProposal as sendWagerProposalImpl,
   type WagerProposalDependencies,
 } from "../src/wagerProposal.ts";
+import { reserveAcceptedMaterialsOnce } from "../src/wagerReservationOperations.ts";
 import type { RequestIdentity } from "../src/requestIdentity.ts";
 import type { TestGameplayRepository as GameplayRepository } from "./wagerFrozenTestUtils.ts";
 import type {
@@ -33,6 +34,7 @@ import type {
 } from "../src/profileOwnership.ts";
 import { handleGameplayRoute as handleGameplayRouteImpl } from "../src/gameplayRoute.ts";
 import {
+  buildWagerClaim,
   classifyWagerSettlementRetry,
   resumeWagerSettlement,
   resolveWagerMatchResult,
@@ -43,7 +45,10 @@ import {
 } from "../src/wagerOutcome.ts";
 import { TELEGRAM_TEST_ENV } from "./testEnv.ts";
 import { createMemoryGameplayCoordinationStores } from "./gameplayCoordinationTestUtils.ts";
-import { handleWagerSettlementQueueMessage } from "../src/wagerSettlementQueue.ts";
+import {
+  handleWagerSettlementQueueMessage,
+  WAGER_SETTLEMENT_RETRY_DELAY_SECONDS,
+} from "../src/wagerSettlementQueue.ts";
 
 const env = {
   ...TELEGRAM_TEST_ENV,
@@ -432,6 +437,7 @@ function createRepository({
     unknown
   > | null;
   const repository: Parameters<typeof attachMemoryWagerFrozenStore>[0] = {
+    transferFingerprint: () => transferFingerprint || null,
     applyWagerTransferOnce: async (input) => {
       state.transferCalls += 1;
       if (transferFingerprint) {
@@ -472,6 +478,7 @@ function createRepository({
           ? null
           : matchDocumentFixture({
               color: "white",
+              fen: new Game().toFen(),
               ...(playerMatch as object),
             });
       if (path === "players/guest/matches/invite")
@@ -479,6 +486,7 @@ function createRepository({
           ? null
           : matchDocumentFixture({
               color: "black",
+              fen: new Game().toFen(),
               ...(opponentMatch as object),
             });
       if (path === "invites/invite/wagers/invite") return state.wager;
@@ -494,8 +502,13 @@ function createRepository({
         failPatch = false;
         throw new Error("patch-failed");
       }
-      state.marker =
-        updates["invites/invite/matchesWagerResolutions/invite"] === true;
+      if ("invites/invite/matchesWagerResolutions/invite" in updates)
+        state.marker =
+          updates["invites/invite/matchesWagerResolutions/invite"] === true;
+      for (const uid of ["host", "guest"]) {
+        const row = updates["reservations/" + uid];
+        if (row) state.frozen[uid] = row as Record<string, unknown>;
+      }
       if (updates["invites/invite/wagers/invite"])
         state.wager = updates["invites/invite/wagers/invite"] as Record<
           string,
@@ -540,7 +553,7 @@ function createRepository({
   });
 }
 
-test("uses the real rules engine for both player colors", () => {
+test("does not pay out an invalid position in either color order", () => {
   const validFen = new Game().toFen();
   const record = (color: "black" | "white", fen: string) => ({
     color,
@@ -551,15 +564,15 @@ test("uses the real rules engine for both player colors", () => {
   });
   assert.equal(
     resolveWagerMatchResult(record("white", validFen), record("black", "x")),
-    "win",
+    "none",
   );
   assert.equal(
     resolveWagerMatchResult(record("black", validFen), record("white", "x")),
-    "win",
+    "none",
   );
   assert.equal(
     resolveWagerMatchResult(record("white", "x"), record("black", validFen)),
-    "gg",
+    "none",
   );
 });
 
@@ -928,12 +941,11 @@ test("cancels insufficient-material wagers without transferring balances", async
 });
 
 test("only new retry tasks can recover unclaimed wagers", async () => {
-  const operationId = "a".repeat(64);
   const legacyTask = {
     kind: "wager-settlement" as const,
     inviteId: "invite",
     matchId: "invite",
-    operationId,
+    operationId: operationId("wager-settlement", "invite", "invite"),
   };
   const task = { ...legacyTask, resolution: hostWinResolution };
   for (const wager of [
@@ -968,7 +980,7 @@ test("only new retry tasks can recover unclaimed wagers", async () => {
       settlement: {
         version: 1,
         state: "pending",
-        operationId,
+        operationId: task.operationId,
         fingerprint: "fingerprint",
         claimedAtMs: 1,
         failureReason: "insufficient-materials",
@@ -1029,8 +1041,57 @@ test("rejects the legacy settlement schema", async () => {
   );
 });
 
+for (const source of ["queue", "browser"] as const) {
+  test(`a conflicting agreement published during a ${source} claim cannot redirect payment`, async () => {
+    const state = createRepository({
+      opponentMatch: { status: "surrendered" },
+      wager: { agreed: { material: "dust", count: 2 } },
+    });
+    const key = { inviteId: "invite", matchId: "invite" };
+    const reversed = await buildWagerClaim(
+      key,
+      {
+        winnerUid: "guest",
+        winnerProfileId: "profile-guest",
+        loserUid: "host",
+        loserProfileId: "profile-host",
+      },
+      500,
+    );
+    const writer = state.repository.wagerWriter;
+    const claim = writer.claimSettlement.bind(writer);
+    writer.claimSettlement = async (...args) => {
+      await claim(key, reversed);
+      return claim(...args);
+    };
+    if (source === "queue") {
+      const result = await resumeWagerSettlement(
+        {
+          ...key,
+          kind: "wager-settlement",
+          operationId: reversed.operationId,
+          resolution: hostWinResolution,
+        },
+        state.repository,
+      );
+      assert.equal(result, "stale");
+    } else {
+      assert.deepEqual(
+        await resolveWagerOutcome(identity, key, state.repository),
+        {
+          ok: false,
+          reason: "manual-review-required",
+        },
+      );
+    }
+    assert.equal(state.transferCalls, 0);
+    assert.equal(state.marker, false);
+  });
+}
+
 test("recovers before the claim and settles once after a lost Queue acknowledgement", async () => {
   const state = createRepository({
+    opponentMatch: { status: "surrendered" },
     wager: { agreed: { material: "dust", count: 2 } },
   });
   const tasks: WagerSettlementRetryTask[] = [];
@@ -1096,6 +1157,107 @@ test("recovers before the claim and settles once after a lost Queue acknowledgem
   assert.equal(state.appliedTransfers, 1);
   assert.equal(state.transferCalls, 1);
   assert.equal(state.marker, true);
+});
+
+test("the queue defers a completed wager only while its legacy hold needs repair", async () => {
+  const state = createRepository({
+    wager: { agreed: { material: "dust", count: 2 } },
+  });
+  const { repository } = state;
+  const key = { inviteId: "invite", matchId: "invite" };
+  const tasks: WagerSettlementRetryTask[] = [];
+  await resolveWagerOutcome(identity, key, repository, {
+    now: () => 500,
+    resolveResult: () => "win",
+    scheduleRetry: async (task) => {
+      tasks.push(task);
+    },
+  });
+  const task = tasks[0]!;
+  const settled = structuredClone(state.wager);
+  const paid = structuredClone(state.mining);
+  const released = structuredClone(state.frozen);
+  const operationId = await createWagerReservationOperationId(
+    "accept",
+    key.inviteId,
+    key.matchId,
+    "host",
+  );
+  (released.host.operations as Record<string, unknown>)[operationId] = {
+    schemaVersion: 1,
+    status: "consumed",
+  };
+  const hold = await reserveAcceptedMaterialsOnce(
+    repository,
+    "host",
+    operationId,
+    "dust",
+    2,
+    null,
+    snapshot(10).materials,
+    () => 200,
+    new AbortController().signal,
+  );
+  assert.equal(hold.acceptedCount, 2);
+  const stranded = structuredClone(state.frozen);
+  const run = async (control: "active" | "frozen" | "unavailable") => {
+    const events: string[] = [];
+    await handleWagerSettlementQueueMessage(
+      {
+        id: "repair-held-materials",
+        timestamp: new Date(0),
+        body: task,
+        attempts: 1,
+        ack: () => {
+          events.push("ack");
+        },
+        retry: () => {
+          events.push("retry");
+        },
+      },
+      {
+        ...env,
+        WAGER_SETTLEMENT_QUEUE: {
+          ...env.WAGER_SETTLEMENT_QUEUE,
+          async send(body, options) {
+            assert.deepEqual((body as { payload: unknown }).payload, task);
+            assert.equal(
+              options?.delaySeconds,
+              WAGER_SETTLEMENT_RETRY_DELAY_SECONDS,
+            );
+            events.push("deferred");
+            return {
+              metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
+            };
+          },
+        },
+      },
+      {
+        createGameplay: () => repository,
+        createWagerReservations: () =>
+          createTestWagerReservationRuntime(repository),
+        logger: { error() {}, info() {} },
+        profileMutationsEnabled: async () => {
+          if (control === "unavailable")
+            throw new Error("profile-control-unavailable");
+          return control === "active";
+        },
+      },
+    );
+    return events;
+  };
+  for (const control of ["frozen", "unavailable"] as const) {
+    assert.deepEqual(await run(control), ["deferred", "ack"]);
+    assert.deepEqual(state.frozen, stranded);
+  }
+  assert.deepEqual(await run("active"), ["ack"]);
+  assert.deepEqual(state.frozen, released);
+  assert.deepEqual(await run("frozen"), ["ack"]);
+  assert.deepEqual(await run("active"), ["ack"]);
+  assert.deepEqual(state.frozen, released);
+  assert.deepEqual(state.wager, settled);
+  assert.deepEqual(state.mining, paid);
+  assert.equal(state.transferCalls, 1);
 });
 
 test("stops HTTP settlement when writes freeze at the claim boundary", async () => {
@@ -1169,6 +1331,7 @@ test("stops queued settlement when writes freeze before completion", async () =>
 
 test("autonomously cancels an unclaimed underfunded wager", async () => {
   const state = createRepository({
+    opponentMatch: { status: "surrendered" },
     mining: {
       "profile-host": snapshot(10),
       "profile-guest": snapshot(1),
@@ -1179,7 +1342,7 @@ test("autonomously cancels an unclaimed underfunded wager", async () => {
     kind: "wager-settlement",
     inviteId: "invite",
     matchId: "invite",
-    operationId: "a".repeat(64),
+    operationId: operationId("wager-settlement", "invite", "invite"),
     resolution: hostWinResolution,
   };
 
@@ -1198,21 +1361,25 @@ test("autonomously cancels an unclaimed underfunded wager", async () => {
 
 test("resumes insufficient-material cleanup from the durable outcome", async () => {
   const state = createRepository({
-    failFrozenOnce: true,
+    failPatchOnce: true,
     mining: {
       "profile-host": snapshot(10),
       "profile-guest": snapshot(1),
     },
     wager: { agreed: { material: "dust", count: 2 } },
   });
-  await assert.rejects(() =>
+  const before = structuredClone(state.frozen);
+  await assert.rejects(
     resolveWagerOutcome(
       identity,
       { inviteId: "invite", matchId: "invite" },
       state.repository,
       { now: () => 500, resolveResult: () => "win" },
     ),
+    /patch-failed/,
   );
+  assert.deepEqual(state.frozen, before);
+  assert.equal(state.transferOutcome, "insufficient-materials");
   const settlement = state.wager?.settlement as Record<string, unknown>;
   assert.equal(settlement.state, "pending");
   assert.equal(settlement.failureReason, null);
@@ -1452,33 +1619,26 @@ test("proposal settlement consumes a hidden accept reservation", async () => {
     { ok: true, count: 2 },
   );
 
-  const read = state.repository.readState;
-  const transact = state.repository.transactState;
-  let wagerReads = 0;
-  state.repository.readState = async (path, query, signal) => {
-    if (path === "invites/invite/wagers/invite" && ++wagerReads === 2) {
-      throw new Error("wager-read-unavailable");
-    }
-    return read(path, query, signal);
-  };
-  state.repository.transactState = async (path, updater, signal) => {
-    if (path === "invites/invite/wagers/invite") {
-      throw new Error("wager-write-unavailable");
-    }
-    return transact(path, updater, signal);
-  };
-
-  await assert.rejects(() =>
-    acceptWagerProposal(
-      { uid: "host" },
-      { inviteId: "invite", matchId: "invite" },
-      state.repository,
-    ),
+  const acceptId = await createWagerReservationOperationId(
+    "accept",
+    "invite",
+    "invite",
+    "host",
   );
+  const hold = await reserveAcceptedMaterialsOnce(
+    state.repository,
+    "host",
+    acceptId,
+    "dust",
+    2,
+    null,
+    { ...emptyMaterials(), dust: 10 },
+    () => 300,
+    new AbortController().signal,
+  );
+  assert.equal(hold.acceptedCount, 2);
   assert.equal((state.frozen.host.frozen as Record<string, number>).dust, 2);
 
-  state.repository.readState = read;
-  state.repository.transactState = transact;
   await resolveWagerOutcome(
     identity,
     { inviteId: "invite", matchId: "invite" },
@@ -1625,18 +1785,7 @@ test("rejects omitted agreement adjustments when either reservation is larger", 
       ).ok,
       true,
     );
-    const transact = state.repository.transactState;
-    state.repository.transactState = async (path, updater, signal) => {
-      const result = await transact(path, updater, signal);
-      const agreementOperation = state.wager?.agreementOperation as
-        Record<string, unknown> | undefined;
-      if (path === "invites/invite/wagers/invite" && agreementOperation) {
-        delete agreementOperation.reservationAdjustments;
-      }
-      return result;
-    };
-
-    await assert.rejects(
+    const agree = () =>
       sendWagerProposal(
         { uid: "host" },
         {
@@ -1646,14 +1795,20 @@ test("rejects omitted agreement adjustments when either reservation is larger", 
           count: accepterCount,
         },
         state.repository,
-      ),
-      /wager-agreement-lineage-unavailable|invalid-canonical-wager/,
+      );
+    assert.equal((await agree()).ok, true);
+    const operation = state.wager?.agreementOperation as Record<
+      string,
+      unknown
+    >;
+    assert.equal(operation.reservationLineageReady, true);
+    assert.ok(
+      Array.isArray(operation.reservationAdjustments) &&
+        operation.reservationAdjustments.length > 0,
     );
-    assert.notEqual(
-      (state.wager?.agreementOperation as Record<string, unknown>)
-        .reservationLineageReady,
-      true,
-    );
+    delete operation.reservationAdjustments;
+    await assert.rejects(agree(), /invalid-canonical-wager/);
+    assert.equal(state.transferCalls, 0);
   }
 });
 

@@ -4,8 +4,20 @@ import {
   createTestSessionAuth,
   createTestSessionUser,
 } from "./fixtures/connection.mjs";
-import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
+import {
+  canonicalMatch,
+  canonicalProfile,
+  required,
+} from "./fixtures/canonicalData.mjs";
+import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import { createWagerClientHarness } from "./wagerClientHarness.mjs";
+import { createTimerHandle } from "./fixtures/timerHandle.mjs";
+import {
+  harness as inviteSession,
+  response as inviteResponse,
+  snapshot as inviteSnapshot,
+  wagerRecord,
+} from "./fixtures/inviteSession.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -13,10 +25,18 @@ import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
+import {
+  APPLICATION_DATA_EPOCH,
+  MATCH_SETTLEMENT_HEADER,
+  SERVER_MATCH_SETTLEMENT,
+} from "@mons/shared/data-contract";
+import { readApplicationRelease } from "../src/session/applicationDataLifecycle.ts";
 
 registerTypeScriptTestHooks();
 
 const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
+const { FrozenMaterialsPoller } =
+  await import("../src/connection/frozenMaterialsPoller.ts");
 const { MatchSyncApiError } = await import("../src/services/matchSyncApi.ts");
 const { SessionApiError } = await import("../src/services/sessionApi.ts");
 /** @template [T=void] @returns {PromiseWithResolvers<T>} */
@@ -662,6 +682,396 @@ for (const [method, kind] of /** @type {const} */ ([
       assert.equal(required(h.live().board.own).status, "surrendered");
   });
 }
+
+/** @param {boolean} enabled */
+async function configureSettlement(enabled) {
+  await readApplicationRelease(async () =>
+    Response.json(
+      { state: "active", dataEpoch: APPLICATION_DATA_EPOCH, generation: 1 },
+      {
+        headers: enabled
+          ? { [MATCH_SETTLEMENT_HEADER]: SERVER_MATCH_SETTLEMENT }
+          : {},
+      },
+    ),
+  );
+}
+
+for (const server of [false, true]) {
+  test(`match completion waits for moves and uses ${server ? "server" : "legacy browser"} settlement`, async (t) => {
+    await configureSettlement(server);
+    t.after(() => configureSettlement(false));
+    const h = harness();
+    h.instance.isAutomatch = () => true;
+    h.instance["sameProfilePlayerUid"] = scope.playerId;
+    const navigation = t.mock.fn();
+    h.instance["navigationGamesRefreshListeners"].add(navigation);
+    h.send();
+    const done = h.instance.finishMatch(true);
+    await settle();
+    assert.equal(navigation.mock.callCount(), 0);
+    assert.equal(h.terminal.length, 0);
+    h.acknowledge(0);
+    await done;
+    assert.equal(h.records.size, 0);
+    assert.equal(navigation.mock.callCount(), 1);
+    assert.deepEqual(
+      h.terminal.map(({ kind }) => kind).sort(),
+      server ? [] : ["rating", "wager"],
+    );
+  });
+}
+
+for (const result of ["surrender", "timeout", "score", "ongoing"]) {
+  test(`initial match sync tracks only completed games without replaying writes (${result})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => {
+      h.instance.detachFromMatchSession();
+      h.instance.detachFromProfileSession();
+    });
+    const tracked = t.mock.method(h.instance["wagerClient"], "trackMatchEnd");
+    const finish = t.mock.method(h.instance, "finishMatch");
+    const pair = canonicalScoreMatchPair({ completed: result === "score" });
+    if (result === "surrender") pair.guestMatch.status = "surrendered";
+    if (result === "timeout") pair.hostMatch.timer = { state: "finished" };
+    const services = h.instance["services"];
+    const bootstrap = services.readGameBootstrapViaApi;
+    services.readGameBootstrapViaApi = async (...args) => {
+      const value = await bootstrap(...args);
+      return { ...value, match: { ...value.match, ...pair } };
+    };
+    await h.connect();
+    const { options } = required(h.events.matches[0]);
+    const initial = required(options.initialSnapshot);
+    options.onSnapshot(initial);
+    h.instance.detachFromProfileSession();
+    options.onSnapshot({
+      ...initial,
+      revision: initial.revision + 1,
+      guestMatch: canonicalMatch({ color: "black", status: "surrendered" }),
+    });
+    assert.deepEqual(
+      tracked.mock.calls.map(({ arguments: [context] }) => context),
+      result === "ongoing" ? [] : [h.context()],
+    );
+    assert.equal(finish.mock.callCount(), 0);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const action of ["surrender", "timer claim"]) {
+  for (const answer of [
+    "ongoing",
+    "ongoing as guest",
+    "missing",
+    "different opponent",
+    "finished",
+  ]) {
+    test(`a detached ${action} cancels only a verified rejection (${answer})`, async (t) => {
+      await configureSettlement(true);
+      t.after(() => configureSettlement(false));
+      const gate = deferred();
+      const pair = canonicalScoreMatchPair({ completed: false });
+      const guest = answer === "ongoing as guest";
+      const opponent = answer === "different opponent" ? "another" : "opponent";
+      if (answer === "finished") pair.hostMatch.status = "surrendered";
+      const h = harness({
+        onTerminal: async () => {
+          await gate.promise;
+          throw new Error("unconfirmed-ending");
+        },
+        reads: {
+          readMatchSyncViaApi: async (inviteId, matchId) => ({
+            ok: true,
+            snapshot: {
+              inviteId,
+              matchId,
+              revision: 2,
+              hostPlayerId: guest ? opponent : scope.playerId,
+              guestPlayerId: guest ? scope.playerId : opponent,
+              hostMatch: pair.hostMatch,
+              guestMatch: answer === "missing" ? null : pair.guestMatch,
+            },
+          }),
+        },
+      });
+      const cancel = t.mock.fn();
+      const tracked = t.mock.method(
+        h.instance["wagerClient"],
+        "trackMatchEnd",
+        () => cancel,
+      );
+      if (action === "surrender") assert.equal(h.instance.surrender(), true);
+      const result =
+        action === "surrender"
+          ? h.instance.finishMatch(false)
+          : h.instance.claimVictoryByTimer();
+      await settle();
+      assert.equal(tracked.mock.callCount(), 1);
+      assert.equal(tracked.mock.calls[0]?.arguments[0], h.live().context);
+      assert.ok(tracked.mock.calls[0]?.arguments[1] instanceof Promise);
+      if (action === "surrender")
+        assert.equal(
+          tracked.mock.calls[0]?.arguments[1],
+          h.instance["pendingSurrenders"].get(moveDeliveryStorageKey(scope))
+            ?.promise,
+        );
+      h.instance.detachFromMatchSession();
+      assert.equal(cancel.mock.callCount(), 0);
+      gate.resolve();
+      if (answer === "finished" && action === "surrender") await result;
+      else await assert.rejects(result, /unconfirmed-ending/);
+      assert.equal(
+        cancel.mock.callCount(),
+        answer === "ongoing" || guest ? 1 : 0,
+      );
+    });
+  }
+}
+
+test("a timer claim cannot follow an authentication wait into another game", async () => {
+  const h = harness();
+  const gate = deferred();
+  h.instance["ensureAuthenticated"] = () => gate.promise;
+  const pending = h.instance.claimVictoryByTimer();
+  h.activate({
+    ...h.live().context,
+    contextId: 5,
+    matchId: scope.inviteId + "2",
+  });
+  gate.resolve();
+  assert.deepEqual(await pending, { ok: false });
+  assert.equal(h.terminal.length, 0);
+});
+
+test("an ongoing readmission only retires a provisional win after its move is resolved", async (t) => {
+  await configureSettlement(true);
+  t.after(() => configureSettlement(false));
+  const h = inviteSession({ submitMove: async () => new Promise(() => {}) });
+  t.after(() => {
+    h.instance.detachFromMatchSession();
+    h.instance.detachFromProfileSession();
+  });
+  const services = h.instance["services"];
+  const bootstrap = services.readGameBootstrapViaApi;
+  const pair = canonicalScoreMatchPair({
+    completed: false,
+    hostColor: "black",
+  });
+  services.readGameBootstrapViaApi = async (...args) => {
+    const value = await bootstrap(...args);
+    return { ...value, match: { ...value.match, ...pair } };
+  };
+  await h.connect();
+  const cancel = t.mock.method(
+    h.instance["wagerClient"],
+    "cancelProvisionalEnd",
+  );
+  const win = canonicalScoreMatchPair({ hostColor: "black" }).hostMatch;
+  h.instance.sendMove(
+    required(win.flatMovesString.split("-").at(-1)),
+    win.fen,
+    "invite",
+  );
+  const done = h.instance.finishMatch(true);
+  await h.connect();
+  assert.equal(cancel.mock.callCount(), 0);
+  const delivery = required(h.events.deliveries.at(-1));
+  assert.throws(
+    () =>
+      delivery.reconcile({
+        fen: "different-position",
+        flatMovesString: pair.hostMatch.flatMovesString + "-different",
+      }),
+    /move-delivery-conflict/,
+  );
+  await assert.rejects(done, /move-delivery-conflict/);
+  await settle();
+  assert.equal(delivery.hasPendingMoves, false);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.deepEqual(cancel.mock.calls[0]?.arguments[0], h.context());
+});
+
+for (const state of /** @type {const} */ (["agreed", "settling"])) {
+  test(`a server wager held for review while ${state} never shows a winner in live or historical views`, async (t) => {
+    await configureSettlement(true);
+    t.after(() => configureSettlement(false));
+    const pending = wagerRecord({
+      state,
+      agreed: {
+        material: "dust",
+        count: 3,
+        total: 6,
+        proposerId: "host",
+        accepterId: "guest",
+        acceptedAt: 1,
+      },
+    });
+    const wagers = { invite: pending };
+    const h = inviteSession({ wagers });
+    t.after(() => {
+      h.instance.detachFromMatchSession();
+      h.instance.detachFromProfileSession();
+    });
+    await h.connect();
+    await h.instance.finishMatch(true);
+    assert.deepEqual(h.wager(), pending);
+    for (const revision of [1, 2, 3]) {
+      required(h.wagerChannel()).emit({ inviteId: "invite", revision, wagers });
+      assert.deepEqual(h.wager(), pending);
+    }
+    assert.equal(h.instance.sendRematchProposal(), true);
+    await settle();
+    assert.equal(h.context()?.matchId, "invite1");
+    h.instance.setWagerViewMatchId("invite");
+    assert.deepEqual(h.wager(), pending);
+    assert.ok(h.events.wagerStates.every(({ state }) => !state?.resolved));
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+test("a rematch applies earlier payouts after profile hydration, even when returning home", async (t) => {
+  await configureSettlement(true);
+  t.after(() => configureSettlement(false));
+  for (const current of [true, false]) {
+    const gate = deferred();
+    const prior = canonicalProfile({
+      mining: {
+        lastRockDate: null,
+        materials: { dust: 8, ice: 0, gum: 0, slime: 0, metal: 0 },
+      },
+    });
+    const latest = canonicalProfile({
+      mining: {
+        lastRockDate: null,
+        materials: { dust: 5, ice: 0, gum: 0, slime: 0, metal: 0 },
+      },
+    });
+    /** @type {{ poll?: () => void }} */
+    const timer = {};
+    const h = inviteSession({
+      initial: inviteResponse(inviteSnapshot(approvedRematches())),
+      createFrozenPoller: (options) =>
+        new FrozenMaterialsPoller({
+          ...options,
+          setTimer: (callback) => {
+            timer.poll = callback;
+            return createTimerHandle();
+          },
+          clearTimer: () => {
+            delete timer.poll;
+          },
+        }),
+      wagers: {
+        invite: wagerRecord({
+          state: "settled",
+          resolved: {
+            material: "dust",
+            count: 3,
+            total: 6,
+            winnerId: "guest",
+            loserId: "host",
+            resolvedAt: 1,
+          },
+        }),
+      },
+    });
+    t.after(() => {
+      h.instance.detachFromMatchSession();
+      h.instance.detachFromProfileSession();
+    });
+    const services = h.instance["services"];
+    const apply = t.mock.fn(
+      (/** @type {typeof prior.mining | null | undefined} */ _mining) => true,
+    );
+    services.rocksMiningService.getRevision = () => apply.mock.callCount();
+    services.rocksMiningService.setFromServer = apply;
+    services.didGetPlayerProfile = (profile, _, own) => {
+      if (own) apply(profile.mining);
+    };
+    const readBalance = t.mock.fn(async () => latest);
+    h.instance["wagerClient"]["dependencies"].api.readWagerFrozenViaApi =
+      async ({ playerUid }) => ({
+        ok: true,
+        playerUid,
+        revision: 2,
+        frozen: { ...latest.mining.materials, dust: 0 },
+      });
+    h.instance["getPlayerProfileWithRetry"] = async (uid) => {
+      if (uid === "host") {
+        await gate.promise;
+        return prior;
+      }
+      return uid === "login" ? readBalance() : null;
+    };
+    await h.connect();
+    assert.equal(h.context()?.matchId, "invite1");
+    assert.equal(readBalance.mock.callCount(), 0);
+    if (!current) h.instance.detachFromMatchSession();
+    gate.resolve();
+    await settle();
+    if (current) required(timer.poll)();
+    await settle();
+    assert.equal(readBalance.mock.callCount(), 1);
+    assert.deepEqual(
+      apply.mock.calls.map((call) => call.arguments[0]),
+      current ? [prior.mining, latest.mining] : [latest.mining],
+    );
+  }
+});
+
+test("server settlement waits for the captured surrender and refreshes only current views", async (t) => {
+  await configureSettlement(true);
+  t.after(() => configureSettlement(false));
+  const surrender = deferred();
+  const h = harness({ onTerminal: () => surrender.promise });
+  h.instance.getCurrentInviteEventId = () => "event";
+  const events = t.mock.method(h.instance["eventClient"], "refreshAfterMatch");
+  const navigation = t.mock.fn();
+  h.instance["navigationGamesRefreshListeners"].add(navigation);
+  assert.equal(h.instance.surrender(), true);
+  const done = h.instance.finishMatch(false);
+  await settle();
+  assert.equal(events.mock.callCount(), 0);
+  assert.equal(navigation.mock.callCount(), 0);
+  surrender.resolve();
+  await done;
+  assert.deepEqual(
+    events.mock.calls.map(({ arguments: args }) => args),
+    [["event"]],
+  );
+  assert.equal(navigation.mock.callCount(), 1);
+  assert.deepEqual(
+    h.terminal.map(({ kind }) => kind),
+    ["surrender"],
+  );
+});
+
+test("server settlement does not update a rematch or a replacement user", async (t) => {
+  await configureSettlement(true);
+  t.after(() => configureSettlement(false));
+  for (const replacement of ["session", "rematch"]) {
+    const h = harness();
+    const pending = deferred();
+    h.instance["flushPendingMoves"] = () => pending.promise;
+    const navigation = t.mock.fn();
+    h.instance["navigationGamesRefreshListeners"].add(navigation);
+    const done = h.instance.finishMatch(true);
+    if (replacement === "session") h.sessionAuth.emit(user("login"));
+    else
+      h.activate({
+        ...h.live().context,
+        contextId: 5,
+        matchId: scope.inviteId + "2",
+      });
+    pending.resolve();
+    if (replacement === "session")
+      await assert.rejects(done, /authentication-changed/);
+    else await done;
+    assert.equal(navigation.mock.callCount(), 0);
+    assert.deepEqual(h.terminal, []);
+  }
+});
 
 const endingActions = /** @type {const} */ ([
   [

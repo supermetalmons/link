@@ -240,7 +240,7 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
 export function readWagerFrozenViaApi(
   request: WagerFrozenReadRequest,
   tokenProvider: AuthTokenProvider,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; inventory?: boolean } = {},
 ): Promise<WagerFrozenReadResponse> {
   if (!isWagerFrozenReadRequest(request)) {
     return Promise.reject(
@@ -248,7 +248,9 @@ export function readWagerFrozenViaApi(
     );
   }
   return gameplayMutation(
-    WAGER_FROZEN_READ_PATH,
+    options.inventory
+      ? `${WAGER_FROZEN_READ_PATH}?inventory=1`
+      : WAGER_FROZEN_READ_PATH,
     request,
     tokenProvider,
     (value): value is WagerFrozenReadResponse =>

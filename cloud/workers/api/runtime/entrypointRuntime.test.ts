@@ -345,10 +345,12 @@ describe("Worker entrypoint", () => {
     expect(unrelated.retries).toEqual([]);
   });
 
-  it("routes completed and stale wagers past frozen or unreadable global profile gates", async () => {
+  it("defers only wagers with outstanding repairs when profile writes are frozen or unreadable", async () => {
     for (const control of ["frozen", "unreadable"] as const) {
-      for (const status of ["completed", "stale"] as const) {
+      for (const status of ["completed", "stale", "repair"] as const) {
         let stateReads = 0;
+        let holdReads = 0;
+        const deferred: unknown[] = [];
         const environment = withProfileControl(
           TELEGRAM_TEST_ENV as unknown as Env,
           "frozen",
@@ -366,7 +368,7 @@ describe("Worker entrypoint", () => {
                 version: 2,
                 kind: "proposals",
                 state: "completed",
-                operationId: (status === "completed" ? "a" : "b").repeat(64),
+                operationId: (status === "stale" ? "b" : "a").repeat(64),
                 fingerprint: "settlement-fingerprint",
                 claimedAtMs: 1,
                 completedAtMs: 2,
@@ -391,7 +393,8 @@ describe("Worker entrypoint", () => {
             ) {
               throw new Error("profile-control-unavailable");
             }
-            if (!query.includes("wager_state_activation")) {
+            const holds = query.includes("wager_frozen_operations_canonical");
+            if (!holds && !query.includes("wager_state_activation")) {
               return base.prepare(query);
             }
             const fallback = base.prepare(query);
@@ -401,6 +404,10 @@ describe("Worker entrypoint", () => {
               run: fallback.run.bind(fallback),
               bind: () => statement,
               first: async <T>() => {
+                if (holds) {
+                  holdReads++;
+                  return { repair: Number(status === "repair") } as T;
+                }
                 stateReads += 1;
                 return state as T;
               },
@@ -426,8 +433,11 @@ describe("Worker entrypoint", () => {
             PROFILE_DB: database,
             WAGER_SETTLEMENT_QUEUE: {
               ...TELEGRAM_TEST_ENV.WAGER_SETTLEMENT_QUEUE,
-              send: async () => {
-                throw new Error("unexpected-wager-deferral");
+              send: async (body) => {
+                deferred.push(canonicalQueuePayloadFixture(body));
+                return {
+                  metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
+                };
               },
             },
             get TELEGRAM_DB(): D1Database {
@@ -442,6 +452,10 @@ describe("Worker entrypoint", () => {
           },
         );
         expect(stateReads).toBeGreaterThan(0);
+        expect(holdReads).toBe(status === "stale" ? 0 : 1);
+        expect(deferred).toEqual(
+          status === "repair" ? [tracked.message.body] : [],
+        );
         expect(tracked.acknowledgements()).toBe(1);
         expect(tracked.retries).toEqual([]);
       }

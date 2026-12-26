@@ -270,6 +270,8 @@ function fixture(route: RouteCase) {
       transactPath: unexpected,
     }),
     wagers: {
+      readAgreementFunding: unexpected,
+      needsReservationRepair: unexpected,
       readWager: unexpected,
       readWagerSnapshot: unexpected,
     },

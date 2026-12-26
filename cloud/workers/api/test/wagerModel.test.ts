@@ -71,9 +71,9 @@ const claim = {
   },
   operationId,
   now: 200,
-  acceptReservationOperationIdByUid: {
-    host: reservationOperationId,
-    guest: opponentReservationOperationId,
+  reservationOperationIdsByUid: {
+    host: { accept: "a".repeat(64), send: "c".repeat(64) },
+    guest: { accept: "b".repeat(64), send: "d".repeat(64) },
   },
 };
 function proposed(): WagerRecord {
@@ -255,7 +255,9 @@ test("blocked records reject every mutation and retain all reservations", async 
   );
   assert.deepEqual(wager, before);
   const repository = {
-    wagers: { readWager: async () => wager },
+    wagers: {
+      readWagerSnapshot: async () => ({ wager, resolutionMarker: null }),
+    },
   };
   const task = {
     kind: "wager-settlement" as const,

@@ -144,7 +144,12 @@ export const wagerRoutes = [
           );
         }
       }
-      const balance = await reservations.readBalance(body.playerUid);
+      const inventory =
+        new URL(runtime.request.url).searchParams.get("inventory") === "1";
+      const balance = await reservations.readBalance(
+        body.playerUid,
+        inventory ? identity.uid : undefined,
+      );
       const response = { ok: true, playerUid: body.playerUid, ...balance };
       if (!isWagerFrozenReadResponse(response)) {
         throw new AuthApiFailure(

@@ -5,6 +5,8 @@ import {
   uncheckedMatchStorageFixture,
 } from "./canonicalMatchTestFixture.ts";
 import { env } from "cloudflare:workers";
+import { Game } from "mons-rules";
+import { canonicalScoreMatchPair } from "../../../../test/fixtures/completedMatchPair.mjs";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MatchStateStore } from "../src/matchStateStore.ts";
@@ -44,12 +46,12 @@ function fixture(
   work: (
     input: MatchStateSyncReadRequest,
     storage: DurableObjectStorage,
-  ) => void,
+  ) => void | Promise<void>,
 ) {
   const inviteId = `sync-read-${crypto.randomUUID()}`;
   const room = env.INVITE_REACTIONS.getByName(inviteId);
   return runInDurableObject(room, (_instance, state) => {
-    work(
+    return work(
       {
         inviteId,
         epoch: 1,
@@ -93,10 +95,65 @@ function createPair(store: MatchStateStore, input: MatchStateSyncReadRequest) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("conditional canonical sync reads", () => {
-  it("checks authority and revision without reading or parsing unchanged records", async () => {
-    await fixture((input, storage) => {
+  it("reads only the actor on consecutive ordinary moves and reopens the pair for scoring", async () => {
+    await fixture(async (input, storage) => {
       const { store, calls } = observedStore(storage);
-      const created = createPair(store, input);
+      const game = new Game();
+      const players = { white: input.playerId, black: input.opponentId! };
+      await store.createRecords({
+        ...input,
+        records: Object.entries(players).map(([color, playerId]) => ({
+          playerId,
+          matchId: input.matchId,
+          marker: playerId,
+          value: matchDocumentFixture({ color, fen: game.toFen() }),
+        })),
+      });
+      const { hostMatch, guestMatch } = canonicalScoreMatchPair();
+      const moves = {
+        white: hostMatch.flatMovesString.split("-"),
+        black: guestMatch.flatMovesString.split("-"),
+      };
+      const history = { white: "", black: "" };
+      const count = moves.white.length + moves.black.length;
+      for (let index = 0; index < count; index++) {
+        const color = game.activeColor;
+        const action = moves[color].shift()!;
+        const previousFlatMovesString = history[color];
+        history[color] = [previousFlatMovesString, action]
+          .filter(Boolean)
+          .join("-");
+        expect(game.playFen(action).kind).toBe("complete");
+        calls.length = 0;
+        await store.move({
+          inviteId: input.inviteId,
+          matchId: input.matchId,
+          epoch: input.epoch,
+          playerId: players[color],
+          previousFlatMovesString,
+          flatMovesString: history[color],
+          fen: game.toFen(),
+        });
+        const reads = calls.filter(
+          ({ query }) =>
+            query.startsWith("SELECT") &&
+            query.includes("FROM match_state_records_canonical"),
+        );
+        expect(reads).toHaveLength(1);
+        expect(reads[0]!.cursor.rowsRead).toBe(
+          index === 0 || game.winner ? 2 : 1,
+        );
+        expect(store.completions.nextAt() !== null).toBe(index === count - 1);
+      }
+      expect(game.winner).toBe("black");
+      await storage.deleteAlarm();
+    });
+  });
+
+  it("checks authority and revision without reading or parsing unchanged records", async () => {
+    await fixture(async (input, storage) => {
+      const { store, calls } = observedStore(storage);
+      const created = await createPair(store, input);
       const claim = timerClaimFixture({ inviteId: input.inviteId });
       storage.sql.exec(
         "INSERT INTO match_state_claims_canonical(match_id, value_json) VALUES (?, ?)",
@@ -148,9 +205,9 @@ describe("conditional canonical sync reads", () => {
   });
 
   it("reads records synchronously when cold or changed and never loads claims", async () => {
-    await fixture((input, storage) => {
+    await fixture(async (input, storage) => {
       const { store, calls } = observedStore(storage);
-      const created = createPair(store, input);
+      const created = await createPair(store, input);
       storage.sql.exec(
         "INSERT INTO match_state_claims_canonical(match_id, value_json) VALUES (?, ?)",
         input.matchId,
@@ -181,7 +238,7 @@ describe("conditional canonical sync reads", () => {
         "DELETE FROM match_state_claims_canonical WHERE match_id = ?",
         input.matchId,
       );
-      store.move({
+      await store.move({
         inviteId: input.inviteId,
         epoch: input.epoch,
         matchId: input.matchId,
@@ -217,9 +274,9 @@ describe("conditional canonical sync reads", () => {
   });
 
   it("matches requested players by ID, including missing or reversed players", async () => {
-    await fixture((input, storage) => {
+    await fixture(async (input, storage) => {
       const { store } = observedStore(storage);
-      const { records } = createPair(store, input);
+      const { records } = await createPair(store, input);
       const host = records[0]!.value;
       const guest = records[1]!.value;
       for (const [playerId, opponentId, playerMatch, opponentMatch] of [
@@ -245,9 +302,9 @@ describe("conditional canonical sync reads", () => {
   });
 
   it("decodes only requested records and reads claims only on full pair reads", async () => {
-    await fixture((input, storage) => {
+    await fixture(async (input, storage) => {
       const { store } = observedStore(storage);
-      createPair(store, input);
+      await createPair(store, input);
       uncheckedMatchStorageFixture(storage, "records");
       uncheckedMatchStorageFixture(storage, "claims");
       storage.sql.exec(
@@ -274,9 +331,9 @@ describe("conditional canonical sync reads", () => {
   });
 
   it("supports retained revision-zero and missing records without treating cold reads as unchanged", async () => {
-    await fixture((input, storage) => {
+    await fixture(async (input, storage) => {
       const { store } = observedStore(storage);
-      createPair(store, input);
+      await createPair(store, input);
       storage.sql.exec(
         "DELETE FROM match_state_revisions_canonical WHERE match_id = ?",
         input.matchId,
@@ -318,9 +375,9 @@ describe("conditional canonical sync reads", () => {
   });
 
   it("validates authority and targets before accepting a matching revision", async () => {
-    await fixture((input, storage) => {
+    await fixture(async (input, storage) => {
       const { store, calls } = observedStore(storage);
-      createPair(store, input);
+      await createPair(store, input);
       const known = { ...input, knownRevision: store.readPair(input).revision };
       const invalid = [
         { epoch: input.epoch + 1 },
@@ -352,7 +409,7 @@ describe("conditional canonical sync reads", () => {
   });
 
   it("rejects invalid revision hints before any storage reads", async () => {
-    await fixture((input, storage) => {
+    await fixture(async (input, storage) => {
       const { store, calls } = observedStore(storage);
       for (const knownRevision of [
         -1,

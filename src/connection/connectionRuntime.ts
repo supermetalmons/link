@@ -14,6 +14,7 @@ import type {
 } from "@mons/shared/appearance";
 import type { Aura } from "@mons/shared/appearance";
 import type { SessionUser } from "../session/sessionAuth";
+import { serverSettlesMatches } from "../session/applicationDataLifecycle";
 import { invalidateInitialIdentity } from "../services/initialIdentityBootstrap";
 import type {
   Invite,
@@ -142,7 +143,7 @@ import {
   type AuthTokenProvider,
 } from "../services/authApi";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
-import { isCompletedMatchPair } from "./matchCompletion";
+import { isCompletedMatchPair, matchPairState } from "./matchCompletion";
 import { seedAutomatchGameBootstrap } from "../services/initialGameBootstrap";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { MatchPresentation } from "@mons/shared/match-presentation";
@@ -155,7 +156,10 @@ import {
 import { WagerClient, type WagerOwner } from "./wagerClient";
 import { ProfileClient } from "./profileClient";
 import { AutomatchClient } from "./automatchClient";
-import type { MatchRuntimeContext } from "./matchRuntimeContext";
+import type {
+  MatchRuntimeContext,
+  WritableMatchRuntimeContext,
+} from "./matchRuntimeContext";
 import { showNotificationBanner } from "../ui/identity/profileUiPort";
 import { createPollingAuthTokenProvider } from "./pollingAuthTokenProvider";
 import type { ConnectionServices } from "./browserConnectionServices";
@@ -189,6 +193,11 @@ interface NavigationGamesPageResult {
 type InviteRecovery = {
   inviteId: string;
   user: SessionUser | null;
+};
+
+type PendingSurrender = {
+  promise: Promise<boolean>;
+  cancelEnd?: () => void;
 };
 
 export class Connection {
@@ -228,6 +237,7 @@ export class Connection {
     uid: string;
     sessionEpoch: number;
     refreshRequested: boolean;
+    done: Promise<void>;
   } | null = null;
 
   private nextContextId = 1;
@@ -249,7 +259,7 @@ export class Connection {
   } | null = null;
   private readonly rematchEndDeliveries = new Map<string, RematchEndDelivery>();
   private readonly journals: MoveJournals;
-  private readonly pendingSurrenders = new Map<string, Promise<void>>();
+  private readonly pendingSurrenders = new Map<string, PendingSurrender>();
   private readonly pendingMatchCompletions = new Map<
     string,
     {
@@ -350,6 +360,7 @@ export class Connection {
     const key = scope && moveDeliveryStorageKey(scope);
     const delivery =
       scope && seed.myMatch ? this.journals.open(scope, seed.myMatch) : null;
+    let checkedCompletionRevision = -1;
     const live = new LiveMatchSession(
       seed,
       {
@@ -363,7 +374,42 @@ export class Connection {
         addWakeListener: this.addSocketWakeListener,
         profile: (uid, active) => this.getPlayerProfileWithRetry(uid, active),
         observeCompletion: (snapshot) => {
-          if (key) this.pendingMatchCompletions.get(key)?.observe(snapshot);
+          if (!key) return;
+          this.pendingMatchCompletions.get(key)?.observe(snapshot);
+          if (
+            actorUid !== this.sameProfilePlayerUid ||
+            snapshot.revision <= checkedCompletionRevision
+          )
+            return;
+          const initial = checkedCompletionRevision < 0;
+          checkedCompletionRevision = snapshot.revision;
+          const phase = matchPairState(snapshot);
+          if (phase === "unknown" || (!initial && phase === "ongoing")) return;
+          const writable = this.requireWritableContext(
+            matchId,
+            "observeCompletion",
+          );
+          if (!writable) return;
+          if (phase === "completed") {
+            this.wagerClient.trackMatchEnd(writable);
+            return;
+          }
+          const actor =
+            actorUid === snapshot.hostPlayerId
+              ? snapshot.hostMatch
+              : snapshot.guestMatch;
+          const local = this.myMatch;
+          if (
+            actor &&
+            local &&
+            local.status === "active" &&
+            local.timer.state !== "finished" &&
+            actor.fen === local.fen &&
+            actor.flatMovesString === local.flatMovesString &&
+            !delivery?.hasPendingMoves &&
+            !this.pendingSurrenders.has(key)
+          )
+            this.wagerClient.cancelProvisionalEnd(writable);
         },
         delivery,
         rematchEnd: () => this.getRematchEndDelivery(loginUid, inviteId),
@@ -533,6 +579,17 @@ export class Connection {
       },
       ...this.services.wager,
       mining: this.services.rocksMiningService,
+      serverSettlesMatches,
+      pendingProfileHydration: () => {
+        const pending = this.sameProfileHydrationRequest;
+        return pending &&
+          pending.uid === this.sameProfilePlayerUid &&
+          pending.sessionEpoch === this.sessionEpoch
+          ? pending.done
+          : undefined;
+      },
+      readSettlementProfile: (uid, current) =>
+        this.getPlayerProfileWithRetry(uid, current),
       onInitialWagers: this.services.didReceiveInitialWagers,
       onReloadRequired: () =>
         showNotificationBanner(
@@ -1958,33 +2015,75 @@ export class Connection {
     }
   }
 
+  private async readMatchEndAfterError(
+    { inviteId, matchId, actorUid }: WritableMatchRuntimeContext,
+    opponentId: string,
+    tokenProvider: ReturnType<typeof createUserBoundAuthTokenProvider>,
+  ) {
+    tokenProvider.assertCurrentUser();
+    const { snapshot } = await this.services.readMatchSyncViaApi(
+      inviteId,
+      matchId,
+      tokenProvider,
+    );
+    tokenProvider.assertCurrentUser();
+    const players = [snapshot.hostPlayerId, snapshot.guestPlayerId];
+    if (
+      snapshot.inviteId !== inviteId ||
+      snapshot.matchId !== matchId ||
+      !opponentId ||
+      !players.includes(actorUid) ||
+      !players.includes(opponentId)
+    )
+      return null;
+    const actor =
+      snapshot.hostPlayerId === actorUid
+        ? snapshot.hostMatch
+        : snapshot.guestMatch;
+    return actor && { actor, phase: matchPairState(snapshot) };
+  }
+
   public async claimVictoryByTimer(): Promise<
     ClaimMatchVictoryByTimerResponse | { ok: false }
   > {
+    const context = this.requireWritableContext(
+      undefined,
+      "claimVictoryByTimer",
+    );
+    if (!context) return { ok: false };
     try {
       await this.ensureAuthenticated();
-      const writableContext = this.requireWritableContext(
-        undefined,
-        "claimVictoryByTimer",
-      );
-      if (!writableContext) {
-        return { ok: false };
-      }
-      const opponentId = this.getOpponentId(writableContext.actorUid);
+      if (this.activeContext !== context) return { ok: false };
+      const opponentId = this.getOpponentId(context.actorUid);
       const tokenProvider = this.getUserBoundAuthTokenProvider(
-        writableContext.loginUid,
+        context.loginUid,
       );
-      await this.flushPendingMoves(writableContext);
+      await this.flushPendingMoves(context);
       tokenProvider.assertCurrentUser();
-      return this.services.claimMatchVictoryByTimerViaApi(
-        {
-          playerId: writableContext.actorUid,
-          opponentId,
-          matchId: writableContext.matchId,
-          inviteId: writableContext.inviteId,
-        },
-        tokenProvider,
-      );
+      let cancelEnd: (() => void) | undefined;
+      const claim = this.services
+        .claimMatchVictoryByTimerViaApi(
+          {
+            playerId: context.actorUid,
+            opponentId,
+            matchId: context.matchId,
+            inviteId: context.inviteId,
+          },
+          tokenProvider,
+        )
+        .catch(async (error: unknown) => {
+          if (cancelEnd) {
+            const result = await this.readMatchEndAfterError(
+              context,
+              opponentId,
+              tokenProvider,
+            ).catch(() => null);
+            if (result?.phase === "ongoing") cancelEnd();
+          }
+          throw error;
+        });
+      cancelEnd = this.wagerClient.trackMatchEnd(context, claim);
+      return claim;
     } catch (error) {
       this.services.console.error("Error claiming victory by timer:", error);
       throw error;
@@ -2229,6 +2328,39 @@ export class Connection {
     });
   }
 
+  public async finishMatch(won: boolean): Promise<void> {
+    const context = this.requireWritableContext(undefined, "finishMatch");
+    if (!context) return;
+    const surrender = this.pendingSurrenders.get(
+      moveDeliveryStorageKey(moveScope(context)),
+    );
+    const legacy = serverSettlesMatches ? null : this.resolveWagerOutcome(won);
+    const write =
+      surrender?.promise ??
+      legacy ??
+      this.flushPendingMoves(context, { requireCurrentContext: false });
+    const cancelEnd = this.wagerClient.trackMatchEnd(context, write);
+    if (surrender && cancelEnd) surrender.cancelEnd = cancelEnd;
+    if (legacy) {
+      await Promise.allSettled([
+        legacy,
+        ...(this.isAutomatch() ? [this.updateRatings()] : []),
+      ]);
+      return;
+    }
+    const token = this.getUserBoundAuthTokenProvider(context.loginUid);
+    if ((await write) === false) return;
+    token.assertCurrentUser();
+    if (
+      context !== this.activeContext ||
+      !this.isSessionEpochActive(context.sessionEpoch)
+    )
+      return;
+    const eventId = this.getCurrentInviteEventId();
+    if (eventId) this.eventClient.refreshAfterMatch(eventId);
+    this.notifyNavigationGamesChanged();
+  }
+
   public async updateRatings(): Promise<RatingUpdateResponse> {
     let retainRecovery = false;
     let recovering = false;
@@ -2245,7 +2377,8 @@ export class Connection {
       const opponentId = this.getOpponentId(writableContext.actorUid);
       const eventId = this.getCurrentInviteEventId();
       const completionKey = moveDeliveryStorageKey(moveScope(writableContext));
-      const pendingSurrender = this.pendingSurrenders.get(completionKey);
+      const pendingSurrender =
+        this.pendingSurrenders.get(completionKey)?.promise;
       const tokenProvider = this.getUserBoundAuthTokenProvider(
         writableContext.loginUid,
       );
@@ -2409,6 +2542,7 @@ export class Connection {
       uid,
       sessionEpoch: expectedEpoch,
       refreshRequested: false,
+      done: Promise.resolve(),
     };
     this.sameProfileHydrationRequest = request;
     const isHydrationActive = () =>
@@ -2420,7 +2554,16 @@ export class Connection {
       reuseInitialIdentity && initialUser?.uid === uid;
     let canApplyProfile = () => true;
     const loadProfile = async (): Promise<PlayerProfile | null> => {
-      if (canUseInitialIdentity) {
+      const profileId = this.getLocalProfileId();
+      const mine =
+        profileId && this.services.rocksMiningService.getPendingMine(profileId);
+      if (mine) {
+        await mine;
+        canApplyProfile = () =>
+          this.auth.currentUser === initialUser &&
+          this.getLocalProfileId() === profileId;
+        if (!canApplyProfile()) return null;
+      } else if (canUseInitialIdentity) {
         const pendingIdentity = this.services.peekInitialIdentity(initialUser);
         if (pendingIdentity) {
           try {
@@ -2456,7 +2599,7 @@ export class Connection {
       if (!isHydrationActive()) return null;
       return this.getPlayerProfileWithRetry(uid, isHydrationActive);
     };
-    loadProfile()
+    request.done = loadProfile()
       .then((profile) => {
         if (
           !profile ||
@@ -2590,6 +2733,7 @@ export class Connection {
         return false;
       }
     };
+    const opponentId = this.getOpponentId(actorUid);
     this.myMatch.status = "surrendered";
     const surrenderKey = moveDeliveryStorageKey(scope);
     const pending = this.flushPendingMoves(writableContext, {
@@ -2603,39 +2747,26 @@ export class Connection {
           )
           .then(() => true)
           .catch(async (error) => {
-            tokenProvider.assertCurrentUser();
-            const { snapshot } = await this.services.readMatchSyncViaApi(
-              inviteId,
-              matchId,
+            const result = await this.readMatchEndAfterError(
+              writableContext,
+              opponentId,
               tokenProvider,
             );
-            tokenProvider.assertCurrentUser();
-            const actorMatch =
-              snapshot.hostPlayerId === actorUid
-                ? snapshot.hostMatch
-                : snapshot.guestPlayerId === actorUid
-                  ? snapshot.guestMatch
-                  : null;
-            if (
-              snapshot.inviteId !== inviteId ||
-              snapshot.matchId !== matchId ||
-              !actorMatch ||
-              !isCompletedMatchPair(snapshot)
-            )
-              throw error;
-            return actorMatch.status === "surrendered";
+            if (result?.phase === "ongoing") attempt.cancelEnd?.();
+            if (result?.phase !== "completed") throw error;
+            return result.actor.status === "surrendered";
           }),
       )
       .then((surrendered) => {
         tokenProvider.assertCurrentUser();
         if (!surrendered) {
           this.journals.recover(scope);
-          return;
+          return false;
         }
         this.journals.confirmSurrender(scope);
         if (!requestIsCurrent()) {
           this.journals.recover(scope);
-          return;
+          return false;
         }
         this.logContextEvent("ctx.write.success", {
           reason: "surrender",
@@ -2645,8 +2776,10 @@ export class Connection {
           contextId,
           sessionEpoch,
         });
+        return true;
       });
-    this.pendingSurrenders.set(surrenderKey, pending);
+    const attempt: PendingSurrender = { promise: pending };
+    this.pendingSurrenders.set(surrenderKey, attempt);
     void pending
       .catch((error) => {
         if (!requestIsCurrent()) return;
@@ -2662,7 +2795,7 @@ export class Connection {
         this.live?.recover(requestIsCurrent);
       })
       .finally(() => {
-        if (this.pendingSurrenders.get(surrenderKey) === pending)
+        if (this.pendingSurrenders.get(surrenderKey) === attempt)
           this.pendingSurrenders.delete(surrenderKey);
       });
     return true;

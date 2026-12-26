@@ -42,6 +42,8 @@ export type MatchStatePairRequest = MatchStateRecordRequest & {
 
 export type MatchStatePair = MatchStatePairRequest & {
   revision: number;
+  ratingDisposition?: "waiting" | "review";
+  outcomeUnderReview?: true;
   playerMatch: RetainedMatchValue;
   opponentMatch: RetainedMatchValue;
   claim: RetainedTimerClaim;

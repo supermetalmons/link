@@ -1,5 +1,10 @@
-import type { IdleMatchTimer, MatchTimer } from "./timers.js";
+import {
+  isMatchTimer,
+  type IdleMatchTimer,
+  type MatchTimer,
+} from "./timers.js";
 import type { Aura, EmojiId } from "./appearance.js";
+import type { PlayerColor } from "./ids.js";
 export type MatchSeedRecord<TGameVariant extends string = string> = {
   gameVariant: TGameVariant;
   fen: string;
@@ -40,6 +45,40 @@ export type MatchHistoryRecord = {
   color?: unknown;
   fen?: unknown;
   flatMovesString?: unknown;
+};
+
+export type MatchOutcomeRecord = MatchHistoryRecord & {
+  status?: unknown;
+  timer?: unknown;
+};
+
+export type MatchWinnerResolution =
+  | {
+      winner: "player" | "opponent";
+      reason: "surrender-or-timer" | "winner-color";
+    }
+  | {
+      winner: null;
+      reason:
+        | "missing-match"
+        | "missing-color"
+        | "invalid-colors"
+        | "missing-fen"
+        | "invalid-game"
+        | "conflicting-results"
+        | "pending";
+    };
+
+type MatchRules = {
+  Game: {
+    fromFen(
+      fen: string,
+    ): { readonly winner: PlayerColor | undefined } | undefined;
+  };
+  resolveMatch: (
+    submission: Record<PlayerColor, { fen: string; moves: readonly string[] }>,
+  ) =>
+    { kind: "winner"; winner: PlayerColor } | { kind: "ongoing" | "invalid" };
 };
 
 const CONTROLLER_VERSION = 2;
@@ -102,6 +141,82 @@ function buildFreshMatchRecord<
 
 function movesFromFlatString(value: unknown): string[] {
   return typeof value !== "string" || value === "" ? [] : value.split("-");
+}
+
+function submission(fen: string, record: MatchHistoryRecord) {
+  return {
+    fen,
+    get moves() {
+      return movesFromFlatString(record.flatMovesString);
+    },
+  };
+}
+
+export function resolveMatchOutcome(
+  player: MatchOutcomeRecord | null | undefined,
+  opponent: MatchOutcomeRecord | null | undefined,
+  rules: MatchRules,
+): MatchWinnerResolution {
+  if (!player || !opponent) return { winner: null, reason: "missing-match" };
+  const lost =
+    player.status === "surrendered" ||
+    (isMatchTimer(opponent.timer) && opponent.timer.state === "finished");
+  const won =
+    opponent.status === "surrendered" ||
+    (isMatchTimer(player.timer) && player.timer.state === "finished");
+  if (won && lost) return { winner: null, reason: "conflicting-results" };
+  const score = resolveScore(player, opponent, rules);
+  if (!won && !lost) return score;
+  const winner = won ? "player" : "opponent";
+  if (score.winner && score.winner !== winner)
+    return { winner: null, reason: "conflicting-results" };
+  return { winner, reason: "surrender-or-timer" };
+}
+
+function resolveScore(
+  player: MatchHistoryRecord,
+  opponent: MatchHistoryRecord,
+  { Game, resolveMatch }: MatchRules,
+): MatchWinnerResolution {
+  if (
+    (player.color !== "white" && player.color !== "black") ||
+    (opponent.color !== "white" && opponent.color !== "black")
+  )
+    return { winner: null, reason: "missing-color" };
+  if (player.color === opponent.color)
+    return { winner: null, reason: "invalid-colors" };
+  if (
+    typeof player.fen !== "string" ||
+    !player.fen ||
+    typeof opponent.fen !== "string" ||
+    !opponent.fen
+  )
+    return { winner: null, reason: "missing-fen" };
+
+  const own = submission(player.fen, player);
+  const other = submission(opponent.fen, opponent);
+  const result = resolveMatch(
+    player.color === "white"
+      ? { white: own, black: other }
+      : { white: other, black: own },
+  );
+  if (result.kind === "winner") {
+    const [winner, loser] =
+      result.winner === player.color ? [own, other] : [other, own];
+    if (
+      Game.fromFen(winner.fen)?.winner !== result.winner ||
+      !Game.fromFen(loser.fen)
+    )
+      return { winner: null, reason: "invalid-game" };
+    return {
+      winner: result.winner === player.color ? "player" : "opponent",
+      reason: "winner-color",
+    };
+  }
+  return {
+    winner: null,
+    reason: result.kind === "invalid" ? "invalid-game" : "pending",
+  };
 }
 
 function buildOrderedMoveHistory(

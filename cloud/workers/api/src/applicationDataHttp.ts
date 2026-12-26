@@ -3,6 +3,8 @@ import {
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_STATUS_HEADER,
   APPLICATION_RELEASE_PATH,
+  MATCH_SETTLEMENT_HEADER,
+  SERVER_MATCH_SETTLEMENT,
   hasApplicationDataEpoch,
   hasApplicationSocketEpoch,
   type ApplicationContractFailure,
@@ -64,6 +66,10 @@ function applicationReleaseResponse(
     headers: {
       "Cache-Control": "no-store, no-cache, must-revalidate",
       "Access-Control-Allow-Origin": "*",
+      ...(active && {
+        [MATCH_SETTLEMENT_HEADER]: SERVER_MATCH_SETTLEMENT,
+        "Access-Control-Expose-Headers": MATCH_SETTLEMENT_HEADER,
+      }),
       "X-Content-Type-Options": "nosniff",
     },
   });

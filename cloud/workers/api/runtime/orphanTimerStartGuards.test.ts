@@ -59,7 +59,7 @@ async function fixture(
       await writer.runWriter(
         { kind: "start-timer", request: input },
         async () => {
-          store.createRecords({
+          await store.createRecords({
             ...input,
             records: [input.playerId, input.opponentId].map(
               (playerId, index) => ({

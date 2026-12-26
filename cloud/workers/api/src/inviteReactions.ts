@@ -1,4 +1,17 @@
-import { MatchTimerMutationQueue } from "./matchTimerMutationQueue.ts";
+import { InviteMutationQueue } from "./inviteMutationQueue.ts";
+import { AuthApiFailure } from "./authErrors.ts";
+import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
+import { summarizeError } from "./errorSummary.ts";
+import { selectInviteMatch } from "@mons/shared/rematches";
+import {
+  publishOpenStake,
+  WAGER_CRITICAL_PHASE_TIMEOUT_MS,
+  type WagerPublication,
+} from "./wagerPublication.ts";
+import { createWagerStateRepository } from "./wagerStateRepository.ts";
+import { WagerReservationLineageError } from "./wagerModel.ts";
+import { wagerReservationAdmissionGuards } from "./wagerReservationControl.ts";
+import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
 import { MatchWriterStore } from "./matchWriterStore.ts";
 import type { MatchWriterMutation } from "./matchWriterRecords.ts";
 import { matchWireValue } from "./matchRecordCodec.ts";
@@ -49,7 +62,10 @@ import {
   type MatchPresentationUpdateResult,
 } from "./matchPresentationStore.ts";
 
-import { InviteAlarmCoordinator } from "./inviteAlarmCoordinator.ts";
+import {
+  InviteAlarmCoordinator,
+  recoverInviteAlarm,
+} from "./inviteAlarmCoordinator.ts";
 import { createInviteSourceReader } from "./inviteSource.ts";
 import {
   createMatchEffectDelivery,
@@ -68,6 +84,17 @@ import {
   unwrapMatchStateRpc,
 } from "./matchStateRpc.ts";
 import { MatchStateStore } from "./matchStateStore.ts";
+import { historyPage } from "./matchFinalization.ts";
+import type { MatchCompletionOutbox } from "./matchCompletionOutbox.ts";
+import {
+  hasTerminalResult,
+  createCompletionReader,
+} from "./matchCompletion.ts";
+import {
+  settleMatchEvent,
+  settleMatchRatings,
+} from "./matchRatingSettlement.ts";
+import { settleMatchWagers } from "./matchWagerSettlement.ts";
 import type {
   CommittedMatchMove,
   MatchStateClaimTimerRequest,
@@ -117,7 +144,7 @@ function unwrapSnapshot<T>(result: T | SnapshotRetryExhausted): T {
 }
 
 export class InviteReactions extends DurableObject<Env> {
-  private readonly timerMutations = new MatchTimerMutationQueue();
+  private readonly mutations = new InviteMutationQueue();
   private matchWriterStore: MatchWriterStore | null = null;
   private initialization: Promise<void> | null = null;
   private invitePrefetchPending = false;
@@ -132,6 +159,9 @@ export class InviteReactions extends DurableObject<Env> {
     this.socketSessions,
   );
   private matchEffects!: MatchEffectsDispatcher;
+  private dispatchCompletions!: (
+    batch: ReturnType<MatchCompletionOutbox["dueBatch"]>,
+  ) => Promise<void>;
   private inviteReader!: ReturnType<typeof createInviteSourceReader>;
   private wagerReader!: (inviteId: string) => Promise<WagerStateSnapshot[]>;
   private alarmCoordinator!: InviteAlarmCoordinator;
@@ -232,7 +262,12 @@ export class InviteReactions extends DurableObject<Env> {
       refreshMatches: () => this.matchSync.alarm(),
       inviteDeadline: () => this.inviteChannels.nextAlarm(),
       matchDeadline: () => this.matchSync.nextAlarm(),
-      effectDeadline: () => this.matchState.effects.nextEffectAt(),
+      effectDeadline: () => {
+        const timers = this.matchState.effects.nextEffectAt();
+        const matches = this.matchState.completions.nextAt();
+        if (timers === null || matches === null) return timers ?? matches;
+        return Math.min(timers, matches);
+      },
     });
     this.inviteReader = createInviteSourceReader(env);
     this.wagerReader = createWagerStateD1Store(env.PROFILE_DB).readInvite;
@@ -269,10 +304,49 @@ export class InviteReactions extends DurableObject<Env> {
       scheduleAlarm: (atMs, transaction) =>
         this.alarmCoordinator.schedule(atMs, transaction),
     });
+    const deliverTimer = createMatchEffectDelivery(env);
     this.matchEffects = new MatchEffectsDispatcher(this.matchState.effects, {
-      deliver: createMatchEffectDelivery(env),
+      deliver: async (effect) => {
+        if (
+          await this.mutations.run(() =>
+            this.matchState.recoverTimerEffect(effect),
+          )
+        )
+          await deliverTimer(effect);
+      },
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
     });
+    // This room dispatches one rating at a time and may resume a deferred lease.
+    let ratingOwner: string | undefined;
+    this.dispatchCompletions = (batch) =>
+      this.matchState.completions.dispatch(
+        {
+          read: createCompletionReader(env, this.inviteReader, (request) =>
+            this.matchState.readPair(request),
+          ),
+          ratings: (match) =>
+            settleMatchRatings(env, match, {
+              createOwnerToken: (uid) =>
+                (ratingOwner ??= `${uid}_${crypto.randomUUID()}`),
+              commitIfCurrent: (commit) =>
+                this.mutations.run(async () => {
+                  this.matchWriter.assertWriter();
+                  if (
+                    this.matchState.completions.ratingDisposition(match.matchId)
+                  )
+                    return false;
+                  await commit();
+                  return true;
+                }),
+            }),
+          event: (match) => settleMatchEvent(env, match),
+          wagers: (match) =>
+            settleMatchWagers(env, match, () =>
+              this.refreshWagers(match.inviteId),
+            ),
+        },
+        batch,
+      );
     this.matchSync = new MatchSyncRoom(ctx, {
       snapshotsOnly: env.MOVE_PROTOCOL === "v2-snapshots",
       pinInvite: (inviteId) => {
@@ -282,7 +356,26 @@ export class InviteReactions extends DurableObject<Env> {
         this.inviteChannels.readMetadata(inviteId, true),
       inviteGeneration: () => this.inviteChannels.matchMetadataVersion(),
       sourceEpoch: () => this.matchState.readSource().epoch,
-      readSyncState: (input) => this.matchState.readSyncState(input),
+      readSyncState: async (request, metadata) => {
+        const pair = this.matchState.readSyncState(request);
+        if (
+          request.knownRevision === undefined &&
+          pair.status === "changed" &&
+          pair.revision > 0 &&
+          pair.playerMatch &&
+          pair.opponentMatch &&
+          (hasTerminalResult(pair.playerMatch, pair.opponentMatch) ||
+            this.matchState.completions.needsHistory(
+              request.inviteId,
+              request.matchId,
+            )) &&
+          !this.matchState.completions.has(request.matchId) &&
+          selectInviteMatch(request.inviteId, metadata.snapshot, null)
+            .matchId === request.matchId
+        )
+          await this.recoverCompletion(request, pair.revision);
+        return pair;
+      },
       scheduleAlarm: (atMs) => this.alarmCoordinator.schedule(atMs),
       capacityFull: this.capacityFull,
       socketSessions: this.socketSessions,
@@ -456,16 +549,55 @@ export class InviteReactions extends DurableObject<Env> {
     );
   }
 
+  private recoverCompletion(request: MatchStatePairRequest, revision: number) {
+    return this.matchWriter.runWriter(
+      { kind: "recover-completion", request },
+      () =>
+        this.mutations.run(() =>
+          this.matchState.recoverCompletion(request, revision),
+        ),
+    );
+  }
+
   async readCanonicalMatchPair(
-    input: MatchStatePairRequest,
+    input: MatchStatePairRequest & { forRating?: true },
     parent?: ApplicationAdmission,
   ) {
     return this.withApplicationOperation(
       "rpc",
       async () => {
-        return captureMatchStateRpc(() => {
+        return captureMatchStateRpc(async () => {
           this.inviteChannels.pinInvite(input.inviteId);
-          return matchPairWire(this.matchState.readPair(input));
+          const { forRating, ...request } = input;
+          let pair = this.matchState.readPair(request);
+          if (forRating) {
+            if (
+              pair.revision > 0 &&
+              pair.playerMatch &&
+              pair.opponentMatch &&
+              !this.matchState.completions.has(request.matchId) &&
+              hasTerminalResult(pair.playerMatch, pair.opponentMatch)
+            ) {
+              if (request.matchId !== request.inviteId) {
+                const invite = await this.inviteReader(request.inviteId);
+                if (
+                  !invite ||
+                  !isRegisteredMatch(invite, request.inviteId, request.matchId)
+                )
+                  throw new AuthApiFailure(404, "not-found", "match-not-found");
+              }
+              await this.recoverCompletion(request, pair.revision);
+              pair = this.matchState.readPair(request);
+            }
+            const disposition = pair.outcomeUnderReview
+              ? "review"
+              : this.matchState.completions.ratingDisposition(
+                  request.matchId,
+                  "legacy",
+                );
+            if (disposition) pair.ratingDisposition = disposition;
+          }
+          return matchPairWire(pair);
         });
       },
       readApplicationRpcAdmission(parent),
@@ -481,8 +613,8 @@ export class InviteReactions extends DurableObject<Env> {
       async () => {
         return this.mutateCanonicalMatch(
           { kind: "create", request: input },
-          () => {
-            const result = this.matchState.createRecords(input);
+          async () => {
+            const result = await this.matchState.createRecords(input);
             // D1 commits after this write. Fence cached and in-flight reads before yielding.
             if (result.changedMatchIds.length) this.inviteChannels.invalidate();
             return matchCreateWireResult(result);
@@ -546,10 +678,7 @@ export class InviteReactions extends DurableObject<Env> {
       async () => {
         return this.mutateCanonicalMatch(
           { kind: "start-timer", request: input },
-          () =>
-            this.timerMutations.run(input.matchId, () =>
-              this.matchState.startTimer(input),
-            ),
+          () => this.matchState.startTimer(input),
           () => this.matchSync.notify(input.inviteId, [input.matchId]),
         );
       },
@@ -606,7 +735,9 @@ export class InviteReactions extends DurableObject<Env> {
     return captureMatchStateRpc(async () => {
       const inviteId = mutation.request.inviteId;
       this.inviteChannels.pinInvite(inviteId);
-      const result = await this.matchWriter.runWriter(mutation, mutate);
+      const result = await this.matchWriter.runWriter(mutation, () =>
+        this.mutations.run(mutate),
+      );
       const reportFailure = (error: unknown) => {
         console.error({
           event: "canonical_match_notification_failed",
@@ -683,18 +814,134 @@ export class InviteReactions extends DurableObject<Env> {
     return unwrapSnapshot(result);
   }
 
+  async publishWagerStake(
+    input: WagerPublication,
+    parent?: ApplicationAdmission,
+  ) {
+    return this.withApplicationOperation(
+      "rpc",
+      async () => {
+        const { key, admission, epoch, command } = input;
+        const env = scopedApplicationEnv(this.env);
+        this.inviteChannels.pinInvite(key.inviteId);
+        await requireActiveDurableMatchState(env.PROFILE_GAMES_DB, epoch);
+        const remaining =
+          command.now + WAGER_CRITICAL_PHASE_TIMEOUT_MS - Date.now();
+        if (remaining <= 0) return null;
+        let changed = false;
+        const writer = createWagerStateRepository(env.PROFILE_DB, {
+          notify: async () => {
+            changed = true;
+          },
+          writeGuards: () =>
+            wagerReservationAdmissionGuards(
+              env.PROFILE_DB,
+              admission,
+              Date.now(),
+            ),
+        });
+        const controller = new AbortController();
+        const timeout = setTimeout(
+          () => controller.abort(),
+          Math.min(remaining, WAGER_CRITICAL_PHASE_TIMEOUT_MS),
+        );
+        try {
+          return await this.mutations.run(() => {
+            if (controller.signal.aborted) return null;
+            this.matchWriter.assertOpen();
+            const pair = this.matchState.readPair({
+              ...key,
+              epoch,
+              playerId: command.playerUid,
+              opponentId: command.opponentUid,
+            });
+            return publishOpenStake(pair, writer, input, controller.signal);
+          });
+        } catch (error) {
+          if (error instanceof WagerReservationLineageError)
+            return "manual-review-required" as const;
+          throw error;
+        } finally {
+          clearTimeout(timeout);
+          if (changed)
+            await this.refreshWagers(key.inviteId).catch(() =>
+              console.error({
+                event: "invite_wagers_notify_failed",
+                inviteId: key.inviteId,
+              }),
+            );
+        }
+      },
+      readApplicationRpcAdmission(parent),
+    );
+  }
+
   async notifyWagersChanged(
     inviteId: string,
     parent?: ApplicationAdmission,
   ): Promise<void> {
     return this.withApplicationOperation(
       "rpc",
-      async () => {
-        this.inviteChannels.invalidateWagers();
-        await this.inviteChannels.refreshIfSubscribed(inviteId, "wagers");
-      },
+      () => this.refreshWagers(inviteId),
       readApplicationRpcAdmission(parent),
     );
+  }
+
+  private async refreshWagers(inviteId: string) {
+    this.inviteChannels.invalidateWagers();
+    await this.inviteChannels.refreshIfSubscribed(inviteId, "wagers");
+  }
+
+  private alarmWrite<T>(
+    fence: ReturnType<MatchWriterStore["assertOpen"]>,
+    matchIds: string[] | undefined,
+    work: () => Promise<T>,
+  ) {
+    return this.matchWriter.runWriter(
+      {
+        kind: "alarm",
+        request: {
+          objectId: this.ctx.id.toString(),
+          ...(matchIds && { matchIds }),
+        },
+      },
+      work,
+      fence,
+    );
+  }
+
+  private async recoverHistoryPage(
+    fence: ReturnType<MatchWriterStore["assertOpen"]>,
+  ) {
+    const outbox = this.matchState.completions;
+    const cursor = outbox.dueHistory();
+    if (!cursor) return;
+    const anchor = cursor.inviteId + cursor.anchor;
+    if (
+      !(await this.alarmWrite(fence, [anchor], () =>
+        outbox.claimHistory(cursor),
+      ))
+    )
+      return;
+    try {
+      const invite = await this.inviteReader(cursor.inviteId);
+      if (!invite?.guestId)
+        throw new Error("match-recovery-invite-unavailable");
+      const page = historyPage(cursor, invite);
+      const targets = [anchor, ...page.rounds.map((round) => round.matchId)];
+      await this.alarmWrite(fence, targets, () =>
+        this.mutations.run(() => this.matchState.recoverHistory(cursor, page)),
+      );
+    } catch (error) {
+      console.error({
+        event: "match_completion_retry",
+        step: "history",
+        inviteId: cursor.inviteId,
+        matchId: cursor.inviteId + cursor.anchor,
+        attempt: cursor.attempts + 1,
+        error: summarizeError(error),
+      });
+    }
   }
 
   async alarm(): Promise<void> {
@@ -703,18 +950,36 @@ export class InviteReactions extends DurableObject<Env> {
       async () => {
         const fence = this.matchWriter.assertOpen();
         await this.alarmCoordinator.run(async () => {
-          const next = this.matchState.effects.nextEffectAt();
-          if (next === null || next > Date.now()) return;
-          await this.matchWriter.runWriter(
-            { kind: "alarm", request: { objectId: this.ctx.id.toString() } },
-            () => this.matchEffects.dispatch(),
-            fence,
-          );
+          const now = Date.now();
+          const timerAt = this.matchState.effects.nextEffectAt();
+          const matchAt = this.matchState.completions.nextAt();
+          const timers = timerAt !== null && timerAt <= now;
+          const matches = matchAt !== null && matchAt <= now;
+          try {
+            if (timers)
+              await this.alarmWrite(fence, undefined, () =>
+                this.matchEffects.dispatch(),
+              );
+          } finally {
+            if (matches) {
+              await this.recoverHistoryPage(fence);
+              const batch = this.matchState.completions.dueBatch();
+              if (batch.length)
+                await this.alarmWrite(
+                  fence,
+                  batch.map((row) => row.matchId),
+                  () => this.dispatchCompletions(batch),
+                );
+            }
+          }
         });
         this.matchWriter.assertOpen(fence);
       },
       undefined,
-    );
+    ).catch(async (error: unknown) => {
+      await recoverInviteAlarm(this.ctx.storage);
+      throw error;
+    });
   }
 
   async publish(

@@ -1,6 +1,9 @@
 import type { CanonicalMutation } from "./types.ts";
 import { ratingProjectionWriteRow, ratingWriteRow } from "./accounting.ts";
 import { canonicalRowMutationStatement } from "./rowStatements.ts";
+import { guardStatement } from "./guards.ts";
+import { wagerReservationAdmissionGuards } from "../wagerReservationControl.ts";
+import { stakeAccountWrites } from "../wagerStakeD1.ts";
 
 type AccountingMutation = Extract<
   CanonicalMutation,
@@ -86,5 +89,26 @@ export function buildAccountingMutationStatements(
   db: D1Database,
   mutation: AccountingMutation,
 ): D1PreparedStatement[] {
-  return [accountingMutationStatement(db, mutation)];
+  const statement = accountingMutationStatement(db, mutation);
+  if (mutation.kind !== "insert-wager-settlement" || !mutation.reservations)
+    return [statement];
+  const { admission, nowMs, releases, key, wagerRevision } =
+    mutation.reservations;
+  return [
+    ...wagerReservationAdmissionGuards(db, admission, nowMs),
+    guardStatement(
+      db,
+      "NOT EXISTS (SELECT 1 FROM invite_wager_states_canonical WHERE invite_id = ? AND match_id = ? AND revision = ?)",
+      [key.inviteId, key.matchId, wagerRevision],
+    ),
+    ...releases.map(({ revision, change }) =>
+      guardStatement(
+        db,
+        "NOT EXISTS (SELECT 1 FROM wager_frozen_balances_canonical WHERE player_uid = ? AND revision = ?)",
+        [change.uid, revision],
+      ),
+    ),
+    statement,
+    ...releases.flatMap(({ change }) => stakeAccountWrites(db, change, nowMs)),
+  ];
 }

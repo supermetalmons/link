@@ -86,6 +86,7 @@ type HarnessOptions = {
   bootstrapMatchId?: (attempt: number, matchId: string) => string;
   sendWager?: WagerApi["sendWagerProposalViaApi"];
   settleWager?: WagerApi["resolveWagerOutcomeViaApi"];
+  createFrozenPoller?: WagerClientDependencies["createFrozenPoller"];
 };
 
 export const sessionUser = (
@@ -188,6 +189,7 @@ export function harness({
   bootstrapMatchId = (_, id) => id,
   sendWager = unexpected,
   settleWager = unexpected,
+  createFrozenPoller,
 }: HarnessOptions = {}) {
   class InviteMetadataChannel extends TestChannel {
     readonly dependencies: MetadataChannelOptions;
@@ -580,11 +582,15 @@ export function harness({
       error: (...args) => events.errors.push(args),
     },
     rocksMiningService: {
+      getRevision: () => 0,
+      getInventoryRevision: () => 0,
+      hasUnpairedTotal: () => false,
+      getPendingMine: () => undefined,
       getSnapshot: () => ({
         materials: { ...emptyMaterials, dust: 20 },
         lastRockDate: null,
       }),
-      setFromServer: noop,
+      setFromServer: () => true,
     },
     wager: {
       wagerStore: {
@@ -596,6 +602,7 @@ export function harness({
         syncCurrentWagerMatchState: publishWager,
       },
       materialStore: {
+        onInventoryOpen: () => noop,
         computeAvailableMaterials,
         getFrozenMaterials: () => frozen,
         getFrozenMaterialsStatus: () => "ready",
@@ -607,13 +614,15 @@ export function harness({
           (frozen = applyMaterialDeltas(frozen, delta)),
       },
       createWagerChannel: (options) => new InviteWagersChannel(options),
-      createFrozenPoller: () => ({
-        stop: noop,
-        refresh: () => {
-          events.frozenRefreshes++;
-        },
-        runMutation: async (action) => action(),
-      }),
+      createFrozenPoller:
+        createFrozenPoller ??
+        (() => ({
+          stop: noop,
+          refresh: () => {
+            events.frozenRefreshes++;
+          },
+          runMutation: async (action) => action(),
+        })),
       api: {
         readInviteWagersViaApi: async (inviteId, _provider, options) => {
           events.wagerReads.push({ inviteId, signal: options?.signal });

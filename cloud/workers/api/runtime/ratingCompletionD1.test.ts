@@ -216,6 +216,29 @@ describe("D1 rating completion evidence", () => {
     ).toEqual({ status: "done", data: null });
   });
 
+  it.each(["processing", "done"] as const)(
+    "reports immutable participant conflicts on a %s rating",
+    async (status) => {
+      const inviteId = "lease-participants-" + status;
+      await insertRating(inviteId, "match", status);
+      const repository = ratingRepository(testEnv.PROFILE_DB, 20);
+      const operationId = `${inviteId}__match`;
+      const before = await repository.readRatingUpdate(operationId);
+      for (const participants of [
+        { playerId: "opponent", opponentId: "replacement" },
+        { playerId: "replacement", opponentId: "opponent" },
+      ]) {
+        expect(
+          await repository.tryAcquireRatingLease({
+            ...leaseRequest(inviteId, "match"),
+            ...participants,
+          }),
+        ).toEqual({ status: "identity-conflict", data: before });
+      }
+      expect(await repository.readRatingUpdate(operationId)).toEqual(before);
+    },
+  );
+
   it("requires operation, invite, and match identity to agree at storage", async () => {
     await expect(
       insertRating(

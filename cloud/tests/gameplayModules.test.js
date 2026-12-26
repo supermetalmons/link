@@ -4,9 +4,9 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
-  buildOrderedMatchSubmissions,
+  resolveMatchOutcome,
   buildOrderedMoveHistory,
-} = require("../runtime/gameplay/matchReconstruction");
+} = require("../runtime/shared/match-protocol");
 
 test("match reconstruction preserves color ordering and move parsing", () => {
   const player = {
@@ -24,10 +24,19 @@ test("match reconstruction preserves color ordering and move parsing", () => {
     white: ["o1", "o2"],
     black: ["p1", "p2"],
   });
-  assert.deepEqual(buildOrderedMatchSubmissions("black", player, opponent), {
-    white: { fen: "opponent-fen", moves: ["o1", "o2"] },
-    black: { fen: "player-fen", moves: ["p1", "p2"] },
-  });
+  assert.deepEqual(
+    resolveMatchOutcome(player, opponent, {
+      Game: { fromFen: () => ({ winner: "black" }) },
+      resolveMatch(submission) {
+        assert.deepEqual(submission, {
+          white: { fen: "opponent-fen", moves: ["o1", "o2"] },
+          black: { fen: "player-fen", moves: ["p1", "p2"] },
+        });
+        return { kind: "winner", winner: "black" };
+      },
+    }),
+    { winner: "player", reason: "winner-color" },
+  );
   assert.deepEqual(
     buildOrderedMoveHistory(
       { color: "white", flatMovesString: null },

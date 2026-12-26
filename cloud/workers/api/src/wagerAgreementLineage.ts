@@ -1,18 +1,22 @@
 import type { WagerKey } from "./wagerStateRepository.ts";
 import { lineageFingerprint } from "./wagerStateCommands.ts";
 import type { WagerAgreement } from "@mons/shared/wagers";
-import type {
-  DecodedWager,
-  WagerAgreementOperation,
-  ReservationAdjustment,
+import {
+  WagerReservationLineageError,
+  type DecodedWager,
+  type WagerAgreementOperation,
+  type ReservationAdjustment,
 } from "./wagerModel.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import type { WagerWriteRepository } from "./gameplayRepository.ts";
 import type { WagerFrozenReadRepository } from "./wagerFrozenStore.ts";
 import {
+  ReservationDeficit,
+  consumeWagerReservationOperation,
   createOperationId,
   createWagerReservationOperationId,
   readFrozenOperationForUid,
+  readUnlistedReservation,
   updateFrozenMaterialsOnce,
 } from "./wagerReservationOperations.ts";
 
@@ -368,29 +372,54 @@ export async function ensureWagerAgreementLineageReady(
   }
   const operationId = agreementOperation.id;
   const fingerprint = lineageFingerprint(wager);
+  const agreement = wager?.agreed ?? null;
   const adjustments = await expectedReservationAdjustments(
     repository,
     wagerKey,
-    wager?.agreed ?? null,
+    agreement,
     agreementOperation,
   );
-  if (!adjustments) {
+  if (!agreement || !adjustments) {
     const current = await repository.wagers.readWager(wagerKey);
     if (sameLineageReady(current, operationId, fingerprint)) {
       return;
     }
+    if (
+      current?.state === "agreed" &&
+      lineageFingerprint(current) === fingerprint
+    )
+      throw new WagerReservationLineageError(
+        "wager-agreement-lineage-unavailable",
+      );
     throw new Error("wager-agreement-lineage-unavailable");
   }
-  for (const adjustment of adjustments) {
-    await assertMutationAllowed?.();
-    await updateFrozenMaterialsOnce(
-      repository,
-      adjustment.uid,
-      adjustment.operationId,
-      adjustment.kind,
-      { [adjustment.material]: adjustment.delta },
-      now,
-    );
+  try {
+    for (const adjustment of adjustments) {
+      const orphan = await readUnlistedReservation(
+        repository,
+        wagerKey,
+        adjustment.uid,
+        "accept",
+        adjustment.kind === "send-self-adjustment"
+          ? agreementOperation.accepterReservationOperationIds
+          : agreementOperation.proposerReservationOperationIds,
+      );
+      if (orphan) {
+        await assertMutationAllowed?.();
+        await consumeWagerReservationOperation(
+          repository,
+          adjustment.uid,
+          orphan,
+          true,
+        );
+      }
+      await assertMutationAllowed?.();
+      await updateFrozenMaterialsOnce(repository, adjustment, agreement, now);
+    }
+  } catch (error) {
+    if (error instanceof ReservationDeficit)
+      await repository.wagerWriter.blockDeficit(wagerKey, operationId, error);
+    throw error;
   }
   await assertMutationAllowed?.();
   await markWagerAgreementLineageReady(

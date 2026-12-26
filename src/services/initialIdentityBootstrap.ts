@@ -1,4 +1,5 @@
 import type { SessionIdentityBootstrap } from "@mons/shared/session-bootstrap";
+import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 import {
   sessionAuth,
   type InitialIdentitySession,
@@ -54,6 +55,7 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
     consumedUser = null;
     markAuthRestoreStart();
     const expectedRevision = revision;
+    let miningRevision = nextMiningRevision();
     pendingUser = dependencies.auth.currentUser;
     const assertCurrent = (user: SessionUser) => {
       if (
@@ -69,6 +71,7 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
         let value: ReturnType<InitialIdentityRead["read"]>;
         if (bootstrap?.ok || bootstrap?.status === 409) value = bootstrap;
         else {
+          miningRevision = nextMiningRevision();
           try {
             value = await dependencies.read(
               createUserBoundAuthTokenProvider(
@@ -87,7 +90,10 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
           }
         }
         assertCurrent(user);
-        if (value.ok) markAuthIdentityReady(value.profile !== null);
+        if (value.ok) {
+          recordMiningRead(value.profile?.mining, miningRevision);
+          markAuthIdentityReady(value.profile !== null);
+        }
         const result: InitialIdentityRead = {
           user,
           read: () => {

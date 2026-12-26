@@ -60,6 +60,7 @@ interface SpectatorMiningContext {
   >;
   sessionAuth: { readonly currentUser: SessionUser | null };
   getSessionGuard(): () => boolean;
+  getPendingMine(profileId: string): Promise<void> | undefined;
   wasInitialIdentityConsumed(user: SessionUser): boolean;
   peekInitialIdentity(user: SessionUser): Promise<InitialIdentityRead> | null;
   connection: { getProfileByLoginId(loginId: string): Promise<PlayerProfile> };
@@ -71,6 +72,7 @@ export async function refreshSpectatorMining(
     storage,
     sessionAuth,
     getSessionGuard,
+    getPendingMine,
     wasInitialIdentityConsumed,
     peekInitialIdentity,
     connection,
@@ -90,9 +92,9 @@ export async function refreshSpectatorMining(
     sessionAuth.currentUser === user &&
     storage.getLoginId("") === storedLoginId &&
     storage.getProfileId("") === storedProfileId;
-  const canUseInitialIdentity =
-    reuseInitialIdentity && user?.uid === storedLoginId;
-  if (canUseInitialIdentity) {
+  const mine = getPendingMine(storedProfileId);
+  if (mine) await mine;
+  else if (reuseInitialIdentity && user?.uid === storedLoginId) {
     if (wasInitialIdentityConsumed(user)) return;
     const pendingIdentity = peekInitialIdentity(user);
     if (pendingIdentity) {

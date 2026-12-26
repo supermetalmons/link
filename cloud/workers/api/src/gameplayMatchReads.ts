@@ -1,13 +1,21 @@
 import type { GameplayRepository } from "./gameplayRepository.ts";
-import type { MatchStatePairRequest } from "./matchStateTypes.ts";
+import type {
+  MatchStatePair,
+  MatchStatePairRequest,
+} from "./matchStateTypes.ts";
+
+function availablePair(pair: MatchStatePair): [unknown, unknown] {
+  return pair.outcomeUnderReview
+    ? [null, null]
+    : [pair.playerMatch, pair.opponentMatch];
+}
 
 export async function readGameplayMatchPair(
   repository: Pick<GameplayRepository, "readMatchPair">,
   request: Omit<MatchStatePairRequest, "epoch">,
   signal?: AbortSignal,
 ): Promise<[unknown, unknown]> {
-  const pair = await repository.readMatchPair(request, signal);
-  return [pair.playerMatch, pair.opponentMatch];
+  return availablePair(await repository.readMatchPair(request, signal));
 }
 
 export async function readGameplayMatchPairs(
@@ -16,5 +24,5 @@ export async function readGameplayMatchPairs(
   signal?: AbortSignal,
 ): Promise<Array<[unknown, unknown]>> {
   const pairs = await repository.readMatchPairs(requests, signal);
-  return pairs.map((pair) => [pair.playerMatch, pair.opponentMatch]);
+  return pairs.map(availablePair);
 }

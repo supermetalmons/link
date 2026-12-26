@@ -13,6 +13,7 @@ export const profilesForUids: Record<string, PlayerProfile> = {};
 export type PendingOwnProfileMiningState = {
   profileId: string;
   mining: PlayerMiningData;
+  readRevision: number;
 };
 
 let pendingOwnProfileMiningState: PendingOwnProfileMiningState | null = null;

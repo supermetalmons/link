@@ -1,4 +1,15 @@
+import {
+  canApplyProposal,
+  proposalIds,
+  planProposal,
+  type ReservationIds,
+} from "../src/wagerProposalPlan.ts";
+import { publishOpenStake, type WagerStake } from "../src/wagerPublication.ts";
+import { consumeWagerReservationOperation } from "../src/wagerReservationOperations.ts";
+import type { WagerWriter } from "../src/wagerStateRepository.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
+import { Game } from "mons-rules";
+import { matchDocumentFixture } from "./matchRecordFixture.ts";
 import {
   createMemoryWagerState,
   type WagerTestState,
@@ -21,6 +32,20 @@ import {
   type WagerFrozenStore,
 } from "../src/wagerFrozenStore.ts";
 
+export async function publishTestStake(
+  repository: Pick<GameplayRepository, "readMatchPair">,
+  stake: WagerStake,
+  writer: WagerWriter,
+  signal: AbortSignal,
+) {
+  const pair = await repository.readMatchPair({
+    ...stake.key,
+    playerId: stake.command.playerUid,
+    opponentId: stake.command.opponentUid,
+  });
+  return publishOpenStake(pair, writer, stake, signal);
+}
+
 type Transaction = {
   committed: boolean;
   decision?: string;
@@ -37,6 +62,20 @@ type MemoryBackend = {
 };
 
 export type TestGameplayRepository = WagerWriteRepository & WagerTestState;
+
+export const readOpenWagerPair: GameplayRepository["readMatchPair"] = async (
+  input,
+) => {
+  const fen = new Game().toFen();
+  return {
+    ...input,
+    epoch: 1,
+    revision: 1,
+    claim: null,
+    playerMatch: matchDocumentFixture({ color: "white", fen }),
+    opponentMatch: matchDocumentFixture({ color: "black", fen }),
+  };
+};
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -167,6 +206,7 @@ export function attachMemoryWagerFrozenStore(
     throw new Error("unexpected-gameplay-operation");
   };
   const wagerState = createMemoryWagerState({
+    transferFingerprint: (id) => state.transferFingerprint?.(id) ?? null,
     readState: (...args) => repository.readState(...args),
     transactState: (...args) => repository.transactState(...args),
     patchStateRoot: (...args) => repository.patchStateRoot(...args),
@@ -224,6 +264,17 @@ export function attachMemoryWagerFrozenStore(
         )),
     wagers: state.wagers ?? wagerState,
     wagerWriter: state.wagerWriter ?? wagerState,
+    async transferWager(input, releases, verify) {
+      const result = await repository.applyWagerTransferOnce(input, verify);
+      if (result === "applied") {
+        for (const { uid, operations } of releases)
+          for (const { id } of operations)
+            await consumeWagerReservationOperation(repository, uid, id, true);
+      }
+      return result;
+    },
+    publishWagerStake: (stake, signal) =>
+      publishTestStake(repository, stake, wagerState, signal),
     readInviteMetadataMany:
       state.readInviteMetadataMany ??
       ((ids, signal) =>
@@ -269,6 +320,70 @@ export function attachMemoryWagerFrozenStore(
         transact: (playerUid, update, signal) =>
           repository.transactState(`reservations/${playerUid}`, update, signal),
       }),
+  };
+  wagerState.applyProposal = async (key, command, signal) => {
+    signal.throwIfAborted();
+    const ids = await proposalIds(key, command);
+    const read = async (ids: ReservationIds) => {
+      const uid = ids.uid;
+      const value = await repository.readState("reservations/" + uid);
+      const account = snapshot(value, ids.send);
+      return {
+        ids,
+        frozen: account.frozen,
+        availableTotal:
+          "playerProfileId" in command
+            ? await repository.getMiningMaterials(
+                uid === command.playerUid
+                  ? command.playerProfileId
+                  : command.opponentProfileId,
+              )
+            : createEmptyMaterials(),
+        send: account.operation,
+        accept: snapshot(value, ids.accept).operation,
+        adjustment: ids.adjustment
+          ? snapshot(value, ids.adjustment).operation
+          : { status: "absent" as const },
+      };
+    };
+    const { wager: current, resolutionMarker } =
+      await repository.wagers.readWagerSnapshot(key);
+    if (!canApplyProposal(command, current, resolutionMarker)) return current;
+    const plan = await planProposal(
+      key,
+      command,
+      current,
+      [await read(ids[0]), await read(ids[1])],
+      resolutionMarker,
+      current?.settlement
+        ? (state.transferFingerprint?.(current.settlement.operationId) ?? null)
+        : null,
+    );
+    signal.throwIfAborted();
+    const updates: Record<string, unknown> = {};
+    if (plan.wager !== current)
+      updates["invites/" + key.inviteId + "/wagers/" + key.matchId] =
+        plan.wager;
+    if (plan.resolutionMarker !== resolutionMarker)
+      updates[
+        "invites/" + key.inviteId + "/matchesWagerResolutions/" + key.matchId
+      ] = plan.resolutionMarker;
+    for (const change of plan.changes) {
+      const path = "reservations/" + change.uid;
+      const row = record(await repository.readState(path));
+      const operations = { ...record(row.operations) };
+      for (const [id, operation] of change.operations) {
+        const stored = storedWagerFrozenOperation(operation);
+        if (stored) operations[id] = stored;
+        else delete operations[id];
+      }
+      updates[path] = { ...row, frozen: change.frozen, operations };
+    }
+    if (Object.keys(updates).length) {
+      signal.throwIfAborted();
+      await repository.patchStateRoot(updates, signal);
+    }
+    return plan.result;
   };
   return repository;
 }

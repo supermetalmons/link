@@ -6,8 +6,50 @@ const MATCH_WRITER_TABLES = [
   "match_state_timer_cohorts_canonical",
   "match_state_timer_starts_canonical",
   "match_state_effects_canonical",
+  "match_completions_canonical",
+  "match_completion_recovery_canonical",
   "match_state_event_receipts_canonical",
 ] as const;
+
+const completionSchema = [
+  `CREATE TABLE match_completions_canonical (
+  round_index INTEGER PRIMARY KEY CHECK (round_index BETWEEN 0 AND 9007199254740991),
+  match_id TEXT UNIQUE NOT NULL CHECK (match_id != ''),
+  invite_id TEXT NOT NULL CHECK (invite_id != ''),
+  epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 9007199254740991),
+  revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+  winner_uid TEXT CHECK (winner_uid != ''),
+  loser_uid TEXT CHECK (loser_uid != '' AND loser_uid != winner_uid),
+  completed_at_ms INTEGER NOT NULL CHECK (completed_at_ms BETWEEN 0 AND 9007199254740991),
+  ratings INTEGER NOT NULL CHECK (ratings IN (0, 1, 2)),
+  wagers INTEGER NOT NULL CHECK (wagers IN (0, 1)),
+  event INTEGER NOT NULL CHECK (event IN (0, 1)),
+  next_at_ms INTEGER CHECK (next_at_ms BETWEEN 0 AND 9007199254740991),
+  attempts INTEGER NOT NULL CHECK (attempts BETWEEN 0 AND 9007199254740991),
+  review_json TEXT CHECK (review_json IS NULL OR (json_valid(review_json) AND json_type(review_json) = 'object')),
+  CHECK ((winner_uid IS NOT NULL AND loser_uid IS NOT NULL) OR
+    (winner_uid IS NULL AND loser_uid IS NULL AND ratings = 0 AND wagers = 0 AND event = 0
+     AND json_extract(review_json, '$.result') IS 'state-conflict')),
+  CHECK ((next_at_ms IS NOT NULL) = (ratings = 1 OR wagers = 1 OR event = 1))
+) STRICT`,
+  `CREATE INDEX match_completions_due ON match_completions_canonical(next_at_ms) WHERE next_at_ms IS NOT NULL`,
+  `CREATE UNIQUE INDEX match_rating_active ON match_completions_canonical(invite_id) WHERE ratings = 1`,
+  `CREATE INDEX match_rating_waiting ON match_completions_canonical(round_index) WHERE ratings = 2`,
+  `CREATE TRIGGER match_completion_identity_immutable
+BEFORE UPDATE OF round_index, match_id, invite_id, epoch, revision, winner_uid, loser_uid, completed_at_ms ON match_completions_canonical
+BEGIN SELECT RAISE(ABORT, 'match-completion-immutable'); END`,
+  `CREATE TABLE match_completion_recovery_canonical (
+  anchor INTEGER PRIMARY KEY CHECK (anchor BETWEEN 1 AND 9007199254740991),
+  invite_id TEXT NOT NULL CHECK (invite_id != ''),
+  epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 9007199254740991),
+  before_round INTEGER NOT NULL CHECK (before_round BETWEEN 0 AND anchor),
+  attempts INTEGER NOT NULL CHECK (attempts >= 0),
+  next_at_ms INTEGER CHECK (next_at_ms BETWEEN 0 AND 9007199254740991),
+  review_match_id TEXT CHECK (review_match_id IS NULL OR (review_match_id != '' AND next_at_ms IS NULL))
+) STRICT`,
+  `CREATE INDEX match_recovery_due ON match_completion_recovery_canonical(next_at_ms) WHERE next_at_ms IS NOT NULL`,
+];
+export const MATCH_COMPLETION_SCHEMA = completionSchema.join(";\n") + ";";
 
 export const MATCH_WRITER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS timer_handoff_control (
@@ -88,12 +130,11 @@ export function matchWriterGuardDrops(): string {
   ).join("\n");
 }
 
-export function matchWriterWriteGuards(): string {
-  return MATCH_WRITER_TABLES.flatMap((table) =>
-    ["INSERT", "UPDATE", "DELETE"].map(
-      (
-        operation,
-      ) => `CREATE TRIGGER IF NOT EXISTS ${table}_timer_handoff_${operation.toLowerCase()}
+function writeGuards(table: string) {
+  return ["INSERT", "UPDATE", "DELETE"].map(
+    (
+      operation,
+    ) => `CREATE TRIGGER IF NOT EXISTS ${table}_timer_handoff_${operation.toLowerCase()}
 BEFORE ${operation} ON ${table}
 WHEN NOT EXISTS (
   SELECT 1 FROM timer_handoff_write_context w
@@ -104,6 +145,33 @@ WHEN NOT EXISTS (
     AND w.revision = c.revision AND r.revision = c.revision
 )
 BEGIN SELECT RAISE(ABORT, 'timer-handoff-writer-fenced'); END;`,
-    ),
-  ).join("\n");
+  );
+}
+
+export function matchWriterWriteGuards(): string {
+  return MATCH_WRITER_TABLES.flatMap(writeGuards).join("\n");
+}
+
+export function completionLayout(storage: DurableObjectStorage) {
+  const rows = storage.sql
+    .exec<{ sql: string }>(
+      "SELECT sql FROM sqlite_schema WHERE tbl_name IN ('match_completions_canonical', 'match_completion_recovery_canonical') AND sql IS NOT NULL",
+    )
+    .toArray();
+  if (!rows.length) return "absent";
+  const expected = [
+    ...completionSchema,
+    ...writeGuards("match_completions_canonical"),
+    ...writeGuards("match_completion_recovery_canonical"),
+  ];
+  const normalize = (sql: string) =>
+    sql
+      .replace(" IF NOT EXISTS", "")
+      .replace(/;$/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  const actual = new Set(rows.map(({ sql }) => normalize(sql)));
+  return expected.every((sql) => actual.has(normalize(sql)))
+    ? "verified"
+    : "invalid";
 }

@@ -197,6 +197,11 @@ function client(
     ...matchTestPort(memoryState),
     ...persistence.client,
     wagers: {
+      readAgreementFunding: async () => ({
+        operations: new Map(),
+        transferFingerprint: null,
+      }),
+      needsReservationRepair: async () => false,
       readWager: async () => null,
       readWagerSnapshot: async () => ({ wager: null, resolutionMarker: null }),
     },

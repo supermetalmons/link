@@ -232,10 +232,38 @@ test("reads the actor balance through authenticated POST without a wager write h
   assert.equal(headers.get(WAGER_STORAGE_VERSION_HEADER), null);
 });
 
+test("opts in to a coherent inventory read and accepts rolling-upgrade responses", async () => {
+  const response = frozenResponse({
+    inventory: {
+      profileId: "owner",
+      mining: { lastRockDate: null, materials: frozenResponse().frozen },
+    },
+  });
+  for (const snapshot of [
+    response,
+    frozenResponse({ inventory: null }),
+    frozenResponse(),
+  ]) {
+    globalThis.fetch = async (url) => {
+      assert.equal(url, "https://api.mons.link/wagers/frozen/read?inventory=1");
+      return jsonResponse(snapshot);
+    };
+    assert.deepEqual(
+      await readWagerFrozenViaApi({ playerUid: "actor" }, async () => "token", {
+        inventory: true,
+      }),
+      snapshot,
+    );
+  }
+});
+
 test("rejects wrong-actor, malformed, oversized, and unavailable frozen snapshots", async () => {
   const responses = [
     jsonResponse(frozenResponse({ playerUid: "other" })),
     jsonResponse(frozenResponse({ frozen: null })),
+    jsonResponse(
+      frozenResponse({ inventory: { profileId: "actor", mining: null } }),
+    ),
     jsonResponse({ ok: false, error: "unavailable" }, 503),
     new Response(" ".repeat(4097)),
   ];

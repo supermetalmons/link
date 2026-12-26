@@ -9,7 +9,7 @@ import type {
   EventProgressRecoveryStore,
 } from "./eventProgressRecoveryD1.ts";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
-import type { EventWriteAdmission } from "./eventD1.ts";
+import { commitEventMutations, type EventWriteAdmission } from "./eventD1.ts";
 import { withEventWriteAdmission } from "./eventWriteAdmission.ts";
 import { logRecoveryEvent } from "./recoveryReporting.ts";
 
@@ -79,11 +79,27 @@ export function ensureEventProgressWorkflow(
   return ensureEventProgressPlan(env, plan);
 }
 
-export function ensureRetainedEventProgressWorkflow(
+export async function deliverMatchEventProgress(
   env: Pick<Env, "EVENT_DB" | "EVENT_PROGRESS_WORKFLOW" | "PROFILE_GAMES_DB">,
   plan: EventProgressPlan,
 ): Promise<void> {
-  return ensureEventProgressPlan(env, plan);
+  await withEventWriteAdmission(
+    env.EVENT_DB,
+    { kind: "match-effect" },
+    (admission) =>
+      commitEventMutations(
+        env.EVENT_DB,
+        [
+          {
+            kind: "progress-outbox",
+            outboxId: plan.outboxId,
+            value: plan.outbox,
+          },
+        ],
+        { admission },
+      ),
+  );
+  await ensureEventProgressPlan(env, plan);
 }
 
 export async function removeOutbox(

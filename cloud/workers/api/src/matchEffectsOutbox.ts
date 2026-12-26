@@ -51,6 +51,7 @@ export class MatchEffectsOutbox {
   insertTimerClaim(
     input: MatchStateClaimTimerRequest,
     claimedAtMs: number,
+    { replayOnly = false } = {},
   ): number | null {
     const effect = createTimerClaimEffectPayload(input, claimedAtMs);
     const effectId = effect.effectId;
@@ -69,6 +70,7 @@ export class MatchEffectsOutbox {
         );
       return existing.next_at_ms;
     }
+    if (replayOnly) return null;
     const nowMs = this.options.now();
     validTimestamp(nowMs);
     this.storage.sql.exec(

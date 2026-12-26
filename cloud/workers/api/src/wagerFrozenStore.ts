@@ -1,4 +1,5 @@
 import type { MiningMaterials } from "@mons/shared/mining";
+import type { WagerKey } from "./wagerStateRepository.ts";
 import {
   isStoredFrozenOperation,
   type StoredFrozenOperation,
@@ -36,6 +37,7 @@ export type WagerFrozenStore = {
     operationId: string,
     update: (current: WagerFrozenSnapshot) => WagerFrozenDecision,
     signal?: AbortSignal,
+    proposal?: WagerKey,
   ) => Promise<WagerFrozenTransactionResult>;
 };
 

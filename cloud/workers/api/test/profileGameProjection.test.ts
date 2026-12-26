@@ -1,6 +1,9 @@
 import { canonicalQueuePayloadFixture } from "./canonicalQueueFixture.ts";
 import { queueEnvelope } from "../src/queueEnvelope.ts";
-import { publicMatchFixture } from "./matchRecordFixture.ts";
+import {
+  matchDocumentFixture,
+  publicMatchFixture,
+} from "./matchRecordFixture.ts";
 import {
   profileProjectionWriterFixture,
   profileProjectionRepairWriterFixture,
@@ -981,6 +984,89 @@ test("automatch projection settles descriptors already archived in D1", async ()
   );
   assert.equal(archived, 0);
   assert.equal(values.get(outboxPath), null);
+});
+
+test("automatch history retires disputed descriptors and retries only missing pairs", async () => {
+  const task = automatchTask();
+  const { inviteId, requestId } = task;
+  const archivedId = inviteId + "1";
+  const missingId = inviteId + "2";
+  const validId = inviteId + "3";
+  const descriptor = {
+    finalizedAtMs: 150,
+    guestPlayerId: "guest",
+    hostPlayerId: "host",
+    source: "transition",
+  };
+  const path = `profileGameProjectionOutbox/automatch/${inviteId}`;
+  const values = new Map<string, unknown>([
+    [
+      path,
+      {
+        ...automatchOutbox(),
+        historicalMatches: {
+          [inviteId]: descriptor,
+          [archivedId]: descriptor,
+          [missingId]: descriptor,
+          [validId]: descriptor,
+        },
+      },
+    ],
+  ]);
+  const state = projectionLockState(values);
+  const read = state.readMatchPair.bind(state);
+  state.readMatchPair = async (input) => {
+    const pair = await read(input);
+    if (input.matchId === missingId) return pair;
+    return {
+      ...pair,
+      playerMatch: matchDocumentFixture({
+        fen: transitionFen,
+        status: "surrendered",
+      }),
+      opponentMatch: matchDocumentFixture({
+        fen: transitionFen,
+        color: "black",
+      }),
+      ...(input.matchId !== validId && { outcomeUnderReview: true as const }),
+    };
+  };
+  const archived: string[] = [];
+  const errors: unknown[] = [];
+  const status = await processAutomatchProfileGameProjection(
+    task,
+    state,
+    {
+      ...runtime([]),
+      hasHistoricalMatch: async (_, id) => id === archivedId,
+      archiveHistoricalMatch: async ({ pair }) => {
+        archived.push(pair.matchId);
+      },
+    },
+    locks,
+    "owner",
+    () => 300,
+    {
+      info() {},
+      error: (entry: string) => errors.push(JSON.parse(entry)),
+    },
+  );
+  assert.equal(status, "deferred");
+  assert.deepEqual(archived, [validId]);
+  assert.deepEqual(
+    parseAutomatchProfileGameProjectionOutbox(values.get(path))
+      ?.historicalMatches,
+    [{ ...descriptor, matchId: missingId, retryNotBeforeMs: 300 + 5 * 60_000 }],
+  );
+  assert.deepEqual(errors, [
+    {
+      event: "historical_match_archive_descriptor_review",
+      inviteId,
+      matchId: inviteId,
+      requestId,
+      reason: "outcome-under-review",
+    },
+  ]);
 });
 
 test("automatch projection defers partial sources even when D1 has a row", async () => {

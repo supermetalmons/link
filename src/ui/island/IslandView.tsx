@@ -42,6 +42,7 @@ import {
   readAvailableMaterials,
   subscribeAvailableMaterials,
 } from "../../services/availableMaterials";
+import { refreshRetainedHolds } from "../../services/wagerMaterialsService";
 import { getMaterialImageUrl } from "../../resources/materialImageResources";
 import { useMaterialImages } from "../../hooks/useMaterialImages";
 import { getImageResource } from "../../resources/imageResources";
@@ -1006,10 +1007,6 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       if (!amountsDecoupledRef.current) {
         setMaterialAmounts(availableMaterials);
       }
-    });
-  }, []);
-  useEffect(() => {
-    return rocksMiningService.subscribe(() => {
       setRockAvailable(rocksMiningService.shouldShowRock());
     });
   }, []);
@@ -2440,6 +2437,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       const imgEl = islandButtonImgRef.current;
       if (!imgEl) return;
       overlayPhaseRef.current = "opening";
+      refreshRetainedHolds();
       amountsDecoupledRef.current = false;
       setMaterialAmounts(readAvailableMaterials().availableMaterials);
       const rect = imgEl.getBoundingClientRect();
