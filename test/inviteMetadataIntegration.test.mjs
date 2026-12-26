@@ -34,6 +34,7 @@ const { InviteMetadataChannel: ActualInviteMetadataChannel } =
   await import("../src/connection/inviteMetadataChannel.ts");
 const {
   GameplayApiError,
+  createInviteViaApi,
   joinInviteViaApi,
   ensureMatchViaApi,
   proposeRematchViaApi,
@@ -1524,6 +1525,36 @@ test("blocked input respects Retry-After for a move conflict bootstrap", async (
   assert.equal(h.instance.canSendMove("invite"), true);
 });
 
+test("invite creation only sends for the original signed-in session", async (t) => {
+  const inviteId = "abcdefghijk";
+  /** @type {PromiseWithResolvers<string>} */
+  const token = deferred();
+  const getIdToken = t.mock.fn(() => token.promise);
+  const sessionAuth = createTestSessionAuth(
+    sessionUser({ uid: "login", getIdToken }),
+  );
+  const send = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ ok: true, inviteId, hostId: "login", matchId: inviteId }),
+  );
+  const connection = createTestConnection({
+    sessionAuth,
+    createInviteViaApi,
+    getPlayersEmojiId: () => 1,
+    storage: { getPlayerEmojiAura: () => "none" },
+    console: { error() {}, log() {} },
+  });
+  const pending = connection.createInvite("login", inviteId);
+  await settle();
+  assert.equal(getIdToken.mock.callCount(), 1);
+  sessionAuth.emit(sessionUser({ uid: "login", generation: "replacement" }));
+  token.resolve("original-token");
+  assert.equal(await pending, false);
+  assert.equal(await connection.createInvite("other", inviteId), false);
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(await connection.createInvite("login", inviteId), true);
+  assert.equal(send.mock.callCount(), 1);
+});
+
 test("detaching during invite creation cannot restart an old admission", async () => {
   const creation = deferred();
   const h = harness({ createInvite: creation.promise });
@@ -1782,20 +1813,31 @@ for (const retry of ["selection change", "missing match"]) {
   });
 }
 
-test("pending invite creation waits after missing metadata and reads the created invite", async () => {
-  const h = harness({
-    read: (/** @type {number} */ attempt) => {
-      if (attempt === 1) throw new GameBootstrapApiError("http-404", 404);
-      return response();
-    },
+for (const autojoin of [false, true]) {
+  test(`pending invite creation recovers as host after a 404 with autojoin ${autojoin ? "enabled" : "disabled"}`, async (t) => {
+    const creation = deferred();
+    const h = harness({
+      createInvite: creation.promise,
+      read: (attempt) => {
+        if (attempt === 1) throw new GameBootstrapApiError("http-404", 404);
+        return response();
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.startInvite();
+    await h.connect(autojoin);
+    assert.equal(h.events.reads.length, 1);
+    assert.equal(h.context(), null);
+    creation.resolve();
+    await settle();
+    assert.equal(h.events.reads.length, 2);
+    assert.equal(h.context()?.role, "host");
+    assert.ok(!h.events.ui.includes("join-request"));
+    assert.ok(h.events.ui.includes("recover"));
+    assert.ok(!h.events.ui.includes("load-failed"));
+    assert.deepEqual(h.events.errors, []);
   });
-  await h.startInvite();
-  await h.connect();
-  assert.equal(h.events.reads.length, 2);
-  assert.ok(h.events.ui.includes("recover"));
-  assert.ok(!h.events.ui.includes("load-failed"));
-  h.instance.detachFromMatchSession();
-});
+}
 
 test("a late bootstrap result after account replacement cannot activate a game", async () => {
   /** @type {PromiseWithResolvers<import("@mons/shared/invite-metadata").ReadInviteMetadataResponse>} */
@@ -2710,14 +2752,22 @@ for (const stage of [
   });
 }
 
-test("a pending local proposal defers context rotation and preserves a committed response against stale metadata", async () => {
+test("Play Again keeps the old match live until confirmation and ignores stale metadata afterward", async (t) => {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ProposeRematchResponse>} */
   const pending = deferred();
   const h = harness({ propose: () => pending.promise });
+  t.after(() => h.instance.detachFromMatchSession());
   await h.connect();
   const previous = h.context();
-  h.instance.sendRematchProposal();
+  const previousChannels = [
+    required(h.channel()),
+    required(h.wagerChannel()),
+    required(h.events.matches.at(-1)),
+    required(h.events.reactions.at(-1)),
+  ];
+  assert.equal(h.instance.sendRematchProposal(), true);
   await settle();
+  assert.equal(h.instance.sendRematchProposal(), false);
   assert.ok(h.events.ui.includes("proposal-request"));
   required(h.channel()).emit(
     snapshot({
@@ -2727,6 +2777,8 @@ test("a pending local proposal defers context rotation and preserves a committed
     }),
   );
   assert.deepEqual(h.context(), previous);
+  assert.ok(!h.events.ui.includes("proposal-created"));
+  for (const channel of previousChannels) assert.equal(channel.stops, 0);
   required(pending.resolve)({
     ok: true,
     inviteId: "invite",
@@ -2737,6 +2789,7 @@ test("a pending local proposal defers context rotation and preserves a committed
   });
   await settle();
   assert.equal(required(h.context()).matchId, "invite1");
+  for (const channel of previousChannels) assert.equal(channel.stops, 1);
   required(h.channel()).emit(snapshot({ revision: 2 }));
   assert.deepEqual(h.instance.getRematchSeriesDescriptor()?.matches.at(-1), {
     index: 1,
@@ -2745,7 +2798,7 @@ test("a pending local proposal defers context rotation and preserves a committed
     isPendingResponse: false,
   });
   assert.ok(h.events.ui.includes("proposal-created"));
-  h.instance.detachFromMatchSession();
+  assert.deepEqual(h.events.errors, []);
 });
 
 test("End Match waits for an ordinary reconnect but can cancel a pending proposal before the opponent connects", async () => {

@@ -847,7 +847,7 @@ export function createGameSessionController(session: GameSessionState) {
     setInviteLinkActionVisible,
     showWaitingStateText,
   };
-  const { didReceiveMatchUpdate, didReceiveMatchUpdates } = createMatchUpdates(
+  const { didReceiveMatchUpdates } = createMatchUpdates(
     withGameState({
       ...matchEvents,
       didConnectTo,
@@ -2400,7 +2400,6 @@ export function createGameSessionController(session: GameSessionState) {
     playSameCompletedPuzzleAgain,
     didClickClaimVictoryByTimerButton,
     didClickConfirmResignButton,
-    didReceiveMatchUpdate,
     didReceiveMatchUpdates,
     setGameLoadStatus,
     didRecoverMyMatch,

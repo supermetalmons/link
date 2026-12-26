@@ -164,7 +164,6 @@ export const didClickClaimVictoryByTimerButton = action(
 export const didClickConfirmResignButton = action(
   (c) => c.didClickConfirmResignButton,
 );
-export const didReceiveMatchUpdate = action((c) => c.didReceiveMatchUpdate);
 export const didReceiveMatchUpdates = action((c) => c.didReceiveMatchUpdates);
 export const setGameLoadStatus = action((c) => c.setGameLoadStatus);
 export const didRecoverMyMatch = action((c) => c.didRecoverMyMatch);

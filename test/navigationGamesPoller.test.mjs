@@ -1,8 +1,53 @@
 import { createTimerHandle } from "./fixtures/timerHandle.mjs";
-import { required } from "./fixtures/canonicalData.mjs";
+import {
+  canonicalNavigationGame,
+  required,
+} from "./fixtures/canonicalData.mjs";
+import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { startNavigationGamesPolling } from "../src/connection/navigationGamesPoller.ts";
+
+test("navigation uses the current session and keeps an empty profile history empty", async (t) => {
+  const user = (/** @type {string} */ uid) =>
+    createTestSessionUser(uid, { getIdToken: async () => `token-${uid}` });
+  const sessionAuth = createTestSessionAuth(user("first"));
+  const connection = createTestConnection({ sessionAuth });
+  const game = canonicalNavigationGame();
+  /** @type {Request[]} */
+  const requests = [];
+  /** @type {typeof fetch} */
+  const readHistory = async (input, init) => {
+    const request = new Request(input, init);
+    requests.push(request);
+    return Response.json({
+      ok: true,
+      items:
+        request.headers.get("Authorization") === "Bearer token-first"
+          ? [game]
+          : [],
+      nextCursor: null,
+      hasMore: false,
+    });
+  };
+  t.mock.method(globalThis, "fetch", readHistory);
+  assert.deepEqual((await connection.getProfileGamesPage(10)).items, [game]);
+  sessionAuth.emit(user("second"));
+  assert.deepEqual((await connection.getProfileGamesPage(10)).items, []);
+  assert.deepEqual(
+    requests.map((r) => r.headers.get("Authorization")),
+    ["Bearer token-first", "Bearer token-second"],
+  );
+  for (const request of requests) {
+    assert.equal(request.method, "POST");
+    assert.equal(new URL(request.url).pathname, "/navigation/games/read");
+    assert.deepEqual(await request.json(), { limit: 10, cursor: null });
+  }
+});
 
 /** @template T @param {() => Promise<T>} load */
 function harness(load) {

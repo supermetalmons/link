@@ -70,12 +70,15 @@ The [canonical cleanup report](../cloud/reports/canonical-cleanup-2026-11-01.md)
 
 ## Validation
 
-Use a Node.js version matching `^24.22.0 || ^26.12.0`. For broad dependency, contract, or stateful changes, install the pinned packages and run the complete gate:
+Use a Node.js version matching `^24.22.0 || ^26.12.0`. For broad dependency, contract, or stateful changes, install the pinned packages and run the complete gate.
+
+Install the Chromium headless shell for the pinned Playwright version on first setup and after each Playwright upgrade. To skip the browser install, set `MONS_BROWSER_EXECUTABLE` to the path of an existing Chromium or Chrome executable.
 
 ```sh
 npm ci
 npm ci --prefix cloud/runtime
 npm ci --prefix cloud/admin
+npx playwright install chromium --only-shell
 npm run check:all
 ```
 

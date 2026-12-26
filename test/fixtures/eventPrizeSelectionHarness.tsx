@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import {
   getEventPrizeConfig,
+  type EventPrizeEventId,
   LEGACY_CORE_PRIZES_EVENT_ID,
   COMPRESSED_PRIZES_EVENT_ID,
 } from "@mons/shared/event-prizes";
@@ -50,7 +51,7 @@ const participant = (
   eliminatedByProfileId: null,
 });
 
-const finishedEvent = (): EventRecord => {
+const finishedEvent = (eventId: EventPrizeEventId): EventRecord => {
   const now = Date.now();
   const host = {
     ...participant(1),
@@ -66,7 +67,7 @@ const finishedEvent = (): EventRecord => {
   };
   return {
     schemaVersion: 3,
-    eventId: catalog.eventId,
+    eventId,
     isSundayMons: false,
     status: "ended",
     bracketFormat: "fixed",
@@ -284,8 +285,8 @@ export const eventPrizeSelectionHarness = {
     animations.splice(0).forEach((animation) => {
       if (animation.playState !== "idle") animation.finish();
     }),
-  mountModal: () => {
-    const ended = finishedEvent();
+  mountModal: (eventId: EventPrizeEventId) => {
+    const ended = finishedEvent(eventId);
     const people = Object.values(ended.participants);
     people.forEach((p, index) => {
       p.displayName = `Finalist ${index + 1}`;
@@ -319,7 +320,7 @@ export const eventPrizeSelectionHarness = {
     environment.initialSelections = {};
     storage.setProfileId(requireValue(people[0]).profileId);
     storage.setLoginId(requireValue(requireValue(people[0]).loginUid));
-    openEventModal(catalog.eventId);
+    openEventModal(eventId);
     flushSync(() =>
       root.render(
         <React.StrictMode>
@@ -329,7 +330,10 @@ export const eventPrizeSelectionHarness = {
     );
   },
   finishEvent: () => {
-    const ended = finishedEvent();
+    const config = requireValue(
+      getEventPrizeConfig(environment.event?.eventId),
+    );
+    const ended = finishedEvent(config.eventId);
     const people = Object.values(ended.participants);
     people.forEach((p, index) => {
       p.displayName = `Finalist ${index + 1}`;
@@ -340,17 +344,17 @@ export const eventPrizeSelectionHarness = {
     const loser = requireValue(people.find((p) => p !== winner));
     ended.prizeAssignments = {
       "1": {
-        eventId: catalog.eventId,
+        eventId: config.eventId,
         profileId: winner.profileId,
         place: 1,
-        prizeId: requireValue(catalog.prizes[0]).id,
+        prizeId: requireValue(config.prizes[0]).id,
         assignedAtMs: Date.now(),
       },
       "2": {
-        eventId: catalog.eventId,
+        eventId: config.eventId,
         profileId: loser.profileId,
         place: 2,
-        prizeId: requireValue(catalog.prizes[1]).id,
+        prizeId: requireValue(config.prizes[1]).id,
         assignedAtMs: Date.now(),
       },
     };

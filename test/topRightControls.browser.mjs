@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test, { before } from "node:test";
+import { before } from "node:test";
+import { browserTest as test } from "./support/browserTest.ts";
 
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const sharedManifest = JSON.parse(
@@ -805,7 +806,7 @@ test(
 
 test(
   "menu commands, conditional closing, and transient reset retain live bindings through remounts",
-  { timeout: 60000 },
+  { smoke: true, timeout: 60000 },
   async () => {
     await fixture(
       async (page) => {

@@ -73,10 +73,13 @@ function isTypeOnlyExport(
   );
 }
 
-function collectDependencyMetadata(path: string): DependencyMetadata {
+function collectDependencyMetadata(
+  path: string,
+  text = readFileSync(path, "utf8"),
+): DependencyMetadata {
   const source = typescript.createSourceFile(
     path,
-    readFileSync(path, "utf8"),
+    text,
     typescript.ScriptTarget.Latest,
     true,
     path.endsWith(".tsx")
@@ -109,6 +112,13 @@ function collectDependencyMetadata(path: string): DependencyMetadata {
   }
   function visit(node: import("typescript").Node): void {
     if (
+      typescript.isImportTypeNode(node) &&
+      typescript.isLiteralTypeNode(node.argument) &&
+      typescript.isStringLiteralLike(node.argument.literal)
+    ) {
+      allStatic.push(node.argument.literal.text);
+    }
+    if (
       typescript.isCallExpression(node) &&
       node.expression.kind === typescript.SyntaxKind.ImportKeyword &&
       node.arguments.length === 1 &&
@@ -131,14 +141,8 @@ function collectDependencyMetadata(path: string): DependencyMetadata {
   return { runtimeStatic, allStatic, dynamic };
 }
 
-function isFirestoreDependency(specifier: string): boolean {
-  return [
-    "@firebase/firestore",
-    "firebase/compat/firestore",
-    "firebase/firestore",
-  ].some(
-    (prefix) => specifier === prefix || specifier.startsWith(`${prefix}/`),
-  );
+function isRetiredProviderDependency(specifier: string): boolean {
+  return /^(?:firebase(?:[/-]|$)|@firebase\/)/.test(specifier);
 }
 
 const sourceFiles = collectSourceFiles(sourceRoot);
@@ -305,8 +309,10 @@ function displayPath(path: string): string {
   return relative(repositoryRoot, path).split(sep).join("/");
 }
 
+const mixedGraph = buildGraph(sourceFiles, "mixed");
+
 function assertAcyclic(kind: DependencyGraphKind): void {
-  const graph = buildGraph(sourceFiles, kind);
+  const graph = kind === "mixed" ? mixedGraph : buildGraph(sourceFiles, kind);
   const cyclicComponents = stronglyConnectedComponents(graph).filter(
     (component) =>
       component.length > 1 ||
@@ -338,156 +344,96 @@ test("client mixed static and literal dynamic imports are acyclic", () => {
   assertAcyclic("mixed");
 });
 
-test("client does not depend on Firestore", () => {
-  const importers = sourceFiles
-    .filter((path) =>
-      dependencySpecifiers(path, "mixed").some(isFirestoreDependency),
-    )
-    .map(displayPath);
-
-  assert.deepEqual(importers, []);
+test("retired provider checks include scoped, compatibility and nested imports", () => {
   for (const specifier of [
     "@firebase/firestore",
     "firebase/compat/firestore",
     "firebase/firestore/lite",
+    "@firebase/database-compat",
+    "firebase/compat/database",
+    "firebase/database",
+    "firebase/functions",
+    "firebase-admin",
+    "firebase",
   ]) {
-    assert.equal(isFirestoreDependency(specifier), true);
+    assert.equal(isRetiredProviderDependency(specifier), true, specifier);
   }
 });
 
-test("client match delivery does not depend on Firebase Database", () => {
-  const isDatabaseDependency = (specifier: string) =>
-    [
-      "@firebase/database",
-      "@firebase/database-compat",
-      "firebase/compat/database",
-      "firebase/database",
-    ].some(
-      (prefix) => specifier === prefix || specifier.startsWith(`${prefix}/`),
-    );
-  const importers = sourceFiles
-    .filter((path) =>
-      dependencySpecifiers(path, "mixed").some(isDatabaseDependency),
-    )
-    .map(displayPath);
-  assert.deepEqual(importers, []);
-});
-
-test("client mixed graph includes no-substitution template imports", () => {
-  assert.ok(
-    dependencySpecifiers(
-      resolve(sourceRoot, "game/boardImages.ts"),
-      "mixed",
-    ).includes("../assets/monsSprites"),
+test("the dependency graph distinguishes type references from runtime imports", () => {
+  assert.deepEqual(
+    collectDependencyMetadata(
+      "example.ts",
+      [
+        'import type { Move } from "./types";',
+        'type State = import("./state").State;',
+        'export { start } from "./start";',
+        "void import(`./sprites`);",
+      ].join("\n"),
+    ),
+    {
+      runtimeStatic: ["./start"],
+      allStatic: ["./types", "./start", "./state"],
+      dynamic: ["./sprites"],
+    },
   );
 });
 
-test("structural game-session mutations stay behind the gameplay API", () => {
-  const path = resolve(sourceRoot, "connection/connectionRuntime.ts");
-  const connectionSource = readFileSync(path, "utf8");
-  const sourceFile = typescript.createSourceFile(
-    path,
-    connectionSource,
-    typescript.ScriptTarget.Latest,
-  );
-  const connection = sourceFile.statements
-    .filter(typescript.isClassDeclaration)
-    .find((node) => node.name?.text === "Connection");
-  assert.ok(connection);
-  const methods = connection.members.filter(typescript.isMethodDeclaration);
-  const methodBody = (name: string) => {
-    const method = methods.find(
-      (node) => node.name.getText(sourceFile) === name,
-    );
-    assert.ok(method?.body, `Missing Connection.${name}`);
-    return method.body.getText(sourceFile);
+test("game logic and UI controls keep their view boundaries", () => {
+  const connection = "connection/connection.ts";
+  const board = "game/board.ts";
+  const controller = "game/gameController.ts";
+  const controls = "ui/BottomControls.tsx";
+  const menu = "ui/MainMenu.tsx";
+  const card = "ui/ShinyCard.tsx";
+  const topRightPort = "ui/controls/topRightControlsPort.ts";
+  const forbidden: Record<string, string[]> = {
+    "content/problems.ts": [controller],
+    [controls]: [board, menu, "ui/BoardComponent.tsx"],
+    "ui/BoardComponent.tsx": [controls],
+    [menu]: [
+      connection,
+      controls,
+      card,
+      "ui/TopRightControls.tsx",
+      "ui/InventoryModal.tsx",
+      "ui/InfoPopover.tsx",
+      "ui/TopRightPopoverBase.tsx",
+    ],
+    "ui/InventoryModal.tsx": [card],
+    "ui/Leaderboard.tsx": [card],
+    [card]: [connection, board],
+    "ui/island/IslandView.tsx": ["ui/identity/ProfileSignInView.tsx"],
+    "ui/TopRightControls.tsx": [menu, connection, board, controller],
+    "ui/controls/useTopRightPopover.ts": [menu, connection, board, controller],
+    "utils/playerMetadata.ts": [connection, board, controller],
   };
-
-  const admission = readFileSync(
-    resolve(sourceRoot, "connection/matchAdmission.ts"),
-    "utf8",
-  );
-  const sources = [connectionSource, admission].join("\n");
-  for (const api of [
-    "createInviteViaApi",
-    "joinInviteViaApi",
-    "proposeRematchViaApi",
-    "endRematchViaApi",
-    "ensureMatchViaApi",
+  const sourcePath = (path: string) =>
+    relative(sourceRoot, path).split(sep).join("/");
+  const paths = new Set(Array.from(mixedGraph.keys(), sourcePath));
+  for (const path of [
+    ...Object.keys(forbidden),
+    ...Object.values(forbidden).flat(),
+    topRightPort,
   ]) {
-    assert.match(sources, new RegExp(`\\b${api}\\b`));
+    assert.ok(paths.has(path), `Missing view boundary module src/${path}`);
   }
-  assert.doesNotMatch(sources, /await update\(ref\(this\.db\)/);
-  assert.doesNotMatch(sources, /createGuestMatchFromHost/);
-  assert.doesNotMatch(sources, /runTransaction\(\s*guestIdRef/);
-  assert.match(
-    admission,
-    /await fetchInviteWithPendingCreation\(\)[\s\S]*await joinAsGuest\(\)/,
+  const violations: string[] = [];
+  for (const [file, dependencies] of mixedGraph) {
+    const from = sourcePath(file);
+    for (const to of dependencies.map(sourcePath)) {
+      if (
+        (from.startsWith("game/") && /^ui\/.*\.[jt]sx$/.test(to)) ||
+        forbidden[from]?.includes(to)
+      )
+        violations.push(`${from} -> ${to}`);
+    }
+  }
+  assert.deepEqual(violations, []);
+  assert.deepEqual(
+    dependencySpecifiers(resolve(sourceRoot, topRightPort), "mixed"),
+    [],
   );
-  assert.match(
-    methodBody("connectToGame"),
-    /tokenProvider\s*=\s*this\.getUserBoundAuthTokenProvider\(\s*uid,?\s*\)[\s\S]*createMatchAdmission\(\{/,
-  );
-
-  const rematchSource = methodBody("sendRematchProposal");
-  const proposalIndex = rematchSource.indexOf(
-    "await this.services.proposeRematchViaApi(",
-  );
-  assert.ok(proposalIndex >= 0);
-  assert.ok(proposalIndex < rematchSource.indexOf("this.activateContext("));
-  assert.doesNotMatch(rematchSource, /this\.stopObservingAllMatches\(/);
-  assert.match(
-    rematchSource,
-    /getUserBoundAuthTokenProvider\(\s*writableContext\.loginUid,?\s*\)/,
-  );
-  assert.match(rematchSource, /pendingRematchProposal/);
-
-  assert.match(
-    methodBody("activateContext"),
-    /this\.disposeLiveMatch\([\s\S]*new LiveMatchSession\([\s\S]*this\.live\s*=/,
-  );
-
-  assert.match(
-    methodBody("createInvite"),
-    /getUserBoundAuthTokenProvider\(uid\)/,
-  );
-});
-
-test("navigation history stays on the profile-scoped gameplay API", () => {
-  const connectionSource = readFileSync(
-    resolve(sourceRoot, "connection/connectionRuntime.ts"),
-    "utf8",
-  );
-  const bottomControlsSource = readFileSync(
-    resolve(sourceRoot, "ui/BottomControls.tsx"),
-    "utf8",
-  );
-  const cacheSource = readFileSync(
-    resolve(sourceRoot, "services/navigationGamesCache.ts"),
-    "utf8",
-  );
-
-  assert.match(connectionSource, /readNavigationGamesViaApi/);
-  assert.doesNotMatch(connectionSource, /getCurrentLoginFallbackGames/);
-  assert.doesNotMatch(connectionSource, /navigation:fallback/);
-  assert.doesNotMatch(bottomControlsSource, /getCurrentLoginFallbackGames/);
-  assert.doesNotMatch(bottomControlsSource, /isNavigationFallbackScope/);
-  assert.doesNotMatch(cacheSource, /kind:\s*"login"/);
-  assert.doesNotMatch(cacheSource, /scopeKey:\s*`login:/);
-});
-
-test("browser session runtime has no Firebase SDK dependency", () => {
-  const importers = sourceFiles
-    .filter((path) =>
-      dependencySpecifiers(path, "mixed").some(
-        (specifier) =>
-          specifier === "firebase" ||
-          specifier.startsWith("firebase/") ||
-          specifier.startsWith("@firebase/"),
-      ),
-    )
-    .map(displayPath);
-  assert.deepEqual(importers, []);
 });
 
 test("application and operator runtimes have no retired provider dependencies or endpoints", () => {
@@ -502,8 +448,8 @@ test("application and operator runtimes have no retired provider dependencies or
     .flatMap((root) => collectSourceFiles(resolve(repositoryRoot, root)))
     .filter((path) => !/\.test\.[cm]?[jt]sx?$/.test(path));
   for (const path of files) {
-    const retired = dependencySpecifiers(path, "mixed").filter((specifier) =>
-      /^(?:firebase(?:[/-]|$)|@firebase\/)/.test(specifier),
+    const retired = dependencySpecifiers(path, "mixed").filter(
+      isRetiredProviderDependency,
     );
     assert.deepEqual(retired, [], displayPath(path));
     assert.doesNotMatch(

@@ -63,10 +63,13 @@ Repair quarantined data only under the canonical profile maintenance procedure b
 
 ## Setup
 
+Install the Chromium headless shell for the pinned Playwright version on first setup and after each Playwright upgrade. To skip the browser install, set `MONS_BROWSER_EXECUTABLE` to the path of an existing Chromium or Chrome executable.
+
 ```sh
 npm ci
 npm ci --prefix cloud/runtime
 npm ci --prefix cloud/admin
+npx playwright install chromium --only-shell
 npm run check:all
 ```
 

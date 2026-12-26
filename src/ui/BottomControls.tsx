@@ -114,46 +114,6 @@ import {
 import { didDismissSomethingWithOutsideTapJustNow } from "./controls/outsideTapState";
 import { observeBottomControlsViewport } from "./controls/bottomControlsViewport";
 
-export {
-  didDismissSomethingWithOutsideTapJustNow,
-  didNotDismissAnythingWithOutsideTapJustNow,
-  resetOutsideTapDismissTimeout,
-} from "./controls/outsideTapState";
-export {
-  PrimaryActionType,
-  closeNavigationAndAppearancePopupIfAny,
-  disableAndHideUndoResignAndTimerControls,
-  enableTimerVictoryClaim,
-  hasBottomPopupsVisible,
-  hasNavigationPopupVisible,
-  hideTimerButtons,
-  setAutomatchEnabled,
-  setAutomatchVisible,
-  setAutomatchWaitingState,
-  setAutomoveActionEnabled,
-  setAutomoveActionVisible,
-  setBotGameOptionVisible,
-  setBrushAndNavigationButtonDimmed,
-  setEndMatchConfirmed,
-  setEndMatchVisible,
-  setHomeVisible,
-  setInviteLinkActionVisible,
-  setIsReadyToCopyExistingInviteLink,
-  setNavigationListButtonVisible,
-  setPlaySamePuzzleAgainButtonVisible,
-  setUndoEnabled,
-  setUndoVisible,
-  setWatchOnlyVisible,
-  showMoveHistoryButton,
-  showPrimaryAction,
-  showResignButton,
-  showTimerButtonProgressing,
-  showVoiceReactionButton,
-  showWaitingStateText,
-  setWagerPanelOutsideTapHandler,
-  setWagerPanelVisibilityChecker,
-} from "./controls/bottomControlsPort";
-
 const LeftCornerInlineControls = styled.div`
   flex: 1 1 0;
   min-width: 0;

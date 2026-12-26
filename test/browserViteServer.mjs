@@ -89,7 +89,7 @@ export async function startBrowser(server, options = {}) {
     headless: true,
     ...(process.env.MONS_BROWSER_EXECUTABLE
       ? { executablePath: process.env.MONS_BROWSER_EXECUTABLE }
-      : { channel: "chrome" }),
+      : {}),
     ...options,
   });
   setup.defer(() => browser.close());

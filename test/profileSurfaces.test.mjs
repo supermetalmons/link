@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
@@ -24,9 +23,6 @@ const {
 } = await import("../src/ui/shinyCardUiPort.ts");
 const { createLeaderboardEntry, getLeaderboardDisplayName } =
   await import("../src/ui/leaderboardModels.ts");
-
-const readSource = (/** @type {string | URL} */ relativePath) =>
-  readFileSync(new URL(relativePath, import.meta.url), "utf8");
 
 test("shiny card UI port exposes state and forwards every public command", async () => {
   /** @type {((string | boolean | import("@mons/shared/profiles").PlayerProfile | null)[] | string[] | (string | number)[])[]} */
@@ -241,66 +237,4 @@ test("leaderboard models preserve defaults and display-name priority", () => {
     }),
     "mons.eth",
   );
-});
-
-test("C9 surfaces depend on neutral ports and contain no production stub path", () => {
-  const playerMetadata = readSource("../src/utils/playerMetadata.ts");
-  const mainMenu = readSource("../src/ui/MainMenu.tsx");
-  const inventory = readSource("../src/ui/InventoryModal.tsx");
-  const leaderboard = readSource("../src/ui/Leaderboard.tsx");
-  const shinyCard = readSource("../src/ui/ShinyCard.tsx");
-  const islandView = readSource("../src/ui/island/IslandView.tsx");
-  const nftService = readSource("../src/services/nftService.ts");
-
-  assert.doesNotMatch(
-    playerMetadata,
-    /from ["']\.\.\/connection\/connection["']/,
-  );
-  assert.doesNotMatch(
-    playerMetadata,
-    /from ["']\.\.\/game\/(board|gameController)["']/,
-  );
-  assert.doesNotMatch(mainMenu, /from ["']\.\.\/connection\/connection["']/);
-  assert.doesNotMatch(mainMenu, /from ["']\.\/ShinyCard["']/);
-  assert.doesNotMatch(inventory, /from ["']\.\/ShinyCard["']/);
-  assert.doesNotMatch(leaderboard, /from ["']\.\/ShinyCard["']/);
-  assert.doesNotMatch(shinyCard, /from ["']\.\.\/connection\/connection["']/);
-  assert.doesNotMatch(shinyCard, /from ["']\.\.\/game\/board["']/);
-  assert.doesNotMatch(islandView, /from ["']\.\.\/ProfileSignIn["']/);
-  assert.doesNotMatch(nftService, /USE_STUB_RESPONSE|generateStubResponse/);
-});
-
-test("top-right controls own their surfaces independently of the main menu", () => {
-  const mainMenu = readSource("../src/ui/MainMenu.tsx");
-  const topRightControls = readSource("../src/ui/TopRightControls.tsx");
-  const popoverHook = readSource("../src/ui/controls/useTopRightPopover.ts");
-  const topRightPort = readSource("../src/ui/controls/topRightControlsPort.ts");
-
-  assert.match(
-    topRightControls,
-    /from ["']\.\/controls\/useTopRightPopover["']/,
-  );
-  assert.match(topRightControls, /useTopRightPopover\(/);
-  assert.doesNotMatch(
-    mainMenu,
-    /activeTopRightPopover|TOP_RIGHT_CONTROL_IDS|TOP_RIGHT_POPOVER_IDS|FOCUS_CLAIMING_TARGET_SELECTOR/,
-  );
-  assert.doesNotMatch(
-    mainMenu,
-    /const (?:TopRightPopover|MorePopover|MoreHelpContent|MoreActions|MoreActionButton|MusicPopover|MusicControlsContainer|MusicControlsSeparator|MusicControlButton)\b/,
-  );
-  assert.doesNotMatch(
-    mainMenu,
-    /from ["']\.\/(?:TopRightControls|InventoryModal|InfoPopover|TopRightPopoverBase)["']/,
-  );
-  for (const source of [topRightControls, popoverHook]) {
-    assert.doesNotMatch(source, /from ["'][^"']*MainMenu["']/);
-    assert.doesNotMatch(source, /from ["'][^"']*connection\/connection["']/);
-    assert.doesNotMatch(
-      source,
-      /from ["'][^"']*game\/(?:board|gameController)["']/,
-    );
-  }
-  assert.doesNotMatch(topRightPort, /\bimport\s*(?:[\s{*"']|\()/);
-  assert.doesNotMatch(topRightPort, /\bexport\s+[^;]*\bfrom\s*["']/);
 });

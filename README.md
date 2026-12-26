@@ -52,12 +52,16 @@ Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/runtime/s
 
 Root `npm ci` builds the local CommonJS modules and declarations used by Node. Git ignores these outputs. The root test and validation commands refresh them automatically. After editing runtime sources or switching branches, run `npm run generate:runtime` before invoking a Node script, admin tool, or browser suite directly.
 
+Before running browser tests or `npm run check:all`, install the Chromium headless shell for the pinned Playwright version with `npx playwright install chromium --only-shell`. Repeat after a Playwright upgrade. Set `MONS_BROWSER_EXECUTABLE` to use an existing Chromium or Chrome executable instead.
+
 ## Commands
 
 | Command                                    | Purpose                                                                                  |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------- |
 | `npm start`                                | Start Vite development mode.                                                             |
 | `npm run check`                            | Run client lint, typecheck, and tests.                                                   |
+| `npm run test:browser:smoke`               | Run the browser checks included in `check:all` against local Vite servers.               |
+| `npm run test:browser`                     | Run every browser suite, one file at a time.                                             |
 | `npm run build`                            | Validate and build the frontend into Cloudflare Build Output.                            |
 | `npm run check:api`                        | Validate Worker formatting, lint, types, tests, generated bindings, and upload dry-run.  |
 | `npm run check:tooling`                    | Validate deployment, maintenance, admin, and architecture tooling.                       |
@@ -81,7 +85,11 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 `@mons/shared` is the only local runtime package dependency at the root. Its export map defines the public subpaths for Vite and Node. Packing the shared package rebuilds the browser-safe CommonJS modules and matching declarations. TypeScript and framework declarations are development dependencies. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
 
-`check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`). Browser suites in `test/*.browser.mjs` run separately from the Node tests in `check:all`.
+`check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`).
+
+The browser smoke tests exercise session restoration, spectator recovery, reconnects, match teardown, navigation, automatch, menu bindings and prize layout. They use local fixtures and run against the working tree even when benchmark or build overrides are set. The smoke command rejects Node test filters and sharding. Run individual suites directly with `node --test` for filtered debugging.
+
+To include a case, mark it with `smoke: true` using `browserTest` from `test/support/browserTest.ts` and include its suite in `test:browser:smoke:core`. The runner checks that every listed file exists before starting any suite. Each suite must report at least one passing smoke test. The gate rejects missing results, failed tests, and any test or suite marked `skip`, `todo`, or `expectFailure`.
 
 ## Unused-code checks
 

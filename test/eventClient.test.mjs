@@ -1,5 +1,10 @@
 import { createTimerHandle } from "./fixtures/timerHandle.mjs";
 import {
+  createTestConnection,
+  createTestSessionAuth,
+  createTestSessionUser,
+} from "./fixtures/connection.mjs";
+import {
   required,
   canonicalEvent,
   canonicalParticipant,
@@ -409,6 +414,117 @@ test("queued event mutations reject stale authentication before dispatch", async
   await settle();
   required(h.requests[1]).resolve();
   await next;
+});
+
+for (const status of [200, 401]) {
+  test(`a prize toggle returning ${status} after an account switch cannot complete or retry as the new user`, async (t) => {
+    const sessionAuth = createTestSessionAuth(
+      createTestSessionUser("first", { getIdToken: async () => "first-token" }),
+    );
+    const connection = createTestConnection({
+      sessionAuth,
+      storage: {
+        getProfileId: () => `profile-${sessionAuth.currentUser?.uid}`,
+      },
+    });
+    const send = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({ ok: true, eventId, selectedPrizeId: "1111" }),
+    );
+    send.mock.mockImplementationOnce(async () => {
+      sessionAuth.emit(
+        createTestSessionUser("second", {
+          getIdToken: async () => "second-token",
+        }),
+      );
+      return status === 401
+        ? new Response(null, { status })
+        : Response.json({ ok: true, eventId, selectedPrizeId: "1092" });
+    });
+
+    await assert.rejects(
+      connection.toggleEventPrizeSelection(eventId, "1092"),
+      /authentication-changed/,
+    );
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(
+      await connection.toggleEventPrizeSelection(eventId, "1111"),
+      "1111",
+    );
+    assert.deepEqual(
+      send.mock.calls.map(({ arguments: [, init] }) => [
+        new Headers(init?.headers).get("Authorization"),
+        JSON.parse(String(init?.body)),
+      ]),
+      [
+        ["Bearer first-token", { eventId, prizeId: "1092" }],
+        ["Bearer second-token", { eventId, prizeId: "1111" }],
+      ],
+    );
+  });
+}
+
+test("a withdrawal forwards the signed-in user's prize and destination and refreshes their inventory", async () => {
+  const prizeId = "1092";
+  const recipientAddress = "11111111111111111111111111111111";
+  const completed = /** @type {const} */ ({
+    ok: true,
+    status: "completed",
+    operationId: `epw_${"a".repeat(64)}`,
+    eventId,
+    prizeId,
+    recipientAddress,
+    assetAddress: "JEGmxy88eGv9vD4rWRtN5so9fMfMU6WA5djgrysDWKrU",
+    transactionSignature: "signature",
+  });
+  let withdrawn = false;
+  const h = harness({
+    api: {
+      withdrawEventPrizeViaApi: async (id, prize, recipient, provider) => {
+        assert.deepEqual(
+          [id, prize, recipient],
+          [eventId, prizeId, recipientAddress],
+        );
+        assert.equal(await provider(false), "token");
+        withdrawn = true;
+        return completed;
+      },
+      readProfileEventPrizesViaApi: (profileId) => ({
+        kind: "modified",
+        etag: withdrawn ? "after" : "before",
+        bookmark: withdrawn ? "bookmark-2" : "bookmark-1",
+        value: {
+          ok: true,
+          profileId,
+          revision: withdrawn ? 2 : 1,
+          prizes: withdrawn
+            ? {}
+            : {
+                [eventId]: {
+                  eventId,
+                  prizeId,
+                  profileId,
+                  place: 1,
+                  assignedAtMs: 1,
+                },
+              },
+        },
+      }),
+    },
+  });
+  /** @type {string[][]} */
+  const inventory = [];
+  const close = h.client.subscribeToProfileEventPrizes("profile-2", (prizes) =>
+    inventory.push(Object.keys(prizes)),
+  );
+  await h.runNext();
+  assert.deepEqual(inventory, [[eventId]]);
+  assert.deepEqual(
+    await h.client.withdrawEventPrize(eventId, prizeId, recipientAddress),
+    completed,
+  );
+  await h.runNext();
+  assert.deepEqual(inventory, [[eventId], []]);
+  close();
 });
 
 for (const preserveSnapshots of [false, true]) {

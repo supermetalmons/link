@@ -71,7 +71,7 @@ export const TopBar = styled.div`
   }
 `;
 
-export const statusPillStyles = css`
+const statusPillStyles = css`
   padding: 6px 12px;
   border-radius: 999px;
   font-size: 0.9rem;
@@ -438,7 +438,7 @@ export const TopBarSubtitle = styled.div`
   opacity: 0.7;
 `;
 
-export const ContentArea = styled.div`
+const ContentArea = styled.div`
   width: min(400px, calc(100vw - 48px));
   max-height: min(560px, calc(100vh - 96px));
   max-height: min(560px, calc(100dvh - 96px));
@@ -576,7 +576,7 @@ export const BracketPlacement = styled.div<{ $offsetY: number }>`
   transform: translateY(${(p) => p.$offsetY}px);
 `;
 
-export const endedAwardSparkleTwinkle = keyframes`
+const endedAwardSparkleTwinkle = keyframes`
   0%, 100% {
     opacity: 0.56;
     transform: rotate(-3deg);

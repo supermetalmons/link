@@ -1,11 +1,16 @@
 import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
+import {
+  getEventPrizeConfig,
+  LEGACY_CORE_PRIZES_EVENT_ID,
+  REVERIE_BANNERS_PRIZES_EVENT_ID,
+} from "@mons/shared/event-prizes";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import { browserTest as test } from "./support/browserTest.ts";
 
-const svg =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="120"><rect width="100" height="120" fill="#88aa99"/></svg>';
+const svg = (width = 100, height = 120) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#88aa99"/></svg>`;
 
 /** @param {(page: import("playwright").Page, releaseImage: () => void) => Promise<void>} run @param {{delayedPrize?: import("@mons/shared/event-prizes").EventPrizeId, viewport?: {width: number, height: number}}} [options] */
 async function fixture(
@@ -51,7 +56,7 @@ async function fixture(
       if (url.pathname.startsWith("/__prize/") || url.origin !== origin) {
         if (url.pathname === `/__prize/${delayedPrize}.svg`) await imageGate;
         if (route.request().resourceType() === "image") {
-          return route.fulfill({ contentType: "image/svg+xml", body: svg });
+          return route.fulfill({ contentType: "image/svg+xml", body: svg() });
         }
         return route.abort();
       }
@@ -608,46 +613,98 @@ test(
   },
 );
 
+/** @param {import("playwright").Locator} group @param {readonly import("@mons/shared/event-prizes").EventPrizeDefinition[]} prizes */
+async function assertPrizeArtwork(group, prizes) {
+  for (const prize of prizes) {
+    const artwork = await group
+      .getByAltText(prize.alt)
+      .evaluate(async (img) => {
+        if (!(img instanceof HTMLImageElement))
+          throw new Error("Missing prize image");
+        await img.decode();
+        const { width, height } = img.getBoundingClientRect();
+        return {
+          width,
+          height,
+          declaredWidth: Number(img.getAttribute("width")),
+          declaredHeight: Number(img.getAttribute("height")),
+        };
+      });
+    assert.equal(artwork.declaredWidth, prize.imageWidth);
+    assert.equal(artwork.declaredHeight, prize.imageHeight);
+    assert.ok(artwork.width > 0 && artwork.height > 0);
+    const expectedHeight =
+      (artwork.width * prize.imageHeight) / prize.imageWidth;
+    assert.ok(
+      Math.abs(artwork.height - expectedHeight) < 1,
+      `${prize.alt} rendered at ${artwork.width} × ${artwork.height}, expected height ${expectedHeight}`,
+    );
+  }
+}
+
 test(
   "the real event modal replaces scheduled prizes with ended awards at desktop and narrow sizes",
-  { timeout: 60000 },
+  { smoke: true, timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() => window.eventPrizeSelectionHarness.mountModal());
-      await row(page).waitFor();
-      assert.equal(await row(page).locator("img").count(), 3);
-      await page.evaluate(() =>
-        window.eventPrizeSelectionHarness.finishEvent(),
-      );
-      await page.waitForFunction(
-        () => !document.querySelector('[aria-label="Event prizes"]'),
-      );
-      const awards = page.getByRole("group", {
-        name: "Event prize winners",
-        exact: true,
-      });
-      await awards.waitFor();
-      for (const viewport of [
+      const viewports = [
         { width: 1200, height: 900 },
         { width: 360, height: 740 },
+      ];
+      for (const { eventId, prizes } of [
+        required(getEventPrizeConfig(LEGACY_CORE_PRIZES_EVENT_ID)),
+        required(getEventPrizeConfig(REVERIE_BANNERS_PRIZES_EVENT_ID)),
       ]) {
-        await page.setViewportSize(viewport);
-        const bounds = await awards.boundingBox();
-        assert.ok(bounds && bounds.width > 0 && bounds.height > 0);
-        assert.ok(
-          bounds.x >= 0 && bounds.x + bounds.width <= viewport.width + 1,
+        for (const prize of prizes)
+          await page.route(prize.imageUrl, (route) =>
+            route.fulfill({
+              contentType: "image/svg+xml",
+              body: svg(prize.imageWidth, prize.imageHeight),
+            }),
+          );
+        await page.evaluate(
+          (id) => window.eventPrizeSelectionHarness.mountModal(id),
+          eventId,
         );
-        assert.ok(
-          bounds.y >= 0 && bounds.y + bounds.height <= viewport.height + 1,
+        await row(page).waitFor();
+        assert.equal(await row(page).locator("img").count(), prizes.length);
+        for (const viewport of viewports) {
+          await page.setViewportSize(viewport);
+          await assertPrizeArtwork(row(page), prizes);
+        }
+        await page.evaluate(() =>
+          window.eventPrizeSelectionHarness.finishEvent(),
         );
-        assert.equal(await awards.locator("img").count(), 4);
+        await page.waitForFunction(
+          () => !document.querySelector('[aria-label="Event prizes"]'),
+        );
+        const awards = page.getByRole("group", {
+          name: "Event prize winners",
+          exact: true,
+        });
+        await awards.waitFor();
+        for (const viewport of viewports) {
+          await page.setViewportSize(viewport);
+          const bounds = await awards.boundingBox();
+          assert.ok(bounds && bounds.width > 0 && bounds.height > 0);
+          assert.ok(
+            bounds.x >= 0 && bounds.x + bounds.width <= viewport.width + 1,
+          );
+          assert.ok(
+            bounds.y >= 0 && bounds.y + bounds.height <= viewport.height + 1,
+          );
+          assert.equal(await awards.locator("img").count(), 4);
+          await assertPrizeArtwork(awards, prizes.slice(0, 2));
+        }
+        await page.evaluate(() =>
+          window.eventPrizeSelectionHarness.closeModal(),
+        );
+        assert.equal(await awards.count(), 0);
+        assert.equal(
+          (await snapshot(page)).subscriptions.filter((s) => s.active).length,
+          0,
+        );
       }
-      await page.evaluate(() => window.eventPrizeSelectionHarness.closeModal());
-      assert.equal(await awards.count(), 0);
-      assert.equal(
-        (await snapshot(page)).subscriptions.filter((s) => s.active).length,
-        0,
-      );
     });
   },
 );

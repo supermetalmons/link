@@ -1,6 +1,5 @@
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
@@ -794,26 +793,6 @@ test("preserves podium ordering and excludes a disqualified final winner", () =>
     getEndedEventWinnerPodiumEntries(event, rounds, participants),
     [],
   );
-});
-
-test("sizes event prize artwork from catalog image dimensions", () => {
-  const styles = readFileSync(
-    new URL("../src/ui/event/EventModal.styles.ts", import.meta.url),
-    "utf8",
-  );
-  const view = ["EventModalView.tsx", "EventPrizePanel.tsx"]
-    .map((file) =>
-      readFileSync(new URL(`../src/ui/event/${file}`, import.meta.url), "utf8"),
-    )
-    .join("\n");
-
-  assert.doesNotMatch(styles, /aspect-ratio:\s*4\s*\/\s*5/);
-  assert.equal(styles.match(/props\.\$imageWidth/g)?.length, 2);
-  assert.equal(styles.match(/props\.\$imageHeight/g)?.length, 2);
-  assert.equal(view.match(/\$imageWidth=\{prize\.imageWidth\}/g)?.length, 2);
-  assert.equal(view.match(/\$imageHeight=\{prize\.imageHeight\}/g)?.length, 2);
-  assert.equal(view.match(/width=\{prize\.imageWidth\}/g)?.length, 2);
-  assert.equal(view.match(/height=\{prize\.imageHeight\}/g)?.length, 2);
 });
 
 test("preserves event modal state transitions", async (t) => {

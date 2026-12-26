@@ -1,5 +1,12 @@
 import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
-import { required } from "./fixtures/canonicalData.mjs";
+import {
+  getNavigationSortBucket,
+  isNavigationGamesCursor,
+} from "@mons/shared/navigation";
+import {
+  canonicalNavigationGame,
+  required,
+} from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import {
   mkdirSync,
@@ -12,7 +19,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import { browserTest as test } from "./support/browserTest.ts";
 
 const sharedManifest = JSON.parse(
   readFileSync(
@@ -450,11 +457,18 @@ navigation.replaceRoutePath('/event-game-1');
 session.initializeAppSessionManager();
 `;
 
-/** @param {(page: import("playwright").Page) => Promise<void>} run @param {{realNavigation?: boolean, mobile?: boolean, mount?: boolean, productionStyles?: boolean}} [options] */
+const waitingCursor = {
+  id: "waiting-row",
+  sortBucket: getNavigationSortBucket("waiting"),
+  listSortAtMs: 1_700_000_000_000,
+};
+
+/** @param {(page: import("playwright").Page) => Promise<void>} run @param {{realNavigation?: boolean, realPicker?: boolean, mobile?: boolean, mount?: boolean, productionStyles?: boolean}} [options] */
 async function fixture(
   run,
   {
     realNavigation = false,
+    realPicker = false,
     mobile = false,
     mount = true,
     productionStyles = false,
@@ -532,7 +546,14 @@ async function fixture(
       "../navigation/routeState",
       "import { environment } from 'bottom-environment'; export const getCurrentRouteState = () => environment.route;",
     ],
-    ["../content/problems", "export const problems = [{ id: 'test-puzzle' }];"],
+    [
+      "../content/problems",
+      "export const problems = [{ id: 'test-puzzle', label: 'Test puzzle' }]; export const getCompletedProblemIds = () => new Set();",
+    ],
+    [
+      "../hooks/useGameAssets",
+      "export const useGameAssets = () => ({assets:null});",
+    ],
     [
       "../content/emojis",
       "export const emojis = { getEmojiUrl: emojiId => '/__emoji/' + emojiId + '.svg' };",
@@ -605,6 +626,40 @@ export const teardownProfileScope = () => {};
 `,
     );
   }
+  if (realPicker) {
+    replacements.delete("./NavigationPicker");
+    assert.ok(isNavigationGamesCursor(waitingCursor));
+    const waiting = canonicalNavigationGame({
+      ...waitingCursor,
+      inviteId: "waiting-invite",
+      status: "waiting",
+    });
+    const active = canonicalNavigationGame({
+      opponentName: "Live opponent",
+      sortBucket: getNavigationSortBucket("active"),
+    });
+    modules.set(
+      "bottom-connection",
+      modules.get("bottom-connection") +
+        `
+connection.subscribeProfileGames = (limit, update, error, meta) => {
+  environment.calls.push(['subscribe']);
+  const items = [${JSON.stringify(waiting)}];
+  update(items);
+  meta({ items, hasMore: true, nextCursor: ${JSON.stringify(waitingCursor)} });
+  return () => environment.calls.push(['unsubscribe']);
+};
+connection.getProfileGamesPage = async (limit, cursor) => {
+  environment.calls.push(['page', cursor]);
+  return { items: [${JSON.stringify(active)}], hasMore: false, nextCursor: null };
+};
+connection.removeWaitingNavigationGame = async inviteId => {
+  environment.calls.push(['remove', inviteId]);
+  return { ok: true, skipped: false, deleted: true, reason: null, inviteId };
+};
+`,
+    );
+  }
   if (productionStyles) {
     modules.set(
       "bottom-harness",
@@ -652,7 +707,9 @@ export const teardownProfileScope = () => {};
                   ? "./event/modalState"
                   : id;
           if (
-            (importer?.endsWith("/BottomControls.tsx") || isControlsModule) &&
+            (importer?.endsWith("/BottomControls.tsx") ||
+              importer?.endsWith("/NavigationPicker.tsx") ||
+              isControlsModule) &&
             replacements.has(replacementId)
           ) {
             return "\0" + replacements.get(replacementId);
@@ -1445,6 +1502,39 @@ test(
         ["none", "block"],
       );
     });
+  },
+);
+
+test(
+  "toolbar navigation pages and removes waiting games only for the active profile",
+  { smoke: true, timeout: 60000 },
+  async () => {
+    await fixture(
+      async (page) => {
+        const calls = () =>
+          page.evaluate(() => window.bottomControlsHarness.environment.calls);
+        assert.deepEqual(await calls(), []);
+        await click(page, "Navigation");
+        await button(page, "Live opponent").waitFor();
+        assert.equal(await count(page, "Waiting for opponent"), 1);
+        assert.equal(await button(page, "Navigation").textContent(), "");
+        await click(page, "Remove waiting game");
+        assert.equal(await count(page, "Waiting for opponent"), 0);
+        assert.equal(await count(page, "Live opponent"), 1);
+        await page.evaluate(() =>
+          window.bottomControlsHarness.render("", "unauthenticated"),
+        );
+        assert.equal(await count(page, "Live opponent"), 0);
+        assert.equal(await count(page, "Test puzzle"), 1);
+        assert.deepEqual(await calls(), [
+          ["subscribe"],
+          ["page", waitingCursor],
+          ["remove", "waiting-invite"],
+          ["unsubscribe"],
+        ]);
+      },
+      { realPicker: true },
+    );
   },
 );
 
@@ -2910,7 +3000,7 @@ test(
 
 test(
   "fresh automatch retains its 10-second Cancel deadline across waiting updates and pending navigation reveals immediately",
-  { timeout: 60000 },
+  { smoke: true, timeout: 60000 },
   async () => {
     await fixture(async (page) => {
       await startAutomatch(page);
@@ -3170,7 +3260,7 @@ test(
 
 test(
   "match reset and StrictMode unmount clear deadlines, transient bindings, and late automatch responses",
-  { timeout: 60000 },
+  { smoke: true, timeout: 60000 },
   async () => {
     await fixture(async (page) => {
       assert.equal(

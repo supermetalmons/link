@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { extname, resolve } from "node:path";
-import test from "node:test";
+import { browserTest as test } from "./support/browserTest.ts";
 import { Game } from "mons-rules";
 import { eventSnapshotEtag } from "@mons/shared/events";
 
@@ -1152,7 +1152,7 @@ for (const {
 ])) {
   test(
     `${label} restores its verified full profile from one session request before the application loads`,
-    { timeout: 60_000 },
+    { smoke: label === "invite", timeout: 60_000 },
     async () => {
       await fixture(
         async ({ page, requests, appRequested, sessionRequested, appGate }) => {

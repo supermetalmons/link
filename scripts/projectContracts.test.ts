@@ -462,6 +462,8 @@ test("package manifests preserve public scripts and deployment command vectors",
     "typecheck",
     "test:nft-client",
     "test:client",
+    "test:browser",
+    "test:browser:smoke",
     "check",
     "build",
     "preview",
@@ -867,105 +869,4 @@ test("operations documentation keeps candidate releases and canonical recovery e
       document,
       /npm run deploy:firebase|npm run test:database-rules|cloud\/functions/,
     );
-});
-
-test("profile synchronization uses only the canonical Worker route", () => {
-  const authApi = readText("src/services/authApi.ts");
-  const authRoutes = readText("cloud/workers/api/src/authRoutes.ts");
-
-  assert.match(authApi, /\/auth\/profile\/sync/);
-  assert.doesNotMatch(authApi, /\/auth\/profile-claim\/sync/);
-  assert.match(authRoutes, /pathname === "\/auth\/profile\/sync"/);
-  assert.doesNotMatch(authRoutes, /\/auth\/profile-claim\/sync/);
-});
-
-test("browser customization and prize selection mutations use Worker routes", () => {
-  const gameplayApi = readText("src/services/gameplayApi.ts");
-  const profileApi = readText("src/services/profileApi.ts");
-  const connection = readText("src/connection/connectionRuntime.ts");
-  const profileClient = readText("src/connection/profileClient.ts");
-  const profileSource = `${connection}\n${profileClient}`;
-  const eventClient = readText("src/connection/eventClient.ts");
-
-  assert.match(gameplayApi, /\/events\/prize-selections\/toggle/);
-  assert.match(profileApi, /\/profiles\/custom/);
-  assert.match(
-    eventClient,
-    /getUserBoundAuthTokenProvider\(\)[\s\S]{0,250}toggleEventPrizeSelectionViaApi/,
-  );
-  assert.match(profileClient, /field: "emojiAndAura"/);
-  assert.doesNotMatch(profileSource, /profileCustomizationWrites/);
-  assert.doesNotMatch(profileSource, /pendingProfileCustomizations/);
-  assert.doesNotMatch(profileSource, /drainProfileCustomizations/);
-  assert.doesNotMatch(profileSource, /\bupdateDoc\s*\(/);
-  assert.doesNotMatch(
-    `${profileSource}\n${eventClient}`,
-    /runTransaction\([\s\S]{0,200}eventPrizeSelections/,
-  );
-});
-
-test("browser event subscriptions use Worker polling without Firebase event paths", () => {
-  const connection = readText("src/connection/connectionRuntime.ts");
-  const eventClient = readText("src/connection/eventClient.ts");
-  const gameplayApi = readText("src/services/gameplayApi.ts");
-  const eventReadApi = readText("src/services/eventReadApi.ts");
-  const profileEventPrizesApi = readText(
-    "src/services/profileEventPrizesApi.ts",
-  );
-
-  for (const retiredPath of [
-    "eventPrizeSelections/",
-    "profileEventPrizes/",
-    "`events/${",
-  ]) {
-    assert.equal(
-      `${connection}\n${eventClient}`.includes(retiredPath),
-      false,
-      retiredPath,
-    );
-  }
-  assert.match(eventReadApi, /\/events\/snapshot/);
-  assert.match(
-    gameplayApi,
-    /export \{ readEventSnapshotViaApi \} from "\.\/eventReadApi"/,
-  );
-  assert.match(profileEventPrizesApi, /\/events\/prizes/);
-  assert.match(
-    gameplayApi,
-    /export \{ readProfileEventPrizesViaApi \} from "\.\/profileEventPrizesApi"/,
-  );
-});
-
-test("provider verification and auth mutations use Worker routes", () => {
-  const authApi = readText("src/services/authApi.ts");
-  for (const route of [
-    "/auth/methods/apple/verify",
-    "/auth/methods/eth/verify",
-    "/auth/methods/sol/verify",
-    "/auth/methods/unlink",
-    "/auth/x/flows/complete",
-  ]) {
-    assert.match(authApi, new RegExp(route.replaceAll("/", "\\/")));
-  }
-});
-
-test("client prize withdrawal uses only the Worker API", () => {
-  const clientSource = [
-    readText("src/connection/connectionRuntime.ts"),
-    readText("src/connection/eventClient.ts"),
-  ].join("\n");
-  const callableNames = Array.from(
-    clientSource.matchAll(/httpsCallable\(\s*this\.functions\s*,\s*"([^"]+)"/g),
-    (match) => match[1],
-  ).sort();
-
-  assert.equal(
-    callableNames.length,
-    Array.from(clientSource.matchAll(/\bhttpsCallable\s*\(/g)).length,
-  );
-  assert.deepEqual(callableNames, []);
-  assert.doesNotMatch(clientSource, /firebase\/functions/);
-  const eventPrizeApi = readText("src/services/eventPrizeApi.ts");
-  assert.match(eventPrizeApi, /\/events\/prizes\/withdrawals/);
-  assert.match(eventPrizeApi, /\/events\/prizes\/withdrawals\/status/);
 });

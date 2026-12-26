@@ -1,6 +1,5 @@
 import { canonicalAppearance } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -104,56 +103,4 @@ test("does not retry after lookup cleanup", async () => {
 
   assert.equal(result, null);
   assert.equal(attempts, 1);
-});
-
-test("browser connection code has no RTDB profile-link dependency", () => {
-  const source = readFileSync(
-    new URL("../src/connection/connectionRuntime.ts", import.meta.url),
-    "utf8",
-  );
-
-  assert.doesNotMatch(source, /players\/\$\{[^}]+\}\/profile/);
-  assert.doesNotMatch(
-    source,
-    /profileObserverCleanups|observeProfile|stopObservingProfile/,
-  );
-  assert.doesNotMatch(
-    source,
-    /checkBothPlayerProfiles|resolveLocalProfileId|Number\.POSITIVE_INFINITY/,
-  );
-  assert.doesNotMatch(source, /loginUid === (?:hostId|guestId)/);
-  const admission = readFileSync(
-    new URL("../src/connection/matchAdmission.ts", import.meta.url),
-    "utf8",
-  );
-  assert.match(admission, /readGameBootstrapViaApi\(/);
-  assert.doesNotMatch(admission, /readMatchSnapshotViaApi|firebase\/database/);
-  assert.match(source, /readInviteRoleViaApi/);
-
-  const controllerSource = readFileSync(
-    new URL("../src/game/gameController.ts", import.meta.url),
-    "utf8",
-  );
-  const freshSignInHandler = controllerSource.slice(
-    controllerSource.indexOf(
-      "export function handleFreshlySignedInProfileInGameIfNeeded",
-    ),
-    controllerSource.indexOf("export function didFindInviteThatCanBeJoined"),
-  );
-  assert.doesNotMatch(freshSignInHandler, /isWatchOnly/);
-});
-
-test("browser match snapshots and live subscriptions use Cloudflare", () => {
-  const source = readFileSync(
-    new URL("../src/connection/connectionRuntime.ts", import.meta.url),
-    "utf8",
-  );
-  assert.match(source, /createMatchAdmission\(\{/);
-  const live = readFileSync(
-    new URL("../src/connection/liveMatchBoard.ts", import.meta.url),
-    "utf8",
-  );
-  assert.match(live, /new services\.MatchSyncChannel\(/);
-  assert.match(live, /readMatchSyncViaApi\(/);
-  assert.doesNotMatch(source, /firebase\/database|\bonValue\(/);
 });

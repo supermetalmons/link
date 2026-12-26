@@ -4,7 +4,6 @@ import {
 } from "./fixtures/canonicalData.mjs";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 
@@ -478,107 +477,5 @@ test("navigation cache stays profile-scoped, sanitized, cloned, and bounded", ()
     } else {
       Reflect.deleteProperty(globalThis, "localStorage");
     }
-  }
-});
-
-test("navigation toolbar delegates its data and preserves picker wiring", () => {
-  const source = readFileSync(
-    new URL("../src/ui/BottomControls.tsx", import.meta.url),
-    "utf8",
-  );
-  assert.match(
-    source,
-    /useNavigationGames\(\{\s*profileId,\s*authStatus,\s*isOpen: isNavigationPopupVisible,\s*client: connection,\s*\}\)/,
-  );
-  assert.match(source, /loadMore: handleNavigationLoadMoreGames/);
-  assert.match(source, /removeWaitingGame: handleNavigationGameRemove/);
-  assert.match(source, /onRemoveGame=\{handleNavigationGameRemove\}/);
-  assert.match(source, /onLoadMoreGames=\{handleNavigationLoadMoreGames\}/);
-  assert.doesNotMatch(source, /connection\.subscribeProfileGames/);
-  assert.doesNotMatch(source, /connection\.getProfileGamesPage/);
-  assert.doesNotMatch(source, /writeNavigationGamesRuntimeCache/);
-});
-
-test("toolbar delegates automatch state, deadlines, and requests to its feature hook", () => {
-  const source = readFileSync(
-    new URL("../src/ui/BottomControls.tsx", import.meta.url),
-    "utf8",
-  );
-  assert.match(source, /useAutomatchControls\(/);
-  assert.match(source, /onClick=\{handleAutomatchClick\}/);
-  assert.match(source, /onClick=\{handleCancelAutomatchClick\}/);
-  assert.doesNotMatch(
-    source,
-    /dispatchAutomatchControls|automatchControlsReducer/,
-  );
-  assert.doesNotMatch(
-    source,
-    /connection\.cancelAutomatch|didClickAutomatchButton/,
-  );
-  assert.doesNotMatch(
-    source,
-    /pendingImmediateCancelAutomatch|pendingDelayedCancelAutomatch/,
-  );
-  assert.doesNotMatch(
-    source,
-    /cancelAutomatchRevealTimeoutRef|cancelAutomatchRevealDeadlineRef/,
-  );
-});
-
-test("control domains use neutral ports and contain no disabled badge path", () => {
-  const readSource = (/** @type {string | URL} */ path) =>
-    readFileSync(new URL(path, import.meta.url), "utf8");
-  const controller =
-    readSource("../src/game/gameController.ts") +
-    readSource("../src/game/gameSessionController.ts");
-  const board =
-    readSource("../src/game/board.ts") +
-    readSource("../src/game/boardRenderer.ts");
-  const bottomControls = readSource("../src/ui/BottomControls.tsx");
-  const bottomControlsStyles = readSource("../src/ui/BottomControlsStyles.tsx");
-  const boardComponent = readSource("../src/ui/BoardComponent.tsx");
-  const mainMenu = readSource("../src/ui/MainMenu.tsx");
-  const app = readSource("../src/index.tsx");
-  const topRightControls = readSource("../src/ui/TopRightControls.tsx");
-  const problems = readSource("../src/content/problems.ts");
-
-  assert.doesNotMatch(
-    controller,
-    /ui\/(BottomControls|MoveHistoryPopup|BoardComponent)["']/,
-  );
-  assert.doesNotMatch(board, /ui\/(BottomControls|MainMenu)["']/);
-  assert.doesNotMatch(
-    bottomControls,
-    /(?:game\/board|\.\/MainMenu|\.\/BoardComponent)["']/,
-  );
-  assert.doesNotMatch(boardComponent, /\.\/BottomControls["']/);
-  assert.doesNotMatch(mainMenu, /\.\/BottomControls["']/);
-  assert.match(mainMenu, /from ["']\.\/controls\/topRightControlsPort["']/);
-  assert.match(
-    topRightControls,
-    /from ["']\.\/controls\/topRightControlsPort["']/,
-  );
-  assert.match(topRightControls, /registerTopRightControlsApi\(/);
-  assert.match(
-    app,
-    /import\s+\{\s*TopRightControls\s*\}\s+from ["']\.\/ui\/TopRightControls["']/,
-  );
-  assert.match(
-    app,
-    /import\s+\{\s*closeAllKindsOfPopups\s*\}\s+from ["']\.\/ui\/controls\/menuPort["']/,
-  );
-  assert.match(app, /import MainMenu from ["']\.\/ui\/MainMenu["']/);
-  assert.doesNotMatch(problems, /game\/gameController["']/);
-  assert.match(
-    bottomControls,
-    /useLayoutEffect\(\(\) => \{\s*const boundApi = bindBottomControlsApi\([\s\S]*?return \(\) => unbindBottomControlsApi\(boundApi\);\s*\}\);/,
-  );
-  assert.doesNotMatch(bottomControls, /bottomControlsApiRef/);
-
-  for (const source of [controller, bottomControls, bottomControlsStyles]) {
-    assert.doesNotMatch(
-      source,
-      /HOME_NAVIGATION_BADGE_ENABLED|NavigationBadge|setBadgeVisible|isBadgeVisible/,
-    );
   }
 });

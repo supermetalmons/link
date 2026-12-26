@@ -9,7 +9,7 @@ import { createServer as createHttpServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import test from "node:test";
+import { browserTest as test } from "./support/browserTest.ts";
 import { Game } from "mons-rules";
 import { APPLICATION_DATA_EPOCH } from "@mons/shared/data-contract";
 import {
@@ -1761,6 +1761,7 @@ test(
 test(
   "a detached spectator recovers live updates when the sign-in role lookup exhausts retries",
   {
+    smoke: true,
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
     timeout: 60_000,
   },
@@ -1779,14 +1780,16 @@ test(
         const ready = nextMatchSocket();
         await page.evaluate(async () => {
           const { connection } = await import("/src/connection/connection.ts");
+          const { handleFreshlySignedInProfileInGameIfNeeded } =
+            await import("/src/game/gameController.ts");
           connection.detachFromMatchSession();
-          await connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
+          handleFreshlySignedInProfileInGameIfNeeded();
         });
+        await withinDeadline(ready);
         assert.equal(
           requests.filter(({ path }) => path === "/invites/role/read").length,
           3,
         );
-        await withinDeadline(ready, 3000);
         const recovered = await readReplacementState(page);
         assert.equal(recovered.sessionId, initial.sessionId);
         assert.equal(recovered.loginUid, initial.loginUid);
@@ -3280,6 +3283,7 @@ for (const { initial, replacement } of [
 test(
   "a stale reconnect blocks board moves and undo until a matching snapshot restores play",
   {
+    smoke: true,
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
     timeout: 60_000,
   },
@@ -5600,6 +5604,7 @@ test(
 test(
   "real game owners preserve historical wagers while live timers update and clean up on navigation",
   {
+    smoke: true,
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
     timeout: 60_000,
   },

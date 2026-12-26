@@ -129,6 +129,22 @@ test("auth API clients send exact bearer requests and validate responses", async
   );
 });
 
+test("a missing profile sync route never retries through the retired alias", async () => {
+  /** @type {string[]} */
+  const attempts = [];
+  globalThis.fetch = async (input) => {
+    attempts.push(String(input));
+    return jsonResponse({ ok: false, error: "not-found" }, 404);
+  };
+  await assert.rejects(
+    syncProfileViaApi(async () => "token"),
+    {
+      code: "not-found",
+    },
+  );
+  assert.deepEqual(attempts, ["https://api.mons.link/auth/profile/sync"]);
+});
+
 test("auth mutation clients use exact Worker routes and preserve typed responses", async () => {
   /**
    * @type {Array<{ input: string; init: RequestInit | undefined }>}
