@@ -25,13 +25,6 @@ import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
-import {
-  APPLICATION_DATA_EPOCH,
-  MATCH_SETTLEMENT_HEADER,
-  SERVER_MATCH_SETTLEMENT,
-} from "@mons/shared/data-contract";
-import { readApplicationRelease } from "../src/session/applicationDataLifecycle.ts";
-
 registerTypeScriptTestHooks();
 
 const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
@@ -76,8 +69,8 @@ function approvedRematches({ inviteId, matchId } = scope) {
  * @typedef {import("@mons/shared/game-sessions").SubmitMoveResponse} MoveResponse
  * @typedef {Parameters<GameplayApi["submitMoveViaApi"]>[0]} MoveRequest
  * @typedef {{inviteId: string; matchId?: string; playerId?: string; opponentId?: string; operationId?: string}} TerminalRequest
- * @typedef {"surrender" | "timer" | "claim" | "rating" | "wager" | "end" | "rematch"} TerminalKind
- * @typedef {import("@mons/shared/game-sessions").SurrenderMatchResponse & import("@mons/shared/game-sessions").EndRematchResponse & import("@mons/shared/timers").StartMatchTimerResponse & import("@mons/shared/game-sessions").ProposeRematchResponse & {mining: null}} TerminalReceipt
+ * @typedef {"surrender" | "timer" | "claim" | "end" | "rematch"} TerminalKind
+ * @typedef {import("@mons/shared/game-sessions").SurrenderMatchResponse & import("@mons/shared/game-sessions").EndRematchResponse & import("@mons/shared/timers").StartMatchTimerResponse & import("@mons/shared/game-sessions").ProposeRematchResponse} TerminalReceipt
  * @typedef {{request: MoveRequest; bearer: string; options: {signal: AbortSignal; timeoutMs: number}; pending: PromiseWithResolvers<MoveResponse>}} MoveCall
  */
 /** @param {string} uid @param {SessionUser["getIdToken"]} [getIdToken] @returns {SessionUser} */
@@ -139,7 +132,6 @@ function harness({
         deadlineAtMs: Date.now() + MATCH_TIMER_DURATION_MS,
       },
       duration: MATCH_TIMER_DURATION_MS,
-      mining: null,
     });
     if (onTerminal) {
       const response = await onTerminal(kind, request);
@@ -233,7 +225,6 @@ function harness({
     surrenderMatchViaApi: terminalCall("surrender"),
     startMatchTimerViaApi: terminalCall("timer"),
     claimMatchVictoryByTimerViaApi: terminalCall("claim"),
-    updateRatingsViaApi: terminalCall("rating"),
     endRematchViaApi: terminalCall("end"),
     proposeRematchViaApi: terminalCall("rematch"),
     ...reads,
@@ -246,7 +237,7 @@ function harness({
     wager: {
       wagerStore,
       materialStore,
-      api: { ...api, resolveWagerOutcomeViaApi: terminalCall("wager") },
+      api,
     },
   });
   const bindToken = instance["getUserBoundAuthTokenProvider"].bind(instance);
@@ -651,8 +642,6 @@ for (const [method, kind] of /** @type {const} */ ([
   ["surrender", "surrender"],
   ["startTimer", "timer"],
   ["claimVictoryByTimer", "claim"],
-  ["updateRatings", "rating"],
-  ["resolveWagerOutcome", "wager"],
   ["sendEndMatchIndicator", "end"],
   ["sendRematchProposal", "rematch"],
 ])) {
@@ -683,44 +672,23 @@ for (const [method, kind] of /** @type {const} */ ([
   });
 }
 
-/** @param {boolean} enabled */
-async function configureSettlement(enabled) {
-  await readApplicationRelease(async () =>
-    Response.json(
-      { state: "active", dataEpoch: APPLICATION_DATA_EPOCH, generation: 1 },
-      {
-        headers: enabled
-          ? { [MATCH_SETTLEMENT_HEADER]: SERVER_MATCH_SETTLEMENT }
-          : {},
-      },
-    ),
-  );
-}
-
-for (const server of [false, true]) {
-  test(`match completion waits for moves and uses ${server ? "server" : "legacy browser"} settlement`, async (t) => {
-    await configureSettlement(server);
-    t.after(() => configureSettlement(false));
-    const h = harness();
-    h.instance.isAutomatch = () => true;
-    h.instance["sameProfilePlayerUid"] = scope.playerId;
-    const navigation = t.mock.fn();
-    h.instance["navigationGamesRefreshListeners"].add(navigation);
-    h.send();
-    const done = h.instance.finishMatch(true);
-    await settle();
-    assert.equal(navigation.mock.callCount(), 0);
-    assert.equal(h.terminal.length, 0);
-    h.acknowledge(0);
-    await done;
-    assert.equal(h.records.size, 0);
-    assert.equal(navigation.mock.callCount(), 1);
-    assert.deepEqual(
-      h.terminal.map(({ kind }) => kind).sort(),
-      server ? [] : ["rating", "wager"],
-    );
-  });
-}
+test("automatch completion waits for the final move and refreshes navigation without settlement writes", async (t) => {
+  const h = harness();
+  h.instance.isAutomatch = () => true;
+  h.instance["sameProfilePlayerUid"] = scope.playerId;
+  const navigation = t.mock.fn();
+  h.instance["navigationGamesRefreshListeners"].add(navigation);
+  h.send();
+  const done = h.instance.finishMatch();
+  await settle();
+  assert.equal(navigation.mock.callCount(), 0);
+  assert.equal(h.terminal.length, 0);
+  h.acknowledge(0);
+  await done;
+  assert.equal(h.records.size, 0);
+  assert.equal(navigation.mock.callCount(), 1);
+  assert.deepEqual(h.terminal, []);
+});
 
 for (const result of ["surrender", "timeout", "score", "ongoing"]) {
   test(`initial match sync tracks only completed games without replaying writes (${result})`, async (t) => {
@@ -768,8 +736,6 @@ for (const action of ["surrender", "timer claim"]) {
     "finished",
   ]) {
     test(`a detached ${action} cancels only a verified rejection (${answer})`, async (t) => {
-      await configureSettlement(true);
-      t.after(() => configureSettlement(false));
       const gate = deferred();
       const pair = canonicalScoreMatchPair({ completed: false });
       const guest = answer === "ongoing as guest";
@@ -804,7 +770,7 @@ for (const action of ["surrender", "timer claim"]) {
       if (action === "surrender") assert.equal(h.instance.surrender(), true);
       const result =
         action === "surrender"
-          ? h.instance.finishMatch(false)
+          ? h.instance.finishMatch()
           : h.instance.claimVictoryByTimer();
       await settle();
       assert.equal(tracked.mock.callCount(), 1);
@@ -845,8 +811,6 @@ test("a timer claim cannot follow an authentication wait into another game", asy
 });
 
 test("an ongoing readmission only retires a provisional win after its move is resolved", async (t) => {
-  await configureSettlement(true);
-  t.after(() => configureSettlement(false));
   const h = inviteSession({ submitMove: async () => new Promise(() => {}) });
   t.after(() => {
     h.instance.detachFromMatchSession();
@@ -873,7 +837,7 @@ test("an ongoing readmission only retires a provisional win after its move is re
     win.fen,
     "invite",
   );
-  const done = h.instance.finishMatch(true);
+  const done = h.instance.finishMatch();
   await h.connect();
   assert.equal(cancel.mock.callCount(), 0);
   const delivery = required(h.events.deliveries.at(-1));
@@ -894,8 +858,6 @@ test("an ongoing readmission only retires a provisional win after its move is re
 
 for (const state of /** @type {const} */ (["agreed", "settling"])) {
   test(`a server wager held for review while ${state} never shows a winner in live or historical views`, async (t) => {
-    await configureSettlement(true);
-    t.after(() => configureSettlement(false));
     const pending = wagerRecord({
       state,
       agreed: {
@@ -914,7 +876,7 @@ for (const state of /** @type {const} */ (["agreed", "settling"])) {
       h.instance.detachFromProfileSession();
     });
     await h.connect();
-    await h.instance.finishMatch(true);
+    await h.instance.finishMatch();
     assert.deepEqual(h.wager(), pending);
     for (const revision of [1, 2, 3]) {
       required(h.wagerChannel()).emit({ inviteId: "invite", revision, wagers });
@@ -931,8 +893,6 @@ for (const state of /** @type {const} */ (["agreed", "settling"])) {
 }
 
 test("a rematch applies earlier payouts after profile hydration, even when returning home", async (t) => {
-  await configureSettlement(true);
-  t.after(() => configureSettlement(false));
   for (const current of [true, false]) {
     const gate = deferred();
     const prior = canonicalProfile({
@@ -1021,8 +981,6 @@ test("a rematch applies earlier payouts after profile hydration, even when retur
 });
 
 test("server settlement waits for the captured surrender and refreshes only current views", async (t) => {
-  await configureSettlement(true);
-  t.after(() => configureSettlement(false));
   const surrender = deferred();
   const h = harness({ onTerminal: () => surrender.promise });
   h.instance.getCurrentInviteEventId = () => "event";
@@ -1030,7 +988,7 @@ test("server settlement waits for the captured surrender and refreshes only curr
   const navigation = t.mock.fn();
   h.instance["navigationGamesRefreshListeners"].add(navigation);
   assert.equal(h.instance.surrender(), true);
-  const done = h.instance.finishMatch(false);
+  const done = h.instance.finishMatch();
   await settle();
   assert.equal(events.mock.callCount(), 0);
   assert.equal(navigation.mock.callCount(), 0);
@@ -1048,15 +1006,13 @@ test("server settlement waits for the captured surrender and refreshes only curr
 });
 
 test("server settlement does not update a rematch or a replacement user", async (t) => {
-  await configureSettlement(true);
-  t.after(() => configureSettlement(false));
   for (const replacement of ["session", "rematch"]) {
     const h = harness();
     const pending = deferred();
     h.instance["flushPendingMoves"] = () => pending.promise;
     const navigation = t.mock.fn();
     h.instance["navigationGamesRefreshListeners"].add(navigation);
-    const done = h.instance.finishMatch(true);
+    const done = h.instance.finishMatch();
     if (replacement === "session") h.sessionAuth.emit(user("login"));
     else
       h.activate({
@@ -1084,21 +1040,6 @@ const endingActions = /** @type {const} */ ([
     },
   ],
   ["sendEndMatchIndicator", "end", { inviteId: scope.inviteId }],
-  [
-    "updateRatings",
-    "rating",
-    {
-      inviteId: scope.inviteId,
-      matchId: scope.matchId,
-      playerId: scope.playerId,
-      opponentId: "opponent",
-    },
-  ],
-  [
-    "resolveWagerOutcome",
-    "wager",
-    { inviteId: scope.inviteId, matchId: scope.matchId },
-  ],
 ]);
 
 for (const [method, kind, expectedRequest] of endingActions) {
@@ -1118,9 +1059,7 @@ for (const [method, kind, expectedRequest] of endingActions) {
               ).record,
             )
           : null;
-      if (kind === "end") assert.equal(result, true);
-      const completed =
-        result instanceof Promise ? result.catch((error) => error) : result;
+      assert.equal(result, true);
       await settle();
       assert.equal(h.terminal.length, 0);
       if (kind === "end") assert.equal(h.endIndicators, 0);
@@ -1137,7 +1076,6 @@ for (const [method, kind, expectedRequest] of endingActions) {
       );
       h.acknowledge(0);
       await settle();
-      assert.ok(!((await completed) instanceof Error));
       assert.equal(h.terminal.length, 1);
       assert.equal(required(h.terminal[0]).kind, kind);
       const { operationId, ...request } = required(h.terminal[0]).request;
@@ -1166,8 +1104,7 @@ for (const [method, kind, expectedRequest] of endingActions) {
       const h = harness();
       h.send();
       const result = h.instance[method]();
-      const completed =
-        result instanceof Promise ? result.catch(() => undefined) : result;
+      assert.equal(result, true);
       await settle();
       h.sessionAuth.emit(
         createTestSessionUser(uid, {
@@ -1181,7 +1118,6 @@ for (const [method, kind, expectedRequest] of endingActions) {
         h.acknowledge(index);
         await settle();
       }
-      await completed;
       assert.equal(h.terminal.length, 0);
       assert.equal(h.reconnects.length, 0);
       if (kind === "end")
@@ -1193,38 +1129,6 @@ for (const [method, kind, expectedRequest] of endingActions) {
     });
   }
 }
-
-test("rating settlement captures its match before authentication waits", async () => {
-  const authenticationReady = deferred();
-  const h = harness();
-  h.instance["ensureAuthenticated"] = () => authenticationReady.promise;
-  h.send();
-  const completed = h.instance.updateRatings();
-  h.instance["sessionEpoch"]++;
-  h.activate({
-    ...h.live().context,
-    contextId: 5,
-    sessionEpoch: h.instance["sessionEpoch"],
-    ...otherGame,
-  });
-  h.instance.getOpponentId = () => "new-opponent";
-  required(authenticationReady.resolve)();
-  await settle();
-  assert.equal(h.terminal.length, 0);
-  h.acknowledge(0);
-  await completed;
-  assert.deepEqual(h.terminal, [
-    {
-      kind: "rating",
-      request: {
-        inviteId: scope.inviteId,
-        matchId: scope.matchId,
-        playerId: scope.playerId,
-        opponentId: "opponent",
-      },
-    },
-  ]);
-});
 
 for (const [method, kind] of /** @type {const} */ ([
   ["startTimer", "timer"],
@@ -1370,15 +1274,15 @@ test("surrender recovery rechecks the displayed match and account after its cool
 test("confirmed terminal cancellation releases ending actions without calling the move delivered", async () => {
   const h = harness();
   h.send();
-  const rating = h.instance.updateRatings();
+  const done = h.instance.finishMatch();
   await settle();
   const delivery = h.journals.find(scope);
   const revision = required(delivery).confirmationVersion;
   required(h.calls[0]).pending.reject(
     new GameplayApiError("failed-precondition", "match-move-finished"),
   );
-  await rating;
-  assert.equal(required(h.terminal.at(-1)).kind, "rating");
+  await done;
+  assert.deepEqual(h.terminal, []);
   assert.equal(required(delivery).confirmationVersion, revision);
   assert.ok(h.records.has(`${moveDeliveryStorageKey(scope)}:finished`));
   h.send("another", "another-fen");

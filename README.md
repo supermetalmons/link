@@ -28,7 +28,7 @@ Timer starts use verified local storage in the invite object. Fresh rooms initia
 
 Move and surrender APIs authorize the canonical actor and use typed Durable Object mutations. Cumulative moves and takebacks preserve replay, timer fences, and committed downstream effects. Browser journals survive same-match reconnects and reloads. Session transitions coordinate create-only match effects with D1 invite metadata, receipts, and outboxes.
 
-The invite room commits a match completion receipt and schedules its alarm in the same transaction as a confirmed finish. Ratings, wagers, and event progression can finish after both players disconnect. The browser checks `GET /release` for server settlement support and uses the previous HTTP calls with older Workers. See [match completion](cloud/README.md#match-completion) for delivery and recovery.
+The invite room commits a match completion receipt and schedules its alarm in the same transaction as a confirmed finish. It settles ratings, wagers, and event progression even after both players disconnect. The browser waits for the final gameplay write, refreshes event and navigation views, and shows payouts confirmed by wager snapshots. See [match completion](cloud/README.md#match-completion) for delivery and recovery.
 
 Invite metadata, automatch, profile-game discovery and projections, wagers and reservations, events, prize withdrawals, and Telegram delivery use D1. Scheduled sweeps and Queues recover durable work. Historical match pairs, rating-completion records, existing IDs, applied SQL migrations, and serialized receipt formats remain application data and must be preserved.
 

@@ -8,8 +8,6 @@ registerTypeScriptTestHooks();
 
 const {
   GameplayApiError,
-  RATING_API_TIMEOUT_MS,
-  RATING_BUSY_RETRY_DELAY_MS,
   acceptWagerProposalViaApi,
   cancelAutomatchViaApi,
   cancelWagerProposalViaApi,
@@ -32,7 +30,6 @@ const {
   readInviteRoleViaApi,
   readProfileEventPrizesViaApi,
   readWagerFrozenViaApi,
-  resolveWagerOutcomeViaApi,
   sendWagerProposalViaApi,
   startAutomatchViaApi,
   startMatchTimerViaApi,
@@ -40,7 +37,6 @@ const {
   submitMoveViaApi,
   syncEventStateViaApi,
   toggleEventPrizeSelectionViaApi,
-  updateRatingsViaApi,
   postponeEventStartViaApi,
   proposeRematchViaApi,
 } = await import("../src/services/gameplayApi.ts");
@@ -2720,49 +2716,13 @@ test("does not return a structural mutation after authentication changes", async
   await assert.rejects(request, /authentication-changed/);
 });
 
-test("sends the exact rating mutation with strict contracts", async () => {
-  /** @type {({ input: string; init: RequestInit | undefined; })[]} */
-  const calls = [];
-  /** @type {(number)[]} */
-  const delays = [];
-  let now = 1_000;
-  const responses = [{ ok: true, skipped: true }, { ok: true }];
-  globalThis.fetch = async (input, init) => {
-    calls.push({ input: String(input), init });
-    return jsonResponse(responses.shift());
-  };
+test("retained rating request and response contracts remain strict", () => {
   const request = {
     playerId: "player",
     opponentId: "opponent",
     inviteId: "auto_aaaaaaaaaaa",
     matchId: "auto_aaaaaaaaaaa",
   };
-  assert.deepEqual(
-    await updateRatingsViaApi(request, async () => "session-token", {
-      now: () => now,
-      sleep: async (milliseconds) => {
-        delays.push(milliseconds);
-        now += milliseconds;
-      },
-    }),
-    { ok: true },
-  );
-  assert.equal(calls.length, 2);
-  assert.equal(
-    required(calls[0]).input,
-    "https://api.mons.link/ratings/update",
-  );
-  assert.deepEqual(
-    JSON.parse(String(required(required(calls[0]).init).body)),
-    request,
-  );
-  assert.equal(
-    new Headers(required(required(calls[0]).init).headers).get("Authorization"),
-    "Bearer session-token",
-  );
-  assert.equal(RATING_API_TIMEOUT_MS, 60_000);
-  assert.equal(RATING_BUSY_RETRY_DELAY_MS, 31_000);
-  assert.deepEqual(delays, [31_000]);
   assert.equal(isRatingUpdateRequest(request), true);
   assert.equal(isRatingUpdateRequest({ ...request, extra: true }), false);
   assert.equal(isRatingUpdateResponse({ ok: true }), true);
@@ -2770,95 +2730,6 @@ test("sends the exact rating mutation with strict contracts", async () => {
   assert.equal(isRatingUpdateResponse({ ok: false }), true);
   assert.equal(isRatingUpdateResponse({ ok: true, skipped: false }), false);
   assert.equal(isRatingUpdateResponse({ ok: true, extra: true }), false);
-});
-
-test("does not retry a busy rating update after its auth identity changes", async () => {
-  let fetches = 0;
-  let tokens = 0;
-  globalThis.fetch = async () => {
-    fetches++;
-    return jsonResponse({ ok: true, skipped: true });
-  };
-  const response = await updateRatingsViaApi(
-    {
-      playerId: "player",
-      opponentId: "opponent",
-      inviteId: "auto_aaaaaaaaaaa",
-      matchId: "auto_aaaaaaaaaaa",
-    },
-    async () => {
-      tokens++;
-      return "session-token";
-    },
-    {
-      shouldRetry: () => false,
-      sleep: async () => undefined,
-    },
-  );
-  assert.deepEqual(response, { ok: true, skipped: true });
-  assert.equal(fetches, 1);
-  assert.equal(tokens, 1);
-});
-
-test("retries one unavailable rating update within the same deadline", async () => {
-  let fetches = 0;
-  globalThis.fetch = async () => {
-    fetches++;
-    return fetches === 1
-      ? jsonResponse(
-          {
-            ok: false,
-            error: "unavailable",
-            message: "gameplay-service-unavailable",
-          },
-          503,
-        )
-      : jsonResponse({ ok: true });
-  };
-  assert.deepEqual(
-    await updateRatingsViaApi(
-      {
-        playerId: "player",
-        opponentId: "opponent",
-        inviteId: "auto_aaaaaaaaaaa",
-        matchId: "auto_aaaaaaaaaaa",
-      },
-      async () => "session-token",
-    ),
-    { ok: true },
-  );
-  assert.equal(fetches, 2);
-});
-
-test("bounds a busy rating retry to one 60-second deadline", async () => {
-  let fetches = 0;
-  let now = 1_000;
-  /** @type {(number)[]} */
-  const delays = [];
-  globalThis.fetch = async () => {
-    fetches++;
-    now += 40_000;
-    return jsonResponse({ ok: true, skipped: true });
-  };
-  const response = await updateRatingsViaApi(
-    {
-      playerId: "player",
-      opponentId: "opponent",
-      inviteId: "auto_aaaaaaaaaaa",
-      matchId: "auto_aaaaaaaaaaa",
-    },
-    async () => "session-token",
-    {
-      now: () => now,
-      sleep: async (milliseconds) => {
-        delays.push(milliseconds);
-        now += milliseconds;
-      },
-    },
-  );
-  assert.deepEqual(response, { ok: true, skipped: true });
-  assert.equal(fetches, 1);
-  assert.deepEqual(delays, [20_000]);
 });
 
 test("leaves events with an authenticated self-only request and matching response", async () => {
@@ -2987,13 +2858,6 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
       },
     },
     { ok: true, count: 2 },
-    {
-      ok: true,
-      mining: {
-        lastRockDate: "2026-08-20",
-        materials: { dust: 4, slime: 3, gum: 2, metal: 1, ice: 0 },
-      },
-    },
   ];
   globalThis.fetch = async (input, init) => {
     calls.push({ input: String(input), init });
@@ -3136,19 +3000,6 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
     { ok: true, count: 2 },
   );
   assert.deepEqual(
-    await resolveWagerOutcomeViaApi(
-      { inviteId: "invite-1", matchId: "match-1" },
-      async () => "session-token",
-    ),
-    {
-      ok: true,
-      mining: {
-        lastRockDate: "2026-08-20",
-        materials: { dust: 4, slime: 3, gum: 2, metal: 1, ice: 0 },
-      },
-    },
-  );
-  assert.deepEqual(
     calls.map((call) => call.input),
     [
       `https://api.mons.link/automatch/start?operationId=${AUTOMATCH_OPERATION_ID}&bootstrap=1`,
@@ -3163,7 +3014,6 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
       "https://api.mons.link/wagers/proposals/decline",
       "https://api.mons.link/wagers/proposals/send",
       "https://api.mons.link/wagers/proposals/accept",
-      "https://api.mons.link/wagers/outcomes/resolve",
     ],
   );
   assert.deepEqual(
@@ -3198,7 +3048,6 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
         material: "dust",
         count: 4,
       },
-      { inviteId: "invite-1", matchId: "match-1" },
       { inviteId: "invite-1", matchId: "match-1" },
     ],
   );
@@ -3608,7 +3457,6 @@ test("rejects malformed and oversized gameplay responses", async () => {
     jsonResponse({ ok: true, debug: {} }),
     jsonResponse({ ok: true, count: 1, debug: {} }),
     jsonResponse({ ok: true, count: 1, agreed: { material: "dust" } }),
-    jsonResponse({ ok: true, mining: null, debug: {} }),
     new Response("{}", {
       headers: { "Content-Length": String(64 * 1024 + 1) },
     }),
@@ -3673,13 +3521,6 @@ test("rejects malformed and oversized gameplay responses", async () => {
         material: "dust",
         count: 1,
       },
-      async () => "token",
-    ),
-    GameplayApiError,
-  );
-  await assert.rejects(
-    resolveWagerOutcomeViaApi(
-      { inviteId: "invite", matchId: "match" },
       async () => "token",
     ),
     GameplayApiError,

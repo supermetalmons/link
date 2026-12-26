@@ -7,8 +7,6 @@ registerTypeScriptTestHooks();
 const { WagerClient } = await import("../src/connection/wagerClient.ts");
 const { createUserBoundAuthTokenProvider } =
   await import("../src/services/authApi.ts");
-const { FrozenMaterialsPoller } =
-  await import("../src/connection/frozenMaterialsPoller.ts");
 const { computeAvailableMaterials, applyMaterialDeltas } =
   await import("@mons/shared/mining");
 
@@ -26,7 +24,7 @@ const { computeAvailableMaterials, applyMaterialDeltas } =
  * @typedef {import("../src/connection/inviteWagersChannel.ts").InviteWagersDelivery} WagerDelivery
  * @typedef {{ options: ChannelOptions, stops: number, refreshes: number, stop(): void, requestRefresh(): void, emit(snapshot: WagerSnapshot, source?: WagerDelivery["source"], requestGeneration?: number): void }} TestChannel
  * @typedef {{ activeContext: MatchContext | null, epoch: number, actorUid: string | null, profileId: string, auth: { currentUser: SessionUser | null, getTokenRemainingMs: WagerDependencies["auth"]["getTokenRemainingMs"] } }} HarnessSession
- * @typedef {{ states: { matchId: string | null, state: WagerState | null, confirmed?: boolean | undefined }[], frozen: { materials: Materials, status: MaterialsStatus }[], inventory: MiningData[], banners: boolean[], initial: boolean[], refreshes: number, observers: number, channels: TestChannel[], pollers: import("../src/connection/frozenMaterialsPoller.ts").FrozenMaterialsPoller[], flushes: { context: Parameters<WagerDependencies["flushPendingMoves"]>[0], options: Parameters<WagerDependencies["flushPendingMoves"]>[1] }[] }} HarnessEvents
+ * @typedef {{ states: { matchId: string | null, state: WagerState | null, confirmed?: boolean | undefined }[], frozen: { materials: Materials, status: MaterialsStatus }[], inventory: MiningData[], banners: boolean[], initial: boolean[], observers: number, channels: TestChannel[] }} HarnessEvents
  */
 
 /**
@@ -76,11 +74,8 @@ export function createWagerClientHarness(overrides = {}) {
     inventory: [],
     banners: [],
     initial: [],
-    refreshes: 0,
     observers: 0,
     channels: [],
-    pollers: [],
-    flushes: [],
   };
   /** @type {WagerState | null} */
   let state = null;
@@ -112,10 +107,6 @@ export function createWagerClientHarness(overrides = {}) {
         () => session.auth.currentUser,
       );
     },
-    createSessionGuard: () => {
-      const epoch = session.epoch;
-      return () => epoch === session.epoch;
-    },
     createMatchContextGuard: (inviteId, matchId) => {
       const epoch = session.epoch;
       const contextId = session.activeContext?.contextId;
@@ -130,9 +121,6 @@ export function createWagerClientHarness(overrides = {}) {
     isCurrentAuthUser: (uid) => session.auth.currentUser?.uid === uid,
     isSessionEpochActive: (epoch) => session.epoch === epoch,
     getOpponentId: () => "opponent",
-    flushPendingMoves: async (context, options) => {
-      events.flushes.push({ context, options });
-    },
     changeObserverCount: (delta) => {
       events.observers += delta;
     },
@@ -181,7 +169,11 @@ export function createWagerClientHarness(overrides = {}) {
         lastRockDate: null,
       }),
       setFromServer: (value, options) => {
-        if (!value || options?.ifRevision !== dependencies.mining.getRevision())
+        if (
+          !value ||
+          (options?.ifRevision !== undefined &&
+            options.ifRevision !== dependencies.mining.getRevision())
+        )
           return false;
         events.inventory.push(value);
         return true;
@@ -202,11 +194,6 @@ export function createWagerClientHarness(overrides = {}) {
       cancelWagerProposalViaApi: async () => ({ ok: true }),
       declineWagerProposalViaApi: async () => ({ ok: true }),
       acceptWagerProposalViaApi: async () => ({ ok: true, count: 3 }),
-      resolveWagerOutcomeViaApi: async () => ({
-        ok: true,
-        reason: "no-wager",
-        mining: null,
-      }),
     },
     onInitialWagers: () => events.initial.push(true),
     onReloadRequired: () => events.banners.push(true),
@@ -255,16 +242,6 @@ export function createWagerClientHarness(overrides = {}) {
       };
       events.channels.push(channel);
       return channel;
-    },
-    createFrozenPoller: (options) => {
-      const poller = new FrozenMaterialsPoller(options);
-      const refresh = poller.refresh.bind(poller);
-      poller.refresh = () => {
-        events.refreshes++;
-        refresh();
-      };
-      events.pollers.push(poller);
-      return poller;
     },
     ...overrides,
   };

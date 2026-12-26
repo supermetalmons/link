@@ -26,6 +26,6 @@ export function resolveResignation({
     color: self ? playerSideColor : sender,
     animateWager: !onConnect,
     result: self ? "defeat" : onConnect ? null : "victory",
-    updateRatings: self || (!onConnect && !isWatchOnly),
+    shouldFinishMatch: self || (!onConnect && !isWatchOnly),
   } as const;
 }

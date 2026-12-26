@@ -187,7 +187,7 @@ export class WagerInventory {
     return this.state;
   }
 
-  guard() {
+  private guard() {
     const state = this.account();
     const profileId = state.profileId;
     return () => this.current(state) && this.deps.getProfileId() === profileId;
@@ -271,7 +271,7 @@ export class WagerInventory {
     else this.resume();
   }
 
-  invalidate() {
+  private invalidate() {
     const state = this.account();
     state.pending = "inventory";
     state.retryAt = 0;
@@ -285,10 +285,6 @@ export class WagerInventory {
 
   resume() {
     this.home?.resume();
-  }
-
-  restart() {
-    if (this.state?.pending || this.state?.rounds.nextCheck) this.home?.wake();
   }
 
   private async read(

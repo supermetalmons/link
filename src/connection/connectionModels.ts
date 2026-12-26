@@ -26,6 +26,10 @@ import type {
   GameSessionMatch,
   HistoricalMatchPair as SharedHistoricalMatchPair,
 } from "@mons/shared/game-sessions";
+import type {
+  PublicWagerBlock,
+  PublicWagerResolution,
+} from "@mons/shared/invite-wagers";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 export type { Reaction, InviteReaction } from "@mons/shared/reactions";
 
@@ -106,24 +110,14 @@ export type WagerAgreement = {
   acceptedAt?: number;
 };
 
-type WagerResolution = {
-  winnerId: string;
-  loserId: string;
-  material: MiningMaterialName;
-  count: number;
-  total?: number;
-  resolvedAt?: number;
-  optimistic?: boolean;
-};
-
 export type MatchWagerState = {
   schemaVersion?: 1;
   state?: "proposed" | "agreed" | "settling" | "settled" | "blocked";
-  blocked?: import("@mons/shared/invite-wagers").PublicWagerBlock | null;
+  blocked?: PublicWagerBlock | null;
   proposals?: Record<string, WagerProposal>;
   proposedBy?: Record<string, boolean>;
   agreed?: WagerAgreement | null;
-  resolved?: WagerResolution | null;
+  resolved?: PublicWagerResolution | null;
 };
 
 export type PlayerProfile = SharedPlayerProfile;

@@ -1,8 +1,6 @@
 import {
   APPLICATION_DATA_EPOCH,
   APPLICATION_RELEASE_PATH,
-  MATCH_SETTLEMENT_HEADER,
-  SERVER_MATCH_SETTLEMENT,
   isApplicationReleaseStatus,
   type ApplicationReleaseStatus,
 } from "@mons/shared/data-contract";
@@ -49,7 +47,6 @@ export class ApplicationDataGate {
 }
 
 export const applicationDataGate = new ApplicationDataGate();
-export let serverSettlesMatches = false;
 
 function hasDifferentReleaseEpoch(
   value: unknown,
@@ -69,7 +66,6 @@ function hasDifferentReleaseEpoch(
 export async function readApplicationRelease(
   fetcher: typeof fetch = fetch,
 ): Promise<ApplicationReleaseStatus> {
-  serverSettlesMatches = false;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
@@ -134,9 +130,6 @@ export async function readApplicationRelease(
     }
     if (!isApplicationReleaseStatus(payload))
       throw new ApplicationDataUnavailableError("unavailable");
-    serverSettlesMatches =
-      payload.state === "active" &&
-      response.headers.get(MATCH_SETTLEMENT_HEADER) === SERVER_MATCH_SETTLEMENT;
     return payload;
   } catch (error) {
     if (error instanceof ApplicationDataUnavailableError) throw error;

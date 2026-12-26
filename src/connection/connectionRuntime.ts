@@ -14,7 +14,6 @@ import type {
 } from "@mons/shared/appearance";
 import type { Aura } from "@mons/shared/appearance";
 import type { SessionUser } from "../session/sessionAuth";
-import { serverSettlesMatches } from "../session/applicationDataLifecycle";
 import { invalidateInitialIdentity } from "../services/initialIdentityBootstrap";
 import type {
   Invite,
@@ -121,12 +120,10 @@ import {
 } from "@mons/shared/profiles";
 import type { UsernameEditResponse } from "@mons/shared/usernames";
 import type {
-  WagerOutcomeResolveResponse,
   WagerProposalAcceptResponse,
   WagerProposalRemovalResponse,
   WagerProposalSendResponse,
 } from "@mons/shared/wagers";
-import type { RatingUpdateResponse } from "@mons/shared/ratings";
 import {
   beginAuthIntentViaApi,
   beginXRedirectAuthViaApi,
@@ -142,7 +139,6 @@ import {
   type AuthSessionBoundResult,
   type AuthTokenProvider,
 } from "../services/authApi";
-import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import { isCompletedMatchPair, matchPairState } from "./matchCompletion";
 import { seedAutomatchGameBootstrap } from "../services/initialGameBootstrap";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
@@ -260,14 +256,6 @@ export class Connection {
   private readonly rematchEndDeliveries = new Map<string, RematchEndDelivery>();
   private readonly journals: MoveJournals;
   private readonly pendingSurrenders = new Map<string, PendingSurrender>();
-  private readonly pendingMatchCompletions = new Map<
-    string,
-    {
-      assertCurrentUser: () => void;
-      isInFlight: () => boolean;
-      observe: (snapshot: MatchSyncSnapshot) => void;
-    }
-  >();
 
   private logContextEvent(
     event: string,
@@ -375,7 +363,6 @@ export class Connection {
         profile: (uid, active) => this.getPlayerProfileWithRetry(uid, active),
         observeCompletion: (snapshot) => {
           if (!key) return;
-          this.pendingMatchCompletions.get(key)?.observe(snapshot);
           if (
             actorUid !== this.sameProfilePlayerUid ||
             snapshot.revision <= checkedCompletionRevision
@@ -562,7 +549,6 @@ export class Connection {
       ensureAuthenticated: () => this.ensureAuthenticated(),
       getUserBoundAuthTokenProvider: (uid) =>
         this.getUserBoundAuthTokenProvider(uid),
-      createSessionGuard: () => this.createSessionGuard(),
       createMatchContextGuard: (inviteId, matchId) =>
         this.createMatchContextGuard(inviteId, matchId),
       isContextActive: (contextId, epoch) =>
@@ -570,8 +556,6 @@ export class Connection {
       isCurrentAuthUser: (uid) => this.isCurrentAuthUser(uid),
       isSessionEpochActive: (epoch) => this.isSessionEpochActive(epoch),
       getOpponentId: (actorUid) => this.getOpponentId(actorUid),
-      flushPendingMoves: (context, options) =>
-        this.flushPendingMoves(context, options),
       changeObserverCount: (delta) => {
         if (delta === 1)
           this.services.incrementLifecycleCounter("connectionObservers");
@@ -579,7 +563,6 @@ export class Connection {
       },
       ...this.services.wager,
       mining: this.services.rocksMiningService,
-      serverSettlesMatches,
       pendingProfileHydration: () => {
         const pending = this.sameProfileHydrationRequest;
         return pending &&
@@ -629,12 +612,6 @@ export class Connection {
       logError: (...values) => this.services.console.error(...values),
       debug: import.meta.env?.DEV ?? false,
     });
-  }
-
-  public resolveWagerOutcome(
-    isWin?: boolean,
-  ): Promise<WagerOutcomeResolveResponse | { ok: false }> {
-    return this.wagerClient.resolveWagerOutcome(isWin);
   }
 
   public sendWagerProposal(
@@ -1137,7 +1114,6 @@ export class Connection {
   }
 
   public detachFromProfileSession(): void {
-    this.pendingMatchCompletions.clear();
     this.setSameProfilePlayerUid(null);
     this.wagerClient.resetProfile();
     this.profileClient.resetProfile();
@@ -2328,26 +2304,17 @@ export class Connection {
     });
   }
 
-  public async finishMatch(won: boolean): Promise<void> {
+  public async finishMatch(): Promise<void> {
     const context = this.requireWritableContext(undefined, "finishMatch");
     if (!context) return;
     const surrender = this.pendingSurrenders.get(
       moveDeliveryStorageKey(moveScope(context)),
     );
-    const legacy = serverSettlesMatches ? null : this.resolveWagerOutcome(won);
     const write =
       surrender?.promise ??
-      legacy ??
       this.flushPendingMoves(context, { requireCurrentContext: false });
     const cancelEnd = this.wagerClient.trackMatchEnd(context, write);
     if (surrender && cancelEnd) surrender.cancelEnd = cancelEnd;
-    if (legacy) {
-      await Promise.allSettled([
-        legacy,
-        ...(this.isAutomatch() ? [this.updateRatings()] : []),
-      ]);
-      return;
-    }
     const token = this.getUserBoundAuthTokenProvider(context.loginUid);
     if ((await write) === false) return;
     token.assertCurrentUser();
@@ -2359,134 +2326,6 @@ export class Connection {
     const eventId = this.getCurrentInviteEventId();
     if (eventId) this.eventClient.refreshAfterMatch(eventId);
     this.notifyNavigationGamesChanged();
-  }
-
-  public async updateRatings(): Promise<RatingUpdateResponse> {
-    let retainRecovery = false;
-    let recovering = false;
-    let releaseRecovery = () => {};
-    try {
-      const currentContext = this.requireWritableContext(
-        undefined,
-        "updateRatings",
-      );
-      if (!currentContext) {
-        return { ok: false };
-      }
-      const writableContext = { ...currentContext };
-      const opponentId = this.getOpponentId(writableContext.actorUid);
-      const eventId = this.getCurrentInviteEventId();
-      const completionKey = moveDeliveryStorageKey(moveScope(writableContext));
-      const pendingSurrender =
-        this.pendingSurrenders.get(completionKey)?.promise;
-      const tokenProvider = this.getUserBoundAuthTokenProvider(
-        writableContext.loginUid,
-      );
-      const existingCompletion =
-        this.pendingMatchCompletions.get(completionKey);
-      if (existingCompletion) {
-        try {
-          existingCompletion.assertCurrentUser();
-          if (pendingSurrender || existingCompletion.isInFlight())
-            return { ok: true, skipped: true };
-        } catch {}
-        this.pendingMatchCompletions.delete(completionKey);
-      }
-      const submit = async () => {
-        tokenProvider.assertCurrentUser();
-        if (eventId) {
-          void this.eventClient
-            .syncEventStateAfterMatch(eventId, writableContext.matchId)
-            .catch((error) => {
-              this.services.console.error(
-                "Error progressing event after match:",
-                error,
-              );
-            });
-        }
-        const response = await this.services.updateRatingsViaApi(
-          {
-            playerId: writableContext.actorUid,
-            inviteId: writableContext.inviteId,
-            matchId: writableContext.matchId,
-            opponentId,
-          },
-          tokenProvider,
-          {
-            shouldRetry: () =>
-              this.auth.currentUser?.uid === writableContext.loginUid,
-          },
-        );
-        if (response.ok && !("skipped" in response)) releaseRecovery();
-        this.notifyNavigationGamesChanged();
-        return response;
-      };
-      let terminalConfirmed = false;
-      const observe = (snapshot: MatchSyncSnapshot) => {
-        try {
-          tokenProvider.assertCurrentUser();
-        } catch {
-          releaseRecovery();
-          return;
-        }
-        const participants = [snapshot.hostPlayerId, snapshot.guestPlayerId];
-        if (
-          snapshot.inviteId !== writableContext.inviteId ||
-          snapshot.matchId !== writableContext.matchId ||
-          !participants.includes(writableContext.actorUid) ||
-          !participants.includes(opponentId) ||
-          !isCompletedMatchPair(snapshot)
-        )
-          return;
-        terminalConfirmed = true;
-        if (!retainRecovery || recovering) return;
-        recovering = true;
-        void submit()
-          .catch((error) => {
-            this.services.console.error(
-              "Error recovering match completion:",
-              error,
-            );
-          })
-          .finally(() => {
-            recovering = false;
-          });
-      };
-      releaseRecovery = () => {
-        if (
-          this.pendingMatchCompletions.get(completionKey)?.observe === observe
-        )
-          this.pendingMatchCompletions.delete(completionKey);
-      };
-      if (pendingSurrender) {
-        this.pendingMatchCompletions.set(completionKey, {
-          assertCurrentUser: tokenProvider.assertCurrentUser,
-          isInFlight: () => !retainRecovery || recovering,
-          observe,
-        });
-        const snapshot = this.live?.board.snapshot;
-        if (snapshot) observe(snapshot);
-      }
-      await this.ensureAuthenticated();
-      await this.flushPendingMoves(writableContext, {
-        requireCurrentContext: false,
-      });
-      try {
-        await pendingSurrender;
-      } catch (error) {
-        tokenProvider.assertCurrentUser();
-        retainRecovery = true;
-        if (!terminalConfirmed) throw error;
-        recovering = true;
-      }
-      return await submit();
-    } catch (error) {
-      this.services.console.error("Error updating ratings:", error);
-      throw error;
-    } finally {
-      recovering = false;
-      if (!retainRecovery) releaseRecovery();
-    }
   }
 
   public updateEmoji(

@@ -11,11 +11,7 @@ import { extname, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import test from "node:test";
 import { Game } from "mons-rules";
-import {
-  APPLICATION_DATA_EPOCH,
-  MATCH_SETTLEMENT_HEADER,
-  SERVER_MATCH_SETTLEMENT,
-} from "@mons/shared/data-contract";
+import { APPLICATION_DATA_EPOCH } from "@mons/shared/data-contract";
 import {
   GAME_SESSION_OPERATION_ID_PATTERN,
   isSocketMoveCommand,
@@ -3786,110 +3782,108 @@ const agreedWager = {
   blocked: null,
 };
 
-/** @param {import("playwright").Page} page */
-async function enableServerSettlement(page) {
-  await page.route("https://api.mons.link/release", (route) =>
-    route.fulfill({
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": MATCH_SETTLEMENT_HEADER,
-        [MATCH_SETTLEMENT_HEADER]: SERVER_MATCH_SETTLEMENT,
-      },
-      json: {
-        state: "active",
-        dataEpoch: APPLICATION_DATA_EPOCH,
-        generation: 1,
-      },
-    }),
-  );
-}
-
-test(
-  "a server-settled game waits for a confirmed payout without browser settlement writes",
-  {
-    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
-    timeout: 60_000,
-  },
-  async () => {
-    const inviteId = "auto_abcdefghijk";
-    await fixture(
-      async ({
-        page,
-        requests,
-        coreSocketsReady,
-        publishMatch,
-        publishWagers,
-      }) => {
-        await withinDeadline(coreSocketsReady);
-        await installGameStateProbe(page);
-        await page.waitForFunction(
-          () => window.gameStateProbe().wager?.agreed?.count === 3,
-        );
-        publishMatch({
-          revision: 2,
-          guestMatch: { ...record("black"), status: "surrendered" },
-        });
-        await page.waitForFunction(
-          () => window.gameStateProbe().context.isGameOver,
-        );
-        assert.equal(
-          await page.evaluate(() => window.gameStateProbe().wager?.resolved),
-          null,
-        );
-        await publishWagers({
-          revision: 2,
-          wagers: { [inviteId]: { ...agreedWager, state: "settling" } },
-        });
-        await page.waitForFunction(
-          () => window.gameStateProbe().wager?.state === "settling",
-        );
-        assert.equal(
-          await page.evaluate(() => window.gameStateProbe().wager?.resolved),
-          null,
-        );
-        await publishWagers({
-          revision: 3,
-          wagers: {
-            [inviteId]: {
-              ...agreedWager,
-              state: "settled",
-              resolved: {
-                winnerId: hostId,
-                loserId: guestId,
-                material: "dust",
-                count: 3,
-                total: 6,
-                resolvedAt: 2,
+for (const eventId of [null, "NN3eRzoZo80"]) {
+  test(
+    `a server-settled ${eventId ? "event-owned game" : "regular automatch"} waits for a confirmed payout without browser settlement writes`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 60_000,
+    },
+    async () => {
+      const inviteId = "auto_abcdefghijk";
+      await fixture(
+        async ({
+          page,
+          requests,
+          coreSocketsReady,
+          publishMatch,
+          publishWagers,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          await page.waitForFunction(
+            () => window.gameStateProbe().wager?.agreed?.count === 3,
+          );
+          const eventSnapshot =
+            eventId &&
+            `https://api.mons.link/events/snapshot?eventId=${eventId}`;
+          if (
+            eventSnapshot &&
+            !requests.some(({ path }) => path === "/events/snapshot")
+          )
+            await page.waitForRequest(eventSnapshot);
+          const refresh =
+            eventSnapshot &&
+            page.waitForRequest(eventSnapshot, { timeout: 3_000 });
+          publishMatch({
+            revision: 2,
+            guestMatch: { ...record("black"), status: "surrendered" },
+          });
+          if (refresh) assert.equal((await refresh).method(), "GET");
+          await page.waitForFunction(
+            () => window.gameStateProbe().context.isGameOver,
+          );
+          assert.equal(
+            await page.evaluate(() => window.gameStateProbe().wager?.resolved),
+            null,
+          );
+          await publishWagers({
+            revision: 2,
+            wagers: { [inviteId]: { ...agreedWager, state: "settling" } },
+          });
+          await page.waitForFunction(
+            () => window.gameStateProbe().wager?.state === "settling",
+          );
+          assert.equal(
+            await page.evaluate(() => window.gameStateProbe().wager?.resolved),
+            null,
+          );
+          await publishWagers({
+            revision: 3,
+            wagers: {
+              [inviteId]: {
+                ...agreedWager,
+                state: "settled",
+                resolved: {
+                  winnerId: hostId,
+                  loserId: guestId,
+                  material: "dust",
+                  count: 3,
+                  total: 6,
+                  resolvedAt: 2,
+                },
               },
             },
-          },
-        });
-        await page.waitForFunction(
-          () => window.gameStateProbe().wager?.resolved?.resolvedAt === 2,
-        );
-        const state = await page.evaluate(() => window.gameStateProbe());
-        assert.equal(state.context.isGameOver, true);
-        assert.equal(state.wager?.resolved?.winnerId, hostId);
-        assert.deepEqual(
-          requests.filter(({ path }) =>
-            [
-              "/ratings/update",
-              "/wagers/outcomes/resolve",
-              "/events/state/sync",
-            ].includes(path),
-          ),
-          [],
-        );
-      },
-      {
-        inviteId,
-        healthyCoreSockets: true,
-        initialWagers: { [inviteId]: agreedWager },
-        beforeNavigate: enableServerSettlement,
-      },
-    );
-  },
-);
+          });
+          await page.waitForFunction(
+            () => window.gameStateProbe().wager?.resolved?.resolvedAt === 2,
+          );
+          const state = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(state.context.isGameOver, true);
+          assert.equal(state.wager?.resolved?.winnerId, hostId);
+          assert.deepEqual(
+            requests.filter(({ path }) =>
+              [
+                "/ratings/update",
+                "/wagers/outcomes/resolve",
+                "/events/state/sync",
+              ].includes(path),
+            ),
+            [],
+          );
+        },
+        {
+          inviteId,
+          healthyCoreSockets: true,
+          initialMetadata: eventId
+            ? { eventId, eventOwned: true, automatchStateHint: null }
+            : {},
+          initialWagers: { [inviteId]: agreedWager },
+        },
+      );
+    },
+  );
+}
 
 /** @param {string} actor @returns {typeof agreedWager} */
 function offerBy(actor) {
@@ -4152,7 +4146,6 @@ for (const [kind, phase, expectedReads] of /** @type {const} */ ([
           ...(reopened && { initialMatch: terminal }),
           initialWagers: sending ? {} : { [inviteId]: initialWager },
           beforeNavigate: async (page) => {
-            await enableServerSettlement(page);
             await page.route("**/auth/identity", (route) =>
               route.fulfill({ headers, json: { ok: true, profile: initial } }),
             );
@@ -4231,7 +4224,6 @@ for (const [kind, phase, expectedReads] of /** @type {const} */ ([
  * @param {boolean} withIsland
  */
 async function mockWagerPlayer(page, profile, withIsland) {
-  await enableServerSettlement(page);
   const headers = { "Access-Control-Allow-Origin": "*" };
   const identity = { headers, json: { ok: true, profile } };
   await page.route("**/auth/identity", (route) => route.fulfill(identity));
@@ -4625,17 +4617,17 @@ for (const ending of ["surrender", "timer victory"]) {
                 await import("/src/connection/connection.ts");
               const { didClickClaimVictoryByTimerButton } =
                 await import("/src/game/gameController.ts");
-              /** @type {(boolean | undefined)[]} */
-              const results = [];
-              connection.resolveWagerOutcome = async (win) => {
-                results.push(win);
-                return { ok: false };
+              const finishMatch = connection.finishMatch.bind(connection);
+              let completions = 0;
+              connection.finishMatch = () => {
+                completions++;
+                return finishMatch();
               };
               /** @type {PromiseWithResolvers<{ok: true}>} */
               const reply = Promise.withResolvers();
               connection.claimVictoryByTimer = () => reply.promise;
               return {
-                results,
+                completions: () => completions,
                 claim: didClickClaimVictoryByTimerButton,
                 reply,
               };
@@ -4665,9 +4657,10 @@ for (const ending of ["surrender", "timer victory"]) {
               );
               assert.equal(past.player.endOfGameMarker, "none");
               assert.equal(past.opponent.endOfGameMarker, "none");
-              assert.deepEqual(await probe.evaluate(({ results }) => results), [
-                won,
-              ]);
+              assert.equal(
+                await probe.evaluate(({ completions }) => completions()),
+                1,
+              );
               await history.click();
             }
             await drainer.waitFor();
@@ -4679,9 +4672,10 @@ for (const ending of ["surrender", "timer victory"]) {
             );
             if (split && won)
               await probe.evaluate(({ reply }) => reply.resolve({ ok: true }));
-            assert.deepEqual(await probe.evaluate(({ results }) => results), [
-              won,
-            ]);
+            assert.equal(
+              await probe.evaluate(({ completions }) => completions()),
+              1,
+            );
             assert.equal(sockets.length, 1);
 
             await publishNextRematch();

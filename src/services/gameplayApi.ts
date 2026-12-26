@@ -67,7 +67,6 @@ import {
   WAGER_STORAGE_VERSION_HEADER,
   isWagerFrozenReadRequest,
   isWagerFrozenReadResponse,
-  isWagerOutcomeResolveResponse,
   isWagerProposalAcceptResponse,
   isWagerProposalRemovalResponse,
   isWagerProposalSendResponse,
@@ -77,8 +76,6 @@ import {
   type WagerProposalRemovalResponse,
   type WagerProposalSendRequest,
   type WagerProposalSendResponse,
-  type WagerOutcomeResolveRequest,
-  type WagerOutcomeResolveResponse,
   type WagerFrozenReadRequest,
   type WagerFrozenReadResponse,
 } from "@mons/shared/wagers";
@@ -90,11 +87,6 @@ import {
   type StartMatchTimerRequest,
   type StartMatchTimerResponse,
 } from "@mons/shared/timers";
-import {
-  isRatingUpdateResponse,
-  type RatingUpdateRequest,
-  type RatingUpdateResponse,
-} from "@mons/shared/ratings";
 import {
   isToggleEventPrizeSelectionResponse,
   type ToggleEventPrizeSelectionRequest,
@@ -143,7 +135,7 @@ type ReadHistoricalMatchRequest = ApiQuery<"GET /matches/history">;
 type ReadMatchSnapshotResponse = ApiResponse<"GET /matches/snapshot">;
 type ReadMatchSnapshotRequest = ApiQuery<"GET /matches/snapshot">;
 
-export { GameplayApiError } from "./gameplayTransport";
+export { GameplayApiError, GAMEPLAY_API_TIMEOUT_MS } from "./gameplayTransport";
 export type {
   ConditionalRead,
   ConditionalReadOptions,
@@ -151,22 +143,13 @@ export type {
 export { readEventSnapshotViaApi } from "./eventReadApi";
 export { readProfileEventPrizesViaApi } from "./profileEventPrizesApi";
 
-const RATING_API_TIMEOUT_MS = 60_000;
-const RATING_BUSY_RETRY_DELAY_MS = 31_000;
 const GAMEPLAY_API_MAX_RESPONSE_BYTES = MAX_GAME_SESSION_RESPONSE_BYTES;
 const WAGER_WRITE_PATHS = new Set([
   "/wagers/proposals/send",
   "/wagers/proposals/accept",
   "/wagers/proposals/cancel",
   "/wagers/proposals/decline",
-  "/wagers/outcomes/resolve",
 ]);
-
-type RatingRetryOptions = {
-  now?: () => number;
-  shouldRetry?: () => boolean;
-  sleep?: (milliseconds: number) => Promise<void>;
-};
 
 type GameplayMutationPath =
   GameplayPath | EventParticipationPath | EventControlPath;
@@ -818,81 +801,3 @@ export function acceptWagerProposalViaApi(
     isWagerProposalAcceptResponse,
   );
 }
-
-export function resolveWagerOutcomeViaApi(
-  request: WagerOutcomeResolveRequest,
-  tokenProvider: AuthTokenProvider,
-): Promise<WagerOutcomeResolveResponse> {
-  return gameplayMutation(
-    "/wagers/outcomes/resolve",
-    request,
-    tokenProvider,
-    isWagerOutcomeResolveResponse,
-  );
-}
-
-export async function updateRatingsViaApi(
-  request: RatingUpdateRequest,
-  tokenProvider: AuthTokenProvider,
-  options: RatingRetryOptions = {},
-): Promise<RatingUpdateResponse> {
-  const now = options.now || Date.now;
-  const deadlineAt = now() + RATING_API_TIMEOUT_MS;
-  let canRetryUnavailable = true;
-  const mutate = () => {
-    const remainingMs = deadlineAt - now();
-    if (remainingMs <= 0) {
-      throw new GameplayApiError("unavailable", "Gameplay request timed out.");
-    }
-    return gameplayMutation(
-      "/ratings/update",
-      request,
-      tokenProvider,
-      isRatingUpdateResponse,
-      remainingMs,
-    );
-  };
-  const mutateWithUnavailableRetry = async () => {
-    try {
-      return await mutate();
-    } catch (error) {
-      if (
-        !canRetryUnavailable ||
-        !(error instanceof GameplayApiError) ||
-        error.code !== "unavailable" ||
-        (options.shouldRetry && !options.shouldRetry()) ||
-        deadlineAt - now() <= 0
-      ) {
-        throw error;
-      }
-      canRetryUnavailable = false;
-      return mutate();
-    }
-  };
-  const response = await mutateWithUnavailableRetry();
-  if (response.ok && "skipped" in response) {
-    const remainingMs = deadlineAt - now();
-    if (remainingMs <= 0) {
-      return response;
-    }
-    await (
-      options.sleep ||
-      ((milliseconds: number) =>
-        new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
-    )(Math.min(RATING_BUSY_RETRY_DELAY_MS, remainingMs));
-    if (
-      (options.shouldRetry && !options.shouldRetry()) ||
-      deadlineAt - now() <= 0
-    ) {
-      return response;
-    }
-    return mutateWithUnavailableRetry();
-  }
-  return response;
-}
-
-export {
-  GAMEPLAY_API_TIMEOUT_MS,
-  RATING_API_TIMEOUT_MS,
-  RATING_BUSY_RETRY_DELAY_MS,
-};

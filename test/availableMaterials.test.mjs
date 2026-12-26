@@ -142,7 +142,7 @@ test("reads current availability and distinguishes unknown from confirmed zero r
 });
 
 /** @param {import("@mons/shared/invite-wagers").InviteWagersSnapshot["wagers"]} [initialWagers] */
-function balanceHarness(serverSettlesMatches = true, initialWagers = {}) {
+function balanceHarness(initialWagers = {}) {
   /** @type {Set<() => void>} */
   const wakeListeners = new Set();
   const state = {
@@ -162,7 +162,6 @@ function balanceHarness(serverSettlesMatches = true, initialWagers = {}) {
     mining: rocksMiningService,
     materialStore,
     getProfileId: () => storage.getProfileId(""),
-    serverSettlesMatches,
     isVisible: () => state.visible,
     addWakeListener: (listener) => {
       wakeListeners.add(listener);
@@ -267,7 +266,7 @@ function balanceHarness(serverSettlesMatches = true, initialWagers = {}) {
 for (const phase of ["agreed", "settling"]) {
   for (const paired of [true, false]) {
     test(`home keeps an ${phase} stake until release with ${paired ? "paired" : "legacy"} reads`, async (t) => {
-      const h = balanceHarness(paired);
+      const h = balanceHarness();
       t.after(h.stop);
       h.state.paired = paired;
       h.state.revision = 5;
@@ -720,7 +719,7 @@ async function rateLimitedWagerHarness(
   retryAfterMs = 60_000,
   initial = settling,
 ) {
-  const h = balanceHarness(true, { finished: initial });
+  const h = balanceHarness({ finished: initial });
   t.after(h.stop);
   const clock = { now: 100 };
   h.dependencies.now = () => clock.now;
@@ -1106,7 +1105,7 @@ for (const paired of [true, false]) {
   });
   for (const phase of ["scheduled", "in flight", "complete"]) {
     test(`going home retains other holds when the final poll is ${phase} (${paired ? "paired" : "legacy"} reads)`, async (t) => {
-      const h = balanceHarness(paired);
+      const h = balanceHarness();
       t.after(h.stop);
       h.state.paired = paired;
       h.state.held = 4;
@@ -1166,80 +1165,75 @@ for (const paired of [true, false]) {
   }
 }
 
-for (const serverSettlesMatches of [true, false]) {
-  for (const scenario of [
-    "missed balance revisions",
-    "one unexplained revision",
-    "linked loss while hidden",
-    "linked loss while offline",
-  ]) {
-    test(`holds-only polling reconciles ${scenario} (server settlement ${serverSettlesMatches})`, async (t) => {
-      const h = balanceHarness(serverSettlesMatches);
-      t.after(h.stop);
-      h.state.held = 0;
-      h.state.paired = false;
-      await h.tick();
-      assert.equal(readAvailableMaterials().availableMaterials.dust, 8);
-      assert.equal(h.state.reads, 0);
-      if (scenario === "linked loss while hidden") {
-        h.state.visible = false;
-        h.state.visibilityChanged();
-        assert.equal(h.timers.size, 0);
-      }
-      h.state.total = 5;
-      h.state.available = false;
-      if (scenario === "missed balance revisions") h.state.revision += 2;
-      if (scenario === "one unexplained revision") h.state.revision++;
-      if (scenario === "linked loss while hidden") {
-        h.state.visible = true;
-        h.state.visibilityChanged();
-      }
-      if (scenario === "linked loss while offline") h.state.online();
-      await h.tick();
-      assert.equal(h.state.reads, 1);
-      assert.equal(
-        readAvailableMaterials().frozenMaterialsStatus,
-        "unavailable",
-      );
-      h.state.available = true;
-      await h.tick();
-      assert.equal(readAvailableMaterials().frozenMaterialsStatus, "ready");
-      assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
-      await h.tick();
-      await h.tick();
-      assert.equal(h.state.reads, 2);
-    });
-  }
-
-  test(`a pending holds-only reconciliation survives same-invite reconnect (server settlement ${serverSettlesMatches})`, async (t) => {
-    const h = balanceHarness(serverSettlesMatches);
+for (const scenario of [
+  "missed balance revisions",
+  "one unexplained revision",
+  "linked loss while hidden",
+  "linked loss while offline",
+]) {
+  test(`holds-only polling reconciles ${scenario}`, async (t) => {
+    const h = balanceHarness();
     t.after(h.stop);
+    h.state.held = 0;
     h.state.paired = false;
     await h.tick();
-    h.state.held = 0;
+    assert.equal(readAvailableMaterials().availableMaterials.dust, 8);
+    assert.equal(h.state.reads, 0);
+    if (scenario === "linked loss while hidden") {
+      h.state.visible = false;
+      h.state.visibilityChanged();
+      assert.equal(h.timers.size, 0);
+    }
     h.state.total = 5;
     h.state.available = false;
-    h.observe({ finished: settled }, 2);
+    if (scenario === "missed balance revisions") h.state.revision += 2;
+    if (scenario === "one unexplained revision") h.state.revision++;
+    if (scenario === "linked loss while hidden") {
+      h.state.visible = true;
+      h.state.visibilityChanged();
+    }
+    if (scenario === "linked loss while offline") h.state.online();
     await h.tick();
-    assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
     assert.equal(h.state.reads, 1);
-    h.reconnect();
-    h.observe({ finished: settled }, 2);
-    await h.tick();
     assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
-    assert.equal(h.state.reads, 2);
     h.state.available = true;
     await h.tick();
-    assert.equal(h.state.reads, 3);
     assert.equal(readAvailableMaterials().frozenMaterialsStatus, "ready");
     assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
     await h.tick();
-    assert.equal(h.state.reads, 3);
+    await h.tick();
+    assert.equal(h.state.reads, 2);
   });
 }
 
+test("a pending holds-only reconciliation survives same-invite reconnect", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  h.state.paired = false;
+  await h.tick();
+  h.state.held = 0;
+  h.state.total = 5;
+  h.state.available = false;
+  h.observe({ finished: settled }, 2);
+  await h.tick();
+  assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
+  assert.equal(h.state.reads, 1);
+  h.reconnect();
+  h.observe({ finished: settled }, 2);
+  await h.tick();
+  assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
+  assert.equal(h.state.reads, 2);
+  h.state.available = true;
+  await h.tick();
+  assert.equal(h.state.reads, 3);
+  assert.equal(readAvailableMaterials().frozenMaterialsStatus, "ready");
+  assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
+  await h.tick();
+  assert.equal(h.state.reads, 3);
+});
+
 test("home retries a failed holds-only inventory check even with zero holds", async (t) => {
-  const h = balanceHarness(false);
+  const h = balanceHarness();
   t.after(h.stop);
   h.state.paired = false;
   h.state.held = 0;
@@ -1293,7 +1287,7 @@ test("home keeps the newer paired balance when an earlier profile hydrates durin
 });
 
 test("opening Island retries a confirmed payout after home exhausts automatic retries", async (t) => {
-  const h = balanceHarness(true, {
+  const h = balanceHarness({
     finished: { ...settling, state: "agreed" },
   });
   t.after(h.stop);
@@ -1435,7 +1429,7 @@ for (const change of [
 }
 
 test("a legacy-started tab can recover a linked loss from the upgraded worker in one read", async (t) => {
-  const h = balanceHarness(false);
+  const h = balanceHarness();
   t.after(h.stop);
   h.state.held = 0;
   h.state.paired = false;
@@ -1451,7 +1445,7 @@ test("a legacy-started tab can recover a linked loss from the upgraded worker in
 
 for (const detached of [false, true]) {
   test(`a legacy balance read spanning a payout stays coherent ${detached ? "at home" : "in play"}`, async (t) => {
-    const h = balanceHarness(false, {
+    const h = balanceHarness({
       finished: { ...settling, state: "agreed" },
     });
     t.after(h.stop);
@@ -1724,7 +1718,7 @@ for (const scenario of [
 
 for (const change of ["session", "profile", "no pending loss"]) {
   test(`navigation skips redundant balance checks (${change})`, async (t) => {
-    const h = balanceHarness(false);
+    const h = balanceHarness();
     t.after(h.stop);
     h.state.paired = false;
     const loss = change !== "no pending loss";
@@ -1873,7 +1867,7 @@ for (const paired of [true, false]) {
 
 for (const home of [false, true]) {
   test(`a full mining cache preserves the paired payout ${home ? "at home" : "in game"} and recovers on the next read`, async (t) => {
-    const h = balanceHarness(true, {
+    const h = balanceHarness({
       finished: { ...settling, state: "agreed" },
     });
     t.after(h.stop);
@@ -2419,21 +2413,16 @@ test("rejects malformed server mining snapshots without publishing or replacing 
 });
 
 for (const timing of ["during", "after"]) {
-  test(`legacy payout arriving ${timing} the first home read preserves unrelated holds`, async (t) => {
-    const h = balanceHarness(false);
+  test(`a payout arriving ${timing} the first holds-only home read preserves unrelated holds`, async (t) => {
+    const h = balanceHarness();
     t.after(h.stop);
     h.state.paired = false;
     h.state.held = 4;
     h.observe({ finished: { ...settling, state: "agreed" } }, 2);
     await h.tick();
 
-    const payout = deferred();
     const firstRead = deferred();
     const api = h.dependencies.api;
-    api.resolveWagerOutcomeViaApi = async () => {
-      await payout.promise;
-      return { ok: true, mining: mining(5) };
-    };
     const read = api.readWagerFrozenViaApi;
     api.readWagerFrozenViaApi = async (...args) => {
       const result = await read(...args);
@@ -2444,8 +2433,6 @@ for (const timing of ["during", "after"]) {
     const observed = [];
     t.after(subscribeAvailableMaterials((value) => observed.push(value)));
     h.client.trackMatchEnd(required(h.dependencies.requireWritableContext()));
-    const result = h.client.resolveWagerOutcome(false);
-    await flush();
     h.publish({ finished: settling }, 3);
     h.leave();
     await flush();
@@ -2455,8 +2442,6 @@ for (const timing of ["during", "after"]) {
     h.state.held = 1;
     h.state.revision++;
     h.publish({ finished: settled }, 4);
-    payout.resolve();
-    assert.equal((await result).ok, true);
     firstRead.resolve();
     await flush();
     if (h.timers.size) await h.tick();
@@ -2605,7 +2590,7 @@ test("a rejected result stops home settlement checks but keeps the active hold r
 });
 
 test("going home after the initial wager snapshot preserves an offer before the first balance poll", async (t) => {
-  const h = balanceHarness(true, { finished: proposed });
+  const h = balanceHarness({ finished: proposed });
   t.after(h.stop);
   const read = t.mock.method(h.dependencies.api, "readWagerFrozenViaApi");
   const status = t.mock.method(h.dependencies.api, "readInviteWagersViaApi");
@@ -2627,7 +2612,7 @@ test("going home after the initial wager snapshot preserves an offer before the 
 
 for (const trigger of ["visibility", "online", "inventory"]) {
   test(`a home refresh replaces an older read without publishing its result (${trigger})`, async (t) => {
-    const h = balanceHarness(true, { finished: proposed });
+    const h = balanceHarness({ finished: proposed });
     t.after(h.stop);
     await h.tick();
     h.leave();
@@ -2678,7 +2663,7 @@ for (const outcome of [
   "replaced session",
 ]) {
   test(`leaving before the last move verifies the stake after delivery (${outcome})`, async (t) => {
-    const h = balanceHarness(true, { finished: opponentOffer });
+    const h = balanceHarness({ finished: opponentOffer });
     t.after(h.stop);
     h.state.held = 0;
     await h.tick();
@@ -2801,7 +2786,7 @@ test("an acknowledgement supersedes an earlier wager read shared with another ro
 
 for (const trigger of ["wake", "inventory", "immediate inventory"]) {
   test(`retained holds refresh independently of an unrelated final write (${trigger})`, async (t) => {
-    const h = balanceHarness(true, { finished: opponentOffer });
+    const h = balanceHarness({ finished: opponentOffer });
     t.after(h.stop);
     await h.tick();
     const status = t.mock.method(h.dependencies.api, "readInviteWagersViaApi");
@@ -2833,7 +2818,7 @@ for (const trigger of ["wake", "inventory", "immediate inventory"]) {
 }
 
 test("a status-only acknowledgement cannot drop an in-flight inventory refresh", async (t) => {
-  const h = balanceHarness(true, { finished: opponentOffer });
+  const h = balanceHarness({ finished: opponentOffer });
   t.after(h.stop);
   await h.tick();
   const api = h.dependencies.api;
@@ -2868,7 +2853,7 @@ test("a status-only acknowledgement cannot drop an in-flight inventory refresh",
 });
 
 test("readmitting a playable snapshot cannot cancel a claim that is still in flight", async (t) => {
-  const h = balanceHarness(true, { finished: opponentOffer });
+  const h = balanceHarness({ finished: opponentOffer });
   t.after(h.stop);
   h.state.held = 0;
   await h.tick();
@@ -2912,7 +2897,7 @@ for (const order of ["oldest", "newest"]) {
   for (const first of ["confirmed", "rejected", "uncertain"]) {
     for (const second of ["confirmed", "rejected", "uncertain"]) {
       test(`overlapping endings settle once (${order} first, ${first} then ${second})`, async (t) => {
-        const h = balanceHarness(true, { finished: opponentOffer });
+        const h = balanceHarness({ finished: opponentOffer });
         t.after(h.stop);
         h.state.held = 0;
         await h.tick();
@@ -2968,7 +2953,7 @@ for (const order of ["oldest", "newest"]) {
 }
 
 test("registering the same end twice still needs only one verified rejection", async (t) => {
-  const h = balanceHarness(true, { finished: opponentOffer });
+  const h = balanceHarness({ finished: opponentOffer });
   t.after(h.stop);
   h.state.held = 0;
   await h.tick();
@@ -2992,7 +2977,7 @@ for (const [phase, timing] of /** @type {const} */ ([
   ["agreed", "after"],
 ])) {
   test(`mining ${timing} a loss preserves availability when leaving at ${phase}`, async (t) => {
-    const h = balanceHarness(true, { finished: { ...settling, state: phase } });
+    const h = balanceHarness({ finished: { ...settling, state: phase } });
     t.after(h.stop);
     h.state.held = 4;
     await h.tick();
@@ -3062,8 +3047,12 @@ test("entering spectator mode during a mine refreshes the profile after the writ
   t.after(h.stop);
   /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
   const mine = deferred();
+  const createSessionGuard = () => {
+    const epoch = h.session.epoch;
+    return () => epoch === h.session.epoch;
+  };
   bindMiningConnection({
-    createSessionGuard: h.dependencies.createSessionGuard,
+    createSessionGuard,
     mineRock: () => mine.promise,
   });
   const { date } = rocksMiningService.didBreakRock();
@@ -3080,7 +3069,7 @@ test("entering spectator mode during a mine refreshes the profile after the writ
         getProfileId: () => h.state.profileId,
       },
       sessionAuth: h.session.auth,
-      getSessionGuard: h.dependencies.createSessionGuard,
+      getSessionGuard: createSessionGuard,
       getPendingMine: rocksMiningService.getPendingMine,
       wasInitialIdentityConsumed: () => true,
       peekInitialIdentity: () => null,
@@ -3099,7 +3088,7 @@ test("entering spectator mode during a mine refreshes the profile after the writ
 });
 
 test("a spectator profile refresh cannot apply a loss to the previous game's retained holds", async (t) => {
-  const h = balanceHarness(true, {
+  const h = balanceHarness({
     finished: { ...settling, state: "agreed" },
   });
   t.after(h.stop);
@@ -3135,7 +3124,7 @@ test("a spectator profile refresh cannot apply a loss to the previous game's ret
 });
 
 test("a failed Island refresh after mining preserves the offer until release", async (t) => {
-  const h = balanceHarness(true, { finished: proposed });
+  const h = balanceHarness({ finished: proposed });
   t.after(h.stop);
   await h.tick();
   h.leave();

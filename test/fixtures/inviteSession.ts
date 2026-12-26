@@ -85,7 +85,6 @@ type HarnessOptions = {
   createInvite?: Promise<void>;
   bootstrapMatchId?: (attempt: number, matchId: string) => string;
   sendWager?: WagerApi["sendWagerProposalViaApi"];
-  settleWager?: WagerApi["resolveWagerOutcomeViaApi"];
   createFrozenPoller?: WagerClientDependencies["createFrozenPoller"];
 };
 
@@ -188,7 +187,6 @@ export function harness({
   createInvite,
   bootstrapMatchId = (_, id) => id,
   sendWager = unexpected,
-  settleWager = unexpected,
   createFrozenPoller,
 }: HarnessOptions = {}) {
   class InviteMetadataChannel extends TestChannel {
@@ -631,7 +629,6 @@ export function harness({
             : { ok: true, snapshot: { inviteId, revision: 1, wagers } };
         },
         sendWagerProposalViaApi: sendWager,
-        resolveWagerOutcomeViaApi: settleWager,
         readWagerFrozenViaApi: unexpected,
         cancelWagerProposalViaApi: unexpected,
         acceptWagerProposalViaApi: unexpected,

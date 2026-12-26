@@ -77,11 +77,7 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-function model({
-  fresh = false,
-  failFirstResolve = false,
-  serverSettlement = false,
-} = {}) {
+function model({ fresh = false, failFirstResolve = false } = {}) {
   const fixture = createFixture(NOW);
   if (!fresh) {
     fixture.stage = "prepared";
@@ -328,8 +324,7 @@ function model({
           dataEpoch: APPLICATION_DATA_EPOCH,
           generation: 1,
         });
-        if (serverSettlement)
-          release.headers.set(MATCH_SETTLEMENT_HEADER, SERVER_MATCH_SETTLEMENT);
+        release.headers.set(MATCH_SETTLEMENT_HEADER, SERVER_MATCH_SETTLEMENT);
         return release;
       }
       if (url.pathname === "/auth/methods") {
@@ -472,7 +467,7 @@ function model({
           playerId: fixture.actors.guest.uid,
         });
         surrendered = true;
-        if (serverSettlement) settle(inviteId);
+        settle(inviteId);
         return response({
           ok: true,
           inviteId,
@@ -547,15 +542,14 @@ function model({
       if (url.pathname === "/wagers/outcomes/resolve") {
         assert.equal(role, "host");
         assert.equal(surrendered, true);
-        const replay = !!wager.resolved;
-        settle(inviteId);
+        assert.ok(wager.resolved);
         if (failFirstResolve && !failedResolve) {
           failedResolve = true;
           return response({ credential: "never-log-this-body" }, 503);
         }
         return response({
           ok: true,
-          ...(replay ? { reason: "already-resolved" } : {}),
+          reason: "already-resolved",
           mining: mining("host"),
         });
       }
@@ -937,6 +931,32 @@ test("read-only mode accepts an existing invite and cannot call mutation routes"
   assert.equal(h.sockets.length, 2);
 });
 
+test("missing or unknown server settlement stops preparation and lifecycle before any wager scenario", async () => {
+  for (const capability of [null, "unknown"]) {
+    for (const run of [prepare, activeLifecycle]) {
+      const h = model({ fresh: run === prepare });
+      const before = clone(h.fixture);
+      const fetch = h.dependencies.fetch;
+      h.dependencies.fetch = async (input, init) => {
+        const release = await fetch(input, init);
+        if (capability === null)
+          release.headers.delete(MATCH_SETTLEMENT_HEADER);
+        else release.headers.set(MATCH_SETTLEMENT_HEADER, capability);
+        return release;
+      };
+      await assert.rejects(
+        run(h.fixture, () => undefined, h.dependencies),
+        /must advertise server-v1 match settlement/,
+      );
+      assert.deepEqual(h.fixture, before);
+      assert.deepEqual(
+        h.requests.map((request) => request.url.pathname),
+        [APPLICATION_RELEASE_PATH],
+      );
+    }
+  }
+});
+
 test("active lifecycle uses separate proposal lineages, verifies broadcasts and applies one transfer across replay", async () => {
   const h = model();
   await activeLifecycle(h.fixture, () => undefined, h.dependencies);
@@ -991,14 +1011,16 @@ test("active lifecycle uses separate proposal lineages, verifies broadcasts and 
   assert.ok(before > 0);
 });
 
-test("server settlement must transfer the stake and release both reservations before legacy replay", async () => {
-  const h = model({ serverSettlement: true });
+test("server settlement must transfer the stake and release both reservations before client replay", async () => {
+  const h = model();
   await activeLifecycle(h.fixture, () => undefined, h.dependencies);
   const paths = h.requests.map((request) => request.url.pathname);
   const surrender = paths.indexOf("/matches/surrender");
   const resolve = paths.indexOf("/wagers/outcomes/resolve");
   assert.ok(surrender >= 0 && resolve > surrender);
-  const verification = paths.slice(surrender + 1, resolve);
+  const replay = paths.lastIndexOf("/matches/surrender");
+  assert.ok(surrender < replay && replay < resolve);
+  const verification = paths.slice(surrender + 1, replay);
   for (const path of ["/profiles/lookup", "/wagers/frozen/read"])
     assert.equal(
       verification.filter((candidate) => candidate === path).length,
@@ -1009,8 +1031,8 @@ test("server settlement must transfer the stake and release both reservations be
   assert.equal(h.fixture.stage, "complete");
 });
 
-test("a broken server settlement cannot be masked by the legacy endpoint", async () => {
-  const h = model({ serverSettlement: true });
+test("a broken server settlement cannot be masked by client replay", async () => {
+  const h = model();
   const fetch = h.dependencies.fetch;
   h.dependencies.fetch = async (input, init) => {
     const result = await fetch(input, init);
@@ -1029,6 +1051,37 @@ test("a broken server settlement cannot be masked by the legacy endpoint", async
     false,
   );
   assert.equal(h.fixture.steps.includes("settle:server"), false);
+});
+
+test("client replay must report an already resolved wager", async () => {
+  const h = model();
+  const fetch = h.dependencies.fetch;
+  h.dependencies.fetch = async (input, init) => {
+    const result = await fetch(input, init);
+    return new URL(String(input)).pathname === "/wagers/outcomes/resolve"
+      ? response({ ok: true, mining: null })
+      : result;
+  };
+  await assert.rejects(
+    activeLifecycle(h.fixture, () => undefined, h.dependencies),
+    /Wager settlement\/replay failed/,
+  );
+  assert.ok(h.fixture.steps.includes("settle:server"));
+  assert.ok(!h.fixture.steps.includes("settle:resolve"));
+});
+
+test("a journaled surrender without server verification cannot resume client replay", async () => {
+  const h = model();
+  h.fixture.stage = "active";
+  h.fixture.steps.push("settle:surrender");
+  await assert.rejects(
+    activeLifecycle(h.fixture, () => undefined, h.dependencies),
+    /lacks evidence of server settlement/,
+  );
+  assert.deepEqual(
+    h.requests.map((request) => request.url.pathname),
+    [APPLICATION_RELEASE_PATH],
+  );
 });
 
 test("long lifecycle runs renew HTTP and socket credentials without repeating settlement", async () => {
@@ -1264,7 +1317,7 @@ test("an uncertain API surrender resumes the same fixture using only Worker endp
     /request failed/,
   );
   assert.ok(!h.fixture.steps.includes("settle:surrender"));
-  assert.equal(h.transfers, 0);
+  assert.equal(h.transfers, 1);
   await activeLifecycle(h.fixture, () => undefined, h.dependencies);
   assert.equal(h.fixture.stage, "complete");
   assert.equal(h.transfers, 1);
@@ -1288,7 +1341,7 @@ test("an uncertain API surrender resumes the same fixture using only Worker endp
   );
 });
 
-test("surrender validates the API actor before recording the step or resolving the wager", async () => {
+test("surrender validates the API actor before recording the step or replaying resolution", async () => {
   const h = model();
   const originalFetch = h.dependencies.fetch;
   h.dependencies.fetch = async (input, init) => {
@@ -1304,10 +1357,13 @@ test("surrender validates the API actor before recording the step or resolving t
     /guest surrender\/replay failed/,
   );
   assert.ok(!h.fixture.steps.includes("settle:surrender"));
-  assert.equal(h.transfers, 0);
+  assert.ok(
+    !h.requests.some((r) => r.url.pathname === "/wagers/outcomes/resolve"),
+  );
+  assert.equal(h.transfers, 1);
 });
 
-test("surrender checks the canonical public match fields before resolving the wager", async () => {
+test("surrender checks the canonical public match fields before replaying resolution", async () => {
   const h = model();
   const originalFetch = h.dependencies.fetch;
   let surrendered = false;
@@ -1329,7 +1385,10 @@ test("surrender checks the canonical public match fields before resolving the wa
     /surrender preserved match state did not match/,
   );
   assert.ok(!h.fixture.steps.includes("settle:surrender"));
-  assert.equal(h.transfers, 0);
+  assert.ok(
+    !h.requests.some((r) => r.url.pathname === "/wagers/outcomes/resolve"),
+  );
+  assert.equal(h.transfers, 1);
 });
 
 test("an ambiguous settlement preserves the fixture and resumes only its idempotent resolution", async () => {

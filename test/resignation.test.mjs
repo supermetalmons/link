@@ -12,18 +12,18 @@ const context = {
   isWatchOnly: false,
 };
 
-test("live resignation feedback follows the sender and skips spectator ratings", () => {
+test("live resignation feedback follows the sender and skips match completion for spectators", () => {
   const victory = {
     kind: "resigned",
     color: "white",
     animateWager: true,
     result: "victory",
-    updateRatings: true,
+    shouldFinishMatch: true,
   };
   assert.deepEqual(resolveResignation(context), victory);
   assert.deepEqual(resolveResignation({ ...context, isWatchOnly: true }), {
     ...victory,
-    updateRatings: false,
+    shouldFinishMatch: false,
   });
   assert.deepEqual(resolveResignation({ ...context, sender: "self" }), {
     ...victory,
@@ -38,7 +38,7 @@ test("reconnect restores the resigned side silently", () => {
     color: "white",
     animateWager: false,
     result: null,
-    updateRatings: false,
+    shouldFinishMatch: false,
   });
 });
 

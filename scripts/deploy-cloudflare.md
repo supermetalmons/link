@@ -152,9 +152,9 @@ Changes to shared event/profile repositories may affect both owned Workflow defi
 
 ## Server-side match completion
 
-Promote the API before the frontend. Active `GET /release` responses expose `X-Mons-Match-Settlement: server-v1` to browsers. Older clients can still submit their authenticated requests. The new browser uses the legacy requests when the header is absent. Open tabs keep their startup capability, so use a rollback build that still delivers server-side completions and respects completed revisions.
+The frontend relies on invite rooms to settle every new match. Before promoting the frontend, verify that the active API returns `X-Mons-Match-Settlement: server-v1` on `GET /release`. For a joint release, promote and verify the API first. Any API rollback must retain server settlement and respect completed revisions. Keep the header and authenticated replay endpoints for older tabs, even after a frontend rollback.
 
-Verified invite rooms add local SQLite completion and recovery tables with their guards on first use. This change preserves existing timer effects and needs no D1 migration, Queue change, or write freeze. Preserve `invite-room:completion-version` and both tables on future releases. Check [match completion recovery](../cloud/README.md#match-completion) for repeated delivery failures. On a supporting API, `smoke:wagers` verifies settlement and balance release before replaying authenticated requests.
+Verified invite rooms add local SQLite completion and recovery tables with their guards on first use. Preserve `invite-room:completion-version`, both tables, and existing timer effects on future releases. Check [match completion recovery](../cloud/README.md#match-completion) for repeated delivery failures. The `smoke:wagers` lifecycle requires server settlement. It verifies the payout and released balances after surrender, then checks that both authenticated replays report `already-resolved`.
 
 ## Wager settlement delivery
 

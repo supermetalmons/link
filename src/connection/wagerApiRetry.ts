@@ -19,8 +19,7 @@ export async function retryWagerApi<T extends { ok: boolean; reason?: string }>(
       if (
         data.ok === false &&
         (data.reason === "proposal-unavailable" ||
-          data.reason === "proposal-missing" ||
-          data.reason === "match-not-found") &&
+          data.reason === "proposal-missing") &&
         attempt < maxAttempts
       ) {
         options.onRetry?.(attempt + 1);

@@ -41,7 +41,7 @@ export interface GameConnectionPort {
   updateEmoji(newId: number, matchOnly: boolean, aura: Aura | undefined): void;
   canSendMove(expectedMatchId: string): boolean;
   sendMove(moveFen: string, newBoardFen: string, expectedMatchId: string): void;
-  finishMatch(won: boolean): Promise<void>;
+  finishMatch(): Promise<void>;
   isAutomatch(): boolean;
   isCurrentInviteEventOwned(): boolean;
   getCurrentInviteEventId(): string | null;

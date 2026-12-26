@@ -11,7 +11,6 @@ import {
   MATCH_SETTLEMENT_HEADER,
   SERVER_MATCH_SETTLEMENT,
 } from "@mons/shared/data-contract";
-import { serverSettlesMatches } from "../src/session/applicationDataLifecycle.ts";
 
 registerTypeScriptTestHooks();
 
@@ -56,30 +55,14 @@ const memoryStorage = (initial = {}) => {
   };
 };
 
-test("only a verified active release can opt into server settlement", async () => {
-  const headers = { [MATCH_SETTLEMENT_HEADER]: SERVER_MATCH_SETTLEMENT };
-  assert.equal(serverSettlesMatches, false);
-  await readApplicationRelease(async () => json(active(), { headers }));
-  assert.equal(serverSettlesMatches, true);
-  await readApplicationRelease(async () => json(active()));
-  assert.equal(serverSettlesMatches, false);
-  await readApplicationRelease(async () =>
-    json(active(), { headers: { [MATCH_SETTLEMENT_HEADER]: "unknown" } }),
-  );
-  assert.equal(serverSettlesMatches, false);
-  await readApplicationRelease(async () =>
-    json(
-      { ...active(), state: "maintenance", retryAfterSeconds: 60 },
-      { headers },
-    ),
-  );
-  assert.equal(serverSettlesMatches, false);
-  await assert.rejects(
-    readApplicationRelease(async () =>
-      json({ ...active(), extra: true }, { headers }),
-    ),
-  );
-  assert.equal(serverSettlesMatches, false);
+test("release validation works independently of the settlement header sent for older clients", async () => {
+  for (const value of [SERVER_MATCH_SETTLEMENT, "unknown"]) {
+    const headers = { [MATCH_SETTLEMENT_HEADER]: value };
+    assert.deepEqual(
+      await readApplicationRelease(async () => json(active(), { headers })),
+      active(),
+    );
+  }
 });
 
 test("release check is uncached, unauthenticated, strict and bounded", async () => {

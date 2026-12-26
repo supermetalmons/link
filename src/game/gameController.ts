@@ -1019,7 +1019,7 @@ const results = createMatchResults(
     syncInviteBotIntoLocalGameButton,
     syncWagerOutcome: applyWagerState,
     updateBoardMoveStatuses,
-    updateRatings,
+    finishOnlineMatch,
   }),
 );
 const { handleResignStatus, handleVictoryByTimer } = results;
@@ -1756,7 +1756,7 @@ function showScoreReaction(move: CommittedMove) {
 }
 
 function finishGame(isVictory: boolean) {
-  updateRatings(isVictory);
+  finishOnlineMatch(isVictory);
   matchTimers.clearCooldown();
   session.transition({ isGameOver: true });
   session.wagerOutcomeAnimationAllowed = !session.isWatchOnly;
@@ -1921,10 +1921,10 @@ function verifyMovesIfNeeded(
   }
 }
 
-function updateRatings(isWin: boolean) {
+function finishOnlineMatch(isWin: boolean) {
   if (session.mode !== "onlinePlayer") return;
 
-  void connection.finishMatch(isWin).catch(() => {});
+  void connection.finishMatch().catch(() => {});
 
   if (!connection.isAutomatch()) return;
 

@@ -305,7 +305,7 @@ function harness(overrides = {}, { presentation = {}, hydration = true } = {}) {
     isObservedMatchOpponentSide: () => true,
     canHandleLiveBoardInput: () => true,
     syncInviteBotIntoLocalGameButton: effect("sync-invite-bot"),
-    updateRatings: effect("ratings"),
+    finishOnlineMatch: effect("finish"),
     updateBoardMoveStatuses: effect("move-statuses"),
     showRematchInterface: effect("rematch"),
     syncWagerOutcome: effect("wager-outcome"),
@@ -725,7 +725,7 @@ test("recovered resignations update the live result without replaying feedback o
       const actions = h.events.map(({ name }) => name);
       assert.ok(actions.includes("clear-cooldown"));
       assert.ok(!actions.includes("sounds"));
-      assert.ok(!actions.includes("ratings"));
+      assert.ok(!actions.includes("finish"));
       assert.equal(actions.includes("updateScore"), !historical && hydration);
       assert.equal(actions.includes("move-statuses"), !historical);
       assert.equal(actions.includes("rematch"), !historical);
@@ -754,7 +754,7 @@ test("local resignation uses the active side for pass-and-play and the player si
         ["clear-cooldown"],
         ["sync-invite-bot"],
         ["sounds", [isGameWithBot ? "defeat" : "victory"]],
-        ["ratings", !isGameWithBot],
+        ["finish", !isGameWithBot],
       ],
     );
     const count = h.events.length;
@@ -779,7 +779,7 @@ test("live timer results follow the winner's color once and hydration stays sile
         assert.equal(h.state().winnerByTimerColor, winner);
         const won = playerSideColor === winner;
         const feedback = h.events.filter(
-          ({ name }) => name === "sounds" || name === "ratings",
+          ({ name }) => name === "sounds" || name === "finish",
         );
         assert.deepEqual(
           feedback.map(({ args }) => args),
@@ -804,7 +804,7 @@ test("live results finish the game without repainting the selected earlier move"
     assert.equal(h.state().flashbackMode, true);
     assert.ok(h.events.some(({ name }) => name === "rematch"));
     assert.deepEqual(
-      h.events.filter(({ name }) => name === "ratings").map(({ args }) => args),
+      h.events.filter(({ name }) => name === "finish").map(({ args }) => args),
       [[ending === "timer"]],
     );
     assert.deepEqual(

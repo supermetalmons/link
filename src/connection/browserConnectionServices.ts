@@ -53,7 +53,6 @@ import {
   createInviteViaApi,
   declineWagerProposalViaApi,
   readWagerFrozenViaApi,
-  resolveWagerOutcomeViaApi,
   sendWagerProposalViaApi,
   claimMatchVictoryByTimerViaApi,
   endRematchViaApi,
@@ -63,7 +62,6 @@ import {
   startMatchTimerViaApi,
   surrenderMatchViaApi,
   submitMoveViaApi,
-  updateRatingsViaApi,
   proposeRematchViaApi,
   readMatchSnapshotViaApi,
 } from "../services/gameplayApi";
@@ -112,7 +110,6 @@ const wager: Pick<
     setFrozenMaterialsStatus,
   },
   api: {
-    resolveWagerOutcomeViaApi,
     sendWagerProposalViaApi,
     cancelWagerProposalViaApi,
     declineWagerProposalViaApi,
@@ -175,7 +172,6 @@ export const browserServices = {
   transition,
   transitionToHome,
   updateMatchPresentationViaApi,
-  updateRatingsViaApi,
   wasInitialIdentityConsumed,
   console,
   get window() {

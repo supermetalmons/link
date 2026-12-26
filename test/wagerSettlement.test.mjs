@@ -8,8 +8,7 @@ import {
 } from "./wagerClientHarness.mjs";
 
 const materials = { dust: 8, slime: 0, gum: 0, metal: 0, ice: 0 };
-/** @type {{ok: true; mining: import("@mons/shared/mining").MiningSnapshot}} */
-const response = { ok: true, mining: { materials, lastRockDate: null } };
+const mining = { materials, lastRockDate: null };
 /** @type {import("@mons/shared/invite-wagers").PublicMatchWagerState} */
 const agreedState = {
   schemaVersion: 1,
@@ -43,7 +42,7 @@ const settledState = {
 };
 
 test("only a confirmed server payout shows the winner and refreshes mining once", async (t) => {
-  const profile = canonicalProfile({ mining: response.mining });
+  const profile = canonicalProfile({ mining });
   const reads = t.mock.fn(async (/** @type {string} */ uid) => {
     assert.equal(uid, "login");
     return profile;
@@ -52,16 +51,25 @@ test("only a confirmed server payout shows the winner and refreshes mining once"
   t.after(h.stop);
   h.observe({ finished: agreedState });
   const wager = () => h.dependencies.wagerStore.getWagerState()?.resolved;
+  h.client.trackMatchEnd(
+    required(h.dependencies.requireWritableContext()),
+    Promise.resolve(),
+  );
+  await flush();
   assert.equal(wager(), null);
+  assert.equal(h.client.hasConfirmedSnapshot(), true);
+  assert.equal(required(h.events.channels[0]).refreshes, 0);
+  assert.equal(reads.mock.callCount(), 0);
   h.observe({ finished: { ...agreedState, state: "settling" } }, 2);
   assert.equal(wager(), null);
+  assert.ok(h.events.states.every(({ state }) => !state?.resolved));
   assert.equal(reads.mock.callCount(), 0);
   h.observe({ finished: settledState }, 3);
   assert.deepEqual(wager(), settledState.resolved);
   h.observe({ finished: settledState }, 4);
   await flush();
   assert.equal(reads.mock.callCount(), 1);
-  assert.deepEqual(h.events.inventory, [response.mining]);
+  assert.deepEqual(h.events.inventory, [mining]);
 });
 
 test("the first snapshot coalesces earlier payouts for this actor only", async (t) => {
@@ -88,9 +96,7 @@ test("the first snapshot coalesces earlier payouts for this actor only", async (
 });
 
 test("a payout arriving before profile activation waits to read the matching balance", async (t) => {
-  const read = t.mock.fn(async () =>
-    canonicalProfile({ mining: response.mining }),
-  );
+  const read = t.mock.fn(async () => canonicalProfile({ mining }));
   const h = createWagerClientHarness({ readSettlementProfile: read });
   t.after(h.stop);
   h.session.profileId = "";
@@ -103,35 +109,7 @@ test("a payout arriving before profile activation waits to read the matching bal
   timer.callback();
   await flush();
   assert.equal(read.mock.callCount(), 1);
-  assert.deepEqual(h.events.inventory, [response.mining]);
-  assert.equal(h.timers.size, 0);
-});
-
-test("a legacy settlement overlapping another balance change refetches instead of reverting it", async (t) => {
-  const latest = canonicalProfile({
-    mining: { ...response.mining, materials: { ...materials, dust: 12 } },
-  });
-  const h = createWagerClientHarness({
-    serverSettlesMatches: false,
-    readSettlementProfile: async () => latest,
-  });
-  t.after(h.stop);
-  const gate = deferred();
-  h.dependencies.api.resolveWagerOutcomeViaApi = async () => {
-    await gate.promise;
-    return response;
-  };
-  const result = h.client.resolveWagerOutcome(true);
-  await flush();
-  const correction = {
-    ...latest.mining,
-    materials: { ...materials, dust: 15 },
-  };
-  h.events.inventory.push(correction);
-  gate.resolve();
-  await result;
-  await flush();
-  assert.deepEqual(h.events.inventory, [correction, latest.mining]);
+  assert.deepEqual(h.events.inventory, [mining]);
   assert.equal(h.timers.size, 0);
 });
 
@@ -156,7 +134,7 @@ function failingBalanceRead() {
     readSettlementProfile: async () => {
       state.reads++;
       if (!state.healthy) throw new Error("profile unavailable");
-      return canonicalProfile({ mining: response.mining });
+      return canonicalProfile({ mining });
     },
   });
   h.observe({ finished: agreedState });
@@ -187,7 +165,7 @@ test("settled inventory retries after a failed profile read without another wage
   assert.equal(h.state.reads, 1);
   h.state.healthy = true;
   assert.equal(await h.tick(), 2_000);
-  assert.deepEqual(h.events.inventory, [response.mining]);
+  assert.deepEqual(h.events.inventory, [mining]);
   assert.equal(h.timers.size, 0);
   assert.equal(h.listeners.size, 0);
   h.observe({ finished: settledState }, 4);
@@ -221,7 +199,7 @@ test("a preserved invite keeps a single profile retry through reconnect even wit
   h.observe({ finished: settledState }, 2);
   h.observe({ finished: settledState }, 3);
   assert.equal(h.state.reads, 2);
-  assert.deepEqual(h.events.inventory, [response.mining]);
+  assert.deepEqual(h.events.inventory, [mining]);
   assert.equal(h.timers.size, 0);
   assert.equal(h.listeners.size, 0);
 });
@@ -244,7 +222,7 @@ test("a balance refresh waits for visible connectivity and coalesces simultaneou
   h.observe({ finished: settledState }, 2);
   await flush();
   assert.equal(h.state.reads, 2);
-  assert.deepEqual(h.events.inventory, [response.mining]);
+  assert.deepEqual(h.events.inventory, [mining]);
   assert.equal(h.listeners.size, 0);
 });
 
@@ -265,7 +243,7 @@ test("failed balance reads have bounded automatic retries and resume after a hea
     } else h.wake();
     await flush();
     assert.equal(h.state.reads, 7);
-    assert.deepEqual(h.events.inventory, [response.mining]);
+    assert.deepEqual(h.events.inventory, [mining]);
     assert.equal(h.listeners.size, 0);
   }
 });
@@ -295,7 +273,7 @@ test("a pending payout follows the authenticated profile through a route change"
     h.wake();
     await flush();
     assert.equal(h.state.reads, 2);
-    assert.deepEqual(h.events.inventory, [response.mining]);
+    assert.deepEqual(h.events.inventory, [mining]);
     assert.equal(h.timers.size, 0);
     assert.equal(h.listeners.size, 0);
   }
@@ -332,15 +310,14 @@ test("profile teardown and replacement identities cancel pending balance retries
 
 test("a voided agreement refreshes the actual balance without showing a payout", async (t) => {
   const h = createWagerClientHarness({
-    readSettlementProfile: async () =>
-      canonicalProfile({ mining: response.mining }),
+    readSettlementProfile: async () => canonicalProfile({ mining }),
   });
   t.after(h.stop);
   h.observe({ finished: agreedState });
   h.observe({ finished: { ...settledState, resolved: null, agreed: null } }, 2);
   await flush();
   assert.equal(h.dependencies.wagerStore.getWagerState()?.resolved, null);
-  assert.deepEqual(h.events.inventory, [response.mining]);
+  assert.deepEqual(h.events.inventory, [mining]);
 });
 
 test("settled mining follows a rematch but rejects stale identities and newer balances", async (t) => {
@@ -356,7 +333,7 @@ test("settled mining follows a rematch but rejects stale identities and newer ba
     const pending = deferred();
     const newer = canonicalProfile({
       mining: {
-        ...response.mining,
+        ...mining,
         lastRockDate: null,
         materials: { ...materials, dust: 15 },
       },
@@ -389,254 +366,17 @@ test("settled mining follows a rematch but rejects stale identities and newer ba
     pending.resolve(
       canonicalProfile({
         id: change === "unrelated" ? "other" : "profile",
-        mining: response.mining,
+        mining,
       }),
     );
     await flush();
     assert.deepEqual(
       h.events.inventory,
       change === "rematch"
-        ? [response.mining]
+        ? [mining]
         : change === "newer"
           ? [newer.mining]
           : [],
     );
   }
 });
-
-function harness() {
-  const h = createWagerClientHarness();
-  /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerOutcomeResolveResponse>} */
-  const pending = deferred();
-  /**
-   * @type {import("@mons/shared/wagers").WagerOutcomeResolveRequest[]}
-   */
-  const requests = [];
-  h.dependencies.api.resolveWagerOutcomeViaApi = async (request, provider) => {
-    await provider(false);
-    assert.ok(provider.assertCurrentUser);
-    provider.assertCurrentUser();
-    requests.push(request);
-    const value = await pending.promise;
-    assert.ok(provider.assertCurrentUser);
-    provider.assertCurrentUser();
-    return value;
-  };
-  h.observe({ finished: agreedState });
-  h.client.observeMiningFrozen("actor");
-  return {
-    ...h,
-    instance: h.client,
-    poller: h.events.pollers[0],
-    pending,
-    requests,
-    inventory: h.events.inventory,
-    get optimistic() {
-      return h.events.states
-        .filter(({ state }) => state?.resolved?.optimistic)
-        .map(({ matchId }) => matchId);
-    },
-    banners: h.events.banners,
-    refreshes: () => h.events.refreshes,
-    setProfile: (/** @type {string} */ value) => {
-      h.session.profileId = value;
-    },
-    rematch: () => {
-      h.session.activeContext = {
-        ...required(h.session.activeContext),
-        contextId: 2,
-        matchId: "rematch",
-      };
-      h.client.bindContext(required(h.session.activeContext));
-      h.client.updateWagerStateForCurrentMatch();
-    },
-  };
-}
-
-test("legacy retries leave an interrupted settlement unresolved during review", async (t) => {
-  const h = harness();
-  t.after(h.stop);
-  const pending = { ...agreedState, state: /** @type {const} */ ("settling") };
-  h.observe({ finished: pending }, 2);
-  const result = h.instance.resolveWagerOutcome(true);
-  await flush();
-  assert.deepEqual(h.dependencies.wagerStore.getWagerState(), pending);
-  h.pending.resolve({ ok: false, reason: "manual-review-required" });
-  await result;
-  assert.deepEqual(h.optimistic, []);
-  assert.deepEqual(h.dependencies.wagerStore.getWagerState(), pending);
-});
-
-test("a legacy payout preview stays out of history while its settlement is under review", async (t) => {
-  const h = harness();
-  t.after(h.stop);
-  const result = h.instance.resolveWagerOutcome(true);
-  await flush();
-  assert.equal(
-    h.dependencies.wagerStore.getWagerState()?.resolved?.optimistic,
-    true,
-  );
-  h.rematch();
-  h.instance.setWagerViewMatchId("finished");
-  assert.deepEqual(h.dependencies.wagerStore.getWagerState(), agreedState);
-  h.pending.resolve({ ok: false, reason: "manual-review-required" });
-  await result;
-  assert.deepEqual(h.dependencies.wagerStore.getWagerState(), agreedState);
-});
-
-test("a rematch cannot discard the finished match's settlement or inventory", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const result = h.instance.resolveWagerOutcome(true);
-  await flush();
-  h.rematch();
-  h.pending.resolve(response);
-  assert.deepEqual(await result, response);
-  assert.deepEqual(h.requests, [{ inviteId: "invite", matchId: "finished" }]);
-  assert.deepEqual(h.inventory, [response.mining]);
-  assert.deepEqual(h.optimistic, ["finished"]);
-  assert.equal(h.refreshes(), 1);
-});
-
-test("settlement starts even while another wager mutation is pending", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const prior = deferred();
-  const mutation = required(h.poller).runMutation(() => prior.promise, {
-    isCurrent: () => true,
-  });
-  await flush();
-  const result = h.instance.resolveWagerOutcome(true);
-  await flush();
-  assert.equal(h.requests.length, 1);
-  h.rematch();
-  h.pending.resolve(response);
-  assert.deepEqual(await result, response);
-  assert.deepEqual(h.inventory, [response.mining]);
-  prior.resolve();
-  await mutation;
-});
-
-test("captures the finished match before authentication yields", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const authentication = deferred();
-  h.dependencies.ensureAuthenticated = () => authentication.promise;
-  const result = h.instance.resolveWagerOutcome(true);
-  h.rematch();
-  authentication.resolve();
-  h.pending.resolve(response);
-  await result;
-  assert.deepEqual(h.requests, [{ inviteId: "invite", matchId: "finished" }]);
-  assert.deepEqual(h.inventory, [response.mining]);
-  assert.deepEqual(h.optimistic, []);
-});
-
-test("settlement completes after navigation without replacing newer inventory", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const result = h.instance.resolveWagerOutcome(true);
-  await flush();
-  h.session.epoch++;
-  h.session.activeContext = null;
-  h.session.actorUid = null;
-  const newerInventory = {
-    materials: { ...materials, dust: 12 },
-    lastRockDate: "2026-09-05",
-  };
-  h.inventory.push(newerInventory);
-  h.pending.resolve(response);
-  assert.deepEqual(await result, response);
-  assert.deepEqual(h.requests, [{ inviteId: "invite", matchId: "finished" }]);
-  assert.deepEqual(h.inventory, [newerInventory]);
-});
-
-test("settlement cannot replace inventory after the active invite changes within the same session", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const result = h.instance.resolveWagerOutcome(true);
-  await flush();
-  h.session.activeContext = {
-    ...required(h.session.activeContext),
-    contextId: 2,
-    inviteId: "other-invite",
-  };
-  h.pending.resolve(response);
-  assert.deepEqual(await result, response);
-  assert.deepEqual(h.requests, [{ inviteId: "invite", matchId: "finished" }]);
-  assert.deepEqual(h.inventory, []);
-});
-
-test("account and profile changes cannot receive an old inventory response", async (t) => {
-  for (const change of /** @satisfies {Array<(h: ReturnType<typeof harness>) => void>} */ ([
-    (h) => {
-      h.session.auth.currentUser = {
-        uid: "other",
-        sessionId: "other-session",
-        generation: "other-generation",
-        getIdToken: async () => "other-token",
-      };
-    },
-    (h) => h.setProfile("other-profile"),
-  ])) {
-    const h = harness();
-    t.after(() => required(h.poller).stop());
-    const result = h.instance.resolveWagerOutcome(true);
-    await flush();
-    change(h);
-    h.pending.resolve(response);
-    await result;
-    assert.deepEqual(h.inventory, []);
-    assert.equal(h.refreshes(), 0);
-  }
-});
-
-test("an account switch during authentication never sends the old settlement", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const authentication = deferred();
-  h.dependencies.ensureAuthenticated = () => authentication.promise;
-  const result = h.instance.resolveWagerOutcome(true);
-  h.session.auth.currentUser = {
-    uid: "other",
-    sessionId: "other-session",
-    generation: "other-generation",
-    getIdToken: async () => "other-token",
-  };
-  authentication.resolve();
-  assert.deepEqual(await result, { ok: false });
-  assert.deepEqual(h.requests, []);
-});
-
-test("failed settlement refreshes balances without restoring a new match's UI", async (t) => {
-  const h = harness();
-  t.after(() => required(h.poller).stop());
-  const result = h.instance.resolveWagerOutcome(true);
-  const rejected = assert.rejects(result, /reload-required/);
-  await flush();
-  h.rematch();
-  h.pending.reject(
-    Object.assign(new Error("reload-required"), {
-      code: "client-update-required",
-    }),
-  );
-  await rejected;
-  assert.equal(h.requests.length, 1);
-  assert.deepEqual(
-    required(required(storedWagers(h.instance)).finished).agreed,
-    agreedState.agreed,
-  );
-  assert.equal(
-    required(required(storedWagers(h.instance)).finished).resolved,
-    agreedState.resolved,
-  );
-  assert.equal(required(h.events.states.at(-1)).matchId, "rematch");
-  assert.equal(required(h.events.states.at(-1)).state, null);
-  assert.equal(h.banners.length, 1);
-  assert.equal(h.refreshes(), 1);
-});
-
-/** @param {import("../src/connection/wagerClient.ts").WagerClient} client @returns {import("../src/connection/wagerClient.ts").WagerClient["wagers"]} */
-function storedWagers(client) {
-  return Reflect.get(client, "wagers");
-}

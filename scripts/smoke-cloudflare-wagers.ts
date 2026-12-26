@@ -463,9 +463,9 @@ async function requestJson(
   return (await requestJsonWithHeaders(...args)).payload;
 }
 
-async function serverSettlesMatches(
+async function requireServerSettlement(
   dependencies: Dependencies,
-): Promise<boolean> {
+): Promise<void> {
   const { headers, payload } = await requestJsonWithHeaders(
     dependencies,
     "Application release",
@@ -475,10 +475,8 @@ async function serverSettlesMatches(
   );
   if (!isApplicationReleaseStatus(payload) || payload.state !== "active")
     fail("The API release is not active.");
-  const capability = headers.get(MATCH_SETTLEMENT_HEADER);
-  if (capability !== null && capability !== SERVER_MATCH_SETTLEMENT)
-    fail("Unrecognized match settlement capability.");
-  return capability === SERVER_MATCH_SETTLEMENT;
+  if (headers.get(MATCH_SETTLEMENT_HEADER) !== SERVER_MATCH_SETTLEMENT)
+    fail(`The API must advertise ${SERVER_MATCH_SETTLEMENT} match settlement.`);
 }
 
 async function refreshActor(
@@ -958,6 +956,7 @@ async function prepare(
   dependencies = { ...dependencies, saveFixture: save };
   if (fixture.stage !== "preparing")
     fail("Fixture is already prepared; use frozen-read or active-lifecycle.");
+  await requireServerSettlement(dependencies);
   for (const role of ["host", "guest"] as const) {
     await prepareActor(fixture.actors[role], fixture, save, dependencies);
     dependencies.log(
@@ -1138,6 +1137,12 @@ async function activeLifecycle(
   const guest = fixture.actors.guest;
   if (!host.uid || !guest.uid || !host.accessToken || !guest.accessToken)
     fail("Fixture identities are incomplete.");
+  await requireServerSettlement(dependencies);
+  if (
+    fixture.steps.includes("settle:surrender") &&
+    !fixture.steps.includes("settle:server")
+  )
+    fail("The fixture lacks evidence of server settlement before replay.");
   if (fixture.stage === "prepared") {
     await frozenRead(fixture, dependencies);
     fixture.stage = "active";
@@ -1231,7 +1236,6 @@ async function activeLifecycle(
               snapshot.wagers[inviteId]?.resolved?.count === 1,
           );
         await step("settle:surrender", async () => {
-          const server = await serverSettlesMatches(dependencies);
           const match = await readMatchSnapshot(
             guest.uid!,
             inviteId,
@@ -1258,17 +1262,15 @@ async function activeLifecycle(
               { ...match, status: "surrendered" },
               "Guest surrender preserved match state",
             );
-            if (server && replay === 0) {
+            if (replay === 0) {
               await waitForSettlement();
               await assertBalances(fixture, dependencies, [2, 0], [0, 0]);
             }
           }
-          if (server) {
-            fixture.steps.push("settle:server");
-            dependencies.log(
-              "[wager-smoke] Server settlement verified before client replay.",
-            );
-          }
+          fixture.steps.push("settle:server");
+          dependencies.log(
+            "[wager-smoke] Server settlement verified before client replay.",
+          );
         });
         await step("settle:resolve", async () => {
           for (let replay = 0; replay < 2; replay++) {
@@ -1281,9 +1283,8 @@ async function activeLifecycle(
             if (
               !isWagerOutcomeResolveResponse(result) ||
               !result.ok ||
-              (fixture.steps.includes("settle:server") &&
-                !("reason" in result)) ||
-              ("reason" in result && result.reason !== "already-resolved")
+              !("reason" in result) ||
+              result.reason !== "already-resolved"
             )
               fail("Wager settlement/replay failed.");
             await assertBalances(fixture, dependencies, [2, 0], [0, 0]);

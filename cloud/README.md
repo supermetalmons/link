@@ -282,7 +282,7 @@ The room stops retrying a payout and records the reason in `review_json.wagers` 
 - `wager-settlement-conflict` indicates a pending settlement that conflicts with the verified result or operation ID.
 - `wager-reservation-lineage-invalid` indicates a mismatch between a wager and its reservation records. Before a transfer or cleanup, the Worker checks that each reservation belongs to the player and round that created it. This includes proposal replays, accepted agreements and interrupted settlements. If acceptance already offset a counteroffer, cleanup must account for that counteroffer before releasing anything. Missing or unrelated reservation IDs leave the disputed holds intact.
 
-With server settlement enabled, the board shows a payout only after the wager snapshot confirms it. Older Workers can still use a temporary preview during a live request. Previews stay out of match history.
+The live board and match history show a payout only after the wager snapshot confirms it. The browser can preview a proposal or acceptance while its request is pending. Only the invite room determines the winner and initiates settlement for current clients.
 
 The browser tracks settlement by invite and match ID, including games that already ended when opened. A surrender, final move, and timer claim can overlap on the same round. The first confirmed ending lets the browser check settlement immediately. A verified rejection cancels only its own request. If no ending is confirmed, the browser waits for the remaining writes before checking an uncertain result. Other rounds can refresh independently.
 

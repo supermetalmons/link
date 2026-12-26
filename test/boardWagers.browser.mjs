@@ -630,7 +630,14 @@ async function scenarios(browser, origin, mode, snapshots) {
         await capture(page, prefix + "-agreed", mode, snapshots);
         await invoke(page, "state", {
           proposals: {},
-          resolved: { winnerId: "p", loserId: "o", material: "dust", count: 8 },
+          resolved: {
+            winnerId: "p",
+            loserId: "o",
+            material: "dust",
+            count: 8,
+            total: 16,
+            resolvedAt: 1,
+          },
         });
         await invoke(page, "emit");
         assert.equal(

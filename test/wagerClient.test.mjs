@@ -280,13 +280,18 @@ test("failed commands cannot roll back a settlement published while they were pe
   h.dependencies.api.acceptWagerProposalViaApi = () => pending.promise;
   const acceptance = h.client.acceptWagerProposal();
   await flush();
-  h.dependencies.api.resolveWagerOutcomeViaApi = async () => ({
-    ok: true,
-    mining: null,
-  });
-  const settlement = await h.client.resolveWagerOutcome(true);
-  assert.equal(settlement.ok, true);
-  const settled = h.dependencies.wagerStore.getWagerState();
+  const settled = {
+    state: /** @type {const} */ ("settled"),
+    resolved: {
+      material: /** @type {const} */ ("dust"),
+      count: 3,
+      total: 6,
+      winnerId: "opponent",
+      loserId: "actor",
+      resolvedAt: 200,
+    },
+  };
+  h.dependencies.wagerStore.setWagerState("finished", settled);
   pending.resolve({ ok: false, reason: "invite-not-found" });
   await acceptance;
   assert.equal(h.dependencies.wagerStore.getWagerState(), settled);
@@ -397,7 +402,6 @@ test("manual-review wagers keep their holds and never start optimistic mutations
     "acceptWagerProposalViaApi",
     "cancelWagerProposalViaApi",
     "declineWagerProposalViaApi",
-    "resolveWagerOutcomeViaApi",
   ])) {
     h.dependencies.api[method] = async () =>
       assert.fail(`unexpected ${method}`);
@@ -407,10 +411,16 @@ test("manual-review wagers keep their holds and never start optimistic mutations
     () => h.client.acceptWagerProposal(),
     () => h.client.cancelWagerProposal(),
     () => h.client.declineWagerProposal(),
-    () => h.client.resolveWagerOutcome(true),
   ]) {
     assert.equal((await action()).ok, false);
   }
+  assert.equal(
+    h.client.trackMatchEnd(
+      required(h.dependencies.requireWritableContext()),
+      Promise.resolve(),
+    ),
+    undefined,
+  );
   assert.deepEqual(h.dependencies.wagerStore.getWagerState(), beforeState);
   assert.deepEqual(
     h.dependencies.materialStore.getFrozenMaterials(),

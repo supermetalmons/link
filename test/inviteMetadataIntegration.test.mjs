@@ -218,7 +218,7 @@ test("a synchronous auth notification also releases the sign-in listener", async
   }
 });
 
-test("game bootstrap preserves linked-login actors and recovers before independent wagers", async () => {
+test("game bootstrap preserves linked-login actors and recovers before independent wagers", async (t) => {
   const wagers = {
     invite: wagerRecord({
       state: "agreed",
@@ -244,6 +244,7 @@ test("game bootstrap preserves linked-login actors and recovers before independe
     }),
   );
   const h = harness({ wagers, loginUid, sessionAuth });
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   assert.deepEqual(
     h.events.matchReads.map(({ playerId, matchId }) => ({ playerId, matchId })),
@@ -3563,10 +3564,11 @@ test("account replacement during wager bootstrap never publishes the old account
   unsubscribe();
 });
 
-test("invite-wide wager snapshots update historical selection and empty snapshots clear it", async () => {
+test("invite-wide wager snapshots update historical selection and empty snapshots clear it", async (t) => {
   const h = harness({
     wagers: { invite: proposalState(1), invite1: proposalState(2) },
   });
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   h.instance.setWagerViewMatchId("invite1");
   assert.equal(
@@ -3594,9 +3596,10 @@ test("invite-wide wager snapshots update historical selection and empty snapshot
   h.instance.detachFromMatchSession();
 });
 
-test("internal-only revisions refresh frozen balances while duplicate and older snapshots do not", async () => {
+test("internal-only revisions refresh frozen balances while duplicate and older snapshots do not", async (t) => {
   const wagers = { invite: proposalState(1) };
   const h = harness({ wagers });
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   required(h.wagerChannel()).emit(wagerSnapshot(2, wagers));
   required(h.wagerChannel()).emit(wagerSnapshot(2, wagers));
@@ -3610,8 +3613,9 @@ test("internal-only revisions refresh frozen balances while duplicate and older 
   h.instance.detachFromMatchSession();
 });
 
-test("a stale HTTP response cannot replace a newer socket snapshot", async () => {
+test("a stale HTTP response cannot replace a newer socket snapshot", async (t) => {
   const h = harness();
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   required(h.wagerChannel()).emit(
     wagerSnapshot(4, { invite: proposalState(4) }),
@@ -3646,9 +3650,10 @@ function delayedWager(wagers = {}) {
   };
 }
 
-test("mutation generations protect optimistic state and reconcile only a fresh authoritative HTTP snapshot", async () => {
+test("mutation generations protect optimistic state and reconcile only a fresh authoritative HTTP snapshot", async (t) => {
   const wagers = { invite: proposalState(1) };
   const h = delayedWager(wagers);
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   const channel = required(h.wagerChannel());
   const beforeMutation = required(channel.dependencies.captureGeneration)();
@@ -3700,51 +3705,47 @@ test("successful and failed mutations both reconcile optimistic changes at the s
   }
 });
 
-test("overlapping mutations hold snapshots until every mutation finishes", async () => {
-  const proposal = deferred();
-  const settlement = deferred();
-  const h = harness({
-    wagers: {},
-    sendWager: async () => {
-      await proposal.promise;
-      return { ok: true, count: 9 };
-    },
-    settleWager: async () => {
-      await settlement.promise;
-      return { ok: true, mining: null };
-    },
-  });
+const settledWager = wagerRecord({
+  state: "settled",
+  resolved: {
+    material: "dust",
+    count: 3,
+    total: 6,
+    winnerId: "guest",
+    loserId: "host",
+    resolvedAt: 200,
+  },
+});
+
+test("a payout received during a proposal waits for reconciliation after the proposal finishes", async (t) => {
+  const h = delayedWager();
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   const channel = required(h.wagerChannel());
-  const first = h.instance.sendWagerProposal("dust", 9);
+  const proposal = h.instance.sendWagerProposal("dust", 9);
   await settle();
-  const second = h.instance.resolveWagerOutcome(true);
-  await settle();
-  proposal.resolve();
-  await first;
-  assert.equal(channel.refreshes, 1);
-  channel.emit(wagerSnapshot(2), "http");
+  const payout = wagerSnapshot(2, { invite: settledWager });
+  channel.emit(payout);
   assert.equal(h.wager()?.proposals?.host?.count, 9);
-  settlement.resolve();
-  await second;
-  assert.equal(channel.refreshes, 2);
-  channel.emit(wagerSnapshot(2), "http");
-  assert.equal(h.wager(), null);
+  h.finish();
+  await proposal;
+  assert.equal(channel.refreshes, 1);
+  channel.emit(wagerSnapshot(1), "http");
+  assert.equal(h.wager()?.proposals?.host?.count, 9);
+  channel.emit(payout, "http");
+  assert.deepEqual(h.wager(), settledWager);
   h.instance.detachFromMatchSession();
 });
 
-test("rematch contexts retain historical wagers and refresh the new channel when an old settlement finishes", async () => {
-  const pending = deferred();
-  const h = harness({
-    wagers: { invite: proposalState(1), invite1: proposalState(2) },
-    settleWager: async () => {
-      await pending.promise;
-      return { ok: true, mining: null };
-    },
+test("a rematch refreshes its channel when a prior proposal finishes and keeps the payout in history", async (t) => {
+  const h = delayedWager({
+    invite: proposalState(1),
+    invite1: proposalState(2),
   });
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   const oldChannel = required(h.wagerChannel());
-  const settlement = h.instance.resolveWagerOutcome(true);
+  const proposal = h.instance.sendWagerProposal("dust", 9);
   await settle();
   assert.equal(oldChannel.needsRefresh(), true);
   h.instance.sendRematchProposal();
@@ -3757,23 +3758,25 @@ test("rematch contexts retain historical wagers and refresh the new channel when
   });
   oldChannel.emit(wagerSnapshot(8));
   assert.deepEqual(h.wager(), proposalState(2));
-  pending.resolve();
-  await settlement;
+  h.finish();
+  await proposal;
   assert.equal(oldChannel.refreshes, 0);
   assert.equal(required(h.wagerChannel()).refreshes, 1);
   required(h.wagerChannel()).emit(
-    wagerSnapshot(2, { invite: proposalState(3), invite1: proposalState(2) }),
+    wagerSnapshot(2, { invite: settledWager, invite1: proposalState(2) }),
     "http",
   );
+  assert.deepEqual(h.wager(), proposalState(2));
   h.instance.setWagerViewMatchId("invite");
-  assert.deepEqual(h.wager(), proposalState(3));
+  assert.deepEqual(h.wager(), settledWager);
   h.instance.detachFromMatchSession();
   assert.equal(h.counters.get("connectionObservers"), 0);
 });
 
-test("a replaced connection ignores late callbacks from every channel after the same user returns", async () => {
+test("a replaced connection ignores late callbacks from every channel after the same user returns", async (t) => {
   const h = harness({ wagers: { invite: proposalState(1) } });
   const unsubscribe = h.instance.subscribeToAuthChanges(() => {});
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   const old = {
     metadata: required(h.channel()),
@@ -3886,13 +3889,14 @@ test("confirmed surrender hydration is restricted to its original login and matc
   }
 });
 
-test("reconnect keeps the latest wager snapshot received while metadata bootstrap is pending", async () => {
+test("reconnect keeps the latest wager snapshot received while metadata bootstrap is pending", async (t) => {
   /** @type {PromiseWithResolvers<import("@mons/shared/invite-metadata").ReadInviteMetadataResponse>} */
   const pending = deferred();
   const h = harness({
     read: (/** @type {number} */ attempt) =>
       attempt === 1 ? response() : pending.promise,
   });
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   h.instance.connectToGame("login", "invite", false);
   required(h.wagerChannel()).emit(
@@ -3994,9 +3998,7 @@ test("a failed proposal cannot restore a previous account's live or historical w
   assert.equal(required(h.wagerChannel()).needsRefresh(), false);
 });
 
-test("stale settlement restoration cannot modify another invite even with a matching match ID", async () => {
-  const first = deferred();
-  const second = deferred();
+test("a stale payout cannot modify another invite even with a matching match ID", async (t) => {
   const rematches = { state: /** @type {const} */ ("open"), indices: [1] };
   const agreed = wagerRecord({
     state: "agreed",
@@ -4014,32 +4016,24 @@ test("stale settlement restoration cannot modify another invite even with a matc
       snapshot({ hostRematches: rematches, guestRematches: rematches }),
     ),
     wagers: { invite1: agreed },
-    settleWager: async ({ inviteId }) => {
-      await (inviteId === "invite" ? first.promise : second.promise);
-      return { ok: false, reason: "manual-review-required" };
-    },
   });
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   assert.equal(h.context()?.matchId, "invite1");
-  const oldMutation = h.instance.resolveWagerOutcome(true);
-  await settle();
-  assert.equal(h.wager()?.resolved?.winnerId, "host");
+  const oldChannel = required(h.wagerChannel());
   h.setResponse(response(snapshot({ inviteId: "invite1" })));
   h.instance.connectToGame("login", "invite1", false);
   await settle();
   assert.equal(h.context()?.inviteId, "invite1");
   assert.equal(h.context()?.matchId, "invite1");
-  const newMutation = h.instance.resolveWagerOutcome(false);
-  await settle();
-  assert.equal(h.wager()?.resolved?.winnerId, "guest");
-  first.resolve();
-  await oldMutation;
-  assert.equal(h.wager()?.resolved?.winnerId, "guest");
-  assert.equal(h.wager()?.resolved?.optimistic, true);
-  second.resolve();
-  await newMutation;
-  assert.equal(h.wager()?.resolved, null);
-  assert.deepEqual(h.wager()?.agreed, agreed.agreed);
+  const oldPayout = wagerSnapshot(2, { invite1: settledWager });
+  oldChannel.emit(oldPayout);
+  required(h.wagerChannel()).emit(oldPayout);
+  assert.deepEqual(h.wager(), agreed);
+  required(h.wagerChannel()).emit(
+    wagerSnapshot(2, { invite1: settledWager }, "invite1"),
+  );
+  assert.deepEqual(h.wager(), settledWager);
   h.instance.detachFromMatchSession();
 });
 
@@ -4073,8 +4067,9 @@ for (const action of ["detach", "account switch", "session loss"]) {
   });
 }
 
-test("detaching invalidates pending mutation completion and stale channel callbacks without observer leaks", async () => {
+test("detaching invalidates pending mutation completion and stale channel callbacks without observer leaks", async (t) => {
   const h = delayedWager();
+  t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   const mutation = h.instance.sendWagerProposal("dust", 9);
   await settle();

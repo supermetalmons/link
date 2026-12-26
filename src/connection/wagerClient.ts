@@ -12,7 +12,6 @@ import type {
 import type { AuthTokenProvider } from "../services/authApi";
 import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
 import type {
-  WagerOutcomeResolveResponse,
   WagerProposalAcceptResponse,
   WagerProposalRemovalResponse,
   WagerProposalSendResponse,
@@ -27,7 +26,6 @@ import { createInviteWagersSocketProtocols } from "../services/inviteWagersApi";
 import { isWagerClientUpdateRequired, retryWagerApi } from "./wagerApiRetry";
 
 type WagerApiResponse =
-  | WagerOutcomeResolveResponse
   | WagerProposalAcceptResponse
   | WagerProposalRemovalResponse
   | WagerProposalSendResponse;
@@ -44,15 +42,10 @@ export type WagerClientDependencies = WagerInventoryDependencies & {
     reason?: string,
   ) => WritableMatchRuntimeContext | null;
   ensureAuthenticated: () => Promise<void>;
-  createSessionGuard: () => () => boolean;
   createMatchContextGuard: (inviteId: string, matchId: string) => () => boolean;
   isContextActive: (contextId: number, epoch: number) => boolean;
   isCurrentAuthUser: (uid: string) => boolean;
   getOpponentId: (actorUid?: string | null) => string;
-  flushPendingMoves: (
-    context: WritableMatchRuntimeContext,
-    options: { requireCurrentContext: false },
-  ) => Promise<void>;
   wagerStore: Pick<
     typeof import("../game/wagerState"),
     | "getWagerState"
@@ -60,10 +53,8 @@ export type WagerClientDependencies = WagerInventoryDependencies & {
     | "syncCurrentWagerMatchState"
     | "setCurrentWagerMatch"
   >;
-  serverSettlesMatches?: boolean;
   api: Pick<
     typeof import("../services/gameplayApi"),
-    | "resolveWagerOutcomeViaApi"
     | "sendWagerProposalViaApi"
     | "cancelWagerProposalViaApi"
     | "declineWagerProposalViaApi"
@@ -388,145 +379,6 @@ export class WagerClient {
       matchGuard() &&
       this.dependencies.auth.currentUser?.uid === context.loginUid &&
       this.dependencies.getSameProfilePlayerUid() === context.actorUid;
-  }
-
-  private previewLegacySettlement(
-    { actorUid, matchId }: WritableMatchRuntimeContext,
-    opponentId: string,
-    isWin?: boolean,
-  ) {
-    if (
-      this.dependencies.serverSettlesMatches ||
-      typeof isWin !== "boolean" ||
-      (this.wagerViewMatchId && this.wagerViewMatchId !== matchId)
-    )
-      return;
-    const { wagerStore } = this.dependencies;
-    const state = wagerStore.getWagerState();
-    if (
-      !state ||
-      state.blocked ||
-      state.state === "settling" ||
-      state.state === "settled" ||
-      state.resolved
-    )
-      return;
-    const { agreed } = state;
-    if (!agreed?.material || !agreed.count) return;
-    const preview: MatchWagerState = {
-      ...state,
-      resolved: {
-        winnerId: isWin ? actorUid : opponentId,
-        loserId: isWin ? opponentId : actorUid,
-        material: agreed.material,
-        count: agreed.count,
-        total: agreed.count * 2,
-        resolvedAt: this.dependencies.now(),
-        optimistic: true,
-      },
-    };
-    delete preview.proposals;
-    wagerStore.setWagerState(matchId, preview);
-    return (voided = false) => {
-      if (wagerStore.getWagerState() === preview)
-        wagerStore.setWagerState(matchId, voided ? null : state);
-    };
-  }
-
-  public async resolveWagerOutcome(
-    isWin?: boolean,
-  ): Promise<WagerOutcomeResolveResponse | { ok: false }> {
-    const writableContext = this.dependencies.requireWritableContext(
-      undefined,
-      "wagerOutcomeResolve",
-    );
-    if (!writableContext) return { ok: false };
-    if (this.wagers?.[writableContext.matchId]?.blocked)
-      return { ok: false, reason: "manual-review-required" };
-    const opponentId = this.dependencies.getOpponentId(
-      writableContext.actorUid,
-    );
-    if (!opponentId) return { ok: false };
-    const { inviteId, matchId, loginUid } = writableContext;
-    const isCurrentSession = this.dependencies.createSessionGuard();
-    const profileIdAtRequest = this.dependencies.getProfileId();
-    const sameOwner = this.inventory.guard();
-    const isCurrentProfile = () =>
-      sameOwner() && this.dependencies.auth.currentUser?.uid === loginUid;
-    const isCurrentInvite = () =>
-      isCurrentSession() &&
-      isCurrentProfile() &&
-      this.activeContext?.inviteId === inviteId;
-    const matchGuard = this.createWagerContextGuard(writableContext);
-    let finishSnapshotMutation = () => {};
-    let restorePreview: ((voided?: boolean) => void) | undefined;
-    try {
-      await this.dependencies.ensureAuthenticated();
-      if (!isCurrentProfile()) return { ok: false };
-      if (isCurrentInvite()) {
-        finishSnapshotMutation =
-          this.beginWagerSnapshotMutation(writableContext);
-      }
-      const tokenProvider =
-        this.dependencies.getUserBoundAuthTokenProvider(loginUid);
-      await this.dependencies.flushPendingMoves(writableContext, {
-        requireCurrentContext: false,
-      });
-      tokenProvider.assertCurrentUser();
-      if (matchGuard())
-        restorePreview = this.previewLegacySettlement(
-          writableContext,
-          opponentId,
-          isWin,
-        );
-      this.dependencies.log("wager:resolve:start", {
-        inviteId,
-        matchId,
-        opponentId,
-      });
-      const { mining } = this.dependencies;
-      const ifRevision = mining.getRevision();
-      const responseData = await this.callWagerApiWithRetry(
-        "wager:resolve",
-        () =>
-          this.dependencies.api.resolveWagerOutcomeViaApi(
-            {
-              inviteId,
-              matchId,
-            },
-            tokenProvider,
-          ),
-      );
-      this.dependencies.log("wager:resolve:done", responseData);
-      if (restorePreview && matchGuard()) {
-        if (!responseData.ok) restorePreview();
-        else if ("reason" in responseData && responseData.reason === "no-wager")
-          restorePreview(true);
-      }
-      if (responseData.ok && isCurrentProfile()) {
-        if (this.inventory.poller && this.dependencies.readSettlementProfile)
-          this.inventory.invalidate();
-        else if (!isCurrentInvite()) this.inventory.restart();
-        else if (
-          responseData.mining &&
-          (mining.getPendingMine(profileIdAtRequest) ||
-            !mining.setFromServer(responseData.mining, { ifRevision }))
-        )
-          this.inventory.invalidate();
-      }
-      return responseData;
-    } catch (error) {
-      if (!isCurrentProfile()) return { ok: false };
-      if (matchGuard()) restorePreview?.();
-      if (isWagerClientUpdateRequired(error)) {
-        this.dependencies.onReloadRequired();
-      }
-      this.dependencies.logError("Error resolving wager outcome:", error);
-      throw error;
-    } finally {
-      finishSnapshotMutation();
-      if (isCurrentProfile()) this.inventory.poller?.refresh();
-    }
   }
 
   private applyOptimisticWagerChange(
