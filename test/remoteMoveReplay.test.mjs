@@ -22,9 +22,10 @@ const { createMatchReplay, createMatchUpdates } =
 
 /**
  * @typedef {import("@mons/shared/game-sessions").GameSessionMatch} Match
+ * @typedef {import("../src/connection/connectionModels.ts").LiveMatchUpdate["ownChange"]} OwnChange
  * @typedef {Extract<import("mons-rules").InputResolution, {kind: "complete"}>} CompleteOutput
  * @typedef {{gameModel: Game; whiteMovesCount: number; blackMovesCount: number}} TrustedGame
- * @typedef {{receive(match: Match, id?: string): void; receiveBatch(matches: Match[], id?: string, isActive?: () => boolean, ownAdvance?: Match): void; recordProcessedMove(color: Match["color"]): void; game(): Game; counts(): {white: number; black: number}; initialized(): boolean; install(game: Game): void}} ReplayApi
+ * @typedef {{receive(match: Match, id?: string): void; receiveBatch(matches: (Match | null)[], id?: string, isActive?: () => boolean, ownChange?: OwnChange): void; receivePlayer(opponent: Match | null, own: Match, ownChange: OwnChange): void; recordProcessedMove(color: Match["color"]): void; game(): Game; counts(): {white: number; black: number}; initialized(): boolean; install(game: Game): void}} ReplayApi
  * @typedef {ReplayApi & {invalidate(matchId?: string): void; installFresh(): void}} ReplayControl
  * @param {{historical?: boolean; connected?: boolean; isWatchOnly?: boolean; onOutput?: (output: CompleteOutput, api: ReplayControl) => void; trustedGame?: TrustedGame}} [options]
  */
@@ -38,14 +39,17 @@ function harness({
   let activeMatchId = "match";
   let sessionVersion = 0;
   let popupReloads = 0;
+  let wagerUpdates = 0;
   /** @type {Array<string>} */
   const played = [];
   /** @type {string[]} */
   const rendered = [];
   /** @type {Array<{color: Match["color"]; fen: string}>} */
   const surrendered = [];
-  /** @type {Array<{match: Pick<Match, "timer"|"color">; id: string}>} */
+  /** @type {Array<{matches: readonly Pick<Match, "timer"|"color">[]; id: string}>} */
   const timers = [];
+  /** @type {Match["timer"][]} */
+  const stashedTimers = [];
   /** @type {Array<{canPlay: boolean; fen: string}>} */
   const contentReady = [];
   const spy = (/** @type {Game} */ game) => {
@@ -98,16 +102,21 @@ function harness({
       stopMonsBoardAsDisplayAnimations: noop,
     },
     ensureBoardViewInvariants: noop,
-    isObservedMatchOpponentSide: () => true,
-    applyWagerState: noop,
+    applyWagerState: () => wagerUpdates++,
     triggerMoveHistoryPopupReload: () => popupReloads++,
     matchTimers: {
-      setStash: noop,
+      /** @type {ReturnType<typeof import("../src/game/matchTimerController.ts").createMatchTimerController>["setStash"]} */
+      setStash: (_id, _color, timer) => {
+        stashedTimers.push(timer);
+      },
       update: (
         /** @type {boolean} */ _onConnect,
-        /** @type {Pick<Match, "timer"|"color">} */ match,
+        /** @type {readonly Pick<Match, "timer"|"color">[]} */ matches,
         /** @type {string} */ id,
-      ) => timers.push({ match, id }),
+      ) => {
+        timers.push({ matches, id });
+        return matches.some(({ timer }) => timer.state === "finished");
+      },
     },
     handleResignStatus: (
       /** @type {boolean} */ onConnect,
@@ -123,17 +132,14 @@ function harness({
       });
     },
     /** @returns {import("../src/game/matchHydration.ts").InitialGameHydration} */
-    prepareInitialGameHydration: (/** @type {{ fen: string; }} */ match) =>
+    prepareInitialGameHydration: (
+      /** @type {Match} */ match,
+      /** @type {import("@mons/shared/game-sessions").HistoricalMatchPair} */ pair,
+    ) =>
       trustedGame
         ? {
             kind: "trusted",
-            pair: {
-              matchId: activeMatchId,
-              hostPlayerId: "white",
-              guestPlayerId: "black",
-              hostMatch: null,
-              guestMatch: null,
-            },
+            pair,
             trustedGame: {
               ...trustedGame,
               gameModel: spy(trustedGame.gameModel),
@@ -181,23 +187,37 @@ function harness({
     Object.assign(model, {
       didConnectTo: (
         /** @type {Match} */ _match,
-        /** @type {string} */ _uid,
         /** @type {string} */ id,
         /** @type {import("../src/game/matchHydration.ts").InitialGameHydration} */ data,
       ) => hydration.installInitialGameHydration(id, data),
     }),
   );
+  let revision = 0;
   /** @type {ReplayApi} */
   const api = {
-    receive: (match, id = "match") =>
-      updates.didReceiveMatchUpdate(match, match.color, id),
-    receiveBatch: (matches, id = "match", isActive = () => true, ownAdvance) =>
+    receive: (match, id) =>
+      api.receiveBatch(match.color === "white" ? [match] : [null, match], id),
+    receivePlayer: (opponent, own, ownChange) =>
+      api.receiveBatch([opponent, own], "match", () => true, ownChange),
+    receiveBatch: (matches, id = "match", isActive = () => true, ownChange) => {
+      const [host, guest] = matches;
       updates.didReceiveMatchUpdates(
-        new Map(matches.map((match) => [match.color, match])),
-        id,
+        {
+          snapshot: {
+            inviteId: "match",
+            matchId: id,
+            revision: ++revision,
+            hostPlayerId: "host",
+            guestPlayerId: "guest",
+            hostMatch: host ?? null,
+            guestMatch: guest ?? null,
+          },
+          actorUid: ownChange === undefined ? null : "guest",
+          ownChange: ownChange ?? null,
+        },
         isActive,
-        ownAdvance && { match: ownAdvance, movesAdvanced: true },
-      ),
+      );
+    },
     recordProcessedMove: remoteMoveSync.recordProcessedMove,
     game: () => model.game,
     counts: () => ({
@@ -216,9 +236,11 @@ function harness({
     rendered,
     surrendered,
     timers,
+    stashedTimers,
     contentReady,
     isGameOver: () => session.isGameOver,
     popupReloads: () => popupReloads,
+    wagerUpdates: () => wagerUpdates,
     invalidate: (matchId = activeMatchId) => {
       activeMatchId = matchId;
       sessionVersion++;
@@ -295,6 +317,36 @@ function threeTurns() {
     ordered,
   };
 }
+
+test("one paired revision replays both colors and updates wagers, timers and history once", () => {
+  const { game, ordered, snapshots } = threeTurns();
+  for (const pair of [
+    [snapshots.white, snapshots.black],
+    [snapshots.black, snapshots.white],
+  ]) {
+    const h = harness();
+    h.receiveBatch(pair);
+    assert.deepEqual(h.played, ordered);
+    assert.equal(h.game().toFen(), game.toFen());
+    assert.equal(h.wagerUpdates(), 1);
+    assert.equal(h.popupReloads(), 1);
+    assert.deepEqual(h.timers, [{ matches: pair, id: "match" }]);
+  }
+});
+
+test("a replaced subscription stops a replay even when the match and session stay the same", () => {
+  const { snapshots } = threeTurns();
+  let active = true;
+  const h = harness({
+    onOutput: () => {
+      active = false;
+    },
+  });
+  h.receiveBatch([snapshots.white, snapshots.black], "match", () => active);
+  assert.equal(h.played.length, 1);
+  assert.deepEqual(h.timers, []);
+  assert.equal(h.popupReloads(), 0);
+});
 
 test("combined snapshots replay the other actor's last move before surrender", () => {
   for (const surrenderedColor of /** @type {const} */ (["white", "black"])) {
@@ -395,12 +447,7 @@ test("a combined update replays only the suffix after local play from either sid
       const reloads = h.popupReloads();
       h.played.length = 0;
       h.rendered.length = 0;
-      h.receiveBatch(
-        [snapshots[opponent]],
-        "match",
-        () => true,
-        snapshots[actor],
-      );
+      h.receivePlayer(snapshots[opponent], snapshots[actor], "advanced");
       h.receive(snapshots[opponent]);
       assert.deepEqual(h.played, remaining);
       assert.deepEqual(h.rendered, historical ? [] : remaining);
@@ -460,11 +507,159 @@ test("surrender waits for buffered histories to finish across colors", () => {
   h.receive({ ...fixture.snapshots.black, status: "surrendered" });
   h.receive(fixture.snapshots.black);
   assert.deepEqual(h.surrendered, []);
-  h.receive(fixture.snapshots.white);
+  h.receiveBatch([fixture.snapshots.white, fixture.snapshots.black]);
   assert.deepEqual(h.played, fixture.ordered);
   assert.deepEqual(h.surrendered, [
     { color: "black", fen: fixture.game.toFen() },
   ]);
+});
+
+for (const result of ["timer victory", "surrender"]) {
+  test(`a player's ${result} waits for a missing or stale opponent history`, () => {
+    const { game, moves, snapshots } = threeTurns();
+    moves.black.push(nextMove(game).inputFen);
+    const first = record(game, "black", moves.black);
+    moves.black.push(nextMove(game).inputFen);
+    const latest = record(game, "black", moves.black);
+    const ending =
+      result === "surrender"
+        ? canonicalMatch({ ...snapshots.white, status: "surrendered" })
+        : canonicalMatch({ ...snapshots.white, timer: { state: "finished" } });
+    for (const historical of [false, true]) {
+      for (const incomplete of [null, snapshots.black]) {
+        const h = harness({ historical, isWatchOnly: false });
+        h.receivePlayer(first, snapshots.white, "advanced");
+        assert.equal(h.game().toFen(), first.fen);
+        h.timers.length = 0;
+        h.stashedTimers.length = 0;
+        h.receivePlayer(incomplete, ending, "updated");
+        assert.deepEqual(h.surrendered, []);
+        assert.deepEqual(h.timers, []);
+        assert.deepEqual(h.stashedTimers, []);
+        h.receivePlayer(latest, ending, null);
+        assert.equal(h.game().toFen(), latest.fen);
+        if (result === "surrender") {
+          assert.deepEqual(h.surrendered, [
+            { color: "white", fen: latest.fen },
+          ]);
+        } else {
+          assert.deepEqual(h.timers, [
+            { matches: [latest, ending], id: "match" },
+          ]);
+        }
+      }
+    }
+  });
+}
+
+test("a player's timer victory waits for buffered moves to drain before resolving", () => {
+  const { game, snapshots, ordered } = threeTurns();
+  const own = canonicalMatch({
+    ...snapshots.white,
+    timer: { state: "finished" },
+  });
+  const h = harness({ isWatchOnly: false });
+  h.receivePlayer(record(new Game(), "black", []), own, "advanced");
+  assert.equal(h.game().turnNumber, 2);
+  assert.deepEqual(h.stashedTimers, []);
+  assert.deepEqual(h.timers, []);
+  h.receivePlayer(snapshots.black, own, null);
+  assert.deepEqual(h.played, ordered);
+  assert.equal(h.game().toFen(), game.toFen());
+  assert.deepEqual(h.timers, [
+    { matches: [snapshots.black, own], id: "match" },
+  ]);
+});
+
+test("a running player timer is stashed until the opponent history arrives", () => {
+  const { game, snapshots, moves } = threeTurns();
+  const h = harness({ isWatchOnly: false });
+  h.receivePlayer(snapshots.black, snapshots.white, "advanced");
+  h.timers.length = 0;
+  const own = canonicalMatch({
+    ...snapshots.white,
+    timer: {
+      state: "running",
+      turnNumber: game.turnNumber,
+      deadlineAtMs: 90_000,
+    },
+  });
+  h.receivePlayer(null, own, "updated");
+  assert.deepEqual(h.stashedTimers, [own.timer]);
+  assert.deepEqual(h.timers, []);
+  moves.black.push(nextMove(game).inputFen);
+  const opponent = record(game, "black", moves.black);
+  h.receivePlayer(opponent, own, null);
+  assert.equal(h.game().toFen(), opponent.fen);
+  assert.deepEqual(h.stashedTimers, [own.timer]);
+  assert.deepEqual(h.timers, [{ matches: [opponent], id: "match" }]);
+});
+
+test("opponent moves do not republish the player's unchanged idle timer", () => {
+  const { game, snapshots, moves } = threeTurns();
+  const h = harness({ isWatchOnly: false });
+  h.receivePlayer(snapshots.black, snapshots.white, "advanced");
+  h.timers.length = 0;
+  h.stashedTimers.length = 0;
+  moves.black.push(nextMove(game).inputFen);
+  const opponent = record(game, "black", moves.black);
+  h.receivePlayer(opponent, snapshots.white, null);
+  assert.deepEqual(h.stashedTimers, []);
+  assert.deepEqual(h.timers, [{ matches: [opponent], id: "match" }]);
+});
+
+test("spectators wait for both histories before resolving a timer victory or surrender", () => {
+  const game = new Game();
+  const black = record(game, "black", []);
+  const moves = [nextMove(game).inputFen];
+  const first = record(game, "white", moves);
+  moves.push(nextMove(game).inputFen);
+  const white = record(game, "white", moves);
+  for (const historical of [false, true]) {
+    for (const ending of [
+      canonicalMatch({ ...black, status: "surrendered" }),
+      canonicalMatch({ ...black, timer: { state: "finished" } }),
+    ]) {
+      const h = harness({ historical });
+      h.receiveBatch([first, black]);
+      h.timers.length = 0;
+      h.receive(ending);
+      h.receiveBatch([record(new Game(), "white", []), ending]);
+      assert.deepEqual(h.surrendered, []);
+      assert.deepEqual(h.timers, []);
+      assert.deepEqual(h.stashedTimers, []);
+      h.receiveBatch([white, ending]);
+      assert.equal(h.game().toFen(), game.toFen());
+      if (ending.status === "surrendered") {
+        assert.deepEqual(h.surrendered, [
+          { color: "black", fen: game.toFen() },
+        ]);
+      } else {
+        assert.deepEqual(h.timers, [{ matches: [white, ending], id: "match" }]);
+      }
+    }
+  }
+});
+
+test("a spectator timer waits for all moves even when both records are present", () => {
+  const { game, snapshots, ordered } = threeTurns();
+  const white = canonicalMatch({
+    ...snapshots.white,
+    timer: { state: "finished" },
+  });
+  for (const historical of [false, true]) {
+    const h = harness({ historical });
+    h.receiveBatch([white, record(new Game(), "black", [])]);
+    assert.equal(h.game().turnNumber, 2);
+    assert.deepEqual(h.stashedTimers, []);
+    assert.deepEqual(h.timers, []);
+    h.receiveBatch([white, snapshots.black]);
+    assert.deepEqual(h.played, ordered);
+    assert.equal(h.game().toFen(), game.toFen());
+    assert.deepEqual(h.timers, [
+      { matches: [white, snapshots.black], id: "match" },
+    ]);
+  }
 });
 
 test("historical view updates the live model without rendering each remote input", () => {

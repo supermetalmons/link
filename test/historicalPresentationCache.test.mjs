@@ -90,6 +90,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   session.transition({ mode: "onlinePlayer" });
   session.bindControls({
     getCurrentSessionId: () => sessionVersion,
+    isAwaitingMatchResult: () => false,
     isSeriesEnded: () => false,
     updateGameControlsContext: controlsStore.updateContext,
   });

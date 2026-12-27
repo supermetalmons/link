@@ -141,6 +141,7 @@ import {
 import {
   batchGameControlsUpdates,
   updateGameControlsContext,
+  updateGameControlsPresentation,
 } from "./gameControlsStore";
 import { createRematchViewing } from "./rematchViewing";
 import { refreshSpectatorMining } from "../island/miningHydration";
@@ -301,6 +302,7 @@ export function createGameSessionController(session: GameSessionState) {
     matchBelongsToCurrentInvite: (matchId) =>
       connection.matchBelongsToCurrentInvite(matchId),
     now: () => Date.now(),
+    monotonicNow: () => performance.now(),
     createSessionGuard: getSessionGuard,
     setTimeout: setManagedGameTimeout,
     clearTimeout: clearManagedGameTimeout,
@@ -804,7 +806,9 @@ export function createGameSessionController(session: GameSessionState) {
     withGameState({
       ...common,
       canHandleLiveBoardInput,
+      clearBoardViewInputs: boardInput.clearBoardViewInputs,
       disableAndHideUndoResignAndTimerControls,
+      hideTimerButtons,
       getSessionGuard,
       playResultSound: (won: boolean) =>
         playSounds([won ? Sound.Victory : Sound.Defeat]),
@@ -851,7 +855,6 @@ export function createGameSessionController(session: GameSessionState) {
       ...matchEvents,
       didConnectTo,
       getSessionGuard,
-      isObservedMatchOpponentSide,
       markMainGameContentReady,
       playConnectionSound: () => playSounds([Sound.DidConnect]),
       prepareInitialGameHydration,
@@ -893,6 +896,8 @@ export function createGameSessionController(session: GameSessionState) {
     batch: batchGameControlsUpdates,
     controls: {
       getCurrentSessionId: () => sessionId,
+      isAwaitingMatchResult: () =>
+        isGameConnectionBound() && connection.isAwaitingMatchResult(),
       isSeriesEnded: () =>
         isGameConnectionBound() && !!connection.rematchSeriesEndIsIndicated(),
       updateGameControlsContext,
@@ -900,6 +905,7 @@ export function createGameSessionController(session: GameSessionState) {
     connection,
     board: Board,
     disposeResources() {
+      updateGameControlsPresentation({ matchRepairStalled: false });
       setMoveHistorySelection(null);
       automoveWorker.dispose();
       gameTimeouts.dispose();
@@ -1338,45 +1344,36 @@ export function createGameSessionController(session: GameSessionState) {
     }
   }
 
-  function didClickStartTimerButton() {
-    if (
-      !canHandleLiveBoardInput() ||
-      session.mode !== "onlinePlayer" ||
-      isPlayerSideTurn()
-    )
-      return;
-    const matchId = matchTimers.getMatchId();
-    if (!matchId) return;
+  function didClickStartTimerButton(): boolean {
+    const canStart = () =>
+      session.mode === "onlinePlayer" &&
+      session.didConnect &&
+      !session.isGameOver &&
+      !isPlayerSideTurn() &&
+      !connection.isAwaitingMatchResult();
+    if (!canHandleLiveBoardInput() || !canStart()) return false;
+    const matchId = connection.getActiveMatchId();
+    if (!matchId) return false;
+    const target = game;
     const turn = game.turnNumber;
-    const isCurrent = getSessionGuard();
-    void connection
-      .startTimer()
-      .then((result) => {
-        if (
-          !result.ok ||
-          !isCurrent() ||
-          session.isGameOver ||
-          game.turnNumber !== turn ||
-          isPlayerSideTurn()
-        )
-          return;
-        const active = connection.getActiveMatchId();
-        if (
-          active
-            ? active !== matchId
-            : !connection.matchBelongsToCurrentInvite(matchId)
-        )
-          return;
-        matchTimers.setStash(matchId, playerSideColor, result.timer);
-        if (session.boardViewMode === "activeLive")
-          matchTimers.showCountdown(
-            false,
-            result.timer,
-            playerSideColor,
-            result.duration,
-          );
-      })
-      .catch(() => {});
+    const color = playerSideColor;
+    const sessionGuard = getSessionGuard();
+    const isCurrent = () =>
+      sessionGuard() &&
+      game.turnNumber === turn &&
+      playerSideColor === color &&
+      connection.getActiveMatchId() === matchId &&
+      canStart();
+    const recover = matchTimers.captureCommandRecovery(matchId);
+    const onFailure = () => {
+      if (game === target && isCurrent()) recover();
+    };
+    void connection.startTimer().then((result) => {
+      if (!result.ok || result.timer.turnNumber !== turn) return onFailure();
+      if (isCurrent())
+        matchTimers.acceptStart(matchId, color, result.timer, result.duration);
+    }, onFailure);
+    return true;
   }
 
   function didClickUndoButton() {
@@ -1766,12 +1763,17 @@ export function createGameSessionController(session: GameSessionState) {
     );
   }
 
+  function canShowWagerOutcome() {
+    return session.boardViewMode === "historicalView" || session.isGameOver;
+  }
+
   function updateWagerDisplayForMoveNavigation(index: number, total: number) {
     if (shouldDeferWagerStateForUninstalledMatch()) return;
     const state = getWagerState();
     const payout = state && !state.blocked && wagerPayout(state);
     if (!payout) return;
-    if (index === total - 1) return Board.showResolvedWager(payout, true);
+    if (index === total - 1 && canShowWagerOutcome())
+      return Board.showResolvedWager(payout, true);
     Board.suppressWagerPileTransition();
     const pile = { material: payout.material, count: payout.countPerSide };
     Board.setWagerPiles({ player: pile, opponent: pile });
@@ -1788,14 +1790,7 @@ export function createGameSessionController(session: GameSessionState) {
     if (!state || state.blocked) return Board.clearWagerPiles();
     const live = session.boardViewMode === "activeLive";
     const payout = wagerPayout(state);
-    if (payout) {
-      if (
-        live &&
-        !session.isGameOver &&
-        !session.isReconnect &&
-        !session.isWatchOnly
-      )
-        return;
+    if (payout && canShowWagerOutcome()) {
       const animate =
         live &&
         session.isGameOver &&
@@ -1807,10 +1802,12 @@ export function createGameSessionController(session: GameSessionState) {
     }
 
     const { agreed, proposals } = state;
-    if (agreed?.material) {
-      const count = wagerStake(agreed.count, agreed.total);
+    const material = payout?.material ?? agreed?.material;
+    if (material) {
+      const count =
+        payout?.countPerSide ?? wagerStake(agreed?.count, agreed?.total);
       if (count) {
-        const pile = { material: agreed.material, count };
+        const pile = { material, count };
         return Board.setWagerPiles({ player: pile, opponent: pile });
       }
     }
@@ -1971,21 +1968,11 @@ export function createGameSessionController(session: GameSessionState) {
     return new Location(positionModel.row, positionModel.column);
   }
 
-  function isObservedMatchOpponentSide(match: Match, uid: string): boolean {
-    return session.isWatchOnly
-      ? match.color === MonsRules.Color.Black
-      : uid !== connection.getSameProfilePlayerUid();
-  }
-
   function prepareInitialGameHydration(
     match: Match,
-    matchId: string,
+    pair: HistoricalMatchPair,
   ): InitialGameHydration | null {
     if (session.isReconnect || session.isWatchOnly) {
-      const pair = connection.getCachedHistoricalMatchPair(matchId);
-      if (!pair) {
-        return null;
-      }
       const trustedGame = getTrustedGameFromMatchPair(pair);
       return trustedGame ? { kind: "trusted", trustedGame, pair } : null;
     }
@@ -1996,30 +1983,11 @@ export function createGameSessionController(session: GameSessionState) {
       : null;
   }
 
-  function setupWatchOnlyPlayersFromMatchPair(pair: HistoricalMatchPair): void {
-    const players = [
-      { uid: pair.hostPlayerId, match: pair.hostMatch },
-      { uid: pair.guestPlayerId, match: pair.guestMatch },
-    ];
-    for (const player of players) {
-      if (!player.uid || !player.match) {
-        continue;
-      }
-      const isOpponentSide = player.match.color === "black";
-      Board.setupPlayerId(player.uid, isOpponentSide);
-      Board.updateEmojiAndAuraIfNeeded(
-        player.match.emojiId,
-        player.match.aura,
-        isOpponentSide,
-      );
-    }
-  }
-
   function didConnectTo(
     match: Match,
-    matchPlayerUid: string,
     matchId: string,
     hydration: InitialGameHydration,
+    presentPlayers: () => void,
   ): void {
     ensureBoardViewInvariants("didConnectTo:before");
     installInitialGameHydration(matchId, hydration);
@@ -2032,10 +2000,6 @@ export function createGameSessionController(session: GameSessionState) {
     }
     const shouldRenderLiveBoard =
       !shouldPreserveHistoricalViewForCurrentInvite();
-    const incomingIsOpponentSide = isObservedMatchOpponentSide(
-      match,
-      matchPlayerUid,
-    );
     session.transition({
       mode: session.isWatchOnly ? "spectator" : "onlinePlayer",
       boardViewMode: shouldRenderLiveBoard ? "activeLive" : "historicalView",
@@ -2055,30 +2019,13 @@ export function createGameSessionController(session: GameSessionState) {
       connection.setWagerViewMatchId(rematchViewing.getSelection()!.matchId);
     }
 
-    if (session.isWatchOnly) {
-      playerSideColor = MonsRules.Color.White;
-    } else {
-      playerSideColor = incomingIsOpponentSide
-        ? match.color === "white"
-          ? MonsRules.Color.Black
-          : MonsRules.Color.White
-        : match.color;
-      if (shouldRenderLiveBoard) {
-        Board.setupPlayerId(matchPlayerUid, incomingIsOpponentSide);
-      }
-    }
+    playerSideColor =
+      session.isWatchOnly || match.color === "black"
+        ? MonsRules.Color.White
+        : MonsRules.Color.Black;
 
     if (shouldRenderLiveBoard) {
-      if (session.isWatchOnly && trustedPair) {
-        setupWatchOnlyPlayersFromMatchPair(trustedPair);
-      } else {
-        Board.updateEmojiAndAuraIfNeeded(
-          match.emojiId,
-          match.aura,
-          incomingIsOpponentSide,
-        );
-      }
-      applyWagerState();
+      presentPlayers();
       markKnownWagerInitialStateReceived();
     }
 
@@ -2107,7 +2054,6 @@ export function createGameSessionController(session: GameSessionState) {
       liveView.syncLiveControls({ type: "connect", matchId });
     }
 
-    matchTimers.update(true, match, matchId);
     ensureBoardViewInvariants("didConnectTo:after");
     preloadRematchScoresAfterGameLoaded();
     triggerMoveHistoryPopupReload();
@@ -2339,6 +2285,7 @@ export function createGameSessionController(session: GameSessionState) {
     didClickBotStrengthControlButton,
     didFindInviteThatCanBeJoined,
     showItemsAfterChangingAssetsStyle,
+    recheckClaimDeadline: matchTimers.recheckClaimDeadline,
     didClickStartTimerButton,
     didClickUndoButton,
     sendPlayerEmojiUpdate,
@@ -2367,8 +2314,13 @@ export function createGameSessionController(session: GameSessionState) {
     playSameCompletedPuzzleAgain,
     didClickClaimVictoryByTimerButton,
     didClickConfirmResignButton,
+    didDeferMatchResult: results.didDeferMatchResult,
     didReceiveMatchUpdates,
     setGameLoadStatus,
+    setMatchRepairStalled(stalled: boolean) {
+      updateGameControlsPresentation({ matchRepairStalled: stalled });
+      if (stalled && !session.didConnect) markMainGameError();
+    },
     didRecoverMyMatch,
     dismissPendingAutomatchTransition,
   };

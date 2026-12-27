@@ -24,6 +24,7 @@ import {
   wasInitialIdentityConsumed,
 } from "../services/initialIdentityBootstrap";
 import {
+  didDeferMatchResult,
   didFindInviteThatCanBeJoined,
   didReceiveInviteReactionUpdate,
   didReceiveMatchUpdates,
@@ -39,6 +40,7 @@ import {
   failedToCreateRematchProposal,
   didUpdateRematchSeriesMetadata,
   setGameLoadStatus,
+  setMatchRepairStalled,
 } from "../game/gameController";
 import {
   getPlayersEmojiId,
@@ -131,8 +133,10 @@ export const browserServices = {
   MatchSyncChannel,
   claimMatchVictoryByTimerViaApi,
   decrementLifecycleCounter,
+  didDeferMatchResult,
   didDiscoverExistingRematchProposalWaitingForResponse,
   setGameLoadStatus,
+  setMatchRepairStalled,
   didFindInviteThatCanBeJoined,
   didFindYourOwnInviteThatNobodyJoined,
   didGetPlayerProfile,

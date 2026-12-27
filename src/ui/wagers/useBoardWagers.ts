@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type React from "react";
+import { wagerActionsReadOnly } from "../../game/gameControlsModel";
 import {
   getGameControlsSnapshot,
   subscribeGameControls,
@@ -38,10 +39,8 @@ import {
 } from "../boardOverlayGeometry";
 import type { BoardWagerLayerProps } from "./BoardWagerLayer";
 
-function wagerActionsReadOnly() {
-  const { isWatchOnly, isGameOver } = getGameControlsSnapshot().context;
-  return isWatchOnly || isGameOver;
-}
+const getWagerReadOnlySnapshot = () =>
+  wagerActionsReadOnly(getGameControlsSnapshot().context);
 
 const wagerUiDebugLogsEnabled = import.meta.env.DEV;
 
@@ -154,8 +153,8 @@ export const useBoardWagers = ({
   const { availableMaterials, frozenMaterialsStatus } = useAvailableMaterials();
   const readOnly = useSyncExternalStore(
     subscribeGameControls,
-    wagerActionsReadOnly,
-    wagerActionsReadOnly,
+    getWagerReadOnlySnapshot,
+    getWagerReadOnlySnapshot,
   );
   const [activeWagerPanelSide, setActiveWagerPanelSide] = useState<
     WagerPileSide | "winner" | null

@@ -24,6 +24,10 @@ The per-invite `InviteReactions` Durable Object owns active matches, timer claim
 
 The browser saves pending actions in the tab and sends them over the authenticated `mons-game-v2` socket. HTTP retries use the same command. The room checks the acting player's confirmed history and position before appending new actions. A separate match revision orders updates for both players and spectators. Joining or missing a revision triggers a full snapshot. The [gameplay checks](scripts/deploy-cloudflare.md#gameplay-and-delivery-verification) cover retries, reconnection, timer claims and delivery performance.
 
+The browser reconciles both players together and replays new moves in turn order. Reconnecting preserves pending moves and both players’ confirmed histories. A missing player or stale history triggers a fresh snapshot. The room only accepts a changed position when the player’s move history advances.
+
+Timer starts and claims follow the submitting session across reconnects to the same round. The browser checks the server deadline again when the tab wakes. While a surrender or timer win awaits the final moves, the browser blocks moves and wager changes and keeps both stakes visible. If repeated snapshots fail to resolve the result, automatic retries slow to one every 30 seconds and **Retry Loading Result** becomes available.
+
 Each full game route change creates a fresh browser controller and SVG renderer. The renderer owns its layers, animations, timers and input listeners. A matching invite can resume the waiting animation from its last frame and deadline. Reconnecting to the current game preserves the controller and selected move. Opening an event overlay keeps the controller. Clicking the Event button also dismisses move history and clears its selection.
 
 Each writable live match owns its commands. Timer starts, victory claims and rematch proposals capture their match before waiting for authentication or queued moves. Switching matches cancels unsent commands. The connection retains move journals, pending surrenders and rematch endings so accepted writes can finish for the original match after navigation.

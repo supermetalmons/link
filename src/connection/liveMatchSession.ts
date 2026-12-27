@@ -400,7 +400,13 @@ export class LiveMatchSession {
         else observe(hostId);
       }
     } else {
-      services.didRecoverMyMatch(myMatch, match.matchId, previousMatchId);
+      const paired = !hasPendingProposal && guestId !== null;
+      services.didRecoverMyMatch(
+        myMatch,
+        match.matchId,
+        previousMatchId,
+        paired,
+      );
       if (!active()) return;
       const end = this.deps.rematchEnd();
       if (end.pending) {

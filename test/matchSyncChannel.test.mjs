@@ -64,10 +64,13 @@ const deferred = () => {
  *   receive(value: unknown): void; fail(): void;
  * }} HarnessSocket
  */
-/** @param {Partial<Pick<ConstructorParameters<typeof MatchSyncChannel>[0], "initialSnapshot" | "getProtocols" | "requiredPlayerIds" | "readMatches" | "onSnapshot">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
+/** @param {Partial<Pick<ConstructorParameters<typeof MatchSyncChannel>[0], "initialSnapshot" | "getProtocols" | "requiredPlayerIds" | "readMatches" | "onSnapshot" | "needsBoardRepair" | "awaitingResult" | "onRepairStalled">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
 function harness({
   initialSnapshot,
   getProtocols,
+  needsBoardRepair,
+  awaitingResult,
+  onRepairStalled,
   requiredPlayerIds = () => ["host", "guest"],
   readMatches = async () => response(),
   createError = false,
@@ -100,6 +103,9 @@ function harness({
     ...(initialSnapshot === undefined ? {} : { initialSnapshot }),
     matchId: "invite",
     requiredPlayerIds,
+    ...(needsBoardRepair && { needsBoardRepair }),
+    ...(awaitingResult && { awaitingResult }),
+    ...(onRepairStalled && { onRepairStalled }),
     createSocket(url, protocols) {
       if (createError) throw new Error("secret-token-in-error");
       /** @type {HarnessSocket} */
@@ -148,9 +154,9 @@ function harness({
         wake = null;
       };
     },
-    onSnapshot(value) {
+    onSnapshot(value, retry) {
       snapshots.push(value);
-      onSnapshot?.(value);
+      onSnapshot?.(value, retry);
     },
     onError: (error) => {
       assert.ok(error instanceof MatchSyncApiError);
@@ -522,6 +528,352 @@ const delta = (revision = 2) => ({
   baseRevision: revision - 1,
   host: { playerId: "host", from: 0, append: "a-b", fen: "next" },
   guest: null,
+});
+
+const ended = snapshot(1, {
+  guestMatch: match("black", { status: "surrendered" }),
+});
+
+/** @param {Parameters<typeof harness>[0]} [options] */
+async function stalledHarness(options = {}) {
+  let awaiting = true;
+  /** @type {boolean[]} */
+  const stalls = [];
+  /** @type {number[]} */
+  const retries = [];
+  const h = harness({
+    initialSnapshot: ended,
+    readMatches: async () => response(1, ended),
+    needsBoardRepair: () => awaiting,
+    awaitingResult: () => awaiting,
+    onRepairStalled: (value) => stalls.push(value),
+    ...options,
+    onSnapshot(pair, retry) {
+      if (retry) retries.push(pair.revision);
+      options.onSnapshot?.(pair, retry);
+    },
+  });
+  await h.tick();
+  if (!options.createError)
+    required(h.sockets[0]).receive(frame(1, options.initialSnapshot ?? ended));
+  if (!stalls.length) await h.tick(1_000);
+  assert.equal(h.reads.length, 2);
+  assert.deepEqual(stalls, [true]);
+  return {
+    ...h,
+    stalls,
+    retries,
+    acceptResult() {
+      awaiting = false;
+    },
+  };
+}
+
+for (const createError of [false, true]) {
+  test(`unchanged complete results back off with ${createError ? "no socket" : "a healthy socket"}`, async () => {
+    const h = await stalledHarness({ createError });
+    for (const delay of [5_000, 10_000, 20_000, 30_000, 30_000]) {
+      const count = h.reads.length;
+      h.wake();
+      assert.equal(h.channel.retryDelayMs, delay);
+      await h.tick(delay - 1);
+      assert.equal(h.reads.length, count);
+      await h.tick(1);
+      assert.equal(h.reads.length, count + 1);
+    }
+    assert.deepEqual(h.stalls, [true]);
+    assert.deepEqual(h.retries, []);
+    h.channel.stop();
+    h.channel.retryRepair();
+    await h.tick(60_000);
+    assert.equal(h.reads.length, 7);
+    assert.equal(h.timers.size, 0);
+  });
+}
+
+test("a complete ongoing pair backs off only while awaiting a confirmed result", async () => {
+  const h = await stalledHarness({
+    initialSnapshot: snapshot(),
+    readMatches: async () => response(),
+  });
+  assert.equal(h.channel.retryDelayMs, 5_000);
+  h.channel.stop();
+  const ordinary = harness({
+    initialSnapshot: ended,
+    needsBoardRepair: () => true,
+    awaitingResult: () => false,
+    onRepairStalled: () => assert.fail("ordinary repair must stay fast"),
+    readMatches: async () => response(1, ended),
+  });
+  await ordinary.tick();
+  required(ordinary.sockets[0]).receive(frame(1, ended));
+  await ordinary.tick(5_000);
+  assert.equal(ordinary.reads.length, 6);
+  ordinary.channel.stop();
+});
+
+test("a rejected bootstrap still backs off when the socket welcomes the same revision", async () => {
+  let pending = false;
+  /** @type {boolean[]} */
+  const stalled = [];
+  const h = harness({
+    initialSnapshot: ended,
+    needsBoardRepair: () => pending,
+    awaitingResult: () => pending,
+    onRepairStalled: (value) => stalled.push(value),
+    readMatches: async () => response(1, ended),
+  });
+  pending = true;
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame(1, ended));
+  await h.tick(2_000);
+  assert.deepEqual(stalled, [true]);
+  assert.equal(h.channel.retryDelayMs, 5_000);
+  socket.receive(hint(2));
+  assert.deepEqual(stalled, [true, false]);
+  assert.equal(h.channel.retryDelayMs, 0);
+  await h.tick(1_000);
+  assert.equal(h.reads.length, 3);
+  h.channel.stop();
+});
+
+test("offline and detached retry attempts leave the current stall untouched", async () => {
+  const h = await stalledHarness();
+  h.setOnline(false);
+  h.wake();
+  h.channel.retryRepair();
+  h.setOnline(true);
+  h.setActive(false);
+  h.channel.retryRepair();
+  await h.tick(5_000);
+  assert.deepEqual(h.stalls, [true]);
+  assert.deepEqual(h.retries, []);
+  assert.equal(h.reads.length, 2);
+  h.channel.stop();
+});
+
+test("a higher socket revision restores fast missing-player repair and clears a stall once", async () => {
+  const partial = snapshot(2, {
+    hostMatch: null,
+    guestMatch: ended.guestMatch,
+  });
+  let current = ended;
+  const h = await stalledHarness({
+    readMatches: async () => response(current.revision, current),
+  });
+  current = partial;
+  required(h.sockets[0]).receive(frame(2, partial));
+  assert.deepEqual(h.stalls, [true, false]);
+  assert.equal(h.channel.retryDelayMs, 0);
+  await h.tick(3_000);
+  assert.equal(h.reads.length, 5);
+  assert.deepEqual(h.stalls, [true, false]);
+  h.acceptResult();
+  current = { ...ended, revision: 2 };
+  await h.tick(3_000);
+  assert.equal(h.reads.length, 6);
+  assert.deepEqual(h.snapshots.at(-1), current);
+  h.channel.stop();
+});
+
+test("manual repair redelivers the exact pair once and can surface a second failed replay", async () => {
+  const h = await stalledHarness();
+  h.channel.retryRepair();
+  h.channel.retryRepair();
+  await h.tick();
+  assert.equal(h.reads.length, 3);
+  assert.deepEqual(h.retries, [1]);
+  assert.deepEqual(h.stalls, [true, false, true]);
+  h.channel.retryRepair();
+  h.acceptResult();
+  await h.tick(6_000);
+  assert.deepEqual(h.stalls, [true, false, true, false]);
+  assert.deepEqual(h.retries, [1, 1]);
+  assert.equal(h.reads.length, 4);
+  h.channel.stop();
+});
+
+test("manual repair preserves Retry-After and reports a failed network retry", async () => {
+  let count = 0;
+  const h = await stalledHarness({
+    readMatches: async () => {
+      if (++count === 3) throw new MatchSyncApiError("http-429", 429, 15_000);
+      return response(1, ended);
+    },
+  });
+  h.channel.retryRepair();
+  await h.tick();
+  assert.deepEqual(h.stalls, [true, false, true]);
+  assert.deepEqual(h.retries, []);
+  h.channel.retryRepair();
+  h.wake();
+  await h.tick(14_999);
+  assert.equal(h.reads.length, 3);
+  h.acceptResult();
+  await h.tick(1);
+  assert.equal(h.reads.length, 4);
+  assert.deepEqual(h.retries, [1]);
+  h.channel.stop();
+});
+
+test("manual repair shares an in-flight read without a trailing request", async () => {
+  const read = deferred();
+  let count = 0;
+  const h = await stalledHarness({
+    readMatches: () =>
+      ++count === 3 ? read.promise : Promise.resolve(response(1, ended)),
+  });
+  await h.tick(5_000);
+  assert.equal(h.reads.length, 3);
+  h.channel.retryRepair();
+  h.acceptResult();
+  read.resolve(response(1, ended));
+  await h.tick(5_000);
+  assert.equal(h.reads.length, 3);
+  assert.deepEqual(h.retries, [1]);
+  assert.deepEqual(h.stalls, [true, false]);
+  h.channel.stop();
+});
+
+test("a newer socket result supersedes an in-flight manual repair", async () => {
+  const read = deferred();
+  let count = 0;
+  const h = await stalledHarness({
+    readMatches: () =>
+      ++count === 3 ? read.promise : Promise.resolve(response(1, ended)),
+  });
+  h.channel.retryRepair();
+  await h.tick();
+  h.acceptResult();
+  required(h.sockets[0]).receive(frame(2));
+  read.resolve(response(1, ended));
+  await h.tick(2_000);
+  assert.deepEqual(h.snapshots.at(-1), snapshot(2));
+  assert.deepEqual(h.retries, []);
+  assert.deepEqual(h.stalls, [true, false]);
+  assert.equal(h.reads.length, 3);
+  h.channel.stop();
+});
+
+test("an acknowledged claim refreshes past a stale read and stops when its final pair arrives", async () => {
+  let awaiting = false;
+  const ended = response(2, {
+    hostMatch: match("white", { timer: { state: "finished" } }),
+  });
+  let reads = 0;
+  const h = harness({
+    initialSnapshot: snapshot(),
+    needsBoardRepair: () => awaiting,
+    readMatches: async () => (++reads === 1 ? response() : ended),
+    onSnapshot: (pair) => {
+      if (pair.hostMatch?.timer.state === "finished") awaiting = false;
+    },
+  });
+  await h.tick();
+  required(h.sockets[0]).receive(frame());
+  awaiting = true;
+  h.channel.requestRefresh();
+  await h.tick();
+  assert.equal(reads, 1);
+  await h.tick(4_000);
+  assert.equal(reads, 2);
+  assert.equal(awaiting, false);
+  assert.deepEqual(h.snapshots.at(-1), ended.snapshot);
+  h.channel.stop();
+});
+
+test("a rejected claim recovery read schedules another snapshot even with a healthy socket", async () => {
+  let awaiting = false;
+  const h = harness({
+    initialSnapshot: snapshot(),
+    needsBoardRepair: () => awaiting,
+    readMatches: async () => response(3),
+    onSnapshot: (value) => {
+      awaiting = value.revision === 2;
+    },
+  });
+  await h.tick();
+  required(h.sockets[0]).receive(frame());
+  h.channel.acceptRecovery(snapshot(2), 1);
+  assert.equal(awaiting, true);
+  assert.equal(h.reads.length, 0);
+  await h.tick(4000);
+  assert.equal(h.reads.length, 1);
+  assert.equal(awaiting, false);
+  assert.deepEqual(h.snapshots, [snapshot(2), snapshot(3)]);
+  h.channel.stop();
+});
+
+test("claim recovery advances the live revision once and ignores stale reads and stopped channels", async () => {
+  const h = harness({ initialSnapshot: snapshot() });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  h.channel.acceptRecovery(snapshot(9, { matchId: "other" }), 1);
+  h.channel.acceptRecovery(snapshot(2), 1);
+  socket.receive(frame(2));
+  socket.receive(delta(3));
+  h.channel.acceptRecovery(snapshot(2), 1);
+  h.channel.stop();
+  h.channel.acceptRecovery(snapshot(4), 3);
+  assert.deepEqual(h.snapshots, [
+    snapshot(2),
+    snapshot(3, {
+      hostMatch: match("white", { flatMovesString: "a-b", fen: "next" }),
+    }),
+  ]);
+  assert.equal(h.reads.length, 0);
+});
+
+for (const first of ["claim", "ordinary"]) {
+  test(`a partial socket update overtaking the ${first} read accepts the complete pair once`, async () => {
+    const repair = deferred();
+    const h = harness({
+      initialSnapshot: snapshot(),
+      readMatches: () => repair.promise,
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(frame());
+    if (first === "ordinary") {
+      h.channel.requestRefresh();
+      await h.tick();
+    }
+    const ended = snapshot(3, {
+      hostMatch: match("white", { timer: { state: "finished" } }),
+    });
+    const partial = { ...ended, revision: 2, guestMatch: null };
+    socket.receive(frame(2, partial));
+    await h.tick();
+    assert.equal(h.reads.length, 1);
+    if (first === "claim") h.channel.acceptRecovery(ended, 1);
+    repair.resolve(response(3, ended));
+    await h.tick();
+    if (first === "ordinary") h.channel.acceptRecovery(ended, 1);
+    socket.receive(frame(2, partial));
+    await h.tick(2_000);
+    assert.deepEqual(h.snapshots, [partial, ended]);
+    assert.equal(h.reads.length, 1);
+    h.channel.stop();
+  });
+}
+
+test("refresh and late claim reads cannot rewrite an existing match revision", async () => {
+  const original = snapshot(2);
+  const changed = { ...original, guestMatch: null };
+  const h = harness({
+    initialSnapshot: original,
+    visible: false,
+    readMatches: async () => ({ ok: true, snapshot: changed }),
+  });
+  await h.tick();
+  h.channel.acceptRecovery(changed, 1);
+  assert.deepEqual(h.snapshots, []);
+  h.channel.requestRefresh();
+  await h.tick();
+  assert.deepEqual(h.snapshots, [original]);
+  h.channel.stop();
 });
 
 test("a socket requires a full match welcome even with a bootstrap pair", async () => {

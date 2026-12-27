@@ -67,6 +67,74 @@ function harness(t, state = null, frozen = {}) {
   return h;
 }
 
+for (const [action, state, refresh] of /** @type {const} */ ([
+  ["send", null, false],
+  ["accept", opponentProposal, true],
+  ["cancel", ownProposal, true],
+  ["decline", opponentProposal, false],
+])) {
+  test(`a result during ${refresh ? "token refresh" : "authentication"} stops wager ${action} and rolls back its preview`, async (t) => {
+    const dust = action === "cancel" ? 3 : 0;
+    const h = harness(t, state, { dust });
+    h.dependencies.materialStore.setFrozenMaterials(
+      { ...emptyMaterials, dust },
+      "ready",
+    );
+    const api = await import("../src/services/gameplayApi.ts");
+    const endpoint = /** @type {const} */ (`${action}WagerProposalViaApi`);
+    Object.assign(h.dependencies.api, { [endpoint]: api[endpoint] });
+    const request = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response(null, { status: 401 }),
+    );
+    const token = deferred();
+    let waiting = false;
+    t.mock.method(
+      required(h.session.auth.currentUser),
+      "getIdToken",
+      async (force = false) => {
+        if (force === refresh) {
+          waiting = true;
+          await token.promise;
+        }
+        return "token";
+      },
+    );
+    const result =
+      action === "send"
+        ? h.client.sendWagerProposal("dust", 3)
+        : h.client[`${action}WagerProposal`]();
+    await flush();
+    assert.equal(waiting, true);
+    assert.notDeepEqual(h.dependencies.wagerStore.getWagerState(), state);
+    h.dependencies.requireWritableContext = () => null;
+    token.resolve();
+    assert.deepEqual(await result, { ok: false });
+    assert.equal(request.mock.callCount(), refresh ? 1 : 0);
+    assert.deepEqual(h.dependencies.wagerStore.getWagerState(), state);
+    assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, dust);
+    assert.equal(required(h.events.channels[0]).refreshes, 1);
+  });
+}
+
+test("an already sent wager still applies the accepted count after a result", async (t) => {
+  const h = harness(t);
+  h.dependencies.api.sendWagerProposalViaApi = (
+    await import("../src/services/gameplayApi.ts")
+  ).sendWagerProposalViaApi;
+  const request = t.mock.method(globalThis, "fetch", async () => {
+    h.dependencies.requireWritableContext = () => null;
+    return Response.json({ ok: true, count: 2 });
+  });
+  assert.deepEqual(await h.client.sendWagerProposal("dust", 3), {
+    ok: true,
+    count: 2,
+  });
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
+});
+
 test("sending clamps the optimistic amount and applies the confirmed count", async (t) => {
   const h = harness(t);
   /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerProposalSendResponse>} */

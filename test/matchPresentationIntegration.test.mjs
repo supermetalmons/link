@@ -277,7 +277,7 @@ function surrenderHarness() {
     sessionAuth,
     storage: { getProfileId: () => "profile" },
     console: { error: () => {} },
-    didReceiveMatchUpdates: () => {},
+    didReceiveMatchUpdates: () => false,
     readMatchSyncViaApi: (
       /** @type {Parameters<typeof import("../src/services/matchSyncApi.ts").readMatchSyncViaApi>} */ ...args
     ) => {
@@ -1205,6 +1205,7 @@ function historyAppearanceHarness({
   });
   session.bindControls({
     getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => false,
     isSeriesEnded: () => false,
     updateGameControlsContext: (context) => contexts.push(context),
   });
@@ -1239,6 +1240,7 @@ function historyAppearanceHarness({
       isCurrentInviteEventOwned: () => false,
       rematchSeriesEndIsIndicated: () => false,
       getActiveMatchId: () => (active ? "current-match" : null),
+      isAwaitingMatchResult: () => false,
       getRematchSeriesDescriptor: () => ({
         matches: [{ isActiveMatch: active, isPendingResponse: false }],
       }),

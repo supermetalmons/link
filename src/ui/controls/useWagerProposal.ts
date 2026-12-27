@@ -94,6 +94,11 @@ export const useWagerProposal = ({
     !!wagerMaterial &&
     wagerCount > 0;
 
+  useEffect(() => {
+    if (!canWagerInCurrentGame && reactionPicker.mode === "wager")
+      dispatchControlsUi({ type: "dismissPopups", reaction: true });
+  }, [canWagerInCurrentGame, dispatchControlsUi, reactionPicker.mode]);
+
   const handleWagerModeToggle = useCallback(() => {
     dispatchControlsUi({ type: "enterWager" });
   }, [dispatchControlsUi]);

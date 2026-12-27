@@ -77,8 +77,13 @@ export function didClickHomeButton() {
 }
 
 export const canHandleUndo = () => sessions.current?.canHandleUndo() ?? false;
+export const recheckClaimDeadline = action((c) => c.recheckClaimDeadline);
 export const didClickEndMatchButton = () =>
   sessions.current?.didClickEndMatchButton() ?? false;
+export const didClickStartTimerButton = () =>
+  sessions.current?.didClickStartTimerButton() ?? false;
+export const didClickClaimVictoryByTimerButton = () =>
+  sessions.current?.didClickClaimVictoryByTimerButton() ?? false;
 export const didClickPrimaryActionButton = (action: PrimaryAction) =>
   sessions.current?.didClickPrimaryActionButton(action) ?? false;
 export const getVerboseTrackingEntities = () =>
@@ -105,9 +110,6 @@ export const didFindYourOwnInviteThatNobodyJoined = action(
 );
 export const didClickBotStrengthControlButton = action(
   (c) => c.didClickBotStrengthControlButton,
-);
-export const didClickStartTimerButton = action(
-  (c) => c.didClickStartTimerButton,
 );
 export const didClickUndoButton = action((c) => c.didClickUndoButton);
 export const didClickOutsideBoard = action((c) => c.didClickOutsideBoard);
@@ -158,14 +160,15 @@ export const didSelectPuzzle = action((c) => c.didSelectPuzzle);
 export const playSameCompletedPuzzleAgain = action(
   (c) => c.playSameCompletedPuzzleAgain,
 );
-export const didClickClaimVictoryByTimerButton = action(
-  (c) => c.didClickClaimVictoryByTimerButton,
-);
 export const didClickConfirmResignButton = action(
   (c) => c.didClickConfirmResignButton,
 );
-export const didReceiveMatchUpdates = action((c) => c.didReceiveMatchUpdates);
+export const didDeferMatchResult = action((c) => c.didDeferMatchResult);
+export const didReceiveMatchUpdates: Controller["didReceiveMatchUpdates"] = (
+  ...args
+) => sessions.current?.didReceiveMatchUpdates(...args) ?? false;
 export const setGameLoadStatus = action((c) => c.setGameLoadStatus);
+export const setMatchRepairStalled = action((c) => c.setMatchRepairStalled);
 export const didRecoverMyMatch = action((c) => c.didRecoverMyMatch);
 export const dismissPendingAutomatchTransition = action(
   (c) => c.dismissPendingAutomatchTransition,

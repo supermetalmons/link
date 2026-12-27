@@ -20,14 +20,20 @@ import {
 } from "./snapshotChannel";
 
 const MAX_BUFFERED_DELTAS = 64;
+const RESULT_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
+
+type MatchRead = "refresh" | "recovery";
 
 type MatchSyncChannelDependencies = SnapshotChannelContext<MatchSyncUpdate> & {
   inviteId: string;
   matchId: string;
   requiredPlayerIds: () => Iterable<string>;
+  needsBoardRepair?: () => boolean;
+  awaitingResult?: () => boolean;
+  onRepairStalled?: (stalled: boolean) => void;
   initialSnapshot?: MatchSyncSnapshot;
   readMatches: (signal: AbortSignal) => Promise<ReadMatchSyncResponse>;
-  onSnapshot: (snapshot: MatchSyncSnapshot) => void;
+  onSnapshot: (snapshot: MatchSyncSnapshot, retry?: boolean) => void;
 };
 
 class MatchSyncState {
@@ -47,19 +53,32 @@ class MatchSyncState {
 
   accept(
     update: MatchSyncSnapshot | MatchSyncDelta | MatchSyncRevision,
-    readRevision?: number,
+    read?: MatchRead,
   ): MatchSyncSnapshot | null {
     // Pin a reachable revision if even the replay buffer falls behind live play.
-    if (readRevision !== undefined && this.needsRepair)
-      this.repairCheckpoint ??= this.target;
+    if (read && this.needsRepair) this.repairCheckpoint ??= this.target;
 
     const { revision } = update;
-    if (
-      this.latest &&
-      (revision < this.latest.revision ||
-        (revision === this.latest.revision && readRevision !== revision))
-    )
-      return null;
+    const previous = this.latest;
+    if (previous && revision < previous.revision) return null;
+    if (previous && revision === previous.revision) {
+      if (
+        read !== "refresh" ||
+        "type" in update ||
+        this.needsRepair ||
+        previous.hostPlayerId !== update.hostPlayerId ||
+        previous.guestPlayerId !== update.guestPlayerId
+      )
+        return null;
+      // A refresh may supply a missing player, never replace a known record.
+      if (!previous.hostMatch || !previous.guestMatch)
+        this.latest = {
+          ...previous,
+          hostMatch: previous.hostMatch ?? update.hostMatch,
+          guestMatch: previous.guestMatch ?? update.guestMatch,
+        };
+      return this.latest;
+    }
     this.target = Math.max(this.target, revision);
 
     if ("type" in update) {
@@ -102,11 +121,71 @@ export class MatchSyncChannel extends SnapshotChannel<
   ReadMatchSyncResponse,
   MatchSyncUpdate
 > {
+  readonly acceptRecovery: (
+    snapshot: MatchSyncSnapshot,
+    readRevision: number,
+  ) => void;
+  readonly retryRepair: () => void;
+
   constructor(dependencies: MatchSyncChannelDependencies) {
     const state = new MatchSyncState(dependencies.initialSnapshot);
+    const now = dependencies.now ?? (() => performance.now());
+    let repeats = 0;
+    let retryAt = 0;
+    let stalled = false;
+    let retrying = false;
+    const waitingForResult = () =>
+      !state.needsRepair &&
+      !!state.latest?.hostMatch &&
+      !!state.latest.guestMatch &&
+      dependencies.awaitingResult?.() === true;
+    const setStalled = (next: boolean) => {
+      if (stalled === next) return;
+      stalled = next;
+      dependencies.onRepairStalled?.(next);
+    };
+    const reset = () => {
+      repeats = 0;
+      retryAt = 0;
+      retrying = false;
+      setStalled(false);
+    };
+    const backOff = () => {
+      if (++repeats < 2) return;
+      const index = Math.min(repeats - 2, RESULT_RETRY_DELAYS_MS.length - 1);
+      retryAt = now() + RESULT_RETRY_DELAYS_MS[index]!;
+      setStalled(true);
+    };
     const matches = (value: Pick<MatchSyncSnapshot, "inviteId" | "matchId">) =>
       value.inviteId === dependencies.inviteId &&
       value.matchId === dependencies.matchId;
+    const deliver = (
+      update: MatchSyncSnapshot | MatchSyncUpdate,
+      read?: MatchRead,
+    ) => {
+      const value =
+        "type" in update && update.type === "snapshot"
+          ? update.snapshot
+          : update;
+      if (!matches(value)) return;
+      const previous = state.latest;
+      const snapshot = state.accept(value, read);
+      const unchanged = snapshot !== null && snapshot === previous;
+      const retry = read === "refresh" && retrying;
+      if (snapshot) dependencies.onSnapshot(snapshot, retry && unchanged);
+      if (!this.isActive()) return;
+      if (!waitingForResult() || (snapshot && !unchanged)) {
+        const delayed = retryAt > 0;
+        reset();
+        if (!read && delayed) this.scheduleRefresh();
+      } else if (read === "refresh" && (retry || unchanged)) {
+        if (retry) {
+          retrying = false;
+          repeats = 1;
+        }
+        backOff();
+      }
+    };
     super({
       ...dependencies,
       ...(state.latest ? { initialSnapshotAccepted: true } : {}),
@@ -118,6 +197,7 @@ export class MatchSyncChannel extends SnapshotChannel<
       maxMessageBytes: MATCH_SYNC_MAX_MESSAGE_BYTES,
       refreshMs: MATCH_SYNC_REFRESH_MS,
       readSnapshot: dependencies.readMatches,
+      httpRetryDelayMs: () => Math.max(0, retryAt - now()),
       captureGeneration: () => state.latest?.revision ?? -1,
       parseMessage: (message, first) => {
         if (!isMatchSyncUpdate(message)) return null;
@@ -127,7 +207,7 @@ export class MatchSyncChannel extends SnapshotChannel<
       },
       needsHttpRefresh: (reading) => {
         if (reading || !dependencies.isVisible()) return false;
-        if (state.needsRepair) return true;
+        if (state.needsRepair || dependencies.needsBoardRepair?.()) return true;
         const snapshot = state.latest;
         if (!snapshot) return false;
         return Array.from(dependencies.requiredPlayerIds()).some((playerId) => {
@@ -142,24 +222,41 @@ export class MatchSyncChannel extends SnapshotChannel<
       },
       retryAfterMs: (error) =>
         error instanceof MatchSyncApiError ? (error.retryAfterMs ?? 0) : 0,
-      readError: (error) =>
-        error instanceof MatchSyncApiError
+      readError: (error) => {
+        if (retrying) {
+          retrying = false;
+          if (waitingForResult()) setStalled(true);
+        }
+        return error instanceof MatchSyncApiError
           ? error
-          : new MatchSyncApiError("match-sync-unavailable"),
+          : new MatchSyncApiError("match-sync-unavailable");
+      },
       channelError: () =>
         new MatchSyncApiError("match-sync-channel-unavailable"),
       onSnapshot: (update, response, delivery) => {
-        const value =
-          "type" in update && update.type === "snapshot"
-            ? update.snapshot
-            : update;
-        if (!matches(value)) return;
-        const snapshot = state.accept(
-          value,
-          response ? delivery.requestGeneration : undefined,
-        );
-        if (snapshot) dependencies.onSnapshot(snapshot);
+        if (!response) return deliver(update);
+        const current =
+          delivery.requestGeneration === (state.latest?.revision ?? -1);
+        deliver(update, current ? "refresh" : "recovery");
       },
     });
+    this.acceptRecovery = (snapshot, readRevision) => {
+      if (!this.isActive() || snapshot.revision < readRevision) return;
+      deliver(snapshot, "recovery");
+      if (this.isActive() && dependencies.needsBoardRepair?.())
+        this.scheduleRefresh();
+    };
+    this.retryRepair = () => {
+      if (
+        !this.isActive() ||
+        !dependencies.isOnline() ||
+        !stalled ||
+        !waitingForResult()
+      )
+        return;
+      reset();
+      retrying = true;
+      if (!this.readingSnapshot) this.requestRefresh();
+    };
   }
 }

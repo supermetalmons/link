@@ -188,6 +188,7 @@ function harness({ waiting = false, snapshotValid = true } = {}) {
       batch: controlsStore.batchUpdates,
       controls: {
         getCurrentSessionId: () => id,
+        isAwaitingMatchResult: () => false,
         isSeriesEnded: () => false,
         updateGameControlsContext(context) {
           controlsStore.updateContext(context);

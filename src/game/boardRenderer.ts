@@ -1310,31 +1310,23 @@ export function createRenderer({
     }
   }
 
-  function showTimer(color: string, remainingSeconds: number) {
+  function showTimer(color: string, remainingSeconds: () => number) {
     const playerSideTimer = isFlipped ? color === "white" : color === "black";
     const timerSide = playerSideTimer ? "player" : "opponent";
 
     cancelManagedBoardInterval(countdownInterval);
-    countdownInterval = null;
-
     showsPlayerTimer = playerSideTimer;
     showsOpponentTimer = !playerSideTimer;
-    updateTimerDisplay(timerSide, remainingSeconds);
-
-    const endTime = Date.now() + remainingSeconds * 1000;
-
-    countdownInterval = setManagedBoardInterval(() => {
-      const currentTime = Date.now();
-      remainingSeconds = Math.max(
-        0,
-        Math.round((endTime - currentTime) / 1000),
-      );
-      if (remainingSeconds <= 0) {
+    const refresh = () => {
+      const seconds = remainingSeconds();
+      if (seconds <= 0) {
         cancelManagedBoardInterval(countdownInterval);
         countdownInterval = null;
       }
-      updateTimerDisplay(timerSide, remainingSeconds);
-    }, 1000);
+      updateTimerDisplay(timerSide, seconds);
+    };
+    countdownInterval = setManagedBoardInterval(refresh, 1000);
+    refresh();
   }
 
   function updateTimerDisplay(

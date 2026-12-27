@@ -31,7 +31,7 @@ type MatchRecoveryDependencies = Pick<
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
     >,
-    "clearCooldown" | "update"
+    "clearCooldown" | "setStash" | "update"
   >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
@@ -109,6 +109,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
     match: Match,
     matchId: string,
     previousMatchId: string | null,
+    paired = false,
   ) {
     return deps.batchGameControlsUpdates(() => {
       const activeMatchId = connection.getActiveMatchId();
@@ -124,14 +125,20 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       session.isReconnect = true;
       session.didConnect = false;
       deps.playerSideColor = match.color;
-      const recoveredGame = deps.gameModelFromFen(match.fen);
-      if (!recoveredGame) {
-        return;
-      }
+      const recoveredGame = paired ? null : deps.gameModelFromFen(match.fen);
+      if (!paired && !recoveredGame) return;
 
       if (previousMatchId !== null && previousMatchId !== matchId) {
         deps.resetForOnlineRematch();
         if (shouldRenderLiveBoard) session.flashbackMode = false;
+      }
+
+      if (!recoveredGame) {
+        if (match.timer.state !== "finished")
+          matchTimers.setStash(matchId, match.color, match.timer);
+        if (shouldRenderLiveBoard)
+          Board.updateEmojiAndAuraIfNeeded(match.emojiId, match.aura, false);
+        return;
       }
 
       if (shouldRenderLiveBoard) {
@@ -160,7 +167,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
         deps.handleResignStatus(true, match.color, shouldRenderLiveBoard);
       }
 
-      matchTimers.update(true, match, matchId);
+      matchTimers.update(true, [match], matchId);
       deps.ensureBoardViewInvariants("didRecoverMyMatch:after");
       deps.preloadRematchScoresAfterGameLoaded();
     });

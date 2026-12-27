@@ -52,11 +52,11 @@ const matchPair = (matchId) => ({
   guestMatch: null,
 });
 
-/** @param {Partial<ViewOptions>} [overrides] @param {ControlsState} [initialControls] @param {{ rejectHistoricalCommit?: boolean }} [options] */
+/** @param {Partial<ViewOptions>} [overrides] @param {ControlsState} [initialControls] @param {{ rejectHistoricalCommit?: boolean; awaitingMatchResult?: boolean }} [options] */
 function harness(
   overrides = {},
   initialControls = createGameControlsState(timerConfig),
-  { rejectHistoricalCommit = false } = {},
+  { rejectHistoricalCommit = false, awaitingMatchResult = false } = {},
 ) {
   /** @type {RecordedEvent[]} */
   const events = [];
@@ -78,6 +78,7 @@ function harness(
   const controlsStore = createGameControlsStore(timerConfig);
   session.bindControls({
     getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => awaitingMatchResult,
     isSeriesEnded: () => false,
     updateGameControlsContext: controlsStore.updateContext,
   });
@@ -139,7 +140,7 @@ function harness(
   if (session.isGameOver) {
     timerHarness.controller.update(
       true,
-      { color: "white", timer: MATCH_TIMER_TERMINAL },
+      [{ color: "white", timer: MATCH_TIMER_TERMINAL }],
       "live",
     );
   }
@@ -208,6 +209,7 @@ function harness(
     connection: {
       sendEndMatchIndicator: () => false,
       isCurrentInviteEventOwned: () => false,
+      isAwaitingMatchResult: () => awaitingMatchResult,
       setWagerViewMatchId: record("wagerView"),
       rematchSeriesEndIsIndicated: () => true,
       getRematchSeriesDescriptor: () => null,
@@ -502,6 +504,33 @@ test("restoring an opponent's turn resumes the cooldown unless reconnect is miss
   }
 });
 
+for (const mode of /** @type {const} */ (["onlinePlayer", "spectator"])) {
+  test(`returning from an archive keeps ${mode} controls hidden while waiting for the final pair`, () => {
+    const h = harness({ mode, isGameOver: false }, undefined, {
+      awaitingMatchResult: true,
+    });
+    const { controller, context, events, timers } = h.timerHarness;
+    controller.seed("live", [
+      { color: "white", timer: formatMatchTimer(context.turnNumber, 500) },
+      { color: "black", timer: { state: "idle" } },
+    ]);
+    h.restore();
+    assertLivePreparation(h, "activeLive");
+    assert.ok(h.names().includes("setNewBoard"));
+    assert.ok(h.names().includes("applyWagerState"));
+    assert.ok(h.names().includes("triggerMoveHistoryPopupReload"));
+    h.syncLiveControls({ type: "connect", matchId: "live" });
+    context.isPlayerSideTurn = true;
+    h.syncLiveControls({ type: "turn" });
+    assert.deepEqual(events, []);
+    assert.equal(timers.size, 0);
+    assert.equal(h.controls().timer.mode, "hidden");
+    assert.equal(h.controls().resignVisible, false);
+    assert.equal(h.controls().undo.visible, false);
+    assert.equal(h.controls().automove.visible, false);
+  });
+}
+
 test("returning from history keeps timer controls hidden for future or malformed timers", () => {
   for (const timer of [
     formatMatchTimer(6, 11_000),
@@ -509,7 +538,7 @@ test("returning from history keeps timer controls hidden for future or malformed
   ]) {
     const h = harness({ isGameOver: false });
     const { controller, events, timers } = h.timerHarness;
-    controller.update(false, { color: "white", timer }, "live");
+    controller.update(false, [{ color: "white", timer }], "live");
     h.restore();
     assert.equal(h.controls().timer.mode, "hidden");
     assert.equal(

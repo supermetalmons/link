@@ -6,7 +6,7 @@ import { resolveResignation } from "./resignation";
 
 type MatchResultsDependencies = Pick<
   typeof import("../ui/controls/bottomControlsPort"),
-  "disableAndHideUndoResignAndTimerControls"
+  "disableAndHideUndoResignAndTimerControls" | "hideTimerButtons"
 > & {
   Board: Pick<
     BoardRenderer,
@@ -17,13 +17,13 @@ type MatchResultsDependencies = Pick<
   >;
   connection: Pick<
     GameConnectionPort,
-    "claimVictoryByTimer" | "getActiveMatchId"
+    "claimVictoryByTimer" | "getActiveMatchId" | "isAwaitingMatchResult"
   >;
   matchTimers: Pick<
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
     >,
-    "clearCooldown"
+    "clearCooldown" | "captureCommandRecovery"
   >;
   remoteMoveSync: Pick<
     ReturnType<
@@ -34,7 +34,9 @@ type MatchResultsDependencies = Pick<
   session: GameSessionState;
   game: MonsRules.Game;
   playerSideColor: MonsRules.Color;
+  batchGameControlsUpdates<T>(work: () => T): T;
   canHandleLiveBoardInput(): boolean;
+  clearBoardViewInputs(): void;
   getSessionGuard(): () => boolean;
   playResultSound(won: boolean): void;
   showRematchInterface(): void;
@@ -46,26 +48,52 @@ type MatchResultsDependencies = Pick<
 
 export function createMatchResults(deps: MatchResultsDependencies) {
   const { Board, connection, matchTimers, remoteMoveSync, session } = deps;
-  function didClickClaimVictoryByTimerButton() {
-    if (!deps.canHandleLiveBoardInput() || session.mode !== "onlinePlayer")
+
+  function didDeferMatchResult(matchId: string) {
+    if (
+      session.disposed ||
+      !session.isOnlineGame ||
+      session.isGameOver ||
+      connection.getActiveMatchId() !== matchId
+    )
       return;
+    matchTimers.clearCooldown();
+    deps.batchGameControlsUpdates(() => {
+      session.refreshControls();
+      if (session.boardViewMode !== "activeLive") return;
+      deps.hideTimerButtons();
+      deps.disableAndHideUndoResignAndTimerControls();
+      Board.hideTimerCountdownDigits();
+      if (!session.isWatchOnly && !session.flashbackMode)
+        deps.clearBoardViewInputs();
+    });
+  }
+
+  function didClickClaimVictoryByTimerButton(): boolean {
+    if (
+      !deps.canHandleLiveBoardInput() ||
+      session.mode !== "onlinePlayer" ||
+      connection.isAwaitingMatchResult()
+    )
+      return false;
     const matchId = connection.getActiveMatchId();
-    if (!matchId) return;
-    const sessionGuard = deps.getSessionGuard();
-    const claimant = deps.playerSideColor;
-    connection
-      .claimVictoryByTimer()
-      .then((res) => {
-        if (
-          res.ok &&
-          sessionGuard() &&
-          connection.getActiveMatchId() === matchId &&
-          !session.isWatchOnly &&
-          deps.playerSideColor === claimant
-        )
-          handleVictoryByTimer(false, claimant);
-      })
-      .catch(() => {});
+    if (!matchId) return false;
+    const current = deps.getSessionGuard();
+    const game = deps.game;
+    const recover = matchTimers.captureCommandRecovery(matchId);
+    const onFailure = () => {
+      if (
+        current() &&
+        connection.getActiveMatchId() === matchId &&
+        deps.game === game &&
+        !connection.isAwaitingMatchResult()
+      )
+        recover();
+    };
+    void connection.claimVictoryByTimer().then((res) => {
+      if (!res.ok) onFailure();
+    }, onFailure);
+    return true;
   }
 
   function handleVictoryByTimer(
@@ -147,6 +175,7 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     if (!session.flashbackMode) deps.syncWagerOutcome();
   }
   return {
+    didDeferMatchResult,
     didClickClaimVictoryByTimerButton,
     handleResignStatus,
     handleVictoryByTimer,

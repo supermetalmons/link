@@ -520,7 +520,9 @@ export class Connection {
       getSameProfilePlayerUid: () => this.sameProfilePlayerUid,
       getProfileId: () => this.services.storage.getProfileId(""),
       requireWritableContext: (expectedMatchId, reason) =>
-        this.requireWritableContext(expectedMatchId, reason),
+        this.live?.board.resultPendingOrApplied
+          ? null
+          : this.requireWritableContext(expectedMatchId, reason),
       ensureAuthenticated: () => this.ensureAuthenticated(),
       getUserBoundAuthTokenProvider: (uid) =>
         this.getUserBoundAuthTokenProvider(uid),
@@ -1982,9 +1984,26 @@ export class Connection {
   }
 
   public async startTimer(): Promise<StartMatchTimerResponse | { ok: false }> {
-    return (
-      this.requireMatchCommands("startTimer")?.startTimer() ?? { ok: false }
-    );
+    const commands = this.requireMatchCommands("startTimer");
+    const user = this.auth.currentUser;
+    const board = this.live?.board;
+    if (!commands || !user || !board) return { ok: false };
+    if (board.timerStart?.user !== user)
+      board.timerStart = { user, timer: null };
+    const start = board.timerStart;
+    const result = await commands.startTimer();
+    const current = this.live;
+    if (
+      !result.ok ||
+      this.auth.currentUser !== user ||
+      current?.board.timerStart !== start ||
+      !current.transport.isActive() ||
+      current.board.resultPendingOrApplied ||
+      (start.timer && start.timer.turnNumber > result.timer.turnNumber)
+    )
+      return { ok: false };
+    start.timer = result.timer;
+    return result;
   }
 
   public async claimVictoryByTimer(): Promise<
@@ -2236,7 +2255,10 @@ export class Connection {
   }
 
   public async finishMatch(): Promise<void> {
-    return this.requireMatchCommands("finishMatch")?.finishMatch();
+    const commands = this.requireMatchCommands("finishMatch");
+    if (!commands) return;
+    this.live?.board.markFinished();
+    return commands.finishMatch();
   }
 
   public updateEmoji(
@@ -2417,6 +2439,14 @@ export class Connection {
 
   public getActiveMatchId(): string | null {
     return this.activeContext?.matchId ?? null;
+  }
+
+  public isAwaitingMatchResult(): boolean {
+    return this.live?.board.awaitingResult ?? false;
+  }
+
+  public retryMatchResult(): void {
+    this.live?.board.retryMatchResult();
   }
 
   public updateStoredEmoji(newId: number, aura: Aura | undefined): void {
@@ -2619,13 +2649,21 @@ export class Connection {
       previous.context.actorUid === actorUid &&
       previous.context.loginUid === loginUid;
     const sameMatch = sameActor && previousMatchId === matchId;
-    const ratings = sameMatch ? previous.commands?.ratingRecovery : undefined;
-    const attempt =
+    const samePlayers =
       sameActor &&
-      previous.rematchAttempt?.user === this.auth.currentUser &&
       previous.transport.isActive() &&
       previous.invite.hostId === match.hostPlayerId &&
-      previous.invite.guestId === match.guestPlayerId
+      previous.invite.guestId === match.guestPlayerId;
+    const sameRound = samePlayers && sameMatch;
+    const progress = sameRound ? previous.board.progress : null;
+    const user = this.auth.currentUser;
+    const timerStart = sameRound ? previous.board.timerStart : null;
+    const awaitingResult =
+      sameRound && user && previous.board.awaitingResultUser === user;
+    const claim = sameRound ? previous.commands?.pendingTimerClaim : undefined;
+    const ratings = sameMatch ? previous.commands?.ratingRecovery : undefined;
+    const attempt =
+      samePlayers && previous.rematchAttempt?.user === this.auth.currentUser
         ? previous.rematchAttempt
         : undefined;
     this.detachMatchSession({ inviteId, loginUid });
@@ -2644,7 +2682,12 @@ export class Connection {
       admitted.reuseInitialIdentity,
       sameMatch ? previous.nextRecoveryAt : 0,
     );
+    if (progress) live.board.inheritProgress(progress);
+    if (timerStart && timerStart.user === user)
+      live.board.timerStart = timerStart;
     if (ratings) live.commands?.resumeRatings(ratings);
+    if (awaitingResult) live.board.confirmTimerClaim();
+    if (claim && claim.user === user) live.commands?.followTimerClaim(claim);
     if (sameMatch) live.rematchAttempt = attempt;
     else if (attempt?.matchId === matchId && !admitted.hasPendingProposal)
       live.commands?.startRematch();

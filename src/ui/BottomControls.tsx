@@ -30,6 +30,7 @@ import {
   didClickUndoButton,
   didClickStartTimerButton,
   didClickClaimVictoryByTimerButton,
+  recheckClaimDeadline,
   didClickPrimaryActionButton,
   didClickHomeButton,
   didClickInviteActionButtonBeforeThereIsInviteReady,
@@ -284,6 +285,10 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     replayPuzzleVisible: isSamePuzzleAgainVisible,
   } = presentation;
   const controlsView = deriveGameControlsView(controlsSnapshot);
+  const showResultRetry =
+    presentation.matchRepairStalled &&
+    context.isAwaitingMatchResult &&
+    context.boardViewMode !== "historicalView";
   const {
     popups,
     dispatch: dispatchControlsUi,
@@ -437,6 +442,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     hideTimerButtons: hideTimerButtonsHandler,
     showTimerButtonProgressing: showTimerButtonProgressingHandler,
   } = useMatchControlTimers({
+    recheckClaimDeadline,
     isStartTimerVisible,
     isTimerButtonDisabled,
     dispatchGameControls,
@@ -756,8 +762,8 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   ) => {
     event.stopPropagation();
     dispatchGameControls({ type: "setConfirmation", confirmation: "none" });
-    didClickStartTimerButton();
-    dispatchGameControls({ type: "disableTimer" });
+    if (didClickStartTimerButton())
+      dispatchGameControls({ type: "disableTimer" });
   };
 
   const handleConfirmClaimVictory = (
@@ -765,8 +771,8 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   ) => {
     event.stopPropagation();
     dispatchGameControls({ type: "setConfirmation", confirmation: "none" });
-    didClickClaimVictoryByTimerButton();
-    dispatchGameControls({ type: "disableVictoryClaim" });
+    if (didClickClaimVictoryByTimerButton())
+      dispatchGameControls({ type: "disableVictoryClaim" });
   };
 
   const handleEndMatchClick = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -1075,6 +1081,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
           </BottomPillButton>
         )}
         {isWatchOnlyIndicatorVisible &&
+          !showResultRetry &&
           !isWatchOnlyMatchFinished &&
           !isEndMatchConfirmed && (
             <BottomPillButton $isViewOnly={true} disabled={true}>
@@ -1160,6 +1167,15 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
         {isSamePuzzleAgainVisible && (
           <BottomPillButton onClick={handleSamePuzzleAgainClick} $isBlue={true}>
             {"Victory Lap"}
+          </BottomPillButton>
+        )}
+        {showResultRetry && (
+          <BottomPillButton
+            $isBlue={true}
+            title="The final moves haven't loaded. Check again."
+            onClick={() => connection.retryMatchResult()}
+          >
+            Retry Loading Result
           </BottomPillButton>
         )}
         {waitingStateText !== "" && (

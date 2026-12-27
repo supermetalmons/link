@@ -4,6 +4,18 @@ import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 
 type MatchPair = Pick<MatchSyncSnapshot, "hostMatch" | "guestMatch">;
 
+export function hasSurrenderOrTimerResult({
+  hostMatch,
+  guestMatch,
+}: MatchPair): boolean {
+  return (
+    hostMatch?.status === "surrendered" ||
+    guestMatch?.status === "surrendered" ||
+    hostMatch?.timer.state === "finished" ||
+    guestMatch?.timer.state === "finished"
+  );
+}
+
 export function matchPairState({ hostMatch, guestMatch }: MatchPair) {
   try {
     const outcome = resolveMatchOutcome(hostMatch, guestMatch, {

@@ -25,6 +25,7 @@ type SessionView = {
 
 export type SessionControls = {
   getCurrentSessionId(): number;
+  isAwaitingMatchResult(): boolean;
   isSeriesEnded(): boolean;
   updateGameControlsContext(context: GameControlsContext): void;
 };
@@ -149,6 +150,10 @@ export class GameSessionState {
       isWatchOnly: this.isWatchOnly,
       isGameWithBot: this.isGameWithBot,
       isWaitingForRematchResponse: this.isWaitingForRematchResponse,
+      isAwaitingMatchResult:
+        this.isOnlineGame &&
+        !this.isGameOver &&
+        controls.isAwaitingMatchResult(),
       puzzleMode: this.puzzleMode,
       isGameOver: this.isGameOver,
       boardViewMode: this.boardViewMode,

@@ -41,3 +41,25 @@ test("retains transient request and proposal retries", async () => {
   assert.deepEqual(delays, [180, 320]);
   assert.deepEqual(result, { ok: true, count: 3 });
 });
+
+for (const transient of ["a request failure", "an unavailable proposal"]) {
+  test(`a result during backoff cancels the next attempt after ${transient}`, async () => {
+    let writable = true;
+    let attempts = 0;
+    const result = await retryWagerApi(
+      async () => {
+        attempts++;
+        if (transient === "a request failure") throw new Error("offline");
+        return { ok: false, reason: "proposal-unavailable" };
+      },
+      {
+        canSend: () => writable,
+        delay: async () => {
+          writable = false;
+        },
+      },
+    );
+    assert.deepEqual(result, { ok: false });
+    assert.equal(attempts, 1);
+  });
+}

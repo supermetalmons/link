@@ -1,11 +1,16 @@
 import {
+  MATCH_TIMER_DURATION_MS,
   MATCH_TIMER_DURATION_SECONDS,
   type MatchTimer,
+  type RunningMatchTimer,
+  matchTimersEqual,
   parseMatchTimer,
 } from "@mons/shared/timers";
 import type { BoardViewMode } from "./boardViewPolicy";
 
 type TimerColor = "white" | "black";
+
+const SERVER_GRACE_MS = 500;
 
 export interface MatchTimerContext {
   isOnlineGame: boolean;
@@ -32,6 +37,7 @@ interface MatchTimerDependencies {
   getContext: () => MatchTimerContext;
   matchBelongsToCurrentInvite: (matchId: string) => boolean;
   now: () => number;
+  monotonicNow: () => number;
   createSessionGuard: () => () => boolean;
   setTimeout: (
     callback: () => void,
@@ -39,7 +45,7 @@ interface MatchTimerDependencies {
     guard?: () => boolean,
   ) => number;
   clearTimeout: (id: number) => void;
-  showCountdown: (color: TimerColor, seconds: number) => void;
+  showCountdown: (color: TimerColor, remainingSeconds: () => number) => void;
   hideCountdown: () => void;
   hideButtons: () => void;
   showProgress: (
@@ -61,15 +67,18 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     turnNumber: number;
     startedAtMs: number;
   } | null = null;
-  let victoryClaimTimeoutId: number | null = null;
-  let claimGeneration = 0;
+  let pendingClaim: { timeoutId: number; check(): void } | null = null;
+  let countdown: {
+    matchId: string | null;
+    timer: RunningMatchTimer;
+    remainingMs(): number;
+  } | null = null;
+  let commandGeneration = 0;
 
   const cancelVictoryClaim = () => {
-    claimGeneration += 1;
-    if (victoryClaimTimeoutId !== null) {
-      deps.clearTimeout(victoryClaimTimeoutId);
-      victoryClaimTimeoutId = null;
-    }
+    commandGeneration += 1;
+    if (pendingClaim) deps.clearTimeout(pendingClaim.timeoutId);
+    pendingClaim = null;
   };
 
   const clearCooldown = () => {
@@ -81,6 +90,7 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     matchId = nextMatchId;
     whiteStash = null;
     blackStash = null;
+    countdown = null;
     pendingResolutionOnRestore = null;
     clearCooldown();
   };
@@ -102,6 +112,24 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     return context.isOnlineGame ? null : context.fallbackMatchId;
   };
 
+  function observeTimer(id: string | null, timer: RunningMatchTimer) {
+    if (countdown?.matchId === id && matchTimersEqual(countdown.timer, timer))
+      return countdown.remainingMs;
+
+    const monotonicDeadline =
+      deps.monotonicNow() + MATCH_TIMER_DURATION_MS + SERVER_GRACE_MS;
+    const remainingMs = () =>
+      Math.max(
+        0,
+        Math.min(
+          timer.deadlineAtMs - deps.now(),
+          monotonicDeadline - deps.monotonicNow(),
+        ),
+      );
+    countdown = { matchId: id, timer, remainingMs };
+    return remainingMs;
+  }
+
   const setStash = (
     nextMatchId: string | null,
     color: TimerColor,
@@ -110,6 +138,11 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     if (matchId !== nextMatchId) {
       reset(nextMatchId);
     }
+    if (
+      timer.state === "running" &&
+      timer.turnNumber === deps.getContext().turnNumber
+    )
+      observeTimer(nextMatchId, timer);
     if (color === "white") {
       whiteStash = timer;
     } else {
@@ -207,6 +240,45 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     return null;
   };
 
+  const isLiveOpponentTurn = (id: string, turn: number) => {
+    const context = deps.getContext();
+    return (
+      context.activeMatchId === id &&
+      context.turnNumber === turn &&
+      context.boardViewMode === "activeLive" &&
+      context.isOnlineGame &&
+      context.didConnect &&
+      !context.isGameOver &&
+      !context.hasWinner &&
+      !context.hasTimerWinner &&
+      !context.isWatchOnly &&
+      !context.isPlayerSideTurn
+    );
+  };
+
+  function scheduleVictoryClaim(
+    id: string,
+    turn: number,
+    remainingMs: () => number,
+  ) {
+    const current = deps.createSessionGuard();
+    const claim = {
+      timeoutId: deps.setTimeout(check, remainingMs(), current),
+      check,
+    };
+    pendingClaim = claim;
+    function check() {
+      if (pendingClaim !== claim) return;
+      deps.clearTimeout(claim.timeoutId);
+      pendingClaim = null;
+      if (!current() || !isLiveOpponentTurn(id, turn)) return;
+      const remaining = remainingMs();
+      if (remaining <= 0) return deps.enableVictoryClaim();
+      claim.timeoutId = deps.setTimeout(check, remaining, current);
+      pendingClaim = claim;
+    }
+  }
+
   const showCountdown = (
     onConnect: boolean,
     timer: MatchTimer | null,
@@ -227,46 +299,20 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
       return false;
     }
     clearCooldown();
-    const { turnNumber, deadlineAtMs } = parsedTimer;
-    let delta = Math.max(0, Math.floor((deadlineAtMs - deps.now()) / 1000));
-    if (duration !== undefined && duration !== null) {
-      delta = Math.min(Math.floor(duration / 1000), delta);
-    }
-    deps.showCountdown(color, delta);
+    const claimMatchId = getMatchId();
+    const remainingMs = observeTimer(claimMatchId, parsedTimer);
+    const remainingSeconds = () =>
+      Math.floor(Math.min(remainingMs(), duration ?? Infinity) / 1000);
+    deps.showCountdown(color, remainingSeconds);
     const displayedContext = deps.getContext();
     if (!displayedContext.isWatchOnly && !displayedContext.isPlayerSideTurn) {
       deps.showProgress(
-        MATCH_TIMER_DURATION_SECONDS - delta,
+        MATCH_TIMER_DURATION_SECONDS - remainingSeconds(),
         MATCH_TIMER_DURATION_SECONDS,
         false,
       );
-      const claimMatchId = getMatchId();
-      if (claimMatchId !== null) {
-        const generation = claimGeneration;
-        victoryClaimTimeoutId = deps.setTimeout(
-          () => {
-            if (generation !== claimGeneration) {
-              return;
-            }
-            victoryClaimTimeoutId = null;
-            const current = deps.getContext();
-            if (
-              current.activeMatchId !== claimMatchId ||
-              (current.isReconnect && !current.didConnect) ||
-              current.boardViewMode !== "activeLive" ||
-              current.isGameOver ||
-              current.isWatchOnly ||
-              current.isPlayerSideTurn ||
-              current.turnNumber !== turnNumber
-            ) {
-              return;
-            }
-            deps.enableVictoryClaim();
-          },
-          delta * 1000,
-          deps.createSessionGuard(),
-        );
-      }
+      if (claimMatchId !== null)
+        scheduleVictoryClaim(claimMatchId, parsedTimer.turnNumber, remainingMs);
     }
     return true;
   };
@@ -286,6 +332,19 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
       : false;
     pendingResolutionOnRestore = null;
     return restored;
+  };
+
+  const acceptStart = (
+    id: string,
+    color: TimerColor,
+    timer: MatchTimer,
+    duration: number,
+  ) => {
+    const stashed = color === "white" ? whiteStash : blackStash;
+    if (id === matchId && stashed?.state === "finished") return;
+    setStash(id, color, timer);
+    if (deps.getContext().boardViewMode === "activeLive")
+      showCountdown(false, timer, color, duration);
   };
 
   const hide = () => {
@@ -320,35 +379,54 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
 
   const update = (
     onConnect: boolean,
-    record: MatchTimerRecord,
+    records: readonly MatchTimerRecord[],
     nextMatchId: string,
   ) => {
-    setStash(
-      nextMatchId,
-      record.color === "white" ? "white" : "black",
-      record.timer,
-    );
+    commandGeneration += 1;
+    for (const record of records) {
+      setStash(nextMatchId, record.color, record.timer);
+    }
     const context = deps.getContext();
     const state = getStateFromStashes(nextMatchId);
     if (!state) {
       if (context.boardViewMode === "activeLive" && !waitsForStashes()) {
         fallback(nextMatchId);
       }
-      return;
+      return false;
     }
     if (context.boardViewMode !== "activeLive") {
       if (state.timer?.state === "finished") {
         pendingResolutionOnRestore = onConnect;
+        return true;
       }
-      return;
+      return false;
     }
     pendingResolutionOnRestore = null;
     if (!showCountdown(onConnect, state.timer, state.color)) {
       fallback(nextMatchId, state.timer);
     }
+    return state.timer?.state === "finished";
+  };
+
+  const captureCommandRecovery = (id: string) => {
+    const current = deps.createSessionGuard();
+    const { turnNumber } = deps.getContext();
+    const generation = ++commandGeneration;
+    return () => {
+      if (
+        generation !== commandGeneration ||
+        !current() ||
+        !isLiveOpponentTurn(id, turnNumber)
+      )
+        return;
+      update(false, [], id);
+    };
   };
 
   return {
+    acceptStart,
+    captureCommandRecovery,
+    recheckClaimDeadline: () => pendingClaim?.check(),
     reset,
     cancelVictoryClaim,
     clearCooldown,

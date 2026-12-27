@@ -5,6 +5,7 @@ import type {
   ReadInviteMetadataResponse as MetadataResponse,
 } from "@mons/shared/invite-metadata";
 import type { GameSessionMatch as MatchRecord } from "@mons/shared/game-sessions";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type {
   InviteWagersSnapshot as WagerSnapshot,
   PublicMatchWagerState,
@@ -253,6 +254,9 @@ export function harness({
       for (const uid of this.options.requiredPlayerIds())
         events.observed.push([uid, this.options.matchId]);
     }
+    acceptRecovery(snapshot: MatchSyncSnapshot) {
+      this.options.onSnapshot(snapshot);
+    }
     refresh() {
       this.recordPlayers();
     }
@@ -404,7 +408,15 @@ export function harness({
     MoveDelivery: RecordedDelivery,
     InviteReactionChannel,
     MatchSyncChannel,
-    didReceiveMatchUpdates: (_matches, matchId) => events.updates.push(matchId),
+    didReceiveMatchUpdates: ({ snapshot }) => {
+      events.updates.push(snapshot.matchId);
+      return !!(
+        snapshot.hostMatch &&
+        snapshot.guestMatch &&
+        (snapshot.hostMatch.timer.state === "finished" ||
+          snapshot.guestMatch.timer.state === "finished")
+      );
+    },
     submitMoveViaApi: submitMove,
     takeInitialGameBootstrap: takeBootstrap,
     storage: {

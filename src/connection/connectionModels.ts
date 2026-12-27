@@ -31,10 +31,15 @@ import type {
   PublicWagerResolution,
 } from "@mons/shared/invite-wagers";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 export type { Reaction, InviteReaction } from "@mons/shared/reactions";
 
 export type Match = GameSessionMatch;
-export type OwnMatchUpdate = { match: Match; movesAdvanced: boolean };
+export type LiveMatchUpdate = {
+  snapshot: MatchSyncSnapshot;
+  actorUid: string | null;
+  ownChange: "advanced" | "updated" | null;
+};
 
 export interface Invite extends Omit<
   InviteMetadataSnapshot,

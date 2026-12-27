@@ -2,6 +2,7 @@ import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MATCH_TIMER_DURATION_MS,
   MATCH_TIMER_DURATION_SECONDS,
   MATCH_TIMER_TERMINAL,
   formatMatchTimer,
@@ -33,6 +34,24 @@ test("timer stashes follow the inactive color and never cross matches", () => {
   assert.equal(h.controller.restore(), false);
 });
 
+test("a paired update resolves only the final inactive timer and schedules one claim", () => {
+  const h = createMatchTimerHarness({ isReconnect: true });
+  h.controller.setStash("match", "white", MATCH_TIMER_TERMINAL);
+  h.controller.update(
+    false,
+    [
+      { color: "black", timer: { state: "idle" } },
+      { color: "white", timer: timer() },
+    ],
+    "match",
+  );
+  assert.deepEqual(
+    h.events.map(([event]) => event),
+    ["countdown", "progress"],
+  );
+  assert.equal(h.timers.size, 1);
+});
+
 test("pair hydration fills missing stashes without replacing newer snapshots", () => {
   const h = createMatchTimerHarness();
   h.controller.setStash("match", "white", timer(4, 30_000));
@@ -48,13 +67,13 @@ test("pair hydration fills missing stashes without replacing newer snapshots", (
 for (const mode of ["isReconnect", "isWatchOnly"]) {
   test(`${mode} waits for both stashes without displaying fallback controls`, () => {
     const h = createMatchTimerHarness({ [mode]: true });
-    h.controller.update(true, { color: "white", timer: timer() }, "match");
+    h.controller.update(true, [{ color: "white", timer: timer() }], "match");
     assert.equal(h.controller.waitsForStashes(), true);
     assert.equal(h.controller.restore(), false);
     assert.deepEqual(h.events, []);
     h.controller.update(
       true,
-      { color: "black", timer: { state: "idle" } },
+      [{ color: "black", timer: { state: "idle" } }],
       "match",
     );
     assert.equal(h.controller.waitsForStashes(), false);
@@ -67,7 +86,7 @@ test("historical and waiting views defer terminal delivery until active restorat
   const h = createMatchTimerHarness({ boardViewMode: "historicalView" });
   h.controller.update(
     true,
-    { color: "white", timer: MATCH_TIMER_TERMINAL },
+    [{ color: "white", timer: MATCH_TIMER_TERMINAL }],
     "match",
   );
   assert.deepEqual(h.events, []);
@@ -82,13 +101,38 @@ test("historical and waiting views defer terminal delivery until active restorat
   assert.deepEqual(h.events, [["terminal", false, "white"]]);
 });
 
+test("only an accepted terminal timer can finish pending repair, and a late start cannot overwrite it", () => {
+  const h = createMatchTimerHarness({ boardViewMode: "historicalView" });
+  assert.equal(
+    h.controller.update(
+      false,
+      [{ color: "black", timer: MATCH_TIMER_TERMINAL }],
+      "match",
+    ),
+    false,
+  );
+  assert.equal(
+    h.controller.update(
+      false,
+      [{ color: "white", timer: MATCH_TIMER_TERMINAL }],
+      "match",
+    ),
+    true,
+  );
+  h.controller.acceptStart("match", "white", timer(), MATCH_TIMER_DURATION_MS);
+  assert.deepEqual(h.events, []);
+  h.context.boardViewMode = "activeLive";
+  assert.equal(h.controller.restore(), true);
+  assert.deepEqual(h.events, [["terminal", false, "white"]]);
+});
+
 test("live snapshots update history in the background and restore the latest countdown", () => {
   const h = createMatchTimerHarness({ boardViewMode: "historicalView" });
-  h.controller.update(false, { color: "white", timer: timer() }, "match");
+  h.controller.update(false, [{ color: "white", timer: timer() }], "match");
   h.advance(2_000);
   h.controller.update(
     false,
-    { color: "white", timer: timer(4, 20_000) },
+    [{ color: "white", timer: timer(4, 20_000) }],
     "match",
   );
   assert.deepEqual(h.events, []);
@@ -150,29 +194,179 @@ test("cooldown preserves elapsed progress within a match and turn and resets acr
   ]);
 });
 
-test("countdown rounds down, honors supplied duration, and enables a current victory claim", () => {
+test("the display duration cannot shorten the server's claim deadline", () => {
   const h = createMatchTimerHarness();
+  const deadline = 1000 + MATCH_TIMER_DURATION_MS + 500;
+  h.advance(100);
   assert.equal(
-    h.controller.showCountdown(false, timer(), "white", 4_500),
+    h.controller.showCountdown(
+      false,
+      timer(4, deadline),
+      "white",
+      MATCH_TIMER_DURATION_MS,
+    ),
     true,
   );
   assert.deepEqual(h.events, [
-    ["countdown", "white", 4],
-    [
-      "progress",
-      MATCH_TIMER_DURATION_SECONDS - 4,
-      MATCH_TIMER_DURATION_SECONDS,
-      false,
-    ],
+    ["countdown", "white", MATCH_TIMER_DURATION_SECONDS],
+    ["progress", 0, MATCH_TIMER_DURATION_SECONDS, false],
   ]);
   const pending = [...h.timers.values()][0];
-  assert.equal(required(pending).delay, 4_000);
-  h.advance(4_000);
+  assert.equal(required(pending).delay, MATCH_TIMER_DURATION_MS + 400);
+  h.advance(MATCH_TIMER_DURATION_MS);
   required(pending).run();
+  const remaining = required([...h.timers.values()][0]);
+  assert.equal(remaining.delay, 400);
+  assert.equal(h.events.length, 2);
+  h.advance(400);
+  remaining.run();
   assert.deepEqual(h.events.at(-1), ["claim"]);
   assert.equal(h.timers.size, 0);
   h.controller.showCountdown(false, timer(4, 1_000), "white");
   assert.deepEqual(h.events.at(-2), ["countdown", "white", 0]);
+});
+
+test("a slow clock cannot extend a timer across a refresh or history restore", () => {
+  const h = createMatchTimerHarness();
+  const running = timer(4, 1_000 + 300_000 + MATCH_TIMER_DURATION_MS + 500);
+  h.controller.acceptStart("match", "white", running, MATCH_TIMER_DURATION_MS);
+  assert.deepEqual(h.events[0], ["countdown", "white", 90]);
+  assert.equal(required([...h.timers.values()][0]).delay, 90_500);
+
+  h.controller.cancelVictoryClaim();
+  h.advance(30_000);
+  h.controller.setStash("match", "white", { ...running });
+  h.controller.restore();
+  assert.deepEqual(h.events.at(-2), ["countdown", "white", 60]);
+  assert.equal(required([...h.timers.values()][0]).delay, 60_500);
+
+  h.advance(60_000);
+  h.controller.recheckClaimDeadline();
+  assert.equal(required([...h.timers.values()][0]).delay, 500);
+  h.advance(500);
+  h.controller.recheckClaimDeadline();
+  assert.deepEqual(h.events.at(-1), ["claim"]);
+});
+
+test("synchronizing a slow clock mid-countdown cannot unlock an early claim", () => {
+  const h = createMatchTimerHarness();
+  const serverStart = 1_000 + 300_000;
+  const running = timer(4, serverStart + MATCH_TIMER_DURATION_MS + 500);
+  h.controller.acceptStart("match", "white", running, MATCH_TIMER_DURATION_MS);
+  h.events.length = 0;
+  h.advance(10_000);
+  h.setNow(serverStart + 10_000);
+  h.controller.recheckClaimDeadline();
+  assert.deepEqual(h.events, []);
+  assert.equal(required([...h.timers.values()][0]).delay, 80_500);
+
+  h.advance(80_500);
+  h.controller.recheckClaimDeadline();
+  assert.deepEqual(h.events, [["claim"]]);
+});
+
+test("a fast clock corrected during play or history restores the full remaining time", () => {
+  const h = createMatchTimerHarness();
+  const serverStart = 101_000;
+  h.setNow(serverStart + 30_000);
+  const running = timer(4, serverStart + MATCH_TIMER_DURATION_MS + 500);
+  h.controller.acceptStart("match", "white", running, MATCH_TIMER_DURATION_MS);
+  h.advance(10_000);
+  h.setNow(serverStart + 10_000);
+  h.controller.recheckClaimDeadline();
+  assert.equal(required([...h.timers.values()][0]).delay, 80_500);
+
+  h.controller.cancelVictoryClaim();
+  h.controller.restore();
+  assert.deepEqual(h.events.at(-2), ["countdown", "white", 80]);
+  h.advance(50_500);
+  h.controller.recheckClaimDeadline();
+  const pending = required([...h.timers.values()][0]);
+  assert.equal(pending.delay, 30_000);
+  h.advance(pending.delay);
+  pending.run();
+  assert.deepEqual(h.events.at(-1), ["claim"]);
+});
+
+test("a backwards clock adjustment cannot extend the server's maximum timer window", () => {
+  const h = createMatchTimerHarness();
+  const running = timer(4, 1_000 + MATCH_TIMER_DURATION_MS + 500);
+  h.controller.showCountdown(false, running, "white");
+  h.advance(80_500);
+  h.controller.showCountdown(false, running, "white");
+  h.advance(4_000);
+  h.setNow(81_500);
+  h.controller.recheckClaimDeadline();
+  const pending = required([...h.timers.values()][0]);
+  assert.equal(pending.delay, 6_000);
+  h.advance(pending.delay);
+  pending.run();
+  assert.deepEqual(h.events.at(-1), ["claim"]);
+});
+
+test("a wake reschedules the remaining time and unlocks an expired claim only once", () => {
+  const h = createMatchTimerHarness();
+  h.controller.showCountdown(false, timer(), "white");
+  const beforeWake = required([...h.timers.values()][0]);
+  h.events.length = 0;
+  h.advance(9000);
+  h.controller.recheckClaimDeadline();
+  assert.equal(h.timers.size, 1);
+  const remaining = required([...h.timers.values()][0]);
+  assert.equal(remaining.delay, 500);
+  assert.deepEqual(h.events, []);
+  h.advance(501);
+  h.controller.recheckClaimDeadline();
+  assert.equal(h.timers.size, 0);
+  assert.deepEqual(h.events, [["claim"]]);
+  h.controller.captureCommandRecovery("match");
+  h.controller.recheckClaimDeadline();
+  beforeWake.run();
+  remaining.run();
+  assert.deepEqual(h.events, [["claim"]]);
+});
+
+test("a displayed zero does not unlock a claim before the deadline", () => {
+  const h = createMatchTimerHarness();
+  h.controller.showCountdown(false, timer(4, 1999), "white");
+  assert.deepEqual(h.events[0], ["countdown", "white", 0]);
+  assert.equal(required([...h.timers.values()][0]).delay, 999);
+});
+
+test("only the latest failed timer command restores the elapsed cooldown", () => {
+  const h = createMatchTimerHarness();
+  h.controller.update(
+    true,
+    [{ color: "white", timer: { state: "idle" } }],
+    "match",
+  );
+  h.advance(MATCH_TIMER_DURATION_SECONDS * 1000);
+  const earlier = h.controller.captureCommandRecovery("match");
+  const latest = h.controller.captureCommandRecovery("match");
+  h.events.length = 0;
+  earlier();
+  assert.deepEqual(h.events, []);
+  latest();
+  latest();
+  assert.deepEqual(h.events, [
+    [
+      "progress",
+      MATCH_TIMER_DURATION_SECONDS,
+      MATCH_TIMER_DURATION_SECONDS,
+      true,
+    ],
+  ]);
+});
+
+test("a late failure cannot replace a newer countdown for the same turn", () => {
+  const h = createMatchTimerHarness();
+  const recover = h.controller.captureCommandRecovery("match");
+  h.controller.update(false, [{ color: "white", timer: timer() }], "match");
+  const pending = [...h.timers.values()];
+  h.events.length = 0;
+  recover();
+  assert.deepEqual(h.events, []);
+  assert.deepEqual([...h.timers.values()], pending);
 });
 
 test("claim controls use context updated synchronously by countdown presentation", () => {
@@ -225,7 +419,25 @@ for (const [
     const pending = [...h.timers.values()][0];
     h.events.length = 0;
     required(invalidate)(h);
+    h.advance(10_000);
     required(pending).run();
+    assert.deepEqual(h.events, []);
+  });
+  test(`a wake cannot unlock an expired claim after a changed ${name}`, () => {
+    const h = createMatchTimerHarness();
+    h.controller.showCountdown(false, timer(), "white");
+    h.events.length = 0;
+    required(invalidate)(h);
+    h.advance(10_000);
+    h.controller.recheckClaimDeadline();
+    assert.deepEqual(h.events, []);
+    assert.equal(h.timers.size, 0);
+  });
+  test(`timer command failure cannot affect a changed ${name}`, () => {
+    const h = createMatchTimerHarness();
+    const recover = h.controller.captureCommandRecovery("match");
+    required(invalidate)(h);
+    recover();
     assert.deepEqual(h.events, []);
   });
 }
@@ -233,7 +445,7 @@ for (const [
 test("an earlier timer leaves the new opponent turn's cooldown available during play and after history", () => {
   const h = createMatchTimerHarness({ turnNumber: 2 });
   const previous = timer(2);
-  h.controller.update(false, { color: "white", timer: previous }, "match");
+  h.controller.update(false, [{ color: "white", timer: previous }], "match");
   assert.equal(h.timers.size, 1);
   h.events.length = 0;
   h.context.turnNumber = 4;
@@ -244,7 +456,7 @@ test("an earlier timer leaves the new opponent turn's cooldown available during 
     color: "black",
     timer: { state: "idle" },
   });
-  h.controller.update(false, opponent, "match");
+  h.controller.update(false, [opponent], "match");
   assert.equal(h.timers.size, 0);
   assert.deepEqual(h.events, [
     ["hideCountdown"],
@@ -254,7 +466,7 @@ test("an earlier timer leaves the new opponent turn's cooldown available during 
   h.events.length = 0;
   h.context.boardViewMode = "historicalView";
   h.advance(2_000);
-  h.controller.update(false, opponent, "match");
+  h.controller.update(false, [opponent], "match");
   assert.deepEqual(h.events, []);
   h.context.boardViewMode = "activeLive";
   assert.equal(h.controller.restore(), false);
@@ -271,7 +483,7 @@ test("malformed and future timers hide controls instead of starting fallback coo
     h.events.length = 0;
     Reflect.apply(h.controller.update, h.controller, [
       false,
-      { color: "white", timer: payload },
+      [{ color: "white", timer: payload }],
       "match",
     ]);
     assert.deepEqual(h.events, [["hideButtons"], ["hideCountdown"]]);
@@ -283,7 +495,7 @@ test("empty stashes choose cooldown only for a live opponent turn without a term
   const h = createMatchTimerHarness();
   h.controller.update(
     false,
-    { color: "white", timer: { state: "idle" } },
+    [{ color: "white", timer: { state: "idle" } }],
     "match",
   );
   assert.deepEqual(h.events, [
@@ -298,7 +510,7 @@ test("empty stashes choose cooldown only for a live opponent turn without a term
     const hidden = createMatchTimerHarness({ [flag]: true });
     hidden.controller.update(
       false,
-      { color: "white", timer: { state: "idle" } },
+      [{ color: "white", timer: { state: "idle" } }],
       "match",
     );
     assert.deepEqual(hidden.events, [["hideButtons"], ["hideCountdown"]]);
@@ -310,7 +522,7 @@ test("empty stashes choose cooldown only for a live opponent turn without a term
   ]);
   spectator.controller.update(
     false,
-    { color: "white", timer: { state: "idle" } },
+    [{ color: "white", timer: { state: "idle" } }],
     "match",
   );
   assert.deepEqual(spectator.events, [["hideButtons"], ["hideCountdown"]]);
@@ -343,7 +555,7 @@ test("reset clears stashes, deferred resolution, cooldown and claim work without
   h.context.boardViewMode = "historicalView";
   h.controller.update(
     true,
-    { color: "white", timer: MATCH_TIMER_TERMINAL },
+    [{ color: "white", timer: MATCH_TIMER_TERMINAL }],
     "match",
   );
   h.controller.startCooldown("match");

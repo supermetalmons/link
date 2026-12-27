@@ -168,7 +168,11 @@ export const createRemoteMoveSyncController = (
         )?.match
       : undefined;
 
-  const drain = (matchId: string, shouldRenderLiveBoard: boolean): boolean => {
+  const drain = (
+    matchId: string,
+    shouldRenderLiveBoard: boolean,
+    isActive: () => boolean = () => true,
+  ): boolean => {
     const sessionGuard = deps.createSessionGuard();
     const activeGame = deps.getGame();
     const remainingMoves = [...histories.entries()].reduce(
@@ -179,6 +183,7 @@ export const createRemoteMoveSyncController = (
     let didMutate = false;
     for (let step = 0; step < remainingMoves; step++) {
       if (
+        !isActive() ||
         !sessionGuard() ||
         deps.getActiveMatchId() !== matchId ||
         deps.getGame() !== activeGame ||

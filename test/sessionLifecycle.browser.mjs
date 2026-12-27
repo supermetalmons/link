@@ -605,12 +605,13 @@ test(
  * @param {string} origin
  * @param {string} inviteId
  * @param {string} [playerId]
+ * @param {Pick<ReturnType<typeof manaTurn>, "hostMatch" | "guestMatch">} [pair]
  */
-async function mockInvite(context, origin, inviteId, playerId) {
+async function mockInvite(context, origin, inviteId, playerId, pair) {
   const hostId = playerId ?? "host";
   const guestId = "guest";
   const { hostMatch, guestMatch } = playerId
-    ? manaTurn(4)
+    ? (pair ?? manaTurn(4))
     : { hostMatch: null, guestMatch: null };
   const metadata = {
     inviteId,
@@ -747,7 +748,16 @@ test(
       const hostId = await page.evaluate(
         () => globalThis.requireSessionUser().uid,
       );
-      await mockInvite(context, origin, inviteId, hostId);
+      const { guestMatch: hostMatch, hostMatch: guestMatch } = manaTurn(4);
+      hostMatch.timer = {
+        state: "running",
+        turnNumber: 2,
+        deadlineAtMs: Date.now() - 1000,
+      };
+      await mockInvite(context, origin, inviteId, hostId, {
+        hostMatch,
+        guestMatch,
+      });
       /** @type {string[]} */
       const errors = [];
       page.on("pageerror", (error) => errors.push(error.message));
@@ -776,7 +786,12 @@ test(
           /** @type {PromiseWithResolvers<{ok: true}>} */
           const claim = Promise.withResolvers();
           let claims = 0;
-          connection.claimVictoryByTimer = () => {
+          connection["services"].claimMatchVictoryByTimerViaApi = (
+            _request,
+            _token,
+            options,
+          ) => {
+            options?.assertCanSend?.();
             claims++;
             return claim.promise;
           };
@@ -787,10 +802,8 @@ test(
             home: () => transitionToHome(),
             openEventModal,
             closeEventModal,
-            request: () => {
-              controller.didClickClaimVictoryByTimerButton();
-              return claims;
-            },
+            request: controller.didClickClaimVictoryByTimerButton,
+            claims: () => claims,
             resolve: () => claim.resolve({ ok: true }),
             state: () => {
               const { sessionId, isGameOver } =
@@ -798,6 +811,7 @@ test(
               return {
                 sessionId,
                 isGameOver,
+                pendingClaim: !!connection["live"]?.commands?.pendingTimerClaim,
                 selected: getMoveHistorySelection(),
                 firstMove: controller.getFenForMoveHistoryIndex(1),
               };
@@ -822,7 +836,8 @@ test(
       await page.waitForURL(`${origin}/${inviteId}?event=tournament`);
       assert.deepEqual(await state(), initial);
       await app.evaluate((app) => app.closeEventModal());
-      assert.equal(await app.evaluate((app) => app.request()), 1);
+      assert.equal(await app.evaluate((app) => app.request()), true);
+      await page.waitForFunction((app) => app.claims() === 1, app);
       await page
         .getByRole("button", { name: "Move History", exact: true })
         .click();
@@ -836,13 +851,19 @@ test(
         },
         { app, prior },
       );
-      assert.deepEqual(await state(), { ...initial, selected: 1 });
+      assert.deepEqual(await state(), {
+        ...initial,
+        selected: 1,
+        pendingClaim: true,
+      });
+      assert.equal(await app.evaluate((app) => app.claims()), 1);
       const selectedMove = page.locator('[aria-current="step"]');
       await selectedMove.waitFor();
       await app.evaluate((app) => app.home());
       await selectedMove.waitFor({ state: "detached" });
       const home = await state();
       assert.notEqual(home.sessionId, initial.sessionId);
+      assert.equal(home.pendingClaim, false);
       assert.equal(home.selected, null);
       assert.equal(home.firstMove, null);
       const counters = await app.evaluate((app) => app.counters());
@@ -855,8 +876,33 @@ test(
       assert.deepEqual(reopened, { ...initial, sessionId: reopened.sessionId });
       await app.evaluate((app) => app.resolve());
       assert.deepEqual(await state(), reopened);
-      assert.equal(await app.evaluate((app) => app.request()), 2);
-      assert.equal((await state()).isGameOver, true);
+      const resign = page.getByRole("button", { name: "Resign", exact: true });
+      assert.equal(await resign.isVisible(), true);
+      assert.equal(await app.evaluate((app) => app.request()), true);
+      await resign.waitFor({ state: "hidden" });
+      assert.equal(await app.evaluate((app) => app.claims()), 2);
+      assert.equal((await state()).isGameOver, false);
+      await page.route(
+        `**/invites/${inviteId}/matches/${inviteId}/snapshot`,
+        (route) =>
+          route.fulfill({
+            headers: { "Access-Control-Allow-Origin": origin },
+            json: {
+              ok: true,
+              snapshot: {
+                inviteId,
+                matchId: inviteId,
+                revision: 2,
+                hostPlayerId: hostId,
+                guestPlayerId: "guest",
+                hostMatch: { ...hostMatch, timer: { state: "finished" } },
+                guestMatch,
+              },
+            },
+          }),
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await page.waitForFunction((app) => app.state().isGameOver, app);
       assert.deepEqual(errors, []);
     });
   },

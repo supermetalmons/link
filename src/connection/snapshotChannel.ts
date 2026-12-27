@@ -118,6 +118,10 @@ export class SnapshotChannel<
     );
   }
 
+  protected get readingSnapshot(): boolean {
+    return this.reading;
+  }
+
   requestRefresh(): void {
     if (
       !this.dependencies.readSnapshot ||

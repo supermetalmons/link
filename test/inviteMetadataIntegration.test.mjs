@@ -3937,6 +3937,30 @@ test("invite-wide wager snapshots update historical selection and empty snapshot
   h.instance.detachFromMatchSession();
 });
 
+test("an archive wager survives same-invite reconnect but not a full detach", async (t) => {
+  const rematches = { state: /** @type {const} */ ("open"), indices: [1] };
+  const wagers = { invite: proposalState(7), invite1: proposalState(3) };
+  const h = harness({
+    initial: response(
+      snapshot({ hostRematches: rematches, guestRematches: rematches }),
+    ),
+    wagers,
+  });
+  t.after(() => h.instance.detachFromProfileSession());
+  await h.connect();
+  assert.equal(h.context()?.matchId, "invite1");
+  h.instance.setWagerViewMatchId("invite");
+  h.events.wagerStates.length = 0;
+  await h.connect();
+  assert.deepEqual(h.wager(), wagers.invite);
+  assert.ok(h.events.wagerStates.every(({ matchId }) => matchId === "invite"));
+  h.instance.setWagerViewMatchId(null);
+  assert.deepEqual(h.wager(), wagers.invite1);
+  h.instance.setWagerViewMatchId("invite");
+  h.instance.detachFromMatchSession();
+  assert.equal(h.wager(), null);
+});
+
 test("internal-only revisions refresh frozen balances while duplicate and older snapshots do not", async (t) => {
   const wagers = { invite: proposalState(1) };
   const h = harness({ wagers });
@@ -3990,6 +4014,24 @@ function delayedWager(wagers = {}) {
     },
   };
 }
+
+test("a deferred result blocks all wager mutations including a submission awaiting authentication", async (t) => {
+  const h = harness({ wagers: {} });
+  t.after(() => h.instance.detachFromProfileSession());
+  await h.connect();
+  const requested = h.instance.sendWagerProposal("dust", 1);
+  required(h.instance["live"]).board.confirmTimerClaim();
+  const results = await Promise.all([
+    requested,
+    h.instance.sendWagerProposal("dust", 1),
+    h.instance.acceptWagerProposal(),
+    h.instance.declineWagerProposal(),
+    h.instance.cancelWagerProposal(),
+  ]);
+  for (const result of results) assert.deepEqual(result, { ok: false });
+  assert.equal(h.wager(), null);
+  assert.equal(required(h.wagerChannel()).needsRefresh(), false);
+});
 
 test("mutation generations protect optimistic state and reconcile only a fresh authoritative HTTP snapshot", async (t) => {
   const wagers = { invite: proposalState(1) };

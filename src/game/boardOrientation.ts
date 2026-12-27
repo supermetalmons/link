@@ -58,7 +58,10 @@ type BoardOrientationDependencies = Pick<
     BoardRenderer,
     "isFlipped" | "setBoardFlipped" | "setBoardMetadataDisplaySwapped"
   >;
-  connection: Pick<GameConnectionPort, "getRematchSeriesDescriptor">;
+  connection: Pick<
+    GameConnectionPort,
+    "getRematchSeriesDescriptor" | "isAwaitingMatchResult"
+  >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
     | "ensureLocalSeries"
@@ -145,6 +148,7 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
       session.boardViewMode === "activeLive" &&
       !session.flashbackMode &&
       (!session.isReconnect || session.didConnect) &&
+      (!session.isOnlineGame || !connection.isAwaitingMatchResult()) &&
       !deps.isTransitionInProgress()
     );
   }

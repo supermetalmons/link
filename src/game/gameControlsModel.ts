@@ -7,6 +7,7 @@ export type GameControlsContext = {
   isWatchOnly: boolean;
   isGameWithBot: boolean;
   isWaitingForRematchResponse: boolean;
+  isAwaitingMatchResult: boolean;
   puzzleMode: boolean;
   isGameOver: boolean;
   boardViewMode: BoardViewMode;
@@ -27,6 +28,7 @@ export type GameControlsPresentation = {
   appearanceDimmed: boolean;
   navigationVisible: boolean;
   waitingText: string;
+  matchRepairStalled: boolean;
   voiceReactionVisible: boolean;
   moveHistoryVisible: boolean;
   replayPuzzleVisible: boolean;
@@ -43,6 +45,7 @@ export const createGameControlsContext = (): GameControlsContext => ({
   isWatchOnly: false,
   isGameWithBot: false,
   isWaitingForRematchResponse: false,
+  isAwaitingMatchResult: false,
   puzzleMode: false,
   isGameOver: false,
   boardViewMode: "activeLive",
@@ -65,10 +68,17 @@ export const createGameControlsPresentation = (
   appearanceDimmed: false,
   navigationVisible: false,
   waitingText: "",
+  matchRepairStalled: false,
   voiceReactionVisible: false,
   moveHistoryVisible: false,
   replayPuzzleVisible: false,
 });
+
+export const wagerActionsReadOnly = (context: GameControlsContext) =>
+  context.isWatchOnly ||
+  context.isGameOver ||
+  context.isAwaitingMatchResult ||
+  context.boardViewMode !== "activeLive";
 
 export const deriveGameControlsView = ({
   context,
@@ -76,10 +86,8 @@ export const deriveGameControlsView = ({
 }: GameControlsSnapshot) => ({
   canWagerInCurrentGame:
     context.isOnlineGame &&
-    !context.isWatchOnly &&
     !context.isGameWithBot &&
-    context.boardViewMode === "activeLive" &&
-    !context.isGameOver,
+    !wagerActionsReadOnly(context),
   isWatchOnlyMatchFinished:
     context.isWatchOnly && context.isGameOver && context.isSeriesEnded,
   primaryActionText:

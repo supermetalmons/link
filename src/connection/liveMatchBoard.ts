@@ -1,20 +1,30 @@
 import { withLatestRatings } from "../utils/playerRatings";
 import {
   isHistoricalMatchPair,
+  isMoveHistoryPrefix,
   normalizeHistoricalMatchRecord,
 } from "@mons/shared/game-sessions";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
-import { matchTimersEqual } from "@mons/shared/timers";
+import {
+  matchTimersEqual,
+  type MatchTimer,
+  type RunningMatchTimer,
+} from "@mons/shared/timers";
 import { createMatchSyncSocketProtocols } from "../services/matchSyncApi";
+import type { SessionUser } from "../session/sessionAuth";
 import type {
   HistoricalMatchPair,
+  LiveMatchUpdate,
   Match,
-  OwnMatchUpdate,
   PlayerProfile,
 } from "./connectionModels";
 import type { MoveDelivery } from "./moveDelivery";
 import type { MatchSyncChannel } from "./matchSyncChannel";
+import {
+  hasSurrenderOrTimerResult,
+  isCompletedMatchPair,
+} from "./matchCompletion";
 
 import type { LiveMatchTransport } from "./liveMatchTransport";
 
@@ -28,6 +38,24 @@ type BoardDependencies = {
   onAdvance(local: Match): void;
 };
 
+type MatchResult =
+  | { kind: "playing" }
+  | { kind: "pending"; user: SessionUser; stalled: boolean }
+  | { kind: "finished" };
+
+type MatchProgress = {
+  user: SessionUser;
+  revision: number;
+  hostMoves: string;
+  guestMoves: string;
+  final: MatchSyncSnapshot | null;
+};
+
+type TimerStart = {
+  user: SessionUser;
+  timer: RunningMatchTimer | null;
+};
+
 function playerMatch(snapshot: MatchSyncSnapshot, uid: string) {
   return uid === snapshot.hostPlayerId
     ? snapshot.hostMatch
@@ -36,9 +64,26 @@ function playerMatch(snapshot: MatchSyncSnapshot, uid: string) {
       : null;
 }
 
+function preservesProgress(previous: MatchProgress, next: MatchSyncSnapshot) {
+  return (
+    next.revision >= previous.revision &&
+    (!next.hostMatch ||
+      isMoveHistoryPrefix(
+        previous.hostMoves,
+        next.hostMatch.flatMovesString,
+      )) &&
+    (!next.guestMatch ||
+      isMoveHistoryPrefix(previous.guestMoves, next.guestMatch.flatMovesString))
+  );
+}
+
 export class LiveMatchBoard {
   private readonly deps: BoardDependencies;
-  private readonly records = new Map<string, Match>();
+  private applied: MatchSyncSnapshot | null = null;
+  private result: MatchResult = { kind: "playing" };
+  private confirmed: MatchProgress | null = null;
+  private historyBehind = false;
+  timerStart: TimerStart | null = null;
   private readonly loadingProfiles = new Set<string>();
   private confirmedOpponent?: {
     uid: string;
@@ -66,8 +111,84 @@ export class LiveMatchBoard {
     return this.subscription?.players.size === 0;
   }
 
+  get awaitingResult() {
+    return this.result.kind === "pending";
+  }
+
+  get awaitingResultUser() {
+    return this.result.kind === "pending" ? this.result.user : null;
+  }
+
+  get progress() {
+    return this.confirmed?.user ===
+      this.deps.transport.services.sessionAuth.currentUser
+      ? this.confirmed
+      : null;
+  }
+
+  inheritProgress(progress: MatchProgress) {
+    this.confirmed = progress;
+  }
+
+  get resultPendingOrApplied() {
+    return this.result.kind !== "playing";
+  }
+
+  private get needsRepair() {
+    return this.awaitingResult || this.historyBehind;
+  }
+
   get snapshot() {
     return this.subscription?.snapshot ?? null;
+  }
+
+  captureRecovery() {
+    const subscription = this.subscription;
+    if (!subscription) return;
+    const revision = subscription.snapshot?.revision ?? -1;
+    return (snapshot: MatchSyncSnapshot) => {
+      if (this.subscription === subscription && this.matchesInvite(snapshot))
+        subscription.channel.acceptRecovery(snapshot, revision);
+    };
+  }
+
+  private deferResult() {
+    const { transport } = this.deps;
+    const user = transport.services.sessionAuth.currentUser;
+    if (!user || this.result.kind !== "playing" || !transport.isActive())
+      return false;
+    this.result = { kind: "pending", user, stalled: false };
+    transport.services.didDeferMatchResult(transport.context.matchId);
+    return true;
+  }
+
+  private setRepairStalled(stalled: boolean) {
+    if (this.result.kind !== "pending" || this.result.stalled === stalled)
+      return;
+    this.result.stalled = stalled;
+    this.deps.transport.services.setMatchRepairStalled(stalled);
+  }
+
+  retryMatchResult() {
+    if (
+      this.result.kind === "pending" &&
+      this.result.stalled &&
+      this.deps.transport.isActive()
+    )
+      this.subscription?.channel.retryRepair();
+  }
+
+  markFinished() {
+    this.setRepairStalled(false);
+    this.result = { kind: "finished" };
+  }
+
+  confirmTimerClaim() {
+    if (!this.deferResult() || !this.subscription) return;
+    const { snapshot, channel } = this.subscription;
+    // Missing records already trigger a repair through the channel.
+    if (!snapshot || (snapshot.hostMatch && snapshot.guestMatch))
+      channel.requestRefresh();
   }
 
   canSend(matchId: string) {
@@ -80,6 +201,9 @@ export class LiveMatchBoard {
       !transport.isActive() ||
       !delivery ||
       !local ||
+      this.resultPendingOrApplied ||
+      this.historyBehind ||
+      local.timer.state === "finished" ||
       local.status === "surrendered"
     )
       return false;
@@ -111,9 +235,8 @@ export class LiveMatchBoard {
 
   player(uid: string) {
     const { context } = this.deps.transport;
-    return uid === context.actorUid
-      ? this.own
-      : (this.records.get(uid) ?? null);
+    if (uid === context.actorUid) return this.own;
+    return this.applied && playerMatch(this.applied, uid);
   }
 
   pair(): HistoricalMatchPair | null {
@@ -134,7 +257,12 @@ export class LiveMatchBoard {
   stop() {
     const previous = this.subscription;
     this.subscription = null;
-    this.records.clear();
+    this.setRepairStalled(false);
+    this.applied = null;
+    this.result = { kind: "playing" };
+    this.timerStart = null;
+    this.confirmed = null;
+    this.historyBehind = false;
     this.loadingProfiles.clear();
     if (previous) this.deps.transport.stop(previous.channel);
   }
@@ -160,17 +288,38 @@ export class LiveMatchBoard {
       if (
         snapshot &&
         this.matchesInvite(snapshot) &&
-        added.every((uid) => playerMatch(snapshot, uid))
+        (!actorUid || playerMatch(snapshot, actorUid)) &&
+        [...players].every((uid) => playerMatch(snapshot, uid))
       ) {
         this.apply(snapshot, players, current);
+        if (current() && this.needsRepair) channel.requestRefresh();
       } else channel.refresh();
     } else {
+      const final = this.progress?.final;
+      if (
+        final &&
+        (!initialSnapshot || initialSnapshot.revision <= final.revision)
+      )
+        initialSnapshot = final;
       const channel = new services.MatchSyncChannel({
         ...transport.options,
         feed: socket.feed("matches"),
         inviteId,
         matchId,
-        requiredPlayerIds: () => players,
+        needsBoardRepair: () => this.needsRepair,
+        awaitingResult: () => this.awaitingResult,
+        onRepairStalled: (stalled) => {
+          if (current()) this.setRepairStalled(stalled);
+        },
+        requiredPlayerIds: () => {
+          const latest = this.snapshot;
+          return actorUid &&
+            players.size &&
+            latest &&
+            !playerMatch(latest, actorUid)
+            ? [...players, actorUid]
+            : players;
+        },
         ...(initialSnapshot ? { initialSnapshot } : {}),
         getProtocols: transport.protocols(createMatchSyncSocketProtocols),
         readMatches: (signal) =>
@@ -180,10 +329,12 @@ export class LiveMatchBoard {
             transport.tokenProvider(),
             { signal },
           ),
-        onSnapshot: (snapshot) => {
+        onSnapshot: (snapshot, retry) => {
           if (!this.subscription || !current()) return;
+          if (snapshot.revision < (this.subscription.snapshot?.revision ?? 0))
+            return;
           this.subscription.snapshot = snapshot;
-          this.apply(snapshot, players, current);
+          this.apply(snapshot, players, current, retry);
         },
         onError: (error) =>
           services.console.error("Error receiving matches:", error),
@@ -273,50 +424,122 @@ export class LiveMatchBoard {
     );
   }
 
-  private apply(
+  private ownTimer(timer: MatchTimer) {
+    if (this.own?.timer.state === "finished") return this.own.timer;
+    const start = this.timerStart;
+    if (
+      start?.timer &&
+      start.user === this.deps.transport.services.sessionAuth.currentUser &&
+      (timer.state === "idle" ||
+        (timer.state === "running" &&
+          timer.turnNumber < start.timer.turnNumber))
+    )
+      return start.timer;
+    return timer;
+  }
+
+  private reconcileOwn(
     snapshot: MatchSyncSnapshot,
+    uid: string,
+  ): LiveMatchUpdate["ownChange"] {
+    const actor = playerMatch(snapshot, uid);
+    const local = this.own;
+    if (!actor || !local || actor.color !== local.color) return null;
+    const advanced =
+      this.deps.delivery?.acceptLiveAdvance(local, actor) ?? false;
+    if (advanced) this.deps.onAdvance(local);
+    const status = local.status === "surrendered" ? local.status : actor.status;
+    const timer = this.ownTimer(actor.timer);
+    if (
+      !advanced &&
+      status === local.status &&
+      matchTimersEqual(timer, local.timer)
+    )
+      return null;
+    this.own = { ...(advanced ? actor : local), status, timer };
+    return advanced ? "advanced" : "updated";
+  }
+
+  private acceptProgress(source: MatchSyncSnapshot) {
+    const user = this.deps.transport.services.sessionAuth.currentUser;
+    if (!user) return false;
+    const previous = this.progress;
+    this.historyBehind =
+      !!previous &&
+      (!preservesProgress(previous, source) ||
+        (!!previous.final && !isCompletedMatchPair(source)));
+    if (this.historyBehind) return false;
+    const { hostMatch, guestMatch } = source;
+    this.confirmed = {
+      user,
+      revision: source.revision,
+      hostMoves: hostMatch?.flatMovesString ?? previous?.hostMoves ?? "",
+      guestMoves: guestMatch?.flatMovesString ?? previous?.guestMoves ?? "",
+      final: previous?.final ?? null,
+    };
+    return true;
+  }
+
+  private apply(
+    source: MatchSyncSnapshot,
     players: ReadonlySet<string>,
     current: () => boolean,
+    retry = false,
   ) {
-    if (!current() || !this.matchesInvite(snapshot)) return;
+    if (!current() || !this.matchesInvite(source)) return;
     const { context, services } = this.deps.transport;
-    const matches = new Map<string, Match>();
-    for (const uid of players) {
-      const value = playerMatch(snapshot, uid);
-      if (value) {
-        this.records.set(uid, value);
-        matches.set(uid, value);
-      } else this.records.delete(uid);
+    const actorUid = context.canWrite ? context.actorUid : null;
+    if (!this.acceptProgress(source)) {
+      if (
+        players.size &&
+        (hasSurrenderOrTimerResult(source) || this.progress?.final)
+      )
+        this.deferResult();
+      return;
     }
-    let ownUpdate: OwnMatchUpdate | undefined;
-    if (context.canWrite && context.actorUid) {
-      this.deps.observeCompletion(snapshot);
-      const actor = playerMatch(snapshot, context.actorUid);
-      const local = this.own;
-      if (actor && local && actor.color === local.color) {
-        const movesAdvanced =
-          this.deps.delivery?.acceptLiveAdvance(local, actor) ?? false;
-        if (movesAdvanced) this.deps.onAdvance(local);
-        const status =
-          local.status === "surrendered" ? local.status : actor.status;
-        const timer =
-          local.timer.state === "finished" ? local.timer : actor.timer;
-        if (
-          movesAdvanced ||
-          status !== local.status ||
-          !matchTimersEqual(timer, local.timer)
-        ) {
-          this.own = { ...(movesAdvanced ? actor : local), status, timer };
-          ownUpdate = { match: this.own, movesAdvanced };
-        }
-      }
+    if (this.awaitingResult && !isCompletedMatchPair(source)) return;
+    if (actorUid) this.deps.observeCompletion(source);
+    const ownChange = actorUid ? this.reconcileOwn(source, actorUid) : null;
+    if (!current()) return;
+
+    const visible = (uid: string | null, match: Match | null) => {
+      if (!uid || !match) return null;
+      if (uid === actorUid) return this.own && { ...this.own };
+      return players.has(uid) ? match : null;
+    };
+    const snapshot = {
+      ...source,
+      hostMatch: visible(source.hostPlayerId, source.hostMatch),
+      guestMatch: visible(source.guestPlayerId, source.guestMatch),
+    };
+    const previous = this.applied;
+    this.applied = snapshot;
+    const resolvingResult =
+      this.awaitingResult ||
+      (players.size > 0 && hasSurrenderOrTimerResult(source));
+    if (!ownChange) {
+      const hasObservedPlayer =
+        (snapshot.hostMatch && snapshot.hostPlayerId !== actorUid) ||
+        (snapshot.guestMatch && snapshot.guestPlayerId !== actorUid);
+      if (!hasObservedPlayer && !resolvingResult) return;
+      // Expanding a subscription can reveal another player at the same revision.
+      if (
+        !retry &&
+        previous?.revision === snapshot.revision &&
+        !!previous.hostMatch === !!snapshot.hostMatch &&
+        !!previous.guestMatch === !!snapshot.guestMatch
+      )
+        return;
     }
-    if (current())
-      services.didReceiveMatchUpdates(
-        matches,
-        context.matchId,
-        current,
-        ownUpdate,
-      );
+    const finished = services.didReceiveMatchUpdates(
+      { snapshot, actorUid, ownChange },
+      current,
+    );
+    if (!current() || this.applied !== snapshot) return;
+    if (finished) {
+      this.markFinished();
+      if (this.confirmed && isCompletedMatchPair(source))
+        this.confirmed.final = source;
+    } else if (resolvingResult) this.deferResult();
   }
 }

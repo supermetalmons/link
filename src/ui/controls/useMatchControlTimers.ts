@@ -10,10 +10,12 @@ import {
 } from "./controlTiming";
 
 export const useMatchControlTimers = ({
+  recheckClaimDeadline,
   isStartTimerVisible,
   isTimerButtonDisabled,
   dispatchGameControls,
 }: {
+  recheckClaimDeadline: () => void;
   isStartTimerVisible: boolean;
   isTimerButtonDisabled: boolean;
   dispatchGameControls: (action: GameControlsAction) => void;
@@ -96,11 +98,13 @@ export const useMatchControlTimers = ({
         return;
       }
       tryEnableTimerButtonFromDeadline();
+      recheckClaimDeadline();
     };
     handleTimerDeadlineCheck();
     document.addEventListener("visibilitychange", handleTimerDeadlineCheck);
     window.addEventListener("focus", handleTimerDeadlineCheck);
     window.addEventListener("pageshow", handleTimerDeadlineCheck);
+    window.addEventListener("online", handleTimerDeadlineCheck);
     return () => {
       document.removeEventListener(
         "visibilitychange",
@@ -108,8 +112,9 @@ export const useMatchControlTimers = ({
       );
       window.removeEventListener("focus", handleTimerDeadlineCheck);
       window.removeEventListener("pageshow", handleTimerDeadlineCheck);
+      window.removeEventListener("online", handleTimerDeadlineCheck);
     };
-  }, [tryEnableTimerButtonFromDeadline]);
+  }, [recheckClaimDeadline, tryEnableTimerButtonFromDeadline]);
 
   const hideTimerButtons = useCallback(() => {
     if (hourglassEnableTimeoutRef.current) {

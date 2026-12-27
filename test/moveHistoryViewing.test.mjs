@@ -117,6 +117,7 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     Board: board,
     rematchViewing: viewer,
     connection: {
+      isAwaitingMatchResult: () => false,
       getRematchSeriesDescriptor: () => ({
         inviteId: "invite",
         activeMatchId: "match-2",

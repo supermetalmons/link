@@ -92,6 +92,8 @@ export function createTestConnection(overrides = {}) {
     }),
     incrementLifecycleCounter() {},
     decrementLifecycleCounter() {},
+    didDeferMatchResult() {},
+    setMatchRepairStalled() {},
     profilesForUids: {},
     storage: {},
     wager: overrides.wager ?? testWagerServices(),

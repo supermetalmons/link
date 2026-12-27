@@ -3,7 +3,7 @@ import { createMatchTimerController } from "../../src/game/matchTimerController.
 /**
  * @typedef {import("../../src/game/matchTimerController.ts").MatchTimerContext} MatchTimerContext
  * @typedef {Parameters<typeof createMatchTimerController>[0]} MatchTimerDependencies
- * @typedef {["countdown", ...Parameters<MatchTimerDependencies["showCountdown"]>]
+ * @typedef {["countdown", Parameters<MatchTimerDependencies["showCountdown"]>[0], number]
  *   | ["hideCountdown"] | ["hideButtons"] | ["claim"]
  *   | ["progress", ...Parameters<MatchTimerDependencies["showProgress"]>]
  *   | ["terminal", ...Parameters<MatchTimerDependencies["onTerminal"]>]} MatchTimerEvent
@@ -20,6 +20,7 @@ export function createMatchTimerHarness(
   onEvent = () => {},
 ) {
   let now = 1_000;
+  let elapsed = 0;
   let session = 1;
   let nextTimer = 0;
   /** @type {Set<string> | null} */
@@ -55,6 +56,7 @@ export function createMatchTimerHarness(
     matchBelongsToCurrentInvite: (id) =>
       allowedMatchIds === null || allowedMatchIds.has(id),
     now: () => now,
+    monotonicNow: () => elapsed,
     createSessionGuard: () => {
       const expected = session;
       return () => session === expected;
@@ -71,7 +73,8 @@ export function createMatchTimerHarness(
       return id;
     },
     clearTimeout: (id) => timers.delete(id),
-    showCountdown: (...args) => emit(["countdown", ...args]),
+    showCountdown: (color, remainingSeconds) =>
+      emit(["countdown", color, remainingSeconds()]),
     hideCountdown: () => emit(["hideCountdown"]),
     hideButtons: () => emit(["hideButtons"]),
     showProgress: (...args) => emit(["progress", ...args]),
@@ -84,7 +87,10 @@ export function createMatchTimerHarness(
     timers,
     events,
     /** @param {number} milliseconds */
-    advance: (milliseconds) => (now += milliseconds),
+    advance: (milliseconds) => {
+      elapsed += milliseconds;
+      now += milliseconds;
+    },
     /** @param {number} milliseconds */
     setNow: (milliseconds) => (now = milliseconds),
     invalidateSession: () => session++,

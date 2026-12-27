@@ -78,8 +78,9 @@ const invoke = (name, ...args) => {
   environment.calls.push([name, ...args]);
   return environment.callbacks[name]?.(...args);
 };
-export const didClickStartTimerButton = () => invoke('timer');
-export const didClickClaimVictoryByTimerButton = () => invoke('claim');
+export const didClickStartTimerButton = () => invoke('timer') ?? true;
+export const didClickClaimVictoryByTimerButton = () => invoke('claim') ?? true;
+export const recheckClaimDeadline = () => {};
 export const didClickPrimaryActionButton = action => invoke('primary', action) ?? true;
 const flow = createAutomatchFlow({ pendingAutomatch: null }, {
   connection,

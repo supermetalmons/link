@@ -121,7 +121,10 @@ type LiveBoardViewDependencies = Pick<
 > & {
   Board: Pick<BoardRenderer, "setBoardFlipped">;
   boardViewDebugLogsEnabled: boolean;
-  connection: Pick<GameConnectionPort, "setWagerViewMatchId">;
+  connection: Pick<
+    GameConnectionPort,
+    "setWagerViewMatchId" | "isAwaitingMatchResult"
+  >;
   matchTimers: Pick<
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
@@ -159,6 +162,9 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
     rematchViewing,
     session,
   } = deps;
+  const awaitingMatchResult = () =>
+    session.isOnlineGame && connection.isAwaitingMatchResult();
+
   function prepareLiveBoardView(mode: "activeLive" | "waitingLive") {
     deps.nextBoardRenderSession();
     session.transition({ boardViewMode: mode });
@@ -182,6 +188,7 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
   }
 
   function syncLiveControls(update: LiveBoardUpdate) {
+    if (awaitingMatchResult()) return;
     const controls = deriveLiveBoardControls(
       {
         isOnlineGame: session.isOnlineGame,
@@ -223,11 +230,14 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
       if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");
       if (session.boardViewMode === "activeLive") {
         deps.setNewBoard(false);
-        const timerRestored = matchTimers.restore();
+        const awaitingResult = awaitingMatchResult();
+        const timerRestored = !awaitingResult && matchTimers.restore();
         deps.applyWagerState();
         deps.markKnownWagerInitialStateReceived();
-        deps.updateUndoButtonBasedOnGameState();
-        syncLiveControls({ type: "restore", timerRestored });
+        if (!awaitingResult) {
+          deps.updateUndoButtonBasedOnGameState();
+          syncLiveControls({ type: "restore", timerRestored });
+        }
       }
       if (boardViewDebugLogsEnabled) {
         console.log(`[board-view] restored ${session.boardViewMode}`);

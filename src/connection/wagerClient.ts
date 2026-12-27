@@ -10,6 +10,7 @@ import type {
   WritableMatchRuntimeContext,
 } from "./matchRuntimeContext";
 import type { AuthTokenProvider } from "../services/authApi";
+import type { MatchCommandOptions } from "../services/gameplayApi";
 import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
 import type {
   WagerProposalAcceptResponse,
@@ -170,6 +171,7 @@ export class WagerClient {
       this.owner?.inviteId === options.preserveInvite.inviteId &&
       this.owner.loginUid === options.preserveInvite.loginUid;
     this.wagerSnapshotGeneration += 1;
+    if (preserve && this.wagerViewMatchId !== null) return;
     if (!preserve) {
       this.inventory.detach();
       this.owner = null;
@@ -265,12 +267,18 @@ export class WagerClient {
 
   private async callWagerApiWithRetry<T extends WagerApiResponse>(
     label: string,
-    call: () => Promise<T>,
-    maxAttempts = 3,
-  ): Promise<T> {
-    return retryWagerApi(call, {
+    context: WritableMatchRuntimeContext,
+    call: (options: MatchCommandOptions) => Promise<T>,
+  ): Promise<T | { ok: false }> {
+    const canSend = () =>
+      this.activeContext === context &&
+      !!this.dependencies.requireWritableContext(context.matchId, label);
+    const assertCanSend = () => {
+      if (!canSend()) throw new Error("wager-match-no-longer-writable");
+    };
+    return retryWagerApi(() => call({ assertCanSend }), {
       delay: (milliseconds) => this.delay(milliseconds),
-      maxAttempts,
+      canSend,
       onRetry: (attempt, error) =>
         this.dependencies.log(`${label}:retry`, { attempt, error }),
     });
@@ -497,11 +505,15 @@ export class WagerClient {
         material,
         count,
       });
-      const data = await this.callWagerApiWithRetry("wager:send", () =>
-        this.dependencies.api.sendWagerProposalViaApi(
-          { inviteId, matchId, material, count },
-          tokenProvider,
-        ),
+      const data = await this.callWagerApiWithRetry(
+        "wager:send",
+        writableContext,
+        (options) =>
+          this.dependencies.api.sendWagerProposalViaApi(
+            { inviteId, matchId, material, count },
+            tokenProvider,
+            options,
+          ),
       );
       if (!sessionGuard()) {
         return { ok: false };
@@ -624,16 +636,21 @@ export class WagerClient {
         );
       }
       this.dependencies.log(`${label}:start`, { inviteId, matchId });
-      const data = await this.callWagerApiWithRetry(label, () =>
-        action === "cancel"
-          ? this.dependencies.api.cancelWagerProposalViaApi(
-              { inviteId, matchId },
-              tokenProvider,
-            )
-          : this.dependencies.api.declineWagerProposalViaApi(
-              { inviteId, matchId },
-              tokenProvider,
-            ),
+      const data = await this.callWagerApiWithRetry(
+        label,
+        writableContext,
+        (options) =>
+          action === "cancel"
+            ? this.dependencies.api.cancelWagerProposalViaApi(
+                { inviteId, matchId },
+                tokenProvider,
+                options,
+              )
+            : this.dependencies.api.declineWagerProposalViaApi(
+                { inviteId, matchId },
+                tokenProvider,
+                options,
+              ),
       );
       if (!sessionGuard()) return { ok: false };
       this.dependencies.log(`${label}:done`, data);
@@ -748,11 +765,15 @@ export class WagerClient {
         }
       }
       this.dependencies.log("wager:accept:start", { inviteId, matchId });
-      const data = await this.callWagerApiWithRetry("wager:accept", () =>
-        this.dependencies.api.acceptWagerProposalViaApi(
-          { inviteId, matchId },
-          tokenProvider,
-        ),
+      const data = await this.callWagerApiWithRetry(
+        "wager:accept",
+        writableContext,
+        (options) =>
+          this.dependencies.api.acceptWagerProposalViaApi(
+            { inviteId, matchId },
+            tokenProvider,
+            options,
+          ),
       );
       if (!sessionGuard()) {
         return { ok: false };

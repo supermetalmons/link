@@ -19,6 +19,7 @@ type TimerClaimResponse = { ok: boolean };
 
 export interface GameConnectionPort {
   getActiveMatchId(): string | null;
+  isAwaitingMatchResult(): boolean;
   getMatchPresentation(
     matchId: string,
     actorUid: string,
@@ -43,7 +44,6 @@ export interface GameConnectionPort {
   sendMove(moveFen: string, newBoardFen: string, expectedMatchId: string): void;
   finishMatch(): Promise<void>;
   isCurrentInviteEventOwned(): boolean;
-  getCachedHistoricalMatchPair(matchId: string): HistoricalMatchPair | null;
   getPlayerColorForMatch(
     matchId: string,
     playerUid: string,
@@ -71,6 +71,7 @@ function requireGameConnection(): GameConnectionPort {
 }
 
 export const gameConnection: GameConnectionPort = {
+  isAwaitingMatchResult: () => requireGameConnection().isAwaitingMatchResult(),
   get getActiveMatchId() {
     const connection = requireGameConnection();
     return connection.getActiveMatchId.bind(connection);
@@ -160,10 +161,6 @@ export const gameConnection: GameConnectionPort = {
   get isCurrentInviteEventOwned() {
     const connection = requireGameConnection();
     return connection.isCurrentInviteEventOwned.bind(connection);
-  },
-  get getCachedHistoricalMatchPair() {
-    const connection = requireGameConnection();
-    return connection.getCachedHistoricalMatchPair.bind(connection);
   },
   get getPlayerColorForMatch() {
     const connection = requireGameConnection();

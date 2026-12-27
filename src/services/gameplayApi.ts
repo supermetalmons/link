@@ -811,47 +811,59 @@ export function claimMatchVictoryByTimerViaApi(
 export function cancelWagerProposalViaApi(
   request: WagerProposalRemovalRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<WagerProposalRemovalResponse> {
   return gameplayMutation(
     "/wagers/proposals/cancel",
     request,
     tokenProvider,
     isWagerProposalRemovalResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 
 export function declineWagerProposalViaApi(
   request: WagerProposalRemovalRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<WagerProposalRemovalResponse> {
   return gameplayMutation(
     "/wagers/proposals/decline",
     request,
     tokenProvider,
     isWagerProposalRemovalResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 
 export function sendWagerProposalViaApi(
   request: WagerProposalSendRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<WagerProposalSendResponse> {
   return gameplayMutation(
     "/wagers/proposals/send",
     request,
     tokenProvider,
     isWagerProposalSendResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 
 export function acceptWagerProposalViaApi(
   request: WagerProposalAcceptRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<WagerProposalAcceptResponse> {
   return gameplayMutation(
     "/wagers/proposals/accept",
     request,
     tokenProvider,
     isWagerProposalAcceptResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }

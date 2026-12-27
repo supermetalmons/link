@@ -727,6 +727,530 @@ for (const result of ["surrender", "timeout", "score", "ongoing"]) {
   });
 }
 
+for (const arrival of ["before", "after", "partial"]) {
+  test(`a successful claim uses the original match channel for its final board (${arrival})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const channel = required(h.events.matches[0]);
+    const { options } = channel;
+    const initial = required(options.initialSnapshot);
+    const ended = {
+      ...initial,
+      revision: initial.revision + 2,
+      hostMatch: canonicalMatch({
+        color: "white",
+        timer: { state: "finished" },
+      }),
+    };
+    const gate = deferred();
+    h.instance["services"].claimMatchVictoryByTimerViaApi = async () => {
+      await gate.promise;
+      return { ok: true };
+    };
+    const claim = h.instance.claimVictoryByTimer();
+    await settle();
+    if (arrival === "before") options.onSnapshot(ended);
+    if (arrival === "partial")
+      options.onSnapshot({
+        ...ended,
+        revision: initial.revision + 1,
+        guestMatch: null,
+      });
+    const updates = h.events.updates.length;
+    gate.resolve();
+    assert.deepEqual(await claim, { ok: true });
+    assert.equal(channel.refreshes, arrival === "after" ? 1 : 0);
+    if (arrival === "after") {
+      options.onSnapshot({ ...initial, revision: initial.revision + 1 });
+      assert.equal(options.needsBoardRepair?.(), true);
+      assert.equal(h.events.updates.length, updates);
+    }
+    assert.equal(h.instance.surrender(), false);
+    assert.equal(h.events.surrenders.length, 0);
+    assert.equal(h.instance.canSendMove(initial.matchId), false);
+    options.onSnapshot(ended);
+    options.onSnapshot(ended);
+    assert.equal(options.needsBoardRepair?.(), false);
+    assert.equal(
+      h.events.updates.length,
+      updates + (arrival === "before" ? 0 : 1),
+    );
+  });
+}
+
+for (const stage of [
+  "initial token",
+  "401 refresh",
+  "late 401",
+  "sent",
+  "superseded retry",
+]) {
+  test(`a new claim after reconnect shares only a request that can still succeed (${stage})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    h.instance["services"].claimMatchVictoryByTimerViaApi =
+      gameplayApi.claimMatchVictoryByTimerViaApi;
+    const gate = deferred();
+    let waiting = false;
+    const hold = () => {
+      waiting = true;
+      return gate.promise;
+    };
+    t.mock.method(
+      required(h.sessionAuth.currentUser),
+      "getIdToken",
+      async (refresh = false) => {
+        if (
+          !waiting &&
+          (stage === "initial token" || (stage === "401 refresh" && refresh))
+        )
+          await hold();
+        return "login-token";
+      },
+    );
+    const fetcher = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({ ok: true }),
+    );
+    if (stage !== "initial token") {
+      fetcher.mock.mockImplementationOnce(async () => {
+        if (stage !== "401 refresh") await hold();
+        return stage === "sent"
+          ? Response.json({ ok: true })
+          : new Response(null, { status: 401 });
+      });
+    }
+    const first = h.instance.claimVictoryByTimer();
+    await settle();
+    assert.equal(waiting, true);
+    assert.equal(fetcher.mock.callCount(), stage === "initial token" ? 0 : 1);
+    await h.connect();
+    const second = h.instance.claimVictoryByTimer();
+    await settle();
+    assert.equal(fetcher.mock.callCount(), 1);
+    if (stage === "superseded retry") await h.connect();
+    gate.resolve();
+    const accepted = async (/** @type {typeof first} */ promise) =>
+      assert.deepEqual(await promise, { ok: true });
+    await Promise.all([
+      stage === "sent"
+        ? accepted(first)
+        : assert.rejects(first, /request-aborted/),
+      stage === "superseded retry"
+        ? assert.rejects(second, /request-aborted/)
+        : accepted(second),
+    ]);
+    assert.equal(
+      fetcher.mock.callCount(),
+      stage === "401 refresh" || stage === "late 401" ? 2 : 1,
+    );
+    assert.equal(
+      h.instance.isAwaitingMatchResult(),
+      stage !== "superseded retry",
+    );
+    assert.equal(required(h.events.matches[0]).refreshes, 0);
+    assert.equal(
+      required(h.events.matches.at(-1)).refreshes,
+      stage === "superseded retry" ? 0 : 1,
+    );
+  });
+}
+
+for (const lost of [false, true]) {
+  test(`a sent claim follows repeated reconnects without resubmission (${lost ? "lost reply" : "success"})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const initial = required(
+      required(h.events.matches[0]).options.initialSnapshot,
+    );
+    const ended = {
+      ...initial,
+      revision: initial.revision + 1,
+      hostMatch: canonicalMatch({
+        color: "white",
+        timer: { state: "finished" },
+      }),
+    };
+    const services = h.instance["services"];
+    const gate = deferred();
+    const send = t.mock.fn(async () => {
+      await gate.promise;
+      if (lost) throw new Error("lost-claim");
+      return { ok: /** @type {const} */ (true) };
+    });
+    services.claimMatchVictoryByTimerViaApi = (_request, _token, options) => {
+      options?.assertCanSend?.();
+      return send();
+    };
+    services.readMatchSyncViaApi = async () => ({ ok: true, snapshot: ended });
+    const claim = h.instance.claimVictoryByTimer();
+    await settle();
+    assert.equal(send.mock.callCount(), 1);
+    await h.connect();
+    await h.connect();
+    const channel = required(h.events.matches.at(-1));
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    const retry = h.instance.claimVictoryByTimer();
+    const settled = t.mock.fn();
+    void retry.then(settled, settled);
+    await settle();
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(settled.mock.callCount(), 0);
+    assert.equal(channel.refreshes, 0);
+    gate.resolve();
+    if (lost) {
+      await Promise.all(
+        [claim, retry].map((result) => assert.rejects(result, /lost-claim/)),
+      );
+      assert.equal(h.currentMatch()?.timer.state, "finished");
+    } else {
+      assert.deepEqual(await Promise.all([claim, retry]), [
+        { ok: true },
+        { ok: true },
+      ]);
+      assert.equal(h.instance.isAwaitingMatchResult(), true);
+      assert.deepEqual(await h.instance.claimVictoryByTimer(), { ok: false });
+      assert.equal(h.instance.surrender(), false);
+      channel.options.onSnapshot(ended);
+    }
+    assert.deepEqual(
+      h.events.matches.map(({ refreshes }) => refreshes),
+      [0, 0, lost ? 0 : 1],
+    );
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    assert.equal(send.mock.callCount(), 1);
+  });
+}
+
+for (const change of ["actor", "round", "session", "navigation"]) {
+  test(`sent timer commands stay with their original board after a change in ${change}`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const gate = deferred();
+    h.instance["services"].startMatchTimerViaApi = async () => {
+      await gate.promise;
+      return {
+        ok: true,
+        timer: { state: "running", turnNumber: 2, deadlineAtMs: 90_000 },
+        duration: MATCH_TIMER_DURATION_MS,
+      };
+    };
+    h.instance["services"].claimMatchVictoryByTimerViaApi = async (
+      _request,
+      _token,
+      options,
+    ) => {
+      options?.assertCanSend?.();
+      await gate.promise;
+      return { ok: true };
+    };
+    const start = h.instance.startTimer();
+    const claim = h.instance.claimVictoryByTimer();
+    await settle();
+    if (change === "actor")
+      h.setResponse(
+        inviteResponse(inviteSnapshot(), { role: "guest", actorUid: "guest" }),
+      );
+    if (change === "round")
+      h.setResponse(
+        inviteResponse(
+          inviteSnapshot({
+            revision: 2,
+            ...approvedRematches({ inviteId: "invite", matchId: "invite1" }),
+          }),
+        ),
+      );
+    if (change === "session")
+      h.authChange({ uid: "login", generation: "replacement" });
+    if (change === "navigation") h.instance.detachFromMatchSession();
+    await h.connect();
+    gate.resolve();
+    await claim;
+    assert.deepEqual(await start, { ok: false });
+    assert.equal(h.currentMatch()?.timer.state, "idle");
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    assert.equal(required(h.events.matches.at(-1)).refreshes, 0);
+  });
+}
+
+for (const state of ["in flight", "acknowledged", "superseded"]) {
+  test(`a same-login replacement tracks the session that submitted the claim (${state})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const gate = deferred();
+    h.instance["services"].claimMatchVictoryByTimerViaApi = async (
+      _request,
+      _token,
+      options,
+    ) => {
+      options?.assertCanSend?.();
+      await gate.promise;
+      return { ok: true };
+    };
+    const replace = () =>
+      h.authChange({ uid: "login", generation: "replacement" });
+    if (state !== "superseded") replace();
+    const claim = h.instance.claimVictoryByTimer();
+    await settle();
+    if (state === "in flight") await h.connect();
+    gate.resolve();
+    await claim;
+    assert.equal(h.instance.isAwaitingMatchResult(), true);
+    if (state === "superseded") replace();
+    await h.connect();
+    assert.equal(h.instance.isAwaitingMatchResult(), state !== "superseded");
+  });
+}
+
+test("an acknowledged claim remains pending across a same-round reconnect until replay accepts the result", async (t) => {
+  const h = inviteSession();
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const services = h.instance["services"];
+  services.claimMatchVictoryByTimerViaApi = async () => ({ ok: true });
+  const original = required(h.events.matches.at(-1));
+  const initial = required(original.options.initialSnapshot);
+  const ended = {
+    ...initial,
+    revision: initial.revision + 1,
+    hostMatch: canonicalMatch({ color: "white", timer: { state: "finished" } }),
+  };
+  services.didReceiveMatchUpdates = ({ snapshot }) =>
+    snapshot.revision > ended.revision;
+  await h.instance.claimVictoryByTimer();
+  assert.equal(original.refreshes, 1);
+  original.options.onSnapshot(ended);
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  await h.connect();
+  const replacement = required(h.events.matches.at(-1));
+  assert.notEqual(replacement, original);
+  const fresh = { ...ended, revision: ended.revision + 1 };
+  original.options.onSnapshot(fresh);
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  replacement.options.onSnapshot(ended);
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  replacement.options.onSnapshot(fresh);
+  assert.equal(h.instance.isAwaitingMatchResult(), false);
+});
+
+test("a partial update waits for a complete revision before tracking match completion", async (t) => {
+  const h = inviteSession();
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const track = t.mock.method(h.instance["wagerClient"], "trackMatchEnd");
+  const { options } = required(h.events.matches[0]);
+  const initial = required(options.initialSnapshot);
+  const ended = {
+    ...initial,
+    revision: initial.revision + 2,
+    hostMatch: canonicalMatch({ color: "white", timer: { state: "finished" } }),
+  };
+  options.onSnapshot({
+    ...ended,
+    revision: initial.revision + 1,
+    guestMatch: null,
+  });
+  assert.equal(track.mock.callCount(), 0);
+  options.onSnapshot(ended);
+  options.onSnapshot(ended);
+  assert.equal(track.mock.callCount(), 1);
+});
+
+for (const missing of ["host", "guest"]) {
+  for (const evidence of ["timer", "surrender", "conflict", "ongoing"]) {
+    test(`a lost claim with a missing ${missing} requests repair only for unambiguous terminal evidence (${evidence})`, async (t) => {
+      const h = inviteSession();
+      t.after(() => h.instance.detachFromMatchSession());
+      await h.connect();
+      const channel = required(h.events.matches[0]);
+      const initial = required(channel.options.initialSnapshot);
+      const services = h.instance["services"];
+      const cancel = t.mock.fn();
+      t.mock.method(h.instance["wagerClient"], "trackMatchEnd", () => cancel);
+      services.claimMatchVictoryByTimerViaApi = async () => {
+        throw new Error("lost-claim");
+      };
+      const terminal = canonicalMatch({
+        color: missing === "host" ? "black" : "white",
+        timer: {
+          state:
+            evidence === "timer" || evidence === "conflict"
+              ? "finished"
+              : "idle",
+        },
+        status:
+          evidence === "surrender" || evidence === "conflict"
+            ? "surrendered"
+            : "active",
+      });
+      const snapshot = {
+        ...initial,
+        revision: initial.revision + 1,
+        hostMatch: missing === "host" ? null : terminal,
+        guestMatch: missing === "guest" ? null : terminal,
+      };
+      services.readMatchSyncViaApi = async () => ({ ok: true, snapshot });
+      await assert.rejects(h.instance.claimVictoryByTimer(), /lost-claim/);
+      const shouldRepair = evidence === "timer" || evidence === "surrender";
+      assert.equal(h.instance.isAwaitingMatchResult(), shouldRepair);
+      assert.equal(
+        required(h.instance["live"]).board.snapshot,
+        shouldRepair ? snapshot : initial,
+      );
+      assert.equal(cancel.mock.callCount(), 0);
+    });
+  }
+}
+
+for (const outcome of ["win", "conflict", "different opponent"]) {
+  test(`timer claim recovery without a pending wager only applies a verified result to its original board (${outcome})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const services = h.instance["services"];
+    t.mock.method(h.instance["wagerClient"], "trackMatchEnd", () => undefined);
+    services.claimMatchVictoryByTimerViaApi = async () => {
+      throw new Error("lost-claim");
+    };
+    const gate = deferred();
+    const initial = required(
+      required(h.events.matches[0]).options.initialSnapshot,
+    );
+    const read = t.mock.fn(async () => {
+      await gate.promise;
+      return {
+        ok: /** @type {const} */ (true),
+        snapshot: {
+          ...initial,
+          revision: initial.revision + 1,
+          guestPlayerId:
+            outcome === "different opponent"
+              ? "another"
+              : initial.guestPlayerId,
+          hostMatch: canonicalMatch({
+            color: "white",
+            timer: { state: "finished" },
+            status: outcome === "conflict" ? "surrendered" : "active",
+          }),
+        },
+      };
+    });
+    services.readMatchSyncViaApi = read;
+    const claim = h.instance.claimVictoryByTimer();
+    await settle();
+    assert.equal(read.mock.callCount(), 1);
+    const before = h.events.updates.length;
+    gate.resolve();
+    await assert.rejects(claim, /lost-claim/);
+    assert.equal(h.events.updates.length, before + (outcome === "win" ? 1 : 0));
+    assert.equal(
+      h.currentMatch()?.timer.state,
+      outcome === "win" ? "finished" : "idle",
+    );
+  });
+}
+
+for (const outcome of [
+  "finished",
+  "partial",
+  "ongoing",
+  "stale",
+  "same revision",
+  "swapped",
+  "session",
+  "navigation",
+]) {
+  test(`a claim recovery read crossing reconnect requests a fresh result on the eligible board (${outcome})`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const services = h.instance["services"];
+    const initial = required(
+      required(h.events.matches[0]).options.initialSnapshot,
+    );
+    const pair = canonicalScoreMatchPair({ completed: false });
+    const ended = {
+      ...initial,
+      ...pair,
+      revision: initial.revision + 1,
+      hostMatch: canonicalMatch({
+        color: "white",
+        timer: { state: "finished" },
+      }),
+    };
+    const gate = deferred();
+    const send = t.mock.fn(async () => {
+      throw new Error("lost-claim");
+    });
+    services.claimMatchVictoryByTimerViaApi = (_request, _token, options) => {
+      options?.assertCanSend?.();
+      return send();
+    };
+    const read = t.mock.fn(async () => {
+      await gate.promise;
+      return {
+        ok: /** @type {const} */ (true),
+        snapshot: {
+          ...ended,
+          ...(outcome === "partial" && { guestMatch: null }),
+          ...(outcome === "ongoing" && pair),
+          ...(outcome === "swapped" && {
+            hostPlayerId: initial.guestPlayerId ?? "",
+            guestPlayerId: initial.hostPlayerId,
+          }),
+        },
+      };
+    });
+    services.readMatchSyncViaApi = read;
+    const claim = h.instance.claimVictoryByTimer();
+    await settle();
+    assert.equal(read.mock.callCount(), 1);
+    await h.connect();
+    if (outcome === "session")
+      h.authChange({ uid: "login", generation: "new" });
+    if (outcome === "navigation") h.instance.detachFromMatchSession();
+    await h.connect();
+    const channel = required(h.events.matches.at(-1));
+    if (outcome === "stale" || outcome === "same revision")
+      channel.options.onSnapshot({
+        ...initial,
+        revision: ended.revision + (outcome === "stale" ? 1 : 0),
+      });
+    const results = [claim];
+    if (outcome === "finished") {
+      results.push(h.instance.claimVictoryByTimer());
+      await settle();
+    }
+    const updates = h.events.updates.length;
+    gate.resolve();
+    await Promise.all(
+      results.map((result) => assert.rejects(result, /lost-claim/)),
+    );
+    const shouldRepair = outcome === "finished" || outcome === "partial";
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(h.events.updates.length, updates);
+    assert.equal(h.currentMatch()?.timer.state, "idle");
+    assert.deepEqual(
+      h.events.matches.map(({ refreshes }) => refreshes),
+      [0, 0, shouldRepair ? 1 : 0],
+    );
+    assert.equal(h.instance.isAwaitingMatchResult(), shouldRepair);
+    if (shouldRepair) {
+      channel.options.onSnapshot(
+        outcome === "partial"
+          ? { ...ended, revision: ended.revision + 1 }
+          : ended,
+      );
+      assert.equal(h.currentMatch()?.timer.state, "finished");
+      assert.equal(h.instance.isAwaitingMatchResult(), false);
+    }
+  });
+}
+
 for (const action of ["surrender", "timer claim"]) {
   for (const answer of [
     "ongoing",
@@ -799,6 +1323,37 @@ for (const method of /** @type {const} */ ([
   "startTimer",
   "claimVictoryByTimer",
 ])) {
+  for (const stage of ["auth", "moves", "before send"]) {
+    test(`${method} stops if the match finishes during ${stage}`, async (t) => {
+      const h = harness();
+      const gate = deferred();
+      if (stage === "auth")
+        h.instance["ensureAuthenticated"] = () => gate.promise;
+      if (stage === "moves") h.send();
+      const api =
+        method === "startTimer"
+          ? "startMatchTimerViaApi"
+          : "claimMatchVictoryByTimerViaApi";
+      if (stage === "before send")
+        h.instance["services"][api] = async (_request, _token, options) => {
+          await gate.promise;
+          required(options?.assertCanSend)();
+          return assert.fail("unexpected timer request");
+        };
+      t.after(() => h.instance.detachFromMatchSession());
+      const command = h.instance[method]();
+      await settle();
+      h.live().board.confirmTimerClaim();
+      gate.resolve();
+      if (stage === "moves") h.acknowledge(0);
+      if (stage === "auth") assert.deepEqual(await command, { ok: false });
+      else await assert.rejects(command, /request-aborted/);
+      assert.deepEqual(await h.instance[method](), { ok: false });
+      assert.equal(h.instance.surrender(), false);
+      assert.deepEqual(h.terminal, []);
+    });
+  }
+
   test(`${method} cannot follow an immediate switch into another invite`, async () => {
     const h = harness();
     const pending = h.instance[method]();

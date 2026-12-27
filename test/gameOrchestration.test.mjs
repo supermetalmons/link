@@ -48,6 +48,7 @@ test("requires explicit game connection binding and forwards with receiver conte
 
   /** @satisfies {import("../src/game/gameConnectionPort.ts").GameConnectionPort & {activeMatchId: string}} */
   const connection = {
+    isAwaitingMatchResult: () => false,
     getMatchPresentation: () => assert.fail("unexpected getMatchPresentation"),
     matchBelongsToCurrentInvite: () =>
       assert.fail("unexpected matchBelongsToCurrentInvite"),
@@ -82,8 +83,6 @@ test("requires explicit game connection binding and forwards with receiver conte
     finishMatch: () => assert.fail("unexpected finishMatch"),
     isCurrentInviteEventOwned: () =>
       assert.fail("unexpected isCurrentInviteEventOwned"),
-    getCachedHistoricalMatchPair: () =>
-      assert.fail("unexpected getCachedHistoricalMatchPair"),
     getPlayerColorForMatch: () =>
       assert.fail("unexpected getPlayerColorForMatch"),
     seeIfFreshlySignedInProfileIsOneOfThePlayers: () =>
@@ -103,6 +102,7 @@ test("requires explicit game connection binding and forwards with receiver conte
 
   assert.equal(isGameConnectionBound(), true);
   assert.equal(gameConnection.getActiveMatchId(), "match-7");
+  assert.equal(gameConnection.isAwaitingMatchResult(), false);
   assert.equal(gameConnection.canSendMove("match-7"), true);
   assert.equal(gameConnection.canSendMove("match-8"), false);
 });

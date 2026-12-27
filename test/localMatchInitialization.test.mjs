@@ -71,6 +71,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
   });
   session.bindControls({
     getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => false,
     isSeriesEnded: () => false,
     updateGameControlsContext: controlsStore.updateContext,
   });
@@ -286,6 +287,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
     },
     connection: {
       getRematchSeriesDescriptor: () => null,
+      isAwaitingMatchResult: () => false,
       sendRematchProposal: () => false,
       setWagerViewMatchId: (/** @type {string | null} */ value) =>
         (ui.wagerMatch = value),
