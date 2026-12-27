@@ -2,7 +2,7 @@ import {
   createTestConnection,
   createTestSessionAuth,
 } from "./fixtures/connection.mjs";
-import { required } from "./fixtures/canonicalData.mjs";
+import { canonicalProfile, required } from "./fixtures/canonicalData.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import {
   harness,
@@ -22,7 +22,7 @@ import { INVITE_METADATA_REFRESH_MS } from "../cloud/runtime/shared/invite-metad
 
 registerTypeScriptTestHooks();
 
-const { batchGameControlsUpdates } =
+const { createGameControlsStore } =
   await import("../src/game/gameControlsStore.ts");
 const { GameBootstrapApiError } =
   await import("../src/services/gameBootstrapApi.ts");
@@ -90,17 +90,30 @@ function clickEndMatch(
   });
   session.isReconnect = reconnecting;
   session.didConnect = !reconnecting;
+  const store = createGameControlsStore({
+    duration: 60,
+    progress: 0,
+    startedAt: { wallMs: 0, monotonicMs: 0 },
+  });
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => false,
+    isSeriesEnded: () => !!h.instance.rematchSeriesEndIsIndicated(),
+    updateGameControlsContext: store.publishSession,
+  });
+  store.subscribe(() => {
+    const { presentation } = store.getSnapshot();
+    if (presentation.endMatchConfirmed) {
+      assert.equal(presentation.gameControls.primaryAction, "none");
+      assert.ok(h.instance.rematchSeriesEndIsIndicated());
+      h.events.ui.push("optimistic-ended");
+    }
+  });
   const dependencies = {
-    batchGameControlsUpdates,
+    batchGameControlsUpdates: store.batchUpdates,
     connection: h.instance,
     session,
     restoreLiveBoardView: () => {},
-    showPrimaryAction: () => h.events.ui.push("hide-primary"),
-    setEndMatchConfirmed: () => {
-      assert.ok(h.instance.rematchSeriesEndIsIndicated());
-      h.events.ui.push("optimistic-ended");
-    },
-    setEndMatchVisible: () => {},
     triggerMoveHistoryPopupReload: () => {},
   };
   return createOnlineRematchControls(dependencies).didClickEndMatchButton();
@@ -1214,6 +1227,267 @@ for (const transition of ["stay", "leave", "rematch"]) {
   });
 }
 
+test("a timer finish replaces a rejected move after login changes during the reconnect cooldown", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const advanced = { ...match, fen: "advanced", flatMovesString: "mine-next" };
+  const finished = {
+    ...advanced,
+    timer: /** @type {const} */ ({ state: "finished" }),
+  };
+  let submissions = 0;
+  const h = harness({
+    submitMove: async ({ inviteId, matchId, playerId }) => {
+      if (++submissions > 1) throw new Error("match-move-finished");
+      return {
+        ok: true,
+        inviteId,
+        matchId,
+        actorUid: playerId,
+        outcome: "superseded",
+        fen: advanced.fen,
+        flatMovesString: advanced.flatMovesString,
+      };
+    },
+    readMatch: (attempt) =>
+      [match, advanced, finished][attempt - 1] ?? finished,
+  });
+  t.after(h.instance.subscribeToAuthChanges(() => {}));
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  h.instance.sendMove("mine", "local", "invite");
+  await settle();
+  assert.deepEqual(h.currentMatch(), advanced);
+  h.instance.sendMove("another", "optimistic", "invite");
+  await settle();
+  assert.equal(h.currentMatch()?.fen, "optimistic");
+  h.authChange({ uid: "login", generation: "replacement" });
+  h.instance.onVerifiedProfileApplied("login", canonicalProfile());
+  t.mock.timers.tick(3_000);
+  await settle();
+  assert.deepEqual(h.currentMatch(), finished);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(submissions, 2);
+});
+
+for (const stage of [
+  "cooldown",
+  "profile refresh",
+  "sign-in",
+  "bootstrap",
+  "bootstrap with a rejected resignation",
+]) {
+  test(`a superseded move recovers without input after a same-UID login change during ${stage}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const pending = deferred();
+    const reading = stage.startsWith("bootstrap");
+    const advanced = {
+      ...match,
+      fen: "advanced",
+      flatMovesString: "mine-next",
+    };
+    const h = harness({
+      submitMove: async ({ inviteId, matchId, playerId }) => ({
+        ok: true,
+        inviteId,
+        matchId,
+        actorUid: playerId,
+        outcome: "superseded",
+        fen: advanced.fen,
+        flatMovesString: advanced.flatMovesString,
+      }),
+      surrender() {
+        throw new Error("unavailable");
+      },
+      read: async (attempt) => {
+        if (reading && attempt === 2) await pending.promise;
+        return response();
+      },
+      readMatch: (attempt) => (attempt === 1 ? match : advanced),
+    });
+    t.after(() => pending.resolve());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    if (stage === "sign-in")
+      t.mock.method(h.instance, "signIn", async () => {
+        await pending.promise;
+        return "login";
+      });
+    const delayed = stage === "cooldown" || stage === "profile refresh";
+    if (delayed)
+      required(h.instance["live"]).round().nextRecoveryAt = Date.now() + 3_000;
+    h.instance.sendMove("mine", "local", "invite");
+    await settle();
+    assert.equal(h.currentMatch()?.fen, "local");
+    assert.equal(h.events.bootstrapReads.length, reading ? 2 : 1);
+    const rejected = stage === "bootstrap with a rejected resignation";
+    if (rejected) {
+      assert.equal(h.instance.surrender(), true);
+      await settle();
+      assert.equal(h.currentMatch()?.status, "surrendered");
+    }
+    h.authChange({ uid: "login", generation: "replacement" });
+    if (stage === "profile refresh")
+      h.instance.onVerifiedProfileApplied("login", canonicalProfile());
+    if (reading)
+      assert.equal(required(h.events.bootstrapReads[1]).signal?.aborted, true);
+    if (delayed) {
+      t.mock.timers.tick(2_999);
+      await settle();
+      assert.equal(h.events.bootstrapReads.length, 1);
+      t.mock.timers.tick(1);
+    }
+    pending.resolve();
+    await settle();
+    assert.equal(h.events.surrenders.length, rejected ? 1 : 0);
+    assert.deepEqual(h.currentMatch(), advanced);
+    assert.deepEqual(h.events.recoveredMatches, [match, advanced]);
+    assert.equal(h.events.bootstrapReads.length, reading ? 3 : 2);
+    assert.equal(h.instance.canSendMove("invite"), true);
+  });
+}
+
+for (const stage of ["submission", "cooldown", "sign-in", "bootstrap"]) {
+  test(`a rejected resignation alone recovers after a same-UID login change during ${stage}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const pending = deferred();
+    const h = harness({
+      async surrender() {
+        if (stage === "submission") await pending.promise;
+        throw new Error("unavailable");
+      },
+      async read(attempt) {
+        if (stage === "bootstrap" && attempt === 2) await pending.promise;
+        return response();
+      },
+    });
+    t.after(() => pending.resolve());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    if (stage === "cooldown")
+      required(h.instance["live"]).round().nextRecoveryAt = Date.now() + 3_000;
+    if (stage === "sign-in")
+      t.mock
+        .method(h.instance, "signIn")
+        .mock.mockImplementationOnce(async () => {
+          await pending.promise;
+          return "login";
+        });
+
+    assert.equal(h.instance.surrender(), true);
+    const failure = assert.rejects(
+      h.instance.finishMatch(),
+      stage === "submission" ? /authentication-changed/ : /unavailable/,
+    );
+    await settle();
+    assert.equal(h.events.surrenders.length, 1);
+    assert.equal(h.currentMatch()?.status, "surrendered");
+    assert.equal(h.instance.canSendMove("invite"), false);
+    assert.equal(h.events.bootstrapReads.length, stage === "bootstrap" ? 2 : 1);
+    h.authChange({ uid: "login", generation: "replacement" });
+    if (stage === "submission") pending.resolve();
+    await failure;
+    if (stage === "bootstrap")
+      assert.equal(required(h.events.bootstrapReads[1]).signal?.aborted, true);
+    if (stage === "cooldown") {
+      t.mock.timers.tick(2_999);
+      await settle();
+      assert.equal(h.events.bootstrapReads.length, 1);
+      t.mock.timers.tick(1);
+    }
+    await settle();
+    assert.equal(h.currentMatch()?.status, "active");
+    pending.resolve();
+    await settle();
+    required(h.channel()).emit(snapshot({ revision: 2 }));
+    await settle();
+    assert.equal(h.events.surrenders.length, 1);
+    assert.equal(h.events.bootstrapReads.length, stage === "bootstrap" ? 3 : 2);
+    assert.deepEqual(h.events.recoveredMatches, [match, match]);
+    assert.equal(h.instance.canSendMove("invite"), true);
+  });
+}
+
+for (const stage of ["cooldown", "sign-in"]) {
+  test(`a rejected resignation recovers after session replacement during the previous recovery's ${stage}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const advanced = { ...match, fen: "advanced", flatMovesString: "next" };
+    const h = harness({
+      readMatch: (attempt) => (attempt === 1 ? match : advanced),
+      surrender() {
+        throw new Error("unavailable");
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const previous = deferred();
+    const current = deferred();
+    const signIn = t.mock.method(h.instance, "signIn", async () => {
+      await current.promise;
+      return "login";
+    });
+    if (stage === "sign-in")
+      signIn.mock.mockImplementationOnce(async () => {
+        await previous.promise;
+        return "login";
+      });
+    const live = required(h.instance["live"]);
+    live.round().nextRecoveryAt = Date.now() + 3_000;
+    required(h.events.deliveries[0]).reconcile(advanced);
+    if (stage === "sign-in") t.mock.timers.tick(3_000);
+    h.authChange({ uid: "login", generation: "replacement" });
+    assert.equal(h.instance.surrender(), true);
+    await settle();
+    previous.resolve();
+    t.mock.timers.tick(3_000);
+    await settle();
+    required(h.channel()).emit(snapshot({ revision: 2 }));
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 1);
+    assert.equal(signIn.mock.callCount(), stage === "sign-in" ? 2 : 1);
+    current.resolve();
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.deepEqual(h.currentMatch(), advanced);
+    assert.equal(h.instance.canSendMove("invite"), true);
+  });
+}
+
+test("a replacement login can recover a rejected resignation during the previous bootstrap read", async (t) => {
+  const pending = deferred();
+  const advanced = { ...match, fen: "advanced", flatMovesString: "next" };
+  const h = harness({
+    read: async (attempt) => {
+      if (attempt === 2) await pending.promise;
+      return response();
+    },
+    readMatch: (attempt) => (attempt === 1 ? match : advanced),
+    surrender() {
+      throw new Error("unavailable");
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  t.after(h.instance.subscribeToAuthChanges(() => {}));
+  t.after(() => pending.resolve());
+  await h.connect();
+  required(h.events.deliveries[0]).reconcile(advanced);
+  await settle();
+  const stale = required(h.events.bootstrapReads[1]);
+  h.authChange({ uid: "login", generation: "replacement" });
+  assert.equal(h.instance.surrender(), true);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(stale.signal?.aborted, true);
+  assert.deepEqual(h.currentMatch(), advanced);
+  const current = h.context();
+  pending.resolve();
+  await settle();
+  assert.deepEqual(h.context(), current);
+  assert.equal(h.instance.canSendMove("invite"), true);
+});
+
 test("a failed resignation during metadata backoff recovers without a socket update", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   const { metadataChannel, emit, wake } = createMetadataFeed();
@@ -2188,11 +2462,12 @@ test("pending hosts observe a guest arrival and retain their existing wager snap
   assert.deepEqual(h.context(), current);
   assert.deepEqual(h.events.observed, [["guest", "invite"]]);
   assert.ok(h.events.ui.includes("reactions-woke"));
+  assert.ok(!h.events.ui.includes("join-hidden"));
   assert.equal(h.wager(), originalWager);
   h.instance.detachFromMatchSession();
 });
 
-test("pending watchers re-resolve their role when another player takes the guest slot", async () => {
+test("a filled invitation hides Join Game before the new watch bootstrap resolves", async () => {
   const h = harness({
     initial: response(snapshot({ guestId: null }), {
       actorUid: null,
@@ -2200,18 +2475,69 @@ test("pending watchers re-resolve their role when another player takes the guest
     }),
   });
   await h.connect();
+  assert.ok(h.events.ui.includes("join-button"));
+  h.events.ui.length = 0;
   h.setResponse(
     response(snapshot({ revision: 2 }), { actorUid: null, role: "watch" }),
   );
   required(h.channel()).emit(snapshot({ revision: 2 }));
+  assert.deepEqual(h.events.ui, ["join-hidden"]);
+  assert.equal(h.context()?.canWrite, false);
   await settle();
   assert.equal(h.events.bootstrapReads.length, 2);
   assert.equal(h.events.bootstrapReads.at(-1)?.loginUid, "login");
   assert.equal(h.events.bootstrapReads.at(-1)?.inviteId, "invite");
   assert.equal(h.context()?.role, "watch");
   assert.ok(h.events.ui.includes("watch"));
-  assert.ok(h.events.ui.includes("join-button"));
+  assert.ok(!h.events.ui.includes("join-button"));
+  assert.ok(!h.events.ui.includes("join-request"));
   h.instance.detachFromMatchSession();
+});
+
+test("a same-UID session replacement resumes a filled invite's pending watch bootstrap", async (t) => {
+  const initial = response(snapshot({ guestId: null }), {
+    role: "watch",
+    actorUid: null,
+  });
+  const paired = response(snapshot({ revision: 2 }), initial.viewer);
+  const pending = deferred();
+  const { metadataChannel, emit } = createMetadataFeed();
+  const h = harness({
+    initial,
+    metadataChannel,
+    async read(attempt) {
+      if (attempt === 1) return initial;
+      if (attempt === 2) await pending.promise;
+      return paired;
+    },
+  });
+  t.after(() => pending.resolve());
+  t.after(h.instance.subscribeToAuthChanges(() => {}));
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  emit(paired.snapshot);
+  await settle();
+  assert.equal(h.events.ui.at(-1), "join-hidden");
+  const stale = required(h.events.bootstrapReads[1]);
+  h.sessionAuth.emit(h.sessionAuth.currentUser);
+  await settle();
+  assert.equal(stale.signal?.aborted, false);
+  assert.equal(h.events.bootstrapReads.length, 2);
+
+  h.authChange({ uid: "login", generation: "replacement" });
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(stale.signal?.aborted, true);
+  assert.ok(h.events.ui.includes("watch"));
+  assert.equal(h.context()?.canWrite, false);
+  const current = h.context();
+  pending.resolve();
+  await settle();
+  assert.deepEqual(h.context(), current);
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.ok(!h.events.ui.includes("join-request"));
+  assert.deepEqual(h.events.ensuredMatches, []);
+  assert.deepEqual(h.events.errors, []);
 });
 
 test("a same-revision guest viewer supersedes a delayed watch bootstrap only once", async () => {
@@ -2240,6 +2566,8 @@ test("a same-revision guest viewer supersedes a delayed watch bootstrap only onc
   channel.emit(paired.snapshot);
   await settle();
   assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.events.ui.at(-1), "join-hidden");
+  assert.equal(h.context()?.canWrite, false);
   channel.emit(paired.snapshot, paired.viewer);
   channel.emit(paired.snapshot, { ...paired.viewer });
   await settle();

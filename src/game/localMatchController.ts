@@ -7,13 +7,7 @@ import type { StoredGameVariant } from "./gameVariants";
 import type { Problem } from "../content/problems";
 import { legacyDefaultGameVariant } from "./gameVariants";
 
-type LocalMatchDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  | "setEndMatchConfirmed"
-  | "setEndMatchVisible"
-  | "showVoiceReactionButton"
-  | "showWaitingStateText"
-> & {
+type LocalMatchDependencies = {
   Board: Pick<
     BoardRenderer,
     "resetForNewGame" | "setBoardFlipped" | "showOpponentAsBotPlayer"
@@ -41,7 +35,6 @@ type LocalMatchDependencies = Pick<
   playerSideColor: MonsRules.Color;
   activeBoardShouldBeFlipped(): boolean;
   applyGameSeedToCurrentGame(seed: GameSeed): void;
-  applyGameplayControlsPreset(preset: "puzzle" | "localMatch"): void;
   automove(): void;
   baseBoardShouldBeFlipped(): boolean;
   batchGameControlsUpdates<T>(work: () => T): T;
@@ -54,7 +47,6 @@ type LocalMatchDependencies = Pick<
   setNewBoard(flashback: boolean): void;
   syncInviteBotIntoLocalGameButton(): void;
   triggerMoveHistoryPopupReload(): void;
-  updateUndoButtonBasedOnGameState(): void;
 };
 
 export function createLocalMatch(deps: LocalMatchDependencies) {
@@ -76,7 +68,6 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
     session.beginLocalMatch(mode);
     remoteMoveSync.resetProgress();
     matchTimers.reset(null);
-    deps.applyGameplayControlsPreset("localMatch");
   }
 
   function startFreshLocalMatch() {
@@ -92,17 +83,13 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
         ? MonsRules.Color.Black
         : MonsRules.Color.White;
       initializeLocalMatch("local");
-      deps.showVoiceReactionButton(false);
-      deps.setEndMatchVisible(false);
-      deps.setEndMatchConfirmed(false);
-      deps.showWaitingStateText("");
       Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
       Board.resetForNewGame();
       deps.applyGameSeedToCurrentGame(
         deps.buildGameSeedForStoredVariant(legacyDefaultGameVariant),
       );
+      session.refreshControls();
       deps.setNewBoard(false);
-      deps.updateUndoButtonBasedOnGameState();
       deps.syncInviteBotIntoLocalGameButton();
       deps.triggerMoveHistoryPopupReload();
     });
@@ -112,20 +99,19 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
     return deps.batchGameControlsUpdates(() => {
       const nextSeed = deps.buildRandomGameSeed();
       deps.ensureLocalRematchSeriesInitialized();
-      initializeLocalMatch("bot");
-      Board.setBoardFlipped(botColor === MonsRules.Color.White);
-      Board.showOpponentAsBotPlayer();
-      Board.resetForNewGame();
-      deps.applyGameSeedToCurrentGame(nextSeed);
-      deps.setNewBoard(false);
       deps.botPlayerColor = botColor;
       deps.playerSideColor =
         botColor === MonsRules.Color.White
           ? MonsRules.Color.Black
           : MonsRules.Color.White;
-      deps.showVoiceReactionButton(true);
+      initializeLocalMatch("bot");
+      Board.setBoardFlipped(botColor === MonsRules.Color.White);
+      Board.showOpponentAsBotPlayer();
+      Board.resetForNewGame();
+      deps.applyGameSeedToCurrentGame(nextSeed);
+      session.refreshControls();
+      deps.setNewBoard(false);
       session.lastBotMoveTimestamp = 0;
-      deps.updateUndoButtonBasedOnGameState();
       deps.syncInviteBotIntoLocalGameButton();
       if (deps.game.activeColor === deps.botPlayerColor) {
         deps.automove();
@@ -145,10 +131,7 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
   };
 }
 
-type RematchActionDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  "setEndMatchVisible"
-> & {
+type RematchActionDependencies = {
   connection: Pick<GameConnectionPort, "sendRematchProposal">;
   session: GameSessionState;
   botPlayerColor: MonsRules.Color;
@@ -204,7 +187,6 @@ export function createRematchAction(deps: RematchActionDependencies) {
       return connection.sendRematchProposal(() => {
         session.transition({ isWaitingForRematchResponse: true });
         deps.enterWaitingLiveView();
-        deps.setEndMatchVisible(false);
       });
     });
   }

@@ -29,16 +29,7 @@ export function createMatchReplay(deps: {
   });
 }
 
-type MatchUpdatesDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  | "setAutomatchVisible"
-  | "setAutomoveActionEnabled"
-  | "setAutomoveActionVisible"
-  | "setBotGameOptionVisible"
-  | "setInviteLinkActionVisible"
-  | "setNavigationListButtonVisible"
-  | "showMoveHistoryButton"
-> & {
+type MatchUpdatesDependencies = {
   Board: Pick<
     BoardRenderer,
     | "setupPlayerId"
@@ -86,9 +77,7 @@ type MatchUpdatesDependencies = Pick<
     pair: HistoricalMatchPair,
   ): InitialGameHydration | null;
   prepareLiveBoardView(mode: "activeLive" | "waitingLive"): void;
-  syncOnlineRematchControls(): void;
   triggerMoveHistoryPopupReload(): void;
-  updateUndoButtonBasedOnGameState(): void;
 };
 
 type ObservedPlayer = { uid: string; match: Match };
@@ -120,15 +109,15 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     session.resetReconnectRequest();
     if (session.boardViewMode !== "historicalView") {
       Board.stopMonsBoardAsDisplayAnimations();
-      deps.setAutomoveActionVisible(false);
-      deps.showMoveHistoryButton(false);
-      deps.setInviteLinkActionVisible(false);
-      deps.setAutomatchVisible(false);
-      deps.setBotGameOptionVisible(false);
-      deps.setNavigationListButtonVisible(false);
     }
     const wasWaitingForRematchResponse = session.isWaitingForRematchResponse;
-    session.transition({ isWaitingForRematchResponse: false });
+    session.transition({
+      phase: "playing",
+      loadStatus: "ready",
+      isWaitingForRematchResponse: false,
+      ending: false,
+      hasHistory: hydration.kind === "trusted",
+    });
     if (
       wasWaitingForRematchResponse &&
       session.boardViewMode === "historicalView"
@@ -158,11 +147,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
       !session.isWatchOnly &&
       !session.isGameOver &&
       deps.game.winner === undefined;
-    if (session.isReconnect) {
-      deps.updateUndoButtonBasedOnGameState();
-      if (canPlay) deps.setAutomoveActionEnabled(true);
-    }
-    deps.syncOnlineRematchControls();
+    session.refreshControls();
     deps.markMainGameContentReady(canPlay);
     if (
       current() &&

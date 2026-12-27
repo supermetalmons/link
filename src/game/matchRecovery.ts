@@ -1,24 +1,11 @@
 import type { BoardRenderer } from "./board";
 import type * as MonsRules from "mons-rules";
-import { PrimaryActionType } from "../ui/controls/primaryAction";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
 import type { Match } from "../connection/connectionModels";
 
-type MatchRecoveryDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  | "disableAndHideUndoResignAndTimerControls"
-  | "hideTimerButtons"
-  | "setAutomatchVisible"
-  | "setAutomatchWaitingState"
-  | "setEndMatchVisible"
-  | "setHomeVisible"
-  | "setInviteLinkActionVisible"
-  | "setWatchOnlyVisible"
-  | "showPrimaryAction"
-  | "showVoiceReactionButton"
-  | "showWaitingStateText"
-> & {
+type MatchRecoveryDependencies = {
+  hideTimerButtons(): void;
   Board: Pick<
     BoardRenderer,
     | "hideTimerCountdownDigits"
@@ -68,10 +55,7 @@ type MatchRecoveryDependencies = Pick<
 
 export function createMatchRecovery(deps: MatchRecoveryDependencies) {
   const { Board, connection, matchTimers, rematchViewing, session } = deps;
-  function setGameLoadStatus(
-    status: "ready" | "not-found" | "retrying" | "unavailable",
-  ) {
-    if (status === "ready") return deps.showWaitingStateText("");
+  function setGameLoadStatus(status: "not-found" | "retrying" | "unavailable") {
     return deps.batchGameControlsUpdates(() => {
       session.isWaitingForInviteToGetAccepted = false;
       session.isReconnect = true;
@@ -79,28 +63,12 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       if (status !== "retrying") {
         rematchViewing.cancelPendingSelection();
         Board.stopMonsBoardAsDisplayAnimations();
-        if (status === "not-found") {
-          deps.setInviteLinkActionVisible(false);
-          deps.setAutomatchWaitingState(false);
-          deps.setAutomatchVisible(false);
-        }
         deps.clearBoardViewInputs();
         matchTimers.clearCooldown();
         Board.hideTimerCountdownDigits();
         deps.hideTimerButtons();
-        deps.disableAndHideUndoResignAndTimerControls();
-        deps.setWatchOnlyVisible(false);
-        deps.showVoiceReactionButton(false);
-        deps.setEndMatchVisible(false);
       }
-      deps.showPrimaryAction(PrimaryActionType.None);
-      deps.setHomeVisible(true);
-      const messages = {
-        "not-found": "Game not found.",
-        retrying: "",
-        unavailable: "Couldn't load this game. Reload to try again.",
-      };
-      deps.showWaitingStateText(messages[status]);
+      session.transition({ loadStatus: status });
       deps.markMainGameError();
     });
   }
@@ -120,15 +88,20 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       deps.ensureBoardViewInvariants("didRecoverMyMatch:before");
       const shouldRenderLiveBoard =
         !deps.shouldPreserveHistoricalViewForCurrentInvite();
-      session.transition({ mode: "onlinePlayer" });
-      deps.setWatchOnlyVisible(false);
       session.isReconnect = true;
       session.didConnect = false;
+      const changedRound =
+        previousMatchId !== null && previousMatchId !== matchId;
+      const changedSeat =
+        previousMatchId === matchId && deps.playerSideColor !== match.color;
       deps.playerSideColor = match.color;
+      if (paired)
+        session.admitOnlineBoard("onlinePlayer", changedRound, changedSeat);
+      else session.transition({ mode: "onlinePlayer", loadStatus: "ready" });
       const recoveredGame = paired ? null : deps.gameModelFromFen(match.fen);
       if (!paired && !recoveredGame) return;
 
-      if (previousMatchId !== null && previousMatchId !== matchId) {
+      if (changedRound) {
         deps.resetForOnlineRematch();
         if (shouldRenderLiveBoard) session.flashbackMode = false;
       }
@@ -153,7 +126,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
         Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
       }
       if (deps.game.winner !== undefined) {
-        deps.disableAndHideUndoResignAndTimerControls();
+        session.transition({ isGameOver: true });
         Board.hideTimerCountdownDigits();
       }
       deps.verifyMovesIfNeeded(matchId, match.flatMovesString, match.color);

@@ -16,7 +16,7 @@ export type MoveJournalSession = {
   readonly context: MatchRuntimeContext;
   readonly transport: LiveMatchTransport;
   readonly board: { own: Match | null };
-  recover(guard: () => boolean): void;
+  recover(): void;
 };
 
 type Dependencies = {
@@ -80,7 +80,7 @@ export class MoveJournals {
   }
 
   recover(scope: MoveDeliveryScope) {
-    this.deps.live()?.recover(() => this.isCurrent(scope));
+    if (this.isCurrent(scope)) this.deps.live()?.recover();
   }
 
   confirmSurrender(scope: MoveDeliveryScope) {

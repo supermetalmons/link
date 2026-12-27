@@ -7,14 +7,10 @@ import {
   GameplayApiError,
   type MatchCommandOptions,
 } from "../services/gameplayApi";
-import type { SessionUser } from "../session/sessionAuth";
 import type { PlayerProfile } from "./connectionModels";
 import type { LiveMatchBoard } from "./liveMatchBoard";
+import type { LiveMatchRound } from "./liveMatchRound";
 import { hasSurrenderOrTimerResult, matchPairState } from "./matchCompletion";
-import {
-  refreshMatchProfiles,
-  type RatingSession,
-} from "./matchProfileRefresh";
 import type {
   MatchRuntimeContext,
   WritableMatchRuntimeContext,
@@ -33,21 +29,6 @@ export type PendingSurrender = {
   cancelEnd?: () => void;
 };
 
-type ClaimBoard = Pick<
-  LiveMatchBoard,
-  | "captureRecovery"
-  | "confirmTimerClaim"
-  | "resultPendingOrApplied"
-  | "snapshot"
->;
-
-type PendingTimerClaim = {
-  user: SessionUser;
-  promise: Promise<ClaimMatchVictoryByTimerResponse>;
-  readonly dispatched: boolean;
-  currentBoard(): ClaimBoard | null;
-};
-
 function hasPartialResult(snapshot: MatchSyncSnapshot) {
   const { hostMatch, guestMatch } = snapshot;
   if ((hostMatch && guestMatch) || !hasSurrenderOrTimerResult(snapshot))
@@ -56,14 +37,14 @@ function hasPartialResult(snapshot: MatchSyncSnapshot) {
   return record?.timer.state !== "finished" || record.status !== "surrendered";
 }
 
-function captureClaimRecovery(claim: PendingTimerClaim) {
-  const original = claim.currentBoard();
+function captureClaimRecovery(round: LiveMatchRound) {
+  const original = round.currentBoard();
   if (!original) return;
   const reconcile = original.captureRecovery();
   if (!reconcile) return;
   const revision = original.snapshot?.revision ?? -1;
   return (snapshot: MatchSyncSnapshot, terminal: boolean) => {
-    const board = claim.currentBoard();
+    const board = round.currentBoard();
     if (board === original) return reconcile(snapshot);
     const latest = board?.snapshot;
     if (
@@ -96,18 +77,6 @@ type TokenProvider = ReturnType<
   MoveJournalSession["transport"]["tokenProvider"]
 >;
 
-type RatingState =
-  | "initial"
-  | "playing"
-  | "done"
-  | NonNullable<ReturnType<typeof refreshMatchProfiles>>;
-
-type RatingRecovery = {
-  opponentUid: string;
-  user: SessionUser | null;
-  state: RatingState;
-};
-
 class StaleMatchCommand extends GameplayApiError {
   constructor() {
     super("aborted", "request-aborted");
@@ -121,11 +90,11 @@ function writable(
 }
 
 export function createLiveMatchCommands(
-  session: MoveJournalSession &
-    RatingSession & {
-      board: ClaimBoard;
-      opponentId(actorUid: string): string;
-    },
+  session: MoveJournalSession & {
+    board: LiveMatchBoard;
+    round(): LiveMatchRound;
+    opponentId(actorUid: string): string;
+  },
   deps: LiveMatchCommandDependencies,
 ) {
   if (!writable(session.context)) return null;
@@ -135,33 +104,13 @@ export function createLiveMatchCommands(
   const { journals, pendingSurrenders, wagers } = deps;
   const scope = moveScope(context);
   const key = moveDeliveryStorageKey(scope);
-  let pendingTimerClaim: PendingTimerClaim | undefined;
   let checkedCompletionRevision = -1;
-  let ratings: RatingState = "initial";
-  let ratingUser: SessionUser | null = null;
-
-  function isRatingSessionActive() {
-    return (
-      isActive() &&
-      (ratingUser === null || ratingUser === services.sessionAuth.currentUser)
-    );
-  }
 
   function refreshProfiles() {
-    if (
-      typeof ratings !== "string" ||
-      ratings === "done" ||
-      !isRatingSessionActive() ||
-      !deps.isProfileActor()
-    )
-      return;
-    ratingUser = services.sessionAuth.currentUser;
-    ratings =
-      refreshMatchProfiles(
-        session,
-        session.opponentId(actorUid),
-        deps.ratingProfile,
-      ) ?? "done";
+    if (isActive() && deps.isProfileActor())
+      session
+        .round()
+        .refreshRatings(session.opponentId(actorUid), deps.ratingProfile);
   }
 
   function observeCompletion(snapshot: MatchSyncSnapshot) {
@@ -170,16 +119,17 @@ export function createLiveMatchCommands(
       snapshot.revision <= checkedCompletionRevision
     )
       return;
+    const round = session.round();
     const initial = checkedCompletionRevision < 0;
     if (snapshot.hostMatch && snapshot.guestMatch)
       checkedCompletionRevision = snapshot.revision;
     const phase = matchPairState(snapshot);
     if (phase === "completed") {
       wagers.trackMatchEnd(context);
-      if (!initial || ratings === "playing") refreshProfiles();
+      if (!initial || round.ratingStatus === "playing") refreshProfiles();
       return;
     }
-    if (ratings === "initial") ratings = "playing";
+    round.startPlaying();
     if (!initial || phase !== "ongoing") return;
     const actor =
       actorUid === snapshot.hostPlayerId
@@ -280,33 +230,16 @@ export function createLiveMatchCommands(
     }
   }
 
-  function startTimer() {
-    return timerCommand(
+  async function startTimer() {
+    const round = session.round();
+    if (!round.user) return { ok: false } as const;
+    const result = await timerCommand(
       "Error starting a timer:",
       services.startMatchTimerViaApi,
     );
-  }
-
-  const currentBoard = () => (isActive() ? board : null);
-
-  function followTimerClaim(claim: PendingTimerClaim) {
-    if (!isActive() || claim.user !== services.sessionAuth.currentUser) return;
-    pendingTimerClaim = claim;
-    claim.currentBoard = currentBoard;
-    const finish = (accepted: boolean) => {
-      if (pendingTimerClaim !== claim) return;
-      pendingTimerClaim = undefined;
-      if (
-        accepted &&
-        isActive() &&
-        claim.user === services.sessionAuth.currentUser
-      )
-        board.confirmTimerClaim();
-    };
-    void claim.promise.then(
-      (result) => finish(result.ok),
-      () => finish(false),
-    );
+    return result.ok && round.acceptTimer(result.timer)
+      ? result
+      : ({ ok: false } as const);
   }
 
   function claimVictoryByTimer(): Promise<
@@ -315,10 +248,10 @@ export function createLiveMatchCommands(
     return timerCommand(
       "Error claiming victory by timer:",
       (request, token, options) => {
-        const user = services.sessionAuth.currentUser;
-        if (!user) throw new StaleMatchCommand();
-        if (pendingTimerClaim?.user === user) {
-          return pendingTimerClaim.promise.catch((error: unknown) => {
+        const round = session.round();
+        if (!round.user) throw new StaleMatchCommand();
+        if (round.pendingTimerClaim) {
+          return round.pendingTimerClaim.promise.catch((error: unknown) => {
             if (!(error instanceof StaleMatchCommand)) throw error;
             options.assertCanSend?.();
             token.assertCurrentUser();
@@ -338,7 +271,10 @@ export function createLiveMatchCommands(
               cancelEnd?.();
               throw error;
             }
-            const reconcile = captureClaimRecovery(pending);
+            const reconcile =
+              round.pendingTimerClaim === pending
+                ? captureClaimRecovery(round)
+                : undefined;
             if (cancelEnd || reconcile) {
               const result = await readMatchEndAfterError(
                 request.opponentId,
@@ -357,16 +293,14 @@ export function createLiveMatchCommands(
             }
             throw error;
           });
-        const pending: PendingTimerClaim = {
-          user,
+        const pending = {
           promise: claim,
           get dispatched() {
             return dispatched;
           },
-          currentBoard,
         };
         const cancelEnd = wagers.trackMatchEnd(context, claim);
-        followTimerClaim(pending);
+        round.trackClaim(pending);
         return claim;
       },
     );
@@ -443,7 +377,7 @@ export function createLiveMatchCommands(
           ...log,
           error: error instanceof Error ? error.message : String(error),
         });
-        session.recover(requestIsCurrent);
+        session.recover();
       })
       .finally(() => {
         if (pendingSurrenders.get(key) === attempt)
@@ -468,42 +402,21 @@ export function createLiveMatchCommands(
 
   return {
     context,
-    get pendingTimerClaim() {
-      return pendingTimerClaim?.dispatched ? pendingTimerClaim : undefined;
-    },
-    followTimerClaim,
-    get ratingRecovery(): RatingRecovery | undefined {
-      if (!isRatingSessionActive()) return undefined;
-      return {
-        opponentUid: session.opponentId(actorUid),
-        user: ratingUser,
-        state: ratings,
-      };
-    },
-    resumeRatings(previous: RatingRecovery) {
-      const opponentUid = session.opponentId(actorUid);
-      if (previous.opponentUid !== opponentUid) {
+    onAuthChange() {
+      const pending = pendingSurrenders.get(key);
+      if (!pending || board.own?.status !== "surrendered") return;
+      const user = services.sessionAuth.currentUser;
+      void pending.promise.catch(() => {
         if (
-          context.role === "host" &&
-          !previous.opponentUid &&
-          previous.state === "playing"
+          user === services.sessionAuth.currentUser &&
+          board.own?.status === "surrendered"
         )
-          ratings = "playing";
-        return;
-      }
-      ratingUser = previous.user;
-      ratings = previous.state;
-      if (
-        typeof ratings !== "string" &&
-        !ratings.resume(session, deps.ratingProfile)
-      )
-        ratings = "done";
+          session.recover();
+      });
     },
     onProfileReady() {
-      if (ratings === "awaiting-profile") refreshProfiles();
-    },
-    startRematch() {
-      if (ratings === "initial") ratings = "playing";
+      if (session.round().ratingStatus === "awaiting-profile")
+        refreshProfiles();
     },
     observeCompletion,
     afterMoves,

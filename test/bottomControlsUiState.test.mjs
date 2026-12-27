@@ -13,10 +13,11 @@ const {
 const { createGameControlsState, gameControlsReducer } =
   await import("../src/ui/controls/bottomControlsState.ts");
 
-const { PrimaryActionType } =
-  await import("../src/ui/controls/primaryAction.ts");
-
-const config = Object.freeze({ duration: 60, progress: 10, requestDate: 1000 });
+const config = Object.freeze({
+  duration: 60,
+  progress: 10,
+  startedAt: { wallMs: 1000, monotonicMs: 1000 },
+});
 const closedReaction = { mode: "closed", selection: { name: null, count: 0 } };
 /** @type {ReturnType<typeof createBottomControlsUiState>["popups"]["reaction"]} */
 const wagerReaction = {
@@ -285,19 +286,12 @@ test("wager actions require an open picker and closing through each path clears 
 test("game actions delegate timer and confirmation behavior without changing popup state", () => {
   /** @type {Parameters<typeof gameControlsReducer>[1][]} */
   const actions = [
-    { type: "setUndoVisible", visible: true },
-    { type: "setUndoEnabled", enabled: true },
-    { type: "setAutomoveVisible", visible: true },
-    { type: "setAutomoveEnabled", enabled: false },
-    { type: "showResign" },
-    { type: "setPrimaryAction", action: PrimaryActionType.Rematch },
-    { type: "showTimerProgress", config },
-    { type: "enableTimer" },
+    { type: "showTimerProgress", config, enableWhenTargetReached: true },
+    { type: "checkTimerDeadline", now: { wallMs: 61000, monotonicMs: 61000 } },
     { type: "disableTimer" },
     { type: "showVictoryClaim" },
     { type: "disableVictoryClaim" },
     { type: "hideTimers" },
-    { type: "hideGameControls" },
     { type: "setConfirmation", confirmation: "timer" },
   ];
   for (const confirmation of /** @type {const} */ ([
@@ -325,12 +319,18 @@ test("confirmation completion retains synchronous controller callback ordering",
   for (const [actions, expectedMode, enabled] of /** @type {const} */ ([
     [
       [
-        { type: "showTimerProgress", config },
-        { type: "enableTimer" },
+        { type: "showTimerProgress", config, enableWhenTargetReached: true },
+        {
+          type: "checkTimerDeadline",
+          now: { wallMs: 61000, monotonicMs: 61000 },
+        },
         { type: "setConfirmation", confirmation: "timer" },
         { type: "setConfirmation", confirmation: "none" },
-        { type: "showTimerProgress", config },
-        { type: "enableTimer" },
+        { type: "showTimerProgress", config, enableWhenTargetReached: true },
+        {
+          type: "checkTimerDeadline",
+          now: { wallMs: 61000, monotonicMs: 61000 },
+        },
         { type: "showVictoryClaim" },
         { type: "disableTimer" },
       ],
@@ -343,7 +343,7 @@ test("confirmation completion retains synchronous controller callback ordering",
         { type: "setConfirmation", confirmation: "claim" },
         { type: "setConfirmation", confirmation: "none" },
         { type: "showVictoryClaim" },
-        { type: "showTimerProgress", config },
+        { type: "showTimerProgress", config, enableWhenTargetReached: true },
         { type: "disableVictoryClaim" },
       ],
       "progressing",

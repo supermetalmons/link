@@ -2,9 +2,11 @@ import type { Color } from "mons-rules";
 import type { Problem } from "../content/problems";
 import type { RouteState } from "../navigation/routeState";
 import type { Location } from "../utils/gameModels";
-import type { BoardViewMode } from "./boardViewPolicy";
 import {
   createGameControlsContext,
+  createSessionControlFacts,
+  type SessionControlFacts,
+  type BoardViewMode,
   type GameControlsContext,
 } from "./gameControlsModel.ts";
 
@@ -15,7 +17,10 @@ export type PendingAutomatch = {
   cancellation?: Promise<void>;
 };
 
-type SessionView = {
+type SessionView = Pick<
+  SessionControlFacts,
+  "phase" | "hasHistory" | "loadStatus" | "ending" | "matchRepairStalled"
+> & {
   mode: "local" | "bot" | "puzzle" | "watch" | "onlinePlayer" | "spectator";
   selectedProblem: Problem | null;
   boardViewMode: BoardViewMode;
@@ -27,11 +32,19 @@ export type SessionControls = {
   getCurrentSessionId(): number;
   isAwaitingMatchResult(): boolean;
   isSeriesEnded(): boolean;
-  updateGameControlsContext(context: GameControlsContext): void;
+  updateGameControlsContext(
+    context: GameControlsContext,
+    facts: SessionControlFacts,
+  ): void;
 };
 
 export class GameSessionState {
   private view: SessionView = {
+    phase: "inactive",
+    loadStatus: "ready",
+    hasHistory: false,
+    ending: false,
+    matchRepairStalled: false,
     mode: "local",
     selectedProblem: null,
     boardViewMode: "activeLive",
@@ -116,7 +129,7 @@ export class GameSessionState {
     return this.closed;
   }
 
-  dispose() {
+  dispose(preserveAutomatch = false) {
     if (this.closed) return;
     this.closed = true;
     const controls = this.controls;
@@ -124,10 +137,16 @@ export class GameSessionState {
     this.cancelRematchScoresPreload?.();
     this.cancelRematchScoresPreload = null;
     if (controls)
-      controls.updateGameControlsContext({
-        ...createGameControlsContext(),
-        sessionId: controls.getCurrentSessionId(),
-      });
+      controls.updateGameControlsContext(
+        {
+          ...createGameControlsContext(),
+          sessionId: controls.getCurrentSessionId(),
+        },
+        {
+          ...createSessionControlFacts(),
+          phase: preserveAutomatch ? "automatch" : "inactive",
+        },
+      );
   }
 
   bindControls(controls: SessionControls) {
@@ -141,27 +160,56 @@ export class GameSessionState {
     this.refreshControls();
   }
 
+  admitOnlineBoard(
+    mode: "onlinePlayer" | "spectator",
+    changedRound = false,
+    changedSeat = false,
+  ) {
+    const changedRole = this.mode !== mode || changedSeat;
+    const preserve =
+      !changedRole && !changedRound && this.view.phase === "playing";
+    if (!preserve) this.didConnect = false;
+    this.transition({
+      mode,
+      phase: preserve ? "playing" : "invite",
+      loadStatus: "ready",
+      hasHistory: changedRound || this.view.hasHistory,
+      ...(changedRole && { isWaitingForRematchResponse: false, ending: false }),
+    });
+  }
+
   refreshControls() {
     const controls = this.controls;
     if (!controls) return;
-    controls.updateGameControlsContext({
-      sessionId: controls.getCurrentSessionId(),
-      isOnlineGame: this.isOnlineGame,
-      isWatchOnly: this.isWatchOnly,
-      isGameWithBot: this.isGameWithBot,
-      isWaitingForRematchResponse: this.isWaitingForRematchResponse,
-      isAwaitingMatchResult:
-        this.isOnlineGame &&
-        !this.isGameOver &&
-        controls.isAwaitingMatchResult(),
-      puzzleMode: this.puzzleMode,
-      isGameOver: this.isGameOver,
-      boardViewMode: this.boardViewMode,
-      isSeriesEnded: controls.isSeriesEnded(),
-      selectedPuzzleId: this.puzzleMode
-        ? (this.selectedProblem?.id ?? null)
-        : null,
-    });
+    controls.updateGameControlsContext(
+      {
+        sessionId: controls.getCurrentSessionId(),
+        didConnect: this.didConnect,
+        isOnlineGame: this.isOnlineGame,
+        isWatchOnly: this.isWatchOnly,
+        isGameWithBot: this.isGameWithBot,
+        isWaitingForRematchResponse: this.isWaitingForRematchResponse,
+        isAwaitingMatchResult:
+          this.isOnlineGame &&
+          !this.isGameOver &&
+          controls.isAwaitingMatchResult(),
+        puzzleMode: this.puzzleMode,
+        isGameOver: this.isGameOver,
+        boardViewMode: this.boardViewMode,
+        isSeriesEnded: controls.isSeriesEnded(),
+        selectedPuzzleId: this.puzzleMode
+          ? (this.selectedProblem?.id ?? null)
+          : null,
+      },
+      {
+        ...createSessionControlFacts(),
+        phase: this.view.phase,
+        hasHistory: this.view.hasHistory,
+        loadStatus: this.view.loadStatus,
+        ending: this.view.ending,
+        matchRepairStalled: this.view.matchRepairStalled,
+      },
+    );
   }
 
   isAutomatchTarget(route?: RouteState): boolean {
@@ -214,6 +262,7 @@ export class GameSessionState {
     this.didStartLocalGame = true;
     this.transition({
       mode,
+      phase: "playing",
       isGameOver: false,
       isWaitingForRematchResponse: false,
     });

@@ -1,8 +1,49 @@
-import type { BoardViewMode } from "./boardViewPolicy";
-import type { GameControlsState } from "../ui/controls/bottomControlsState";
+import type {
+  AutomatchMode,
+  GameControlsState,
+} from "../ui/controls/bottomControlsState";
+
+export type BoardViewMode = "activeLive" | "waitingLive" | "historicalView";
+
+export type SessionControlFacts = {
+  phase:
+    | "inactive"
+    | "lobby"
+    | "snapshot"
+    | "playing"
+    | "invite"
+    | "creatingInvite"
+    | "ownInvite"
+    | "joinable"
+    | "joining"
+    | "automatch";
+  loadStatus: "ready" | "retrying" | "unavailable" | "not-found";
+  isPlayerSideTurn: boolean;
+  canUndo: boolean;
+  canEndMatch: boolean;
+  eventOwned: boolean;
+  hasHistory: boolean;
+  ending: boolean;
+  automovePending: boolean;
+  matchRepairStalled: boolean;
+};
+
+export const createSessionControlFacts = (): SessionControlFacts => ({
+  phase: "inactive",
+  loadStatus: "ready",
+  isPlayerSideTurn: false,
+  canUndo: false,
+  canEndMatch: false,
+  eventOwned: false,
+  hasHistory: false,
+  ending: false,
+  automovePending: false,
+  matchRepairStalled: false,
+});
 
 export type GameControlsContext = {
   sessionId: number;
+  didConnect: boolean;
   isOnlineGame: boolean;
   isWatchOnly: boolean;
   isGameWithBot: boolean;
@@ -21,12 +62,13 @@ export type GameControlsPresentation = {
   endMatchConfirmed: boolean;
   inviteLinkVisible: boolean;
   inviteReadyToCopy: boolean;
+  automatch: AutomatchMode;
   botGameVisible: boolean;
   watchOnlyVisible: boolean;
   homeVisible: boolean;
   navigationDimmed: boolean;
   appearanceDimmed: boolean;
-  navigationVisible: boolean;
+  navigationPhase: "inactive" | "lobby" | "waiting" | "playing";
   waitingText: string;
   matchRepairStalled: boolean;
   voiceReactionVisible: boolean;
@@ -41,6 +83,7 @@ export type GameControlsSnapshot = {
 
 export const createGameControlsContext = (): GameControlsContext => ({
   sessionId: 0,
+  didConnect: false,
   isOnlineGame: false,
   isWatchOnly: false,
   isGameWithBot: false,
@@ -53,28 +96,8 @@ export const createGameControlsContext = (): GameControlsContext => ({
   selectedPuzzleId: null,
 });
 
-export const createGameControlsPresentation = (
-  gameControls: GameControlsState,
-): GameControlsPresentation => ({
-  gameControls,
-  endMatchVisible: false,
-  endMatchConfirmed: false,
-  inviteLinkVisible: false,
-  inviteReadyToCopy: false,
-  botGameVisible: false,
-  watchOnlyVisible: false,
-  homeVisible: false,
-  navigationDimmed: false,
-  appearanceDimmed: false,
-  navigationVisible: false,
-  waitingText: "",
-  matchRepairStalled: false,
-  voiceReactionVisible: false,
-  moveHistoryVisible: false,
-  replayPuzzleVisible: false,
-});
-
 export const wagerActionsReadOnly = (context: GameControlsContext) =>
+  !context.didConnect ||
   context.isWatchOnly ||
   context.isGameOver ||
   context.isAwaitingMatchResult ||

@@ -1323,7 +1323,7 @@ export function createRenderer({
         cancelManagedBoardInterval(countdownInterval);
         countdownInterval = null;
       }
-      updateTimerDisplay(timerSide, seconds);
+      updateTimerDisplay(timerSide, Math.floor(seconds));
     };
     countdownInterval = setManagedBoardInterval(refresh, 1000);
     refresh();

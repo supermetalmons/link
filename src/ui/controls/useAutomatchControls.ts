@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useReducer, useRef } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useEffect,
+  useReducer,
+  useRef,
+} from "react";
 import { connection } from "../../connection/connection";
 import type { NavigationGameItem } from "../../connection/connectionModels";
 import {
@@ -13,8 +19,10 @@ import {
 import { getCurrentRouteState } from "../../navigation/routeState";
 import { soundPlayer } from "../../utils/SoundPlayer";
 import {
-  automatchControlsReducer,
-  createAutomatchControlsState,
+  automatchCancellationReducer,
+  deriveAutomatchControls,
+  initialAutomatchCancellation,
+  type AutomatchMode,
 } from "./bottomControlsState";
 import {
   NAVIGATION_PENDING_CANCEL_INTENT_TTL_MS,
@@ -22,32 +30,37 @@ import {
   hasControlDeadlineElapsed,
 } from "./controlTiming";
 
-type CancelRevealPlan =
-  { mode: "immediate" } | { mode: "delayed"; deadline: number };
-
 type PendingCancelIntent = {
   inviteId: string;
   expiresAt: number;
-  plan: CancelRevealPlan;
+  deadline: number;
 };
 
 export const useAutomatchControls = ({
+  mode,
+  sessionId,
   profileId,
   createProfileRequestGuard,
   setOptimisticPendingAutomatch,
 }: {
+  mode: AutomatchMode;
+  sessionId: number;
   profileId: string;
   createProfileRequestGuard: () => () => boolean;
   setOptimisticPendingAutomatch: (item: NavigationGameItem | null) => void;
 }) => {
-  const [state, dispatch] = useReducer(
-    automatchControlsReducer,
-    undefined,
-    createAutomatchControlsState,
+  const [cancel, dispatch] = useReducer(
+    automatchCancellationReducer,
+    initialAutomatchCancellation,
   );
   const previousProfileId = useRef(profileId);
-  const revealPlanRef = useRef<CancelRevealPlan | null>(null);
+  const cancellationRef = useRef<symbol | null>(null);
   const pendingIntentRef = useRef<PendingCancelIntent | null>(null);
+  const loadingSelectionRef = useRef<{
+    inviteId: string;
+    sessionId: number;
+    isCurrent: () => boolean;
+  } | null>(null);
   const revealTimeoutRef = useRef<number | null>(null);
   const revealDeadlineRef = useRef<number | null>(null);
 
@@ -57,26 +70,27 @@ export const useAutomatchControls = ({
       revealTimeoutRef.current = null;
       decrementLifecycleCounter("uiTimeouts");
     }
-    revealDeadlineRef.current = null;
   }, []);
 
   const clearMatchScope = useCallback(() => {
     clearRevealTimer();
-    revealPlanRef.current = null;
+    revealDeadlineRef.current = null;
   }, [clearRevealTimer]);
 
   const reset = useCallback(() => {
     clearMatchScope();
+    cancellationRef.current = null;
     pendingIntentRef.current = null;
+    loadingSelectionRef.current = null;
   }, [clearMatchScope]);
 
   const tryRevealCancelFromDeadline = useCallback(() => {
     if (!hasControlDeadlineElapsed(revealDeadlineRef.current, Date.now())) {
       return;
     }
-    clearRevealTimer();
-    dispatch({ type: "revealCancel" });
-  }, [clearRevealTimer]);
+    clearMatchScope();
+    dispatch("revealCancel");
+  }, [clearMatchScope]);
 
   useEffect(() => {
     const handleDeadlineCheck = () => {
@@ -95,50 +109,65 @@ export const useAutomatchControls = ({
     };
   }, [tryRevealCancelFromDeadline]);
 
-  useEffect(() => {
-    clearRevealTimer();
-    if (state.waiting && state.visible) {
-      dispatch({ type: "finishCancellation" });
-      const now = Date.now();
-      const plan = revealPlanRef.current ?? {
-        mode: "delayed",
-        deadline: getCancelAutomatchRevealDeadlineMs(null, now),
-      };
-      revealPlanRef.current = plan;
-      if (plan.mode === "immediate" || plan.deadline <= now) {
-        dispatch({ type: "revealCancel" });
-      } else {
-        dispatch({ type: "hideCancel" });
-        revealDeadlineRef.current = plan.deadline;
-        revealTimeoutRef.current = window.setTimeout(() => {
-          revealTimeoutRef.current = null;
-          revealDeadlineRef.current = null;
-          decrementLifecycleCounter("uiTimeouts");
-          dispatch({ type: "revealCancel" });
-        }, plan.deadline - now);
-        incrementLifecycleCounter("uiTimeouts");
-        tryRevealCancelFromDeadline();
-      }
-    } else {
-      clearMatchScope();
-      dispatch({ type: "resetCancel" });
+  useLayoutEffect(() => {
+    const selection = loadingSelectionRef.current;
+    loadingSelectionRef.current = null;
+    if (mode !== "waiting") {
+      const restorePending =
+        mode === "unavailable" &&
+        selection?.sessionId === sessionId &&
+        selection.inviteId === getCurrentRouteState().inviteId &&
+        selection.isCurrent();
+      reset();
+      setOptimisticPendingAutomatch(null);
+      dispatch(restorePending ? "selectPending" : "reset");
+      return;
     }
+
+    const now = Date.now();
+    const intent = pendingIntentRef.current;
+    if (intent && revealDeadlineRef.current === null) {
+      const route = getCurrentRouteState();
+      if (
+        intent.expiresAt >= now &&
+        route.mode === "invite" &&
+        route.inviteId === intent.inviteId
+      )
+        revealDeadlineRef.current = intent.deadline;
+      pendingIntentRef.current = null;
+    }
+    const deadline = revealDeadlineRef.current;
+    if (deadline === null || deadline <= now) {
+      clearMatchScope();
+      dispatch("finishCancellation");
+      dispatch("revealCancel");
+      return;
+    }
+    dispatch("reset");
+    revealTimeoutRef.current = window.setTimeout(() => {
+      clearMatchScope();
+      dispatch("revealCancel");
+    }, deadline - now);
+    incrementLifecycleCounter("uiTimeouts");
+    tryRevealCancelFromDeadline();
     return clearRevealTimer;
   }, [
-    state.waiting,
-    state.visible,
-    state.revealRevision,
-    clearRevealTimer,
+    mode,
+    sessionId,
+    reset,
+    setOptimisticPendingAutomatch,
     clearMatchScope,
+    clearRevealTimer,
     tryRevealCancelFromDeadline,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (previousProfileId.current && previousProfileId.current !== profileId) {
-      dispatch({ type: "finishCancellation" });
+      cancellationRef.current = null;
+      dispatch(mode === "unavailable" ? "reset" : "finishCancellation");
     }
     previousProfileId.current = profileId;
-  }, [profileId]);
+  }, [mode, profileId]);
 
   useEffect(
     () => () => {
@@ -148,48 +177,12 @@ export const useAutomatchControls = ({
     [reset],
   );
 
-  const setWaiting = useCallback(
-    (waiting: boolean) => {
-      if (waiting) {
-        if (revealPlanRef.current === null) {
-          const intent = pendingIntentRef.current;
-          const route = getCurrentRouteState();
-          if (intent && intent.expiresAt < Date.now()) {
-            pendingIntentRef.current = null;
-          } else if (
-            intent &&
-            route.mode === "invite" &&
-            route.inviteId === intent.inviteId
-          ) {
-            revealPlanRef.current = intent.plan;
-            pendingIntentRef.current = null;
-          }
-          revealPlanRef.current ??= { mode: "immediate" };
-        }
-        dispatch({ type: "enterWaiting" });
-        return;
-      }
-      reset();
-      setOptimisticPendingAutomatch(null);
-      dispatch({ type: "leaveWaiting" });
-    },
-    [reset, setOptimisticPendingAutomatch],
-  );
-
-  const setEnabled = useCallback((enabled: boolean) => {
-    dispatch({ type: "setEnabled", enabled });
-  }, []);
-
-  const setVisible = useCallback((visible: boolean) => {
-    dispatch({ type: "setVisible", visible });
-  }, []);
-
   const beginAutomatchFlow = useCallback(
     (options?: { skipSoundInit?: boolean }) => {
       const isAutomatchRequestCurrent = createProfileRequestGuard();
       reset();
       const deadline = getCancelAutomatchRevealDeadlineMs(null, Date.now());
-      revealPlanRef.current = { mode: "delayed", deadline };
+      revealDeadlineRef.current = deadline;
       if (!options?.skipSoundInit) {
         soundPlayer.initializeOnUserInteraction(false);
       }
@@ -197,7 +190,7 @@ export const useAutomatchControls = ({
         pendingIntentRef.current = {
           inviteId,
           expiresAt: Date.now() + NAVIGATION_PENDING_CANCEL_INTENT_TTL_MS,
-          plan: { mode: "delayed", deadline },
+          deadline,
         };
         if (isAutomatchRequestCurrent()) {
           const item =
@@ -205,45 +198,55 @@ export const useAutomatchControls = ({
           if (item) setOptimisticPendingAutomatch(item);
         }
       });
-      dispatch({ type: "beginRequest" });
     },
     [createProfileRequestGuard, reset, setOptimisticPendingAutomatch],
   );
 
   const cancelAutomatch = useCallback(() => {
-    if (state.cancelDisabled) return;
-    dispatch({ type: "requestCancellation" });
-    const profileCurrent = createProfileRequestGuard();
-    void didClickCancelAutomatchButton(
-      () => !profileId || profileCurrent(),
-      () => dispatch({ type: "finishCancellation" }),
-    );
-  }, [state.cancelDisabled, profileId, createProfileRequestGuard]);
+    if (cancel.status !== "ready") return;
+    const cancellation = Symbol();
+    cancellationRef.current = cancellation;
+    dispatch("requestCancellation");
+    const current = () => cancellationRef.current === cancellation;
+    void didClickCancelAutomatchButton(current, () => {
+      if (current()) dispatch("finishCancellation");
+    });
+  }, [cancel.status]);
 
   const selectNavigationGame = useCallback(
     (inviteId: string, isPending: boolean) => {
-      reset();
-      if (isPending) {
-        const plan: CancelRevealPlan = { mode: "immediate" };
-        pendingIntentRef.current = {
-          inviteId,
-          expiresAt: Date.now() + NAVIGATION_PENDING_CANCEL_INTENT_TTL_MS,
-          plan,
-        };
-        revealPlanRef.current = plan;
-        dispatch({ type: "selectPending" });
+      const route = getCurrentRouteState();
+      if (route.inviteId === inviteId) {
+        loadingSelectionRef.current = null;
+        if (!isPending || cancel.status !== "hidden") return;
+        if (mode === "waiting") {
+          reset();
+          dispatch("revealCancel");
+        } else if (mode === "unavailable" && route.autojoin) {
+          dispatch("selectPending");
+        } else if (
+          route.autojoin &&
+          mode === "hidden" &&
+          !connection.getActiveContextSnapshot()
+        ) {
+          loadingSelectionRef.current = {
+            inviteId,
+            sessionId,
+            isCurrent: createProfileRequestGuard(),
+          };
+        }
+        return;
       }
+      reset();
+      dispatch(isPending ? "selectPending" : "reset");
     },
-    [reset],
+    [mode, sessionId, cancel.status, createProfileRequestGuard, reset],
   );
 
   return {
-    state,
+    state: deriveAutomatchControls(mode, cancel),
     beginAutomatchFlow,
     cancelAutomatch,
-    setWaiting,
-    setEnabled,
-    setVisible,
     selectNavigationGame,
     clearMatchScope,
   };

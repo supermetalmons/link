@@ -11,6 +11,18 @@ import { createMatchTimerHarness } from "./fixtures/matchTimerHarness.mjs";
 
 const timer = (turn = 4, deadline = 10_500) => formatMatchTimer(turn, deadline);
 
+/**
+ * @param {number} wallMs
+ * @param {number} monotonicMs
+ */
+const cooldownEvent = (wallMs, monotonicMs) => [
+  "progress",
+  0,
+  MATCH_TIMER_DURATION_SECONDS,
+  true,
+  { startedAt: { wallMs, monotonicMs } },
+];
+
 test("timer stashes follow the inactive color and never cross matches", () => {
   const h = createMatchTimerHarness();
   h.controller.seed("match", [
@@ -18,7 +30,7 @@ test("timer stashes follow the inactive color and never cross matches", () => {
     { color: "black", timer: timer(4, 20_000) },
   ]);
   assert.equal(h.controller.restore(), true);
-  assert.deepEqual(h.events[0], ["countdown", "white", 9]);
+  assert.deepEqual(h.events[0], ["countdown", "white", 9.5]);
   h.context.activeColor = "white";
   h.events.length = 0;
   assert.equal(h.controller.restore(), true);
@@ -77,7 +89,7 @@ for (const mode of ["isReconnect", "isWatchOnly"]) {
       "match",
     );
     assert.equal(h.controller.waitsForStashes(), false);
-    assert.deepEqual(h.events[0], ["countdown", "white", 9]);
+    assert.deepEqual(h.events[0], ["countdown", "white", 9.5]);
     assert.equal(h.timers.size, mode === "isWatchOnly" ? 0 : 1);
   });
 }
@@ -144,54 +156,36 @@ test("live snapshots update history in the background and restore the latest cou
 test("cooldown preserves elapsed progress within a match and turn and resets across either boundary", () => {
   const h = createMatchTimerHarness();
   h.controller.restoreCooldown("match");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    0,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(1_000, 0));
   h.advance(3_500);
   h.context.boardViewMode = "historicalView";
   h.context.boardViewMode = "activeLive";
   h.controller.restoreCooldown("match");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    3.5,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(1_000, 0));
   h.context.turnNumber++;
   h.controller.restoreCooldown("match");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    0,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(4_500, 3_500));
   h.advance(2_000);
   h.controller.restoreCooldown("next");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    0,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(6_500, 5_500));
   h.advance(500_000);
   h.controller.restoreCooldown("next");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    MATCH_TIMER_DURATION_SECONDS,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(6_500, 5_500));
   h.setNow(0);
   h.controller.restoreCooldown("next");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    0,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(6_500, 5_500));
+});
+
+test("a clock correction during history preserves elapsed cooldown time when live play resumes", () => {
+  const h = createMatchTimerHarness();
+  h.controller.startCooldown("match");
+  h.context.boardViewMode = "historicalView";
+  h.advance(5_000);
+  h.setNow(-54_000);
+  h.advance(2_500);
+  h.context.boardViewMode = "activeLive";
+  h.controller.syncTurnCooldown("restore", "match");
+  assert.deepEqual(h.events, [cooldownEvent(1_000, 0)]);
 });
 
 test("the display duration cannot shorten the server's claim deadline", () => {
@@ -209,7 +203,13 @@ test("the display duration cannot shorten the server's claim deadline", () => {
   );
   assert.deepEqual(h.events, [
     ["countdown", "white", MATCH_TIMER_DURATION_SECONDS],
-    ["progress", 0, MATCH_TIMER_DURATION_SECONDS, false],
+    [
+      "progress",
+      0,
+      MATCH_TIMER_DURATION_SECONDS,
+      false,
+      { deadline: { wallMs: deadline, monotonicMs: 90_600 } },
+    ],
   ]);
   const pending = [...h.timers.values()][0];
   assert.equal(required(pending).delay, MATCH_TIMER_DURATION_MS + 400);
@@ -237,7 +237,7 @@ test("a slow clock cannot extend a timer across a refresh or history restore", (
   h.advance(30_000);
   h.controller.setStash("match", "white", { ...running });
   h.controller.restore();
-  assert.deepEqual(h.events.at(-2), ["countdown", "white", 60]);
+  assert.deepEqual(h.events.at(-2), ["countdown", "white", 60.5]);
   assert.equal(required([...h.timers.values()][0]).delay, 60_500);
 
   h.advance(60_000);
@@ -278,7 +278,7 @@ test("a fast clock corrected during play or history restores the full remaining 
 
   h.controller.cancelVictoryClaim();
   h.controller.restore();
-  assert.deepEqual(h.events.at(-2), ["countdown", "white", 80]);
+  assert.deepEqual(h.events.at(-2), ["countdown", "white", 80.5]);
   h.advance(50_500);
   h.controller.recheckClaimDeadline();
   const pending = required([...h.timers.values()][0]);
@@ -329,7 +329,7 @@ test("a wake reschedules the remaining time and unlocks an expired claim only on
 test("a displayed zero does not unlock a claim before the deadline", () => {
   const h = createMatchTimerHarness();
   h.controller.showCountdown(false, timer(4, 1999), "white");
-  assert.deepEqual(h.events[0], ["countdown", "white", 0]);
+  assert.deepEqual(h.events[0], ["countdown", "white", 0.999]);
   assert.equal(required([...h.timers.values()][0]).delay, 999);
 });
 
@@ -348,14 +348,7 @@ test("only the latest failed timer command restores the elapsed cooldown", () =>
   assert.deepEqual(h.events, []);
   latest();
   latest();
-  assert.deepEqual(h.events, [
-    [
-      "progress",
-      MATCH_TIMER_DURATION_SECONDS,
-      MATCH_TIMER_DURATION_SECONDS,
-      true,
-    ],
-  ]);
+  assert.deepEqual(h.events, [cooldownEvent(1_000, 0)]);
 });
 
 test("a late failure cannot replace a newer countdown for the same turn", () => {
@@ -458,10 +451,7 @@ test("an earlier timer leaves the new opponent turn's cooldown available during 
   });
   h.controller.update(false, [opponent], "match");
   assert.equal(h.timers.size, 0);
-  assert.deepEqual(h.events, [
-    ["hideCountdown"],
-    ["progress", 1.5, MATCH_TIMER_DURATION_SECONDS, true],
-  ]);
+  assert.deepEqual(h.events, [["hideCountdown"], cooldownEvent(1_000, 0)]);
 
   h.events.length = 0;
   h.context.boardViewMode = "historicalView";
@@ -471,9 +461,7 @@ test("an earlier timer leaves the new opponent turn's cooldown available during 
   h.context.boardViewMode = "activeLive";
   assert.equal(h.controller.restore(), false);
   h.controller.restoreCooldown("match");
-  assert.deepEqual(h.events, [
-    ["progress", 3.5, MATCH_TIMER_DURATION_SECONDS, true],
-  ]);
+  assert.deepEqual(h.events, [cooldownEvent(1_000, 0)]);
 });
 
 test("malformed and future timers hide controls instead of starting fallback cooldown", () => {
@@ -498,9 +486,7 @@ test("empty stashes choose cooldown only for a live opponent turn without a term
     [{ color: "white", timer: { state: "idle" } }],
     "match",
   );
-  assert.deepEqual(h.events, [
-    ["progress", 0, MATCH_TIMER_DURATION_SECONDS, true],
-  ]);
+  assert.deepEqual(h.events, [cooldownEvent(1_000, 0)]);
   for (const flag of [
     "isGameOver",
     "hasWinner",
@@ -568,12 +554,7 @@ test("reset clears stashes, deferred resolution, cooldown and claim work without
   assert.equal(h.controller.restore(), false);
   assert.deepEqual(h.events, []);
   h.controller.restoreCooldown("match");
-  assert.deepEqual(h.events.pop(), [
-    "progress",
-    0,
-    MATCH_TIMER_DURATION_SECONDS,
-    true,
-  ]);
+  assert.deepEqual(h.events.pop(), cooldownEvent(3_000, 2_000));
   h.controller.setStash("match", "white", MATCH_TIMER_TERMINAL);
   h.controller.restore();
   assert.deepEqual(h.events.pop(), ["terminal", false, "white"]);

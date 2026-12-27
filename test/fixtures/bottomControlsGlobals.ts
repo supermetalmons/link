@@ -1,5 +1,8 @@
 import type { RematchSeriesNavigatorItem } from "../../src/game/gameController.ts";
-import type { GameControlsContext } from "../../src/game/gameControlsModel.ts";
+import type {
+  GameControlsContext,
+  SessionControlFacts,
+} from "../../src/game/gameControlsModel.ts";
 import type { RouteState } from "../../src/navigation/routeState.ts";
 import type { AvailableMaterialsSnapshot } from "../../src/services/availableMaterials.ts";
 
@@ -72,9 +75,12 @@ type BottomControlsHarness = {
   environment: FixtureEnvironment;
   port: typeof import("../../src/ui/controls/bottomControlsPort.ts");
   controlsStore: typeof import("../../src/game/gameControlsStore.ts");
-  applyRouteControlsPreset: typeof import("../../src/game/sessionControls.ts").applyRouteControlsPreset;
-  applyDisposedControlsPreset: typeof import("../../src/game/sessionControls.ts").applyDisposedControlsPreset;
-  applyGameplayControlsPreset: typeof import("../../src/game/sessionControls.ts").applyGameplayControlsPreset;
+  publishSession: (
+    phase: SessionControlFacts["phase"],
+    context?: Partial<GameControlsContext>,
+    facts?: Partial<Omit<SessionControlFacts, "phase">>,
+  ) => void;
+  showPopupControls: () => void;
   run: <T>(callback: () => T) => T;
   render: (profileId?: string | null, authStatus?: string) => void;
   respondAutomatch: (

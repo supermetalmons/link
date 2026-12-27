@@ -1,6 +1,7 @@
 import { createBrowserViteServer, startBrowser } from "./browserViteServer.mjs";
 import {
   canonicalAppearance,
+  canonicalNavigationGame,
   canonicalProfile,
 } from "./fixtures/canonicalData.mjs";
 import {
@@ -20,6 +21,7 @@ import {
   isSocketMoveCommand,
 } from "@mons/shared/game-sessions";
 import { rematchSeriesEnded, selectInviteMatch } from "@mons/shared/rematches";
+import { getNavigationSortBucket } from "@mons/shared/navigation";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
 import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
 import { BOARD_GRID_SIZE } from "../src/game/boardSquareTypes.ts";
@@ -175,7 +177,7 @@ async function createLoadingServer() {
  * @typedef {import("@mons/shared/match-sync").MatchSyncSnapshot} MatchSnapshot
  * @typedef {import("@mons/shared/invite-wagers").InviteWagersSnapshot} WagersSnapshot
  * @typedef {{path: string, query: string, method: string, at: number}} LoadingRequest
- * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, nextMatchSocket(spectatorUid?: string): Promise<void>, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<void[]>, liveRequested: Promise<void>, approvedSocketReady: Promise<void>, legacyClosed: Promise<void[]>, publishMetadata(update: Partial<Metadata>): void, approvePendingRematch(): void, reconnectHost(update?: Partial<MatchSnapshot> & {revision: number}): Promise<void>, publishNextRematch(pair?: {hostMatch?: ReturnType<typeof record>, guestMatch?: MatchSnapshot["guestMatch"]}): Promise<void>, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
+ * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, sessions: Set<string>, registerSession(sessionId: string, uid: string): void, nextMatchSocket(spectatorUid?: string): Promise<void>, requests: LoadingRequest[], sockets: string[], coreSocketsReady: Promise<void[]>, metadataSocketReady: Promise<void>, liveRequested: Promise<void>, approvedSocketReady: Promise<void>, legacyClosed: Promise<void[]>, publishMetadata(update: Partial<Metadata>): void, approvePendingRematch(): void, reconnectHost(update?: Partial<MatchSnapshot> & {revision: number}): Promise<void>, publishNextRematch(pair?: {hostMatch?: ReturnType<typeof record>, guestMatch?: MatchSnapshot["guestMatch"], approved?: boolean}): Promise<void>, publishMatch(update: Partial<MatchSnapshot>): void, publishWagers(update: Partial<WagersSnapshot>): Promise<void>, resources: string[], assetsGate: PromiseWithResolvers<void>, bootstrapGate: PromiseWithResolvers<void>, sessionBootstrapGate: PromiseWithResolvers<void>, extrasGate: PromiseWithResolvers<void>, bootstrapRequested: PromiseWithResolvers<void>, selectedAssetsRequested: PromiseWithResolvers<void>, wagersRequested: PromiseWithResolvers<void>, profilesRequested: PromiseWithResolvers<void>}} LoadingFixtureContext
  * @typedef {{beforeNavigate?: (page: import("playwright").Page) => Promise<void>, inviteId?: string, startFromHome?: boolean, inlineAutomatchBootstrap?: boolean, holdMatchSnapshots?: boolean, apiDelayMs?: number, holdAssets?: boolean, holdBootstrap?: boolean, holdExtras?: boolean, spectator?: boolean, paired?: boolean, pendingRematch?: boolean, healthyCoreSockets?: boolean, stallLive?: boolean, sessionMode?: "fresh" | "restored", sessionBootstrapResult?: unknown, holdSessionBootstrap?: boolean, initialSessionUid?: string, initialSessionStatus?: number, initialSessionGame?: unknown, initialMetadata?: Partial<Metadata>, initialMatch?: Partial<MatchSnapshot>, approvedMatch?: MatchSnapshot, conflictingHostMatch?: ReturnType<typeof record>, onMove?: (command: import("@mons/shared/game-sessions").MoveCommand) => void | import("@mons/shared/game-sessions").SocketMoveReply["result"], historicalPairs?: import("@mons/shared/game-sessions").HistoricalMatchPair[], initialWagers?: WagersSnapshot["wagers"] | null}} LoadingOptions
  */
 /** @param {(context: LoadingFixtureContext) => Promise<void>} run @param {LoadingOptions} [options] */
@@ -709,6 +711,7 @@ async function fixture(
       coreSocketsReady: Promise.all(
         Object.values(channels).map(({ ready }) => ready.promise),
       ),
+      metadataSocketReady: channels.metadata.ready.promise,
       liveRequested: liveRequested.promise,
       approvedSocketReady: approvedSocketReady.promise,
       legacyClosed: Promise.all(
@@ -745,17 +748,18 @@ async function fixture(
       async publishNextRematch({
         hostMatch = record(present(currentMatch.guestMatch).color),
         guestMatch = record(present(currentMatch.hostMatch).color),
+        approved = guestMatch !== null,
       } = {}) {
         const ready = deferred();
         channels.matches.ready = ready;
         const indices = currentMetadata.hostRematches.indices;
         const next = (indices.at(-1) ?? 0) + 1;
-        if (!guestMatch) approvedMatch = { ...currentMatch };
+        if (!approved) approvedMatch = { ...currentMatch };
         currentMatch.matchId = inviteId + next;
         currentMatch.revision = 1;
         currentMatch.hostMatch = hostMatch;
         currentMatch.guestMatch = guestMatch;
-        pendingRematch = guestMatch === null;
+        pendingRematch = !approved;
         currentMetadata.revision++;
         currentMetadata.hostRematches = {
           state: "open",
@@ -1536,6 +1540,29 @@ test(
   },
 );
 
+test(
+  "a spectator sees Finished when opening a completed event game",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page }) => {
+        await page.getByText("5", { exact: true }).waitFor();
+        const status = page.getByRole("button", {
+          name: /^(Watching|Finished)$/,
+        });
+        await status.waitFor();
+        assert.deepEqual(await status.allTextContents(), ["Finished"]);
+      },
+      {
+        spectator: true,
+        healthyCoreSockets: true,
+        initialMetadata: { eventId: "NN3eRzoZo80", eventOwned: true },
+        initialMatch: canonicalScoreMatchPair(),
+      },
+    );
+  },
+);
+
 function hasPendingMoveJournal() {
   return Object.keys(sessionStorage).some((key) =>
     key.includes(":pending-moves:"),
@@ -1588,6 +1615,51 @@ test(
   },
 );
 
+for (const resync of [false, true]) {
+  test(
+    resync
+      ? "synchronizing a clock after reconnect cannot count the same cooldown time twice"
+      : "a same-round reconnect preserves elapsed timer cooldown after the device clock moves backward",
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      await fixture(
+        async ({ page, coreSocketsReady, reconnectHost }) => {
+          await withinDeadline(coreSocketsReady);
+          const timer = page.getByRole("button", {
+            name: "Timer",
+            exact: true,
+          });
+          await timer.waitFor();
+          await page.clock.fastForward(15_000);
+          await page.clock.setSystemTime(
+            await page.evaluate(() => Date.now() - 30_000),
+          );
+          await reconnectHost();
+          assert.equal(await timer.isDisabled(), true);
+          await page.clock.fastForward(45_000);
+          if (resync) {
+            await page.clock.setSystemTime(
+              await page.evaluate(() => Date.now() + 30_000),
+            );
+            await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+          }
+          assert.equal(await timer.isDisabled(), true);
+          await page.clock.fastForward(MATCH_TIMER_DURATION_MS - 60_000 + 1);
+          assert.equal(await timer.isEnabled(), true);
+        },
+        {
+          healthyCoreSockets: true,
+          initialMatch: timerMatch(),
+          beforeNavigate: (page) => page.clock.install(),
+        },
+      );
+    },
+  );
+}
+
 for (const skew of [-300_000, 30_000]) {
   test(
     `synchronizing a ${skew < 0 ? "slow" : "fast"} clock keeps the countdown and claim on the same deadline`,
@@ -1616,6 +1688,63 @@ for (const skew of [-300_000, 30_000]) {
           beforeNavigate: (page) => page.clock.setFixedTime(start + skew),
           healthyCoreSockets: true,
           initialMatch: timerMatch(deadline),
+        },
+      );
+    },
+  );
+}
+
+for (const skew of [30_000, MATCH_TIMER_DURATION_MS]) {
+  test(
+    `correcting a clock ${skew / 1000}s ahead keeps the hourglass in sync with the running timer`,
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          await page
+            .getByRole("button", { name: "Timer", exact: true })
+            .waitFor();
+          const paused = await page.evaluate(() => Date.now() + 1_000);
+          await page.clock.pauseAt(paused);
+          const start = paused - skew;
+          const deadline = start + MATCH_TIMER_DURATION_MS + 500;
+          publishMatch({ revision: 2, ...timerMatch(deadline) });
+          await page.clock.runFor(100);
+          await page
+            .getByText(`${(MATCH_TIMER_DURATION_MS - skew) / 1000}s`, {
+              exact: true,
+            })
+            .waitFor({ timeout: 3000 });
+
+          await page.clock.setSystemTime(start + 10_000);
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+          await page.clock.fastForward(61_000);
+          await page.clock.runFor(100);
+          await page
+            .getByText("19s", { exact: true })
+            .waitFor({ timeout: 3000 });
+          const top = Number(
+            await page.locator("#top-sand-clip rect").getAttribute("height"),
+          );
+          const bottom = Number(
+            await page.locator("#bottom-sand-clip rect").getAttribute("height"),
+          );
+          const remainingMs = (MATCH_TIMER_DURATION_MS * top) / (top + bottom);
+          assert.equal(Math.floor(remainingMs / 1000), 19);
+          const claim = page.getByRole("button", {
+            name: "Claim Victory",
+            exact: true,
+          });
+          assert.equal(await claim.count(), 0);
+          await page.clock.fastForward(19_500);
+          await claim.waitFor({ timeout: 3000 });
+          assert.equal(await claim.isEnabled(), true);
+        },
+        {
+          beforeNavigate: (page) => page.clock.install(),
+          healthyCoreSockets: true,
+          initialMatch: timerMatch(),
         },
       );
     },
@@ -2854,6 +2983,79 @@ test(
   },
 );
 
+for (const spectator of [true, false]) {
+  test(
+    `a ${spectator ? "spectator" : "host"} switching to guest waits for the host record before gaining player controls`,
+    { skip: benchmark, timeout: 60_000 },
+    async () => {
+      await fixture(
+        async ({ page, coreSocketsReady, nextMatchSocket, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          const previous = page.getByRole("button", {
+            name: spectator ? "Watching" : "Timer",
+            exact: true,
+          });
+          const resign = page.getByRole("button", {
+            name: "Resign",
+            exact: true,
+          });
+          const voice = page.getByRole("button", { name: "Voice Reaction" });
+          await previous.waitFor();
+          const headers = { "Access-Control-Allow-Origin": "*" };
+          const guest = { ...viewer, role: "guest", actorUid: guestId };
+          await page.route(`**/invites/${inviteId}/metadata`, (route) =>
+            route.fulfill({
+              headers,
+              json: { ok: true, snapshot: metadata, viewer: guest },
+            }),
+          );
+          await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+            route.fulfill({
+              headers,
+              json: {
+                ...bootstrap,
+                viewer: guest,
+                match: { ...match, revision: 2, hostMatch: null },
+              },
+            }),
+          );
+          const ready = nextMatchSocket();
+          await page.evaluate(() => window.dispatchEvent(new Event("online")));
+          await withinDeadline(ready);
+          await previous.waitFor({ state: "hidden" });
+          assert.equal(
+            await page.getByRole("button", { name: /^(Bot|Undo)$/ }).count(),
+            0,
+          );
+          assert.equal(await resign.count(), 0);
+          assert.equal(await voice.count(), 0);
+          if (!process.env.MONS_LOADING_BUILD)
+            assert.equal(await canWagerInCurrentGame(page), false);
+
+          publishMatch({
+            revision: 3,
+            hostMatch: spectator ? record("white") : timerMatch().hostMatch,
+          });
+          await resign.waitFor();
+          await voice.waitFor();
+          assert.equal(await resign.isEnabled(), true);
+          assert.equal(await voice.isEnabled(), true);
+          if (!process.env.MONS_LOADING_BUILD)
+            assert.equal(await canWagerInCurrentGame(page), true);
+        },
+        {
+          spectator,
+          initialSessionUid: "s".repeat(28),
+          initialMatch: spectator ? {} : timerMatch(),
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          holdExtras: false,
+        },
+      );
+    },
+  );
+}
+
 test(
   "a failed manual join restores Join Game while the guest slot is open",
   { skip: benchmark, timeout: 60_000 },
@@ -2888,6 +3090,66 @@ test(
         );
       },
       { paired: false, spectator: true, holdExtras: false },
+    );
+  },
+);
+
+test(
+  "a filled invitation hides Join Game before and during a rate-limited switch to watching",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({
+        page,
+        metadataSocketReady,
+        publishMetadata,
+        liveRequested,
+        requests,
+      }) => {
+        await withinDeadline(metadataSocketReady);
+        const join = page.getByRole("button", {
+          name: "Join Game",
+          exact: true,
+        });
+        await join.waitFor();
+        const bootstrapPath = `**/invites/${inviteId}/bootstrap*`;
+        await page.route(bootstrapPath, (route) =>
+          route.fulfill({
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: {
+              ...bootstrap,
+              metadata: { ...metadata, revision: 2 },
+              viewer: { ...viewer, role: "watch", actorUid: null },
+              match: { ...match, revision: 2, guestMatch: null },
+            },
+          }),
+        );
+        /** @type {PromiseWithResolvers<import("playwright").Route>} */
+        const pending = Promise.withResolvers();
+        await page.route(bootstrapPath, (route) => pending.resolve(route), {
+          times: 1,
+        });
+        publishMetadata({ revision: 2, guestId });
+        const request = await withinDeadline(pending.promise);
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        assert.equal(await join.count(), 0);
+        const limited = waitForSilentRetry(page);
+        await request.fulfill(rateLimitedBootstrap(10));
+        await limited;
+        assert.equal(await join.isVisible(), false);
+        await page.clock.fastForward(10_000);
+        await withinDeadline(liveRequested);
+        await page.getByRole("button", { name: "Watching" }).waitFor();
+        assert.equal(await join.count(), 0);
+        assert.ok(!requests.some(({ path }) => path === "/invites/join"));
+      },
+      {
+        beforeNavigate: (page) => page.clock.install(),
+        paired: false,
+        spectator: true,
+        healthyCoreSockets: true,
+        holdMatchSnapshots: true,
+      },
     );
   },
 );
@@ -3084,6 +3346,32 @@ test(
         assert.equal(await button("Navigation").isVisible(), true);
       },
       { startFromHome: true },
+    );
+  },
+);
+
+test(
+  "a winning snapshot offers Play Again on load and after flipping the board",
+  { skip: benchmark, timeout: 60_000 },
+  async () => {
+    const { guestMatch } = canonicalScoreMatchPair();
+    await fixture(
+      async ({ page }) => {
+        const button = (/** @type {string} */ name) =>
+          page.getByRole("button", { name, exact: true });
+        const assertFinished = async () => {
+          await button("Play Again").waitFor({ timeout: 3_000 });
+          assert.equal(await button("Play Again").isEnabled(), true);
+          assert.equal(await button("Undo").isVisible(), false);
+          assert.equal(await button("Bot").isVisible(), false);
+        };
+        await page.getByText("5", { exact: true }).waitFor();
+        await assertFinished();
+        await button("Move History").click();
+        await button("Flip Board").click();
+        await assertFinished();
+      },
+      { inviteId: `snapshot/${encodeURIComponent(guestMatch.fen)}` },
     );
   },
 );
@@ -3397,6 +3685,73 @@ for (const sessionMode of /** @type {const} */ (["fresh", "restored"])) {
   );
 }
 
+for (const ok of [false, true]) {
+  test(
+    `Cancel across pending automatch admission ${ok ? "returns home on success" : "allows retry on failure"}`,
+    { skip: benchmark, timeout: 60_000 },
+    async () => {
+      const id = "auto_abcdefghijk";
+      const host = canonicalProfile({ id: "host-profile", username: "Alice" });
+      await fixture(
+        async ({
+          page,
+          bootstrapRequested,
+          bootstrapGate,
+          metadataSocketReady,
+        }) => {
+          const button = (/** @type {string} */ name) =>
+            page.getByRole("button", { name, exact: true });
+          await button("Alice").waitFor();
+          const start = await holdAutomatchStart(page);
+          /** @type {PromiseWithResolvers<import("playwright").Route>} */
+          const cancellation = Promise.withResolvers();
+          await page.route("**/automatch/cancel**", (route) => {
+            if (route.request().method() !== "POST") return route.fallback();
+            cancellation.resolve(route);
+          });
+          try {
+            await button("Automatch").click();
+            await withinDeadline(start.started);
+            await page.clock.fastForward(4_000);
+            start.release();
+            await withinDeadline(bootstrapRequested.promise);
+            await page.clock.fastForward(6_001);
+            await button("Cancel").click();
+            const request = await withinDeadline(cancellation.promise);
+            bootstrapGate.resolve();
+            await withinDeadline(metadataSocketReady);
+            assert.equal(await button("Canceling").isDisabled(), true);
+            await request.fulfill({
+              headers: { "Access-Control-Allow-Origin": "*" },
+              json: { ok },
+            });
+            const next = button(ok ? "Automatch" : "Cancel");
+            await next.waitFor({ timeout: 5000 });
+            assert.equal(await next.isEnabled(), true);
+            assert.equal(await button("Canceling").count(), 0);
+            assert.equal(new URL(page.url()).pathname, ok ? "/" : `/${id}`);
+          } finally {
+            start.release();
+            bootstrapGate.resolve();
+          }
+        },
+        {
+          inviteId: id,
+          startFromHome: true,
+          sessionMode: "restored",
+          paired: false,
+          healthyCoreSockets: true,
+          holdBootstrap: true,
+          beforeNavigate: async (page) => {
+            await page.clock.install();
+            await mockWagerPlayer(page, host, false);
+          },
+        },
+      );
+    },
+  );
+}
+
 test(
   "automatch failure preserves an event reopened with Back and restores the board underneath",
   { skip: benchmark, timeout: 60_000 },
@@ -3565,6 +3920,267 @@ test(
   },
 );
 
+const pendingAutoId = "auto_abcdefghijk";
+
+/** @param {import("playwright").Page} page */
+async function mockPendingAutomatchNavigation(page) {
+  const host = canonicalProfile({ id: "host-profile", username: "Alice" });
+  const pending = canonicalNavigationGame({
+    id: pendingAutoId,
+    inviteId: pendingAutoId,
+    kind: "auto",
+    status: "pending",
+    sortBucket: getNavigationSortBucket("pending"),
+    listSortAtMs: Date.now(),
+    hostLoginId: hostId,
+    automatchStateHint: "pending",
+    isPendingAutomatch: true,
+  });
+  await page.clock.install();
+  const headers = await mockWagerPlayer(page, host, false);
+  await page.route("**/navigation/games/read", (route) =>
+    route.fulfill({
+      headers,
+      json: { ok: true, items: [pending], nextCursor: null, hasMore: false },
+    }),
+  );
+}
+
+/** @param {import("playwright").Page} page */
+async function selectPendingAutomatch(page) {
+  await Promise.all([
+    page.waitForResponse("**/navigation/games/read"),
+    page.getByRole("button", { name: "Navigation" }).click(),
+  ]);
+  await page.getByText("NOW", { exact: true }).click();
+}
+
+for (const status of [429, 404, 200]) {
+  test(
+    `selecting a pending automatch while loading only restores Cancel if unavailable (HTTP ${status})`,
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      /** @type {PromiseWithResolvers<import("playwright").Route>} */
+      const pending = Promise.withResolvers();
+      let reads = 0;
+      await fixture(
+        async ({ page, requests }) => {
+          const request = await withinDeadline(pending.promise);
+          await page.waitForFunction(
+            (key) => !!localStorage.getItem(key),
+            applicationStorageKey("username"),
+          );
+          const cancel = page.getByRole("button", {
+            name: "Cancel",
+            exact: true,
+          });
+          await selectPendingAutomatch(page);
+          assert.equal(await cancel.count(), 0);
+          if (status === 200) {
+            await request.fallback();
+            await page
+              .getByRole("button", { name: "Resign", exact: true })
+              .waitFor();
+          } else {
+            await request.fulfill(
+              status === 429
+                ? rateLimitedBootstrap(60)
+                : {
+                    status,
+                    headers: { "Access-Control-Allow-Origin": "*" },
+                    json: { ok: false, error: "not-found" },
+                  },
+            );
+            await page
+              .getByText(
+                status === 404
+                  ? "Game not found."
+                  : "Couldn't load this game. Reload to try again.",
+                { exact: true },
+              )
+              .waitFor();
+          }
+          assert.equal(await cancel.count(), status === 429 ? 1 : 0);
+          if (status === 429) assert.equal(await cancel.isEnabled(), true);
+          assert.equal(reads, 1);
+          assert.ok(!requests.some(({ path }) => path === "/automatch/cancel"));
+        },
+        {
+          inviteId: pendingAutoId,
+          sessionMode: "restored",
+          sessionBootstrapResult: "missing",
+          healthyCoreSockets: true,
+          holdExtras: false,
+          beforeNavigate: async (page) => {
+            await mockPendingAutomatchNavigation(page);
+            await page.route(
+              `**/invites/${pendingAutoId}/bootstrap*`,
+              (route) => {
+                if (route.request().method() !== "GET") return route.fallback();
+                if (++reads === 1) return pending.resolve(route);
+                return route.fallback();
+              },
+            );
+          },
+        },
+      );
+    },
+  );
+}
+
+for (const status of [429, 404]) {
+  test(
+    status === 429
+      ? "selecting an unavailable pending automatch restores Cancel without retrying bootstrap"
+      : "selecting a missing automatch from a stale pending row keeps Cancel hidden",
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      await fixture(
+        async ({ page, requests }) => {
+          const missing = status === 404;
+          await page
+            .getByText(
+              missing
+                ? "Game not found."
+                : "Couldn't load this game. Reload to try again.",
+              { exact: true },
+            )
+            .waitFor();
+          await page.waitForFunction(
+            (key) => !!localStorage.getItem(key),
+            applicationStorageKey("username"),
+          );
+          const cancel = page.getByRole("button", {
+            name: "Cancel",
+            exact: true,
+          });
+          assert.equal(await cancel.count(), 0);
+          await selectPendingAutomatch(page);
+          assert.equal(await cancel.count(), missing ? 0 : 1);
+          if (!missing) {
+            /** @type {PromiseWithResolvers<import("playwright").Route>} */
+            const pending = Promise.withResolvers();
+            await page.route("**/automatch/cancel", (route) => {
+              if (route.request().method() !== "POST") return route.fallback();
+              pending.resolve(route);
+            });
+            await cancel.click({ timeout: 3000 });
+            const request = await withinDeadline(pending.promise);
+            await selectPendingAutomatch(page);
+            assert.equal(
+              await page
+                .getByRole("button", { name: "Canceling" })
+                .isDisabled(),
+              true,
+            );
+            await request.fulfill({
+              headers: { "Access-Control-Allow-Origin": "*" },
+              json: { ok: true },
+            });
+            await page
+              .getByRole("button", { name: "Automatch", exact: true })
+              .waitFor({ timeout: 5000 });
+            assert.equal(new URL(page.url()).pathname, "/");
+          }
+          assert.ok(
+            !requests.some(
+              ({ path }) =>
+                path === "/invites/join" || path.endsWith("/bootstrap"),
+            ),
+          );
+        },
+        {
+          inviteId: pendingAutoId,
+          paired: false,
+          sessionMode: "restored",
+          sessionBootstrapResult:
+            status === 404
+              ? { ok: false, status: 404 }
+              : { ok: false, status: 429, retryAfterMs: 60_000 },
+          holdExtras: false,
+          beforeNavigate: mockPendingAutomatchNavigation,
+        },
+      );
+    },
+  );
+}
+
+for (const paired of [false, true]) {
+  test(
+    paired
+      ? "selecting a stale pending automatch for the current invite cannot offer Cancel during play"
+      : "reopening the current pending automatch immediately reveals Cancel",
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          metadataSocketReady,
+          publishMetadata,
+          publishMatch,
+          requests,
+        }) => {
+          await page.waitForFunction(
+            (key) => !!localStorage.getItem(key),
+            applicationStorageKey("username"),
+          );
+          if (paired) await withinDeadline(coreSocketsReady);
+          else {
+            await page
+              .getByRole("button", { name: "Automatch", exact: true })
+              .click();
+            await withinDeadline(metadataSocketReady);
+          }
+          const cancel = page.getByRole("button", {
+            name: "Cancel",
+            exact: true,
+          });
+          const controls = page.getByRole("button", {
+            name: /^(Automatching|Cancel|Canceling)$/,
+          });
+          assert.equal(await cancel.count(), 0);
+          await selectPendingAutomatch(page);
+          if (paired) assert.equal(await controls.count(), 0);
+          else {
+            assert.equal(await cancel.count(), 1);
+            assert.equal(await cancel.isEnabled(), true);
+            publishMetadata({
+              revision: 2,
+              guestId,
+              automatchStateHint: "matched",
+            });
+          }
+          publishMatch({
+            revision: 2,
+            guestPlayerId: guestId,
+            guestMatch: record("black"),
+          });
+          await page.getByRole("button", { name: "Resign" }).waitFor();
+          await page.clock.fastForward(10_001);
+          assert.equal(await controls.count(), 0);
+          await page.locator('.board-rect[x="500"][y="1000"]').click();
+          await page
+            .locator("#highlightsLayer > *")
+            .first()
+            .waitFor({ timeout: 3000 });
+          assert.ok(!requests.some(({ path }) => path === "/automatch/cancel"));
+        },
+        {
+          inviteId: pendingAutoId,
+          startFromHome: !paired,
+          paired,
+          initialMatch: { guestMatch: null },
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          sessionMode: "restored",
+          beforeNavigate: mockPendingAutomatchNavigation,
+        },
+      );
+    },
+  );
+}
+
 for (const [state, name] of Object.entries({
   matched: "a rate-limited bootstrap hides controls for a matched game",
   pending: "a rate-limited bootstrap keeps Cancel for a pending automatch",
@@ -3656,6 +4272,9 @@ for (const { metadataFirst, stallLive } of [
             ),
             0,
           );
+          await page.getByRole("button", { name: "Navigation" }).click();
+          const lesson = page.getByRole("button", { name: "Moving & Scoring" });
+          await lesson.waitFor();
           const sendMetadata = () =>
             publishMetadata({
               revision: 2,
@@ -3700,6 +4319,7 @@ for (const { metadataFirst, stallLive } of [
             undefined,
             { timeout: 3_000 },
           );
+          await lesson.waitFor({ state: "hidden", timeout: 3_000 });
           if (!stallLive) {
             await withinDeadline(legacyClosed, 3_000);
             const drainer = '#itemsLayer [data-asset-type="drainer"][x="500"]';
@@ -5786,6 +6406,90 @@ test(
   },
 );
 
+test(
+  "a late partial-profile lookup cannot replace the verified name and emoji after a same-round reconnect",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const host = canonicalProfile({ id: "host", username: "Alice", emoji: 2 });
+    const current = { ...host, username: "Alicia", emoji: 5 };
+    await fixture(
+      async ({ page, coreSocketsReady, reconnectHost }) => {
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("button", { name: "Alice", exact: true })
+          .waitFor();
+        /** @type {PromiseWithResolvers<import("playwright").Route>} */
+        const fallback = Promise.withResolvers();
+        const headers = { "Access-Control-Allow-Origin": "*" };
+        let reads = 0;
+        await page.route("**/profiles/lookup", (route) => {
+          if (route.request().postDataJSON().id !== hostId)
+            return route.fallback();
+          if (++reads === 1) return fallback.resolve(route);
+          return route.fulfill({
+            headers,
+            json: { ok: true, profile: current },
+          });
+        });
+        await page.evaluate(
+          async ({ profile, uid }) => {
+            const { setupLoggedInPlayerProfile } =
+              await import("/src/game/board.ts");
+            const { rating, nonce, ...partial } = profile;
+            setupLoggedInPlayerProfile(partial, uid);
+          },
+          { profile: host, uid: hostId },
+        );
+        const pending = await withinDeadline(fallback.promise, 5000);
+        await reconnectHost();
+        await page
+          .getByText(`Alicia • ${current.rating}`, { exact: true })
+          .waitFor();
+        await page.evaluate(
+          async ({ profile, uid }) => {
+            const { applyVerifiedProfile } =
+              await import("/src/connection/verifiedProfile.ts");
+            applyVerifiedProfile(profile, uid);
+          },
+          { profile: current, uid: hostId },
+        );
+        const account = page.getByRole("button", {
+          name: "Alicia",
+          exact: true,
+        });
+        await account.waitFor();
+        await pending.fulfill({ headers, json: { ok: true, profile: host } });
+        await present(await pending.request().response()).finished();
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        const values = await page.evaluate(async (uid) => {
+          const { getStashedPlayerProfile } =
+            await import("/src/utils/playerMetadata.ts");
+          const { storage } = await import("/src/utils/storage.ts");
+          const cached = getStashedPlayerProfile(uid);
+          return {
+            cached: [cached?.username, cached?.emoji],
+            stored: [storage.getUsername(""), storage.getPlayerEmojiId(1)],
+          };
+        }, hostId);
+        const expected = [current.username, current.emoji];
+        assert.deepEqual(values, { cached: expected, stored: expected });
+        assert.equal(await account.isVisible(), true);
+      },
+      {
+        healthyCoreSockets: true,
+        holdExtras: false,
+        sessionMode: "restored",
+        beforeNavigate: async (page) => {
+          await mockWagerPlayer(page, host, false);
+        },
+      },
+    );
+  },
+);
+
 for (const [latestSource, tabRevision, reconnect] of /** @type {const} */ ([
   ["during verification"],
   ["during verification", undefined, true],
@@ -7361,6 +8065,69 @@ const historicalPair = {
   guestMatch: record("black"),
 };
 
+for (const moves of [[], ["l10,5;l9,5"]]) {
+  test(
+    moves.length
+      ? "a pending rematch only offers Move History while viewing an archived game"
+      : "a pending rematch can open an archived resignation before the first move in a new tab",
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      const opening = whiteOpening(moves);
+      await fixture(
+        async ({ page, context }) => {
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const history = page.getByRole("button", {
+            name: "Move History",
+            exact: true,
+          });
+          const selected = page.locator('[aria-current="step"]');
+          await page
+            .getByRole("button", { name: "End Match", exact: true })
+            .waitFor();
+          await rounds.first().filter({ hasText: "00" }).waitFor();
+          assert.equal(await history.count(), 0);
+
+          await rounds.first().click();
+          await history.click();
+          await selected.filter({ hasText: `${moves.length}.` }).dblclick();
+          const [snapshot] = await Promise.all([
+            context.waitForEvent("page", { timeout: 4_000 }),
+            page.getByText("Open in new tab", { exact: true }).click(),
+          ]);
+          assert.equal(
+            new URL(snapshot.url()).pathname,
+            `/snapshot/${encodeURIComponent(opening.fen)}`,
+          );
+          await snapshot.close();
+          await selected.waitFor();
+
+          await rounds.nth(1).press("Enter");
+          await history.waitFor({ state: "hidden" });
+          await selected.waitFor({ state: "hidden" });
+
+          await rounds.first().press("Enter");
+          await history.waitFor();
+          assert.equal(await selected.count(), 0);
+        },
+        {
+          pendingRematch: true,
+          healthyCoreSockets: true,
+          holdExtras: false,
+          initialMatch: { hostMatch: record("black") },
+          historicalPairs: [
+            {
+              ...historicalPair,
+              hostMatch: { ...opening, status: "surrendered" },
+            },
+          ],
+        },
+      );
+    },
+  );
+}
+
 test(
   "Play Again works after reconnecting during timer claim recovery and again after a scoring win",
   {
@@ -7472,6 +8239,78 @@ const rematchWithArchive = {
     },
   ],
 };
+
+for (const turn of ["opening", "after a move", "expired opponent timer"]) {
+  test(
+    `live controls match direct loading after reconnect and archive return (${turn})`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const claim = turn === "expired opponent timer";
+      const hostMatch = claim
+        ? timerMatch(Date.now() - 5000).hostMatch
+        : whiteOpening(turn === "opening" ? [] : ["l10,5;l9,5"]);
+      await fixture(
+        async ({ page, coreSocketsReady, reconnectHost }) => {
+          await withinDeadline(coreSocketsReady);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const readControls = () =>
+            page
+              .getByRole("button", {
+                name: /^(Bot|Undo|Timer|Claim Victory|Resign|Play Again|End Match|Move History|Voice Reaction)$/,
+              })
+              .filter({ visible: true })
+              .evaluateAll((buttons) =>
+                Object.fromEntries(
+                  buttons.map((button) => [
+                    button.getAttribute("aria-label") ??
+                      button.textContent?.trim(),
+                    !button.matches(":disabled"),
+                  ]),
+                ),
+              );
+          const archived = { "Move History": true, "Voice Reaction": true };
+          const live = {
+            ...archived,
+            Resign: true,
+            ...(claim
+              ? { "Claim Victory": true }
+              : { Undo: turn !== "opening", Bot: true }),
+          };
+          const assertLiveControls = async () => {
+            await page
+              .getByRole("button", {
+                name: claim ? "Claim Victory" : "Undo",
+                exact: true,
+              })
+              .waitFor({ timeout: 4000 });
+            assert.deepEqual(await readControls(), live);
+          };
+          await assertLiveControls();
+          await reconnectHost();
+          await assertLiveControls();
+          await rounds.first().click();
+          await page
+            .getByRole("button", { name: "Resign" })
+            .waitFor({ state: "hidden" });
+          assert.deepEqual(await readControls(), archived);
+          await reconnectHost();
+          assert.deepEqual(await readControls(), archived);
+          await rounds.nth(1).click();
+          await assertLiveControls();
+        },
+        {
+          ...rematchWithArchive,
+          initialMatch: { matchId: inviteId + "1", hostMatch },
+        },
+      );
+    },
+  );
+}
 
 for (const loseReceipt of [false, true]) {
   test(
@@ -8284,6 +9123,41 @@ test(
         pendingRematch: true,
         healthyCoreSockets: true,
         initialMetadata: { hostColor: "black" },
+      },
+    );
+  },
+);
+
+test(
+  "switching to an approved rematch waits for both players before exposing play controls",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady, publishNextRematch, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        const replay = page.getByRole("button", {
+          name: "Play Again",
+          exact: true,
+        });
+        const actions = page.getByRole("button", {
+          name: /^(Undo|Bot|Resign)$/,
+        });
+        await replay.waitFor();
+        await publishNextRematch({ guestMatch: null, approved: true });
+        await replay.waitFor({ state: "hidden", timeout: 3000 });
+        assert.equal(await actions.count(), 0);
+        publishMatch({ revision: 2, guestMatch: record("black") });
+        await assertBoardAcceptsInput(page);
+        assert.equal(await actions.count(), 3);
+      },
+      {
+        healthyCoreSockets: true,
+        holdMatchSnapshots: true,
+        initialMetadata: { hostColor: "black" },
+        initialMatch: {
+          hostMatch: { ...record("black"), status: "surrendered" },
+          guestMatch: record("white"),
+        },
       },
     );
   },

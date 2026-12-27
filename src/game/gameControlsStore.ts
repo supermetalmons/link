@@ -1,3 +1,5 @@
+import { readTimerClock } from "./timerClock";
+import { deriveBoardViewControls } from "./boardViewPolicy";
 import { MATCH_TIMER_DURATION_SECONDS } from "@mons/shared/timers";
 import {
   createGameControlsState,
@@ -7,10 +9,11 @@ import {
 } from "../ui/controls/bottomControlsState";
 import {
   createGameControlsContext,
-  createGameControlsPresentation,
+  createSessionControlFacts,
   type GameControlsContext,
   type GameControlsPresentation,
   type GameControlsSnapshot,
+  type SessionControlFacts,
 } from "./gameControlsModel";
 
 const hasChanges = <T extends object>(current: T, updates: Partial<T>) =>
@@ -19,10 +22,18 @@ const hasChanges = <T extends object>(current: T, updates: Partial<T>) =>
   );
 
 export function createGameControlsStore(initialTimerConfig: TimerConfig) {
+  const initialContext = createGameControlsContext();
+  const { timer, confirmation } = createGameControlsState(initialTimerConfig);
   let snapshot: GameControlsSnapshot = {
-    context: createGameControlsContext(),
-    presentation: createGameControlsPresentation(
-      createGameControlsState(initialTimerConfig),
+    context: initialContext,
+    presentation: deriveBoardViewControls(
+      initialContext,
+      createSessionControlFacts(),
+      {
+        timer,
+        confirmation,
+        inviteReadyToCopy: false,
+      },
     ),
   };
   const listeners = new Set<() => void>();
@@ -57,6 +68,27 @@ export function createGameControlsStore(initialTimerConfig: TimerConfig) {
   };
   return {
     batchUpdates,
+    publishSession(context: GameControlsContext, facts: SessionControlFacts) {
+      const previous = snapshot.presentation;
+      const current = previous.gameControls;
+      const next = deriveBoardViewControls(context, facts, {
+        timer: current.timer,
+        confirmation: current.confirmation,
+        inviteReadyToCopy: previous.inviteReadyToCopy,
+      });
+      const actions = next.gameControls;
+      if (!hasChanges(current.undo, actions.undo)) actions.undo = current.undo;
+      if (!hasChanges(current.automove, actions.automove))
+        actions.automove = current.automove;
+      if (!hasChanges(current, actions)) next.gameControls = current;
+      const contextChanged = hasChanges(snapshot.context, context);
+      if (!contextChanged && !hasChanges(previous, next)) return;
+      snapshot = {
+        context: contextChanged ? context : snapshot.context,
+        presentation: next,
+      };
+      notify();
+    },
     getSnapshot: () => snapshot,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
@@ -78,24 +110,16 @@ export function createGameControlsStore(initialTimerConfig: TimerConfig) {
         ),
       });
     },
-    resetPresentation: (timerConfig: TimerConfig) => {
-      snapshot = {
-        ...snapshot,
-        presentation: createGameControlsPresentation(
-          createGameControlsState(timerConfig),
-        ),
-      };
-      notify();
-    },
   };
 }
 
 const gameControlsStore = createGameControlsStore({
   duration: MATCH_TIMER_DURATION_SECONDS,
   progress: 0,
-  requestDate: Date.now(),
+  startedAt: readTimerClock(),
 });
 
+export const publishSessionControls = gameControlsStore.publishSession;
 export const getGameControlsSnapshot = gameControlsStore.getSnapshot;
 export const getWatchOnlySnapshot = () =>
   getGameControlsSnapshot().context.isWatchOnly;
@@ -105,5 +129,3 @@ export const updateGameControlsContext = gameControlsStore.updateContext;
 export const updateGameControlsPresentation =
   gameControlsStore.updatePresentation;
 export const dispatchGameControls = gameControlsStore.dispatchGameControls;
-export const resetGameControlsPresentation =
-  gameControlsStore.resetPresentation;

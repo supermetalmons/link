@@ -1,29 +1,27 @@
-import { useCallback, useEffect, useRef } from "react";
+import {
+  elapsedTimerMs,
+  readTimerClock,
+  type TimerTiming,
+} from "../../game/timerClock";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import {
   decrementLifecycleCounter,
   incrementLifecycleCounter,
 } from "../../lifecycle/lifecycleDiagnostics";
-import type { GameControlsAction } from "./bottomControlsState";
-import {
-  getTimerEnableDelayMs,
-  hasControlDeadlineElapsed,
-} from "./controlTiming";
+import type {
+  GameControlsAction,
+  GameControlsState,
+} from "./bottomControlsState";
 
 export const useMatchControlTimers = ({
   recheckClaimDeadline,
-  isStartTimerVisible,
-  isTimerButtonDisabled,
+  timer,
   dispatchGameControls,
 }: {
   recheckClaimDeadline: () => void;
-  isStartTimerVisible: boolean;
-  isTimerButtonDisabled: boolean;
+  timer: GameControlsState["timer"];
   dispatchGameControls: (action: GameControlsAction) => void;
 }) => {
-  const hourglassEnableTimeoutRef = useRef<number | null>(null);
-  const hourglassEnableDeadlineRef = useRef<number | null>(null);
-  const isTimerButtonDisabledRef = useRef(true);
-  const isStartTimerVisibleRef = useRef(false);
   const matchScopedTimeoutIdsRef = useRef<Set<number>>(new Set());
 
   const clearTrackedMatchScopedTimeout = useCallback(
@@ -65,39 +63,40 @@ export const useMatchControlTimers = ({
       decrementLifecycleCounter("uiTimeouts");
     });
     matchScopedTimeoutIdsRef.current.clear();
-    hourglassEnableTimeoutRef.current = null;
-    hourglassEnableDeadlineRef.current = null;
   }, []);
 
-  useEffect(() => {
-    isTimerButtonDisabledRef.current = isTimerButtonDisabled;
-  }, [isTimerButtonDisabled]);
-
-  useEffect(() => {
-    isStartTimerVisibleRef.current = isStartTimerVisible;
-  }, [isStartTimerVisible]);
-
-  const tryEnableTimerButtonFromDeadline = useCallback(() => {
-    const deadline = hourglassEnableDeadlineRef.current;
-    if (!hasControlDeadlineElapsed(deadline, Date.now())) {
-      return;
-    }
-    if (hourglassEnableTimeoutRef.current !== null) {
-      clearTrackedMatchScopedTimeout(hourglassEnableTimeoutRef.current);
-      hourglassEnableTimeoutRef.current = null;
-    }
-    hourglassEnableDeadlineRef.current = null;
-    if (isStartTimerVisibleRef.current && isTimerButtonDisabledRef.current) {
-      dispatchGameControls({ type: "enableTimer" });
-    }
-  }, [clearTrackedMatchScopedTimeout, dispatchGameControls]);
+  const { enableAfterMs, config } = timer;
+  useLayoutEffect(() => {
+    if (enableAfterMs === null || !("startedAt" in config)) return;
+    let timeoutId: number | null = null;
+    const check = () => {
+      const now = readTimerClock();
+      const remaining = enableAfterMs - elapsedTimerMs(config.startedAt, now);
+      if (remaining <= 0) {
+        dispatchGameControls({ type: "checkTimerDeadline", now });
+        return;
+      }
+      timeoutId = setMatchScopedTimeout(check, Math.ceil(remaining));
+    };
+    check();
+    return () => clearTrackedMatchScopedTimeout(timeoutId);
+  }, [
+    enableAfterMs,
+    config,
+    dispatchGameControls,
+    setMatchScopedTimeout,
+    clearTrackedMatchScopedTimeout,
+  ]);
 
   useEffect(() => {
     const handleTimerDeadlineCheck = () => {
       if (document.visibilityState === "hidden") {
         return;
       }
-      tryEnableTimerButtonFromDeadline();
+      dispatchGameControls({
+        type: "checkTimerDeadline",
+        now: readTimerClock(),
+      });
       recheckClaimDeadline();
     };
     handleTimerDeadlineCheck();
@@ -114,59 +113,30 @@ export const useMatchControlTimers = ({
       window.removeEventListener("pageshow", handleTimerDeadlineCheck);
       window.removeEventListener("online", handleTimerDeadlineCheck);
     };
-  }, [recheckClaimDeadline, tryEnableTimerButtonFromDeadline]);
+  }, [dispatchGameControls, recheckClaimDeadline]);
 
   const hideTimerButtons = useCallback(() => {
-    if (hourglassEnableTimeoutRef.current) {
-      clearTrackedMatchScopedTimeout(hourglassEnableTimeoutRef.current);
-      hourglassEnableTimeoutRef.current = null;
-    }
-    hourglassEnableDeadlineRef.current = null;
     dispatchGameControls({ type: "hideTimers" });
-  }, [clearTrackedMatchScopedTimeout, dispatchGameControls]);
+  }, [dispatchGameControls]);
 
   const showTimerButtonProgressing = useCallback(
     (
       currentProgress: number,
       target: number,
       enableWhenTargetReached: boolean,
+      timing: TimerTiming = { startedAt: readTimerClock() },
     ) => {
-      if (hourglassEnableTimeoutRef.current) {
-        clearTrackedMatchScopedTimeout(hourglassEnableTimeoutRef.current);
-        hourglassEnableTimeoutRef.current = null;
-      }
-      hourglassEnableDeadlineRef.current = null;
-
       dispatchGameControls({
         type: "showTimerProgress",
+        enableWhenTargetReached,
         config: {
           duration: target,
           progress: currentProgress,
-          requestDate: Date.now(),
+          ...timing,
         },
       });
-
-      if (enableWhenTargetReached) {
-        const timeUntilTarget = getTimerEnableDelayMs(currentProgress, target);
-        if (timeUntilTarget <= 0) {
-          dispatchGameControls({ type: "enableTimer" });
-          return;
-        }
-        hourglassEnableDeadlineRef.current = Date.now() + timeUntilTarget;
-        hourglassEnableTimeoutRef.current = setMatchScopedTimeout(() => {
-          dispatchGameControls({ type: "enableTimer" });
-          hourglassEnableTimeoutRef.current = null;
-          hourglassEnableDeadlineRef.current = null;
-        }, timeUntilTarget);
-        tryEnableTimerButtonFromDeadline();
-      }
     },
-    [
-      clearTrackedMatchScopedTimeout,
-      dispatchGameControls,
-      setMatchScopedTimeout,
-      tryEnableTimerButtonFromDeadline,
-    ],
+    [dispatchGameControls],
   );
 
   return {

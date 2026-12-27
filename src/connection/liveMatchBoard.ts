@@ -12,7 +12,6 @@ import {
   type RunningMatchTimer,
 } from "@mons/shared/timers";
 import { createMatchSyncSocketProtocols } from "../services/matchSyncApi";
-import type { SessionUser } from "../session/sessionAuth";
 import type {
   HistoricalMatchPair,
   LiveMatchUpdate,
@@ -30,6 +29,7 @@ import type { LiveMatchTransport } from "./liveMatchTransport";
 
 type BoardDependencies = {
   transport: LiveMatchTransport;
+  round(): RoundBoardState;
   invite(): InviteMetadataSnapshot;
   profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
   observeCompletion(snapshot: MatchSyncSnapshot): void;
@@ -38,21 +38,16 @@ type BoardDependencies = {
   onAdvance(local: Match): void;
 };
 
-type MatchResult =
-  | { kind: "playing" }
-  | { kind: "pending"; user: SessionUser; stalled: boolean }
-  | { kind: "finished" };
-
 type MatchProgress = {
-  user: SessionUser;
   revision: number;
   hostMoves: string;
   guestMoves: string;
   final: MatchSyncSnapshot | null;
 };
 
-type TimerStart = {
-  user: SessionUser;
+export type RoundBoardState = {
+  progress: MatchProgress | null;
+  awaitingResult: boolean;
   timer: RunningMatchTimer | null;
 };
 
@@ -80,10 +75,9 @@ function preservesProgress(previous: MatchProgress, next: MatchSyncSnapshot) {
 export class LiveMatchBoard {
   private readonly deps: BoardDependencies;
   private applied: MatchSyncSnapshot | null = null;
-  private result: MatchResult = { kind: "playing" };
-  private confirmed: MatchProgress | null = null;
+  private result: "playing" | "pending" | "finished";
+  private stalled = false;
   private historyBehind = false;
-  timerStart: TimerStart | null = null;
   private readonly loadingProfiles = new Set<string>();
   private confirmedOpponent?: {
     uid: string;
@@ -101,6 +95,7 @@ export class LiveMatchBoard {
   constructor(own: Match | null, deps: BoardDependencies) {
     this.own = own;
     this.deps = deps;
+    this.result = deps.round().awaitingResult ? "pending" : "playing";
   }
 
   get observing() {
@@ -112,26 +107,15 @@ export class LiveMatchBoard {
   }
 
   get awaitingResult() {
-    return this.result.kind === "pending";
-  }
-
-  get awaitingResultUser() {
-    return this.result.kind === "pending" ? this.result.user : null;
+    return this.result === "pending";
   }
 
   get progress() {
-    return this.confirmed?.user ===
-      this.deps.transport.services.sessionAuth.currentUser
-      ? this.confirmed
-      : null;
-  }
-
-  inheritProgress(progress: MatchProgress) {
-    this.confirmed = progress;
+    return this.deps.round().progress;
   }
 
   get resultPendingOrApplied() {
-    return this.result.kind !== "playing";
+    return this.result !== "playing";
   }
 
   private get needsRepair() {
@@ -152,35 +136,36 @@ export class LiveMatchBoard {
     };
   }
 
+  private setResult(result: "pending" | "finished") {
+    this.result = result;
+    this.deps.round().awaitingResult = result === "pending";
+  }
+
   private deferResult() {
     const { transport } = this.deps;
     const user = transport.services.sessionAuth.currentUser;
-    if (!user || this.result.kind !== "playing" || !transport.isActive())
+    if (!user || !transport.isActive() || this.resultPendingOrApplied)
       return false;
-    this.result = { kind: "pending", user, stalled: false };
+    this.setResult("pending");
     transport.services.didDeferMatchResult(transport.context.matchId);
     return true;
   }
 
   private setRepairStalled(stalled: boolean) {
-    if (this.result.kind !== "pending" || this.result.stalled === stalled)
-      return;
-    this.result.stalled = stalled;
+    if (this.stalled === stalled || (stalled && !this.awaitingResult)) return;
+    this.stalled = stalled;
     this.deps.transport.services.setMatchRepairStalled(stalled);
   }
 
   retryMatchResult() {
-    if (
-      this.result.kind === "pending" &&
-      this.result.stalled &&
-      this.deps.transport.isActive()
-    )
+    if (this.awaitingResult && this.stalled && this.deps.transport.isActive())
       this.subscription?.channel.retryRepair();
   }
 
   markFinished() {
+    if (!this.deps.transport.isActive()) return;
+    this.setResult("finished");
     this.setRepairStalled(false);
-    this.result = { kind: "finished" };
   }
 
   confirmTimerClaim() {
@@ -259,9 +244,7 @@ export class LiveMatchBoard {
     this.subscription = null;
     this.setRepairStalled(false);
     this.applied = null;
-    this.result = { kind: "playing" };
-    this.timerStart = null;
-    this.confirmed = null;
+    if (this.result === "finished") this.result = "playing";
     this.historyBehind = false;
     this.loadingProfiles.clear();
     if (previous) this.deps.transport.stop(previous.channel);
@@ -426,15 +409,13 @@ export class LiveMatchBoard {
 
   private ownTimer(timer: MatchTimer) {
     if (this.own?.timer.state === "finished") return this.own.timer;
-    const start = this.timerStart;
+    const start = this.deps.round().timer;
     if (
-      start?.timer &&
-      start.user === this.deps.transport.services.sessionAuth.currentUser &&
+      start &&
       (timer.state === "idle" ||
-        (timer.state === "running" &&
-          timer.turnNumber < start.timer.turnNumber))
+        (timer.state === "running" && timer.turnNumber < start.turnNumber))
     )
-      return start.timer;
+      return start;
     return timer;
   }
 
@@ -461,17 +442,15 @@ export class LiveMatchBoard {
   }
 
   private acceptProgress(source: MatchSyncSnapshot) {
-    const user = this.deps.transport.services.sessionAuth.currentUser;
-    if (!user) return false;
-    const previous = this.progress;
+    const state = this.deps.round();
+    const previous = state.progress;
     this.historyBehind =
       !!previous &&
       (!preservesProgress(previous, source) ||
         (!!previous.final && !isCompletedMatchPair(source)));
     if (this.historyBehind) return false;
     const { hostMatch, guestMatch } = source;
-    this.confirmed = {
-      user,
+    state.progress = {
       revision: source.revision,
       hostMoves: hostMatch?.flatMovesString ?? previous?.hostMoves ?? "",
       guestMoves: guestMatch?.flatMovesString ?? previous?.guestMoves ?? "",
@@ -537,9 +516,9 @@ export class LiveMatchBoard {
     );
     if (!current() || this.applied !== snapshot) return;
     if (finished) {
+      const progress = this.progress;
+      if (progress && isCompletedMatchPair(source)) progress.final = source;
       this.markFinished();
-      if (this.confirmed && isCompletedMatchPair(source))
-        this.confirmed.final = source;
     } else if (resolvingResult) this.deferResult();
   }
 }

@@ -811,7 +811,8 @@ test(
               return {
                 sessionId,
                 isGameOver,
-                pendingClaim: !!connection["live"]?.commands?.pendingTimerClaim,
+                pendingClaim:
+                  !!connection["live"]?.round().pendingTimerClaim?.dispatched,
                 selected: getMoveHistorySelection(),
                 firstMove: controller.getFenForMoveHistoryIndex(1),
               };

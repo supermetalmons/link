@@ -6,7 +6,12 @@ import {
   matchTimersEqual,
   parseMatchTimer,
 } from "@mons/shared/timers";
-import type { BoardViewMode } from "./boardViewPolicy";
+import {
+  remainingTimerMs,
+  type TimerInstant,
+  type TimerTiming,
+} from "./timerClock.ts";
+import type { BoardViewMode } from "./gameControlsModel";
 
 type TimerColor = "white" | "black";
 
@@ -52,6 +57,7 @@ interface MatchTimerDependencies {
     progress: number,
     duration: number,
     isActivationCooldown: boolean,
+    timing: TimerTiming,
   ) => void;
   enableVictoryClaim: () => void;
   onTerminal: (onConnect: boolean, winnerColor: TimerColor) => void;
@@ -65,13 +71,13 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
   let cooldown: {
     matchId: string;
     turnNumber: number;
-    startedAtMs: number;
+    startedAt: TimerInstant;
   } | null = null;
   let pendingClaim: { timeoutId: number; check(): void } | null = null;
   let countdown: {
     matchId: string | null;
     timer: RunningMatchTimer;
-    remainingMs(): number;
+    deadline: TimerInstant;
   } | null = null;
   let commandGeneration = 0;
 
@@ -114,20 +120,15 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
 
   function observeTimer(id: string | null, timer: RunningMatchTimer) {
     if (countdown?.matchId === id && matchTimersEqual(countdown.timer, timer))
-      return countdown.remainingMs;
+      return countdown.deadline;
 
-    const monotonicDeadline =
-      deps.monotonicNow() + MATCH_TIMER_DURATION_MS + SERVER_GRACE_MS;
-    const remainingMs = () =>
-      Math.max(
-        0,
-        Math.min(
-          timer.deadlineAtMs - deps.now(),
-          monotonicDeadline - deps.monotonicNow(),
-        ),
-      );
-    countdown = { matchId: id, timer, remainingMs };
-    return remainingMs;
+    const deadline = {
+      wallMs: timer.deadlineAtMs,
+      monotonicMs:
+        deps.monotonicNow() + MATCH_TIMER_DURATION_MS + SERVER_GRACE_MS,
+    };
+    countdown = { matchId: id, timer, deadline };
+    return deadline;
   }
 
   const setStash = (
@@ -166,31 +167,29 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     }
   };
 
+  const readClock = (): TimerInstant => ({
+    wallMs: deps.now(),
+    monotonicMs: deps.monotonicNow(),
+  });
+
   const startCooldown = (nextMatchId: string) => {
     cooldown = {
       matchId: nextMatchId,
       turnNumber: deps.getContext().turnNumber,
-      startedAtMs: deps.now(),
+      startedAt: readClock(),
     };
+    return cooldown.startedAt;
   };
 
+  const showCooldown = (startedAt: TimerInstant) =>
+    deps.showProgress(0, MATCH_TIMER_DURATION_SECONDS, true, { startedAt });
+
   const restoreCooldown = (nextMatchId: string) => {
-    if (
-      cooldown?.matchId !== nextMatchId ||
-      cooldown.turnNumber !== deps.getContext().turnNumber
-    ) {
-      startCooldown(nextMatchId);
-      deps.showProgress(0, MATCH_TIMER_DURATION_SECONDS, true);
-      return;
-    }
-    const elapsedSeconds = Math.max(
-      0,
-      (deps.now() - cooldown.startedAtMs) / 1000,
-    );
-    deps.showProgress(
-      Math.min(MATCH_TIMER_DURATION_SECONDS, elapsedSeconds),
-      MATCH_TIMER_DURATION_SECONDS,
-      true,
+    showCooldown(
+      cooldown?.matchId === nextMatchId &&
+        cooldown.turnNumber === deps.getContext().turnNumber
+        ? cooldown.startedAt
+        : startCooldown(nextMatchId),
     );
   };
 
@@ -217,9 +216,9 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
       if (preferredMatchId) return restoreCooldown(id);
       return fallback(id, getStateFromStashes(id)?.timer);
     }
-    if (id) startCooldown(id);
+    const startedAt = id ? startCooldown(id) : readClock();
     if (deps.getContext().boardViewMode === "activeLive")
-      deps.showProgress(0, MATCH_TIMER_DURATION_SECONDS, true);
+      showCooldown(startedAt);
   };
 
   const getStateFromStashes = (expectedMatchId: string | null) => {
@@ -300,16 +299,18 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     }
     clearCooldown();
     const claimMatchId = getMatchId();
-    const remainingMs = observeTimer(claimMatchId, parsedTimer);
+    const deadline = observeTimer(claimMatchId, parsedTimer);
+    const remainingMs = () => remainingTimerMs(deadline, readClock());
     const remainingSeconds = () =>
-      Math.floor(Math.min(remainingMs(), duration ?? Infinity) / 1000);
+      Math.min(remainingMs(), duration ?? Infinity) / 1000;
     deps.showCountdown(color, remainingSeconds);
     const displayedContext = deps.getContext();
     if (!displayedContext.isWatchOnly && !displayedContext.isPlayerSideTurn) {
       deps.showProgress(
-        MATCH_TIMER_DURATION_SECONDS - remainingSeconds(),
+        Math.max(0, MATCH_TIMER_DURATION_SECONDS - remainingSeconds()),
         MATCH_TIMER_DURATION_SECONDS,
         false,
+        { deadline },
       );
       if (claimMatchId !== null)
         scheduleVictoryClaim(claimMatchId, parsedTimer.turnNumber, remainingMs);

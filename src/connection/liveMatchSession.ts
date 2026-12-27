@@ -6,7 +6,7 @@ import type {
 import type { MatchPresentation } from "@mons/shared/match-presentation";
 import { rematchSeriesEnded } from "@mons/shared/rematches";
 import { createInviteMetadataSocketProtocols } from "../services/inviteMetadataApi";
-import type { SessionUser } from "../session/sessionAuth";
+import { LiveMatchRound } from "./liveMatchRound";
 import type { PlayerProfile } from "./connectionModels";
 import type { InviteMetadataChannel } from "./inviteMetadataChannel";
 import { rematchSeriesEqual } from "./inviteMetadataState";
@@ -32,7 +32,10 @@ export type LiveMatchSeed = Pick<
   AdmittedMatch,
   "metadata" | "viewer" | "myMatch"
 >;
-type Recovery = { timer?: ReturnType<typeof setTimeout> };
+type Recovery = {
+  user?: LiveMatchRound["user"];
+  timer?: ReturnType<typeof setTimeout>;
+};
 
 type Dependencies = LiveMatchAccess &
   LiveMatchCommandDependencies & {
@@ -72,29 +75,35 @@ export class LiveMatchSession {
   private reconnectReason: "board" | "invite" | null = null;
   manualJoinPending = false;
   pendingRematchProposal = false;
-  rematchAttempt: { matchId: string; user: SessionUser } | undefined;
-  nextRecoveryAt: number;
+  private readonly admittedUser: LiveMatchRound["user"];
+  private owner: LiveMatchRound;
   metadata: InviteMetadataChannel | null = null;
   reactions: ReturnType<typeof createLiveMatchReactions> | null = null;
   invite: InviteMetadataSnapshot;
   viewer: InviteMetadataViewer;
 
-  constructor(seed: LiveMatchSeed, deps: Dependencies, nextRecoveryAt = 0) {
+  constructor(
+    seed: LiveMatchSeed,
+    deps: Dependencies,
+    round = new LiveMatchRound(deps.services.sessionAuth.currentUser),
+  ) {
     this.deps = deps;
     this.context = deps.context;
     this.metadataState = seed.metadata;
     this.invite = seed.metadata.snapshot;
     this.viewer = seed.viewer;
-    this.nextRecoveryAt = nextRecoveryAt;
+    this.admittedUser = round.user;
+    this.owner = round;
     this.transport = createLiveMatchTransport(deps, this.invite);
     this.board = new LiveMatchBoard(seed.myMatch, {
       transport: this.transport,
+      round: () => this.round().boardState,
       invite: () => this.invite,
       profile: deps.profile,
       observeCompletion: (snapshot) =>
         this.commands?.observeCompletion(snapshot),
       delivery: deps.delivery,
-      recover: () => this.recover(this.transport.isActive),
+      recover: () => this.recover(),
       onAdvance: (local) => {
         if (
           local.status !== "surrendered" &&
@@ -108,6 +117,28 @@ export class LiveMatchSession {
       },
     });
     this.commands = createLiveMatchCommands(this, deps);
+    this.owner.attach(this);
+  }
+
+  round() {
+    const user = this.deps.services.sessionAuth.currentUser;
+    if (this.owner.user !== user && this.transport.isActive()) {
+      this.owner.detach();
+      this.owner = this.owner.changeUser(user);
+      this.owner.attach(this);
+    }
+    return this.owner;
+  }
+
+  readmit(admitted: AdmittedMatch) {
+    const round = this.owner.readmit(
+      admitted,
+      this.deps.services.sessionAuth.currentUser,
+    );
+    return {
+      round,
+      reconnect: round === this.owner && round.user === this.admittedUser,
+    };
   }
 
   opponentId(actorUid: string) {
@@ -120,6 +151,7 @@ export class LiveMatchSession {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelRecovery();
+    this.owner.detach();
     this.transport.dispose();
     this.board.stop();
     this.metadata = null;
@@ -138,24 +170,44 @@ export class LiveMatchSession {
       this.deps.services.clearTimer(attempt.timer);
   }
 
-  recover(guard: () => boolean) {
+  get staleRecoverySignIn() {
+    return (
+      this.recovery?.user !== undefined &&
+      this.recovery.user !== this.deps.services.sessionAuth.currentUser
+    );
+  }
+
+  resumeRecovery() {
+    if (!this.reconnectReason || !this.transport.isActive()) return;
+    this.deps.cancelAdmission();
+    if (this.reconnectReason === "board") this.recover();
+    else this.deps.reconnect();
+  }
+
+  recover() {
     const { context, deps, transport } = this;
-    if (!guard() || !transport.isActive()) return;
+    if (!transport.isActive()) return;
     if (this.metadata && context.canWrite) this.reconnectReason = "board";
+    if (this.staleRecoverySignIn) this.cancelRecovery();
     if (this.recovery || deps.admission() || this.deferAdmission()) return;
     const attempt: Recovery = {};
     this.recovery = attempt;
     const reconnect = async () => {
       if (this.recovery !== attempt) return;
-      const uid =
-        guard() && transport.isActive() ? await deps.signIn() : undefined;
+      attempt.user = deps.services.sessionAuth.currentUser;
+      const uid = transport.isActive() ? await deps.signIn() : undefined;
       if (this.recovery !== attempt) return;
       this.recovery = null;
-      if (uid !== context.loginUid || !transport.isActive() || !guard()) return;
-      this.nextRecoveryAt = Date.now() + 3_000;
+      if (
+        uid !== context.loginUid ||
+        attempt.user !== deps.services.sessionAuth.currentUser ||
+        !transport.isActive()
+      )
+        return;
+      this.round().nextRecoveryAt = Date.now() + 3_000;
       deps.reconnect();
     };
-    const delay = this.nextRecoveryAt - Date.now();
+    const delay = this.round().nextRecoveryAt - Date.now();
     if (delay > 0) attempt.timer = deps.services.setTimer(reconnect, delay);
     else void reconnect();
   }
@@ -254,7 +306,9 @@ export class LiveMatchSession {
     }
     const guestJoined = !previous.guestId && !!next.guestId;
     const refreshViewer = viewerChanged || (guestJoined && !context.canWrite);
-    if (guestJoined && next.guestId && !refreshViewer) {
+    if (guestJoined && !context.canWrite && !this.board.observing)
+      services.setInviteJoinable(false);
+    else if (guestJoined && next.guestId && !refreshViewer) {
       this.transport.socket.pair(next.guestId);
       this.reactions?.refresh();
       this.board.observe([next.guestId]);
@@ -364,7 +418,7 @@ export class LiveMatchSession {
   }
 
   startRematch() {
-    this.commands?.startRematch();
+    this.round().startPlaying();
     this.board.observe([]);
     this.refreshRematch();
     this.subscribe(this.transport.isActive);
@@ -389,11 +443,13 @@ export class LiveMatchSession {
       if (active()) this.board.observe(players, match, active);
     };
     if (!active()) return;
-    services.setGameLoadStatus("ready");
+    this.round().resumeRatings(this.deps.ratingProfile);
+    if (active() && this.board.awaitingResult)
+      services.didDeferMatchResult(match.matchId);
     if (!active()) return;
     if (!myMatch) {
       if (!guestId && hostId !== this.context.loginUid)
-        services.didFindInviteThatCanBeJoined();
+        services.setInviteJoinable(true);
       else {
         services.enterWatchOnlyMode(admitted.reuseInitialIdentity);
         if (guestId) observe(hostId, guestId);

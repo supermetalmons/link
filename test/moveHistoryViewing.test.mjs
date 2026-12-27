@@ -133,8 +133,6 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     },
     isCreateInviteRoute: () => true,
     isTransitionInProgress: () => false,
-    setUndoEnabled: (/** @type {boolean} */ enabled) =>
-      events.push(["undo", enabled]),
     getViewedMatchPlayerColor: () => /** @type {const} */ ("black"),
     setNewBoard: (/** @type {boolean} */ flashback) =>
       events.push(["board", flashback, api.state().flashbackStateGame]),
@@ -155,6 +153,14 @@ function harness({ historical = true, online = true, flipped = true } = {}) {
     createBoardOrientation(dependencies),
     createArchiveRefresh(dependencies),
   );
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => false,
+    isSeriesEnded: () => false,
+    updateGameControlsContext: () =>
+      events.push(["undo", context.canHandleUndo()]),
+  });
+  events.length = 0;
   const history = createMoveHistoryViewing(context);
   api = {
     state: () => ({

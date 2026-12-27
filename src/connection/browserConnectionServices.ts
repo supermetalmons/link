@@ -25,7 +25,6 @@ import {
 } from "../services/initialIdentityBootstrap";
 import {
   didDeferMatchResult,
-  didFindInviteThatCanBeJoined,
   didReceiveInviteReactionUpdate,
   didReceiveMatchUpdates,
   didReceiveInitialWagers,
@@ -40,6 +39,7 @@ import {
   failedToCreateRematchProposal,
   didUpdateRematchSeriesMetadata,
   setGameLoadStatus,
+  setInviteJoinable,
   setMatchRepairStalled,
 } from "../game/gameController";
 import {
@@ -136,8 +136,8 @@ export const browserServices = {
   didDeferMatchResult,
   didDiscoverExistingRematchProposalWaitingForResponse,
   setGameLoadStatus,
+  setInviteJoinable,
   setMatchRepairStalled,
-  didFindInviteThatCanBeJoined,
   didFindYourOwnInviteThatNobodyJoined,
   didGetPlayerProfile,
   didJustCreateRematchProposalSuccessfully,

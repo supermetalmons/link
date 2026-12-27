@@ -10,7 +10,6 @@ interface HistorySelectionDependencies {
   getMoveHistorySourceGame(): MonsRules.Game;
   setNewBoard(flashback: boolean): void;
   syncInviteBotIntoLocalGameButton(): void;
-  updateUndoButtonBasedOnGameState(): void;
   updateWagerDisplayForMoveNavigation(index: number, total: number): void;
 }
 
@@ -27,8 +26,8 @@ export function createHistorySelection(deps: HistorySelectionDependencies) {
     if (!live) deps.flashbackStateGame = MonsRules.Game.fromFen(entity.fen)!;
     deps.clearBoardViewInputs();
     deps.setNewBoard(!live);
+    session.refreshControls();
     if (live) {
-      deps.updateUndoButtonBasedOnGameState();
       deps.applyWagerState();
     } else {
       deps.updateWagerDisplayForMoveNavigation(index, entities.length);
@@ -61,7 +60,6 @@ interface MoveHistoryViewingDependencies {
   syncInviteBotIntoLocalGameButton(): void;
   triggerMoveHistoryPopupReload(): void;
   updateBoardMoveStatuses(game: MonsRules.Game, flashback: boolean): void;
-  updateUndoButtonBasedOnGameState(): void;
   updateWagerDisplayForMoveNavigation(index: number, total: number): void;
 }
 
@@ -121,7 +119,7 @@ export function createMoveHistoryViewing(deps: MoveHistoryViewingDependencies) {
         session.flashbackMode = false;
         Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
         deps.setNewBoard(false);
-        deps.updateUndoButtonBasedOnGameState();
+        session.refreshControls();
       } else {
         deps.updateBoardMoveStatuses(deps.game, false);
       }

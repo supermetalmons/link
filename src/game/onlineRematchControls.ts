@@ -1,18 +1,9 @@
-import {
-  PrimaryActionType,
-  type PrimaryAction,
-} from "../ui/controls/primaryAction";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
 
 interface RematchControls {
   session: GameSessionState;
-  connection: Pick<
-    GameConnectionPort,
-    | "rematchSeriesEndIsIndicated"
-    | "isCurrentInviteEventOwned"
-    | "sendEndMatchIndicator"
-  > & {
+  connection: Pick<GameConnectionPort, "sendEndMatchIndicator"> & {
     getRematchSeriesDescriptor(): {
       matches: readonly {
         isActiveMatch: boolean;
@@ -21,9 +12,6 @@ interface RematchControls {
     } | null;
   };
   batchGameControlsUpdates(work: () => void): void;
-  showPrimaryAction(action: PrimaryAction): void;
-  setEndMatchConfirmed(confirmed: boolean): void;
-  setEndMatchVisible(visible: boolean): void;
   restoreLiveBoardView(): void;
   triggerMoveHistoryPopupReload(): void;
 }
@@ -42,26 +30,11 @@ export function createOnlineRematchControls(controls: RematchControls) {
     return !!latest?.isActiveMatch && latest.isPendingResponse === waiting;
   }
 
-  function syncOnlineRematchControls() {
-    const ended =
-      !!connection.rematchSeriesEndIsIndicated() ||
-      (session.isGameOver && connection.isCurrentInviteEventOwned());
-    const canEnd = !ended && canEndOnlineMatch();
-    controls.showPrimaryAction(
-      canEnd && !session.isWaitingForRematchResponse
-        ? PrimaryActionType.Rematch
-        : PrimaryActionType.None,
-    );
-    controls.setEndMatchVisible(ended || canEnd);
-    controls.setEndMatchConfirmed(ended);
-  }
-
   function didReceiveRematchesSeriesEndIndicator() {
     controls.batchGameControlsUpdates(() => {
-      session.transition({ isWaitingForRematchResponse: false });
+      session.transition({ isWaitingForRematchResponse: false, ending: false });
       if (session.boardViewMode === "waitingLive" && session.isGameOver)
         controls.restoreLiveBoardView();
-      syncOnlineRematchControls();
       controls.triggerMoveHistoryPopupReload();
     });
   }
@@ -72,14 +45,14 @@ export function createOnlineRematchControls(controls: RematchControls) {
       !connection.sendEndMatchIndicator(session.isWaitingForRematchResponse)
     )
       return false;
-    if (session.isWaitingForRematchResponse) controls.setEndMatchVisible(false);
+    if (session.isWaitingForRematchResponse)
+      session.transition({ ending: true });
     else didReceiveRematchesSeriesEndIndicator();
     return true;
   }
 
   return {
     canEndOnlineMatch,
-    syncOnlineRematchControls,
     didReceiveRematchesSeriesEndIndicator,
     didClickEndMatchButton,
   };

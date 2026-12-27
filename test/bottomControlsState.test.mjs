@@ -7,19 +7,21 @@ registerTypeScriptTestHooks();
 const {
   createGameControlsState,
   gameControlsReducer,
-  createAutomatchControlsState,
-  automatchControlsReducer,
+  automatchCancellationReducer,
+  initialAutomatchCancellation,
+  deriveAutomatchControls,
 } = await import("../src/ui/controls/bottomControlsState.ts");
 const { PrimaryActionType } =
   await import("../src/ui/controls/primaryAction.ts");
 
-const config = Object.freeze({ duration: 60, progress: 10, requestDate: 1000 });
+const config = Object.freeze({
+  duration: 60,
+  progress: 10,
+  startedAt: { wallMs: 1000, monotonicMs: 1000 },
+});
 /** @param {...Parameters<typeof gameControlsReducer>[1]} actions */
 const gameState = (...actions) =>
   actions.reduce(gameControlsReducer, createGameControlsState(config));
-/** @param {...Parameters<typeof automatchControlsReducer>[1]} actions */
-const automatchState = (...actions) =>
-  actions.reduce(automatchControlsReducer, createAutomatchControlsState());
 /**
  * @template {object} T
  * @param {T} value
@@ -41,66 +43,61 @@ test("initial controls preserve independent button defaults and caller-supplied 
     timer: {
       mode: "hidden",
       config,
+      enableAfterMs: null,
       startEnabled: false,
       claimEnabled: true,
     },
     confirmation: "none",
   });
-  assert.deepEqual(createAutomatchControlsState(), {
-    visible: false,
-    enabled: true,
-    waiting: false,
-    cancelVisible: false,
-    cancelDisabled: false,
-    revealRevision: 0,
-  });
 });
 
-test("button visibility and enablement remain independent", () => {
-  const state = gameState(
-    { type: "setUndoEnabled", enabled: true },
-    { type: "setAutomoveEnabled", enabled: false },
-    { type: "setUndoVisible", visible: true },
-    { type: "setAutomoveVisible", visible: true },
-    { type: "setUndoVisible", visible: false },
-    { type: "showResign" },
-    { type: "setPrimaryAction", action: PrimaryActionType.JoinGame },
-  );
-  assert.deepEqual(state.undo, { visible: false, enabled: true });
-  assert.deepEqual(state.automove, { visible: true, enabled: false });
-  assert.equal(state.resignVisible, true);
-  assert.equal(state.primaryAction, PrimaryActionType.JoinGame);
-  assert.equal(state.timer.mode, "hidden");
-  assert.equal(state.confirmation, "none");
+/** @param {ReturnType<typeof createGameControlsState>["confirmation"]} confirmation */
+const controlsWithTimer = (confirmation) =>
+  freeze({
+    ...gameState(
+      { type: "showTimerProgress", config, enableWhenTargetReached: true },
+      {
+        type: "checkTimerDeadline",
+        now: { wallMs: 61000, monotonicMs: 61000 },
+      },
+      { type: "disableVictoryClaim" },
+    ),
+    undo: { visible: true, enabled: true },
+    automove: { visible: true, enabled: false },
+    resignVisible: true,
+    primaryAction: PrimaryActionType.Rematch,
+    confirmation,
+  });
+
+test("confirmation updates preserve derived actions and timer state", () => {
+  const before = controlsWithTimer("none");
+  const after = gameControlsReducer(before, {
+    type: "setConfirmation",
+    confirmation: "timer",
+  });
+  assert.deepEqual(after, { ...before, confirmation: "timer" });
+  assert.equal(after.undo, before.undo);
+  assert.equal(after.automove, before.automove);
+  assert.equal(after.timer, before.timer);
 });
 
 test("timer transitions hide turn actions, preserve enablement and resign confirmation, and dismiss timer confirmations", () => {
-  const nextConfig = { duration: 120, progress: 20, requestDate: 2000 };
+  const nextConfig = {
+    duration: 120,
+    progress: 20,
+    startedAt: { wallMs: 2000, monotonicMs: 2000 },
+  };
   for (const confirmation of /** @type {const} */ ([
     "none",
     "resign",
     "timer",
     "claim",
   ])) {
-    const initial = freeze(
-      gameState(
-        { type: "setUndoVisible", visible: true },
-        { type: "setUndoEnabled", enabled: true },
-        { type: "setAutomoveVisible", visible: true },
-        { type: "setAutomoveEnabled", enabled: false },
-        { type: "showResign" },
-        { type: "setPrimaryAction", action: PrimaryActionType.Rematch },
-        { type: "showTimerProgress", config },
-        { type: "enableTimer" },
-        { type: "disableVictoryClaim" },
-        { type: "setUndoVisible", visible: true },
-        { type: "setAutomoveVisible", visible: true },
-        { type: "setConfirmation", confirmation },
-      ),
-    );
+    const initial = controlsWithTimer(confirmation);
     const progressing = gameControlsReducer(initial, {
       type: "showTimerProgress",
       config: nextConfig,
+      enableWhenTargetReached: true,
     });
     const claim = gameControlsReducer(initial, { type: "showVictoryClaim" });
     for (const state of [progressing, claim]) {
@@ -116,12 +113,14 @@ test("timer transitions hide turn actions, preserve enablement and resign confir
     assert.deepEqual(progressing.timer, {
       mode: "progressing",
       config: nextConfig,
+      enableAfterMs: 100000,
       startEnabled: false,
       claimEnabled: false,
     });
     assert.deepEqual(claim.timer, {
       mode: "claim",
       config,
+      enableAfterMs: null,
       startEnabled: true,
       claimEnabled: true,
     });
@@ -129,34 +128,102 @@ test("timer transitions hide turn actions, preserve enablement and resign confir
 });
 
 test("only progressing timers can be enabled, including after a stale deadline action", () => {
-  assert.equal(gameState({ type: "enableTimer" }).timer.startEnabled, false);
+  assert.equal(
+    gameState({
+      type: "checkTimerDeadline",
+      now: { wallMs: 61000, monotonicMs: 61000 },
+    }).timer.startEnabled,
+    false,
+  );
   const state = gameState(
-    { type: "showTimerProgress", config },
-    { type: "enableTimer" },
+    { type: "showTimerProgress", config, enableWhenTargetReached: true },
+    { type: "checkTimerDeadline", now: { wallMs: 61000, monotonicMs: 61000 } },
     { type: "hideTimers" },
     { type: "showVictoryClaim" },
-    { type: "enableTimer" },
+    { type: "checkTimerDeadline", now: { wallMs: 61000, monotonicMs: 61000 } },
   );
   assert.equal(state.timer.mode, "claim");
   assert.equal(state.timer.startEnabled, false);
   assert.equal(state.timer.claimEnabled, true);
 });
 
-test("hiding timers leaves independent controls and resign confirmation intact", () => {
-  const state = gameState(
-    { type: "showTimerProgress", config },
-    { type: "enableTimer" },
-    { type: "disableVictoryClaim" },
-    { type: "setUndoVisible", visible: true },
-    { type: "setAutomoveVisible", visible: true },
-    { type: "setConfirmation", confirmation: "resign" },
-    { type: "hideTimers" },
+test("only the current cooldown can enable a timer, and the deadline is consumed once", () => {
+  const cooldown = gameState({
+    type: "showTimerProgress",
+    config,
+    enableWhenTargetReached: true,
+  });
+  assert.equal(cooldown.timer.enableAfterMs, 50000);
+  const replacement = gameControlsReducer(cooldown, {
+    type: "showTimerProgress",
+    config: { ...config, startedAt: { wallMs: 5000, monotonicMs: 5000 } },
+    enableWhenTargetReached: true,
+  });
+  assert.equal(
+    gameControlsReducer(replacement, {
+      type: "checkTimerDeadline",
+      now: { wallMs: 51000, monotonicMs: 51000 },
+    }),
+    replacement,
   );
+  const enabled = gameControlsReducer(replacement, {
+    type: "checkTimerDeadline",
+    now: { wallMs: 55000, monotonicMs: 55000 },
+  });
+  assert.equal(enabled.timer.startEnabled, true);
+  assert.equal(enabled.timer.enableAfterMs, null);
+  for (const state of [
+    enabled,
+    gameControlsReducer(enabled, { type: "disableTimer" }),
+    gameControlsReducer(cooldown, { type: "disableTimer" }),
+    gameControlsReducer(cooldown, { type: "showVictoryClaim" }),
+    gameControlsReducer(cooldown, { type: "hideTimers" }),
+    gameControlsReducer(cooldown, {
+      type: "showTimerProgress",
+      config,
+      enableWhenTargetReached: false,
+    }),
+  ]) {
+    assert.equal(state.timer.enableAfterMs, null);
+    assert.equal(
+      gameControlsReducer(state, {
+        type: "checkTimerDeadline",
+        now: { wallMs: 60000, monotonicMs: 60000 },
+      }),
+      state,
+    );
+  }
+});
+
+test("a cooldown ends when either elapsed time or the wall clock reaches the deadline", () => {
+  const state = gameState({
+    type: "showTimerProgress",
+    config,
+    enableWhenTargetReached: true,
+  });
+  for (const now of [
+    { wallMs: -9000, monotonicMs: 51000 },
+    { wallMs: 51000, monotonicMs: 1001 },
+  ]) {
+    const ready = gameControlsReducer(state, {
+      type: "checkTimerDeadline",
+      now,
+    });
+    assert.equal(ready.timer.startEnabled, true);
+    assert.equal(ready.timer.enableAfterMs, null);
+  }
+});
+
+test("hiding timers leaves independent controls and resign confirmation intact", () => {
+  const initial = controlsWithTimer("resign");
+  const state = gameControlsReducer(initial, { type: "hideTimers" });
   assert.equal(state.timer.mode, "hidden");
   assert.equal(state.timer.startEnabled, false);
   assert.equal(state.timer.claimEnabled, false);
-  assert.equal(state.undo.visible, true);
-  assert.equal(state.automove.visible, true);
+  assert.equal(state.undo, initial.undo);
+  assert.equal(state.automove, initial.automove);
+  assert.equal(state.primaryAction, initial.primaryAction);
+  assert.equal(state.resignVisible, true);
   assert.equal(state.confirmation, "resign");
   for (const confirmation of /** @type {const} */ (["timer", "claim"])) {
     assert.equal(
@@ -167,36 +234,23 @@ test("hiding timers leaves independent controls and resign confirmation intact",
   }
 });
 
-test("hiding game controls clears every confirmation and undo enablement while preserving primary action and other enablement", () => {
-  for (const confirmation of /** @type {const} */ ([
-    "resign",
-    "timer",
-    "claim",
-  ])) {
-    const state = gameState(
-      { type: "showTimerProgress", config },
-      { type: "enableTimer" },
-      { type: "disableVictoryClaim" },
-      { type: "setUndoEnabled", enabled: true },
-      { type: "setUndoVisible", visible: true },
-      { type: "setAutomoveVisible", visible: true },
-      { type: "showResign" },
-      { type: "setPrimaryAction", action: PrimaryActionType.Rematch },
-      { type: "setConfirmation", confirmation },
-      { type: "hideGameControls" },
-    );
-    assert.deepEqual(state.undo, { visible: false, enabled: false });
-    assert.deepEqual(state.automove, { visible: false, enabled: true });
-    assert.equal(state.resignVisible, false);
-    assert.equal(state.confirmation, "none");
-    assert.equal(state.primaryAction, PrimaryActionType.Rematch);
-    assert.deepEqual(state.timer, {
-      mode: "hidden",
-      config,
-      startEnabled: true,
-      claimEnabled: false,
-    });
-  }
+test("disabling pending timer actions leaves the other request and its configuration intact", () => {
+  const initial = controlsWithTimer("none");
+  const disabled = gameControlsReducer(initial, { type: "disableTimer" });
+  assert.deepEqual(disabled.timer, { ...initial.timer, startEnabled: false });
+  assert.equal(disabled.timer.config, initial.timer.config);
+  assert.equal(
+    gameControlsReducer(disabled, { type: "disableTimer" }),
+    disabled,
+  );
+  const claim = gameControlsReducer(disabled, { type: "showVictoryClaim" });
+  const pending = gameControlsReducer(claim, { type: "disableVictoryClaim" });
+  assert.deepEqual(pending.timer, { ...claim.timer, claimEnabled: false });
+  assert.equal(pending.timer.config, initial.timer.config);
+  assert.equal(
+    gameControlsReducer(pending, { type: "disableVictoryClaim" }),
+    pending,
+  );
 });
 
 test("opening and dismissing confirmations cannot retain a second game confirmation", () => {
@@ -219,7 +273,6 @@ test("opening and dismissing confirmations cannot retain a second game confirmat
 test("repeated hide and claim actions preserve state identity once their changes are applied", () => {
   for (const type of /** @type {const} */ ([
     "hideTimers",
-    "hideGameControls",
     "showVictoryClaim",
   ])) {
     for (const confirmation of /** @type {const} */ ([
@@ -230,16 +283,7 @@ test("repeated hide and claim actions preserve state identity once their changes
     ])) {
       const action = { type };
       const state = freeze(
-        gameState(
-          { type: "showTimerProgress", config },
-          { type: "enableTimer" },
-          { type: "setUndoVisible", visible: true },
-          { type: "setUndoEnabled", enabled: true },
-          { type: "setAutomoveVisible", visible: true },
-          { type: "showResign" },
-          { type: "setConfirmation", confirmation },
-          action,
-        ),
+        gameControlsReducer(controlsWithTimer(confirmation), action),
       );
       assert.strictEqual(gameControlsReducer(state, action), state);
     }
@@ -248,12 +292,12 @@ test("repeated hide and claim actions preserve state identity once their changes
 
 test("confirmation completion wins after synchronous controller updates in the same dispatch batch", () => {
   const timer = gameState(
-    { type: "showTimerProgress", config },
-    { type: "enableTimer" },
+    { type: "showTimerProgress", config, enableWhenTargetReached: true },
+    { type: "checkTimerDeadline", now: { wallMs: 61000, monotonicMs: 61000 } },
     { type: "setConfirmation", confirmation: "timer" },
     { type: "setConfirmation", confirmation: "none" },
-    { type: "showTimerProgress", config },
-    { type: "enableTimer" },
+    { type: "showTimerProgress", config, enableWhenTargetReached: true },
+    { type: "checkTimerDeadline", now: { wallMs: 61000, monotonicMs: 61000 } },
     { type: "showVictoryClaim" },
     { type: "disableTimer" },
   );
@@ -264,150 +308,155 @@ test("confirmation completion wins after synchronous controller updates in the s
     { type: "setConfirmation", confirmation: "claim" },
     { type: "setConfirmation", confirmation: "none" },
     { type: "showVictoryClaim" },
-    { type: "showTimerProgress", config },
+    { type: "showTimerProgress", config, enableWhenTargetReached: true },
     { type: "disableVictoryClaim" },
   );
   assert.equal(claim.timer.claimEnabled, false);
   assert.equal(claim.timer.mode, "progressing");
-  const primary = gameState(
-    { type: "setPrimaryAction", action: PrimaryActionType.JoinGame },
-    { type: "setPrimaryAction", action: PrimaryActionType.Rematch },
-    { type: "setPrimaryAction", action: PrimaryActionType.None },
-  );
-  assert.equal(primary.primaryAction, PrimaryActionType.None);
+  assert.equal(timer.confirmation, "none");
+  assert.equal(claim.confirmation, "none");
 });
 
-test("fresh automatch waits for an explicit reveal and repeated waiting preserves cancellation state", () => {
-  let state = automatchState(
-    { type: "setVisible", visible: true },
-    { type: "beginRequest" },
-  );
-  assert.deepEqual(state, {
-    visible: true,
-    enabled: false,
-    waiting: true,
-    cancelVisible: false,
-    cancelDisabled: false,
-    revealRevision: 1,
-  });
-  state = automatchControlsReducer(state, { type: "enterWaiting" });
-  assert.equal(state.cancelVisible, false);
-  state = automatchControlsReducer(state, { type: "revealCancel" });
-  state = automatchControlsReducer(state, { type: "requestCancellation" });
-  state = automatchControlsReducer(freeze(state), { type: "enterWaiting" });
-  assert.equal(state.cancelVisible, true);
-  assert.equal(state.cancelDisabled, true);
-  assert.equal(state.revealRevision, 3);
-});
+/** @param {...Parameters<typeof automatchCancellationReducer>[1]} actions */
+const cancellation = (...actions) =>
+  actions.reduce(automatchCancellationReducer, initialAutomatchCancellation);
 
-test("cancel reveal requires both a visible automatch button and waiting state", () => {
-  for (const actions of /** @type {Parameters<typeof automatchControlsReducer>[1][][]} */ ([
-    [],
-    [{ type: "setVisible", visible: true }],
-    [{ type: "beginRequest" }],
+test("the current session determines automatch visibility and availability", () => {
+  for (const [mode, visible, enabled, waiting] of /** @type {const} */ ([
+    ["hidden", false, false, false],
+    ["unavailable", false, false, false],
+    ["available", true, true, false],
+    ["waiting", true, false, true],
   ])) {
-    const state = automatchState(...actions);
-    assert.equal(
-      automatchControlsReducer(state, { type: "revealCancel" }),
-      state,
+    assert.deepEqual(
+      deriveAutomatchControls(mode, initialAutomatchCancellation),
+      {
+        visible,
+        enabled,
+        waiting,
+        cancelVisible: false,
+        cancelDisabled: false,
+      },
     );
   }
 });
 
-test("selecting an existing pending match reveals cancellation immediately and clears an old cancellation request", () => {
-  const state = automatchState(
-    { type: "beginRequest" },
-    { type: "requestCancellation" },
-    { type: "selectPending" },
+test("a fresh wait only reveals Cancel at the deadline", () => {
+  const before = initialAutomatchCancellation;
+  assert.equal(
+    automatchCancellationReducer(before, "requestCancellation"),
+    before,
   );
-  assert.deepEqual(state, {
+  const ready = automatchCancellationReducer(before, "revealCancel");
+  assert.deepEqual(deriveAutomatchControls("waiting", ready), {
     visible: true,
     enabled: false,
     waiting: true,
     cancelVisible: true,
     cancelDisabled: false,
-    revealRevision: 2,
-  });
-});
-
-test("leaving waiting clears cancellation without enabling or hiding automatch", () => {
-  const state = automatchState(
-    { type: "selectPending" },
-    { type: "requestCancellation" },
-    { type: "leaveWaiting" },
-  );
-  assert.deepEqual(state, {
-    visible: true,
-    enabled: false,
-    waiting: false,
-    cancelVisible: false,
-    cancelDisabled: false,
-    revealRevision: 1,
   });
   assert.equal(
-    automatchControlsReducer(state, { type: "revealCancel" }),
-    state,
+    automatchCancellationReducer(freeze(ready), "revealCancel"),
+    ready,
   );
 });
 
-test("visibility and enabled setters leave cancellation cleanup to its existing owner", () => {
-  const initial = freeze(
-    automatchState({ type: "selectPending" }, { type: "requestCancellation" }),
+test("leaving a wait hides stale cancel state before cleanup", () => {
+  for (const mode of /** @type {const} */ ([
+    "hidden",
+    "unavailable",
+    "available",
+  ])) {
+    const expected = deriveAutomatchControls(
+      mode,
+      initialAutomatchCancellation,
+    );
+    for (const state of [
+      cancellation("revealCancel"),
+      cancellation("revealCancel", "requestCancellation"),
+    ]) {
+      assert.deepEqual(deriveAutomatchControls(mode, state), expected);
+      assert.equal(
+        automatchCancellationReducer(state, "reset"),
+        initialAutomatchCancellation,
+      );
+    }
+  }
+});
+
+test("pending navigation shows Cancel immediately until the session takes over", () => {
+  const selected = cancellation(
+    "revealCancel",
+    "requestCancellation",
+    "selectPending",
   );
-  const hidden = automatchControlsReducer(initial, {
-    type: "setVisible",
-    visible: false,
-  });
-  assert.deepEqual(hidden, { ...initial, visible: false });
-  for (const enabled of [false, true]) {
+  const waiting = deriveAutomatchControls(
+    "waiting",
+    cancellation("revealCancel"),
+  );
+  for (const mode of /** @type {const} */ ([
+    "available",
+    "hidden",
+    "unavailable",
+    "waiting",
+  ])) {
+    assert.deepEqual(deriveAutomatchControls(mode, selected), waiting);
+  }
+  const admitted = automatchCancellationReducer(selected, "revealCancel");
+  assert.deepEqual(deriveAutomatchControls("waiting", admitted), waiting);
+  assert.equal(deriveAutomatchControls("hidden", admitted).visible, false);
+  assert.equal(deriveAutomatchControls("available", admitted).enabled, true);
+});
+
+test("repeated reveals cannot unlock an in-flight cancellation", () => {
+  for (const initial of /** @type {const} */ ([
+    "selectPending",
+    "revealCancel",
+  ])) {
+    const pending = freeze(cancellation(initial, "requestCancellation"));
+    assert.equal(
+      automatchCancellationReducer(pending, "requestCancellation"),
+      pending,
+    );
+    const revealed = automatchCancellationReducer(pending, "revealCancel");
+    assert.deepEqual(deriveAutomatchControls("waiting", revealed), {
+      visible: true,
+      enabled: false,
+      waiting: true,
+      cancelVisible: true,
+      cancelDisabled: true,
+    });
+  }
+});
+
+test("failed cancellation and profile reset restore retry without losing the selected match", () => {
+  for (const initial of /** @type {const} */ ([
+    "selectPending",
+    "revealCancel",
+  ])) {
+    const ready = cancellation(initial);
+    const pending = automatchCancellationReducer(ready, "requestCancellation");
+    const retry = automatchCancellationReducer(pending, "finishCancellation");
+    assert.deepEqual(retry, ready);
     assert.deepEqual(
-      automatchControlsReducer(initial, { type: "setEnabled", enabled }),
-      { ...initial, enabled, waiting: false },
+      automatchCancellationReducer(retry, "requestCancellation"),
+      pending,
+    );
+    assert.equal(
+      automatchCancellationReducer(retry, "finishCancellation"),
+      retry,
     );
   }
-  assert.deepEqual(automatchControlsReducer(initial, { type: "hideCancel" }), {
-    ...initial,
-    cancelVisible: false,
-  });
-  assert.deepEqual(automatchControlsReducer(initial, { type: "resetCancel" }), {
-    ...initial,
-    cancelVisible: false,
-    cancelDisabled: false,
-  });
 });
 
-test("failed cancellation and profile reset restore retry without losing the waiting match", () => {
-  const pending = automatchState({ type: "selectPending" });
-  const canceling = automatchControlsReducer(pending, {
-    type: "requestCancellation",
-  });
-  assert.equal(canceling.cancelDisabled, true);
-  const retryable = automatchControlsReducer(canceling, {
-    type: "finishCancellation",
-  });
-  assert.deepEqual(retryable, pending);
-  const retrying = automatchControlsReducer(retryable, {
-    type: "requestCancellation",
-  });
-  assert.deepEqual(retrying, canceling);
-  const finished = automatchControlsReducer(retrying, { type: "leaveWaiting" });
-  assert.equal(finished.waiting, false);
-  assert.equal(finished.cancelVisible, false);
-  assert.equal(finished.cancelDisabled, false);
-});
-
-test("beginning another request preserves explicit visibility and cancel reveal while clearing cancellation disablement", () => {
-  const initial = automatchState(
-    { type: "selectPending" },
-    { type: "requestCancellation" },
-    { type: "setVisible", visible: false },
+test("a fresh wait clears optimistic selection and ignores late cancellation completion", () => {
+  const state = cancellation(
+    "selectPending",
+    "requestCancellation",
+    "reset",
+    "finishCancellation",
   );
-  assert.deepEqual(
-    automatchControlsReducer(initial, { type: "beginRequest" }),
-    {
-      ...initial,
-      cancelDisabled: false,
-      revealRevision: 2,
-    },
-  );
+  assert.equal(state, initialAutomatchCancellation);
+  assert.equal(deriveAutomatchControls("waiting", state).cancelVisible, false);
+  assert.equal(deriveAutomatchControls("hidden", state).visible, false);
 });

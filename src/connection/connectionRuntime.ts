@@ -7,6 +7,7 @@ import {
 import { MoveJournals, flushMoves } from "./moveJournals";
 import type { PendingSurrender } from "./liveMatchCommands";
 import { LiveMatchSession, type LiveMatchSeed } from "./liveMatchSession";
+import type { LiveMatchRound } from "./liveMatchRound";
 import type {
   CardBackgroundId,
   CardSubtitleId,
@@ -218,7 +219,7 @@ export class Connection {
 
   private admission: Pick<
     ReturnType<typeof createMatchAdmission>,
-    "uid" | "inviteId" | "reading" | "cancel"
+    "uid" | "inviteId" | "reading" | "active" | "cancel"
   > | null = null;
   private matchPresentations = new Map<string, MatchPresentation>();
 
@@ -331,7 +332,7 @@ export class Connection {
     seed: LiveMatchSeed,
     reason: string,
     reuseInitialIdentity = false,
-    nextRecoveryAt = 0,
+    round?: LiveMatchRound,
   ): LiveMatchSession {
     const { inviteId, matchId, loginUid, actorUid, contextId, sessionEpoch } =
       context;
@@ -380,7 +381,7 @@ export class Connection {
         },
         target: () => this.rematchTarget(context),
         seriesEnded: () => !!this.rematchSeriesEndIsIndicated(),
-        admission: () => this.admission,
+        admission: () => (this.admission?.active() ? this.admission : null),
         cancelAdmission: () => this.cancelAdmission(),
         signIn: () => this.signIn(),
         reconnect: () => this.connectToGame(loginUid, inviteId, false),
@@ -392,7 +393,7 @@ export class Connection {
             this.showAdmissionFailure(inviteId);
         },
       },
-      nextRecoveryAt,
+      round,
     );
     this.live = live;
     this.wagerClient.bindContext(context);
@@ -417,6 +418,7 @@ export class Connection {
     const previous = this.live;
     if (!previous) return;
     this.live = null;
+    this.sameProfileHydrationRequest = null;
     previous.dispose();
     this.logContextEvent("ctx.dispose", {
       reason,
@@ -450,7 +452,7 @@ export class Connection {
         inviteId: activeContext?.inviteId ?? null,
         matchId: activeContext?.matchId ?? null,
       });
-      this.live?.recover(this.createSessionGuard());
+      this.live?.recover();
       return null;
     }
     if (expectedMatchId && expectedMatchId !== activeContext.matchId) {
@@ -493,6 +495,12 @@ export class Connection {
   public createSessionGuard(): () => boolean {
     const epoch = this.sessionEpoch;
     return () => this.isSessionEpochActive(epoch);
+  }
+
+  public createPlayerMetadataGuard(): () => boolean {
+    const context = this.activeContext;
+    if (!context) return this.createSessionGuard();
+    return () => this.isContextActive(context.contextId, context.sessionEpoch);
   }
 
   private createMatchContextGuard(
@@ -1369,6 +1377,14 @@ export class Connection {
       this.inviteRecovery = null;
       return;
     }
+    this.live?.commands?.onAuthChange();
+    if (
+      this.live?.staleRecoverySignIn ||
+      (this.admission &&
+        !this.admission.active() &&
+        this.admission.inviteId === this.live?.context.inviteId)
+    )
+      this.live.resumeRecovery();
     if (detached && detached.sessionEpoch !== this.sessionEpoch) return;
     const pending = this.inviteRecovery;
     const interrupted =
@@ -1788,7 +1804,7 @@ export class Connection {
         };
         assertTarget();
         if (user && isAutoInviteId(inviteId))
-          previous.rematchAttempt = { matchId: targetMatchId, user };
+          previous.round().rematchAttempt = targetMatchId;
         const response = await this.services.proposeRematchViaApi(
           {
             operationId,
@@ -1849,7 +1865,7 @@ export class Connection {
           error.message === "rematch-target-changed"
         ) {
           if (nextProposalIndex() !== targetIndex) previous.refreshRematch();
-          else previous.recover(isActive);
+          else previous.recover();
           return;
         }
         previous.metadata?.requestRefresh();
@@ -1984,26 +2000,9 @@ export class Connection {
   }
 
   public async startTimer(): Promise<StartMatchTimerResponse | { ok: false }> {
-    const commands = this.requireMatchCommands("startTimer");
-    const user = this.auth.currentUser;
-    const board = this.live?.board;
-    if (!commands || !user || !board) return { ok: false };
-    if (board.timerStart?.user !== user)
-      board.timerStart = { user, timer: null };
-    const start = board.timerStart;
-    const result = await commands.startTimer();
-    const current = this.live;
-    if (
-      !result.ok ||
-      this.auth.currentUser !== user ||
-      current?.board.timerStart !== start ||
-      !current.transport.isActive() ||
-      current.board.resultPendingOrApplied ||
-      (start.timer && start.timer.turnNumber > result.timer.turnNumber)
-    )
-      return { ok: false };
-    start.timer = result.timer;
-    return result;
+    return (
+      this.requireMatchCommands("startTimer")?.startTimer() ?? { ok: false }
+    );
   }
 
   public async claimVictoryByTimer(): Promise<
@@ -2643,30 +2642,9 @@ export class Connection {
     const { inviteId, matchId } = match;
     const previous = this.live;
     const previousMatchId = previous?.context.matchId ?? null;
-    const sameActor =
-      previous &&
-      previous.context.inviteId === inviteId &&
-      previous.context.actorUid === actorUid &&
-      previous.context.loginUid === loginUid;
-    const sameMatch = sameActor && previousMatchId === matchId;
-    const samePlayers =
-      sameActor &&
-      previous.transport.isActive() &&
-      previous.invite.hostId === match.hostPlayerId &&
-      previous.invite.guestId === match.guestPlayerId;
-    const sameRound = samePlayers && sameMatch;
-    const progress = sameRound ? previous.board.progress : null;
-    const user = this.auth.currentUser;
-    const timerStart = sameRound ? previous.board.timerStart : null;
-    const awaitingResult =
-      sameRound && user && previous.board.awaitingResultUser === user;
-    const claim = sameRound ? previous.commands?.pendingTimerClaim : undefined;
-    const ratings = sameMatch ? previous.commands?.ratingRecovery : undefined;
-    const attempt =
-      samePlayers && previous.rematchAttempt?.user === this.auth.currentUser
-        ? previous.rematchAttempt
-        : undefined;
-    this.detachMatchSession({ inviteId, loginUid });
+    const transition = previous?.readmit(admitted);
+    if (transition?.reconnect) this.disposeLiveMatch("reconnect");
+    else this.detachMatchSession({ inviteId, loginUid });
     if (!active()) return;
     const context = this.buildRuntimeContext({
       inviteId,
@@ -2680,17 +2658,8 @@ export class Connection {
       admitted,
       "connect-to-game",
       admitted.reuseInitialIdentity,
-      sameMatch ? previous.nextRecoveryAt : 0,
+      transition?.round,
     );
-    if (progress) live.board.inheritProgress(progress);
-    if (timerStart && timerStart.user === user)
-      live.board.timerStart = timerStart;
-    if (ratings) live.commands?.resumeRatings(ratings);
-    if (awaitingResult) live.board.confirmTimerClaim();
-    if (claim && claim.user === user) live.commands?.followTimerClaim(claim);
-    if (sameMatch) live.rematchAttempt = attempt;
-    else if (attempt?.matchId === matchId && !admitted.hasPendingProposal)
-      live.commands?.startRematch();
     live.start(admitted, previousMatchId, active);
   }
 
@@ -2762,7 +2731,7 @@ export class Connection {
       live?.openManualInvite &&
       this.isCurrentAuthUser(context.loginUid)
     ) {
-      this.services.didFindInviteThatCanBeJoined();
+      this.services.setInviteJoinable(true);
     }
   }
 

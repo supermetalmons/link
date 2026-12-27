@@ -161,6 +161,7 @@ export const harness = {
     run(() => boardUi.updateWagerPlayerUids(playerUid, opponentUid));
   },
   mount({ seedNames = true } = {}) {
+    updateGameControlsContext({ isOnlineGame: true, didConnect: true });
     root = createRoot(requireValue(document.getElementById("root")));
     run(() =>
       root.render(
@@ -214,6 +215,9 @@ export const harness = {
   },
   watch(isWatchOnly: boolean, isGameOver = false) {
     run(() => updateGameControlsContext({ isWatchOnly, isGameOver }));
+  },
+  connected(didConnect: boolean) {
+    run(() => updateGameControlsContext({ didConnect }));
   },
   squareTypes(grid: BoardSquareTypeGrid | null) {
     run(() => e.squareSubscribers.forEach((callback) => callback(grid)));

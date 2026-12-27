@@ -1,9 +1,8 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { MATCH_TIMER_DURATION_SECONDS } from "@mons/shared/timers";
 import type { GameControlsPresentation } from "../../game/gameControlsModel";
 import {
   getGameControlsSnapshot,
-  resetGameControlsPresentation,
+  dispatchGameControls,
   updateGameControlsPresentation,
 } from "../../game/gameControlsStore";
 import {
@@ -13,23 +12,14 @@ import {
 } from "./bottomControlsUiState";
 
 export const useBottomControlsUi = () => {
-  const [initialTimerConfig] = useState(() => ({
-    duration: MATCH_TIMER_DURATION_SECONDS,
-    progress: 0,
-    requestDate: Date.now(),
-  }));
-  const initializedPresentation = useRef(false);
   const isMounted = useRef(false);
   useLayoutEffect(() => {
     isMounted.current = true;
-    if (!initializedPresentation.current) {
-      initializedPresentation.current = true;
-      resetGameControlsPresentation(initialTimerConfig);
-    }
+    dispatchGameControls({ type: "setConfirmation", confirmation: "none" });
     return () => {
       isMounted.current = false;
     };
-  }, [initialTimerConfig]);
+  }, []);
   const [popups, setPopups] = useState(
     () =>
       createBottomControlsUiState(
@@ -51,7 +41,8 @@ export const useBottomControlsUi = () => {
     };
     const next = bottomControlsUiReducer(previous, action);
     currentPopups.current = next.popups;
-    updateGameControlsPresentation({ gameControls: next.gameControls });
+    if (next.gameControls !== previous.gameControls)
+      updateGameControlsPresentation({ gameControls: next.gameControls });
     setPopups(next.popups);
   }, []);
   return { popups, dispatch, updatePresentation };

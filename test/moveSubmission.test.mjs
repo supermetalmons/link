@@ -924,11 +924,84 @@ for (const lost of [false, true]) {
   });
 }
 
+for (const spectator of [false, true]) {
+  test(`a ${spectator ? "spectator" : "player"} reconnect keeps the round and retires the previous transport`, async (t) => {
+    const h = inviteSession({
+      initial: inviteResponse(
+        inviteSnapshot(),
+        spectator ? { role: "watch", actorUid: null } : {},
+      ),
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const first = required(h.instance["live"]);
+    const guard = h.instance.createSessionGuard();
+    const round = first.round();
+    const original = required(h.events.matches[0]);
+    const initial = required(original.options.initialSnapshot);
+    const observers = h.counters.get("connectionObservers");
+    const resetEvents = t.mock.method(h.instance["eventClient"], "reset");
+    const resetWagers = t.mock.method(h.instance["wagerClient"], "resetMatch");
+    const latest = { ...initial, revision: initial.revision + 1 };
+    original.options.onSnapshot(latest);
+    const confirmed = required(first.board.progress);
+    await h.connect();
+    const second = required(h.instance["live"]);
+    assert.notEqual(second.transport, first.transport);
+    assert.notEqual(second.context.contextId, first.context.contextId);
+    assert.equal(first.transport.isActive(), false);
+    assert.equal(second.round(), round);
+    assert.equal(round.currentBoard(), second.board);
+    assert.equal(second.board.progress, confirmed);
+    assert.equal(guard(), true);
+    assert.equal(original.stops, 1);
+    assert.equal(h.counters.get("connectionObservers"), observers);
+    assert.equal(resetEvents.mock.callCount(), 0);
+    assert.equal(resetWagers.mock.callCount(), 0);
+    const next = { ...latest, revision: latest.revision + 1 };
+    const deliveries = h.events.updates.length;
+    original.options.onSnapshot(next);
+    assert.equal(h.events.updates.length, deliveries);
+    assert.equal(second.board.progress, confirmed);
+    required(h.events.matches.at(-1)).options.onSnapshot(next);
+    assert.equal(h.events.updates.length, deliveries + 1);
+    assert.equal(second.board.progress?.revision, next.revision);
+    h.instance.detachFromMatchSession();
+    assert.equal(round.currentBoard(), null);
+    assert.equal(guard(), false);
+    assert.equal(h.counters.get("connectionObservers"), 0);
+  });
+}
+
+test("navigation during transport disposal cancels the reconnect before attaching the old round", async (t) => {
+  const h = inviteSession();
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const first = required(h.instance["live"]);
+  const round = first.round();
+  const channel = required(h.events.matches[0]);
+  const stop = channel.stop.bind(channel);
+  channel.stop = () => {
+    stop();
+    h.instance.detachFromMatchSession();
+  };
+  await h.connect();
+  assert.equal(h.context(), null);
+  assert.equal(h.events.matches.length, 1);
+  assert.equal(channel.stops, 1);
+  assert.equal(round.currentBoard(), null);
+  assert.equal(h.counters.get("connectionObservers"), 0);
+  await h.connect();
+  assert.notEqual(required(h.instance["live"]).round(), round);
+});
+
 for (const change of ["actor", "round", "session", "navigation"]) {
   test(`sent timer commands stay with their original board after a change in ${change}`, async (t) => {
     const h = inviteSession();
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
+    const round = required(h.instance["live"]).round();
+    const guard = h.instance.createSessionGuard();
     const gate = deferred();
     h.instance["services"].startMatchTimerViaApi = async () => {
       await gate.promise;
@@ -967,12 +1040,40 @@ for (const change of ["actor", "round", "session", "navigation"]) {
       h.authChange({ uid: "login", generation: "replacement" });
     if (change === "navigation") h.instance.detachFromMatchSession();
     await h.connect();
+    assert.notEqual(required(h.instance["live"]).round(), round);
+    assert.equal(round.currentBoard(), null);
+    assert.equal(guard(), false);
     gate.resolve();
     await claim;
     assert.deepEqual(await start, { ok: false });
     assert.equal(h.currentMatch()?.timer.state, "idle");
     assert.equal(h.instance.isAwaitingMatchResult(), false);
     assert.equal(required(h.events.matches.at(-1)).refreshes, 0);
+  });
+}
+
+for (const readBeforeConnect of [false, true]) {
+  test(`a replacement login invalidates session guards when the board was ${readBeforeConnect ? "read" : "untouched"} before reconnect`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const guard = h.instance.createSessionGuard();
+    h.authChange({ uid: "login", generation: "replacement" });
+    if (readBeforeConnect) {
+      assert.equal(h.instance.isAwaitingMatchResult(), false);
+      assert.equal(required(h.instance["live"]).board.progress, null);
+    }
+    const resetWagers = t.mock.method(h.instance["wagerClient"], "resetMatch");
+    const resetEvents = t.mock.method(h.instance["eventClient"], "reset");
+    await h.connect();
+    assert.equal(guard(), false);
+    assert.equal(resetWagers.mock.callCount(), 1);
+    assert.equal(resetEvents.mock.callCount(), 1);
+    const current = h.instance.createSessionGuard();
+    await h.connect();
+    assert.equal(current(), true);
+    assert.equal(resetWagers.mock.callCount(), 1);
+    assert.equal(resetEvents.mock.callCount(), 1);
   });
 }
 
@@ -1003,6 +1104,53 @@ for (const state of ["in flight", "acknowledged", "superseded"]) {
     if (state === "superseded") replace();
     await h.connect();
     assert.equal(h.instance.isAwaitingMatchResult(), state !== "superseded");
+  });
+}
+
+for (const resolution of ["replay", "readmission"]) {
+  test(`a stalled claim keeps the displayed board read-only after login replacement until ${resolution}`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    await h.connect();
+    const channel = required(h.events.matches[0]);
+    const { options } = channel;
+    const initial = required(options.initialSnapshot);
+    const retryRepair = t.mock.fn(() => options.onRepairStalled?.(false));
+    Object.assign(channel, { retryRepair });
+    h.instance["services"].claimMatchVictoryByTimerViaApi = async () => ({
+      ok: true,
+    });
+    assert.deepEqual(await h.instance.claimVictoryByTimer(), { ok: true });
+    required(options.onRepairStalled)(true);
+
+    h.authChange({ uid: "login", generation: "next" });
+    assert.equal(h.instance.isAwaitingMatchResult(), true);
+    assert.equal(options.needsBoardRepair?.(), true);
+    assert.equal(h.instance.canSendMove(initial.matchId), false);
+    assert.equal(h.instance.surrender(), false);
+    h.instance.retryMatchResult();
+    assert.equal(retryRepair.mock.callCount(), 1);
+    const updates = h.events.updates.length;
+    options.onSnapshot({ ...initial, revision: initial.revision + 1 });
+    assert.equal(h.events.updates.length, updates);
+    assert.equal(options.needsBoardRepair?.(), true);
+    if (resolution === "replay") {
+      options.onSnapshot({
+        ...initial,
+        revision: initial.revision + 2,
+        hostMatch: canonicalMatch({ timer: { state: "finished" } }),
+      });
+      assert.equal(options.needsBoardRepair?.(), false);
+      assert.equal(h.instance.canSendMove(initial.matchId), false);
+    } else {
+      h.setResponse(
+        inviteResponse(inviteSnapshot({ revision: initial.revision + 1 })),
+      );
+      await h.connect();
+      assert.equal(h.instance.canSendMove(initial.matchId), true);
+    }
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
   });
 }
 
@@ -1970,7 +2118,7 @@ test("surrender recovery rechecks the displayed match and account after its cool
       contextId: 5,
       sessionEpoch: h.instance["sessionEpoch"],
     });
-    h.live().nextRecoveryAt = Date.now() + 3000;
+    h.live().round().nextRecoveryAt = Date.now() + 3000;
     h.acknowledge(0);
     await settle();
     assert.equal(required(h.live().board.own).status, "surrendered");
@@ -2049,7 +2197,7 @@ test("own-state recovery waits out reconnect cooldown and still respects navigat
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   for (const navigate of [false, true]) {
     const h = harness();
-    h.live().nextRecoveryAt = Date.now() + 3000;
+    h.live().round().nextRecoveryAt = Date.now() + 3000;
     h.send();
     await settle();
     const delivery = h.journals.find(scope);

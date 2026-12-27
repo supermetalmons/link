@@ -3,7 +3,6 @@ import {
   getCurrentRouteState,
   type RouteState,
 } from "../navigation/routeState";
-import { setIslandButtonDimmed } from "../runtime/islandButtonPort";
 import { transitionToHome } from "../session/sessionTransitionPort";
 import type { PrimaryAction } from "../ui/controls/primaryAction";
 import { bindTutorialProgressSyncHandler } from "../ui/controls/tutorialProgressPort";
@@ -17,7 +16,11 @@ import { gameConnection as connection } from "./gameConnectionPort";
 import { bindGameInputRuntime } from "./gameInputPort";
 import { createGameSessionController } from "./gameSessionController";
 import { createGameSessionHost } from "./gameSessionLifecycle";
-import { applyDisposedControlsPreset } from "./sessionControls";
+import {
+  createGameControlsContext,
+  createSessionControlFacts,
+} from "./gameControlsModel";
+import { publishSessionControls } from "./gameControlsStore";
 
 export type { RematchSeriesNavigatorItem } from "./boardOrientation";
 export { subscribeToDisplayedBoardSquareTypes } from "./displayedBoard";
@@ -27,8 +30,10 @@ export const { go } = sessions;
 
 export function disposeGameSession(next?: RouteState) {
   if (!sessions.current && !next) {
-    setIslandButtonDimmed(false);
-    applyDisposedControlsPreset(false);
+    publishSessionControls(
+      createGameControlsContext(),
+      createSessionControlFacts(),
+    );
   }
   return sessions.disposeGameSession(next);
 }
@@ -67,16 +72,11 @@ export function handleFreshlySignedInProfileInGameIfNeeded() {
   void connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
 }
 
-export function didFindInviteThatCanBeJoined() {
-  sessions.current?.didFindInviteThatCanBeJoined();
-}
-
 export function didClickHomeButton() {
   dismissPendingAutomatchTransition();
   void transitionToHome({ forceMatchScopeReset: true });
 }
 
-export const canHandleUndo = () => sessions.current?.canHandleUndo() ?? false;
 export const recheckClaimDeadline = action((c) => c.recheckClaimDeadline);
 export const didClickEndMatchButton = () =>
   sessions.current?.didClickEndMatchButton() ?? false;
@@ -168,6 +168,7 @@ export const didReceiveMatchUpdates: Controller["didReceiveMatchUpdates"] = (
   ...args
 ) => sessions.current?.didReceiveMatchUpdates(...args) ?? false;
 export const setGameLoadStatus = action((c) => c.setGameLoadStatus);
+export const setInviteJoinable = action((c) => c.setInviteJoinable);
 export const setMatchRepairStalled = action((c) => c.setMatchRepairStalled);
 export const didRecoverMyMatch = action((c) => c.didRecoverMyMatch);
 export const dismissPendingAutomatchTransition = action(

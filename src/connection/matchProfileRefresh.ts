@@ -15,7 +15,7 @@ import type { PlayerProfile } from "./connectionModels";
 import type { LiveMatchBoard } from "./liveMatchBoard";
 import type { LiveMatchTransport } from "./liveMatchTransport";
 
-export type RatingSession = {
+type RatingSession = {
   readonly transport: LiveMatchTransport;
   readonly board: Pick<LiveMatchBoard, "confirmOpponentProfile">;
 };
@@ -291,5 +291,5 @@ export function refreshMatchProfiles(
 
   if (!attach(session, ratingProfile)) return;
   schedule();
-  return { resume: attach };
+  return { resume: attach, stop: () => session.transport.stop(observer) };
 }

@@ -48,7 +48,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   const controlsStore = createGameControlsStore({
     duration: 90,
     progress: 0,
-    requestDate: 1,
+    startedAt: { wallMs: 1, monotonicMs: 1 },
   });
   /** @type {({ id: number; callback: () => void; delay: number; })[]} */
   const timers = [];

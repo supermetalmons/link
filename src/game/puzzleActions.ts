@@ -1,20 +1,14 @@
 import type { BoardRenderer } from "./board";
-import { PrimaryActionType } from "../ui/controls/primaryAction";
 import type { GameSessionState } from "./gameSessionState";
 import type { Problem } from "../content/problems";
 
-type PuzzleActionsDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  | "closeNavigationAndAppearancePopupIfAny"
-  | "setPlaySamePuzzleAgainButtonVisible"
-  | "showPrimaryAction"
-> & {
+type PuzzleActionsDependencies = {
+  closeNavigationAndAppearancePopupIfAny(): void;
   Board: Pick<
     BoardRenderer,
     "hideItemSelectionOrConfirmationOverlay" | "removeHighlights"
   >;
   session: GameSessionState;
-  applyGameplayControlsPreset(preset: "puzzle" | "localMatch"): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   clearMoveHistoryFlipOverrideForCurrentSession(): boolean;
   dismissNotificationBannerIfNeeded(): void;
@@ -23,7 +17,6 @@ type PuzzleActionsDependencies = Pick<
   setNewBoard(flashback: boolean): void;
   showPuzzleInstructions(): void;
   triggerMoveHistoryPopupReload(): void;
-  updateUndoButtonBasedOnGameState(): void;
 };
 
 export function createPuzzleActions(deps: PuzzleActionsDependencies) {
@@ -43,7 +36,7 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
       deps.playUndoSound();
       Board.removeHighlights();
       Board.hideItemSelectionOrConfirmationOverlay();
-      deps.updateUndoButtonBasedOnGameState();
+      session.refreshControls();
     });
   }
 
@@ -53,8 +46,6 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
   ) {
     return deps.batchGameControlsUpdates(() => {
       deps.dismissNotificationBannerIfNeeded();
-      deps.showPrimaryAction(PrimaryActionType.None);
-      deps.setPlaySamePuzzleAgainButtonVisible(false);
       session.transition({ isGameOver: false });
       session.currentInputs = [];
 
@@ -62,19 +53,22 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
       deps.clearMoveHistoryFlipOverrideForCurrentSession();
       session.flashbackMode = false;
       session.didStartLocalGame = true;
-      deps.applyGameplayControlsPreset("puzzle");
       deps.closeNavigationAndAppearancePopupIfAny();
 
       deps.setNewBoard(false);
 
-      session.transition({ mode: "puzzle", selectedProblem: problem });
+      session.transition({
+        phase: "playing",
+        mode: "puzzle",
+        selectedProblem: problem,
+      });
 
       if (!skipInstructions) {
         deps.showPuzzleInstructions();
       }
       Board.removeHighlights();
       Board.hideItemSelectionOrConfirmationOverlay();
-      deps.updateUndoButtonBasedOnGameState();
+      session.refreshControls();
       deps.triggerMoveHistoryPopupReload();
     });
   }

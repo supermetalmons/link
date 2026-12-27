@@ -3,10 +3,6 @@ import type { RouteState } from "../navigation/routeState";
 import { INVALID_SNAPSHOT_ROUTE_ERROR } from "../session/sessionErrors";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import { GameSessionState, type SessionControls } from "./gameSessionState";
-import type {
-  GameplayControlsPreset,
-  RouteControlsPreset,
-} from "./sessionControls";
 import type { subscribeToWagerState } from "./wagerState";
 
 interface SessionEffects {
@@ -32,18 +28,14 @@ interface SessionEffects {
     | "resetPlayersMetadataForSession"
   >;
   disposeResources(): void;
-  setIslandButtonDimmed(value: boolean): void;
-  applyRouteControlsPreset(preset: RouteControlsPreset): void;
-  applyGameplayControlsPreset(preset: GameplayControlsPreset): void;
   dismissNotificationBanner(): void;
-  applyDisposedControlsPreset(preserve: boolean): void;
   reloadHistory(): void;
   subscribeToWagerState: typeof subscribeToWagerState;
   onWagerChange(): void;
   setCurrentWagerMatch(matchId: null): void;
   setupBotStrength(): void;
   installSeed(route: RouteState): void;
-  loadSnapshot(fen: string): boolean;
+  loadSnapshot(fen: string): { isGameOver: boolean } | null;
   initializeLocalSeries(): void;
   renderPieces(): void;
   updateSquareTypes(): void;
@@ -70,19 +62,20 @@ export function createGameSessionLifecycle(
   function startRoute(automatch: boolean) {
     const { mode } = route;
     if (mode === "invite") {
-      session.transition({ mode: "onlinePlayer" });
+      session.transition({
+        mode: "onlinePlayer",
+        phase: automatch ? "automatch" : "invite",
+      });
       session.isWaitingForInviteToGetAccepted = automatch;
-      effects.applyRouteControlsPreset(
-        automatch ? "automatchTransition" : "invite",
-      );
       if (automatch) board.runMonsBoardAsDisplayWaitingAnimation();
       else if (!board.hasMonsBoardDisplayAnimationRunning())
         effects.updateSquareTypes();
     } else {
-      if (
-        mode === "snapshot" &&
-        !effects.loadSnapshot(route.snapshotId ?? "")
-      ) {
+      const snapshot =
+        mode === "snapshot"
+          ? effects.loadSnapshot(route.snapshotId ?? "")
+          : null;
+      if (mode === "snapshot" && !snapshot) {
         throw new Error(INVALID_SNAPSHOT_ROUTE_ERROR);
       }
       const lobby = mode === "home" || mode === "event";
@@ -90,7 +83,10 @@ export function createGameSessionLifecycle(
       effects.renderPieces();
       effects.updateSquareTypes();
       if (!lobby) session.didStartLocalGame = true;
-      effects.applyRouteControlsPreset(lobby ? "lobby" : mode);
+      session.transition({
+        phase: lobby ? "lobby" : snapshot ? "snapshot" : "playing",
+        isGameOver: snapshot?.isGameOver ?? false,
+      });
       if (mode === "watch") {
         session.transition({ mode: "watch" });
         effects.scheduleWatchAutomove();
@@ -109,7 +105,6 @@ export function createGameSessionLifecycle(
       throw new Error("game-session-already-used");
     effects.batch(() => {
       session.bindControls(effects.controls);
-      effects.setIslandButtonDimmed(false);
       session.beginBoardRender(board.setBoardMetadataDisplaySwapped);
       board.resetPlayersMetadataForSession();
       clearWagerView();
@@ -156,11 +151,9 @@ export function createGameSessionLifecycle(
 
       unsubscribe?.();
       unsubscribe = undefined;
-      session.dispose();
+      session.dispose(automatch);
       effects.disposeResources();
-      effects.setIslandButtonDimmed(automatch);
       clearWagerView();
-      effects.applyDisposedControlsPreset(automatch);
       board.dispose(preserveAnimation ? next?.inviteId : null);
       effects.resetBoardVariant(preserveAnimation, waiting);
       effects.reloadHistory();
@@ -174,7 +167,7 @@ export function createGameSessionLifecycle(
         effects.initializeLocalSeries();
         effects.dismissNotificationBanner();
         session.didStartLocalGame = true;
-        effects.applyGameplayControlsPreset("firstMove");
+        session.transition({ phase: "playing" });
       });
     }
     session.currentInputs = [];

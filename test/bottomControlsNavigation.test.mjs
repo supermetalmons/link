@@ -9,30 +9,27 @@ import test from "node:test";
 
 registerTypeScriptTestHooks();
 
-const bottomControlsPort =
-  await import("../src/ui/controls/bottomControlsPort.ts");
 const {
-  PrimaryActionType,
   bindBottomControlsApi,
   hasBottomPopupsVisible,
   hasNavigationPopupVisible,
-  setAutomatchEnabled,
+  enableTimerVictoryClaim,
+  hideTimerButtons,
+  showTimerButtonProgressing,
   setWagerPanelOutsideTapHandler,
   setWagerPanelVisibilityChecker,
-  showPrimaryAction,
   unbindBottomControlsApi,
   isWagerPanelVisible,
   handleWagerPanelOutsideTap,
   resetWagerPanelApi,
-} = bottomControlsPort;
+} = await import("../src/ui/controls/bottomControlsPort.ts");
 const {
-  dispatchGameControls,
   getGameControlsSnapshot,
-  resetGameControlsPresentation,
+  publishSessionControls,
   subscribeGameControls,
-  updateGameControlsContext,
-  updateGameControlsPresentation,
 } = await import("../src/game/gameControlsStore.ts");
+const { createGameControlsContext, createSessionControlFacts } =
+  await import("../src/game/gameControlsModel.ts");
 const {
   CANCEL_AUTOMATCH_REVEAL_DELAY_MS,
   NAVIGATION_PENDING_CANCEL_INTENT_TTL_MS,
@@ -58,245 +55,86 @@ const {
   writeNavigationGamesRuntimeCache,
 } = await import("../src/services/navigationGamesCache.ts");
 
-const timerConfig = { duration: 60, progress: 12, requestDate: 4000 };
-/** @type {{name: string, run: () => void, prepare?: () => void, presentation?: Partial<ReturnType<typeof getGameControlsSnapshot>["presentation"]>, gameControls?: Partial<ReturnType<typeof getGameControlsSnapshot>["presentation"]["gameControls"]>}[]} */
-const pureControlCommands = [
-  {
-    name: "showMoveHistoryButton",
-    run: () => bottomControlsPort.showMoveHistoryButton(true),
-    presentation: { moveHistoryVisible: true },
-  },
-  {
-    name: "showResignButton",
-    run: () => bottomControlsPort.showResignButton(),
-    gameControls: { resignVisible: true },
-  },
-  {
-    name: "setBotGameOptionVisible",
-    run: () => bottomControlsPort.setBotGameOptionVisible(true),
-    presentation: { botGameVisible: true },
-  },
-  {
-    name: "setPlaySamePuzzleAgainButtonVisible",
-    run: () => bottomControlsPort.setPlaySamePuzzleAgainButtonVisible(true),
-    presentation: { replayPuzzleVisible: true },
-  },
-  {
-    name: "setBrushAndNavigationButtonDimmed",
-    run: () => bottomControlsPort.setBrushAndNavigationButtonDimmed(true),
-    presentation: { navigationDimmed: true, appearanceDimmed: true },
-  },
-  {
-    name: "showWaitingStateText",
-    run: () => bottomControlsPort.showWaitingStateText("Waiting for opponent"),
-    presentation: { waitingText: "Waiting for opponent" },
-  },
-  {
-    name: "setHomeVisible",
-    run: () => bottomControlsPort.setHomeVisible(true),
-    presentation: { homeVisible: true },
-  },
-  {
-    name: "setEndMatchVisible",
-    run: () => bottomControlsPort.setEndMatchVisible(true),
-    presentation: { endMatchVisible: true },
-  },
-  {
-    name: "setEndMatchConfirmed",
-    run: () => bottomControlsPort.setEndMatchConfirmed(true),
-    presentation: { endMatchConfirmed: true },
-  },
-  {
-    name: "setUndoVisible",
-    run: () => bottomControlsPort.setUndoVisible(true),
-    gameControls: { undo: { visible: true, enabled: false } },
-  },
-  {
-    name: "setAutomoveActionEnabled",
-    run: () => bottomControlsPort.setAutomoveActionEnabled(false),
-    gameControls: { automove: { visible: false, enabled: false } },
-  },
-  {
-    name: "setAutomoveActionVisible",
-    run: () => bottomControlsPort.setAutomoveActionVisible(true),
-    gameControls: { automove: { visible: true, enabled: true } },
-  },
-  {
-    name: "setWatchOnlyVisible",
-    run: () => bottomControlsPort.setWatchOnlyVisible(true),
-    presentation: { watchOnlyVisible: true },
-  },
-  {
-    name: "setUndoEnabled",
-    run: () => bottomControlsPort.setUndoEnabled(true),
-    gameControls: { undo: { visible: false, enabled: true } },
-  },
-  {
-    name: "disableAndHideUndoResignAndTimerControls",
-    run: () => bottomControlsPort.disableAndHideUndoResignAndTimerControls(),
-    prepare: () => {
-      dispatchGameControls({ type: "showTimerProgress", config: timerConfig });
-      dispatchGameControls({ type: "enableTimer" });
-      dispatchGameControls({ type: "disableVictoryClaim" });
-      dispatchGameControls({ type: "setUndoVisible", visible: true });
-      dispatchGameControls({ type: "setUndoEnabled", enabled: true });
-      dispatchGameControls({ type: "setAutomoveVisible", visible: true });
-      dispatchGameControls({ type: "setAutomoveEnabled", enabled: false });
-      dispatchGameControls({ type: "showResign" });
-      dispatchGameControls({ type: "setPrimaryAction", action: "rematch" });
-      dispatchGameControls({ type: "setConfirmation", confirmation: "timer" });
-    },
-    gameControls: {
-      undo: { visible: false, enabled: false },
-      automove: { visible: false, enabled: false },
-      resignVisible: false,
-      timer: {
-        mode: "hidden",
-        config: timerConfig,
-        startEnabled: true,
-        claimEnabled: false,
-      },
-      confirmation: "none",
-    },
-  },
-  {
-    name: "setIsReadyToCopyExistingInviteLink",
-    run: () => bottomControlsPort.setIsReadyToCopyExistingInviteLink(),
-    presentation: { inviteReadyToCopy: true },
-  },
-  {
-    name: "enableTimerVictoryClaim",
-    run: () => bottomControlsPort.enableTimerVictoryClaim(),
-    gameControls: {
-      timer: {
-        mode: "claim",
-        config: timerConfig,
-        startEnabled: false,
-        claimEnabled: true,
-      },
-    },
-  },
-  {
-    name: "showPrimaryAction",
-    run: () => bottomControlsPort.showPrimaryAction(PrimaryActionType.Rematch),
-    gameControls: { primaryAction: "rematch" },
-  },
-];
+/** @param {() => void} hideTimerButtons @returns {import("../src/ui/controls/bottomControlsPort.ts").BottomControlsApi} */
+const controlsOwner = (hideTimerButtons) => ({
+  closeNavigationAndAppearancePopupIfAny() {},
+  hasBottomPopupsVisible: () => true,
+  hasNavigationPopupVisible: () => true,
+  hideTimerButtons,
+  showTimerButtonProgressing() {},
+  toggleReactionPicker() {},
+});
 
-test("bottom controls port preserves current binding ownership for effects and presentation", () => {
-  /** @type {[string, boolean][]} */
+test("only the current bottom controls owner receives timer and popup commands", () => {
+  /** @type {string[]} */
   const events = [];
-  resetGameControlsPresentation(timerConfig);
-  const first = {
-    setAutomatchEnabled: (/** @type {boolean} */ enabled) =>
-      events.push(["first", enabled]),
-  };
-  const second = {
-    setAutomatchEnabled: (/** @type {boolean} */ enabled) =>
-      events.push(["second", enabled]),
-    hasBottomPopupsVisible: () => true,
-    hasNavigationPopupVisible: () => true,
-  };
-
-  Reflect.apply(bindBottomControlsApi, undefined, [first]);
-  Reflect.apply(bindBottomControlsApi, undefined, [second]);
-  Reflect.apply(unbindBottomControlsApi, undefined, [first]);
-  setAutomatchEnabled(false);
-  showPrimaryAction(PrimaryActionType.Rematch);
-
-  assert.deepEqual(events, [["second", false]]);
-  assert.equal(
-    getGameControlsSnapshot().presentation.gameControls.primaryAction,
-    PrimaryActionType.Rematch,
+  const first = bindBottomControlsApi(
+    controlsOwner(() => events.push("first")),
   );
-  assert.equal(hasBottomPopupsVisible(), true);
-  assert.equal(hasNavigationPopupVisible(), true);
-
-  Reflect.apply(unbindBottomControlsApi, undefined, [second]);
+  const second = bindBottomControlsApi(
+    controlsOwner(() => events.push("second")),
+  );
+  try {
+    unbindBottomControlsApi(first);
+    hideTimerButtons();
+    assert.deepEqual(events, ["second"]);
+    assert.equal(hasBottomPopupsVisible(), true);
+    assert.equal(hasNavigationPopupVisible(), true);
+  } finally {
+    unbindBottomControlsApi(second);
+  }
   assert.equal(hasBottomPopupsVisible(), false);
   assert.equal(hasNavigationPopupVisible(), false);
-  assert.doesNotThrow(() => setAutomatchEnabled(true));
+  hideTimerButtons();
+  assert.deepEqual(events, ["second"]);
 });
 
-test("all pure control commands update only their intended state while bound", () => {
-  const owner = {};
-  Reflect.apply(bindBottomControlsApi, undefined, [owner]);
-  try {
-    for (const command of pureControlCommands) {
-      resetGameControlsPresentation(timerConfig);
-      updateGameControlsContext({ sessionId: 6, isOnlineGame: true });
-      updateGameControlsPresentation({
-        inviteLinkVisible: true,
-        voiceReactionVisible: true,
-        navigationVisible: true,
-      });
-      command.prepare?.();
-      const before = getGameControlsSnapshot();
-      let notifications = 0;
-      const unsubscribe = subscribeGameControls(() => notifications++);
-      try {
-        command.run();
-        const after = getGameControlsSnapshot();
-        assert.equal(after.context, before.context, command.name);
-        assert.deepEqual(
-          after.presentation,
-          {
-            ...before.presentation,
-            ...command.presentation,
-            gameControls: {
-              ...before.presentation.gameControls,
-              ...command.gameControls,
-            },
-          },
-          command.name,
-        );
-        assert.equal(
-          after.presentation.gameControls.timer.config,
-          before.presentation.gameControls.timer.config,
-          command.name,
-        );
-        assert.equal(notifications, 1, command.name);
-        command.run();
-        assert.equal(getGameControlsSnapshot(), after, command.name);
-        assert.equal(notifications, 1, command.name);
-      } finally {
-        unsubscribe();
-      }
-    }
-  } finally {
-    Reflect.apply(unbindBottomControlsApi, undefined, [owner]);
-  }
-});
-
-test("all pure control commands remain no-ops before binding and after unbinding", () => {
-  resetGameControlsPresentation(timerConfig);
+test("victory claims publish once, only while mounted, and leave session controls intact", () => {
+  publishSessionControls(
+    { ...createGameControlsContext(), sessionId: 6, isOnlineGame: true },
+    { ...createSessionControlFacts(), phase: "playing" },
+  );
+  const before = getGameControlsSnapshot();
   let notifications = 0;
   const unsubscribe = subscribeGameControls(() => notifications++);
-  const assertUnmountedCommandsDoNothing = () => {
-    for (const command of pureControlCommands) {
-      resetGameControlsPresentation(timerConfig);
-      command.prepare?.();
-      const before = getGameControlsSnapshot();
-      const notificationsBefore = notifications;
-      command.run();
-      assert.equal(getGameControlsSnapshot(), before, command.name);
-      assert.equal(notifications, notificationsBefore, command.name);
-    }
-    const before = getGameControlsSnapshot();
-    const notificationsBefore = notifications;
-    bottomControlsPort.showTimerButtonProgressing(10, 20, true);
-    assert.equal(getGameControlsSnapshot(), before);
-    assert.equal(notifications, notificationsBefore);
-  };
   try {
-    assertUnmountedCommandsDoNothing();
-    notifications = 0;
-    const owner = {};
-    Reflect.apply(bindBottomControlsApi, undefined, [owner]);
-    showPrimaryAction(PrimaryActionType.JoinGame);
-    assert.equal(notifications, 1);
-    Reflect.apply(unbindBottomControlsApi, undefined, [owner]);
-    assertUnmountedCommandsDoNothing();
+    enableTimerVictoryClaim();
+    assert.equal(getGameControlsSnapshot(), before);
+    assert.equal(notifications, 0);
+
+    const owner = bindBottomControlsApi(controlsOwner(() => {}));
+    try {
+      enableTimerVictoryClaim();
+      const after = getGameControlsSnapshot();
+      const controls = before.presentation.gameControls;
+      assert.equal(after.context, before.context);
+      assert.deepEqual(after.presentation, {
+        ...before.presentation,
+        gameControls: {
+          ...controls,
+          timer: { ...controls.timer, mode: "claim" },
+        },
+      });
+      assert.equal(
+        after.presentation.gameControls.timer.config,
+        controls.timer.config,
+      );
+      enableTimerVictoryClaim();
+      assert.equal(getGameControlsSnapshot(), after);
+      assert.equal(notifications, 1);
+    } finally {
+      unbindBottomControlsApi(owner);
+    }
+    publishSessionControls(
+      createGameControlsContext(),
+      createSessionControlFacts(),
+    );
+    const disposed = getGameControlsSnapshot();
+    assert.equal(disposed.presentation.gameControls.timer.mode, "hidden");
+    showTimerButtonProgressing(10, 20, true);
+    enableTimerVictoryClaim();
+    assert.equal(getGameControlsSnapshot(), disposed);
+    assert.equal(notifications, 2);
   } finally {
     unsubscribe();
   }

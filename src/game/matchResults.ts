@@ -4,10 +4,8 @@ import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
 import { resolveResignation } from "./resignation";
 
-type MatchResultsDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  "disableAndHideUndoResignAndTimerControls" | "hideTimerButtons"
-> & {
+type MatchResultsDependencies = {
+  hideTimerButtons(): void;
   Board: Pick<
     BoardRenderer,
     | "hideItemSelectionOrConfirmationOverlay"
@@ -39,7 +37,6 @@ type MatchResultsDependencies = Pick<
   clearBoardViewInputs(): void;
   getSessionGuard(): () => boolean;
   playResultSound(won: boolean): void;
-  showRematchInterface(): void;
   syncInviteBotIntoLocalGameButton(): void;
   syncWagerOutcome(): void;
   updateBoardMoveStatuses(game: MonsRules.Game, flashback: boolean): void;
@@ -62,7 +59,6 @@ export function createMatchResults(deps: MatchResultsDependencies) {
       session.refreshControls();
       if (session.boardViewMode !== "activeLive") return;
       deps.hideTimerButtons();
-      deps.disableAndHideUndoResignAndTimerControls();
       Board.hideTimerCountdownDigits();
       if (!session.isWatchOnly && !session.flashbackMode)
         deps.clearBoardViewInputs();
@@ -156,7 +152,6 @@ export function createMatchResults(deps: MatchResultsDependencies) {
 
   function renderMatchResult(showScore: boolean) {
     Board.hideTimerCountdownDigits();
-    deps.disableAndHideUndoResignAndTimerControls();
     Board.removeHighlights();
     Board.hideItemSelectionOrConfirmationOverlay();
     if (!session.flashbackMode) {
@@ -171,7 +166,6 @@ export function createMatchResults(deps: MatchResultsDependencies) {
       }
       deps.updateBoardMoveStatuses(deps.game, false);
     }
-    deps.showRematchInterface();
     if (!session.flashbackMode) deps.syncWagerOutcome();
   }
   return {

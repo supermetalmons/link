@@ -1115,7 +1115,7 @@ test(
 );
 
 test(
-  "wager actions follow role, game result and confirmation changes without a new proposal",
+  "wager actions follow board readiness, role, game result and confirmation changes without a new proposal",
   { timeout: 60_000 },
   async () => {
     await fixture(null, async ({ browser, origin }) => {
@@ -1134,6 +1134,10 @@ test(
             name: "Cancel Proposal",
             exact: true,
           });
+          assert.equal(await cancel.count(), 1);
+          await invoke(page, "connected", false);
+          assert.equal(await cancel.count(), 0);
+          await invoke(page, "connected", true);
           assert.equal(await cancel.count(), 1);
           await invoke(page, "watch", true);
           assert.equal(await cancel.count(), 0);
@@ -1164,7 +1168,10 @@ test(
           assert.equal(await actions.count(), 0);
           await invoke(page, "watch", false, true);
           assert.equal(await actions.count(), 0);
+          await invoke(page, "connected", false);
           await invoke(page, "watch", false);
+          assert.equal(await actions.count(), 0);
+          await invoke(page, "connected", true);
           assert.equal(await actions.count(), 2);
           for (const [side, name, method] of /** @type {const} */ ([
             ["opponent", "Accept", "acceptWagerProposal"],

@@ -31,7 +31,6 @@ import EventModal from "./ui/event/EventModalView";
 import { isMainGameLoaded, onMainGameLoaded } from "./game/mainGameLoadState";
 import { Sound } from "./utils/gameModels";
 import { initializeAppSessionManager } from "./session/AppSessionManager";
-import { getCurrentRouteState } from "./navigation/routeState";
 import {
   isLogoutRecoveryRequired,
   subscribeToLogoutRecovery,
@@ -44,10 +43,6 @@ import {
   setIsMuted,
   subscribeToMuteState,
 } from "./runtime/muteStore";
-import {
-  bindIslandButtonDimmer,
-  setIslandButtonDimmed,
-} from "./runtime/islandButtonPort";
 import { bindMiningConnection } from "./island/miningConnectionPort";
 import {
   didClickAndChangePlayerEmoji,
@@ -55,7 +50,11 @@ import {
   setAnimatedMonsEnabled,
   updateEmojiAndAuraIfNeeded,
 } from "./game/board";
-import { getWatchOnlySnapshot } from "./game/gameControlsStore";
+import {
+  getWatchOnlySnapshot,
+  getGameControlsSnapshot,
+  subscribeGameControls,
+} from "./game/gameControlsStore";
 import { updateProfileDisplayName } from "./ui/identity/profileUiPort";
 import { syncTutorialProgress } from "./content/problems";
 import { syncOwnProfileMiningState } from "./services/ownProfileMiningHydration";
@@ -74,7 +73,7 @@ bindTutorialPersistence({
     connection.updateTutorialCompleted(completed),
 });
 bindPlayerMetadataRuntime({
-  createSessionGuard: () => connection.createSessionGuard(),
+  createSessionGuard: () => connection.createPlayerMetadataGuard(),
   getProfileByLoginId: (loginId) => connection.getProfileByLoginId(loginId),
   updateEmojiAndAuraIfNeeded,
   isWatchOnly: getWatchOnlySnapshot,
@@ -103,7 +102,10 @@ bindShinyCardRuntime({
 
 const LazyIslandButton = lazy(() => import("./ui/IslandButton"));
 
-export { getIsMuted, setIslandButtonDimmed };
+export { getIsMuted };
+
+const getIslandButtonDimmed = () =>
+  getGameControlsSnapshot().presentation.homeVisible;
 
 const App = () => {
   const { authState } = useAuthStatus();
@@ -113,10 +115,11 @@ const App = () => {
     getIsMuted,
     getIsMuted,
   );
-  const [isIslandButtonDim, setIsIslandButtonDim] = useState(() => {
-    const routeState = getCurrentRouteState();
-    return routeState.mode !== "home" && routeState.mode !== "event";
-  });
+  const isIslandButtonDim = useSyncExternalStore(
+    subscribeGameControls,
+    getIslandButtonDimmed,
+    getIslandButtonDimmed,
+  );
   const [shouldLoadIslandButton, setShouldLoadIslandButton] =
     useState(isMainGameLoaded());
   const [isLogoutUiLockedState, setIsLogoutUiLockedState] = useState(() =>
@@ -129,10 +132,6 @@ const App = () => {
   );
   const shouldHideAuthControls =
     authStatus === "loading" || isLogoutUiLockedState || logoutRecoveryRequired;
-
-  bindIslandButtonDimmer((dimmed: boolean) => {
-    setIsIslandButtonDim(dimmed);
-  });
 
   useEffect(() => {
     persistMuteState();

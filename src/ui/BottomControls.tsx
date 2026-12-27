@@ -26,7 +26,6 @@ import { IoSparklesSharp } from "react-icons/io5";
 import styled from "styled-components";
 import AnimatedHourglassButton from "./AnimatedHourglassButton";
 import {
-  canHandleUndo,
   didClickUndoButton,
   didClickStartTimerButton,
   didClickClaimVictoryByTimerButton,
@@ -303,7 +302,8 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   );
   const isNavigationPopupVisible = popups.navigation;
   const isBoardStylePickerVisible = popups.appearance;
-  const isMoveHistoryPopupVisible = popups.history;
+  const isMoveHistoryPopupVisible =
+    isMoveHistoryButtonVisible && popups.history;
   const isReactionPickerVisible = popups.reaction.mode !== "closed";
   const isWagerMode = popups.reaction.mode === "wager";
   const wagerSelection = popups.reaction.selection;
@@ -347,12 +347,11 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     state: automatchControls,
     beginAutomatchFlow,
     cancelAutomatch,
-    setWaiting: setAutomatchWaitingStateHandler,
-    setEnabled: setAutomatchEnabledHandler,
-    setVisible: setAutomatchVisibleHandler,
     selectNavigationGame: selectAutomatchNavigationGame,
     clearMatchScope: clearAutomatchMatchScope,
   } = useAutomatchControls({
+    mode: presentation.automatch,
+    sessionId: context.sessionId,
     profileId,
     createProfileRequestGuard,
     setOptimisticPendingAutomatch,
@@ -443,8 +442,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     showTimerButtonProgressing: showTimerButtonProgressingHandler,
   } = useMatchControlTimers({
     recheckClaimDeadline,
-    isStartTimerVisible,
-    isTimerButtonDisabled,
+    timer: gameControls.timer,
     dispatchGameControls,
   });
 
@@ -601,11 +599,15 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   useEffect(() => {
     return registerBottomControlsTransientUiHandler(
       closeNavigationAndAppearancePopupIfAnyHandler,
-      clearAllMatchScopedTimeouts,
+      () => {
+        clearAllMatchScopedTimeouts();
+        dispatchGameControls({ type: "disableTimer" });
+      },
     );
   }, [
     clearAllMatchScopedTimeouts,
     closeNavigationAndAppearancePopupIfAnyHandler,
+    dispatchGameControls,
   ]);
 
   useEffect(() => {
@@ -649,35 +651,39 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
 
   const hasNavigationPopupVisibleHandler = () => isNavigationPopupVisible;
 
-  const setNavigationListButtonVisibleHandler = (visible: boolean) => {
-    updateGameControlsPresentation({ navigationVisible: visible });
+  useLayoutEffect(() => {
     if (
-      !visible &&
+      presentation.navigationPhase !== "lobby" &&
       !shouldSuppressNavigationPopupProgrammaticAutoCloseForEventModal()
-    ) {
+    )
       dispatchControlsUi({ type: "dismissPopups", navigation: true });
-    }
-  };
+  }, [
+    presentation.navigationPhase,
+    context.sessionId,
+    dispatchControlsUi,
+    shouldSuppressNavigationPopupProgrammaticAutoCloseForEventModal,
+  ]);
 
-  const showVoiceReactionButtonHandler = (show: boolean) => {
-    updateGameControlsPresentation({ voiceReactionVisible: show });
-    if (!show) {
+  useLayoutEffect(() => {
+    if (!isVoiceReactionButtonVisible)
       dispatchControlsUi({ type: "dismissPopups", reaction: true });
-    }
-  };
+  }, [isVoiceReactionButtonVisible, context.sessionId, dispatchControlsUi]);
+
+  useLayoutEffect(() => {
+    if (popups.history && !isMoveHistoryButtonVisible)
+      dispatchControlsUi({ type: "dismissPopups", history: true });
+  }, [popups.history, isMoveHistoryButtonVisible, dispatchControlsUi]);
 
   const hasBottomPopupsVisibleHandler = () => {
     return hasBottomControlsPopups(controlsUi) || isWagerPanelVisible();
   };
 
-  const setInviteLinkActionVisibleHandler = (visible: boolean) => {
-    updateGameControlsPresentation({ inviteLinkVisible: visible });
-    if (!visible) {
+  useLayoutEffect(() => {
+    if (!isInviteLinkButtonVisible) {
       setIsInviteLoading(false);
-      updateGameControlsPresentation({ inviteReadyToCopy: false });
       setInviteCopiedTmpState(false);
     }
-  };
+  }, [isInviteLinkButtonVisible, context.sessionId]);
 
   const toggleReactionPickerHandler = () => {
     if (!isReactionPickerVisible) {
@@ -739,7 +745,6 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
 
   const handleAutomoveClick = () => {
     if (!isAutomoveButtonEnabled) return;
-    dispatchGameControls({ type: "setAutomoveEnabled", enabled: false });
     didClickAutomoveButton();
   };
 
@@ -807,7 +812,6 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
   ) => {
     if ((event.target as HTMLButtonElement).disabled) return;
     didClickUndoButton();
-    dispatchGameControls({ type: "setUndoEnabled", enabled: canHandleUndo() });
   };
 
   const handleConfirmResign = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -839,10 +843,6 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
         setIsEndMatchTemporarilyDisabled(false);
       }, 3000);
     }
-    dispatchGameControls({
-      type: "setPrimaryAction",
-      action: PrimaryActionType.None,
-    });
   };
 
   const handleBotGameClick = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -935,14 +935,8 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     const boundApi = bindBottomControlsApi({
       closeNavigationAndAppearancePopupIfAny:
         closeNavigationAndAppearancePopupIfAnyHandler,
-      setNavigationListButtonVisible: setNavigationListButtonVisibleHandler,
       hasNavigationPopupVisible: hasNavigationPopupVisibleHandler,
       hasBottomPopupsVisible: hasBottomPopupsVisibleHandler,
-      showVoiceReactionButton: showVoiceReactionButtonHandler,
-      setInviteLinkActionVisible: setInviteLinkActionVisibleHandler,
-      setAutomatchEnabled: setAutomatchEnabledHandler,
-      setAutomatchVisible: setAutomatchVisibleHandler,
-      setAutomatchWaitingState: setAutomatchWaitingStateHandler,
       hideTimerButtons: hideTimerButtonsHandler,
       showTimerButtonProgressing: showTimerButtonProgressingHandler,
       toggleReactionPicker: toggleReactionPickerHandler,

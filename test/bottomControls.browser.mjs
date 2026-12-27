@@ -69,11 +69,15 @@ export const pendingGame = (inviteId) => ({
 `;
 const controllerSource = `
 import { createAutomatchFlow } from '/src/game/automatchFlow.ts';
-import { setAutomatchWaitingState, setAutomatchEnabled } from '/src/ui/controls/bottomControlsPort.ts';
+import { createGameControlsContext, createSessionControlFacts } from '/src/game/gameControlsModel.ts';
 import { connection } from 'bottom-connection';
 import { transitionToHome } from 'bottom-session';
-import { updateGameControlsContext } from '/src/game/gameControlsStore.ts';
+import { publishSessionControls, updateGameControlsContext } from '/src/game/gameControlsStore.ts';
 import { environment } from 'bottom-environment';
+export const publishSession = (phase, context = {}, facts = {}) => publishSessionControls(
+  { ...createGameControlsContext(), ...context },
+  { ...createSessionControlFacts(), phase, ...facts },
+);
 const invoke = (name, ...args) => {
   environment.calls.push([name, ...args]);
   return environment.callbacks[name]?.(...args);
@@ -89,11 +93,8 @@ const flow = createAutomatchFlow({ pendingAutomatch: null }, {
   transition: () => invoke('resetBoard'),
   transitionToHome,
   batch: work => work(),
-  showWaiting: () => {},
-  clearWaiting() {
-    setAutomatchWaitingState(false);
-    setAutomatchEnabled(true);
-  },
+  showWaiting: () => publishSession('automatch'),
+  clearWaiting: () => publishSession('lobby'),
 });
 export const didClickAutomatchButton = onPending => {
   const completion = flow.start(onPending);
@@ -254,12 +255,11 @@ import { flushSync } from 'react-dom';
 import BottomControls from '/src/ui/BottomControls.tsx';
 import * as port from '/src/ui/controls/bottomControlsPort.ts';
 import * as controlsStore from '/src/game/gameControlsStore.ts';
-import { applyRouteControlsPreset, applyDisposedControlsPreset, applyGameplayControlsPreset } from '/src/game/sessionControls.ts';
 import { triggerMoveHistoryPopupReload } from '/src/ui/controls/moveHistoryPopupStore.ts';
 import { getLifecycleCounters } from '/src/lifecycle/lifecycleDiagnostics.ts';
 import { resolveNavigationGamesCacheScope, writeNavigationGamesRuntimeCache } from '/src/services/navigationGamesCache.ts';
 import { environment, pendingGame } from 'bottom-environment';
-import { setOnlineGame } from 'bottom-controller';
+import { publishSession, setOnlineGame } from 'bottom-controller';
 import { setRoute } from 'bottom-app-navigation';
 import { openEventModal, closeEventModal, openEventModalPendingCreate } from 'bottom-event-modal';
 let root = createRoot(document.getElementById('root'));
@@ -271,7 +271,15 @@ const settle = async callback => {
 };
 window.bottomControlsHarness = {
   required(value) { if (value === null || value === undefined) throw new Error("bottom-fixture-value-missing"); return value; },
-  environment, port, run, controlsStore, applyRouteControlsPreset, applyDisposedControlsPreset, applyGameplayControlsPreset,
+  environment, port, run, controlsStore, publishSession,
+  showPopupControls() {
+    const { gameControls } = controlsStore.getGameControlsSnapshot().presentation;
+    controlsStore.updateGameControlsPresentation({
+      moveHistoryVisible: true,
+      voiceReactionVisible: true,
+      gameControls: { ...gameControls, resignVisible: true },
+    });
+  },
   render(profileId = 'a', authStatus = 'authenticated') {
     run(() => root.render(React.createElement(React.StrictMode, null,
       React.createElement(BottomControls, {
@@ -285,7 +293,7 @@ window.bottomControlsHarness = {
       await request.completion;
       if (enterWaiting) {
         environment.route = { mode: 'invite', inviteId: response.inviteId, path: response.inviteId };
-        port.setAutomatchWaitingState(true);
+        publishSession('automatch');
       }
     });
   },
@@ -376,7 +384,7 @@ window.bottomControlsHarness = {
     run(() => {
       environment.wagerEligible = true;
       environment.wagerPlayers = { playerUid, opponentUid, opponentProfileId };
-      controlsStore.updateGameControlsContext({ isOnlineGame: true, isWatchOnly: false, isGameWithBot: false, isGameOver: false, boardViewMode: 'activeLive', ...context });
+      controlsStore.updateGameControlsContext({ isOnlineGame: true, didConnect: true, isWatchOnly: false, isGameWithBot: false, isGameOver: false, boardViewMode: 'activeLive', ...context });
     });
     window.bottomControlsHarness.render(profileId, authStatus);
   },
@@ -596,12 +604,10 @@ connection.connectToInvite = inviteId => {
       "bottom-controller",
       controllerSource +
         `
-import { setHomeVisible } from '/src/ui/controls/bottomControlsPort.ts';
 environment.bootstraps = [];
 export const go = async target => {
   environment.bootstraps.push(target.inviteId);
-  setOnlineGame(target.mode === 'invite');
-  setHomeVisible(target.mode === 'invite');
+  publishSession(target.mode === 'invite' ? 'invite' : 'lobby', { isOnlineGame: target.mode === 'invite' });
   const gate = environment.bootstrapGate;
   if (gate?.inviteId === target.inviteId) await gate.promise;
 };
@@ -919,15 +925,20 @@ test(
                 "Claim Victory",
               ])) {
                 await page.evaluate((label) => {
-                  const { port, run, applyDisposedControlsPreset } =
-                    window.bottomControlsHarness;
+                  const {
+                    port,
+                    run,
+                    controlsStore,
+                    publishSession,
+                    showPopupControls,
+                  } = window.bottomControlsHarness;
                   run(() => {
-                    applyDisposedControlsPreset(false);
-                    port.setHomeVisible(true);
-                    port.setNavigationListButtonVisible(true);
-                    port.showMoveHistoryButton(true);
-                    port.showVoiceReactionButton(true);
-                    port.showResignButton();
+                    publishSession("inactive");
+                    controlsStore.updateGameControlsPresentation({
+                      homeVisible: true,
+                      navigationPhase: "lobby",
+                    });
+                    showPopupControls();
                     if (label === "Start a Timer") {
                       port.showTimerButtonProgressing(10, 10, true);
                     } else {
@@ -1036,21 +1047,19 @@ const popupState = (page) =>
   }));
 /** @param {import("playwright").Page} page */
 const showPopupControls = (page) =>
-  page.evaluate(() =>
-    window.bottomControlsHarness.run(() => {
-      window.bottomControlsHarness.port.showMoveHistoryButton(true);
-      window.bottomControlsHarness.port.showVoiceReactionButton(true);
-      window.bottomControlsHarness.port.showResignButton();
-    }),
-  );
+  page.evaluate(() => {
+    const { run, showPopupControls } = window.bottomControlsHarness;
+    run(showPopupControls);
+  });
+/** @param {import("playwright").Page} page @param {Parameters<typeof window.bottomControlsHarness.publishSession>} args */
+const showSession = (page, ...args) =>
+  page.evaluate((args) => {
+    const { run, publishSession } = window.bottomControlsHarness;
+    run(() => publishSession(...args));
+  }, args);
 /** @param {import("playwright").Page} page */
 const startAutomatch = async (page) => {
-  await page.evaluate(() =>
-    window.bottomControlsHarness.run(() => {
-      window.bottomControlsHarness.port.setAutomatchVisible(true);
-      window.bottomControlsHarness.port.setAutomatchEnabled(true);
-    }),
-  );
+  await showSession(page, "lobby");
   await click(page, "Automatch");
 };
 /** @param {import("playwright").Page} page */
@@ -1540,6 +1549,38 @@ test(
 );
 
 test(
+  "returning to a pending rematch dismisses archive history until it is reopened",
+  { timeout: 60000 },
+  async () => {
+    await fixture(async (page) => {
+      const pending = { isOnlineGame: true, isWaitingForRematchResponse: true };
+      const showArchive = () =>
+        showSession(page, "playing", {
+          ...pending,
+          boardViewMode: "historicalView",
+        });
+      await showArchive();
+      await click(page, "Move History");
+      assert.equal((await popupState(page)).history, true);
+      await showSession(
+        page,
+        "playing",
+        { ...pending, boardViewMode: "waitingLive" },
+        { hasHistory: true },
+      );
+      assert.equal(await count(page, "Move History"), 0);
+      const waiting = await popupState(page);
+      assert.equal(waiting.history, false);
+      assert.equal(waiting.bottom, false);
+      await showArchive();
+      assert.equal((await popupState(page)).history, false);
+      await click(page, "Move History");
+      assert.equal((await popupState(page)).history, true);
+    });
+  },
+);
+
+test(
   "popup transitions preserve coexistence and keep navigation separate from bottom visibility",
   { timeout: 60000 },
   async () => {
@@ -1715,7 +1756,7 @@ for (const mobile of /** @type {const} */ ([false, true])) {
 }
 
 test(
-  "event navigation survives reset presets and preserved closes, with ordinary close and expiry still dismissing",
+  "event navigation survives session reset and preserved closes, with ordinary close and expiry still dismissing",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
@@ -1746,7 +1787,9 @@ test(
               preserveNavigationSelection: true,
             },
           );
-          window.bottomControlsHarness.applyDisposedControlsPreset(false);
+          window.bottomControlsHarness.publishSession("inactive", {
+            sessionId: 1,
+          });
         }),
       );
       await page.locator("#monsboard").click({ force: true });
@@ -1781,11 +1824,7 @@ test(
       });
       assert.equal((await popupState(page)).navigation, true);
       await page.clock.runFor(10001);
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.applyDisposedControlsPreset(false),
-        ),
-      );
+      await showSession(page, "inactive", { sessionId: 2 });
       assert.equal((await popupState(page)).navigation, false);
     });
   },
@@ -1845,10 +1884,9 @@ test(
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() => {
-        window.bottomControlsHarness.environment.wagerEligible = true;
-        window.bottomControlsHarness.updateConnection({ online: true });
-      });
+      await page.evaluate(() =>
+        window.bottomControlsHarness.setWagerEligibility(),
+      );
       await showPopupControls(page);
       await click(page, "Voice Reaction");
       await click(page, "Propose a Wager");
@@ -1857,13 +1895,17 @@ test(
       assert.equal(await count(page, "Propose 2"), 1);
       await page.evaluate(() =>
         window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.showVoiceReactionButton(false),
+          window.bottomControlsHarness.controlsStore.updateGameControlsPresentation(
+            { voiceReactionVisible: false },
+          ),
         ),
       );
       assert.equal(await count(page, "Propose 2"), 0);
       await page.evaluate(() =>
         window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.showVoiceReactionButton(true),
+          window.bottomControlsHarness.controlsStore.updateGameControlsPresentation(
+            { voiceReactionVisible: true },
+          ),
         ),
       );
       await click(page, "Voice Reaction");
@@ -1950,6 +1992,7 @@ test(
       );
       for (const eligibility of /** @type {const} */ ([
         { context: { isOnlineGame: false } },
+        { context: { didConnect: false } },
         { context: { isWatchOnly: true } },
         { context: { isGameWithBot: true } },
         { context: { isGameOver: true } },
@@ -2329,13 +2372,7 @@ test(
       await page.locator("#monsboard").click({ force: true });
       assert.equal((await popupState(page)).navigation, false);
       await click(page, "Navigation");
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setNavigationListButtonVisible(
-            false,
-          ),
-        ),
-      );
+      await showSession(page, "invite", { sessionId: 1 });
       assert.equal((await popupState(page)).navigation, false);
     });
   },
@@ -2872,17 +2909,14 @@ test(
   async () => {
     await fixture(async (page) => {
       await page.evaluate(() => {
-        const { port, environment, run } = window.bottomControlsHarness;
+        const { port, environment, run, publishSession } =
+          window.bottomControlsHarness;
         environment.callbacks.timer = () =>
           port.showTimerButtonProgressing(20, 20, true);
         environment.callbacks.claim = () => port.enableTimerVictoryClaim();
-        environment.callbacks.primary = () =>
-          port.showPrimaryAction(port.PrimaryActionType.Rematch);
+        environment.callbacks.primary = () => publishSession("joining");
         run(() => {
-          port.setUndoVisible(true);
-          port.setUndoEnabled(true);
-          port.setAutomoveActionVisible(true);
-          port.showResignButton();
+          publishSession("playing", {}, { canUndo: true });
           port.showTimerButtonProgressing(10, 10, true);
         });
       });
@@ -2923,20 +2957,10 @@ test(
       await click(page, "Timer");
       assert.equal(await count(page, "Resign"), 1);
       assert.equal(await count(page, "Start a Timer"), 1);
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.disableAndHideUndoResignAndTimerControls(),
-        ),
-      );
+      await showSession(page, "inactive");
       assert.equal(await count(page, "Resign"), 0);
       assert.equal(await count(page, "Start a Timer"), 0);
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.showPrimaryAction(
-            window.bottomControlsHarness.port.PrimaryActionType.JoinGame,
-          ),
-        ),
-      );
+      await showSession(page, "joinable");
       await click(page, "Join Game");
       assert.equal(await count(page, "Join Game"), 0);
       assert.equal(await count(page, "Play Again"), 0);
@@ -2953,11 +2977,14 @@ test(
 test("a blocked rematch leaves End Match usable immediately", async () => {
   await fixture(async (page) => {
     await page.evaluate(() => {
-      const { port, environment, run } = window.bottomControlsHarness;
+      const { publishSession, environment, run } = window.bottomControlsHarness;
       environment.callbacks.primary = () => false;
       run(() => {
-        port.setEndMatchVisible(true);
-        port.showPrimaryAction(port.PrimaryActionType.Rematch);
+        publishSession(
+          "playing",
+          { isOnlineGame: true, isGameOver: true },
+          { canEndMatch: true },
+        );
       });
     });
     await click(page, "Play Again");
@@ -2972,15 +2999,12 @@ test(
   async () => {
     await fixture(async (page) => {
       await page.evaluate(() => {
-        const { port, environment, run } = window.bottomControlsHarness;
-        environment.callbacks.end = () => {
-          port.showPrimaryAction(port.PrimaryActionType.None);
-          port.setEndMatchConfirmed(true);
-        };
-        run(() => {
-          port.setEndMatchVisible(true);
-          port.showPrimaryAction(port.PrimaryActionType.Rematch);
-        });
+        const { publishSession, environment, run } =
+          window.bottomControlsHarness;
+        const completed = { isOnlineGame: true, isGameOver: true };
+        environment.callbacks.end = () =>
+          publishSession("playing", { ...completed, isSeriesEnded: true });
+        run(() => publishSession("playing", completed, { canEndMatch: true }));
       });
       assert.equal(await button(page, "End Match").isDisabled(), false);
       assert.equal(await count(page, "Play Again"), 1);
@@ -3015,33 +3039,21 @@ test(
         }),
       );
       await page.clock.runFor(3000);
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setAutomatchWaitingState(true),
-        ),
-      );
+      await showSession(page, "automatch");
       await page.clock.runFor(3999);
       assert.equal(await count(page, "Cancel"), 0);
       await page.clock.runFor(1);
       assert.equal(await button(page, "Cancel").isDisabled(), false);
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setAutomatchWaitingState(false),
-        ),
-      );
+      await showSession(page, "lobby");
       assert.equal(await count(page, "Cancel"), 0);
-      assert.equal(await button(page, "Automatch").isDisabled(), true);
+      assert.equal(await button(page, "Automatch").isDisabled(), false);
       await click(page, "Navigation");
       await page.evaluate(() =>
         window.bottomControlsHarness.publishPending("existing"),
       );
       await click(page, "Open existing");
       assert.equal(await button(page, "Cancel").isDisabled(), false);
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setAutomatchWaitingState(true),
-        ),
-      );
+      await showSession(page, "automatch");
       assert.equal(await button(page, "Cancel").isDisabled(), false);
       assert.deepEqual(
         await page.evaluate(
@@ -3052,6 +3064,48 @@ test(
     });
   },
 );
+
+for (const change of ["none", "profile", "session", "invite"]) {
+  test(
+    `pending automatch selection during loading ${change === "none" ? "survives a failed load" : "clears on a change of " + change}`,
+    { timeout: 30000 },
+    async () => {
+      await fixture(async (page) => {
+        const id = "auto_pending";
+        const navigate = (/** @type {string} */ inviteId) =>
+          page.evaluate(
+            (inviteId) =>
+              window.bottomControlsHarness.navigate({
+                mode: "invite",
+                path: inviteId,
+                inviteId,
+                autojoin: true,
+              }),
+            inviteId,
+          );
+        await navigate(id);
+        await showSession(page, "invite", { sessionId: 1, isOnlineGame: true });
+        await click(page, "Navigation");
+        await page.evaluate(
+          (id) => window.bottomControlsHarness.publishPending(id),
+          id,
+        );
+        await click(page, "Open " + id);
+        assert.equal(await count(page, "Cancel"), 0);
+        if (change === "profile")
+          await page.evaluate(() => window.bottomControlsHarness.render("b"));
+        if (change === "invite") await navigate("auto_other");
+        await showSession(
+          page,
+          "invite",
+          { sessionId: change === "session" ? 2 : 1, isOnlineGame: true },
+          { loadStatus: "unavailable" },
+        );
+        assert.equal(await count(page, "Cancel"), change === "none" ? 1 : 0);
+      });
+    },
+  );
+}
 
 test(
   "preserved disposal retains the optimistic automatch and its Cancel deadline before entering its invite",
@@ -3068,11 +3122,7 @@ test(
         ),
       );
       await page.evaluate(() => window.bottomControlsHarness.resetMatch());
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.applyDisposedControlsPreset(true),
-        ),
-      );
+      await showSession(page, "automatch");
       assert.equal(
         await page.evaluate(
           () => window.bottomControlsHarness.counters().uiTimeouts,
@@ -3089,9 +3139,10 @@ test(
             inviteId: "fresh-after-reset",
             path: "fresh-after-reset",
           };
-          window.bottomControlsHarness.applyRouteControlsPreset(
-            "automatchTransition",
-          );
+          window.bottomControlsHarness.publishSession("automatch", {
+            sessionId: 1,
+            isOnlineGame: true,
+          });
         }),
       );
       await page.clock.runFor(6999);
@@ -3127,8 +3178,8 @@ test(
       await page.evaluate(() => {
         window.bottomControlsHarness.resetMatch();
         window.bottomControlsHarness.run(() => {
-          window.bottomControlsHarness.applyDisposedControlsPreset(false);
-          window.bottomControlsHarness.applyRouteControlsPreset("lobby");
+          window.bottomControlsHarness.publishSession("inactive");
+          window.bottomControlsHarness.publishSession("lobby");
         });
       });
       assert.equal(await button(page, "Automatch").isDisabled(), false);
@@ -3148,9 +3199,7 @@ test(
             inviteId: "discarded-pending",
             path: "discarded-pending",
           };
-          window.bottomControlsHarness.applyRouteControlsPreset(
-            "automatchTransition",
-          );
+          window.bottomControlsHarness.publishSession("automatch");
         }),
       );
       assert.equal(await button(page, "Cancel").isDisabled(), false);
@@ -3170,13 +3219,14 @@ test(
   async () => {
     await fixture(async (page) => {
       await page.evaluate(() => {
-        const { environment, port, run } = window.bottomControlsHarness;
+        const { environment, publishSession, run } =
+          window.bottomControlsHarness;
         environment.route = {
           mode: "invite",
           inviteId: "auto_pending",
           path: "auto_pending",
         };
-        run(() => port.setAutomatchWaitingState(true));
+        run(() => publishSession("automatch"));
       });
       await click(page, "Cancel");
       assert.equal(await button(page, "Canceling").isDisabled(), true);
@@ -3217,6 +3267,111 @@ test(
         ),
         [["transitionHome", { forceMatchScopeReset: true }]],
       );
+    });
+  },
+);
+
+test(
+  "remounting during a timer cooldown keeps one timeout for the original deadline",
+  { timeout: 60000 },
+  async () => {
+    await fixture(async (page) => {
+      const timeouts = () =>
+        page.evaluate(() => window.bottomControlsHarness.counters().uiTimeouts);
+      await showSession(page, "playing", { isOnlineGame: true });
+      await page.evaluate(() => {
+        const { run, port } = window.bottomControlsHarness;
+        run(() => port.showTimerButtonProgressing(0, 10, true));
+      });
+      await page.clock.runFor(4000);
+      await page.evaluate(() => window.bottomControlsHarness.remount());
+      assert.equal(await timeouts(), 1);
+      await page.clock.runFor(5999);
+      assert.equal(await button(page, "Timer").isDisabled(), true);
+      await page.clock.runFor(1);
+      assert.equal(await button(page, "Timer").isEnabled(), true);
+      assert.equal(await timeouts(), 0);
+
+      await click(page, "Timer");
+      await click(page, "Start a Timer");
+      await page.evaluate(() => window.bottomControlsHarness.remount());
+      await page.clock.runFor(1000);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      assert.equal(await button(page, "Timer").isDisabled(), true);
+      assert.equal(await timeouts(), 0);
+    });
+  },
+);
+
+for (const remount of [false, true]) {
+  test(
+    `a backward clock correction cannot extend the timer cooldown${remount ? " across a remount" : ""}`,
+    { timeout: 30_000 },
+    async () => {
+      await fixture(async (page) => {
+        await showSession(page, "playing", { isOnlineGame: true });
+        await page.evaluate(() => {
+          const { run, port } = window.bottomControlsHarness;
+          run(() => port.showTimerButtonProgressing(0, 10, true));
+        });
+        await page.clock.runFor(4000);
+        await page.clock.setSystemTime(
+          await page.evaluate(() => Date.now() - 60_000),
+        );
+        if (remount)
+          await page.evaluate(() => window.bottomControlsHarness.remount());
+        await page.clock.runFor(5999);
+        assert.equal(await button(page, "Timer").isDisabled(), true);
+        await page.clock.runFor(1);
+        assert.equal(await button(page, "Timer").isEnabled(), true);
+        assert.equal(
+          await page.evaluate(
+            () => window.bottomControlsHarness.counters().uiTimeouts,
+          ),
+          0,
+        );
+      });
+    },
+  );
+}
+
+test(
+  "remount and focus recover elapsed cooldowns while a running server timer stays disabled",
+  { timeout: 60000 },
+  async () => {
+    await fixture(async (page) => {
+      await showSession(page, "playing", { isOnlineGame: true });
+      await page.evaluate(() => {
+        const { run, port } = window.bottomControlsHarness;
+        run(() => port.showTimerButtonProgressing(3, 10, true));
+      });
+      await page.clock.setSystemTime(new Date("2026-01-01T00:00:08Z"));
+      await page.evaluate(() => window.bottomControlsHarness.remount());
+      assert.equal(await button(page, "Timer").isEnabled(), true);
+
+      for (const cooldown of [true, false]) {
+        await page.evaluate((cooldown) => {
+          const { run, port } = window.bottomControlsHarness;
+          run(() => port.showTimerButtonProgressing(0, 10, cooldown));
+        }, cooldown);
+        await page.clock.runFor(4000);
+        await page.evaluate(() => window.bottomControlsHarness.remount());
+        assert.equal(await button(page, "Timer").isDisabled(), true);
+        const now = await page.evaluate(() => Date.now());
+        await page.clock.setSystemTime(now + 7000);
+        await page.evaluate(() =>
+          window.bottomControlsHarness.run(() =>
+            window.dispatchEvent(new Event("focus")),
+          ),
+        );
+        assert.equal(await button(page, "Timer").isEnabled(), cooldown);
+        assert.equal(
+          await page.evaluate(
+            () => window.bottomControlsHarness.counters().uiTimeouts,
+          ),
+          0,
+        );
+      }
     });
   },
 );
@@ -3299,7 +3454,7 @@ test(
       assert.equal(await count(page, "Cancel"), 0);
       await page.evaluate(() =>
         window.bottomControlsHarness.run(() => {
-          window.bottomControlsHarness.port.setAutomatchWaitingState(false);
+          window.bottomControlsHarness.publishSession("lobby");
           window.bottomControlsHarness.port.hideTimerButtons();
         }),
       );
@@ -3346,24 +3501,10 @@ test(
         });
         try {
           run(() => {
-            port.setBrushAndNavigationButtonDimmed(true);
-            port.showMoveHistoryButton(true);
-            port.showResignButton();
-            port.showWaitingStateText("waiting after unmount");
-            port.setIsReadyToCopyExistingInviteLink();
+            port.showTimerButtonProgressing(1, 1, true);
             port.enableTimerVictoryClaim();
-            port.setPlaySamePuzzleAgainButtonVisible(true);
-            port.setEndMatchVisible(true);
-            port.setEndMatchConfirmed(true);
-            port.setBotGameOptionVisible(true);
-            port.setHomeVisible(true);
-            port.setAutomoveActionEnabled(false);
-            port.setAutomoveActionVisible(true);
-            port.setUndoVisible(true);
-            port.setWatchOnlyVisible(true);
-            port.setUndoEnabled(true);
-            port.showPrimaryAction(port.PrimaryActionType.Rematch);
-            port.disableAndHideUndoResignAndTimerControls();
+            port.hideTimerButtons();
+            port.toggleReactionPicker();
             window.dispatchEvent(new Event("focus"));
           });
           return {
@@ -3396,7 +3537,7 @@ test(
   async () => {
     await fixture(async (page) => {
       const result = await page.evaluate(() => {
-        const { run, controlsStore, applyGameplayControlsPreset, port } =
+        const { run, controlsStore, publishSession } =
           window.bottomControlsHarness;
         /** @type {ReturnType<typeof controlsStore.getGameControlsSnapshot>[]} */
         const observed = [];
@@ -3412,22 +3553,24 @@ test(
         try {
           run(() => {
             returned = controlsStore.batchGameControlsUpdates(() => {
-              controlsStore.updateGameControlsContext({
+              const puzzle = {
                 sessionId: 2,
                 puzzleMode: true,
                 selectedPuzzleId: "test-puzzle",
-              });
-              applyGameplayControlsPreset("puzzle");
+              };
+              publishSession("playing", puzzle);
               intermediate = controlsStore.getGameControlsSnapshot();
               notificationsInside = observed.length;
-              port.showPrimaryAction(port.PrimaryActionType.Rematch);
+              publishSession("playing", { ...puzzle, isGameOver: true });
               return controlsStore.getGameControlsSnapshot();
             });
           });
           run(() =>
             controlsStore.batchGameControlsUpdates(() => {
               controlsStore.updateGameControlsContext({ sessionId: 2 });
-              port.setHomeVisible(true);
+              controlsStore.updateGameControlsPresentation({
+                homeVisible: true,
+              });
             }),
           );
           return {
@@ -3465,13 +3608,7 @@ test(
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() => {
-          window.bottomControlsHarness.port.showPrimaryAction(
-            window.bottomControlsHarness.port.PrimaryActionType.Rematch,
-          );
-        }),
-      );
+      await showSession(page, "playing", { isGameOver: true });
       assert.equal(await count(page, "Play Again"), 1);
       await page.evaluate(() =>
         window.bottomControlsHarness.run(() => {
@@ -3498,48 +3635,32 @@ test(
 );
 
 test(
-  "a real remount starts fresh presentation while rerender and StrictMode preserve it",
+  "a remount preserves the live session and dismisses the confirmation retained by a rerender",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() => {
-          const { port, controlsStore } = window.bottomControlsHarness;
-          controlsStore.updateGameControlsContext({
-            puzzleMode: true,
-            selectedPuzzleId: "test-puzzle",
-          });
-          port.showResignButton();
-          port.showPrimaryAction(port.PrimaryActionType.Rematch);
-          port.setEndMatchVisible(true);
-          port.setEndMatchConfirmed(true);
-        }),
+      await showSession(
+        page,
+        "playing",
+        { isOnlineGame: true, sessionId: 42 },
+        { isPlayerSideTurn: true, canUndo: true },
       );
       await click(page, "Resign");
-      assert.equal((await popupState(page)).bottom, true);
+      assert.equal(await count(page, "Resign"), 2);
       await page.evaluate(() => window.bottomControlsHarness.render());
-      assert.equal(await count(page, "Next Lesson"), 1);
-      assert.equal(await count(page, "Finished"), 1);
+      assert.equal(await count(page, "Resign"), 2);
       assert.equal((await popupState(page)).bottom, true);
       await page.evaluate(() => window.bottomControlsHarness.remount());
-      assert.equal(await count(page, "Next Lesson"), 0);
-      assert.equal(await count(page, "Finished"), 0);
+      assert.equal(await count(page, "Resign"), 1);
+      assert.equal(await button(page, "Undo").isEnabled(), true);
       assert.equal((await popupState(page)).bottom, false);
-      assert.deepEqual(
-        await page.evaluate(() => {
-          const { context, presentation } =
-            window.bottomControlsHarness.controlsStore.getGameControlsSnapshot();
-          return {
-            puzzleMode: context.puzzleMode,
-            selectedPuzzleId: context.selectedPuzzleId,
-            confirmation: presentation.gameControls.confirmation,
-          };
-        }),
-        {
-          puzzleMode: true,
-          selectedPuzzleId: "test-puzzle",
-          confirmation: "none",
-        },
+      assert.equal(
+        await page.evaluate(
+          () =>
+            window.bottomControlsHarness.controlsStore.getGameControlsSnapshot()
+              .context.sessionId,
+        ),
+        42,
       );
     });
   },
@@ -3618,7 +3739,9 @@ test(
     await fixture(async (page) => {
       await page.evaluate(() =>
         window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.showVoiceReactionButton(true),
+          window.bottomControlsHarness.controlsStore.updateGameControlsPresentation(
+            { voiceReactionVisible: true },
+          ),
         ),
       );
       await click(page, "Voice Reaction");
@@ -3668,54 +3791,29 @@ test(
 );
 
 test(
-  "session presets publish one final snapshot and unchanged repeats preserve identity",
+  "each session phase publishes one complete snapshot and unchanged repeats preserve identity",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      for (const preset of /** @type {const} */ ([
+      for (const phase of /** @type {const} */ ([
         "lobby",
-        "watch",
         "snapshot",
+        "playing",
         "invite",
-        "automatchTransition",
-        "localMatch",
-        "automatchRequest",
-        "puzzle",
-        false,
-        true,
+        "automatch",
+        "ownInvite",
+        "creatingInvite",
+        "joinable",
+        "joining",
+        "inactive",
       ])) {
-        const result = await page.evaluate((preset) => {
-          const {
-            run,
-            port,
-            controlsStore,
-            applyRouteControlsPreset,
-            applyDisposedControlsPreset,
-            applyGameplayControlsPreset,
-          } = window.bottomControlsHarness;
-          const applyPreset = () => {
-            if (typeof preset === "boolean") {
-              applyDisposedControlsPreset(preset);
-            } else if (
-              preset === "localMatch" ||
-              preset === "automatchRequest" ||
-              preset === "puzzle"
-            ) {
-              applyGameplayControlsPreset(preset);
-            } else {
-              applyRouteControlsPreset(preset);
-            }
-          };
-          run(() => {
-            applyDisposedControlsPreset(false);
-            if (typeof preset === "boolean") {
-              port.setHomeVisible(!preset);
-              port.setEndMatchVisible(true);
-              port.showWaitingStateText("waiting");
-              port.setUndoVisible(true);
-              port.setUndoEnabled(true);
-            }
-          });
+        const result = await page.evaluate((phase) => {
+          const { run, controlsStore, publishSession } =
+            window.bottomControlsHarness;
+          const publish = () => publishSession(phase);
+          run(() =>
+            publishSession(phase === "inactive" ? "lobby" : "inactive"),
+          );
           const before = controlsStore.getGameControlsSnapshot();
           /** @type {ReturnType<typeof controlsStore.getGameControlsSnapshot>[]} */
           const observed = [];
@@ -3723,12 +3821,12 @@ test(
             observed.push(controlsStore.getGameControlsSnapshot());
           });
           try {
-            run(applyPreset);
+            run(publish);
             const after = controlsStore.getGameControlsSnapshot();
             const changedNotifications = observed.length;
             const publishedFinalSnapshot = observed[0] === after;
             observed.length = 0;
-            run(applyPreset);
+            run(publish);
             return {
               changed: after !== before,
               changedNotifications,
@@ -3740,7 +3838,7 @@ test(
           } finally {
             unsubscribe();
           }
-        }, preset);
+        }, phase);
         assert.deepEqual(
           result,
           {
@@ -3750,7 +3848,7 @@ test(
             repeatedNotifications: 0,
             retainedSnapshot: true,
           },
-          `preset ${preset}`,
+          `phase ${phase}`,
         );
       }
     });
@@ -3758,23 +3856,16 @@ test(
 );
 
 test(
-  "repeating a disposed preset still dismisses a picker whose reaction button is hidden",
+  "leaving a game dismisses the picker even on repeated session resets",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        await page.evaluate(() =>
-          window.bottomControlsHarness.run(() =>
-            window.bottomControlsHarness.port.toggleReactionPicker(),
-          ),
-        );
+        await showSession(page, "playing", { isOnlineGame: true });
+        await click(page, "Voice Reaction");
         assert.equal(await count(page, "yo"), 1);
+        await showSession(page, "inactive");
         assert.equal(await count(page, "Voice Reaction"), 0);
-        await page.evaluate(() =>
-          window.bottomControlsHarness.run(() =>
-            window.bottomControlsHarness.applyDisposedControlsPreset(false),
-          ),
-        );
         assert.equal(await count(page, "yo"), 0);
       }
     });
@@ -3782,19 +3873,21 @@ test(
 );
 
 test(
-  "route presets retain timer progress while disposal cancels its deadline before another timer starts",
+  "an opponent turn refresh retains timer progress while disposal cancels its deadline before another timer starts",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
       const retained = await page.evaluate(() => {
-        const { run, port, controlsStore, applyRouteControlsPreset } =
+        const { run, port, controlsStore, publishSession } =
           window.bottomControlsHarness;
+        const refresh = () => publishSession("playing", { isOnlineGame: true });
+        run(refresh);
         run(() => port.showTimerButtonProgressing(0, 10, true));
         const config =
           controlsStore.getGameControlsSnapshot().presentation.gameControls
             .timer.config;
         window.savedTimerConfig = config;
-        run(() => applyRouteControlsPreset("invite"));
+        run(refresh);
         return (
           controlsStore.getGameControlsSnapshot().presentation.gameControls
             .timer.config === config
@@ -3808,11 +3901,7 @@ test(
         ),
         1,
       );
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.applyDisposedControlsPreset(false),
-        ),
-      );
+      await showSession(page, "inactive");
       assert.equal(await count(page, "Timer"), 0);
       assert.equal(
         await page.evaluate(
@@ -3856,198 +3945,88 @@ test(
 );
 
 test(
-  "gameplay presets prepare controls while preserving unrelated match state",
+  "local play, automatch and lessons replace controls from earlier sessions",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() => {
-        const {
-          run,
-          port,
-          applyDisposedControlsPreset,
-          applyGameplayControlsPreset,
-        } = window.bottomControlsHarness;
-        run(() => {
-          applyDisposedControlsPreset(false);
-          port.setAutomoveActionEnabled(false);
-          port.setEndMatchVisible(true);
-          applyGameplayControlsPreset("localMatch");
-        });
-      });
+      await showSession(
+        page,
+        "playing",
+        { isOnlineGame: true, isGameOver: true },
+        { canEndMatch: true, automovePending: true },
+      );
+      assert.equal(await count(page, "End Match"), 1);
+      assert.equal(await count(page, "Play Again"), 1);
+      await showSession(page, "playing");
       assert.equal(await button(page, "Undo").isDisabled(), true);
-      assert.equal(await button(page, "Bot").isDisabled(), false);
-      for (const name of /** @type {const} */ ([
-        "Move History",
-        "Resign",
+      assert.equal(await button(page, "Bot").isEnabled(), true);
+      assert.equal(await count(page, "Move History"), 1);
+      assert.equal(await count(page, "Resign"), 1);
+      for (const name of [
         "End Match",
-      ])) {
-        assert.equal(await count(page, name), 1);
-      }
-      for (const name of /** @type {const} */ ([
+        "Play Again",
         "Automatch",
         "Bot Game",
         "New Link Game",
         "Voice Reaction",
-      ])) {
-        assert.equal(await count(page, name), 0);
+      ]) {
+        assert.equal(await count(page, name), 0, name);
       }
-
-      for (const waiting of /** @type {const} */ ([false, true])) {
-        const retained = await page.evaluate((waiting) => {
-          const {
-            run,
-            port,
-            controlsStore,
-            applyDisposedControlsPreset,
-            applyGameplayControlsPreset,
-          } = window.bottomControlsHarness;
-          run(() => {
-            applyDisposedControlsPreset(false);
-            port.setAutomatchVisible(true);
-            port.setAutomatchEnabled(false);
-            port.setAutomatchWaitingState(waiting);
-            port.setUndoVisible(true);
-            port.setUndoEnabled(true);
-            port.setNavigationListButtonVisible(true);
-            port.setAutomoveActionVisible(true);
-            port.showMoveHistoryButton(true);
-            port.showResignButton();
-          });
-          const before = controlsStore.getGameControlsSnapshot().presentation;
-          const timeouts = window.bottomControlsHarness.counters().uiTimeouts;
-          run(() => applyGameplayControlsPreset("automatchRequest"));
-          const after = controlsStore.getGameControlsSnapshot().presentation;
-          return {
-            undoUnchanged: before.gameControls.undo === after.gameControls.undo,
-            navigationUnchanged:
-              before.navigationVisible === after.navigationVisible,
-            resignUnchanged:
-              before.gameControls.resignVisible ===
-              after.gameControls.resignVisible,
-            deadlineUnchanged:
-              timeouts === window.bottomControlsHarness.counters().uiTimeouts,
-          };
-        }, waiting);
-        assert.deepEqual(retained, {
-          undoUnchanged: true,
-          navigationUnchanged: true,
-          resignUnchanged: true,
-          deadlineUnchanged: true,
+      await showSession(page, "automatch");
+      assert.equal(await count(page, "Automatching"), 1);
+      for (const name of ["Undo", "Bot", "Move History", "Resign"]) {
+        assert.equal(await count(page, name), 0, name);
+      }
+      await page.evaluate(() => {
+        const { run, port, publishSession } = window.bottomControlsHarness;
+        run(() => {
+          publishSession("playing", { isOnlineGame: true });
+          port.showTimerButtonProgressing(0, 10, true);
         });
-        assert.equal(
-          await button(
-            page,
-            waiting ? "Automatching" : "Automatch",
-          ).isDisabled(),
-          true,
-        );
-        assert.equal(await button(page, "Undo").isDisabled(), false);
-        assert.equal(await count(page, "Bot"), 0);
-        assert.equal(await count(page, "Move History"), 0);
+      });
+      assert.equal(await count(page, "Timer"), 1);
+      await showSession(
+        page,
+        "playing",
+        { puzzleMode: true, selectedPuzzleId: "test-puzzle" },
+        { canUndo: true },
+      );
+      assert.equal(await button(page, "Undo").isEnabled(), true);
+      for (const name of [
+        "Timer",
+        "Cancel",
+        "Bot",
+        "Move History",
+        "Resign",
+        "Voice Reaction",
+      ]) {
+        assert.equal(await count(page, name), 0, name);
       }
-
-      for (const visible of /** @type {const} */ ([false, true])) {
-        const retained = await page.evaluate((visible) => {
-          const {
-            run,
-            port,
-            controlsStore,
-            applyDisposedControlsPreset,
-            applyGameplayControlsPreset,
-          } = window.bottomControlsHarness;
-          run(() => {
-            applyDisposedControlsPreset(false);
-            port.showTimerButtonProgressing(0, 10, false);
-            port.setNavigationListButtonVisible(visible);
-            port.setAutomoveActionVisible(visible);
-            port.setAutomoveActionEnabled(false);
-            port.showMoveHistoryButton(visible);
-            if (visible) port.showResignButton();
-          });
-          const before = controlsStore.getGameControlsSnapshot().presentation;
-          run(() => applyGameplayControlsPreset("puzzle"));
-          const after = controlsStore.getGameControlsSnapshot().presentation;
-          return {
-            timerUnchanged:
-              before.gameControls.timer === after.gameControls.timer,
-            automoveUnchanged:
-              before.gameControls.automove === after.gameControls.automove,
-            navigationUnchanged:
-              before.navigationVisible === after.navigationVisible,
-            historyUnchanged:
-              before.moveHistoryVisible === after.moveHistoryVisible,
-            resignUnchanged:
-              before.gameControls.resignVisible ===
-              after.gameControls.resignVisible,
-          };
-        }, visible);
-        assert.deepEqual(retained, {
-          timerUnchanged: true,
-          automoveUnchanged: true,
-          navigationUnchanged: true,
-          historyUnchanged: true,
-          resignUnchanged: true,
-        });
-        assert.equal(await count(page, "Undo"), 1);
-        assert.equal(await count(page, "Voice Reaction"), 1);
-        assert.equal(await button(page, "Timer").isDisabled(), true);
-        assert.equal(await count(page, "Automatch"), 0);
-        assert.equal(await count(page, "Bot Game"), 0);
-      }
+      assert.equal(
+        await page.evaluate(
+          () => window.bottomControlsHarness.counters().uiTimeouts,
+        ),
+        0,
+      );
     });
   },
 );
 
 test(
-  "session presets clear invite loading, copied text, and ready state before reopening",
+  "leaving the lobby clears invite loading, copied text, and ready state before reopening",
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      for (const preset of /** @type {const} */ ([
-        "watch",
+      for (const phase of /** @type {const} */ ([
+        "invite",
         "snapshot",
-        false,
-        true,
-        "localMatch",
-        "automatchRequest",
-        "puzzle",
+        "inactive",
+        "automatch",
+        "playing",
       ])) {
-        await page.evaluate(() =>
-          window.bottomControlsHarness.run(() => {
-            window.bottomControlsHarness.applyDisposedControlsPreset(false);
-            window.bottomControlsHarness.applyRouteControlsPreset("lobby");
-          }),
-        );
+        await showSession(page, "lobby");
         await click(page, "New Link Game");
         assert.equal(await count(page, "Creating a Link..."), 1);
-        const hideInvite = () =>
-          page.evaluate(
-            (preset) =>
-              window.bottomControlsHarness.run(() => {
-                if (typeof preset === "boolean") {
-                  window.bottomControlsHarness.applyDisposedControlsPreset(
-                    preset,
-                  );
-                } else if (
-                  preset === "localMatch" ||
-                  preset === "automatchRequest" ||
-                  preset === "puzzle"
-                ) {
-                  window.bottomControlsHarness.applyGameplayControlsPreset(
-                    preset,
-                  );
-                } else {
-                  window.bottomControlsHarness.applyRouteControlsPreset(preset);
-                }
-              }),
-            preset,
-          );
-        const openLobby = () =>
-          page.evaluate(() =>
-            window.bottomControlsHarness.run(() =>
-              window.bottomControlsHarness.applyRouteControlsPreset("lobby"),
-            ),
-          );
         const completeInvite = () =>
           page.evaluate(() =>
             window.bottomControlsHarness.run(() =>
@@ -4056,8 +4035,8 @@ test(
               )(true),
             ),
           );
-        await hideInvite();
-        await openLobby();
+        await showSession(page, phase);
+        await showSession(page, "lobby");
         assert.equal(await button(page, "New Link Game").isDisabled(), false);
         assert.equal(await count(page, "Creating a Link..."), 0);
         await click(page, "New Link Game");
@@ -4065,7 +4044,7 @@ test(
         await click(page, "Copy Link");
         await completeInvite();
         assert.equal(await count(page, "Link is copied"), 1);
-        await hideInvite();
+        await showSession(page, phase);
         assert.equal(
           await page.evaluate(
             () =>
@@ -4074,7 +4053,7 @@ test(
           ),
           false,
         );
-        await openLobby();
+        await showSession(page, "lobby");
         assert.equal(await count(page, "New Link Game"), 1);
         await click(page, "New Link Game");
         await completeInvite();
@@ -4086,71 +4065,28 @@ test(
 );
 
 test(
-  "session presets cannot mutate presentation before binding or after unmount",
+  "controls reflect the latest session published before mounting",
   { timeout: 60000 },
   async () => {
     await fixture(
       async (page) => {
-        const checkUnboundPresets = () =>
-          page.evaluate(() => {
-            const {
-              run,
-              controlsStore,
-              applyRouteControlsPreset,
-              applyDisposedControlsPreset,
-              applyGameplayControlsPreset,
-            } = window.bottomControlsHarness;
-            const before = controlsStore.getGameControlsSnapshot();
-            let notifications = 0;
-            const unsubscribe = controlsStore.subscribeGameControls(() => {
-              notifications += 1;
-            });
-            try {
-              run(() => {
-                for (const preset of /** @type {const} */ ([
-                  "lobby",
-                  "watch",
-                  "snapshot",
-                  "invite",
-                  "automatchTransition",
-                ])) {
-                  applyRouteControlsPreset(preset);
-                }
-                applyDisposedControlsPreset(false);
-                applyDisposedControlsPreset(true);
-                for (const preset of /** @type {const} */ ([
-                  "localMatch",
-                  "automatchRequest",
-                  "puzzle",
-                ])) {
-                  applyGameplayControlsPreset(preset);
-                }
-              });
-              return {
-                unchanged: controlsStore.getGameControlsSnapshot() === before,
-                notifications,
-              };
-            } finally {
-              unsubscribe();
-            }
-          });
-        assert.deepEqual(await checkUnboundPresets(), {
-          unchanged: true,
-          notifications: 0,
-        });
         await page.evaluate(() => {
-          window.bottomControlsHarness.render();
-          window.bottomControlsHarness.run(() =>
-            window.bottomControlsHarness.applyRouteControlsPreset("lobby"),
-          );
+          const { publishSession, render } = window.bottomControlsHarness;
+          publishSession("automatch");
+          publishSession("lobby");
+          render();
         });
         assert.equal(await count(page, "New Link Game"), 1);
-        await page.evaluate(() => window.bottomControlsHarness.dispose());
-        assert.deepEqual(await checkUnboundPresets(), {
-          unchanged: true,
-          notifications: 0,
+        assert.equal(await count(page, "Cancel"), 0);
+        await page.evaluate(() => {
+          const { dispose, publishSession } = window.bottomControlsHarness;
+          dispose();
+          publishSession("playing", {}, { canUndo: true });
         });
         assert.equal(await page.locator("#root").textContent(), "");
+        await page.evaluate(() => window.bottomControlsHarness.remount());
+        assert.equal(await count(page, "New Link Game"), 0);
+        assert.equal(await button(page, "Undo").isEnabled(), true);
       },
       { mount: false },
     );
@@ -4162,11 +4098,7 @@ test(
   { timeout: 60000 },
   async () => {
     await fixture(async (page) => {
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setInviteLinkActionVisible(true),
-        ),
-      );
+      await showSession(page, "lobby");
       await click(page, "New Link Game");
       assert.equal(await count(page, "Creating a Link..."), 1);
       await page.evaluate(() => window.bottomControlsHarness.remount());
@@ -4185,11 +4117,7 @@ test(
         ),
         false,
       );
-      await page.evaluate(() =>
-        window.bottomControlsHarness.run(() =>
-          window.bottomControlsHarness.port.setInviteLinkActionVisible(true),
-        ),
-      );
+      await showSession(page, "lobby");
       assert.equal(await count(page, "New Link Game"), 1);
       assert.equal(await count(page, "Copy Link"), 0);
     });

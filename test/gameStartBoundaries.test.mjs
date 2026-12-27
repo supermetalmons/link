@@ -21,7 +21,7 @@ function automatchHarness() {
   const store = createGameControlsStore({
     duration: 60,
     progress: 0,
-    requestDate: 1,
+    startedAt: { wallMs: 1, monotonicMs: 1 },
   });
   const events = /** @type {string[]} */ ([]);
   const notifications = /** @type {string[]} */ ([]);

@@ -151,18 +151,6 @@ function harness({
           },
     markMainGameContentReady: (/** @type {boolean} */ canPlay) =>
       contentReady.push({ canPlay, fen: api.game().toFen() }),
-    showWaitingStateText: noop,
-    setEndMatchVisible: noop,
-    setAutomoveActionVisible: noop,
-    showMoveHistoryButton: noop,
-    setInviteLinkActionVisible: noop,
-    setAutomatchVisible: noop,
-    setBotGameOptionVisible: noop,
-    setNavigationListButtonVisible: noop,
-    showPrimaryAction: noop,
-    updateUndoButtonBasedOnGameState: noop,
-    setAutomoveActionEnabled: noop,
-    setEndMatchConfirmed: noop,
   };
   const remoteMoveSync = createMatchReplay({
     getGame: () => dependencies.game,

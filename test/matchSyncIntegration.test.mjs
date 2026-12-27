@@ -373,7 +373,7 @@ test("reconnection preserves each observed history through missing and shorter r
   previous.emit(snapshot({ revision: 2, hostMatch: null, guestMatch }));
   const progress = required(h.board.progress);
   h.board.stop();
-  h.board.inheritProgress(progress);
+  assert.equal(h.board.progress, progress);
   h.deliveries.length = 0;
   h.board.observe(players, snapshot({ revision: 3, guestMatch }));
   const channel = required(h.channels[1]);
@@ -406,7 +406,7 @@ for (const result of ["surrender", "scoring win"]) {
     h.board.observe(["guest"], ended);
     const progress = required(h.board.progress);
     h.board.stop();
-    h.board.inheritProgress(progress);
+    assert.equal(h.board.progress, progress);
     h.board.observe(["guest"], snapshot());
     const channel = required(h.channels[1]);
     assert.equal(channel.dependencies.initialSnapshot, ended);

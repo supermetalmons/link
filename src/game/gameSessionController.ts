@@ -36,11 +36,6 @@ import { createMatchTimerController } from "./matchTimerController";
 import { createGameSessionLifecycle } from "./gameSessionLifecycle";
 import type { GameSessionState } from "./gameSessionState";
 import { createAutomatchFlow } from "./automatchFlow";
-import {
-  applyDisposedControlsPreset,
-  applyGameplayControlsPreset,
-  applyRouteControlsPreset,
-} from "./sessionControls";
 import { createAutomoveWorkerClient } from "./automoveWorkerClient";
 import { suggestAutomove } from "./automoveWorkerProtocol";
 import {
@@ -73,34 +68,11 @@ import {
   isGameConnectionBound,
 } from "./gameConnectionPort";
 import {
-  showMoveHistoryButton,
-  setWatchOnlyVisible,
-  showResignButton,
-  showVoiceReactionButton,
-  setUndoEnabled,
-  setUndoVisible,
-  disableAndHideUndoResignAndTimerControls,
   hideTimerButtons,
   showTimerButtonProgressing,
   enableTimerVictoryClaim,
-  showPrimaryAction,
   PrimaryActionType,
   type PrimaryAction,
-  setInviteLinkActionVisible,
-  setAutomatchVisible,
-  setHomeVisible,
-  setIsReadyToCopyExistingInviteLink,
-  setAutomoveActionVisible,
-  setAutomoveActionEnabled,
-  setAutomatchEnabled,
-  setAutomatchWaitingState,
-  setBotGameOptionVisible,
-  setEndMatchVisible,
-  setEndMatchConfirmed,
-  showWaitingStateText,
-  setBrushAndNavigationButtonDimmed,
-  setNavigationListButtonVisible,
-  setPlaySamePuzzleAgainButtonVisible,
   closeNavigationAndAppearancePopupIfAny,
 } from "../ui/controls/bottomControlsPort";
 import {
@@ -123,7 +95,6 @@ import {
 import { storage } from "../utils/storage";
 import { hideNotificationBanner } from "../ui/identity/profileUiPort";
 import { showVideoReaction } from "../ui/controls/boardReactionPort";
-import { setIslandButtonDimmed } from "../runtime/islandButtonPort";
 import {
   getWagerState,
   setCurrentWagerMatch,
@@ -140,8 +111,7 @@ import {
 } from "./matchSession";
 import {
   batchGameControlsUpdates,
-  updateGameControlsContext,
-  updateGameControlsPresentation,
+  publishSessionControls,
 } from "./gameControlsStore";
 import { createRematchViewing } from "./rematchViewing";
 import { refreshSpectatorMining } from "../island/miningHydration";
@@ -587,16 +557,11 @@ export function createGameSessionController(session: GameSessionState) {
   }
 
   function getFenForMoveHistoryIndex(index: number): string | null {
-    const entities = getMoveHistorySourceGame().trackingEntries;
-    const entity = entities[index];
-    if (!entity) {
-      return null;
-    }
-    const isLatest = index === entities.length - 1;
-    if (isLatest) {
-      return getMoveHistorySourceGame().toFen();
-    }
-    return entity.fen;
+    const source = getMoveHistorySourceGame();
+    const entities = source.trackingEntries;
+    const latestIndex = Math.max(0, entities.length - 1);
+    if (index === latestIndex) return source.toFen();
+    return entities[index]?.fen ?? null;
   }
 
   function withGameState<T extends object>(effects: T) {
@@ -659,7 +624,6 @@ export function createGameSessionController(session: GameSessionState) {
       getViewedMatchPlayerColor,
       isCreateInviteRoute,
       isTransitionInProgress,
-      setUndoEnabled,
     }),
   );
   const {
@@ -669,34 +633,20 @@ export function createGameSessionController(session: GameSessionState) {
     ensureLocalRematchSeriesInitialized,
     getLocalRematchSeriesDescriptor,
     getMoveHistorySourceGame,
-    updateUndoButtonBasedOnGameState,
   } = orientation;
   const { canHandleUndo, getRematchSeriesNavigatorItems } = orientation;
 
   const rematchControls = createOnlineRematchControls({
     ...common,
-    showPrimaryAction,
-    setEndMatchConfirmed,
-    setEndMatchVisible,
     restoreLiveBoardView: () => liveView.restoreLiveBoardView(),
   });
-  const { syncOnlineRematchControls } = rematchControls;
   const { didReceiveRematchesSeriesEndIndicator, didClickEndMatchButton } =
     rematchControls;
   const viewControls = createBoardViewControls({
     ...common,
     boardViewDebugLogsEnabled,
     syncInviteBotIntoLocalGameButton,
-    canEndOnlineMatch: rematchControls.canEndOnlineMatch,
-    disableAndHideUndoResignAndTimerControls,
     hideTimerButtons,
-    setAutomoveActionVisible,
-    setEndMatchConfirmed,
-    setEndMatchVisible,
-    setUndoEnabled,
-    setUndoVisible,
-    showVoiceReactionButton,
-    showWaitingStateText,
   });
   const { applyBoardUiForCurrentView, ensureBoardViewInvariants } =
     viewControls;
@@ -720,12 +670,6 @@ export function createGameSessionController(session: GameSessionState) {
     withGameState({
       ...viewing,
       isPlayerSideTurn,
-      setAutomoveActionEnabled,
-      setAutomoveActionVisible,
-      setUndoVisible,
-      showMoveHistoryButton,
-      showResignButton,
-      showVoiceReactionButton,
     }),
   );
   const history = withGameState(viewing);
@@ -748,14 +692,11 @@ export function createGameSessionController(session: GameSessionState) {
     ...model,
     ...liveView,
     ...orientation,
-    applyGameplayControlsPreset,
     buildGameSeedForStoredVariant,
     dismissNotificationBannerIfNeeded: hideNotificationBanner,
     loadCurrentGameFromFen,
     resetWagerStateForMatch,
-    setEndMatchVisible,
     setNewBoard,
-    showWaitingStateText,
     syncInviteBotIntoLocalGameButton,
   };
   const localMatch = createLocalMatch(
@@ -763,8 +704,6 @@ export function createGameSessionController(session: GameSessionState) {
       ...matchStart,
       automove,
       buildRandomGameSeed,
-      setEndMatchConfirmed,
-      showVoiceReactionButton,
     }),
   );
   const { didClickStartBotGameButton } = localMatch;
@@ -781,7 +720,6 @@ export function createGameSessionController(session: GameSessionState) {
   const onlineRematch = createOnlineRematch(
     withGameState({
       ...matchStart,
-      syncOnlineRematchControls,
       markMainGameWaiting,
     }),
   );
@@ -795,8 +733,6 @@ export function createGameSessionController(session: GameSessionState) {
     ...matchStart,
     closeNavigationAndAppearancePopupIfAny,
     playUndoSound: () => playSounds([Sound.Undo]),
-    setPlaySamePuzzleAgainButtonVisible,
-    showPrimaryAction,
     showPuzzleInstructions,
   });
   const { resetToTheStartOfThePuzzle } = puzzles;
@@ -807,12 +743,10 @@ export function createGameSessionController(session: GameSessionState) {
       ...common,
       canHandleLiveBoardInput,
       clearBoardViewInputs: boardInput.clearBoardViewInputs,
-      disableAndHideUndoResignAndTimerControls,
       hideTimerButtons,
       getSessionGuard,
       playResultSound: (won: boolean) =>
         playSounds([won ? Sound.Victory : Sound.Defeat]),
-      showRematchInterface,
       syncInviteBotIntoLocalGameButton,
       syncWagerOutcome: applyWagerState,
       updateBoardMoveStatuses,
@@ -837,7 +771,6 @@ export function createGameSessionController(session: GameSessionState) {
         getHistoricalWinnerByTimerColor,
         installCurrentGameModel,
         isMoveHistoryPopupOpen,
-        showMoveHistoryButton,
       }),
     );
   const matchEvents = {
@@ -846,9 +779,6 @@ export function createGameSessionController(session: GameSessionState) {
     ensureBoardViewInvariants,
     handleResignStatus,
     applyWagerState,
-    setAutomatchVisible,
-    setInviteLinkActionVisible,
-    showWaitingStateText,
   };
   const { didReceiveMatchUpdates } = createMatchUpdates(
     withGameState({
@@ -859,20 +789,12 @@ export function createGameSessionController(session: GameSessionState) {
       playConnectionSound: () => playSounds([Sound.DidConnect]),
       prepareInitialGameHydration,
       prepareLiveBoardView: liveView.prepareLiveBoardView,
-      setAutomoveActionEnabled,
-      setAutomoveActionVisible,
-      setBotGameOptionVisible,
-      setNavigationListButtonVisible,
-      showMoveHistoryButton,
-      syncOnlineRematchControls,
-      updateUndoButtonBasedOnGameState,
     }),
   );
   const { setGameLoadStatus, didRecoverMyMatch } = createMatchRecovery(
     withGameState({
       ...matchEvents,
       activeBoardShouldBeFlipped,
-      disableAndHideUndoResignAndTimerControls,
       gameModelFromFen,
       hideTimerButtons,
       installCurrentGameModel,
@@ -881,13 +803,7 @@ export function createGameSessionController(session: GameSessionState) {
       preloadRematchScoresAfterGameLoaded,
       resetForOnlineRematch: onlineRematch.resetForOnlineRematch,
       resetWagerStateForMatch,
-      setAutomatchWaitingState,
-      setEndMatchVisible,
-      setHomeVisible,
-      setWatchOnlyVisible,
       shouldPreserveHistoricalViewForCurrentInvite,
-      showPrimaryAction,
-      showVoiceReactionButton,
       verifyMovesIfNeeded,
     }),
   );
@@ -900,21 +816,30 @@ export function createGameSessionController(session: GameSessionState) {
         isGameConnectionBound() && connection.isAwaitingMatchResult(),
       isSeriesEnded: () =>
         isGameConnectionBound() && !!connection.rematchSeriesEndIsIndicated(),
-      updateGameControlsContext,
+      updateGameControlsContext(context, facts) {
+        const participant = context.isOnlineGame && !context.isWatchOnly;
+        publishSessionControls(context, {
+          ...facts,
+          isPlayerSideTurn: !!game && isPlayerSideTurn(),
+          canUndo: !!game && !session.disposed && canHandleUndo(),
+          canEndMatch: participant && rematchControls.canEndOnlineMatch(),
+          eventOwned:
+            context.isOnlineGame &&
+            context.isGameOver &&
+            connection.isCurrentInviteEventOwned(),
+          automovePending:
+            !!game && !session.disposed && pendingAutomoves.has(game),
+        });
+      },
     },
     connection,
     board: Board,
     disposeResources() {
-      updateGameControlsPresentation({ matchRepairStalled: false });
       setMoveHistorySelection(null);
       automoveWorker.dispose();
       gameTimeouts.dispose();
       rematchViewing.reset();
     },
-    setIslandButtonDimmed,
-    applyRouteControlsPreset,
-    applyDisposedControlsPreset,
-    applyGameplayControlsPreset,
     dismissNotificationBanner: hideNotificationBanner,
     reloadHistory: triggerMoveHistoryPopupReload,
     subscribeToWagerState,
@@ -925,7 +850,10 @@ export function createGameSessionController(session: GameSessionState) {
       playerSideColor = MonsRules.Color.White;
       applyGameSeedToCurrentGame(buildInitialRouteGameSeed(route));
     },
-    loadSnapshot: loadCurrentGameFromFen,
+    loadSnapshot(fen) {
+      if (!loadCurrentGameFromFen(fen)) return null;
+      return { isGameOver: game.winner !== undefined };
+    },
     initializeLocalSeries: ensureLocalRematchSeriesInitialized,
     renderPieces() {
       for (const { row, column } of game.contentPositions()) {
@@ -973,11 +901,10 @@ export function createGameSessionController(session: GameSessionState) {
   function didFindYourOwnInviteThatNobodyJoined(isAutomatch: boolean) {
     Board.setupPlayerId("", true);
     if (!isAutomatch) {
-      setInviteLinkActionVisible(true);
-      setIsReadyToCopyExistingInviteLink();
+      session.transition({ phase: "ownInvite" });
       Board.runMonsBoardAsDisplayWaitingAnimation();
     } else if (!isCreateInviteRoute()) {
-      setAutomatchWaitingState(true);
+      session.transition({ phase: "automatch" });
       Board.runMonsBoardAsDisplayWaitingAnimation();
     }
     markMainGameWaiting();
@@ -1004,11 +931,7 @@ export function createGameSessionController(session: GameSessionState) {
       if (didClearMoveHistoryFlipOverride) {
         triggerMoveHistoryPopupReload();
       }
-      showResignButton();
-      showVoiceReactionButton(true);
-      setAutomoveActionVisible(true);
-      setAutomoveActionEnabled(isPlayerSideTurn());
-      updateUndoButtonBasedOnGameState();
+      session.refreshControls();
       syncInviteBotIntoLocalGameButton();
       if (shouldSendInviteYoReaction) {
         const inviteReactionGuard = getSessionGuard();
@@ -1038,8 +961,9 @@ export function createGameSessionController(session: GameSessionState) {
     syncBotStrengthControlButton();
   }
 
-  function didFindInviteThatCanBeJoined() {
-    showPrimaryAction(PrimaryActionType.JoinGame);
+  function setInviteJoinable(joinable: boolean) {
+    if (!joinable) return session.transition({ phase: "invite" });
+    session.transition({ phase: "joinable", loadStatus: "ready" });
     Board.runMonsBoardAsDisplayWaitingAnimation();
     markMainGameWaiting();
   }
@@ -1056,24 +980,17 @@ export function createGameSessionController(session: GameSessionState) {
     transitionToHome,
     batch: batchGameControlsUpdates,
     showWaiting() {
-      applyGameplayControlsPreset("automatchRequest");
+      session.transition({ phase: "automatch" });
       hideNotificationBanner();
-      setNavigationListButtonVisible(false);
       Board.hideBoardPlayersInfo();
       Board.removeHighlights();
       Board.hideAllMoveStatuses();
       Board.runMonsBoardAsDisplayWaitingAnimation();
     },
     clearWaiting() {
-      setAutomatchWaitingState(false);
-      setAutomatchEnabled(true);
+      session.transition({ phase: isCreateInviteRoute() ? "lobby" : "invite" });
     },
   });
-
-  function showRematchInterface() {
-    if (session.isOnlineGame) syncOnlineRematchControls();
-    else if (!session.isWatchOnly) showPrimaryAction(PrimaryActionType.Rematch);
-  }
 
   function showItemsAfterChangingAssetsStyle() {
     const displayed = session.flashbackMode ? flashbackStateGame : game;
@@ -1208,11 +1125,7 @@ export function createGameSessionController(session: GameSessionState) {
         ? botAutomoveMode
         : "normal";
     const target = getMoveTargetOrReconnect();
-    if (!target) {
-      if (onAutomoveButtonClick && sessionGuard())
-        setAutomoveActionEnabled(true);
-      return;
-    }
+    if (!target) return;
     const gameBeforeAutomove = game;
     const fenBeforeAutomove = gameBeforeAutomove.toFen();
     const workerFailurePolicy = getAutomoveWorkerFailurePolicy(isBotsRoute());
@@ -1224,12 +1137,6 @@ export function createGameSessionController(session: GameSessionState) {
       (!onAutomoveButtonClick ||
         (renderId === session.boardRenderSessionId &&
           selection === session.currentInputs));
-    const syncAutomoveActionState = () => {
-      if (isBotsRoute()) {
-        return;
-      }
-      setAutomoveActionEnabled(!session.isGameWithBot || isPlayerSideTurn());
-    };
     const pending = pendingAutomoves.get(gameBeforeAutomove);
     if (pending) {
       if (pending.playerRequested && !onAutomoveButtonClick && isBotTurn) {
@@ -1249,6 +1156,7 @@ export function createGameSessionController(session: GameSessionState) {
     }
     const request: PendingAutomove = { playerRequested: onAutomoveButtonClick };
     pendingAutomoves.set(gameBeforeAutomove, request);
+    session.refreshControls();
     void resolveAutomoveOutput(
       gameBeforeAutomove,
       fenBeforeAutomove,
@@ -1265,7 +1173,6 @@ export function createGameSessionController(session: GameSessionState) {
           return;
         }
         if (output.kind === "worker-retry") {
-          syncAutomoveActionState();
           setManagedGameTimeout(
             () => {
               if (session.isGameOver || !isBotsRoute() || !stillCurrent()) {
@@ -1281,7 +1188,6 @@ export function createGameSessionController(session: GameSessionState) {
         if (output.kind === "other" || output.kind === "stale") {
           if (output.kind === "other" && stillCurrent())
             Board.hideItemSelectionOrConfirmationOverlay();
-          syncAutomoveActionState();
           return;
         }
 
@@ -1301,7 +1207,6 @@ export function createGameSessionController(session: GameSessionState) {
                 showInputPreview(result, AssistedInputKind.None);
             }
           }
-          syncAutomoveActionState();
         };
         const delay = isBotTurn
           ? session.lastBotMoveTimestamp +
@@ -1314,6 +1219,7 @@ export function createGameSessionController(session: GameSessionState) {
       })
       .finally(() => {
         pendingAutomoves.delete(gameBeforeAutomove);
+        if (sessionGuard()) session.refreshControls();
         request.handoffToBot?.();
       });
   }
@@ -1335,6 +1241,7 @@ export function createGameSessionController(session: GameSessionState) {
   function didClickPrimaryActionButton(action: PrimaryAction): boolean {
     switch (action) {
       case PrimaryActionType.JoinGame:
+        session.transition({ phase: "joining" });
         connection.setupConnection(true);
         return true;
       case PrimaryActionType.Rematch:
@@ -1543,13 +1450,10 @@ export function createGameSessionController(session: GameSessionState) {
     matchTimers.clearCooldown();
     session.transition({ isGameOver: true });
     session.wagerOutcomeAnimationAllowed = !session.isWatchOnly;
-    disableAndHideUndoResignAndTimerControls();
     Board.hideTimerCountdownDigits();
-    showRematchInterface();
     applyWagerState();
     if (session.puzzleMode) {
       Board.flashPuzzleSuccess();
-      setPlaySamePuzzleAgainButtonVisible(true);
       if (session.selectedProblem)
         markProblemCompleted(session.selectedProblem.id);
     }
@@ -1576,8 +1480,6 @@ export function createGameSessionController(session: GameSessionState) {
     } else if (isBotsRoute()) {
       setManagedGameTimeout(rematchInLoopMode, 1150, getSessionGuard());
     }
-    if (session.isGameWithBot && !isPlayerSideTurn())
-      setAutomoveActionEnabled(false);
   }
 
   function handleCommittedMove(move: CommittedMove) {
@@ -1621,7 +1523,7 @@ export function createGameSessionController(session: GameSessionState) {
       playSounds([Sound.Undo]);
       Board.removeHighlights();
       Board.hideItemSelectionOrConfirmationOverlay();
-      updateUndoButtonBasedOnGameState();
+      session.refreshControls();
       syncInviteBotIntoLocalGameButton();
       if (move.source !== "remote" || session.flashbackMode)
         triggerMoveHistoryPopupReload();
@@ -1672,7 +1574,7 @@ export function createGameSessionController(session: GameSessionState) {
       );
     }
     scheduleBotAfterMove();
-    updateUndoButtonBasedOnGameState();
+    session.refreshControls();
     syncInviteBotIntoLocalGameButton();
     if (move.source !== "remote") triggerMoveHistoryPopupReload();
   }
@@ -1888,9 +1790,7 @@ export function createGameSessionController(session: GameSessionState) {
     if (!localMoves.acceptsPlayerInput()) return;
 
     const target = getMoveTargetOrReconnect();
-    if (!target) {
-      return;
-    }
+    if (!target) return;
 
     if (isOutsideBoardInput && session.currentInputs.length > 0) {
       session.currentInputs = [];
@@ -2030,7 +1930,6 @@ export function createGameSessionController(session: GameSessionState) {
     }
 
     if (session.isGameOver) {
-      disableAndHideUndoResignAndTimerControls();
       Board.hideTimerCountdownDigits();
     }
 
@@ -2046,7 +1945,7 @@ export function createGameSessionController(session: GameSessionState) {
         session.flashbackMode = false;
         setNewBoard(false);
       }
-      updateUndoButtonBasedOnGameState();
+      session.refreshControls();
     }
     if (!trustedPair && match.status === "surrendered") {
       handleResignStatus(true, match.color, shouldRenderLiveBoard);
@@ -2117,8 +2016,7 @@ export function createGameSessionController(session: GameSessionState) {
       !inFlashbackMode &&
       hasTerminalResultForDisplayedGame(displayGame, inFlashbackMode)
     ) {
-      disableAndHideUndoResignAndTimerControls();
-      showRematchInterface();
+      session.refreshControls();
     }
     updateBoardMoveStatuses(displayGame, inFlashbackMode);
     const locationsWithContent = displayGame.contentPositions().map(location);
@@ -2131,16 +2029,9 @@ export function createGameSessionController(session: GameSessionState) {
 
   function didClickInviteActionButtonBeforeThereIsInviteReady() {
     if (!isCreateInviteRoute()) return;
-    setHomeVisible(true);
-    setIslandButtonDimmed(true);
+    session.transition({ phase: "creatingInvite" });
 
-    setBrushAndNavigationButtonDimmed(true);
-    setAutomatchVisible(false);
-    setBotGameOptionVisible(false);
     hideNotificationBanner();
-    setNavigationListButtonVisible(false);
-    setAutomoveActionVisible(false);
-    showMoveHistoryButton(false);
     Board.hideBoardPlayersInfo();
     Board.removeHighlights();
     Board.hideAllMoveStatuses();
@@ -2243,10 +2134,7 @@ export function createGameSessionController(session: GameSessionState) {
   }
 
   function enterWatchOnlyMode(reuseInitialIdentity = false) {
-    batchGameControlsUpdates(() => {
-      session.transition({ mode: "spectator" });
-      setWatchOnlyVisible(true);
-    });
+    session.admitOnlineBoard("spectator");
     void refreshSpectatorMining(
       {
         storage,
@@ -2272,7 +2160,6 @@ export function createGameSessionController(session: GameSessionState) {
     getVerboseTrackingEntities,
     getFenForMoveHistoryIndex,
     getRematchSeriesNavigatorItems,
-    canHandleUndo,
     canChangeEmoji,
     didClickPrimaryActionButton,
     didClickEndMatchButton,
@@ -2283,7 +2170,7 @@ export function createGameSessionController(session: GameSessionState) {
     didFindYourOwnInviteThatNobodyJoined,
     didClickInviteBotIntoLocalGameButton,
     didClickBotStrengthControlButton,
-    didFindInviteThatCanBeJoined,
+    setInviteJoinable,
     showItemsAfterChangingAssetsStyle,
     recheckClaimDeadline: matchTimers.recheckClaimDeadline,
     didClickStartTimerButton,
@@ -2318,7 +2205,7 @@ export function createGameSessionController(session: GameSessionState) {
     didReceiveMatchUpdates,
     setGameLoadStatus,
     setMatchRepairStalled(stalled: boolean) {
-      updateGameControlsPresentation({ matchRepairStalled: stalled });
+      session.transition({ matchRepairStalled: stalled });
       if (stalled && !session.didConnect) markMainGameError();
     },
     didRecoverMyMatch,

@@ -1,30 +1,37 @@
 import React, { useState, useEffect } from "react";
 import { ControlButton } from "./BottomControlsStyles";
-
-interface HourglassConfig {
-  duration: number;
-  progress: number;
-  requestDate: number;
-}
+import {
+  elapsedTimerMs,
+  readTimerClock,
+  remainingTimerMs,
+} from "../game/timerClock";
+import type { TimerConfig } from "./controls/bottomControlsState";
 
 interface AnimatedHourglassIconProps {
-  config: HourglassConfig;
+  config: TimerConfig;
 }
 
 const AnimatedHourglassIcon: React.FC<AnimatedHourglassIconProps> = ({
   config,
 }) => {
-  const { duration, progress, requestDate } = config;
+  const { duration, progress } = config;
   const [elapsedTime, setElapsedTime] = useState<number>(progress);
 
   useEffect(() => {
     let animationFrameId: number;
-    const startTime = Date.now();
 
     const updateElapsedTime = () => {
-      const currentTime = Date.now();
-      const timeElapsed = progress + (currentTime - startTime) / 1000;
-      const clampedTime = Math.min(timeElapsed, duration);
+      const now = readTimerClock();
+      const clampedTime =
+        "deadline" in config
+          ? Math.max(
+              0,
+              duration - remainingTimerMs(config.deadline, now) / 1000,
+            )
+          : Math.min(
+              duration,
+              progress + elapsedTimerMs(config.startedAt, now) / 1000,
+            );
       setElapsedTime(clampedTime);
 
       if (clampedTime < duration) {
@@ -37,7 +44,7 @@ const AnimatedHourglassIcon: React.FC<AnimatedHourglassIconProps> = ({
     return () => {
       cancelAnimationFrame(animationFrameId);
     };
-  }, [duration, progress, requestDate]);
+  }, [config, duration, progress]);
 
   const progressRatio = elapsedTime / duration;
 
@@ -88,7 +95,7 @@ const AnimatedHourglassIcon: React.FC<AnimatedHourglassIconProps> = ({
 };
 
 interface AnimatedHourglassButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  config: HourglassConfig;
+  config: TimerConfig;
 }
 
 const AnimatedHourglassButton = React.forwardRef<

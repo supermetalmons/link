@@ -13,10 +13,7 @@ export type InitialGameHydration =
       pair: HistoricalMatchPair;
     };
 
-type MatchHydrationDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  "showMoveHistoryButton"
-> & {
+type MatchHydrationDependencies = {
   remoteMoveSync: Pick<
     ReturnType<
       typeof import("./remoteMoveSyncController").createRemoteMoveSyncController
@@ -46,7 +43,7 @@ export function createMatchHydration(deps: MatchHydrationDependencies) {
   }
 
   function showVerifiedMoveHistory(): void {
-    deps.showMoveHistoryButton(true);
+    session.transition({ hasHistory: true });
     if (
       deps.isMoveHistoryPopupOpen() &&
       session.boardViewMode !== "historicalView"

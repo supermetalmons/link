@@ -50,18 +50,50 @@ export function createBoardInput(deps: BoardInputDependencies) {
   };
 }
 
-type BoardOrientationDependencies = Pick<
-  typeof import("../ui/controls/bottomControlsPort"),
-  "setUndoEnabled"
-> & {
+type BoardInputPolicyDependencies = {
+  session: GameSessionState;
+  connection: Pick<GameConnectionPort, "isAwaitingMatchResult">;
+  game: MonsRules.Game;
+  playerSideColor: MonsRules.Color;
+  isTransitionInProgress(): boolean;
+};
+
+export function createBoardInputPolicy(deps: BoardInputPolicyDependencies) {
+  const { session, connection } = deps;
+  function canHandleLiveBoardInput(): boolean {
+    return (
+      session.boardViewMode === "activeLive" &&
+      !session.flashbackMode &&
+      (!session.isReconnect || session.didConnect) &&
+      (!session.isOnlineGame || !connection.isAwaitingMatchResult()) &&
+      !deps.isTransitionInProgress()
+    );
+  }
+
+  function canHandleUndo(): boolean {
+    if (
+      !canHandleLiveBoardInput() ||
+      session.isWatchOnly ||
+      session.isGameOver
+    ) {
+      return false;
+    }
+    const color =
+      session.isOnlineGame || session.isGameWithBot
+        ? deps.playerSideColor
+        : deps.game.activeColor;
+    return deps.game.canTakeback(color);
+  }
+
+  return { canHandleLiveBoardInput, canHandleUndo };
+}
+
+type BoardOrientationDependencies = BoardInputPolicyDependencies & {
   Board: Pick<
     BoardRenderer,
     "isFlipped" | "setBoardFlipped" | "setBoardMetadataDisplaySwapped"
   >;
-  connection: Pick<
-    GameConnectionPort,
-    "getRematchSeriesDescriptor" | "isAwaitingMatchResult"
-  >;
+  connection: Pick<GameConnectionPort, "getRematchSeriesDescriptor">;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
     | "ensureLocalSeries"
@@ -70,15 +102,11 @@ type BoardOrientationDependencies = Pick<
     | "getScore"
     | "getSelection"
   >;
-  session: GameSessionState;
-  game: MonsRules.Game;
-  playerSideColor: MonsRules.Color;
   getViewedMatchPlayerColor(
     matchId: string,
     pair: HistoricalMatchPair,
   ): "white" | "black" | null;
   isCreateInviteRoute(): boolean;
-  isTransitionInProgress(): boolean;
 };
 
 export function createBoardOrientation(deps: BoardOrientationDependencies) {
@@ -141,16 +169,6 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     return hasMoveHistoryFlipOverrideForCurrentSession()
       ? !baseBoardShouldBeFlipped()
       : baseBoardShouldBeFlipped();
-  }
-
-  function canHandleLiveBoardInput(): boolean {
-    return (
-      session.boardViewMode === "activeLive" &&
-      !session.flashbackMode &&
-      (!session.isReconnect || session.didConnect) &&
-      (!session.isOnlineGame || !connection.isAwaitingMatchResult()) &&
-      !deps.isTransitionInProgress()
-    );
   }
 
   function getMoveHistorySourceGame(): MonsRules.Game {
@@ -229,29 +247,10 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     );
   }
 
-  function canHandleUndo(): boolean {
-    if (
-      !canHandleLiveBoardInput() ||
-      session.isWatchOnly ||
-      session.isGameOver
-    ) {
-      return false;
-    }
-    const color =
-      session.isOnlineGame || session.isGameWithBot
-        ? deps.playerSideColor
-        : deps.game.activeColor;
-    return deps.game.canTakeback(color);
-  }
-
-  function updateUndoButtonBasedOnGameState() {
-    deps.setUndoEnabled(canHandleUndo());
-  }
   return {
     activeBoardShouldBeFlipped,
     baseBoardShouldBeFlipped,
-    canHandleLiveBoardInput,
-    canHandleUndo,
+    ...createBoardInputPolicy(deps),
     canTrackLocalRematchSeries,
     clearMoveHistoryFlipOverrideForCurrentSession,
     ensureLocalRematchSeriesInitialized,
@@ -260,6 +259,5 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     getMoveHistorySourceGame,
     getRematchSeriesNavigatorItems,
     getViewedMatchBoardFlipped,
-    updateUndoButtonBasedOnGameState,
   };
 }

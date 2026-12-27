@@ -6,8 +6,6 @@ registerTypeScriptTestHooks();
 
 const { createCachedResource } =
   await import("../src/resources/cachedResource.ts");
-const { bindIslandButtonDimmer, setIslandButtonDimmed } =
-  await import("../src/runtime/islandButtonPort.ts");
 const { getIsMuted, setIsMuted, subscribeToMuteState } =
   await import("../src/runtime/muteStore.ts");
 
@@ -67,15 +65,4 @@ test("publishes mute changes only when the value changes", () => {
   unsubscribe();
   setIsMuted(original);
   assert.equal(notifications, 1);
-});
-
-test("routes island dimming through the bound runtime port", () => {
-  /** @type {boolean[]} */
-  const values = [];
-  bindIslandButtonDimmer((dimmed) => values.push(dimmed));
-
-  setIslandButtonDimmed(true);
-  setIslandButtonDimmed(false);
-
-  assert.deepEqual(values, [true, false]);
 });

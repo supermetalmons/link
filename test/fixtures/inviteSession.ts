@@ -555,11 +555,11 @@ export function harness({
       instance.detachFromMatchSession();
     },
     setGameLoadStatus: (status) => {
-      if (status !== "ready")
-        events.ui.push(status === "unavailable" ? "load-failed" : status);
+      events.ui.push(status === "unavailable" ? "load-failed" : status);
     },
     didReceiveInitialWagers: () => events.ui.push("wagers-known"),
-    didFindInviteThatCanBeJoined: () => events.ui.push("join-button"),
+    setInviteJoinable: (joinable) =>
+      events.ui.push(joinable ? "join-button" : "join-hidden"),
     enterWatchOnlyMode: () => events.ui.push("watch"),
     didRecoverMyMatch: (value) => {
       events.ui.push("recover");

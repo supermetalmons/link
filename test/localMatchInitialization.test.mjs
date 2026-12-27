@@ -12,8 +12,6 @@ registerTypeScriptTestHooks();
 
 const { createGameControlsStore } =
   await import("../src/game/gameControlsStore.ts");
-const { createSessionControlsPresenter } =
-  await import("../src/game/sessionControls.ts");
 const { createRemoteMoveSyncController } =
   await import("../src/game/remoteMoveSyncController.ts");
 
@@ -39,6 +37,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
   const session = createTestSession();
   session.transition({
     mode: bot ? "bot" : "local",
+    phase: "playing",
     isGameOver: true,
     isWaitingForRematchResponse: true,
     boardViewMode: "historicalView",
@@ -67,21 +66,12 @@ function harness({ bot = false, reconnecting = false } = {}) {
   const controlsStore = createGameControlsStore({
     duration: 60,
     progress: 15,
-    requestDate: 1000,
-  });
-  session.bindControls({
-    getCurrentSessionId: () => 1,
-    isAwaitingMatchResult: () => false,
-    isSeriesEnded: () => false,
-    updateGameControlsContext: controlsStore.updateContext,
+    startedAt: { wallMs: 1000, monotonicMs: 1000 },
   });
   /**
    * @type {import("../src/game/gameControlsModel.ts").GameControlsSnapshot[]}
    */
   const observedSnapshots = [];
-  controlsStore.subscribe(() =>
-    observedSnapshots.push(controlsStore.getSnapshot()),
-  );
   /** @typedef {Record<string, boolean | string | null | undefined>} UiState */
   /** @type {UiState} */
   const ui = {};
@@ -178,68 +168,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
     notifications: observedSnapshots.length,
   });
   const noop = () => {};
-  /** @satisfies {Parameters<typeof createSessionControlsPresenter>[0]} */
-  const commands = {
-    setHomeVisible: (/** @type {boolean} */ value) => {
-      ui.setHomeVisible = value;
-    },
-    setIslandButtonDimmed: (/** @type {boolean} */ value) => {
-      ui.setIslandButtonDimmed = value;
-    },
-    setUndoVisible: (/** @type {boolean} */ value) => {
-      ui.setUndoVisible = value;
-    },
-    setBrushAndNavigationButtonDimmed: (/** @type {boolean} */ value) => {
-      ui.setBrushAndNavigationButtonDimmed = value;
-    },
-    setInviteLinkActionVisible: (/** @type {boolean} */ value) => {
-      ui.setInviteLinkActionVisible = value;
-    },
-    setAutomatchVisible: (/** @type {boolean} */ value) => {
-      ui.setAutomatchVisible = value;
-    },
-    setBotGameOptionVisible: (/** @type {boolean} */ value) => {
-      ui.setBotGameOptionVisible = value;
-    },
-    setNavigationListButtonVisible: (/** @type {boolean} */ value) => {
-      ui.setNavigationListButtonVisible = value;
-    },
-    setAutomoveActionVisible: (/** @type {boolean} */ value) => {
-      ui.setAutomoveActionVisible = value;
-    },
-    setAutomoveActionEnabled: (/** @type {boolean} */ value) => {
-      ui.setAutomoveActionEnabled = value;
-    },
-    showMoveHistoryButton: (/** @type {boolean} */ value) => {
-      ui.showMoveHistoryButton = value;
-    },
-    showVoiceReactionButton: (/** @type {boolean} */ value) => {
-      ui.showVoiceReactionButton = value;
-    },
-    setEndMatchVisible: (/** @type {boolean} */ value) => {
-      ui.setEndMatchVisible = value;
-    },
-    setEndMatchConfirmed: (/** @type {boolean} */ value) => {
-      ui.setEndMatchConfirmed = value;
-    },
-    showWaitingStateText: (/** @type {string} */ value) => {
-      ui.showWaitingStateText = value;
-    },
-    showResignButton: () => {
-      ui.resign = true;
-    },
-    setUndoEnabled: () => assert.fail("unexpected setUndoEnabled"),
-    setAutomatchWaitingState: () =>
-      assert.fail("unexpected setAutomatchWaitingState"),
-    setPlaySamePuzzleAgainButtonVisible: () =>
-      assert.fail("unexpected setPlaySamePuzzleAgainButtonVisible"),
-    setAutomatchEnabled: () => assert.fail("unexpected setAutomatchEnabled"),
-    setWatchOnlyVisible: () => assert.fail("unexpected setWatchOnlyVisible"),
-    hideTimerButtons: () => assert.fail("unexpected hideTimerButtons"),
-    disableAndHideUndoResignAndTimerControls: () =>
-      assert.fail("unexpected disableAndHideUndoResignAndTimerControls"),
-    showPrimaryAction: () => assert.fail("unexpected showPrimaryAction"),
-  };
   const dependencies = {
     remoteMoveSync,
     rematchViewing,
@@ -251,8 +179,9 @@ function harness({ bot = false, reconnecting = false } = {}) {
     getViewedMatchPlayerColor: () => null,
     isMoveHistoryPopupOpen: () => false,
     boardViewDebugLogsEnabled: false,
-    isPlayerSideTurn: () => false,
-    showTimerButtonProgressing: noop,
+    isPlayerSideTurn() {
+      return this.game.activeColor === this.playerSideColor;
+    },
     setMoveHistorySelection: noop,
     refreshDisplayedMatchPresentation: noop,
     applyWagerState: noop,
@@ -262,7 +191,6 @@ function harness({ bot = false, reconnecting = false } = {}) {
     showNextProblem: noop,
     transitionToHome: noop,
     ...variants,
-    ...commands,
     buildRandomGameSeed: () => {
       seeds.push("random");
       return variants.buildGameSeedForStoredVariant(randomVariant);
@@ -294,80 +222,31 @@ function harness({ bot = false, reconnecting = false } = {}) {
     },
     applyBoardUiForCurrentView: noop,
     setNewBoard: () => renders.push(capture()),
-    updateUndoButtonBasedOnGameState: () => (ui.undoSynchronized = true),
     syncInviteBotIntoLocalGameButton: () => (ui.inviteBotSynchronized = true),
     triggerMoveHistoryPopupReload: noop,
     dismissNotificationBannerIfNeeded: noop,
     automove: () => automoves.push(capture()),
   };
-  /** @template {keyof typeof commands} K @param {K} name @param {(...args: Parameters<(typeof commands)[K]>) => void} update */
-  const wrap = (name, update) => {
-    const command = commands[name];
-    Reflect.set(
-      commands,
-      name,
-      (/** @type {Parameters<(typeof commands)[K]>} */ ...args) => {
-        update(...args);
-        Reflect.apply(command, commands, args);
-      },
-    );
-  };
-  wrap("setHomeVisible", (value) =>
-    controlsStore.updatePresentation({ homeVisible: value }),
-  );
-  wrap("setBotGameOptionVisible", (value) =>
-    controlsStore.updatePresentation({ botGameVisible: value }),
-  );
-  wrap("setNavigationListButtonVisible", (value) =>
-    controlsStore.updatePresentation({ navigationVisible: value }),
-  );
-  wrap("showMoveHistoryButton", (value) =>
-    controlsStore.updatePresentation({ moveHistoryVisible: value }),
-  );
-  wrap("showVoiceReactionButton", (value) =>
-    controlsStore.updatePresentation({ voiceReactionVisible: value }),
-  );
-  wrap("setEndMatchVisible", (value) =>
-    controlsStore.updatePresentation({ endMatchVisible: value }),
-  );
-  wrap("setEndMatchConfirmed", (value) =>
-    controlsStore.updatePresentation({ endMatchConfirmed: value }),
-  );
-  wrap("showWaitingStateText", (value) =>
-    controlsStore.updatePresentation({ waitingText: value }),
-  );
-  wrap("setUndoVisible", (visible) =>
-    controlsStore.dispatchGameControls({ type: "setUndoVisible", visible }),
-  );
-  wrap("setAutomoveActionVisible", (visible) =>
-    controlsStore.dispatchGameControls({ type: "setAutomoveVisible", visible }),
-  );
-  wrap("setAutomoveActionEnabled", (enabled) =>
-    controlsStore.dispatchGameControls({ type: "setAutomoveEnabled", enabled }),
-  );
-  wrap("showResignButton", () =>
-    controlsStore.dispatchGameControls({ type: "showResign" }),
-  );
-  wrap("setBrushAndNavigationButtonDimmed", (dimmed) =>
-    controlsStore.updatePresentation({
-      navigationDimmed: dimmed,
-      appearanceDimmed: dimmed,
-    }),
-  );
-  wrap("setInviteLinkActionVisible", (visible) =>
-    controlsStore.updatePresentation({
-      inviteLinkVisible: visible,
-      ...(!visible ? { inviteReadyToCopy: false } : {}),
-    }),
-  );
-  Object.assign(dependencies, commands);
-  const presenter = createSessionControlsPresenter(dependencies);
   const context = Object.assign(
     dependencies,
-    presenter,
     createGameModelController(dependencies),
   );
   const orientation = createBoardOrientation(context);
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => false,
+    isSeriesEnded: () => false,
+    updateGameControlsContext(controls, facts) {
+      controlsStore.publishSession(controls, {
+        ...facts,
+        isPlayerSideTurn: context.isPlayerSideTurn(),
+        canUndo: orientation.canHandleUndo(),
+      });
+    },
+  });
+  controlsStore.subscribe(() =>
+    observedSnapshots.push(controlsStore.getSnapshot()),
+  );
   const view = Object.assign(context, createBoardInput(context), {
     activeBoardShouldBeFlipped: orientation.activeBoardShouldBeFlipped,
     baseBoardShouldBeFlipped: orientation.baseBoardShouldBeFlipped,
@@ -396,6 +275,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
   };
   return {
     ...required(api),
+    session,
     state: () => ({
       ...required(api).state(),
       timerMatchId: timerHarness.controller.getMatchId(),
@@ -453,44 +333,67 @@ function assertFreshMatch(state, bot) {
   assert.equal(state.boardRenderSessionId, 5);
 }
 
-/** @param {Record<string, boolean | string | null | undefined>} ui */
-function assertPlayableControls(ui) {
-  assert.equal(ui.setUndoVisible, true);
-  assert.equal(ui.setAutomoveActionVisible, true);
-  assert.equal(ui.setAutomoveActionEnabled, true);
-  assert.equal(ui.showMoveHistoryButton, true);
-  assert.equal(ui.resign, true);
-  assert.equal(ui.setInviteLinkActionVisible, false);
-  assert.equal(ui.setAutomatchVisible, false);
-  assert.equal(ui.setBotGameOptionVisible, false);
-  assert.equal(ui.setNavigationListButtonVisible, false);
+/** @param {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} snapshot @param {boolean} bot @param {boolean} automoveEnabled */
+function assertPlayableControls(
+  { context, presentation },
+  bot,
+  automoveEnabled,
+) {
+  assert.equal(context.boardViewMode, "activeLive");
+  assert.equal(context.isGameOver, false);
+  assert.equal(context.isGameWithBot, bot);
+  assert.equal(context.isWaitingForRematchResponse, false);
+  assert.equal(presentation.homeVisible, true);
+  assert.equal(presentation.navigationDimmed, true);
+  assert.equal(presentation.appearanceDimmed, true);
+  assert.equal(presentation.navigationPhase, "playing");
+  assert.equal(presentation.inviteLinkVisible, false);
+  assert.equal(presentation.automatch, "hidden");
+  assert.equal(presentation.botGameVisible, false);
+  assert.equal(presentation.voiceReactionVisible, bot);
+  assert.equal(presentation.moveHistoryVisible, true);
+  assert.equal(presentation.endMatchVisible, false);
+  assert.equal(presentation.endMatchConfirmed, false);
+  assert.equal(presentation.waitingText, "");
+  assert.equal(presentation.watchOnlyVisible, false);
+  assert.equal(presentation.replayPuzzleVisible, false);
+  const { gameControls } = presentation;
+  assert.deepEqual(gameControls.undo, { visible: true, enabled: false });
+  assert.equal(gameControls.automove.visible, true);
+  assert.equal(gameControls.automove.enabled, automoveEnabled);
+  assert.equal(gameControls.resignVisible, true);
+  assert.equal(gameControls.primaryAction, "none");
+  assert.equal(gameControls.timer.mode, "hidden");
+  assert.equal(gameControls.confirmation, "none");
+}
+
+/** @param {ReturnType<typeof harness>} h @param {MonsRules.Color | null} botColor */
+function assertInitialRender(h, botColor) {
+  const snapshot = h.controlsStore.getSnapshot();
+  assert.deepEqual(h.observedSnapshots, [snapshot]);
+  const bot = botColor !== null;
+  const automoveEnabled = h.state().game.activeColor !== botColor;
+  assertPlayableControls(snapshot, bot, automoveEnabled);
+  assert.equal(h.renders.length, 1);
+  const render = required(h.renders[0]);
+  assert.equal(render.notifications, 0);
+  assertPlayableControls(render.snapshot, bot, automoveEnabled);
+  return render;
 }
 
 test("local rematch clears historical and terminal state while preserving history and alternating sides", () => {
   const h = harness();
   h.rematch();
   h.assertVerificationReset();
-  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-  for (const render of h.renders) {
-    assert.equal(render.notifications, 0);
-    assert.equal(render.snapshot.context.boardViewMode, "activeLive");
-    assert.equal(render.snapshot.context.isGameOver, false);
-    assert.equal(render.snapshot.presentation.gameControls.resignVisible, true);
-  }
+  const render = assertInitialRender(h, null);
   const state = h.state();
   assertFreshMatch(state, false);
-  assert.equal(h.renders.length, 1);
-  assertFreshMatch(required(h.renders[0]), false);
-  assertPlayableControls(required(h.renders[0]).ui);
+  assertFreshMatch(render, false);
   assert.notEqual(state.game, h.originalGame);
   assert.deepEqual(h.seeds, [variants.legacyDefaultGameVariant]);
   assert.equal(state.game.variant, variants.legacyDefaultGameVariant);
   assert.equal(state.playerSideColor, MonsRules.Color.Black);
   assert.equal(h.ui.flipped, true);
-  assert.equal(h.ui.showVoiceReactionButton, false);
-  assert.equal(h.ui.setEndMatchVisible, false);
-  assert.equal(h.ui.setEndMatchConfirmed, false);
-  assert.equal(h.ui.showWaitingStateText, "");
   assert.deepEqual(
     required(state.localSeries).matches.map((match) => match.matchId),
     ["local-1", "local-11"],
@@ -510,17 +413,7 @@ test("white bot start opens with one automove only after the new model, colors a
   const h = harness();
   h.startBot();
   h.assertVerificationReset();
-  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-  for (const render of h.renders) {
-    assert.equal(render.notifications, 0);
-    assert.equal(render.snapshot.context.boardViewMode, "activeLive");
-    assert.equal(render.snapshot.context.isGameOver, false);
-    assert.equal(render.snapshot.presentation.gameControls.resignVisible, true);
-  }
-  const { context } = h.controlsStore.getSnapshot();
-  assert.equal(context.isGameWithBot, true);
-  assert.equal(context.isGameOver, false);
-  assert.equal(context.isWaitingForRematchResponse, false);
+  const render = assertInitialRender(h, MonsRules.Color.White);
   assert.equal(h.automoves.length, 1);
   const started = required(h.automoves[0]);
   assert.equal(started.notifications, 0);
@@ -534,17 +427,10 @@ test("white bot start opens with one automove only after the new model, colors a
   assert.equal(started.game.activeColor, started.botPlayerColor);
   assert.equal(started.lastBotMoveTimestamp, 0);
   assert.equal(started.renderCount, 1);
-  assert.equal(h.renders.length, 1);
-  assert.equal(required(h.renders[0]).game, started.game);
-  assertPlayableControls(required(h.renders[0]).ui);
+  assert.equal(render.game, started.game);
   assert.equal(started.ui.flipped, true);
   assert.equal(started.ui.opponentIsBot, true);
   assert.equal(started.ui.reset, true);
-  assert.equal(started.ui.showVoiceReactionButton, true);
-  assert.equal(started.ui.setAutomoveActionVisible, true);
-  assert.equal(started.ui.showMoveHistoryButton, true);
-  assert.equal(started.ui.resign, true);
-  assert.equal(started.ui.undoSynchronized, true);
   assert.equal(started.ui.inviteBotSynchronized, true);
 });
 
@@ -552,13 +438,7 @@ test("bot rematch preserves the previous game, switches the bot to black and wai
   const h = harness({ bot: true });
   h.rematch();
   h.assertVerificationReset();
-  assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
-  for (const render of h.renders) {
-    assert.equal(render.notifications, 0);
-    assert.equal(render.snapshot.context.boardViewMode, "activeLive");
-    assert.equal(render.snapshot.context.isGameOver, false);
-    assert.equal(render.snapshot.presentation.gameControls.resignVisible, true);
-  }
+  const render = assertInitialRender(h, MonsRules.Color.Black);
   const state = h.state();
   assertFreshMatch(state, true);
   assert.equal(state.botPlayerColor, MonsRules.Color.Black);
@@ -574,9 +454,7 @@ test("bot rematch preserves the previous game, switches the bot to black and wai
   const previous = required(h.rematchViewing.getLocalSnapshot("local-1"));
   assert.equal(previous.gameModel, h.originalGame);
   assert.equal(previous.boardFlipped, true);
-  assert.equal(h.renders.length, 1);
-  assert.notEqual(required(h.renders[0]).game, h.originalGame);
-  assertPlayableControls(required(h.renders[0]).ui);
+  assert.notEqual(render.game, h.originalGame);
   assert.equal(h.automoves.length, 0);
 });
 
@@ -593,6 +471,6 @@ test("a rematch while reconnecting returns without publishing controls or starti
   assert.deepEqual(h.renders, []);
   assert.deepEqual(h.seeds, []);
   assert.deepEqual(h.observedSnapshots, []);
-  h.controlsStore.updatePresentation({ homeVisible: true });
+  h.session.transition({ boardViewMode: "activeLive" });
   assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
 });

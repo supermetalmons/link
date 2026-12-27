@@ -607,7 +607,7 @@ function profileLookupHarness(t, lookup, pendingMine) {
       updatePlayerMetadataWithProfile(profile, uid, own, () => {}),
   });
   bindPlayerMetadataRuntime({
-    createSessionGuard: () => h.connection.createSessionGuard(),
+    createSessionGuard: () => h.connection.createPlayerMetadataGuard(),
     getProfileByLoginId: (uid) => h.connection.getProfileByLoginId(uid),
     isWatchOnly: () => false,
     syncOwnProfileMiningState() {},
@@ -2406,16 +2406,28 @@ for (const timing of ["during", "after"]) {
   });
 }
 
-test("a different known opponent cannot transfer live state or a pending read", (t) => {
-  const { commands } = harness(t);
-  const previous = { opponentUid: "another-player", user: null };
-  commands.resumeRatings({ ...previous, state: "playing" });
-  assert.equal(commands.ratingRecovery?.state, "initial");
-  const resume = t.mock.fn(() => true);
-  commands.resumeRatings({ ...previous, state: { resume } });
-  assert.equal(resume.mock.callCount(), 0);
-  assert.equal(commands.ratingRecovery?.state, "initial");
-});
+for (const state of /** @type {const} */ (["live", "reconnect"])) {
+  test(`a different known opponent starts a clean round after ${state}`, async (t) => {
+    const h = await reconnectHarness(t, state);
+    const live = required(h.instance["live"]);
+    const round = live.round();
+    const match = required(live.board.snapshot);
+    const next = round.readmit(
+      {
+        viewer: live.viewer,
+        actorUid: live.context.actorUid,
+        hasPendingProposal: false,
+        match: { ...match, guestPlayerId: "different" },
+      },
+      h.sessionAuth.currentUser,
+    );
+    assert.notEqual(next, round);
+    assert.equal(next.ratingStatus, "initial");
+    assert.equal(next.boardState.progress, null);
+    assert.notEqual(round.ratingStatus, "initial");
+    assert.ok(round.boardState.progress);
+  });
+}
 
 test("a newly accepted rematch refreshes ratings when the first snapshot already shows surrender", async (t) => {
   const h = await reconnectHarness(t, "cold");
@@ -2660,6 +2672,68 @@ test("same-match re-admission preserves the remaining delay before a rating retr
   await h.tick();
   assert.equal(h.reads.length, 2);
 });
+
+test("a replacement session releases the old round's rating observer on the same transport", async (t) => {
+  const h = await reconnectHarness(t);
+  const release = await h.holdRead();
+  const live = required(h.instance["live"]);
+  const original = live.round();
+  const observers = required(h.counters.get("connectionObservers"));
+  h.authChange({ uid: "login", generation: "new" });
+  h.instance.onVerifiedProfileApplied("login", h.profiles.host);
+  assert.equal(live.transport.isActive(), true);
+  assert.notEqual(live.round(), original);
+  assert.equal(original.currentBoard(), null);
+  assert.equal(h.counters.get("connectionObservers"), observers - 1);
+  release();
+  await flush();
+  assert.equal(h.stored.mock.callCount(), 0);
+  assert.equal(h.profiles.host.rating, 1500);
+});
+
+for (const first of ["stale", "current"]) {
+  test(`a same-round reconnect only displays the current profile when the ${first} read finishes first`, async (t) => {
+    const h = inviteSession();
+    t.after(() => h.instance.detachFromMatchSession());
+    const stale = Promise.withResolvers();
+    const current = Promise.withResolvers();
+    const applied = t.mock.fn();
+    const { api } = h.instance["profileClient"]["dependencies"];
+    let reads = 0;
+    api.getProfileByLoginIdViaApi = async (uid) => {
+      if (uid !== "host") return canonicalProfile({ id: uid });
+      return ++reads === 1 ? stale.promise : current.promise;
+    };
+    h.instance["services"].didGetPlayerProfile = (profile, _, own) => {
+      if (own) applied(profile.username);
+    };
+    await h.connect();
+    const guard = h.instance.createSessionGuard();
+    const originalMetadata = h.instance.createPlayerMetadataGuard();
+    assert.equal(originalMetadata(), true);
+    assert.equal(reads, 1);
+    await h.connect();
+    assert.equal(guard(), true);
+    assert.equal(originalMetadata(), false);
+    const currentMetadata = h.instance.createPlayerMetadataGuard();
+    assert.equal(reads, 2);
+    const order = first === "stale" ? [stale, current] : [current, stale];
+    for (const read of order) {
+      read.resolve(
+        canonicalProfile({
+          id: "host",
+          username: read === stale ? "Stale" : "Current",
+        }),
+      );
+      await flush();
+    }
+    assert.deepEqual(
+      applied.mock.calls.map(({ arguments: args }) => args),
+      [["Current"]],
+    );
+    assert.equal(currentMetadata(), true);
+  });
+}
 
 test("same-match re-admission keeps an in-flight rating read without starting another", async (t) => {
   const h = await reconnectHarness(t);
