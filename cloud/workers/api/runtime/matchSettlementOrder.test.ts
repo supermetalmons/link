@@ -279,9 +279,10 @@ it.each(["import", "conflict"] as const)(
   },
 );
 
-it.each(["create", "cold sync", "surrender", "legacy rating"] as const)(
+it.each(["create", "cold sync", "surrender", "ratings", "wagers"] as const)(
   "recovers missing pre-upgrade rounds oldest first on %s",
   async (trigger) => {
+    const settlement = trigger === "ratings" || trigger === "wagers";
     const { room, inviteId, receipt, match } = fixture();
     const current = receipt(3);
     const order = [inviteId, inviteId + "1", current.matchId];
@@ -318,7 +319,7 @@ it.each(["create", "cold sync", "surrender", "legacy rating"] as const)(
         });
         storage.sql.exec("DELETE FROM match_completion_recovery_canonical");
         await storage.deleteAlarm();
-        for (let i = 0; i < (trigger === "legacy rating" ? 3 : 2); i++) {
+        for (let i = 0; i < (settlement ? 3 : 2); i++) {
           const { matchId, loserUid } = i === 2 ? current : receipt(i);
           storage.sql.exec(
             "UPDATE match_state_records_canonical SET value_json = json_set(value_json, '$.status', 'surrendered') WHERE match_id = ? AND player_id = ?",
@@ -333,7 +334,7 @@ it.each(["create", "cold sync", "surrender", "legacy rating"] as const)(
         expect(store.completions.nextAt()).toBeNull();
       });
       await evictCanonicalMatchRoom(room);
-      if (trigger === "cold sync" || trigger === "legacy rating") {
+      if (trigger === "cold sync" || settlement) {
         await runInCanonicalMatchRoom(room, (instance) => {
           const inviteReader = async () => invite;
           Object.assign(instance, { inviteReader });
@@ -347,13 +348,16 @@ it.each(["create", "cold sync", "surrender", "legacy rating"] as const)(
           ),
         ).toMatchObject({ status: "ok" });
       }
-      if (trigger === "legacy rating") {
+      if (settlement) {
         const rpc = canonicalMatchRpc(env, inviteId);
         expect(
-          await rpc.readCanonicalMatchPair({ ...request, forRating: true }),
+          await rpc.readCanonicalMatchPair({
+            ...request,
+            forSettlement: trigger,
+          }),
         ).toMatchObject({
           ok: true,
-          value: { ratingDisposition: "waiting" },
+          value: { settlementDisposition: "waiting" },
         });
       }
       await withWriter(room, async (_, { storage }) => {
@@ -489,14 +493,102 @@ it("survives eviction with only the oldest rating runnable, including on the leg
   });
   await evictCanonicalMatchRoom(room);
   const rpc = canonicalMatchRpc(env, inviteId);
-  const result = await rpc.readCanonicalMatchPair({ ...pair, forRating: true });
-  expect(result).toMatchObject({
-    ok: true,
-    value: { ratingDisposition: "waiting" },
-  });
+  for (const matchId of [inviteId, pair.matchId]) {
+    const result = await rpc.readCanonicalMatchPair({
+      ...pair,
+      matchId,
+      forRating: true,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      value: { ratingDisposition: "waiting" },
+    });
+  }
   const read = await rpc.readCanonicalMatchPair(pair);
   expect(read.ok && read.value).not.toHaveProperty("ratingDisposition");
+  expect(read.ok && read.value).not.toHaveProperty("settlementDisposition");
   await withWriter(room, (_, { storage }) => storage.deleteAlarm());
+});
+
+it("keeps imports outside automatic settlement and reports review per destination", async () => {
+  const { room, inviteId, match } = fixture();
+  const pair = {
+    inviteId,
+    matchId: inviteId,
+    epoch: 1,
+    playerId: hostId,
+    opponentId: guestId,
+  };
+  const rpc = canonicalMatchRpc(env, inviteId);
+  const read = (forSettlement: "ratings" | "wagers") =>
+    rpc.readCanonicalMatchPair({ ...pair, forSettlement });
+  await withWriter(room, async (_, { storage }) => {
+    await seedLegacyRounds(storage, inviteId, 1);
+    storage.sql.exec("DELETE FROM match_completion_recovery_canonical");
+    storage.sql.exec(
+      "DELETE FROM match_state_revisions_canonical WHERE match_id = ?",
+      inviteId,
+    );
+    await storage.deleteAlarm();
+  });
+  for (const destination of ["ratings", "wagers"] as const) {
+    const result = await read(destination);
+    expect(result).toMatchObject({ ok: true, value: { revision: 0 } });
+    expect(result.ok && result.value).not.toHaveProperty("forSettlement");
+    expect(result.ok && result.value).not.toHaveProperty(
+      "settlementDisposition",
+    );
+  }
+  await withWriter(room, async (_, { storage }) => {
+    expect(await storage.getAlarm()).toBeNull();
+    storage.sql.exec(
+      "INSERT INTO match_state_revisions_canonical VALUES (?, 2)",
+      inviteId,
+    );
+  });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    expect(await read("wagers")).toMatchObject({
+      ok: true,
+      value: { settlementDisposition: "waiting" },
+    });
+  } finally {
+    clock.mockRestore();
+  }
+  await withWriter(room, async (_, { storage }) => {
+    const store = new MatchStateStore(storage, { now: () => start });
+    const saved = store.readPair(pair);
+    for (const mismatch of [
+      { revision: saved.revision + 1 },
+      { epoch: 2 },
+      { inviteId: "another" },
+      { playerId: "another" },
+    ])
+      expect(
+        store.completions.settlementDisposition(
+          { ...saved, ...mismatch },
+          "ratings",
+        ),
+      ).toBe("review");
+    await storage.deleteAlarm();
+    await store.completions.dispatch({
+      read: async (row) => match(row),
+      ratings: async () => {},
+      wagers: async () => {
+        throw new CompletionReviewRequired("wager-blocked");
+      },
+      event: async () => {},
+    });
+  });
+  await evictCanonicalMatchRoom(room);
+  expect(await read("ratings")).toMatchObject({
+    ok: true,
+    value: { settlementDisposition: "done" },
+  });
+  expect(await read("wagers")).toMatchObject({
+    ok: true,
+    value: { settlementDisposition: "review" },
+  });
 });
 
 it.each(["reading", "delivering", "retrying"] as const)(

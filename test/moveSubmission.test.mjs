@@ -673,9 +673,8 @@ for (const [method, kind] of /** @type {const} */ ([
   });
 }
 
-test("automatch completion waits for the final move and refreshes navigation without settlement writes", async (t) => {
+test("match completion waits for the final move and refreshes navigation without settlement writes", async (t) => {
   const h = harness();
-  h.instance.isAutomatch = () => true;
   h.instance["sameProfilePlayerUid"] = scope.playerId;
   const navigation = t.mock.fn();
   h.instance["navigationGamesRefreshListeners"].add(navigation);

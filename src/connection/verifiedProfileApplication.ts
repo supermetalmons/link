@@ -3,6 +3,7 @@ import type { connection } from "./connection";
 import type { setupLoggedInPlayerProfile } from "../game/board";
 import type { syncTutorialProgress } from "../content/problems";
 import type { storage } from "../utils/storage";
+import { profileRatingSnapshot } from "../utils/playerRatings";
 import type { createProfileCosmeticWrites } from "../utils/profileCosmeticStorage";
 import type { sessionAuth } from "../session/sessionAuth";
 import type { updateProfileDisplayName } from "../ui/identity/profileUiPort";
@@ -31,6 +32,8 @@ type VerifiedProfileDependencies = {
     | "setPlayerEmojiId"
     | "setPlayerEmojiAura"
     | "setPlayerRating"
+    | "getPlayerRatingSnapshot"
+    | "setPlayerRatingSnapshot"
     | "setPlayerNonce"
     | "setPlayerTotalManaPoints"
   >;
@@ -89,6 +92,14 @@ export function applyVerifiedProfileTo(
     storage.setPlayerRating(profile.rating ?? null);
     storage.setPlayerNonce(profile.nonce ?? null);
     storage.setPlayerTotalManaPoints(profile.totalManaPoints ?? null);
+    const snapshot = profileRatingSnapshot(profile);
+    if (snapshot)
+      applyOptional(() => storage.setPlayerRatingSnapshot(snapshot));
+    else if (profile.win !== undefined) {
+      const saved = storage.getPlayerRatingSnapshot();
+      if (saved?.id === profile.id && saved.win !== profile.win)
+        applyOptional(() => storage.setPlayerRatingSnapshot(null));
+    }
     if (!options?.deferPresentationCache)
       presentationWrites.forEach((field) => field.write());
   });
@@ -101,7 +112,7 @@ export function applyVerifiedProfileTo(
   );
   applyOptional(() =>
     setupLoggedInPlayerProfile(
-      { ...profile, emoji },
+      profile,
       connection.getSameProfilePlayerUid() ?? uid,
     ),
   );

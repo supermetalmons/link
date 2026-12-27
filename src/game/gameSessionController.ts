@@ -115,7 +115,6 @@ import {
   HistoricalMatchPair,
   InviteReaction,
 } from "../connection/connectionModels";
-import { recalculateRatingsLocallyForUids } from "../utils/playerMetadata";
 import {
   getNextProblem,
   Problem,
@@ -1542,8 +1541,8 @@ export function createGameSessionController(session: GameSessionState) {
     }
   }
 
-  function finishGame(isVictory: boolean) {
-    finishOnlineMatch(isVictory);
+  function finishGame() {
+    finishOnlineMatch();
     matchTimers.clearCooldown();
     session.transition({ isGameOver: true });
     session.wagerOutcomeAnimationAllowed = !session.isWatchOnly;
@@ -1636,7 +1635,7 @@ export function createGameSessionController(session: GameSessionState) {
       liveView.syncLiveControls({ type: "turn" });
       Board.hideTimerCountdownDigits();
     }
-    if (effects.victory !== undefined) finishGame(effects.victory);
+    if (effects.victory !== undefined) finishGame();
     if (
       move.source !== "remote" &&
       !session.isOnlineGame &&
@@ -1685,20 +1684,6 @@ export function createGameSessionController(session: GameSessionState) {
     if (localMoves.acceptsPlayerInput()) automove(true);
   }
 
-  function hasBothEthOrSolAddresses(): boolean {
-    const playerSide =
-      Board.playerSideMetadata.ethAddress ??
-      Board.playerSideMetadata.solAddress;
-    const opponentSide =
-      Board.opponentSideMetadata.ethAddress ??
-      Board.opponentSideMetadata.solAddress;
-    return (
-      playerSide !== undefined &&
-      opponentSide !== undefined &&
-      playerSide !== opponentSide
-    );
-  }
-
   function verifyMovesIfNeeded(
     matchId: string,
     flatMovesString: unknown,
@@ -1709,27 +1694,9 @@ export function createGameSessionController(session: GameSessionState) {
     }
   }
 
-  function finishOnlineMatch(isWin: boolean) {
-    if (session.mode !== "onlinePlayer") return;
-
-    void connection.finishMatch().catch(() => {});
-
-    if (!connection.isAutomatch()) return;
-
-    const isEventGame =
-      connection.isCurrentInviteEventOwned() ||
-      !!connection.getCurrentInviteEventId();
-    if (isEventGame || !hasBothEthOrSolAddresses()) return;
-
-    const playerSide = Board.playerSideMetadata.uid;
-    const opponentSide = Board.opponentSideMetadata.uid;
-    const victoryUid = isWin ? playerSide : opponentSide;
-    const defeatUid = isWin ? opponentSide : playerSide;
-
-    if (victoryUid && defeatUid) {
-      recalculateRatingsLocallyForUids(victoryUid, defeatUid);
-      Board.recalculateDisplayNames();
-    }
+  function finishOnlineMatch() {
+    if (session.mode === "onlinePlayer")
+      void connection.finishMatch().catch(() => {});
   }
 
   function didReceiveInitialWagers() {

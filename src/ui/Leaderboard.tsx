@@ -527,10 +527,11 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
   show,
   leaderboardType,
 }) => {
-  const { data, currentProfileId, currentLoginId, retry } = useLeaderboard({
-    show,
-    leaderboardType,
-  });
+  const { data, currentProfileId, currentLoginId, retry, resolveCardEntry } =
+    useLeaderboard({
+      show,
+      leaderboardType,
+    });
   const [loadedEmojis, setLoadedEmojis] = useState<Set<string>>(new Set());
   const [currentRowPosition, setCurrentRowPosition] =
     useState<RowPosition>("visible");
@@ -639,7 +640,9 @@ export const Leaderboard: React.FC<LeaderboardProps> = ({
   }, [show, leaderboardType, currentProfileId, currentLoginId]);
 
   const handleRowClick = (row: LeaderboardEntry) => {
-    showShinyCard(row.profile, getLeaderboardDisplayName(row), true);
+    const entry = resolveCardEntry(row);
+    if (entry)
+      showShinyCard(entry.profile, getLeaderboardDisplayName(entry), true);
   };
 
   const handleEmojiLoad = (emojiKey: string) => {

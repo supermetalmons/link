@@ -1,8 +1,7 @@
 import type { Aura } from "@mons/shared/appearance";
 import type { PlayerProfile } from "../connection/connectionModels";
 import type { EmojiId } from "../content/emojis";
-import glicko2 from "glicko2";
-import { createRatingUpdater } from "@mons/shared/ratings";
+import { captureRatingRead, profileRatingSnapshot } from "./playerRatings";
 import { storage } from "./storage";
 import { createProfileCosmeticWrites } from "./profileCosmeticStorage";
 import { decodeEnsProfile } from "./ensResolver";
@@ -25,8 +24,6 @@ import {
 
 export { resetPlayerMetadataCaches } from "./playerMetadataCache";
 
-const updateRating = createRatingUpdater(glicko2.Glicko2);
-
 export type PlayerMetadata = {
   uid: string;
   displayName: string | undefined;
@@ -39,7 +36,6 @@ export type PlayerMetadata = {
   voiceReactionText: string;
   voiceReactionDate: number | undefined;
   rating: number | undefined;
-  profile: PlayerProfile | null;
 };
 
 export const newEmptyPlayerMetadata = (): PlayerMetadata => ({
@@ -54,35 +50,7 @@ export const newEmptyPlayerMetadata = (): PlayerMetadata => ({
   voiceReactionText: "",
   voiceReactionDate: undefined,
   rating: undefined,
-  profile: null,
 });
-
-export function recalculateRatingsLocallyForUids(
-  victoryUid: string,
-  defeatUid: string,
-) {
-  const rating1 = getRatingForUid(victoryUid);
-  const rating2 = getRatingForUid(defeatUid);
-  const nonce1 = getNonceForUid(victoryUid);
-  const nonce2 = getNonceForUid(defeatUid);
-
-  if (!rating1 || !rating2 || nonce1 === undefined || nonce2 === undefined) {
-    return;
-  }
-
-  const newNonce1 = nonce1 + 1;
-  const newNonce2 = nonce2 + 1;
-
-  const [newRating1, newRating2] = updateRating(
-    rating1,
-    newNonce1,
-    rating2,
-    newNonce2,
-  );
-
-  setRatingAndNonceForUid(victoryUid, newRating1, newNonce1);
-  setRatingAndNonceForUid(defeatUid, newRating2, newNonce2);
-}
 
 export function getStashedUsername(uid: string) {
   return usernamesForUids[uid];
@@ -113,6 +81,12 @@ export function updatePlayerMetadataWithProfile(
   usernamesForUids[loginId] = profile.username ?? "";
   const ethAddress = profile.eth ?? "";
   const solAddress = profile.sol ?? "";
+  const previousProfileId = profilesForUids[loginId]?.id;
+  if (
+    previousProfileId !== profile.id ||
+    ethAddressesForUids[loginId] !== ethAddress
+  )
+    delete ensForUids[loginId];
   if (ethAddress) {
     ethAddressesForUids[loginId] = ethAddress;
   } else {
@@ -133,7 +107,12 @@ export function updatePlayerMetadataWithProfile(
         return null;
       })
       .then((data: unknown) => {
-        if (!sessionGuard()) {
+        if (
+          !sessionGuard() ||
+          ethAddressesForUids[loginId] !== ethAddress ||
+          (profilesForUids[loginId] &&
+            profilesForUids[loginId].id !== profile.id)
+        ) {
           return;
         }
         const ens = decodeEnsProfile(data);
@@ -161,11 +140,18 @@ export function updatePlayerMetadataWithProfile(
           }
         })
       : [];
+    const { reconcile } = captureRatingRead();
     getPlayerProfileByLoginId(loginId)
-      .then((profile) => {
-        if (!sessionGuard()) {
+      .then((fetched) => {
+        const currentProfileId = profilesForUids[loginId]?.id;
+        if (
+          !sessionGuard() ||
+          (currentProfileId !== previousProfileId &&
+            currentProfileId !== fetched.id)
+        ) {
           return;
         }
+        const { value: profile } = reconcile(fetched);
         profilesForUids[loginId] = profile;
         if (profile.emoji !== undefined && own) {
           syncPlayerTutorialProgress(
@@ -179,6 +165,12 @@ export function updatePlayerMetadataWithProfile(
           storage.setPlayerNonce(profile.nonce ?? -1);
           if (profile.totalManaPoints !== undefined) {
             storage.setPlayerTotalManaPoints(profile.totalManaPoints ?? 0);
+          }
+          const snapshot = profileRatingSnapshot(profile);
+          if (snapshot) {
+            try {
+              storage.setPlayerRatingSnapshot(snapshot);
+            } catch {}
           }
 
           createProfileCosmeticWrites(profile).forEach((field, index) => {
@@ -202,28 +194,6 @@ export function updatePlayerMetadataWithProfile(
         onSuccess();
       })
       .catch(() => {});
-  }
-}
-
-export function getRatingForUid(uid: string): number | undefined {
-  if (!uid) return undefined;
-  return profilesForUids[uid]?.rating;
-}
-
-function getNonceForUid(uid: string): number | undefined {
-  if (!uid) return undefined;
-  return profilesForUids[uid]?.nonce;
-}
-
-function setRatingAndNonceForUid(
-  uid: string,
-  rating: number,
-  nonce: number,
-): void {
-  if (!uid) return;
-  if (profilesForUids[uid]) {
-    profilesForUids[uid].rating = rating;
-    profilesForUids[uid].nonce = nonce;
   }
 }
 

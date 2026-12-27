@@ -8,8 +8,10 @@ import {
 import { MATERIAL_KEYS } from "@mons/shared/mining";
 import type {
   CompletePlayerProfile,
+  LeaderboardProfile,
   LeaderboardReadType,
 } from "@mons/shared/profiles";
+import { record, safeInteger } from "./validation.ts";
 import { readD1FirstRow } from "../d1Reads.ts";
 import { canonicalProfileRedirectCte } from "./redirectSql.ts";
 import {
@@ -351,19 +353,42 @@ function parseCanonicalProfileResolution<
   throw new CanonicalProfileCorruption();
 }
 
+const versionedColumns =
+  `${CANONICAL_PUBLIC_PROFILE_COLUMNS}, revision` as const;
+type PublicProfileColumns =
+  typeof CANONICAL_PUBLIC_PROFILE_COLUMNS | typeof versionedColumns;
+export type PublicProfileRead = CanonicalPublicProfileSnapshot & {
+  revision?: number;
+};
+
+export function publicProfileProjection(includeProfileRevision: boolean) {
+  const columns: PublicProfileColumns = includeProfileRevision
+    ? versionedColumns
+    : CANONICAL_PUBLIC_PROFILE_COLUMNS;
+  const parse = (row: unknown): PublicProfileRead => {
+    const snapshot = parseCanonicalPublicProfileRow(row);
+    return includeProfileRevision
+      ? { ...snapshot, revision: safeInteger(record(row)?.revision, 1) }
+      : snapshot;
+  };
+  return { columns, parse };
+}
+
 export function resolveCanonicalPublicProfile(
   db: D1Database,
   profileId: string,
   redirectLimit = CANONICAL_PROFILE_INTERNAL_REDIRECT_LIMIT,
   onRedirectFailure: "null" | "throw" = "throw",
-): Promise<CanonicalPublicProfileSnapshot | null> {
+  includeProfileRevision = false,
+): Promise<PublicProfileRead | null> {
+  const { columns, parse } = publicProfileProjection(includeProfileRevision);
   return resolveCanonicalProfileUsing(
     db,
     profileId,
     redirectLimit,
     onRedirectFailure,
-    CANONICAL_PUBLIC_PROFILE_COLUMNS,
-    parseCanonicalPublicProfileRow,
+    columns,
+    parse,
   );
 }
 
@@ -386,7 +411,7 @@ function leaderboardColumn(
 
 function leaderboardQuery(
   type: Exclude<LeaderboardReadType, "total">,
-  columns: "profile_id" | typeof CANONICAL_PUBLIC_PROFILE_COLUMNS,
+  columns: "profile_id" | PublicProfileColumns,
 ): string {
   const column = leaderboardColumn(type);
   return `SELECT ${columns}
@@ -401,7 +426,7 @@ const materialTotal = materialColumns
   .map((column) => `COALESCE(${column}, 0)`)
   .join(" + ");
 // Equal totals retain the order of first appearance in the five material top-99 lists.
-const totalLeaderboardQuery = `
+const totalLeaderboardQuery = (columns: PublicProfileColumns) => `
   WITH material_leaders AS (
     ${MATERIAL_KEYS.map(
       (key, index) =>
@@ -419,7 +444,7 @@ const totalLeaderboardQuery = `
   ), first_appearance AS (
     SELECT profile_id, MIN(source) AS first_source FROM candidates GROUP BY profile_id
   )
-  SELECT ${CANONICAL_PUBLIC_PROFILE_COLUMNS}
+  SELECT ${columns}
   FROM first_appearance CROSS JOIN profile_records_canonical USING (profile_id)
   ORDER BY ${materialTotal} DESC, first_source,
     CASE first_source ${materialColumns.map((column, index) => `WHEN ${index} THEN ${column}`).join(" ")} END DESC,
@@ -441,16 +466,22 @@ export async function readCanonicalLeaderboard(
   db: D1Database,
   type: LeaderboardReadType,
   limit = CANONICAL_PROFILE_LEADERBOARD_LIMIT,
-): Promise<CompletePlayerProfile[]> {
+  includeProfileRevision = false,
+): Promise<LeaderboardProfile[]> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new TypeError("invalid-canonical-leaderboard-limit");
   }
+  const { columns, parse } = publicProfileProjection(includeProfileRevision);
   const query =
     type === "total"
-      ? totalLeaderboardQuery
-      : leaderboardQuery(type, CANONICAL_PUBLIC_PROFILE_COLUMNS);
+      ? totalLeaderboardQuery(columns)
+      : leaderboardQuery(type, columns);
   const rows = await db.prepare(query).bind(limit).all<PublicProfileRow>();
-  return rows.results.map((row) =>
-    withoutTutorialState(parseCanonicalPublicProfileRow(row).profile),
-  );
+  return rows.results.map((row) => {
+    const { profile, revision } = parse(row);
+    const entry = withoutTutorialState(profile);
+    return revision === undefined
+      ? entry
+      : { ...entry, profileRevision: revision };
+  });
 }

@@ -149,6 +149,7 @@ const readOnlyEndpoints = new Set<string>([
   "POST /navigation/games/read",
   "POST /profiles/canonical-id",
   "POST /profiles/lookup",
+  "POST /ratings/read",
   "POST /wagers/frozen/read",
 ] satisfies ApiEndpoint[]);
 

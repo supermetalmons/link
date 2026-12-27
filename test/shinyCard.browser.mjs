@@ -1,5 +1,9 @@
 import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
-import { isStickerSlot, isStickerMap } from "@mons/shared/appearance";
+import {
+  createDefaultProfileAppearance,
+  isStickerSlot,
+  isStickerMap,
+} from "@mons/shared/appearance";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -844,6 +848,440 @@ test(
       const normalized = await editState(page);
       assert.deepEqual(normalized.values, ignored.values);
       assert.deepEqual(normalized.writes, ignored.writes);
+    });
+  },
+);
+
+test(
+  "a merged opponent replaces only the matching open board card",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      const result = await page.evaluate(async (appearance) => {
+        const { replaceBoardCardProfile } =
+          await import("/src/ui/shinyCardUiPort.ts");
+        const h = window.shinyCardHarness;
+        const previous = {
+          ...appearance,
+          id: "former",
+          username: "Bob",
+          eth: "0xold",
+          sol: null,
+          rating: 1400,
+          nonce: 8,
+        };
+        const current = {
+          ...appearance,
+          emoji: 5,
+          id: "canonical",
+          username: "Robert",
+          eth: null,
+          sol: null,
+          rating: 1272,
+          nonce: 2,
+        };
+        const replace = () =>
+          replaceBoardCardProfile(previous, current, "Robert");
+        await h.show(previous, "Bob", true);
+        replace();
+        const merged = h.snapshot();
+        h.hide();
+        await h.show({ ...previous }, "Different surface", true);
+        replace();
+        const unrelated = h.snapshot();
+        await h.own();
+        replace();
+        const owner = h.snapshot();
+        h.hide();
+        replace();
+        return { merged, unrelated, owner, hidden: h.snapshot() };
+      }, createDefaultProfileAppearance(2));
+      assert.match(result.merged.text ?? "", /Robert/);
+      assert.match(result.merged.text ?? "", /1272/);
+      assert.equal(result.merged.counter, "gp: 3");
+      assert.match(result.merged.emoji ?? "", /\/5\.webp$/);
+      assert.match(result.unrelated.text ?? "", /Different surface/);
+      assert.match(result.owner.text ?? "", /Owner A/);
+      assert.equal(result.hidden.visible, false);
+    });
+  },
+);
+
+test(
+  "confirmed ratings update the open card in place without changing edits, counter selection or ownership",
+  { timeout: 60_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      const result = await page.evaluate(async () => {
+        const { updateShinyCardRatings } =
+          await import("/src/ui/shinyCardUiPort.ts");
+        const h = window.shinyCardHarness;
+        const card = () => document.querySelector('[data-shiny-card="true"]');
+        const owner = {
+          id: "owner",
+          rating: 1630,
+          nonce: 4,
+          totalManaPoints: 9,
+          win: true,
+        };
+        const guest = {
+          id: "guest",
+          rating: 1470,
+          nonce: 6,
+          totalManaPoints: 15,
+          win: false,
+        };
+        h.clickBackground();
+        h.clickCounter();
+        const first = card();
+        updateShinyCardRatings(guest);
+        const unaffected = h.snapshot().counter;
+        updateShinyCardRatings(owner);
+        const own = h.snapshot();
+        const keptOwn = first === card();
+        h.undo();
+        const undone = h.snapshot().counter;
+        h.environment.values.ProfileId = "replacement";
+        updateShinyCardRatings({ ...owner, nonce: 99 });
+        const stale = h.snapshot().counter;
+        await h.other("guest");
+        const second = card();
+        h.clickCounter();
+        updateShinyCardRatings(guest);
+        updateShinyCardRatings(owner);
+        const other = h.snapshot();
+        const keptOther = second === card();
+        h.clickCounter();
+        const toggled = h.snapshot().counter;
+        await h.other("guest");
+        return {
+          unaffected,
+          own,
+          keptOwn,
+          undone,
+          stale,
+          other,
+          keptOther,
+          toggled,
+          closed: !h.snapshot().visible,
+          writes: h.environment.writes,
+        };
+      });
+      assert.equal(result.unaffected, "mp: 7");
+      assert.equal(result.keptOwn, true);
+      assert.match(result.own.text ?? "", /1630/);
+      assert.equal(result.own.counter, "mp: 9");
+      assert.equal(result.own.editing, true);
+      assert.equal(result.own.undoDisabled, false);
+      assert.match(result.own.background ?? "", /31\.webp$/);
+      assert.equal(result.undone, "gp: 5");
+      assert.equal(result.stale, "gp: 5");
+      assert.equal(result.keptOther, true);
+      assert.match(result.other.text ?? "", /1470/);
+      assert.equal(result.other.counter, "mp: 15");
+      assert.equal(result.toggled, "gp: 7");
+      assert.equal(result.closed, true);
+      assert.deepEqual(result.writes, [
+        ["background", 31],
+        ["counter", "mp"],
+        ["counter", "gp"],
+      ]);
+      assert.deepEqual(
+        await page.evaluate(() => window.cardResources()),
+        noResources,
+      );
+    });
+  },
+);
+
+test(
+  "a leaderboard card rejects a delayed rating when either counter is older and accepts a same-count resignation",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const { updateShinyCardRatings } =
+          await import("/src/ui/shinyCardUiPort.ts");
+        const h = window.shinyCardHarness;
+        await h.other("guest");
+        const guest = {
+          id: "guest",
+          rating: 1272,
+          nonce: 5,
+          totalManaPoints: 12,
+          win: false,
+        };
+        h.clickCounter();
+        updateShinyCardRatings({ ...guest, nonce: 4 });
+        const olderCount = h.snapshot();
+        h.clickCounter();
+        updateShinyCardRatings({ ...guest, totalManaPoints: 11 });
+        const olderMana = h.snapshot();
+        updateShinyCardRatings(guest);
+        const resignation = h.snapshot();
+        return {
+          olderCount,
+          olderMana,
+          resignation,
+          writes: h.environment.writes,
+        };
+      });
+      assert.match(result.olderCount.text ?? "", /1600/);
+      assert.equal(result.olderCount.counter, "mp: 12");
+      assert.match(result.olderMana.text ?? "", /1600/);
+      assert.equal(result.olderMana.counter, "gp: 6");
+      assert.match(result.resignation.text ?? "", /1272/);
+      assert.equal(result.resignation.counter, "gp: 6");
+      assert.deepEqual(result.writes, []);
+    });
+  },
+);
+
+test(
+  "a cached leaderboard card follows matching rating updates without a game board",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      const result = await page.evaluate(async () => {
+        const { rememberServerRating } =
+          await import("/src/utils/playerRatings.ts");
+        const h = window.shinyCardHarness;
+        await h.other("guest");
+        h.clickCounter();
+        const stats = {
+          id: "guest",
+          rating: 1725,
+          nonce: 6,
+          totalManaPoints: 15,
+          win: true,
+          profileRevision: 2,
+        };
+        rememberServerRating({ ...stats, id: "someone-else" });
+        const unrelated = h.snapshot();
+        rememberServerRating(stats);
+        const refreshed = h.snapshot();
+        h.hide();
+        await h.other("guest");
+        const reopened = h.snapshot();
+        h.hide();
+        return { unrelated, refreshed, reopened, writes: h.environment.writes };
+      });
+      assert.match(result.unrelated.text ?? "", /1600/);
+      assert.equal(result.unrelated.counter, "mp: 12");
+      assert.match(result.refreshed.text ?? "", /1725/);
+      assert.equal(result.refreshed.counter, "mp: 15");
+      assert.match(result.reopened.text ?? "", /1725/);
+      assert.equal(result.reopened.counter, "gp: 7");
+      assert.deepEqual(result.writes, []);
+      assert.deepEqual(
+        await page.evaluate(() => window.cardResources()),
+        noResources,
+      );
+    });
+  },
+);
+
+test(
+  "a leaderboard card orders same-count resignations by the latest profile revision",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      const result = await page.evaluate(async (appearance) => {
+        const { updateShinyCardRatings } =
+          await import("/src/ui/shinyCardUiPort.ts");
+        const h = window.shinyCardHarness;
+        const guest = { id: "guest", nonce: 5, totalManaPoints: 12 };
+        const profile = {
+          ...appearance,
+          ...guest,
+          username: "Bob",
+          eth: null,
+          sol: null,
+          rating: 1600,
+          win: true,
+          profileRevision: 5,
+        };
+        await h.show(profile, "Bob", true);
+        const updates = [
+          { profileRevision: 4, rating: 1480, win: false },
+          { profileRevision: 7, rating: 1370, win: false },
+          { profileRevision: 6, rating: 1710, win: true },
+        ];
+        const states = updates.map((update) => {
+          updateShinyCardRatings({ ...guest, ...update });
+          const { text, counter } = h.snapshot();
+          return { text, counter };
+        });
+        h.hide();
+        return { states, writes: h.environment.writes };
+      }, createDefaultProfileAppearance(2));
+      const [older, newer, delayed] = result.states;
+      assert.match(older?.text ?? "", /1600/);
+      assert.match(newer?.text ?? "", /1370/);
+      assert.deepEqual(delayed, newer);
+      assert.ok(result.states.every(({ counter }) => counter === "gp: 6"));
+      assert.deepEqual(result.writes, []);
+    });
+  },
+);
+
+test(
+  "an owner card keeps a reconnected profile, a newer ranked row and a newer saved rating in order",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      const ratings = await page.evaluate(async (appearance) => {
+        const { rememberServerRating } =
+          await import("/src/utils/playerRatings.ts");
+        const { profilesForUids } =
+          await import("/src/utils/playerMetadataCache.ts");
+        const h = window.shinyCardHarness;
+        const { values } = h.environment;
+        const stats = {
+          id: values.ProfileId,
+          rating: 1610,
+          nonce: values.PlayerNonce,
+          totalManaPoints: values.PlayerTotalManaPoints,
+          win: true,
+          profileRevision: 5,
+        };
+        const player = {
+          ...appearance,
+          ...stats,
+          username: "Alice",
+          eth: null,
+          sol: null,
+        };
+        profilesForUids[values.LoginId] = player;
+        rememberServerRating(stats);
+        await h.own();
+        const restored = h.snapshot().text;
+        await h.show(
+          { ...player, rating: 1720, profileRevision: 6 },
+          "Alice",
+          true,
+        );
+        const ranked = h.snapshot().text;
+        await h.own();
+        values.PlayerRating = 1490;
+        values.PlayerRatingSnapshot = {
+          ...stats,
+          rating: 1490,
+          profileRevision: 8,
+        };
+        rememberServerRating({ ...stats, rating: 1500, profileRevision: 7 });
+        return [restored, ranked, h.snapshot().text];
+      }, createDefaultProfileAppearance(2));
+      assert.match(ratings[0] ?? "", /1610/);
+      assert.match(ratings[1] ?? "", /1720/);
+      assert.match(ratings[2] ?? "", /1490/);
+    });
+  },
+);
+
+test(
+  "an open owner card checks current storage before applying a delayed rating",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      const result = await page.evaluate(async () => {
+        const { updateShinyCardRatings } =
+          await import("/src/ui/shinyCardUiPort.ts");
+        const h = window.shinyCardHarness;
+        const owner = {
+          id: "owner",
+          rating: 1630,
+          nonce: 4,
+          totalManaPoints: 9,
+          win: true,
+        };
+        updateShinyCardRatings(owner);
+        h.environment.values.PlayerNonce = 5;
+        updateShinyCardRatings({ ...owner, rating: 1470 });
+        const delayed = h.snapshot();
+        updateShinyCardRatings({ ...owner, nonce: 5, rating: 1510 });
+        const current = h.snapshot();
+        return { delayed, current, writes: h.environment.writes };
+      });
+      assert.match(result.delayed.text ?? "", /1630/);
+      assert.equal(result.delayed.counter, "gp: 6");
+      assert.match(result.current.text ?? "", /1510/);
+      assert.equal(result.current.counter, "gp: 6");
+      assert.ok(result.current.editing);
+      assert.deepEqual(result.writes, []);
+    });
+  },
+);
+
+test(
+  "owner counter toggles and undo keep the latest counts if storage advances, lags or becomes unavailable",
+  { timeout: 60_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      const result = await page.evaluate(async () => {
+        const { updateShinyCardRatings } =
+          await import("/src/ui/shinyCardUiPort.ts");
+        const h = window.shinyCardHarness;
+        const { values } = h.environment;
+        updateShinyCardRatings({
+          id: "owner",
+          rating: 1630,
+          nonce: 4,
+          totalManaPoints: 9,
+          win: true,
+        });
+        const counters = [h.snapshot().counter];
+        values.PlayerNonce = 6;
+        values.PlayerTotalManaPoints = 15;
+        h.clickCounter();
+        counters.push(h.snapshot().counter);
+        values.PlayerTotalManaPoints = 7;
+        h.undo();
+        counters.push(h.snapshot().counter);
+        values.PlayerNonce = 3;
+        h.clickCounter();
+        counters.push(h.snapshot().counter);
+        const unavailable = () => {
+          throw new Error("storage unavailable");
+        };
+        Object.defineProperty(values, "PlayerNonce", { get: unavailable });
+        Object.defineProperty(values, "PlayerTotalManaPoints", {
+          get: unavailable,
+        });
+        h.undo();
+        counters.push(h.snapshot().counter);
+        Object.defineProperty(values, "ProfileId", { get: unavailable });
+        h.clickCounter();
+        updateShinyCardRatings({
+          id: "owner",
+          rating: 1400,
+          nonce: 8,
+          totalManaPoints: 20,
+          win: false,
+        });
+        const last = h.snapshot();
+        h.hide();
+        return { counters, last, writes: h.environment.writes };
+      });
+      assert.deepEqual(result.counters, [
+        "gp: 5",
+        "mp: 15",
+        "gp: 7",
+        "mp: 15",
+        "gp: 7",
+      ]);
+      assert.equal(result.last.counter, "gp: 7");
+      assert.match(result.last.text ?? "", /1630/);
+      assert.deepEqual(result.writes, [
+        ["counter", "mp"],
+        ["counter", "gp"],
+        ["counter", "mp"],
+        ["counter", "gp"],
+      ]);
+      assert.equal(result.last.undoDisabled, true);
     });
   },
 );

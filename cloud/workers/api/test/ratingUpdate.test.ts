@@ -252,6 +252,7 @@ function createRepository({
     telegramDeliveryVersion: 2,
   },
   failMatchReads = false,
+  revision = 0,
   leaseStatus = "acquired" as "acquired" | "busy" | "done",
   playerProfile = profile("profile-player"),
   opponentProfile = profile("profile-opponent"),
@@ -261,6 +262,7 @@ function createRepository({
 }: {
   completed?: boolean;
   failMatchReads?: boolean;
+  revision?: number;
   invite?: unknown;
   leaseStatus?: "acquired" | "busy" | "done";
   playerProfile?: RatingProfile | null;
@@ -294,7 +296,7 @@ function createRepository({
       return {
         ...input,
         epoch: 1,
-        revision: 1,
+        revision,
         claim: null,
         playerMatch: (await this.readMatchRecord(input)) as
           import("../src/matchStateTypes.ts").MatchStateRecord | null,
@@ -1249,18 +1251,29 @@ test("rating replay checks the round and both participants before repairing side
   }
 });
 
-test("legacy requests respect queued and quarantined ratings before acquiring a lease", async () => {
-  for (const disposition of ["waiting", "review"] as const) {
-    const state = createRepository();
+test("participant requests cannot acquire rating leases for revisioned games", async () => {
+  for (const disposition of ["waiting", "review", "done", undefined] as const) {
+    const state = createRepository({ revision: 1 });
     const read = state.repository.readMatchPair.bind(state.repository);
     state.repository.readMatchPair = async (input) => {
-      assert.equal(input.forRating, true);
-      return { ...(await read(input)), ratingDisposition: disposition };
+      assert.equal(input.forSettlement, "ratings");
+      return {
+        ...(await read(input)),
+        ...(disposition && { settlementDisposition: disposition }),
+      };
     };
     const result = updateRatings(identity, request, state.repository);
     if (disposition === "waiting")
       assert.deepEqual(await result, { ok: true, skipped: true });
-    else await assert.rejects(result, /rating-operation-blocked/);
+    else if (disposition === "done")
+      assert.deepEqual(await result, { ok: true });
+    else if (disposition === "review")
+      await assert.rejects(result, /rating-operation-blocked/);
+    else
+      await assert.rejects(result, {
+        status: 409,
+        message: "Could not confirm victory.",
+      });
     assert.equal(state.getAttempts(), 0);
     assert.equal(state.getFinalized(), 0);
   }

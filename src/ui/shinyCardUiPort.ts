@@ -1,4 +1,5 @@
 import type { Aura } from "@mons/shared/appearance";
+import type { MatchRatingStats } from "@mons/shared/ratings";
 import type { PlayerProfile } from "../connection/connectionModels";
 import { flushDeferredProfilePresentation } from "../connection/deferredProfilePresentation";
 
@@ -15,6 +16,12 @@ export type ShinyCardUiApi = {
   ) => Promise<void>;
   hide: () => void;
   updateDisplayName: (displayName: string) => void;
+  updateRatings?: (stats: MatchRatingStats) => void;
+  replaceBoardProfile?: (
+    previous: PlayerProfile,
+    profile: PlayerProfile,
+    displayName: string,
+  ) => void;
   getActiveInventoryItemSelection: () => ActiveInventoryItemSelection;
   setOwnershipVerifiedSpecialItem: (id: number) => void;
   setOwnershipVerifiedIdCardEmoji: (id: number, aura: Aura) => void;
@@ -61,6 +68,18 @@ export const hideShinyCard = (): void => {
 export const updateShinyCardDisplayName = (displayName: string): void => {
   getApi().updateDisplayName(displayName);
 };
+
+export const updateShinyCardRatings = (stats: MatchRatingStats): void => {
+  api?.updateRatings?.(stats);
+};
+
+export function replaceBoardCardProfile(
+  previous: PlayerProfile,
+  profile: PlayerProfile,
+  displayName: string,
+) {
+  api?.replaceBoardProfile?.(previous, profile, displayName);
+}
 
 export const getActiveInventoryItemSelection =
   (): ActiveInventoryItemSelection => {

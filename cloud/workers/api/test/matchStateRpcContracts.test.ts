@@ -111,6 +111,20 @@ test("creation result decoding rejects holes in records and changed IDs", () => 
   }
 });
 
+test("pair decoding preserves only recognized settlement dispositions", () => {
+  const records = { ...pair, playerMatch: null, opponentMatch: null };
+  for (const settlementDisposition of ["waiting", "review", "done"]) {
+    const value = { ...records, settlementDisposition };
+    assert.deepEqual(decodeMatchStatePair(value), value);
+  }
+  for (const settlementDisposition of [null, "ready", true]) {
+    assert.throws(
+      () => decodeMatchStatePair({ ...records, settlementDisposition }),
+      /match-state-unavailable/,
+    );
+  }
+});
+
 test("pair and creation result decoders reject noncanonical imported values", () => {
   for (const value of [
     false,

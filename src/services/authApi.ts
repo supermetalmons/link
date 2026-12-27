@@ -4,6 +4,8 @@ import type {
   ApiPathResponse,
 } from "@mons/shared/api-contracts";
 import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
+import { storage } from "../utils/storage";
+import { captureIdentityHydration } from "./identityHydration";
 import {
   isAuthVerificationResponse,
   isLinkedAuthMethodsResponse,
@@ -11,6 +13,7 @@ import {
   type AppleAuthVerificationRequest,
   type AuthMethodUnlinkRequest,
   type AuthVerificationResponse,
+  type AuthProfileResponse,
   type AuthIntentResponse,
   type AuthMethodKey,
   type EthereumAuthVerificationRequest,
@@ -25,6 +28,7 @@ import {
 } from "@mons/shared/x-redirect";
 import {
   isProfileLookupResponse,
+  type PlayerProfile,
   type ProfileLookupResponse,
 } from "@mons/shared/profiles";
 import {
@@ -143,6 +147,32 @@ async function authRequest<T>(
   });
 }
 
+const loginHydrations = new WeakMap<
+  AuthProfileResponse,
+  {
+    hydrate: ReturnType<typeof captureIdentityHydration>;
+    assertCurrentUser: AuthTokenProvider["assertCurrentUser"];
+  }
+>();
+
+export function isCurrentLoginResponse(response: AuthProfileResponse): boolean {
+  try {
+    loginHydrations.get(response)?.assertCurrentUser?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hydrateLoginProfile(
+  response: AuthProfileResponse,
+  profile: PlayerProfile,
+) {
+  return (
+    loginHydrations.get(response)?.hydrate(response.uid, profile) ?? profile
+  );
+}
+
 async function authMutationRequest<const Path extends AuthPostPath>(
   path: Path,
   request: ApiPathRequest<"POST", NoInfer<Path>>,
@@ -151,6 +181,10 @@ async function authMutationRequest<const Path extends AuthPostPath>(
   timeoutMs = AUTH_MUTATION_TIMEOUT_MS,
 ): Promise<ApiPathResponse<"POST", Path>> {
   const revision = nextMiningRevision();
+  const hydrate =
+    validate === isAuthVerificationResponse
+      ? captureIdentityHydration(storage)
+      : null;
   const result = await authRequest(
     path,
     { method: "POST", body: JSON.stringify(request) },
@@ -159,6 +193,11 @@ async function authMutationRequest<const Path extends AuthPostPath>(
     timeoutMs,
   );
   if ("mining" in result) recordMiningRead(result.mining, revision);
+  if (hydrate && "uid" in result)
+    loginHydrations.set(result, {
+      hydrate,
+      assertCurrentUser: tokenProvider.assertCurrentUser,
+    });
   return result;
 }
 

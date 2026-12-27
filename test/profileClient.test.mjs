@@ -6,6 +6,9 @@ import test from "node:test";
 registerTypeScriptTestHooks();
 
 const { ProfileClient } = await import("../src/connection/profileClient.ts");
+const { getServerRating } = await import("../src/utils/playerRatings.ts");
+const { resetPlayerMetadataCaches } =
+  await import("../src/utils/playerMetadataCache.ts");
 const { createUserBoundAuthTokenProvider } =
   await import("../src/services/authApi.ts");
 
@@ -16,11 +19,16 @@ const profile = (id) => canonicalProfile({ id });
 /** @param {{api?: Partial<import("../src/connection/profileClient.ts").ProfileClientApi>;
  * authenticate?: () => Promise<void>; wait?: (milliseconds: number) => void | Promise<void>}} [options] */
 function harness({ api: handlers = {}, authenticate, wait } = {}) {
-  /** @type {{user: Parameters<typeof createUserBoundAuthTokenProvider>[0]; profileId: string | null;
+  /** @type {{user: import("../src/session/sessionAuth.ts").SessionUser; profileId: string | null;
    * storedAura: import("@mons/shared/appearance").Aura; authCalls: number; providerCalls: number;
    * providerError: Error | null; invalidations: number; auraReads: number; waits: number[]}} */
   const state = {
-    user: { uid: "login", getIdToken: async () => "token" },
+    user: {
+      uid: "login",
+      sessionId: "session",
+      generation: "generation",
+      getIdToken: async () => "token",
+    },
     profileId: "profile",
     storedAura: "rainbow",
     authCalls: 0,
@@ -88,6 +96,7 @@ function harness({ api: handlers = {}, authenticate, wait } = {}) {
       state.authCalls++;
       await authenticate?.();
     },
+    getCurrentUser: () => state.user,
     getAuthApiToken: tokenProvider,
     getUserBoundAuthTokenProvider: () => {
       state.providerCalls++;
@@ -112,6 +121,7 @@ function harness({ api: handlers = {}, authenticate, wait } = {}) {
 test.beforeEach((t) => {
   assert.ok("mock" in t);
   t.mock.method(console, "error", () => {});
+  t.after(resetPlayerMetadataCaches);
 });
 
 test("profile lookups preserve blank-ID handling, auth sequencing and unbound tokens", async () => {
@@ -160,6 +170,126 @@ test("plain lookups preserve null results, failures and late unbound replies", a
   assert.equal(await pending, null);
   assert.equal(h.state.providerCalls, 0);
 });
+
+for (const method of /** @type {const} */ ([
+  "getProfileById",
+  "getProfileByLoginId",
+])) {
+  test(`${method} protects the canonical player's rating from a delayed leaderboard`, async () => {
+    const gate = Promise.withResolvers();
+    const ranked = {
+      ...profile("canonical"),
+      username: "Ranked",
+      profileRevision: 2,
+    };
+    const fresh = {
+      ...ranked,
+      username: "Lookup",
+      profileRevision: 3,
+      rating: 1620,
+    };
+    const h = harness({
+      api: {
+        getProfileByIdViaApi: async () => fresh,
+        getProfileByLoginIdViaApi: async () => fresh,
+        readLeaderboardViaApi: async () => {
+          await gate.promise;
+          return [ranked];
+        },
+      },
+    });
+    const pending = h.client.getLeaderboard();
+    await settle();
+    assert.equal(await h.client[method]("retired"), fresh);
+    gate.resolve(undefined);
+    assert.deepEqual(await pending, [
+      { ...ranked, rating: 1620, profileRevision: 3 },
+    ]);
+    assert.equal(getServerRating("retired"), undefined);
+    assert.equal(h.calls.length, 2);
+  });
+
+  test(`${method} reconciles a rollback reply with ratings received during the lookup`, async () => {
+    const gate = Promise.withResolvers();
+    const player = { ...profile("canonical"), username: "Alice" };
+    const lookup = async () => {
+      await gate.promise;
+      return player;
+    };
+    const ranked = {
+      ...player,
+      username: "Ranked",
+      rating: 1620,
+      profileRevision: 3,
+    };
+    const h = harness({
+      api: {
+        getProfileByIdViaApi: lookup,
+        getProfileByLoginIdViaApi: lookup,
+        readLeaderboardViaApi: async () => [ranked],
+      },
+    });
+    const pending = h.client[method]("retired");
+    await settle();
+    await h.client.getLeaderboard();
+    gate.resolve(undefined);
+    assert.deepEqual(await pending, {
+      ...player,
+      rating: 1620,
+      profileRevision: 3,
+    });
+    assert.equal(await h.client[method]("retired"), player);
+  });
+
+  test(`${method} keeps a newer unversioned rating when an earlier leaderboard finishes during the lookup`, async () => {
+    const releaseRanking = Promise.withResolvers();
+    const releaseLookup = Promise.withResolvers();
+    const player = { ...profile("canonical"), username: "Alice", rating: 1610 };
+    const lookup = async () => {
+      await releaseLookup.promise;
+      return player;
+    };
+    const h = harness({
+      api: {
+        getProfileByIdViaApi: lookup,
+        getProfileByLoginIdViaApi: lookup,
+        readLeaderboardViaApi: async () => {
+          await releaseRanking.promise;
+          return [{ ...player, rating: 1777, profileRevision: 6 }];
+        },
+      },
+    });
+    const ranked = h.client.getLeaderboard();
+    await settle();
+    const pending = h.client[method]("retired");
+    await settle();
+    releaseRanking.resolve(undefined);
+    await ranked;
+    releaseLookup.resolve(undefined);
+    assert.equal(await pending, player);
+  });
+
+  for (const change of ["session", "reset"]) {
+    test(`${method} keeps late unbound replies out of the cache after ${change}`, async () => {
+      const gate = Promise.withResolvers();
+      const fresh = { ...profile("canonical"), profileRevision: 3 };
+      const read = async () => {
+        await gate.promise;
+        return fresh;
+      };
+      const h = harness({
+        api: { getProfileByIdViaApi: read, getProfileByLoginIdViaApi: read },
+      });
+      const pending = h.client[method]("retired");
+      await settle();
+      if (change === "session") h.state.user = { ...h.state.user };
+      else h.client.resetProfile();
+      gate.resolve(undefined);
+      assert.equal(await pending, fresh);
+      assert.equal(getServerRating(fresh.id), undefined);
+    });
+  }
+}
 
 test("canonical resolution trims and deduplicates IDs and rejects stale auth replies", async () => {
   /** @type {PromiseWithResolvers<(string | null)[]>} */
@@ -236,8 +366,10 @@ test("player lookup stops when its caller expires before authentication, respons
   const pending = late.client.getPlayerProfileWithRetry("login", () => current);
   await settle();
   current = false;
-  response.resolve(profile("late"));
+  const stale = { ...profile("late"), profileRevision: 3 };
+  response.resolve(stale);
   assert.equal(await pending, null);
+  assert.equal(getServerRating(stale.id), undefined);
 
   current = true;
   const retry = harness({

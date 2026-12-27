@@ -1,6 +1,10 @@
 import { updateEmojiAndAuraIfNeeded } from "../game/board";
 import { connection } from "./connection";
 import { applyVerifiedProfile } from "./verifiedProfile";
+import {
+  hydrateLoginProfile,
+  isCurrentLoginResponse,
+} from "../services/authApi";
 import { invalidateInitialIdentity } from "../services/initialIdentityBootstrap";
 import { handleFreshlySignedInProfileInGameIfNeeded } from "../game/gameController";
 import { getWatchOnlySnapshot } from "../game/gameControlsStore";
@@ -14,7 +18,7 @@ import {
 } from "../session/logoutOrchestrator";
 
 export function handleLoginSuccess(res: AuthProfileResponse): boolean {
-  if (!connection.isCurrentAuthUser(res.uid)) {
+  if (!connection.isCurrentAuthUser(res.uid) || !isCurrentLoginResponse(res)) {
     return false;
   }
   invalidateInitialIdentity();
@@ -50,7 +54,7 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
       )
     : [];
   profile.isTutorialCompleted = res.tutorialCompleted === true;
-  applyVerifiedProfile(profile, res.uid);
+  applyVerifiedProfile(hydrateLoginProfile(res, profile), res.uid);
 
   notifyOtherTabsAboutSignIn(profileId, res.uid);
   clearPendingLogoutWipeAfterSignIn();

@@ -1699,7 +1699,7 @@ test("pending auto-link joins enqueue Telegram projection immediately", async ()
   ]);
 });
 
-test("routes exact authenticated rating updates without a new rate limit", async (t) => {
+test("routes authenticated rating updates for imported matches without a new rate limit", async (t) => {
   t.mock.method(Math, "random", () => 0);
   const timingLogs: Record<string, unknown>[] = [];
   t.mock.method(console, "info", (value: string) => {
@@ -1742,7 +1742,7 @@ test("routes exact authenticated rating updates without a new rate limit", async
     readMatchPair: async (input) => ({
       ...input,
       epoch: 1,
-      revision: 1,
+      revision: 0,
       claim: null,
       playerMatch: (await ratingRepository.readMatchRecord(input)) as
         import("../src/matchStateTypes.ts").MatchStateRecord | null,

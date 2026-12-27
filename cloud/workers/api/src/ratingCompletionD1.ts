@@ -1,6 +1,57 @@
+import type {
+  MatchRatingStats,
+  MatchRatingsWireResponse,
+  RatingUpdateRequest,
+} from "@mons/shared/ratings";
+import {
+  readMutableRatingProfiles,
+  type CanonicalMutableProfileSnapshot,
+} from "./profileMutableD1.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 import { parseCanonicalRatingUpdateRow } from "./profileCanonical/accounting.ts";
 import type { CanonicalRatingUpdateSnapshot } from "./profileCanonical/types.ts";
+
+function publicStats(
+  snapshot: CanonicalMutableProfileSnapshot | undefined,
+): Required<MatchRatingStats> | null {
+  if (!snapshot) return null;
+  const { id, rating, nonce, totalManaPoints, win } = snapshot.profile;
+  return {
+    id,
+    rating,
+    nonce,
+    totalManaPoints,
+    win,
+    profileRevision: snapshot.revision,
+  };
+}
+
+export async function readMatchRatings(
+  db: D1Database,
+  request: RatingUpdateRequest,
+): Promise<MatchRatingsWireResponse> {
+  const { inviteId, matchId, playerId, opponentId } = request;
+  const completed = await db
+    .prepare(
+      `SELECT 1 FROM rating_updates_canonical
+       WHERE operation_id = ?1 AND invite_id = ?2 AND match_id = ?3 AND status = 'done'
+       AND ((player_id = ?4 AND opponent_id = ?5) OR (player_id = ?5 AND opponent_id = ?4))`,
+    )
+    .bind(`${inviteId}__${matchId}`, inviteId, matchId, playerId, opponentId)
+    .first();
+  if (!completed) return { ...request, ok: true, state: "pending" };
+  const { player, opponent } = await readMutableRatingProfiles(db, {
+    playerLoginUid: playerId,
+    opponentLoginUid: opponentId,
+  });
+  return {
+    ...request,
+    ok: true,
+    state: "settled",
+    player: publicStats(player?.profile),
+    opponent: publicStats(opponent?.profile),
+  };
+}
 
 export async function readRatingCompletion(
   db: D1Database,

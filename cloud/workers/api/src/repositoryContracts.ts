@@ -4,6 +4,7 @@ import type {
   MatchStateEventEffectsRequest,
   MatchStatePair,
   MatchStatePairRequest,
+  MatchSettlementTarget,
 } from "./matchStateTypes.ts";
 
 export type {
@@ -21,7 +22,9 @@ export type MatchStatePort = {
     signal?: AbortSignal,
   ): Promise<RetainedMatchValue[]>;
   readMatchPair(
-    input: Omit<MatchStatePairRequest, "epoch"> & { forRating?: true },
+    input: Omit<MatchStatePairRequest, "epoch"> & {
+      forSettlement?: MatchSettlementTarget;
+    },
     signal?: AbortSignal,
   ): Promise<MatchStatePair>;
   readMatchPairs(

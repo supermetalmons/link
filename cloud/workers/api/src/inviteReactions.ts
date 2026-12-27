@@ -97,6 +97,7 @@ import {
 import { settleMatchWagers } from "./matchWagerSettlement.ts";
 import type {
   CommittedMatchMove,
+  MatchSettlementTarget,
   MatchStateClaimTimerRequest,
   MatchStateMoveRequest,
   MatchStatePairRequest,
@@ -560,7 +561,10 @@ export class InviteReactions extends DurableObject<Env> {
   }
 
   async readCanonicalMatchPair(
-    input: MatchStatePairRequest & { forRating?: true },
+    input: MatchStatePairRequest & {
+      forSettlement?: MatchSettlementTarget;
+      forRating?: true;
+    },
     parent?: ApplicationAdmission,
   ) {
     return this.withApplicationOperation(
@@ -568,34 +572,39 @@ export class InviteReactions extends DurableObject<Env> {
       async () => {
         return captureMatchStateRpc(async () => {
           this.inviteChannels.pinInvite(input.inviteId);
-          const { forRating, ...request } = input;
+          const { forRating, forSettlement, ...request } = input;
+          const target = forRating ? "ratings" : forSettlement;
           let pair = this.matchState.readPair(request);
-          if (forRating) {
+          if (target) {
+            const { completions } = this.matchState;
+            let disposition = completions.settlementDisposition(pair, target);
             if (
+              !disposition &&
               pair.revision > 0 &&
               pair.playerMatch &&
               pair.opponentMatch &&
-              !this.matchState.completions.has(request.matchId) &&
               hasTerminalResult(pair.playerMatch, pair.opponentMatch)
             ) {
+              let registered = true;
               if (request.matchId !== request.inviteId) {
                 const invite = await this.inviteReader(request.inviteId);
-                if (
-                  !invite ||
-                  !isRegisteredMatch(invite, request.inviteId, request.matchId)
-                )
+                registered =
+                  !!invite &&
+                  isRegisteredMatch(invite, request.inviteId, request.matchId);
+                if (!invite || (!registered && target !== "wagers"))
                   throw new AuthApiFailure(404, "not-found", "match-not-found");
               }
-              await this.recoverCompletion(request, pair.revision);
+              if (registered)
+                await this.recoverCompletion(request, pair.revision);
+              // A timer replay can seal the round while the invite read is pending.
               pair = this.matchState.readPair(request);
+              disposition = completions.settlementDisposition(pair, target);
             }
-            const disposition = pair.outcomeUnderReview
-              ? "review"
-              : this.matchState.completions.ratingDisposition(
-                  request.matchId,
-                  "legacy",
-                );
-            if (disposition) pair.ratingDisposition = disposition;
+            if (pair.outcomeUnderReview) disposition = "review";
+            if (forRating) {
+              if (disposition && disposition !== "done")
+                pair.ratingDisposition = disposition;
+            } else if (disposition) pair.settlementDisposition = disposition;
           }
           return matchPairWire(pair);
         });

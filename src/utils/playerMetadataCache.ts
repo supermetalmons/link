@@ -1,3 +1,4 @@
+import { resetRatings } from "./playerRatings.ts";
 import type {
   PlayerMiningData,
   PlayerProfile,
@@ -32,6 +33,7 @@ export const resetPendingOwnProfileMiningState = () => {
 };
 
 export function resetPlayerMetadataCaches() {
+  resetRatings();
   Object.keys(usernamesForUids).forEach((key) => delete usernamesForUids[key]);
   Object.keys(ethAddressesForUids).forEach(
     (key) => delete ethAddressesForUids[key],

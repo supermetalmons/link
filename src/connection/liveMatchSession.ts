@@ -6,6 +6,7 @@ import type {
 import type { MatchPresentation } from "@mons/shared/match-presentation";
 import { rematchSeriesEnded } from "@mons/shared/rematches";
 import { createInviteMetadataSocketProtocols } from "../services/inviteMetadataApi";
+import type { SessionUser } from "../session/sessionAuth";
 import type { PlayerProfile } from "./connectionModels";
 import type { InviteMetadataChannel } from "./inviteMetadataChannel";
 import { rematchSeriesEqual } from "./inviteMetadataState";
@@ -71,6 +72,7 @@ export class LiveMatchSession {
   private reconnectReason: "board" | "invite" | null = null;
   manualJoinPending = false;
   pendingRematchProposal = false;
+  rematchAttempt: { matchId: string; user: SessionUser } | undefined;
   nextRecoveryAt: number;
   metadata: InviteMetadataChannel | null = null;
   reactions: ReturnType<typeof createLiveMatchReactions> | null = null;
@@ -362,6 +364,7 @@ export class LiveMatchSession {
   }
 
   startRematch() {
+    this.commands?.startRematch();
     this.board.observe([]);
     this.refreshRematch();
     this.subscribe(this.transport.isActive);

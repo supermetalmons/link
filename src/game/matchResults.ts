@@ -41,7 +41,7 @@ type MatchResultsDependencies = Pick<
   syncInviteBotIntoLocalGameButton(): void;
   syncWagerOutcome(): void;
   updateBoardMoveStatuses(game: MonsRules.Game, flashback: boolean): void;
-  finishOnlineMatch(won: boolean): void;
+  finishOnlineMatch(): void;
 };
 
 export function createMatchResults(deps: MatchResultsDependencies) {
@@ -86,7 +86,7 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     if (!onConnect && !session.isWatchOnly) {
       const won = winnerColor === deps.playerSideColor;
       deps.playResultSound(won);
-      deps.finishOnlineMatch(won);
+      deps.finishOnlineMatch();
     }
   }
 
@@ -120,7 +120,7 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     if (resignation.result !== null) {
       const won = resignation.result === "victory";
       deps.playResultSound(won);
-      if (resignation.shouldFinishMatch) deps.finishOnlineMatch(won);
+      if (resignation.shouldFinishMatch) deps.finishOnlineMatch();
     }
     if (shouldRenderLiveBoard)
       renderMatchResult(!onConnect || remoteMoveSync.hasInitializedBothSides());

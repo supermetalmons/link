@@ -363,6 +363,9 @@ test("authenticates before parsing and strictly validates request bodies", async
     { kind: "other", id: "login-1" },
     { kind: "profile", id: "path/segment" },
     { kind: "login", id: "login-1", extra: true },
+    { kind: "login", id: "login-1", includeProfileRevision: false },
+    { kind: "profile", id: "profile-1", includeProfileRevision: 1 },
+    { kind: "login", id: "login-1", includeProfileRevision: true, extra: true },
   ];
   for (const body of invalidBodies) {
     const response = await handleProfileRoute(
@@ -373,7 +376,14 @@ test("authenticates before parsing and strictly validates request bodies", async
     );
     assert.equal(response.status, 400);
   }
-  for (const body of [{}, { type: "other" }, { type: "rating", extra: true }]) {
+  for (const body of [
+    {},
+    { type: "other" },
+    { type: "rating", extra: true },
+    { type: "rating", includeProfileRevision: false },
+    { type: "rating", includeProfileRevision: 1 },
+    { type: "rating", includeProfileRevision: true, extra: true },
+  ]) {
     const response = await handleProfileRoute(
       request("/leaderboards/read", body),
       TELEGRAM_TEST_ENV,
@@ -580,6 +590,36 @@ test("returns exact lookup and leaderboard responses", async () => {
     ["leaderboard", "metal"],
     ["leaderboard", "total"],
   ]);
+});
+
+test("passes the revision opt-in to both profile lookups and preserves missing profiles", async () => {
+  const versioned = { ...profile, profileRevision: 7 };
+  const lookup = async (id: string, includeProfileRevision?: boolean) => {
+    assert.equal(includeProfileRevision, true);
+    return id === "missing" ? null : versioned;
+  };
+  const dependencies = {
+    repository: repository({
+      getProfileById: lookup,
+      getProfileByLoginId: lookup,
+    }),
+    verifyIdentity: async () => identity,
+  };
+  for (const kind of ["profile", "login"]) {
+    for (const id of ["matched", "missing"]) {
+      const response = await handleProfileRoute(
+        request("/profiles/lookup", { kind, id, includeProfileRevision: true }),
+        TELEGRAM_TEST_ENV,
+        ctx,
+        dependencies,
+      );
+      assert.equal(response.status, 200);
+      assert.deepEqual(await responseJson(response), {
+        ok: true,
+        profile: id === "missing" ? null : versioned,
+      });
+    }
+  }
 });
 
 test("updates one exact customization field for the verified login", async () => {

@@ -404,6 +404,10 @@ export type ApiEndpoints = {
     Navigation.RemoveNavigationGameRequest,
     Navigation.RemoveNavigationGameResponse
   >;
+  "POST /ratings/read": Endpoint<
+    Ratings.RatingUpdateRequest,
+    Ratings.MatchRatingsWireResponse
+  >;
   "POST /ratings/update": Endpoint<
     Ratings.RatingUpdateRequest,
     Ratings.RatingUpdateResponse
@@ -442,7 +446,7 @@ export type ApiEndpoints = {
   >;
   "POST /profiles/lookup": Endpoint<
     Profiles.ProfileLookupRequest,
-    Profiles.ProfileLookupResponse
+    Profiles.ProfileLookupWireResponse
   >;
   "POST /profiles/canonical-id": Endpoint<
     Profiles.ResolveProfileIdRequest | Profiles.ResolveProfileIdsRequest,
@@ -569,6 +573,7 @@ export type GameplayPath =
   | "/matches/timer/claim"
   | "/navigation/games/read"
   | "/navigation/games/remove"
+  | "/ratings/read"
   | "/ratings/update"
   | "/wagers/frozen/read"
   | "/wagers/proposals/send"

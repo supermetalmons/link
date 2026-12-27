@@ -26,6 +26,7 @@ export type ProfileLookupKind = "login" | "profile";
 export type ProfileLookupRequest = {
   kind: ProfileLookupKind;
   id: string;
+  includeProfileRevision?: true;
 };
 
 export type ResolveProfileIdRequest = { profileId: string };
@@ -75,11 +76,23 @@ export interface ProfileLookupResponse {
 
 export interface LeaderboardReadRequest {
   type: LeaderboardReadType;
+  includeProfileRevision?: true;
+}
+
+export type ReadablePlayerProfile = CompletePlayerProfile & {
+  profileRevision?: number;
+};
+
+export type LeaderboardProfile = ReadablePlayerProfile;
+
+export interface ProfileLookupWireResponse {
+  ok: true;
+  profile: ReadablePlayerProfile | null;
 }
 
 export interface LeaderboardReadResponse {
   ok: true;
-  profiles: CompletePlayerProfile[];
+  profiles: LeaderboardProfile[];
 }
 
 export type ProfileCustomizationField =
@@ -210,18 +223,26 @@ const isProfileLookupRequest = (
   value: unknown,
 ): value is ProfileLookupRequest =>
   isRecord(value) &&
-  hasExactKeys(value, ["kind", "id"]) &&
+  (hasExactKeys(value, ["kind", "id"]) ||
+    (hasExactKeys(value, ["kind", "id", "includeProfileRevision"]) &&
+      value.includeProfileRevision === true)) &&
   (value.kind === "login" || value.kind === "profile") &&
   typeof value.id === "string" &&
   value.id.trim() !== "";
 
-const isProfileLookupResponse = (
+export const isProfileLookupWireResponse = (
   value: unknown,
-): value is ProfileLookupResponse =>
+): value is ProfileLookupWireResponse =>
   isRecord(value) &&
   hasExactKeys(value, ["ok", "profile"]) &&
   value.ok === true &&
-  (value.profile === null || isPlayerProfile(value.profile));
+  (value.profile === null || isReadablePlayerProfile(value.profile));
+
+const isProfileLookupResponse = (
+  value: unknown,
+): value is ProfileLookupResponse =>
+  isProfileLookupWireResponse(value) &&
+  value.profile?.profileRevision === undefined;
 
 const isProfileId = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== "";
@@ -271,8 +292,24 @@ const isLeaderboardReadRequest = (
   value: unknown,
 ): value is LeaderboardReadRequest =>
   isRecord(value) &&
-  hasExactKeys(value, ["type"]) &&
+  (hasExactKeys(value, ["type"]) ||
+    (hasExactKeys(value, ["type", "includeProfileRevision"]) &&
+      value.includeProfileRevision === true)) &&
   isLeaderboardReadType(value.type);
+
+export function isReadablePlayerProfile(
+  value: unknown,
+): value is ReadablePlayerProfile {
+  if (!isRecord(value) || !("profileRevision" in value))
+    return isPlayerProfile(value);
+  const { profileRevision, ...profile } = value;
+  return (
+    typeof profileRevision === "number" &&
+    Number.isSafeInteger(profileRevision) &&
+    profileRevision > 0 &&
+    isPlayerProfile(profile)
+  );
+}
 
 const isLeaderboardReadResponse = (
   value: unknown,
@@ -281,7 +318,7 @@ const isLeaderboardReadResponse = (
   hasExactKeys(value, ["ok", "profiles"]) &&
   value.ok === true &&
   Array.isArray(value.profiles) &&
-  value.profiles.every(isPlayerProfile);
+  value.profiles.every(isReadablePlayerProfile);
 
 const isProfileCustomizationUpdateRequest = (
   value: unknown,

@@ -271,6 +271,7 @@ const EMPTY_NFTS = {
 };
 const PROFILE = {
   id: "profile-1",
+  profileRevision: 4,
   nonce: 1,
   rating: 1500,
   totalManaPoints: 0,
@@ -972,10 +973,13 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
       );
     }
     if (url.endsWith("/leaderboards/read")) {
-      leaderboardTypes.push(String(JSON.parse(String(init?.body))?.type || ""));
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.includeProfileRevision, true);
+      leaderboardTypes.push(String(body.type || ""));
       return json({ ok: true, profiles: [PROFILE] }, 200);
     }
     if (url.endsWith("/profiles/lookup")) {
+      assert.equal(JSON.parse(String(init?.body)).includeProfileRevision, true);
       return json(
         {
           ok: true,
@@ -983,6 +987,20 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
         },
         200,
       );
+    }
+    if (url.endsWith("/ratings/read")) {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.matchId, body.inviteId);
+      assert.match(body.inviteId, /^auto_/);
+      assert.notEqual(body.opponentId, body.playerId);
+      assert.equal(
+        body.playerId,
+        new Headers(init?.headers).get("Authorization") ===
+          `Bearer ${AUTH_TOKEN}`
+          ? LOGIN
+          : "S".repeat(28),
+      );
+      return json({ ...body, ok: true, state: "pending" }, 200);
     }
     if (url.includes("/matches/history?")) {
       const historyUrl = new URL(url);
@@ -1200,6 +1218,7 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
       "POST /leaderboards/read",
       "POST /navigation/games/read",
       "POST /profiles/lookup",
+      "POST /ratings/read",
       "POST /profiles/username",
     ].sort(),
   );
@@ -1226,6 +1245,45 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
     true,
   );
   assert.deepEqual(logs, ["[api-smoke] Passed https://api.mons.link"]);
+
+  for (const [path, error] of [
+    ["/leaderboards/read", /Profile leaderboard/],
+    ["/profiles/lookup", /Profile ID lookup/],
+    ["/ratings/read", /Match rating/],
+  ] as const) {
+    await t.test(`rejects an incompatible ${path} response`, async () => {
+      nftPosts = 0;
+      await assert.rejects(
+        smokeApi(
+          {
+            baseUrl: "https://api.mons.link",
+            readOnly: true,
+            readOnlyAuthToken: AUTH_TOKEN,
+            requireHistory: false,
+            smokeProfile: SMOKE_PROFILE,
+            smokeSol: WALLET,
+          },
+          {
+            fetch: async (input, init) => {
+              if (!String(input).endsWith(path)) return fetchStub(input, init);
+              const profile = { ...PROFILE, profileRevision: undefined };
+              return json(
+                path === "/leaderboards/read"
+                  ? { ok: true, profiles: [profile] }
+                  : path === "/profiles/lookup"
+                    ? { ok: true, profile }
+                    : { ok: true, state: "pending" },
+                200,
+              );
+            },
+            randomState: () => "abcdefghijklmnopqrstuvwx",
+            log: () => undefined,
+          },
+        ),
+        error,
+      );
+    });
+  }
 
   for (const gate of [
     "requireWagerFrozenRead",
@@ -2643,6 +2701,12 @@ test("accepts an empty authenticated navigation projection", async () => {
         }
         if (url.endsWith("/profiles/lookup")) {
           return json({ ok: true, profile: PROFILE }, 200);
+        }
+        if (url.endsWith("/ratings/read")) {
+          return json(
+            { ...JSON.parse(String(init?.body)), ok: true, state: "pending" },
+            200,
+          );
         }
         if (url.endsWith("/navigation/games/read")) {
           return json(

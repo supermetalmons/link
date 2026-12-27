@@ -80,11 +80,8 @@ test("requires explicit game connection binding and forwards with receiver conte
     },
     sendMove: () => assert.fail("unexpected sendMove"),
     finishMatch: () => assert.fail("unexpected finishMatch"),
-    isAutomatch: () => assert.fail("unexpected isAutomatch"),
     isCurrentInviteEventOwned: () =>
       assert.fail("unexpected isCurrentInviteEventOwned"),
-    getCurrentInviteEventId: () =>
-      assert.fail("unexpected getCurrentInviteEventId"),
     getCachedHistoricalMatchPair: () =>
       assert.fail("unexpected getCachedHistoricalMatchPair"),
     getPlayerColorForMatch: () =>

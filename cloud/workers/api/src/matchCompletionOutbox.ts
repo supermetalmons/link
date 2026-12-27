@@ -6,7 +6,11 @@ import {
 } from "./matchCompletionReview.ts";
 import { summarizeError } from "./errorSummary.ts";
 import type { MatchCompletion } from "./matchCompletion.ts";
-import type { MatchStateAuthority } from "./matchStateTypes.ts";
+import type {
+  MatchSettlementTarget,
+  MatchStateAuthority,
+  MatchStatePair,
+} from "./matchStateTypes.ts";
 
 export type CompletionReceipt = MatchStateAuthority & {
   matchId: string;
@@ -205,22 +209,54 @@ export class MatchCompletionOutbox {
     return recoveringHistory ? WAITING : READY;
   }
 
-  ratingDisposition(
-    matchId: string,
-    caller: "room" | "legacy" = "room",
-  ): "waiting" | "review" | undefined {
-    const [row] = this.storage.sql
-      .exec<{ ratings: number; round_index: number; review: string | null }>(
-        "SELECT ratings, round_index, COALESCE(json_extract(review_json, '$.result'), json_extract(review_json, '$.ratings')) AS review FROM match_completions_canonical WHERE match_id = ?",
+  private settlementStatus(matchId: string, target: MatchSettlementTarget) {
+    return this.storage.sql
+      .exec<{
+        invite_id: string;
+        epoch: number;
+        revision: number;
+        winner_uid: string | null;
+        loser_uid: string | null;
+        ratings: number;
+        wagers: number;
+        review: string | null;
+      }>(
+        `SELECT invite_id, epoch, revision, winner_uid, loser_uid, ratings, wagers,
+          COALESCE(json_extract(review_json, '$.result'), json_extract(review_json, ?)) AS review
+         FROM match_completions_canonical WHERE match_id = ?`,
+        `$.${target}`,
         matchId,
       )
-      .toArray();
+      .toArray()[0];
+  }
+
+  ratingDisposition(matchId: string): "waiting" | "review" | undefined {
+    const row = this.settlementStatus(matchId, "ratings");
     if (row?.review) return "review";
+    if (row?.ratings === WAITING) return "waiting";
+  }
+
+  settlementDisposition(
+    pair: MatchStatePair,
+    target: MatchSettlementTarget,
+  ): MatchStatePair["settlementDisposition"] {
+    const row = this.settlementStatus(pair.matchId, target);
+    if (!row) return;
     if (
-      row?.ratings === WAITING ||
-      (caller === "legacy" && row?.ratings === READY && row.round_index > 0)
+      row.review ||
+      row.invite_id !== pair.inviteId ||
+      row.epoch !== pair.epoch ||
+      row.revision !== pair.revision ||
+      !pair.playerMatch ||
+      !pair.opponentMatch ||
+      !(
+        (row.winner_uid === pair.playerId &&
+          row.loser_uid === pair.opponentId) ||
+        (row.winner_uid === pair.opponentId && row.loser_uid === pair.playerId)
+      )
     )
-      return "waiting";
+      return "review";
+    return row[target] === DONE ? "done" : "waiting";
   }
 
   sealedResult(matchId: string) {

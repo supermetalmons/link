@@ -1,4 +1,5 @@
 import { requireValue } from "./browserAssertions.ts";
+import type { MatchRatingStats } from "@mons/shared/ratings";
 import {
   isEmojiId,
   type Aura,
@@ -11,6 +12,7 @@ import {
 } from "@mons/shared/appearance";
 
 export type FixtureValues = {
+  LoginId: string;
   ProfileId: string;
   PlayerEmojiId: EmojiId;
   PlayerEmojiAura: Aura;
@@ -20,10 +22,12 @@ export type FixtureValues = {
   ProfileMons: SelectedMons | null;
   ProfileCounter: ProfileCounter;
   PlayerRating: number;
+  PlayerRatingSnapshot: Required<MatchRatingStats> | null;
   PlayerNonce: number;
   PlayerTotalManaPoints: number;
 };
 export const initialValues: FixtureValues = {
+  LoginId: "login-a",
   ProfileId: "owner-a",
   PlayerEmojiId: 1,
   PlayerEmojiAura: "none",
@@ -33,6 +37,7 @@ export const initialValues: FixtureValues = {
   ProfileMons: { demon: 0, angel: 0, drainer: 0, spirit: 0, mystic: 0 },
   ProfileCounter: "gp",
   PlayerRating: 1500,
+  PlayerRatingSnapshot: null,
   PlayerNonce: 3,
   PlayerTotalManaPoints: 7,
 };
@@ -50,6 +55,7 @@ export const spritesReady = new Promise<void>((resolve) => {
 });
 
 export const storage = {
+  getLoginId: (_fallback: string): string => environment.values.LoginId,
   getProfileId: (_fallback: string): string => environment.values.ProfileId,
   setProfileId: (value: string): void => {
     environment.values.ProfileId = value;
@@ -92,6 +98,7 @@ export const storage = {
   },
   getPlayerRating: (_fallback: number): number =>
     environment.values.PlayerRating,
+  getPlayerRatingSnapshot: () => environment.values.PlayerRatingSnapshot,
   setPlayerRating: (value: number): void => {
     environment.values.PlayerRating = value;
   },

@@ -593,7 +593,11 @@ test("canonical ownership shows Leave without Join when public profile lookup is
   assert.deepEqual(calls, [
     {
       path: "/profiles/lookup",
-      body: { kind: "profile", id: "retired-profile" },
+      body: {
+        kind: "profile",
+        id: "retired-profile",
+        includeProfileRevision: true,
+      },
     },
     {
       path: "/profiles/canonical-id",

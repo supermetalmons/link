@@ -754,7 +754,7 @@ test("local resignation uses the active side for pass-and-play and the player si
         ["clear-cooldown"],
         ["sync-invite-bot"],
         ["sounds", [isGameWithBot ? "defeat" : "victory"]],
-        ["finish", !isGameWithBot],
+        ["finish"],
       ],
     );
     const count = h.events.length;
@@ -783,7 +783,7 @@ test("live timer results follow the winner's color once and hydration stays sile
         );
         assert.deepEqual(
           feedback.map(({ args }) => args),
-          mode === "live" ? [[[won ? "victory" : "defeat"]], [won]] : [],
+          mode === "live" ? [[[won ? "victory" : "defeat"]], []] : [],
         );
       }
     }
@@ -805,7 +805,7 @@ test("live results finish the game without repainting the selected earlier move"
     assert.ok(h.events.some(({ name }) => name === "rematch"));
     assert.deepEqual(
       h.events.filter(({ name }) => name === "finish").map(({ args }) => args),
-      [[ending === "timer"]],
+      [[]],
     );
     assert.deepEqual(
       h.events.filter(({ name }) =>

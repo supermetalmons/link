@@ -174,7 +174,7 @@ async function fixture({
       return {
         ...input,
         epoch: 1,
-        revision: 1,
+        revision: 0,
         claim: null,
         playerMatch: (await memoryState.readMatchRecord(
           { playerId: input.playerId, matchId: input.matchId },
@@ -471,6 +471,55 @@ async function interruptLegacyPayment(
       });
     }),
   ).rejects.toThrow("interrupted-legacy-payment");
+}
+
+function waitingRoomOutcome({
+  repository,
+  runtime,
+  host,
+  request,
+}: Awaited<ReturnType<typeof fixture>>) {
+  const readPair = repository.readMatchPair;
+  repository.readMatchPair = async (input) => {
+    expect(input.forSettlement).toBe("wagers");
+    return {
+      ...(await readPair(input)),
+      revision: 2,
+      settlementDisposition: "waiting",
+    };
+  };
+  return () =>
+    runtime.run("outcome", (admitted, guard) =>
+      resolveWagerOutcome({ uid: host }, request, admitted, {
+        assertMutationAllowed: guard,
+        resolveResult: () => {
+          throw new Error("unexpected-result-calculation");
+        },
+        scheduleRetry: async () => {
+          throw new Error("unexpected-retry");
+        },
+      }),
+    );
+}
+
+async function expectRoomHoldCleanup(
+  state: Awaited<ReturnType<typeof fixture>>,
+) {
+  const { host, runtime, repository, request } = state;
+  const replay = waitingRoomOutcome(state);
+  const before = await repository.wagers.readWagerSnapshot(request);
+  const held = await runtime.readBalance(host);
+  await expect(replay()).rejects.toMatchObject({
+    status: 503,
+    message: "wager-settlement-pending",
+  });
+  expect(await runtime.readBalance(host)).toEqual(held);
+  expect(await repository.wagers.readWagerSnapshot(request)).toEqual(before);
+  await state.complete(host);
+  expect(await replay()).toMatchObject({
+    ok: true,
+    reason: "already-resolved",
+  });
 }
 
 async function seedLegacyMarker(inviteId: string) {
@@ -785,6 +834,65 @@ describe("D1 wager gameplay integration", () => {
     );
   }
 
+  it("keeps a marked round pending while an interrupted first send is still held", async () => {
+    const state = await fixture();
+    await seedLegacyMarker(state.inviteId);
+    await state.reserveOnly(state.inviteId, true);
+    await state.reserveOnly(state.inviteId + "1");
+    state.surrenderGuest();
+    expect((await state.runtime.readBalance(state.host)).frozen.dust).toBe(4);
+    await expectRoomHoldCleanup(state);
+    expect((await state.runtime.readBalance(state.host)).frozen.dust).toBe(2);
+  });
+
+  it.each(["agreed", "claimed", "proposed"] as const)(
+    "leaves a revisioned %s wager to the room even with an older queued payout",
+    async (stage) => {
+      const state = await fixture();
+      const { host, runtime, repository, request } = state;
+      await state.send();
+      if (stage !== "proposed") await state.accept();
+      state.surrenderGuest();
+      const task = await queueTask(state);
+      if (stage !== "agreed") {
+        const claim = await buildWagerClaim(request, task.resolution!, now());
+        await runtime.run("claim", (admitted) =>
+          admitted.wagerWriter.claimSettlement(request, claim),
+        );
+      }
+      const replay = waitingRoomOutcome(state);
+      const before = await repository.wagers.readWagerSnapshot(request);
+      const held = await runtime.readBalance(host);
+      expect(held.frozen.dust).toBe(2);
+      expect(
+        await runtime.run("queue", (admitted, guard) =>
+          resumeWagerSettlement(task, admitted, now, guard),
+        ),
+      ).toBe("stale");
+      expect(await runtime.readBalance(host)).toEqual(held);
+      await expect(replay()).rejects.toMatchObject({
+        status: 503,
+        message: "wager-settlement-pending",
+      });
+      expect(await repository.wagers.readWagerSnapshot(request)).toEqual(
+        before,
+      );
+      expect(
+        (await repository.getMiningMaterials(state.hostProfile)).dust,
+      ).toBe(10);
+      await state.complete(host);
+      expect(await replay()).toMatchObject({
+        ok: true,
+        reason: "already-resolved",
+        mining: { materials: { dust: stage === "proposed" ? 10 : 12 } },
+      });
+      expect(
+        (await repository.getMiningMaterials(state.guestProfile)).dust,
+      ).toBe(stage === "proposed" ? 10 : 8);
+      expect((await runtime.readBalance(host)).frozen.dust).toBe(0);
+    },
+  );
+
   it("does not release missing-record holds for stale, unrelated or unverified queue tasks", async () => {
     const state = await fixture();
     const { host, runtime, repository, inviteId } = state;
@@ -851,9 +959,14 @@ describe("D1 wager gameplay integration", () => {
     }
   });
 
-  it.each(["claimed", "transferred", "completed"] as const)(
-    "unregistered HTTP replay preserves the existing transfer boundary for a %s wager",
-    async (stage) => {
+  it.each(
+    (["claimed", "transferred", "completed"] as const).flatMap((stage) => [
+      { stage, revision: 0 },
+      { stage, revision: 2 },
+    ]),
+  )(
+    "unregistered replay preserves the transfer boundary for a $stage wager at revision $revision",
+    async ({ stage, revision }) => {
       const state = await fixture({ rematches: "1;2;3" });
       const {
         host,
@@ -888,6 +1001,27 @@ describe("D1 wager gameplay integration", () => {
       else await expect(resolve(true)).rejects.toThrow("interrupted");
       await state.registerRounds([1, 3]);
       const before = await repository.wagers.readWagerSnapshot(request);
+      if (revision) {
+        const read = repository.readMatchPair;
+        repository.readMatchPair = async (input) => {
+          expect(input.forSettlement).toBeUndefined();
+          return { ...(await read(input)), revision };
+        };
+        if (stage !== "completed") {
+          await expect(resolve()).rejects.toMatchObject({ status: 403 });
+          const task = {
+            kind: "wager-settlement" as const,
+            inviteId,
+            matchId: request.matchId,
+            operationId: before.wager!.settlement!.operationId,
+          };
+          expect(
+            await runtime.run("queue", (admitted, guard) =>
+              resumeWagerSettlement(task, admitted, now, guard),
+            ),
+          ).toBe(stage === "transferred" ? "completed" : "stale");
+        }
+      }
       if (stage === "claimed") {
         await expect(resolve()).rejects.toMatchObject({ status: 403 });
         expect(await repository.wagers.readWagerSnapshot(request)).toEqual(
@@ -910,6 +1044,161 @@ describe("D1 wager gameplay integration", () => {
       expect((await repository.getMiningMaterials(guestProfile)).dust).toBe(
         stage === "claimed" ? 10 : 8,
       );
+    },
+  );
+
+  it.each([
+    "import",
+    "retained",
+    "unclaimed",
+    "wrong participant",
+    "wrong queued participant",
+    "wrong operation",
+    "foreign reservation",
+    "unfinished",
+    "missing opponent",
+    "quarantined",
+    "wager review",
+    "waiting",
+    "room 404",
+    "unavailable",
+  ] as const)(
+    "resumes only a claimed proposal refund on a finished unregistered round (%s)",
+    async (scenario) => {
+      const state = await fixture({ rematches: "1;2;3" });
+      const { host, guest, inviteId, request, runtime, repository } = state;
+      const matchId = inviteId + "2";
+      request.matchId = matchId;
+      await state.send();
+      await state.reserveOnly(inviteId + "1");
+      const task = {
+        ...(await queueTask(state)),
+        matchId,
+        operationId: await createOperationId(
+          "wager-settlement",
+          inviteId,
+          matchId,
+        ),
+      };
+      if (scenario !== "unclaimed") {
+        const claim = await buildWagerClaim(request, task.resolution!, now());
+        const proposal = await repository.wagers.readWager(request);
+        if (scenario === "wrong operation") task.operationId = "a".repeat(64);
+        const send =
+          scenario === "foreign reservation"
+            ? await createWagerReservationOperationId(
+                "send",
+                inviteId,
+                inviteId + "1",
+                host,
+              )
+            : claim.reservationOperationIdsByUid[host]!.send;
+        const pending = {
+          version: 2,
+          state: "pending",
+          operationId: task.operationId,
+          claimedAtMs: now(),
+          completedAtMs: null,
+          kind: "proposals",
+          releases: [host, guest].map((uid) => ({
+            uid,
+            reservationOperationIds: [
+              claim.reservationOperationIdsByUid[uid]!.accept,
+              ...(uid === host ? [send] : []),
+            ],
+          })),
+        };
+        await env.PROFILE_DB.prepare(
+          "UPDATE invite_wager_states_canonical SET wager_json = ?, revision = revision + 1 WHERE invite_id = ? AND match_id = ?",
+        )
+          .bind(
+            JSON.stringify({
+              ...proposal,
+              state: "settling",
+              settlement: {
+                ...pending,
+                failureReason: null,
+                fingerprint: JSON.stringify(pending),
+              },
+            }),
+            inviteId,
+            matchId,
+          )
+          .run();
+      }
+      await state.registerRounds([1, 3]);
+      if (scenario === "wrong participant")
+        repository.readInviteMetadata = async () =>
+          inviteDocumentFixture({ hostId: host, guestId: "replacement" });
+      if (scenario === "wrong queued participant")
+        task.resolution!.loserUid = "replacement";
+      if (scenario !== "unfinished") state.surrenderGuest();
+      const readPair = repository.readMatchPair;
+      repository.readMatchPair = async (input) => {
+        expect(input.forSettlement).toBe("wagers");
+        if (scenario === "room 404")
+          throw new AuthApiFailure(404, "not-found", "match-not-found");
+        if (scenario === "unavailable")
+          throw new AuthApiFailure(
+            503,
+            "unavailable",
+            "match-state-unavailable",
+          );
+        const pair = {
+          ...(await readPair(input)),
+          revision: scenario === "import" ? 0 : 2,
+        };
+        if (scenario === "quarantined")
+          return { ...pair, outcomeUnderReview: true };
+        if (scenario === "missing opponent")
+          return { ...pair, opponentMatch: null };
+        if (scenario === "wager review" || scenario === "waiting")
+          return {
+            ...pair,
+            settlementDisposition:
+              scenario === "waiting" ? "waiting" : "review",
+          };
+        return pair;
+      };
+      const resume = () =>
+        runtime.run("queue", (admitted, guard) =>
+          resumeWagerSettlement(task, admitted, now, guard),
+        );
+      const snapshot = () =>
+        Promise.all([
+          runtime.readBalance(host, host),
+          runtime.readBalance(guest, guest),
+          repository.wagers.readWagerSnapshot(request),
+          readCanonicalWagerSettlement(env.PROFILE_DB, task.operationId),
+        ]);
+      const before = await snapshot();
+      expect(before[0]).toMatchObject(dustBalance(10, 4));
+      if (scenario !== "import" && scenario !== "retained") {
+        if (scenario === "unavailable" || scenario === "room 404")
+          await expect(resume()).rejects.toMatchObject({
+            status: scenario === "unavailable" ? 503 : 404,
+          });
+        else expect(await resume()).toBe("stale");
+        expect(await snapshot()).toEqual(before);
+        return;
+      }
+      if (scenario === "import") delete task.resolution;
+      expect(await resume()).toBe("completed");
+      const after = await snapshot();
+      expect(after).toMatchObject([
+        dustBalance(10, 2),
+        dustBalance(10, 0),
+        {
+          wager: {
+            state: "settled",
+            settlement: { kind: "proposals", state: "completed" },
+            resolved: null,
+          },
+        },
+        null,
+      ]);
+      expect(await resume()).toBe("completed");
+      expect(await snapshot()).toEqual(after);
     },
   );
 
@@ -2063,18 +2352,21 @@ describe("D1 wager gameplay integration", () => {
     ).toBe(0);
   });
 
-  it.each(
-    (["cancel", "decline", "completion", "outcome", "queue"] as const).flatMap(
-      (recovery) => [
-        { recovery, completed: true },
-        { recovery, completed: false },
-      ],
-    ),
-  )(
+  it.each([
+    ...(
+      ["cancel", "decline", "completion", "outcome", "queue", "room"] as const
+    ).flatMap((recovery) => [
+      { recovery, completed: true },
+      { recovery, completed: false },
+    ]),
+    { recovery: "unregistered" as const, completed: true },
+  ])(
     "repairs only the hold omitted from a marked legacy wager during $recovery replay (completed=$completed)",
     async ({ recovery, completed }) => {
-      const state = await fixture();
+      const unregistered = recovery === "unregistered";
+      const state = await fixture(unregistered ? { rematches: "1;2;3" } : {});
       const { inviteId, host, guest, request, repository, runtime } = state;
+      if (unregistered) request.matchId = inviteId + "2";
       await state.send();
       await state.reserveOnly(inviteId + "1");
       const proposed = await repository.wagers.readWager(request);
@@ -2083,7 +2375,7 @@ describe("D1 wager gameplay integration", () => {
       const removalId = await createOperationId(
         action,
         inviteId,
-        inviteId,
+        request.matchId,
         host,
       );
       const claim = await buildWagerClaim(
@@ -2125,15 +2417,76 @@ describe("D1 wager gameplay integration", () => {
             }
           : null,
       };
-      await env.PROFILE_DB.prepare(
-        "UPDATE invite_wager_states_canonical SET wager_json = ?, resolution_marker = 1, revision = revision + 1 WHERE invite_id = ? AND match_id = ?",
-      )
-        .bind(JSON.stringify(settled), inviteId, inviteId)
-        .run();
+      const seed = (value: unknown) =>
+        env.PROFILE_DB.prepare(
+          "UPDATE invite_wager_states_canonical SET wager_json = ?, resolution_marker = 1, revision = revision + 1 WHERE invite_id = ? AND match_id = ?",
+        )
+          .bind(JSON.stringify(value), inviteId, request.matchId)
+          .run();
+      await seed(settled);
       const settlement = settlementReplay(state, claim.operationId);
-      const task = await queueTask(state);
+      const task = {
+        ...(await queueTask(state)),
+        matchId: request.matchId,
+        operationId: claim.operationId,
+      };
+      const resolve = () =>
+        runtime.run("outcome", (admitted, guard) =>
+          resolveWagerOutcome({ uid: host }, request, admitted, {
+            now,
+            assertMutationAllowed: guard,
+            scheduleRetry: async () => {
+              throw new Error("unexpected-retry");
+            },
+          }),
+        );
+      if (unregistered) {
+        await state.registerRounds([1, 3]);
+        const read = repository.readMatchPair;
+        const retained: typeof read = async (input, signal) => ({
+          ...(await read(input, signal)),
+          revision: 2,
+        });
+        repository.readMatchPair = retained;
+        await expect(resolve()).rejects.toMatchObject({
+          status: 409,
+          message: "match-result-unavailable",
+        });
+        state.surrenderGuest();
+        repository.readMatchPair = async (input) => ({
+          ...(await retained(input)),
+          outcomeUnderReview: true,
+        });
+        await expect(resolve()).rejects.toMatchObject({ status: 409 });
+        repository.readMatchPair = retained;
+        for (const invalid of [
+          { operationId: "a".repeat(64) },
+          {
+            releases: [
+              { ...pending.releases[0], uid: "foreign" },
+              pending.releases[1],
+            ],
+          },
+        ]) {
+          await seed({
+            ...settled,
+            settlement: { ...settled.settlement, ...invalid },
+          });
+          await expect(resolve()).resolves.toEqual({
+            ok: false,
+            reason: "manual-review-required",
+          });
+        }
+        await seed(settled);
+      }
       state.surrenderGuest();
       const replay = async () => {
+        if (unregistered)
+          return expect(resolve()).resolves.toMatchObject({
+            ok: true,
+            reason: "already-resolved",
+          });
+        if (recovery === "room") return state.complete(host);
         if (!completed && recovery === "queue") {
           await runtime.run("queue", (admitted, guard) =>
             resumeWagerSettlement(task, admitted, now, guard),
@@ -2148,7 +2501,8 @@ describe("D1 wager gameplay integration", () => {
       expect(await classifyWagerSettlementRetry(task, repository)).toBe(
         "pending",
       );
-      await replay();
+      if (recovery === "room") await expectRoomHoldCleanup(state);
+      else await replay();
       expect(await classifyWagerSettlementRetry(task, repository)).toBe(
         "completed",
       );
@@ -2157,6 +2511,10 @@ describe("D1 wager gameplay integration", () => {
       await replay();
       expect(await runtime.readBalance(host)).toEqual(repaired);
       expect(await repository.wagers.readWager(request)).toEqual(settled);
+      if (unregistered)
+        expect(
+          await readCanonicalWagerSettlement(env.PROFILE_DB, claim.operationId),
+        ).toBeNull();
       for (const id of [state.hostProfile, state.guestProfile])
         expect((await repository.getMiningMaterials(id)).dust).toBe(10);
     },

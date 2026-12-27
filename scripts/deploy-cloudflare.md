@@ -155,7 +155,9 @@ Changes to shared event/profile repositories may affect both owned Workflow defi
 
 ## Server-side match completion
 
-The frontend relies on invite rooms to settle every new match. Before promoting the frontend, verify that the active API returns `X-Mons-Match-Settlement: server-v1` on `GET /release`. For a joint release, promote and verify the API first. Any API rollback must retain server settlement and respect completed revisions. Keep the header and authenticated replay endpoints for older tabs, even after a frontend rollback.
+The frontend relies on invite rooms to settle every new match. For a joint release, promote and verify the API first. Before promoting the frontend, verify that the active API returns `X-Mons-Match-Settlement: server-v1` on `GET /release` and passes `smoke:api`. The settlement header predates rating reads. The smoke checks both kinds of profile lookup and every leaderboard with `includeProfileRevision: true`. It also checks that `POST /ratings/read` returns `pending` for a synthetic round without creating a game.
+
+An API rollback must retain those reads, server settlement, completed revisions and the recovery path for claimed proposal refunds. If the rollback target predates these changes, carry the compatible handlers into the rollback build. Keep the settlement header and authenticated replay endpoints even after a frontend rollback. Open tabs can retry profile and leaderboard reads without the revision flag when an older API rejects it. That fallback cannot provide confirmed post-match ratings if the API lacks `/ratings/read`.
 
 Verified invite rooms add local SQLite completion and recovery tables with their guards on first use. Preserve `invite-room:completion-version`, both tables, and existing timer effects on future releases. Check [match completion recovery](../cloud/README.md#match-completion) for repeated delivery failures. The `smoke:wagers` lifecycle requires server settlement. It verifies the payout and released balances after surrender, then checks that both authenticated replays report `already-resolved`.
 

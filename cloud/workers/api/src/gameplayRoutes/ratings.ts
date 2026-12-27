@@ -1,3 +1,7 @@
+import { isAutoInviteId } from "@mons/shared/ids";
+import { parseInviteMatchIndex } from "@mons/shared/rematches";
+import { authorizeMatchPlayer } from "../matchAdmission.ts";
+import { readMatchRatings } from "../ratingCompletionD1.ts";
 import { isRatingUpdateRequest } from "@mons/shared/ratings";
 import { withD1OperationTelemetry } from "../d1Telemetry.ts";
 import { isSafeRecordKey } from "../recordKeys.ts";
@@ -52,30 +56,54 @@ function createRatingRuntime(context: GameplayRequestContext) {
   return { ...context, ratingDependencies };
 }
 
+function parseRatingRequest(body: Record<string, unknown>) {
+  const value = validateBody(body, isRatingUpdateRequest);
+  const playerId = value.playerId.trim();
+  const opponentId = value.opponentId.trim();
+  const inviteId = value.inviteId.trim();
+  const matchId = value.matchId.trim();
+  if (
+    !isSafeRecordKey(playerId) ||
+    !isSafeRecordKey(opponentId) ||
+    !isSafeRecordKey(inviteId) ||
+    !isSafeRecordKey(matchId) ||
+    !isSafeOperationId(`${inviteId}__${matchId}`)
+  ) {
+    throw invalidRequest();
+  }
+  return { playerId, opponentId, inviteId, matchId };
+}
+
 export const ratingRoutes = [
+  defineGameplayRoute({
+    path: "/ratings/read",
+    readOnly: true,
+    runtime: (context) => context,
+    parse(body) {
+      const request = parseRatingRequest(body);
+      if (
+        request.playerId === request.opponentId ||
+        !isAutoInviteId(request.inviteId) ||
+        parseInviteMatchIndex(request.inviteId, request.matchId) === null
+      )
+        throw invalidRequest();
+      return request;
+    },
+    async handle(body, { identity, env, repository, dependencies }) {
+      await authorizeMatchPlayer(identity, body.playerId, repository);
+      return (dependencies.readMatchRatings ?? readMatchRatings)(
+        env.PROFILE_DB,
+        body,
+      );
+    },
+  }),
   defineGameplayRoute({
     path: "/ratings/update",
     readOnly: false,
     observePost: (env, next) =>
       withD1OperationTelemetry("ratings.update", env, next),
     runtime: createRatingRuntime,
-    parse(body) {
-      const value = validateBody(body, isRatingUpdateRequest);
-      const playerId = value.playerId.trim();
-      const opponentId = value.opponentId.trim();
-      const inviteId = value.inviteId.trim();
-      const matchId = value.matchId.trim();
-      if (
-        !isSafeRecordKey(playerId) ||
-        !isSafeRecordKey(opponentId) ||
-        !isSafeRecordKey(inviteId) ||
-        !isSafeRecordKey(matchId) ||
-        !isSafeOperationId(`${inviteId}__${matchId}`)
-      ) {
-        throw invalidRequest();
-      }
-      return { playerId, opponentId, inviteId, matchId };
-    },
+    parse: parseRatingRequest,
     handle: (
       body,
       { identity, dependencies, env, repository, ratingDependencies },

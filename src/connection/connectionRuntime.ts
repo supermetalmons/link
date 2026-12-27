@@ -1,3 +1,4 @@
+import { withLatestRatings } from "../utils/playerRatings";
 import {
   classifyGameReadFailure,
   createMatchAdmission,
@@ -113,7 +114,7 @@ import {
   type StartMatchTimerResponse,
 } from "@mons/shared/timers";
 import {
-  isPlayerProfile,
+  isReadablePlayerProfile,
   type LeaderboardReadType,
 } from "@mons/shared/profiles";
 import type { UsernameEditResponse } from "@mons/shared/usernames";
@@ -221,6 +222,10 @@ export class Connection {
   > | null = null;
   private matchPresentations = new Map<string, MatchPresentation>();
 
+  private verifiedProfile: {
+    user: SessionUser;
+    profile: PlayerProfile;
+  } | null = null;
   private sameProfilePlayerUid: string | null = null;
   private sameProfileHydrationRequest: {
     uid: string;
@@ -352,6 +357,10 @@ export class Connection {
         pendingSurrenders: this.pendingSurrenders,
         ensureAuthenticated: () => this.ensureAuthenticated(),
         isProfileActor: () => actorUid === this.sameProfilePlayerUid,
+        ratingProfile: () =>
+          actorUid === this.sameProfilePlayerUid
+            ? this.currentVerifiedProfile
+            : undefined,
         refreshAfterMatch: () => {
           const eventId = this.getCurrentInviteEventId();
           if (eventId) this.eventClient.refreshAfterMatch(eventId);
@@ -657,9 +666,22 @@ export class Connection {
     });
     this.profileClient = new ProfileClient({
       ensureAuthenticated: () => this.ensureAuthenticated(),
+      getCurrentUser: () => this.auth.currentUser,
+      getVerifiedProfile: () => this.currentVerifiedProfile,
       getAuthApiToken: this.getAuthApiToken,
       getUserBoundAuthTokenProvider: () => this.getUserBoundAuthTokenProvider(),
       getLocalProfileId: () => this.getLocalProfileId(),
+      getPlayerRatingSnapshot: (profileId) => {
+        const verified = this.currentVerifiedProfile;
+        if (!verified || (profileId !== undefined && profileId !== verified.id))
+          return null;
+        try {
+          const saved = this.services.storage.getPlayerRatingSnapshot();
+          return saved?.id === verified.id ? saved : null;
+        } catch {
+          return null;
+        }
+      },
       getStoredEmojiAura: () =>
         this.services.storage.getPlayerEmojiAura("none"),
       invalidateInitialIdentity,
@@ -1079,6 +1101,7 @@ export class Connection {
   }
 
   public detachFromProfileSession(): void {
+    this.verifiedProfile = null;
     this.setSameProfilePlayerUid(null);
     this.wagerClient.resetProfile();
     this.profileClient.resetProfile();
@@ -1315,6 +1338,7 @@ export class Connection {
   }
 
   private handleMatchAuthChange(user: SessionUser | null, revoked: boolean) {
+    if (this.verifiedProfile?.user !== user) this.verifiedProfile = null;
     const uid = user?.uid ?? null;
     const live = this.live;
     if (
@@ -1363,14 +1387,15 @@ export class Connection {
     callback: (uid: string | null) => void,
   ): () => void {
     this.services.incrementLifecycleCounter("connectionAuthSubscribers");
+    let observedUser: SessionUser | null | undefined;
     const unsubscribe = this.auth.onAuthStateChanged(
       (user, reason) => {
-        const newUid = user?.uid ?? null;
         this.refreshDeliveries();
         this.handleMatchAuthChange(user, reason === "session-revoked");
-        if (newUid !== this.currentUid) {
-          this.currentUid = newUid;
-          callback(newUid);
+        if (user !== observedUser) {
+          observedUser = user;
+          this.currentUid = user?.uid ?? null;
+          callback(this.currentUid);
         }
       },
       (error) => {
@@ -1386,6 +1411,34 @@ export class Connection {
       }
       unsubscribe();
     };
+  }
+
+  private get currentVerifiedProfile() {
+    const verified = this.verifiedProfile;
+    return verified && verified.user === this.auth.currentUser
+      ? verified.profile
+      : undefined;
+  }
+
+  public onVerifiedProfileApplied(
+    loginUid: string,
+    profile: PlayerProfile,
+  ): void {
+    const user = this.auth.currentUser;
+    if (!user || user.uid !== loginUid) return;
+    const previousId = this.currentVerifiedProfile?.id;
+    this.verifiedProfile = { user, profile };
+    const live = this.live;
+    if (live && live.context.loginUid !== loginUid) return;
+    const alias = this.services.profilesForUids[loginUid];
+    if (
+      live?.context.actorUid !== loginUid &&
+      (!alias || alias.id === profile.id || alias.id === previousId) &&
+      profile.rating !== undefined &&
+      profile.nonce !== undefined
+    )
+      this.services.profilesForUids[loginUid] = profile;
+    live?.commands?.onProfileReady();
   }
 
   public getSameProfilePlayerUid(): string | null {
@@ -1410,14 +1463,6 @@ export class Connection {
       if (!uid) {
         throw new Error("Failed to authenticate user");
       }
-    }
-  }
-
-  public isAutomatch(): boolean {
-    if (this.inviteId) {
-      return isAutoInviteId(this.inviteId);
-    } else {
-      return false;
     }
   }
 
@@ -1740,6 +1785,8 @@ export class Connection {
           throw new GameplayApiError("aborted", "rematch-target-changed");
         };
         assertTarget();
+        if (user && isAutoInviteId(inviteId))
+          previous.rematchAttempt = { matchId: targetMatchId, user };
         const response = await this.services.proposeRematchViaApi(
           {
             operationId,
@@ -2255,6 +2302,7 @@ export class Connection {
     const initialUser = this.auth.currentUser;
     const canUseInitialIdentity =
       reuseInitialIdentity && initialUser?.uid === uid;
+    const verifiedIdAtStart = this.currentVerifiedProfile?.id;
     let canApplyProfile = () => true;
     const loadProfile = async (): Promise<PlayerProfile | null> => {
       const profileId = this.getLocalProfileId();
@@ -2288,7 +2336,7 @@ export class Connection {
           const profile = this.services.profilesForUids[uid];
           if (
             this.auth.currentUser === initialUser &&
-            isPlayerProfile(profile) &&
+            isReadablePlayerProfile(profile) &&
             profile.id === this.getLocalProfileId()
           ) {
             canApplyProfile = () =>
@@ -2304,9 +2352,13 @@ export class Connection {
     };
     request.done = loadProfile()
       .then((profile) => {
+        const verified = this.currentVerifiedProfile;
         if (
           !profile ||
           !isHydrationActive() ||
+          (verified &&
+            verified.id !== verifiedIdAtStart &&
+            verified.id !== profile.id) ||
           (canUseInitialIdentity && this.auth.currentUser !== initialUser)
         ) {
           return;
@@ -2316,7 +2368,11 @@ export class Connection {
         } catch {
           return;
         }
-        this.services.didGetPlayerProfile(profile, uid, true);
+        this.services.didGetPlayerProfile(
+          withLatestRatings(profile),
+          uid,
+          true,
+        );
       })
       .catch((error) => {
         if (isHydrationActive()) {
@@ -2557,14 +2613,21 @@ export class Connection {
     const { inviteId, matchId } = match;
     const previous = this.live;
     const previousMatchId = previous?.context.matchId ?? null;
-    const nextRecoveryAt =
+    const sameActor =
       previous &&
       previous.context.inviteId === inviteId &&
-      previousMatchId === matchId &&
       previous.context.actorUid === actorUid &&
-      previous.context.loginUid === loginUid
-        ? previous.nextRecoveryAt
-        : 0;
+      previous.context.loginUid === loginUid;
+    const sameMatch = sameActor && previousMatchId === matchId;
+    const ratings = sameMatch ? previous.commands?.ratingRecovery : undefined;
+    const attempt =
+      sameActor &&
+      previous.rematchAttempt?.user === this.auth.currentUser &&
+      previous.transport.isActive() &&
+      previous.invite.hostId === match.hostPlayerId &&
+      previous.invite.guestId === match.guestPlayerId
+        ? previous.rematchAttempt
+        : undefined;
     this.detachMatchSession({ inviteId, loginUid });
     if (!active()) return;
     const context = this.buildRuntimeContext({
@@ -2579,8 +2642,12 @@ export class Connection {
       admitted,
       "connect-to-game",
       admitted.reuseInitialIdentity,
-      nextRecoveryAt,
+      sameMatch ? previous.nextRecoveryAt : 0,
     );
+    if (ratings) live.commands?.resumeRatings(ratings);
+    if (sameMatch) live.rematchAttempt = attempt;
+    else if (attempt?.matchId === matchId && !admitted.hasPendingProposal)
+      live.commands?.startRematch();
     live.start(admitted, previousMatchId, active);
   }
 

@@ -42,9 +42,7 @@ export interface GameConnectionPort {
   canSendMove(expectedMatchId: string): boolean;
   sendMove(moveFen: string, newBoardFen: string, expectedMatchId: string): void;
   finishMatch(): Promise<void>;
-  isAutomatch(): boolean;
   isCurrentInviteEventOwned(): boolean;
-  getCurrentInviteEventId(): string | null;
   getCachedHistoricalMatchPair(matchId: string): HistoricalMatchPair | null;
   getPlayerColorForMatch(
     matchId: string,
@@ -159,17 +157,9 @@ export const gameConnection: GameConnectionPort = {
     const connection = requireGameConnection();
     return connection.finishMatch.bind(connection);
   },
-  get isAutomatch() {
-    const connection = requireGameConnection();
-    return connection.isAutomatch.bind(connection);
-  },
   get isCurrentInviteEventOwned() {
     const connection = requireGameConnection();
     return connection.isCurrentInviteEventOwned.bind(connection);
-  },
-  get getCurrentInviteEventId() {
-    const connection = requireGameConnection();
-    return connection.getCurrentInviteEventId.bind(connection);
   },
   get getCachedHistoricalMatchPair() {
     const connection = requireGameConnection();

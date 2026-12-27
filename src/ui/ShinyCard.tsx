@@ -120,7 +120,7 @@ const showShinyCard = async (
     isOtherPlayer &&
     profile !== null &&
     activeSession?.isOtherPlayer &&
-    activeSession.profile === profile
+    activeSession.profile?.id === profile.id
   ) {
     hideShinyCard();
     return;
@@ -359,6 +359,15 @@ bindShinyCardUi({
   show: showShinyCard,
   hide: hideShinyCard,
   updateDisplayName: updateShinyCardDisplayName,
+  updateRatings: (stats) => activeSession?.updateRatings(stats),
+  replaceBoardProfile(previous, profile, displayName) {
+    if (
+      activeSession?.isOtherPlayer &&
+      activeSession.profile === previous &&
+      previous.id !== profile.id
+    )
+      void showShinyCard(profile, displayName, true);
+  },
   getActiveInventoryItemSelection,
   setOwnershipVerifiedSpecialItem,
   setOwnershipVerifiedIdCardEmoji,

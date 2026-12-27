@@ -1,3 +1,8 @@
+import {
+  isMatchRatingsWireResponse,
+  type RatingUpdateRequest,
+  type ReadMatchRatingsResponse,
+} from "@mons/shared/ratings";
 import type { GameSocket } from "../connection/gameSocket";
 import type { MoveDeliveryRequest } from "../connection/moveDelivery";
 import type {
@@ -226,6 +231,20 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
     assertCurrentUser: () => tokenProvider.assertCurrentUser?.(),
     errors: gameplayErrorPolicy,
   });
+}
+
+export function readMatchRatingsViaApi(
+  request: RatingUpdateRequest,
+  tokenProvider: AuthTokenProvider,
+): Promise<ReadMatchRatingsResponse> {
+  return gameplayMutation(
+    "/ratings/read",
+    request,
+    tokenProvider,
+    (value) => isMatchRatingsWireResponse(value, request),
+    GAMEPLAY_API_TIMEOUT_MS,
+    { maxResponseBytes: 8 * 1024 },
+  );
 }
 
 export function readWagerFrozenViaApi(

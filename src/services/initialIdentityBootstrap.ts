@@ -1,6 +1,11 @@
 import type { SessionIdentityBootstrap } from "@mons/shared/session-bootstrap";
 import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 import {
+  captureIdentityHydration,
+  type IdentityRatingStorage,
+} from "./identityHydration";
+import { storage } from "../utils/storage";
+import {
   sessionAuth,
   type InitialIdentitySession,
   type SessionUser,
@@ -26,6 +31,7 @@ type Dependencies = {
     prepareInitialIdentity: () => Promise<InitialIdentitySession>;
   };
   read: typeof getIdentityViaApi;
+  storage?: IdentityRatingStorage;
 };
 
 export function createInitialIdentityBootstrap(dependencies: Dependencies) {
@@ -56,6 +62,7 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
     markAuthRestoreStart();
     const expectedRevision = revision;
     let miningRevision = nextMiningRevision();
+    let hydrate = captureIdentityHydration(dependencies.storage);
     pendingUser = dependencies.auth.currentUser;
     const assertCurrent = (user: SessionUser) => {
       if (
@@ -72,6 +79,7 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
         if (bootstrap?.ok || bootstrap?.status === 409) value = bootstrap;
         else {
           miningRevision = nextMiningRevision();
+          hydrate = captureIdentityHydration(dependencies.storage);
           try {
             value = await dependencies.read(
               createUserBoundAuthTokenProvider(
@@ -98,6 +106,10 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
           user,
           read: () => {
             assertCurrent(user);
+            if (value.ok && value.profile) {
+              const profile = hydrate(user.uid, value.profile);
+              if (profile !== value.profile) return { ...value, profile };
+            }
             return value;
           },
         };
@@ -158,6 +170,7 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
 const initialIdentityBootstrap = createInitialIdentityBootstrap({
   auth: sessionAuth,
   read: getIdentityViaApi,
+  storage,
 });
 
 export const startInitialIdentityBootstrap = initialIdentityBootstrap.start;

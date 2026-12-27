@@ -267,21 +267,21 @@ export async function updateRatings(
   const {
     playerMatch: playerValue,
     opponentMatch: opponentValue,
-    ratingDisposition,
+    revision,
+    settlementDisposition,
+    outcomeUnderReview,
   } = await repository.readMatchPair({
     inviteId: request.inviteId,
     matchId: request.matchId,
     playerId: request.playerId,
     opponentId: request.opponentId,
-    forRating: true,
+    forSettlement: "ratings",
   });
-  if (ratingDisposition === "waiting") return { ok: true, skipped: true };
-  if (ratingDisposition === "review")
-    throw new AuthApiFailure(
-      409,
-      "failed-precondition",
-      "rating-operation-blocked",
-    );
+  if (outcomeUnderReview || settlementDisposition === "review")
+    throw failedPrecondition("rating-operation-blocked");
+  if (settlementDisposition === "waiting") return { ok: true, skipped: true };
+  if (settlementDisposition === "done") return { ok: true };
+  if (revision !== 0) throw failedPrecondition("Could not confirm victory.");
   const playerMatch = readMatchRecord(playerValue);
   const opponentMatch = readMatchRecord(opponentValue);
   const { hostId: hostPlayerId, guestId: guestPlayerId } =

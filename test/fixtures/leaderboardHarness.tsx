@@ -2,7 +2,7 @@ import { requireValue } from "./browserAssertions";
 import { applicationStorageKey } from "../../src/session/applicationDataStorage.ts";
 import React, { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { isPlayerProfile } from "@mons/shared/profiles";
+import { isReadablePlayerProfile } from "@mons/shared/profiles";
 import type { PlayerProfile } from "../../src/connection/connectionModels";
 import { ProfileClient } from "../../src/connection/profileClient";
 import {
@@ -40,9 +40,11 @@ const unexpected = (): never => {
 };
 const client = new ProfileClient({
   ensureAuthenticated: async () => {},
+  getCurrentUser: () => null,
   getAuthApiToken: unexpected,
   getUserBoundAuthTokenProvider: unexpected,
   getLocalProfileId: unexpected,
+  getPlayerRatingSnapshot: () => storage.getPlayerRatingSnapshot(),
   getStoredEmojiAura: unexpected,
   invalidateInitialIdentity: unexpected,
   wait: unexpected,
@@ -54,7 +56,8 @@ const client = new ProfileClient({
     updateProfileCustomizationViaApi: unexpected,
     readLeaderboardViaApi: async (type) => {
       const rows = await request(type);
-      if (!rows.every(isPlayerProfile)) throw new Error("Invalid profiles");
+      if (!rows.every(isReadablePlayerProfile))
+        throw new Error("Invalid profiles");
       return rows;
     },
   },

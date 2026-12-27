@@ -40,8 +40,11 @@ export type MatchStatePairRequest = MatchStateRecordRequest & {
   opponentId: string | null;
 };
 
+export type MatchSettlementTarget = "ratings" | "wagers";
+
 export type MatchStatePair = MatchStatePairRequest & {
   revision: number;
+  settlementDisposition?: "waiting" | "review" | "done";
   ratingDisposition?: "waiting" | "review";
   outcomeUnderReview?: true;
   playerMatch: RetainedMatchValue;

@@ -17,6 +17,8 @@ import {
 } from "@mons/shared/wagers";
 import { Game } from "mons-rules";
 import { AuthApiFailure } from "../src/authErrors.ts";
+import { createMatchStateSource } from "../src/matchStateSource.ts";
+import type { MatchStatePairRequest } from "../src/matchStateTypes.ts";
 import {
   acceptWagerProposal as acceptWagerProposalImpl,
   consumeWagerReservationOperation,
@@ -1088,6 +1090,56 @@ for (const source of ["queue", "browser"] as const) {
     assert.equal(state.marker, false);
   });
 }
+
+test("a queued wager retries when an older room echoes the settlement request without recovering the match", async (t) => {
+  const state = createRepository({
+    opponentMatch: { status: "surrendered" },
+    wager: { agreed: { material: "dust", count: 2 } },
+  });
+  const { repository } = state;
+  const read = repository.readMatchPair;
+  t.mock.method(env.INVITE_REACTIONS, "getByName", () => ({
+    async readCanonicalMatchPair(input: MatchStatePairRequest) {
+      return {
+        ok: true,
+        value: { ...(await read(input)), ...input, revision: 2 },
+      };
+    },
+  }));
+  repository.readMatchPair = createMatchStateSource(env).readMatchPair;
+  const ack = t.mock.fn();
+  const retry = t.mock.fn();
+  const error = t.mock.fn();
+  await handleWagerSettlementQueueMessage(
+    {
+      id: "rolling-upgrade",
+      timestamp: new Date(0),
+      body: {
+        kind: "wager-settlement",
+        inviteId: "invite",
+        matchId: "invite",
+        operationId: operationId("wager-settlement", "invite", "invite"),
+        resolution: hostWinResolution,
+      },
+      attempts: 1,
+      ack,
+      retry,
+    },
+    env,
+    {
+      createGameplay: () => repository,
+      createWagerReservations: () =>
+        createTestWagerReservationRuntime(repository),
+      profileMutationsEnabled: async () => true,
+      logger: { error, info() {} },
+    },
+  );
+  assert.equal(ack.mock.callCount(), 0);
+  assert.equal(retry.mock.callCount(), 1);
+  assert.match(error.mock.calls[0]!.arguments[0], /match-state-unavailable/);
+  assert.equal(state.wager?.settlement, null);
+  assert.equal(state.transferCalls, 0);
+});
 
 test("recovers before the claim and settles once after a lost Queue acknowledgement", async () => {
   const state = createRepository({

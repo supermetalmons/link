@@ -5,6 +5,13 @@ import test from "node:test";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import { bindPlayerMetadataRuntime } from "../src/utils/playerMetadataRuntimePort.ts";
 import {
+  captureRatingRead,
+  isNewerRating,
+  rememberServerRating,
+  subscribeToRatings,
+  withLatestRatings,
+} from "../src/utils/playerRatings.ts";
+import {
   profilesForUids,
   ensForUids,
 } from "../src/utils/playerMetadataCache.ts";
@@ -39,6 +46,7 @@ test.afterEach(() => {
  * @property {Exclude<Parameters<StorageContract["setPlayerEmojiAura"]>[0], null>} [playerEmojiAura]
  * @property {Exclude<Parameters<StorageContract["setUsername"]>[0], null>} [username]
  * @property {Exclude<Parameters<StorageContract["setPlayerRating"]>[0], null>} [playerRating]
+ * @property {Parameters<StorageContract["setPlayerRatingSnapshot"]>[0]} [playerRatingSnapshot]
  * @property {Exclude<Parameters<StorageContract["setPlayerNonce"]>[0], null>} [playerNonce]
  * @property {Exclude<Parameters<StorageContract["setPlayerTotalManaPoints"]>[0], null>} [playerTotalManaPoints]
  * @property {Exclude<Parameters<StorageContract["setEthAddress"]>[0], null>} [ethAddress]
@@ -62,6 +70,7 @@ const storageFields = [
   "playerEmojiAura",
   "username",
   "playerRating",
+  "playerRatingSnapshot",
   "playerNonce",
   "playerTotalManaPoints",
   "ethAddress",
@@ -204,6 +213,144 @@ test("delayed profile hydration updates metadata without publishing stale match 
   assert.equal(h.data.playerTotalManaPoints, 0);
 });
 
+test("rating listeners receive only advances and stop after unsubscribe", (t) => {
+  const listener = t.mock.fn();
+  const unsubscribe = subscribeToRatings(listener);
+  t.after(unsubscribe);
+  const stats = { ...fetchedProfile, profileRevision: 3 };
+  rememberServerRating(stats);
+  rememberServerRating(stats);
+  rememberServerRating({ ...stats, profileRevision: 2 });
+  rememberServerRating({ ...stats, profileRevision: 4, nonce: 0 });
+  rememberServerRating({ ...stats, profileRevision: 5, rating: 1320 });
+  unsubscribe();
+  rememberServerRating({ ...stats, profileRevision: 6 });
+  assert.deepEqual(
+    listener.mock.calls.map(({ arguments: [value] }) => [
+      value.profileRevision,
+      value.rating,
+      "username" in value,
+    ]),
+    [
+      [3, 1500, false],
+      [5, 1320, false],
+    ],
+  );
+});
+
+test("server rating revisions stay scoped to the profile and reset with player metadata", () => {
+  const previous = { ...fetchedProfile, profileRevision: 1 };
+  const newest = {
+    ...previous,
+    profileRevision: 3,
+    username: "Leaderboard name",
+    rating: 1390,
+    emoji: 4,
+  };
+  rememberServerRating(newest);
+  rememberServerRating({ ...previous, profileRevision: 2, rating: 1630 });
+  assert.deepEqual(withLatestRatings(previous), {
+    ...previous,
+    profileRevision: 3,
+    rating: 1390,
+  });
+  const other = { ...previous, id: "other" };
+  assert.equal(withLatestRatings(other), other);
+  assert.equal(withLatestRatings(fetchedProfile), fetchedProfile);
+  assert.equal(previous.rating, 1500);
+  resetPlayerMetadataCaches();
+  assert.equal(withLatestRatings(previous), previous);
+});
+
+test("a delayed higher revision keeps the later leaderboard observation across verification", (t) => {
+  const delayed = captureRatingRead(null, () => verified);
+  const verified = captureRatingRead().reconcile({ ...fetchedProfile }).value;
+  const ranked = { ...fetchedProfile, profileRevision: 6 };
+  captureRatingRead(null, () => verified).publish(ranked);
+  const listener = t.mock.fn();
+  t.after(subscribeToRatings(listener));
+  const newer = { ...ranked, profileRevision: 7, rating: 1640 };
+  delayed.publish(newer);
+  assert.deepEqual(withLatestRatings(verified), newer);
+  assert.equal(listener.mock.callCount(), 1);
+  assert.ok(
+    isNewerRating(required(listener.mock.calls[0]).arguments[0], verified),
+  );
+  const next = { ...fetchedProfile, rating: 1680 };
+  assert.deepEqual(captureRatingRead().reconcile(next).value, next);
+});
+
+test("repeating a revision already cached before verification cannot override it", () => {
+  const cached = { ...fetchedProfile, rating: 1640, profileRevision: 7 };
+  rememberServerRating(cached);
+  const verification = captureRatingRead();
+  captureRatingRead().publish({ ...cached });
+  const identity = { ...fetchedProfile, rating: 1680 };
+  assert.equal(verification.reconcile(identity).value, identity);
+});
+
+for (const difference of [
+  { rating: 1510 },
+  { nonce: 0 },
+  { totalManaPoints: 2 },
+  { win: true },
+]) {
+  test(`a lower revision with a different ${Object.keys(difference)[0]} cannot confirm the cached rating`, (t) => {
+    const lookup = captureRatingRead();
+    const verification = captureRatingRead();
+    const poll = captureRatingRead();
+    const identity = { ...fetchedProfile, totalManaPoints: 3 };
+    const cached = { ...identity, rating: 1640, profileRevision: 7 };
+    lookup.publish(cached);
+    const listener = t.mock.fn();
+    t.after(subscribeToRatings(listener));
+    const reply = {
+      ...cached,
+      ...difference,
+      profileRevision: 6,
+    };
+    assert.deepEqual(poll.publish(reply), cached);
+    assert.equal(listener.mock.callCount(), 0);
+    const verified = verification.reconcile(identity).value;
+    assert.equal(verified, identity);
+    const retry = captureRatingRead(null, () => verified);
+    assert.deepEqual(retry.publish({ ...reply }), verified);
+    assert.equal(listener.mock.callCount(), 0);
+  });
+}
+
+test("a delayed profile fallback preserves confirmed ratings in storage and the cache", async () => {
+  const h = harness();
+  h.hydrate();
+  rememberServerRating({
+    ...fetchedProfile,
+    rating: 1660,
+    win: true,
+    profileRevision: 4,
+  });
+  h.finishProfile(fetchedProfile);
+  await flush();
+  assert.equal(h.data.playerRating, 1660);
+  assert.equal(h.data.playerRatingSnapshot?.profileRevision, 4);
+  assert.deepEqual(h.profiles.actor, {
+    ...fetchedProfile,
+    profileRevision: 4,
+    rating: 1660,
+    win: true,
+  });
+  assert.equal(h.events.mining[0]?.mining, fetchedProfile.mining);
+});
+
+test("ratings from a completed read do not override a later profile request", async () => {
+  const h = harness();
+  rememberServerRating({ ...fetchedProfile, rating: 1660 });
+  h.hydrate();
+  h.finishProfile(fetchedProfile);
+  await flush();
+  assert.equal(h.data.playerRating, 1500);
+  assert.equal(h.profiles.actor, fetchedProfile);
+});
+
 test("fetched own profiles apply canonical defaults, zero and structured cosmetics", async () => {
   for (const cosmetics of [
     canonicalAppearance({
@@ -311,6 +458,47 @@ test("fetched opponent profiles do not replace own presentation storage", async 
   assert.deepEqual(h.data, storedCosmetics);
   assert.deepEqual(h.events.writes, []);
   assert.deepEqual(h.events.displays, []);
+});
+
+test("same-profile cache hydration does not prevent the pending own lookup from filling storage", async () => {
+  const h = harness();
+  h.hydrate({ id: fetchedProfile.id });
+  h.hydrate(fetchedProfile);
+  h.finishProfile(fetchedProfile);
+  await flush();
+  assert.equal(h.data.playerRating, fetchedProfile.rating);
+  assert.equal(h.data.playerNonce, fetchedProfile.nonce);
+});
+
+test("a replacement opponent clears old addresses and rejects delayed profile and ENS replies", async (t) => {
+  const h = harness();
+  const pending = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", () => pending.promise);
+  const previous = {
+    ...fetchedProfile,
+    username: null,
+    eth: "0xold",
+    sol: "old",
+  };
+  h.hydrate(previous, false);
+  h.ens.actor = { name: "previous.eth" };
+  h.hydrate({ id: previous.id, eth: previous.eth }, false);
+  const replacement = { ...fetchedProfile, id: "merged", username: null };
+  h.hydrate(replacement, false);
+  h.finishProfile(previous);
+  pending.resolve(providerResponse({ name: "late.eth" }));
+  await flush();
+  const {
+    getStashedPlayerEthAddress,
+    getStashedPlayerSolAddress,
+    getStashedUsername,
+  } = await import("../src/utils/playerMetadata.ts");
+  assert.equal(h.profiles.actor, replacement);
+  assert.equal(h.ens.actor, undefined);
+  assert.equal(getStashedPlayerEthAddress("actor"), undefined);
+  assert.equal(getStashedPlayerSolAddress("actor"), undefined);
+  assert.equal(getStashedUsername("actor"), "");
+  assert.equal(h.events.completions, 2);
 });
 
 test("an invalidated session cannot apply delayed profile cosmetics", async () => {

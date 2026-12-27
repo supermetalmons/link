@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { bindProfileCosmeticStorage } from "./fixtures/profileCosmeticStorageHarness.mjs";
+import { rememberServerRating } from "../src/utils/playerRatings.ts";
+import { resetPlayerMetadataCaches } from "../src/utils/playerMetadataCache.ts";
 
 registerTypeScriptTestHooks();
 
 const { AuthApiError } = await import("../src/services/authApi.ts");
+const { createInitialIdentityBootstrap } =
+  await import("../src/services/initialIdentityBootstrap.ts");
 const { createDeferredProfilePresentation } =
   await import("../src/connection/deferredProfilePresentation.ts");
 const { createAuthRestoration } =
@@ -32,6 +36,7 @@ const { applyVerifiedProfileTo } =
  * @property {Parameters<StorageContract["setPlayerEmojiId"]>[0]} playerEmojiId
  * @property {Parameters<StorageContract["setPlayerEmojiAura"]>[0]} playerEmojiAura
  * @property {Parameters<StorageContract["setPlayerRating"]>[0]} [playerRating]
+ * @property {Parameters<StorageContract["setPlayerRatingSnapshot"]>[0]} [playerRatingSnapshot]
  * @property {Parameters<StorageContract["setPlayerNonce"]>[0]} [playerNonce]
  * @property {Parameters<StorageContract["setPlayerTotalManaPoints"]>[0]} [playerTotalManaPoints]
  * @property {Parameters<StorageContract["setCardBackgroundId"]>[0]} [cardBackgroundId]
@@ -50,6 +55,7 @@ const fixtureFields = [
   "playerEmojiId",
   "playerEmojiAura",
   "playerRating",
+  "playerRatingSnapshot",
   "playerNonce",
   "playerTotalManaPoints",
   "cardBackgroundId",
@@ -96,9 +102,10 @@ const deferred = () => {
   return { promise: pending.promise, resolve: pending.resolve };
 };
 
-/** @param {{ initialIdentity?: () => Promise<Identity>, syncProfile?: () => Promise<import("@mons/shared/auth").LinkedAuthMethodsResponse>, stored?: Partial<FixtureData>, applicationErrors?: Partial<Record<string, Error>>, autoFlushPresentation?: boolean }} [options] */
+/** @param {{ initialIdentity?: () => Promise<Identity>, retainIdentity?: boolean, syncProfile?: () => Promise<import("@mons/shared/auth").LinkedAuthMethodsResponse>, stored?: Partial<FixtureData>, applicationErrors?: Partial<Record<string, Error>>, autoFlushPresentation?: boolean }} [options] */
 function harness({
   initialIdentity = async () => ({ ok: true, profile: authoritativeProfile }),
+  retainIdentity = false,
   syncProfile = async () => ({
     ok: true,
     profileId: "profile-1",
@@ -158,7 +165,7 @@ function harness({
   const checkApplicationError = (/** @type {string} */ operation) => {
     if (applicationErrors[operation]) throw applicationErrors[operation];
   };
-  /** @satisfies {Pick<StorageContract, "getLoginId" | "getProfileId" | "getUsername" | "getEthAddress" | "getSolAddress" | "getPlayerEmojiId" | "getPlayerEmojiAura" | "setLoginId" | "setProfileId" | "setUsername" | "setEthAddress" | "setSolAddress" | "setPlayerEmojiId" | "setPlayerEmojiAura" | "setPlayerRating" | "setPlayerNonce" | "setPlayerTotalManaPoints" | "setCardBackgroundId" | "setCardStickers" | "setCardSubtitleId" | "setProfileCounter" | "setProfileMons" | "getAuthIdentity">} */
+  /** @satisfies {Pick<StorageContract, "getLoginId" | "getProfileId" | "getUsername" | "getEthAddress" | "getSolAddress" | "getPlayerEmojiId" | "getPlayerEmojiAura" | "setLoginId" | "setProfileId" | "setUsername" | "setEthAddress" | "setSolAddress" | "setPlayerEmojiId" | "setPlayerEmojiAura" | "setPlayerRating" | "getPlayerRatingSnapshot" | "setPlayerRatingSnapshot" | "setPlayerNonce" | "setPlayerTotalManaPoints" | "setCardBackgroundId" | "setCardStickers" | "setCardSubtitleId" | "setProfileCounter" | "setProfileMons" | "getAuthIdentity">} */
   const storage = {
     getLoginId: (fallback) => data.loginId ?? fallback,
     setLoginId: (value) => {
@@ -198,6 +205,19 @@ function harness({
     setPlayerRating: (value) => {
       checkApplicationError("setPlayerRating");
       data.playerRating = value;
+    },
+    getPlayerRatingSnapshot: () => {
+      const saved = data.playerRatingSnapshot;
+      return saved &&
+        saved.id === data.profileId &&
+        saved.rating === data.playerRating &&
+        saved.nonce === data.playerNonce &&
+        saved.totalManaPoints === data.playerTotalManaPoints
+        ? saved
+        : null;
+    },
+    setPlayerRatingSnapshot: (value) => {
+      data.playerRatingSnapshot = value;
     },
     setPlayerNonce: (value) => {
       checkApplicationError("setPlayerNonce");
@@ -334,6 +354,7 @@ function harness({
       const identity = await initialIdentity();
       return { user, read: () => identity };
     },
+    /** @type {typeof import("../src/services/initialIdentityBootstrap.ts").consumeInitialIdentity} */
     consumeInitialIdentity: () => {
       events.consumedIdentities++;
     },
@@ -374,6 +395,26 @@ function harness({
       events.profiles.push({ profile, uid });
     },
   };
+  if (retainIdentity) {
+    const bootstrap = createInitialIdentityBootstrap({
+      storage,
+      auth: {
+        get currentUser() {
+          return connection.auth.currentUser;
+        },
+        async prepareInitialIdentity() {
+          events.identities++;
+          return {
+            user: required(connection.auth.currentUser),
+            bootstrap: await initialIdentity(),
+          };
+        },
+      },
+      read: async () => assert.fail("unexpected fallback"),
+    });
+    dependencies.readInitialIdentity = bootstrap.read;
+    dependencies.consumeInitialIdentity = bootstrap.consume;
+  }
   const profileDependencies = {
     ...dependencies,
     createProfileCosmeticWrites: bindProfileCosmeticStorage(
@@ -541,6 +582,108 @@ test("repairs only an explicit repair-required identity then reads the fresh pro
   assert.equal(h.events.invalidatedIdentities, 1);
   assert.deepEqual(h.events.lookups, []);
   assert.deepEqual(h.events.statuses, ["authenticated"]);
+});
+
+const savedRating = {
+  id: authoritativeProfile.id,
+  rating: authoritativeProfile.rating,
+  nonce: authoritativeProfile.nonce,
+  totalManaPoints: authoritativeProfile.totalManaPoints,
+  win: true,
+  profileRevision: 5,
+};
+const storedRating = {
+  profileId: savedRating.id,
+  playerRating: savedRating.rating,
+  playerNonce: savedRating.nonce,
+  playerTotalManaPoints: savedRating.totalManaPoints,
+  playerRatingSnapshot: savedRating,
+};
+
+for (const [before, after] of /** @type {const} */ ([
+  [true, false],
+  [false, true],
+  [true, true],
+  [false, undefined],
+])) {
+  test(`verified profile reconciles an unchanged rating with win ${before} → ${after}`, (t) => {
+    const saved = { ...savedRating, win: before };
+    const h = harness({
+      stored: { ...storedRating, playerRatingSnapshot: saved },
+    });
+    t.after(h.cleanup);
+    const { win: _win, ...profile } = authoritativeProfile;
+    h.applyProfile(
+      after === undefined ? profile : { ...profile, win: after },
+      "login-1",
+    );
+    assert.deepEqual(
+      h.data.playerRatingSnapshot,
+      after !== undefined && before !== after ? null : saved,
+    );
+  });
+}
+
+test("a verified loss does not invalidate a different profile's rating snapshot", (t) => {
+  const h = harness({ stored: storedRating });
+  t.after(h.cleanup);
+  h.applyProfile(
+    { ...authoritativeProfile, id: "another", win: false },
+    "login-1",
+  );
+  assert.deepEqual(h.data.playerRatingSnapshot, savedRating);
+});
+
+test("a new outcome saved during verification wins even with unchanged rating and counters", async (t) => {
+  const pending = deferred();
+  const h = harness({
+    stored: storedRating,
+    retainIdentity: true,
+    initialIdentity: () => pending.promise,
+  });
+  t.after(h.cleanup);
+  h.changeAuth();
+  await h.settle();
+  const newer = { ...savedRating, profileRevision: 6 };
+  h.data.playerRatingSnapshot = newer;
+  pending.resolve({
+    ok: true,
+    profile: { ...authoritativeProfile, win: false },
+  });
+  await h.settle();
+  assert.deepEqual(h.data.playerRatingSnapshot, newer);
+  assert.equal(h.events.profiles[0]?.profile.win, true);
+});
+
+test("a retried startup identity applies cosmetics while keeping stats confirmed between attempts", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const pending = deferred();
+  const h = harness({
+    initialIdentity: () => pending.promise,
+    retainIdentity: true,
+  });
+  t.after(h.cleanup);
+  h.changeAuth();
+  h.changeSession();
+  pending.resolve({ ok: true, profile: authoritativeProfile });
+  await h.settle();
+  assert.deepEqual(h.events.profiles, []);
+  assert.deepEqual(h.retryDelays(), [1_000]);
+  const confirmed = {
+    ...authoritativeProfile,
+    rating: 1640,
+    win: true,
+    profileRevision: 3,
+  };
+  rememberServerRating(confirmed);
+  h.advanceRetry();
+  await h.settle();
+  assert.equal(h.events.identities, 1);
+  assert.deepEqual(h.events.statuses, ["authenticated"]);
+  assert.equal(h.data.playerRating, 1640);
+  assert.equal(h.data.playerRatingSnapshot?.profileRevision, 3);
+  assert.equal(h.data.username, authoritativeProfile.username);
+  assert.deepEqual(h.events.profiles, [{ profile: confirmed, uid: "login-1" }]);
 });
 
 test("a newer login fences a late verified startup identity", async () => {

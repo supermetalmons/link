@@ -102,6 +102,22 @@ function fixture({
   return { source, stats };
 }
 
+test("older rooms can serve ordinary reads but cannot acknowledge settlement requests by echoing them", async () => {
+  const input = requests(1)[0]!;
+  for (const revision of [0, 1]) {
+    const { source } = fixture({
+      read: async (request) => ({ ...pair(request), revision }),
+    });
+    assert.equal((await source.readMatchPair(input)).revision, revision);
+    for (const forSettlement of ["ratings", "wagers"] as const)
+      await assert.rejects(source.readMatchPair({ ...input, forSettlement }), {
+        status: 503,
+        code: "unavailable",
+        message: "match-state-unavailable",
+      });
+  }
+});
+
 test("sixteen pairs use two authority reads and four ordered room readers", async (t) => {
   const log = t.mock.method(console, "info", () => {});
   const pending: ReturnType<typeof deferred>[] = [];

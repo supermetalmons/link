@@ -1,3 +1,5 @@
+import type { CompletePlayerProfile } from "./profiles.js";
+
 export interface GlickoSettings {
   tau: number;
   rating: number;
@@ -36,6 +38,25 @@ export interface RatingUpdateRequest {
 
 export type RatingUpdateResponse =
   { ok: true } | { ok: true; skipped: true } | { ok: false };
+
+export type MatchRatingStats = Pick<
+  CompletePlayerProfile,
+  "id" | "rating" | "nonce" | "totalManaPoints" | "win"
+> & { profileRevision?: number };
+
+export type ReadMatchRatingsResponse<
+  Stats extends MatchRatingStats = MatchRatingStats,
+> =
+  | { ok: true; state: "pending" }
+  | {
+      ok: true;
+      state: "settled";
+      player: Stats | null;
+      opponent: Stats | null;
+    };
+
+export type MatchRatingsWireResponse = RatingUpdateRequest &
+  ReadMatchRatingsResponse<Required<MatchRatingStats>>;
 
 export interface RatingEventMetadata {
   isEventMatch: boolean;
@@ -118,6 +139,63 @@ const isRatingUpdateRequest = (value: unknown): value is RatingUpdateRequest =>
   value.inviteId.trim() !== "" &&
   typeof value.matchId === "string" &&
   value.matchId.trim() !== "";
+
+export const isMatchRatingStats = (
+  value: unknown,
+): value is Required<MatchRatingStats> =>
+  isRecord(value) &&
+  hasExactKeys(value, [
+    "id",
+    "rating",
+    "nonce",
+    "totalManaPoints",
+    "win",
+    "profileRevision",
+  ]) &&
+  typeof value.profileRevision === "number" &&
+  Number.isSafeInteger(value.profileRevision) &&
+  value.profileRevision > 0 &&
+  typeof value.id === "string" &&
+  value.id !== "" &&
+  value.id.trim() === value.id &&
+  !value.id.includes("/") &&
+  Array.from(value.id).every((character) => {
+    const code = character.charCodeAt(0);
+    return code >= 32 && code !== 127;
+  }) &&
+  typeof value.rating === "number" &&
+  Number.isFinite(value.rating) &&
+  value.rating >= 0 &&
+  typeof value.nonce === "number" &&
+  Number.isSafeInteger(value.nonce) &&
+  value.nonce >= -1 &&
+  typeof value.totalManaPoints === "number" &&
+  Number.isSafeInteger(value.totalManaPoints) &&
+  value.totalManaPoints >= 0 &&
+  typeof value.win === "boolean";
+
+export function isMatchRatingsWireResponse(
+  value: unknown,
+  request: RatingUpdateRequest,
+): value is MatchRatingsWireResponse {
+  if (
+    !isRecord(value) ||
+    value.ok !== true ||
+    value.inviteId !== request.inviteId ||
+    value.matchId !== request.matchId ||
+    value.playerId !== request.playerId ||
+    value.opponentId !== request.opponentId
+  )
+    return false;
+  const keys = ["ok", "state", "inviteId", "matchId", "playerId", "opponentId"];
+  if (value.state === "pending") return hasExactKeys(value, keys);
+  return (
+    value.state === "settled" &&
+    hasExactKeys(value, [...keys, "player", "opponent"]) &&
+    (value.player === null || isMatchRatingStats(value.player)) &&
+    (value.opponent === null || isMatchRatingStats(value.opponent))
+  );
+}
 
 const isRatingUpdateResponse = (
   value: unknown,

@@ -27,6 +27,7 @@ const {
   readNavigationGamesViaApi,
   readHistoricalMatchPairViaApi,
   readMatchSnapshotViaApi,
+  readMatchRatingsViaApi,
   readInviteRoleViaApi,
   readProfileEventPrizesViaApi,
   readWagerFrozenViaApi,
@@ -2761,6 +2762,82 @@ test("does not return a structural mutation after authentication changes", async
     }),
   );
   await assert.rejects(request, /authentication-changed/);
+});
+
+test("rating reads require confirmation for this round and both participants", async () => {
+  const request = {
+    playerId: "player",
+    opponentId: "opponent",
+    inviteId: "auto_aaaaaaaaaaa",
+    matchId: "auto_aaaaaaaaaaa2",
+  };
+  const pending = { ...request, ok: true, state: "pending" };
+  const player = {
+    id: "alice",
+    profileRevision: 1,
+    rating: 1400,
+    nonce: 3,
+    totalManaPoints: 2,
+    win: false,
+  };
+  const opponent = { ...player, id: "bob", rating: 1600, win: true };
+  const settled = { ...pending, state: "settled", player, opponent };
+  const read = () => readMatchRatingsViaApi(request, async () => "token");
+  for (const response of [
+    pending,
+    settled,
+    { ...settled, opponent: null },
+    {
+      ...settled,
+      player: { ...player, rating: 0, nonce: -1, totalManaPoints: 0 },
+      opponent: {
+        ...opponent,
+        rating: 1600.5,
+        nonce: Number.MAX_SAFE_INTEGER,
+        totalManaPoints: Number.MAX_SAFE_INTEGER,
+      },
+    },
+  ]) {
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, "https://api.mons.link/ratings/read");
+      assert.equal(init?.method, "POST");
+      assert.equal(
+        new Headers(init?.headers).get("Authorization"),
+        "Bearer token",
+      );
+      assert.deepEqual(JSON.parse(String(init?.body)), request);
+      return jsonResponse(response);
+    };
+    assert.deepEqual(await read(), response);
+  }
+  for (const invalid of [
+    { ...pending, player },
+    { ...settled, matchId: request.inviteId },
+    { ...settled, opponentId: "other" },
+    ...[
+      { profileRevision: undefined },
+      { profileRevision: 0 },
+      { profileRevision: 1.5 },
+      { profileRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { rating: "1450" },
+      { rating: -1 },
+      { nonce: -2 },
+      { nonce: 3.5 },
+      { nonce: Number.MAX_SAFE_INTEGER + 1 },
+      { totalManaPoints: -1 },
+      { totalManaPoints: 2.5 },
+      { totalManaPoints: Number.MAX_SAFE_INTEGER + 1 },
+      { id: "" },
+      { id: " alice" },
+      { id: "a/b" },
+      { id: "a\tb" },
+      { id: "a\u007fb" },
+    ].map((fields) => ({ ...settled, player: { ...player, ...fields } })),
+    { ...settled, opponent: { ...opponent, win: 1 } },
+  ]) {
+    globalThis.fetch = async () => jsonResponse(invalid);
+    await assert.rejects(read(), GameplayApiError);
+  }
 });
 
 test("retained rating request and response contracts remain strict", () => {

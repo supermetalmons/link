@@ -751,6 +751,57 @@ describe("canonical profile D1 store", () => {
       expect(observed.reads[0]!.query).not.toContain("legacy_fields_json");
     });
 
+    it("reads the same profile revision by login or ID in the original query only when requested", async () => {
+      const { profile } = await seedLookup();
+      await testEnv.PROFILE_DB.prepare(
+        "UPDATE profile_records_canonical SET revision = revision + 1 WHERE profile_id = ?",
+      )
+        .bind(profile.id)
+        .run();
+      for (const versioned of [false, true]) {
+        const expected = versioned
+          ? { ...profile, profileRevision: 2 }
+          : profile;
+        const loginRead = observeRecoveryDatabase();
+        const idRead = observeAggregateDatabase({ mapAll: (rows) => rows });
+        const byLogin = createProfileRepository(testEnv, {
+          profileDb: loginRead.database,
+        });
+        const byId = createProfileRepository(testEnv, {
+          profileDb: idRead.database,
+        });
+        await expect(
+          byLogin.getProfileByLoginId(loginUid, versioned),
+        ).resolves.toEqual(expected);
+        await expect(
+          byId.getProfileById(profile.id, versioned),
+        ).resolves.toEqual(expected);
+        expect(loginRead.reads).toHaveLength(1);
+        expect(idRead.allQueries).toHaveLength(1);
+        expect(idRead.batches).toHaveLength(0);
+        for (const sql of [loginRead.reads[0]!.query, idRead.allQueries[0]!]) {
+          expect(sql.includes("profile.revision")).toBe(versioned);
+        }
+      }
+    });
+
+    it("rejects invalid requested profile revisions", async () => {
+      const { profile } = await seedLookup();
+      const observed = observeAggregateDatabase({
+        mapFirst: (row) => ({ ...row, revision: 0 }),
+        mapAll: (rows) => rows.map((row) => ({ ...row, revision: 1.5 })),
+      });
+      const repository = createProfileRepository(testEnv, {
+        profileDb: observed.database,
+      });
+      await expect(
+        repository.getProfileByLoginId(loginUid, true),
+      ).rejects.toBeInstanceOf(CanonicalProfileCorruption);
+      await expect(
+        repository.getProfileById(profile.id, true),
+      ).rejects.toBeInstanceOf(CanonicalProfileCorruption);
+    });
+
     it.each(resolvers)(
       "reads %s profiles with one query and preserves exact keys",
       async (kind, resolve) => {
@@ -1128,6 +1179,7 @@ describe("canonical profile D1 store", () => {
               },
               {
                 ...targetRow,
+                revision: 7,
                 chain_profile_id: target.profile.id,
                 chain_depth: 1,
                 redirect_source_profile_id: null,
@@ -1150,9 +1202,21 @@ describe("canonical profile D1 store", () => {
           await expect(result).resolves.toMatchObject({
             profileId: target.profile.id,
           });
+          const repository = createProfileRepository(testEnv, {
+            profileDb: observed.database,
+          });
+          const expected = { ...target.profile, profileRevision: 7 };
+          await expect(
+            repository.getProfileByLoginId(loginUid, true),
+          ).resolves.toEqual(expected);
+          await expect(
+            repository.getProfileById(value.profile.id, true),
+          ).resolves.toEqual(expected);
         }
         expect(observed.batches).toHaveLength(0);
-        expect(observed.allQueries).toHaveLength(1);
+        expect(observed.allQueries).toHaveLength(
+          sourceState === "active" ? 1 : 3,
+        );
       },
     );
 
@@ -4365,7 +4429,13 @@ describe("canonical profile D1 store", () => {
       expect(rows.some(({ id }) => id === "balanced")).toBe(false);
     }
     const observed = observeAggregateDatabase({ mapAll: (rows) => rows });
-    const rows = await readCanonicalLeaderboard(observed.database, "total");
+    const rows = await readCanonicalLeaderboard(
+      observed.database,
+      "total",
+      99,
+      true,
+    );
+    expect(rows.every((entry) => entry.profileRevision === 1)).toBe(true);
     expect(rows.map(({ id }) => id)).toEqual([
       "balanced",
       ...specialists
@@ -4492,6 +4562,23 @@ describe("canonical profile D1 store", () => {
       ]);
       expect(leaderboard[0]!.completedProblemIds).toBeUndefined();
       expect(leaderboard[0]!.isTutorialCompleted).toBeUndefined();
+      expect(leaderboard.every((entry) => !("profileRevision" in entry))).toBe(
+        true,
+      );
+      const observed = observeAggregateDatabase({ mapAll: (rows) => rows });
+      const versioned = await readCanonicalLeaderboard(
+        observed.database,
+        type,
+        3,
+        true,
+      );
+      expect(observed.allQueries).toHaveLength(1);
+      expect(versioned).toEqual(
+        leaderboard.map((entry) => ({
+          ...entry,
+          profileRevision: entry.id === nullSnapshot.profileId ? 2 : 1,
+        })),
+      );
     }
   });
 

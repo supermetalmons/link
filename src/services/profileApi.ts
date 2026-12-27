@@ -5,15 +5,16 @@ import type {
 import {
   isLeaderboardReadResponse,
   isProfileCustomizationUpdateResponse,
-  isProfileLookupResponse,
+  isProfileLookupWireResponse,
   isResolveProfileIdsResponse,
   MAX_PROFILE_ID_BATCH_SIZE,
   MAX_PROFILE_ID_REQUEST_BYTES,
-  type CompletePlayerProfile,
+  type ReadablePlayerProfile,
+  type LeaderboardProfile,
   type LeaderboardReadResponse,
   type LeaderboardReadType,
   type ProfileLookupRequest,
-  type ProfileLookupResponse,
+  type ProfileLookupWireResponse,
   type ProfileCustomizationUpdateRequest,
   type ProfileCustomizationUpdateResponse,
   type ResolveProfileIdsResponse,
@@ -60,7 +61,7 @@ async function profileRequest<
   body: ApiPathRequest<"POST", NoInfer<Path>>,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is Result,
-  options: { keepalive?: boolean } = {},
+  options: { keepalive?: boolean; timeoutMs?: number } = {},
 ): Promise<Result> {
   const reusePreflight =
     path === "/profiles/lookup" ||
@@ -78,28 +79,55 @@ async function profileRequest<
     }),
     tokenProvider,
     validate,
-    timeoutMs: PROFILE_API_TIMEOUT_MS,
+    timeoutMs: options.timeoutMs ?? PROFILE_API_TIMEOUT_MS,
     maxResponseBytes: PROFILE_API_MAX_RESPONSE_BYTES,
     errors: profileErrorPolicy,
   });
 }
 
+async function readWithProfileRevision<T>(
+  tokenProvider: AuthTokenProvider,
+  read: (
+    fields: { includeProfileRevision?: true },
+    timeoutMs: number,
+  ) => Promise<T>,
+): Promise<T> {
+  const deadline = performance.now() + PROFILE_API_TIMEOUT_MS;
+  try {
+    return await read({ includeProfileRevision: true }, PROFILE_API_TIMEOUT_MS);
+  } catch (error) {
+    if (
+      !(error instanceof ProfileApiError) ||
+      error.code !== "invalid-argument" ||
+      error.message !== "invalid-request"
+    )
+      throw error;
+    tokenProvider.assertCurrentUser?.();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw error;
+    return read({}, remaining);
+  }
+}
+
 async function lookupProfile(
   request: ProfileLookupRequest,
   tokenProvider: AuthTokenProvider,
-): Promise<ProfileLookupResponse> {
-  return profileRequest(
-    "/profiles/lookup",
-    request,
-    tokenProvider,
-    isProfileLookupResponse,
+): Promise<ProfileLookupWireResponse> {
+  return readWithProfileRevision(tokenProvider, (fields, timeoutMs) =>
+    profileRequest(
+      "/profiles/lookup",
+      { ...request, ...fields },
+      tokenProvider,
+      isProfileLookupWireResponse,
+      { timeoutMs },
+    ),
   );
 }
 
 export async function getProfileByLoginIdViaApi(
   loginId: string,
   tokenProvider: AuthTokenProvider,
-): Promise<CompletePlayerProfile> {
+): Promise<ReadablePlayerProfile> {
   const response = await lookupProfile(
     { kind: "login", id: loginId },
     tokenProvider,
@@ -113,7 +141,7 @@ export async function getProfileByLoginIdViaApi(
 export async function getProfileByIdViaApi(
   profileId: string,
   tokenProvider: AuthTokenProvider,
-): Promise<CompletePlayerProfile | null> {
+): Promise<ReadablePlayerProfile | null> {
   return (
     await lookupProfile({ kind: "profile", id: profileId }, tokenProvider)
   ).profile;
@@ -173,12 +201,22 @@ export async function resolveProfileIdsViaApi(
 export async function readLeaderboardViaApi(
   type: LeaderboardReadType,
   tokenProvider: AuthTokenProvider,
-): Promise<CompletePlayerProfile[]> {
-  const response: LeaderboardReadResponse = await profileRequest(
-    "/leaderboards/read",
-    { type },
+): Promise<LeaderboardProfile[]> {
+  const response = await readWithProfileRevision(
     tokenProvider,
-    isLeaderboardReadResponse,
+    (fields, timeoutMs) =>
+      profileRequest(
+        "/leaderboards/read",
+        { type, ...fields },
+        tokenProvider,
+        (value): value is LeaderboardReadResponse =>
+          isLeaderboardReadResponse(value) &&
+          (!fields.includeProfileRevision ||
+            value.profiles.every(
+              (profile) => profile.profileRevision !== undefined,
+            )),
+        { timeoutMs },
+      ),
   );
   return response.profiles;
 }

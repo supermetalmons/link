@@ -37,6 +37,11 @@ const presentation = { emojiId: 1, aura: "none" };
 const operation = { operationId, inviteId: "invite" };
 const matchRequest = { inviteId: "invite", matchId: "invite", playerId: uid };
 const timerRequest = { ...matchRequest, opponentId: "opponent-uid" };
+const ratingRequest = {
+  ...timerRequest,
+  inviteId: "auto_invite",
+  matchId: "auto_invite",
+};
 const wagerRequest = { inviteId: "invite", matchId: "invite" };
 const match = publicMatchFixture({
   version: 1,
@@ -186,8 +191,14 @@ const routes: RouteCase[] = [
     },
   },
   {
+    path: "/ratings/read",
+    body: ratingRequest,
+    effect: "rating-read",
+    response: { ...ratingRequest, ok: true, state: "pending" },
+  },
+  {
     path: "/ratings/update",
-    body: { ...timerRequest, inviteId: "auto_invite", matchId: "auto_invite" },
+    body: ratingRequest,
     effect: "rating-completion",
   },
   {
@@ -401,6 +412,11 @@ function fixture(route: RouteCase) {
     logFailure: (kind) => {
       effects.push(`unexpected-failure:${kind}`);
     },
+    readMatchRatings: async (_db, input) => {
+      assert.deepEqual(input, ratingRequest);
+      effects.push("rating-read");
+      return { ...input, ok: true, state: "pending" };
+    },
     readNavigationPage: async (_db, profileId, limit, cursor) => {
       assert.deepEqual([profileId, limit, cursor], ["profile", 3, null]);
       effects.push("navigation-page");
@@ -557,6 +573,7 @@ test("invalid gameplay bodies do not construct domain coordination", async (t) =
     "/automatch/start",
     "/invites/create",
     "/matches/ensure",
+    "/ratings/read",
     "/ratings/update",
     "/wagers/proposals/send",
   ]) {
@@ -1251,6 +1268,7 @@ for (const state of ["frozen", "draining", "unreadable"] as const) {
 }
 
 const readPaths = new Set([
+  "/ratings/read",
   "/wagers/frozen/read",
   "/invites/role/read",
   "/navigation/games/read",

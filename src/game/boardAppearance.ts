@@ -408,7 +408,6 @@ export function createBoardAppearance(deps: AppearanceController) {
       metadata.voiceReactionText = "";
       metadata.voiceReactionDate = undefined;
       metadata.rating = undefined;
-      metadata.profile = null;
       metadata.emojiId = null;
       metadata.aura = "none";
       showRaibowAura(false, previousEmojiUrl, slotIsOpponent);

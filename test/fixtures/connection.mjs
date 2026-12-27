@@ -92,6 +92,7 @@ export function createTestConnection(overrides = {}) {
     }),
     incrementLifecycleCounter() {},
     decrementLifecycleCounter() {},
+    profilesForUids: {},
     storage: {},
     wager: overrides.wager ?? testWagerServices(),
     setTimer: setTimeout,

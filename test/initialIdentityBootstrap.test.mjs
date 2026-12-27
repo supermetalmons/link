@@ -1,7 +1,13 @@
 import { required, canonicalProfile } from "./fixtures/canonicalData.mjs";
+import {
+  createTestConnection,
+  createTestSessionAuth,
+} from "./fixtures/connection.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
+import { rememberServerRating } from "../src/utils/playerRatings.ts";
+import { resetPlayerMetadataCaches } from "../src/utils/playerMetadataCache.ts";
 
 registerTypeScriptTestHooks();
 
@@ -11,10 +17,11 @@ const { AuthApiError } = await import("../src/services/authApi.ts");
 /** @typedef {Parameters<typeof createInitialIdentityBootstrap>[0]} Dependencies */
 /** @template [T=Awaited<ReturnType<Dependencies["read"]>>] @returns {PromiseWithResolvers<T>} */
 const deferred = () => Promise.withResolvers();
-/** @param {{ bootstrap?: import("../src/session/sessionAuth.ts").InitialIdentitySession["bootstrap"] | null, fetch?: () => ReturnType<Dependencies["read"]> }} [options] */
+/** @param {{ bootstrap?: import("../src/session/sessionAuth.ts").InitialIdentitySession["bootstrap"] | null, fetch?: () => ReturnType<Dependencies["read"]>, storage?: Dependencies["storage"] }} [options] */
 const make = ({
   bootstrap = { ok: true, profile: null },
   fetch = async () => ({ ok: true, profile: null }),
+  storage,
 } = {}) => {
   const user = {
     uid: "u",
@@ -35,6 +42,7 @@ const make = ({
   /** @type {Omit<Dependencies, "auth"> & { auth: typeof auth }} */
   const input = {
     auth,
+    ...(storage && { storage }),
     read: async (provider) => {
       reads++;
       await provider(false);
@@ -60,6 +68,251 @@ test("startup and simultaneous consumers share a verified seed until successful 
   assert.deepEqual(result.read(), { ok: true, profile: null });
   await h.helper.read();
   assert.equal(h.counts().preparations, 2);
+});
+
+test("a retained identity uses the original request when reconciling confirmed ratings on peek and retry", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const profile = canonicalProfile({ username: "Alice", rating: 1500 });
+  const h = make({ bootstrap: { ok: true, profile } });
+  h.helper.start();
+  const first = await h.helper.read();
+  assert.deepEqual(first.read(), { ok: true, profile });
+  const confirmed = { ...profile, rating: 1611, win: true };
+  rememberServerRating(confirmed);
+  const peek = await required(h.helper.peek(h.user));
+  assert.equal(peek, first);
+  assert.deepEqual(peek.read(), { ok: true, profile: confirmed });
+  assert.deepEqual((await h.helper.read()).read(), {
+    ok: true,
+    profile: confirmed,
+  });
+  assert.equal(profile.rating, 1500);
+  assert.deepEqual(h.counts(), { preparations: 1, reads: 0 });
+  h.helper.consume(first);
+  const newer = { ...profile, rating: 1590 };
+  h.auth.prepareInitialIdentity = async () => ({
+    user: h.user,
+    bootstrap: { ok: true, profile: newer },
+  });
+  assert.deepEqual((await h.helper.read()).read(), {
+    ok: true,
+    profile: newer,
+  });
+});
+
+test("fallback identity uses confirmations made after the fallback request starts", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const profile = canonicalProfile({ rating: 1580 });
+  const h = make({
+    bootstrap: null,
+    fetch: async () => ({ ok: true, profile }),
+  });
+  const pending = h.helper.read();
+  rememberServerRating({ ...profile, rating: 1540 });
+  const fallback = await pending;
+  assert.deepEqual(fallback.read(), { ok: true, profile });
+  const confirmed = { ...profile, rating: 1640 };
+  rememberServerRating(confirmed);
+  assert.deepEqual(fallback.read(), { ok: true, profile: confirmed });
+  assert.deepEqual(h.counts(), { preparations: 1, reads: 1 });
+});
+
+for (const [scenario, keepSaved] of /** @type {const} */ ([
+  ["concurrent write", true],
+  ["unchanged storage", false],
+  ["newer identity game count", false],
+  ["newer identity mana", false],
+  ["higher stored counters", true],
+  ["different profile", false],
+  ["different login", false],
+])) {
+  test(`startup compares the verified profile with stored ratings (${scenario})`, async (t) => {
+    t.after(resetPlayerMetadataCaches);
+    const profile = canonicalProfile({
+      username: "Alice",
+      nonce: scenario === "newer identity game count" ? 5 : 4,
+      totalManaPoints: scenario === "newer identity mana" ? 9 : 8,
+    });
+    const latest = {
+      id: scenario === "different profile" ? "other" : profile.id,
+      rating: 1720,
+      nonce: scenario === "higher stored counters" ? 5 : 4,
+      totalManaPoints: 8,
+      win: true,
+      profileRevision: 5,
+    };
+    let saved =
+      scenario === "unchanged storage" || scenario === "higher stored counters"
+        ? latest
+        : { ...latest, rating: 1450, profileRevision: 3 };
+    const h = make({
+      bootstrap: { ok: true, profile },
+      storage: {
+        getLoginId: () => (scenario === "different login" ? "other" : "u"),
+        getPlayerRatingSnapshot: () => saved,
+      },
+    });
+    if (!keepSaved)
+      rememberServerRating({ ...latest, id: profile.id, profileRevision: 6 });
+    const pending = h.helper.read();
+    saved = latest;
+    assert.deepEqual((await pending).read(), {
+      ok: true,
+      profile: keepSaved ? { ...profile, ...latest } : profile,
+    });
+  });
+}
+
+for (const [first, higherCounters] of /** @type {const} */ ([
+  ["leaderboard", false],
+  ["identity", false],
+  ["leaderboard", true],
+])) {
+  test(`startup orders overlapping reads by request time (${first} first, ${higherCounters ? "more games" : "equal counters"})`, async (t) => {
+    t.after(resetPlayerMetadataCaches);
+    const profile = canonicalProfile({
+      username: "Alice",
+      nonce: 4,
+      rating: 1500,
+    });
+    const stats = {
+      rating: 1710,
+      nonce: higherCounters ? 5 : profile.nonce,
+      win: true,
+      profileRevision: 6,
+    };
+    const ranked = { ...profile, ...stats, username: "Ranked" };
+    const identity = deferred();
+    /** @type {PromiseWithResolvers<Response>} */
+    const release = Promise.withResolvers();
+    const h = make({ bootstrap: null, fetch: () => identity.promise });
+    const connection = createTestConnection({
+      sessionAuth: createTestSessionAuth(h.user),
+    });
+    const fetch = t.mock.method(globalThis, "fetch", () => release.promise);
+    if (first === "identity") {
+      h.helper.start();
+      await new Promise(setImmediate);
+      assert.equal(h.counts().reads, 1);
+    }
+    const leaderboard = connection.getLeaderboard();
+    await new Promise(setImmediate);
+    assert.equal(fetch.mock.callCount(), 1);
+    const pending = h.helper.read();
+    await new Promise(setImmediate);
+    assert.equal(h.counts().reads, 1);
+    release.resolve(Response.json({ ok: true, profiles: [ranked] }));
+    await leaderboard;
+    identity.resolve({ ok: true, profile });
+    assert.deepEqual((await pending).read(), {
+      ok: true,
+      profile:
+        first === "identity" || higherCounters
+          ? { ...profile, ...stats }
+          : profile,
+    });
+  });
+}
+
+test("a leaderboard received during startup takes precedence even without a storage write", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const profile = canonicalProfile({ username: "Alice", rating: 1500 });
+  const h = make({ bootstrap: { ok: true, profile } });
+  const pending = h.helper.read();
+  const ranked = {
+    ...profile,
+    username: "Ranked",
+    rating: 1710,
+    profileRevision: 6,
+  };
+  rememberServerRating(ranked);
+  assert.deepEqual((await pending).read(), {
+    ok: true,
+    profile: { ...profile, rating: 1710, profileRevision: 6 },
+  });
+});
+
+for (const scenario of [
+  "newer server",
+  "older server",
+  "fewer games",
+  "less mana",
+  "different server profile",
+]) {
+  test(`startup reconciles a concurrent stored rating with the leaderboard (${scenario})`, async (t) => {
+    t.after(resetPlayerMetadataCaches);
+    const profile = canonicalProfile({
+      username: "Alice",
+      emoji: 7,
+      aura: "rainbow",
+      nonce: 4,
+      totalManaPoints: 8,
+    });
+    const saved = {
+      id: profile.id,
+      rating: 1610,
+      nonce: 4,
+      totalManaPoints: 8,
+      win: false,
+      profileRevision: 5,
+    };
+    const ranked = {
+      id: scenario === "different server profile" ? "other" : profile.id,
+      rating: 1777,
+      nonce: scenario === "fewer games" ? 3 : 4,
+      totalManaPoints: scenario === "less mana" ? 7 : 8,
+      win: true,
+      profileRevision: scenario === "older server" ? 4 : 6,
+    };
+    let current = { ...saved, rating: 1440, profileRevision: 3 };
+    const h = make({
+      bootstrap: { ok: true, profile },
+      storage: {
+        getLoginId: () => "u",
+        getPlayerRatingSnapshot: () => current,
+      },
+    });
+    const pending = h.helper.read();
+    current = saved;
+    rememberServerRating({
+      ...canonicalProfile({ username: "Ranked" }),
+      ...ranked,
+    });
+    const expected = scenario === "newer server" ? ranked : saved;
+    assert.deepEqual((await pending).read(), {
+      ok: true,
+      profile: { ...profile, ...expected },
+    });
+  });
+}
+
+test("a fallback identity compares the snapshot from the start of its own request", async () => {
+  const profile = canonicalProfile({ username: "Alice", rating: 1590 });
+  let saved = {
+    id: profile.id,
+    rating: 1450,
+    nonce: profile.nonce,
+    totalManaPoints: profile.totalManaPoints,
+    win: false,
+    profileRevision: 3,
+  };
+  const h = make({
+    bootstrap: null,
+    fetch: async () => ({ ok: true, profile }),
+    storage: {
+      getLoginId: () => "u",
+      getPlayerRatingSnapshot: () => saved,
+    },
+  });
+  const pending = h.helper.read();
+  saved = { ...saved, rating: 1720, profileRevision: 4 };
+  const identity = await pending;
+  assert.deepEqual(identity.read(), { ok: true, profile });
+  saved = { ...saved, rating: 1600, profileRevision: 5 };
+  assert.deepEqual(identity.read(), {
+    ok: true,
+    profile: { ...profile, ...saved },
+  });
 });
 
 test("missing and unavailable seeds use read-only identity fallback", async () => {

@@ -134,6 +134,8 @@ export function unwrapMatchStateRpc<T>(
 export function decodeMatchStatePair(value: unknown): MatchStatePair {
   if (
     !record(value) ||
+    // Older rooms echo this field without checking or recovering settlement.
+    "forSettlement" in value ||
     typeof value.inviteId !== "string" ||
     typeof value.matchId !== "string" ||
     typeof value.playerId !== "string" ||
@@ -146,6 +148,12 @@ export function decodeMatchStatePair(value: unknown): MatchStatePair {
       value.ratingDisposition === undefined ||
       value.ratingDisposition === "waiting" ||
       value.ratingDisposition === "review"
+    ) ||
+    !(
+      value.settlementDisposition === undefined ||
+      value.settlementDisposition === "waiting" ||
+      value.settlementDisposition === "review" ||
+      value.settlementDisposition === "done"
     ) ||
     typeof value.epoch !== "number" ||
     typeof value.revision !== "number"

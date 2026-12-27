@@ -32,6 +32,12 @@ import { applyRetiredProfileMigrations } from "./profileTestMigrations.ts";
 
 const db = env.PROFILE_GAMES_DB;
 const uid = "a".repeat(28);
+const ratingRequest = {
+  inviteId: "auto_abcdefghijk",
+  matchId: "auto_abcdefghijk2",
+  playerId: uid,
+  opponentId: "b".repeat(28),
+};
 const inviteId = "invite-1";
 const eventId = "NN3eRzoZo80";
 const eventPath = `/events/snapshot?eventId=${eventId}`;
@@ -136,6 +142,7 @@ async function readOnlyFetch(input: Request, expectedGameplayCalls = 2) {
 
 it.each([
   ["/leaderboards/read", { type: "rating" }, { profiles: [] }],
+  ["/ratings/read", ratingRequest, { ...ratingRequest, state: "pending" }],
   ["/profiles/lookup", { kind: "profile", id: "missing" }, { profile: null }],
   [
     "/profiles/canonical-id",

@@ -1,3 +1,4 @@
+import type { MatchRatingStats } from "@mons/shared/ratings";
 import type { PlayerProfile } from "../connection/connectionModels";
 import { bindBoardColorChangeHandler } from "../content/boardStyleRuntimePort";
 import {
@@ -9,6 +10,7 @@ import {
   setCurrentBoardStyleSet,
 } from "../content/boardStyles";
 import { bindBoardReactionMetadataApi } from "../ui/controls/boardReactionPort";
+import { updateShinyCardRatings } from "../ui/shinyCardUiPort";
 import { updatePlayerMetadataWithProfile } from "../utils/playerMetadata";
 import { storage } from "../utils/storage";
 import { animatedMonsEnabled, setAnimatedMonsPreference } from "./boardImages";
@@ -80,6 +82,10 @@ export const hasMonsBoardDisplayAnimationRunning = () =>
   active?.hasMonsBoardDisplayAnimationRunning() ?? false;
 export const getPlayersEmojiId = () =>
   active?.getPlayersEmojiId() ?? storage.getPlayerEmojiId(1);
+export function refreshPlayerRatings(...players: MatchRatingStats[]) {
+  active?.recalculateDisplayNames();
+  for (const player of players) updateShinyCardRatings(player);
+}
 
 bindBoardReactionMetadataApi({
   showVoiceReactionText: (text, opponent) =>

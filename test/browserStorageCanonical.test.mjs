@@ -129,6 +129,74 @@ test("canonical storage uses only versioned keys and JSON strings", () => {
   }
 });
 
+const ratingSnapshot = {
+  id: "profile-one",
+  rating: 1610,
+  nonce: 13,
+  totalManaPoints: 42,
+  win: true,
+  profileRevision: 3,
+};
+
+function writeRatingFields() {
+  storage.setProfileId(ratingSnapshot.id);
+  storage.setPlayerRating(ratingSnapshot.rating);
+  storage.setPlayerNonce(ratingSnapshot.nonce);
+  storage.setPlayerTotalManaPoints(ratingSnapshot.totalManaPoints);
+}
+
+test("a rating snapshot is valid only for the exact stored owner, rating and counters", () => {
+  writeRatingFields();
+  assert.equal(storage.getPlayerRatingSnapshot(), null);
+  storage.setPlayerRatingSnapshot(ratingSnapshot);
+  assert.deepEqual(storage.getPlayerRatingSnapshot(), ratingSnapshot);
+  assert.deepEqual(
+    JSON.parse(raw("playerRatingSnapshot") ?? "null"),
+    ratingSnapshot,
+  );
+  for (const [key, changed] of /** @type {const} */ ([
+    ["profileId", "another-profile"],
+    ["playerRating", 1570],
+    ["playerNonce", 14],
+    ["playerTotalManaPoints", 43],
+  ])) {
+    const previous = raw(key);
+    assert.ok(previous);
+    put(key, JSON.stringify(changed));
+    assert.equal(storage.getPlayerRatingSnapshot(), null, key);
+    values.delete(applicationStorageKey(key));
+    assert.equal(storage.getPlayerRatingSnapshot(), null, key);
+    put(key, previous);
+    assert.deepEqual(storage.getPlayerRatingSnapshot(), ratingSnapshot);
+  }
+  storage.setPlayerRatingSnapshot(null);
+  assert.equal(storage.getPlayerRatingSnapshot(), null);
+  assert.equal(raw("playerRatingSnapshot"), undefined);
+});
+
+test("unversioned and malformed rating snapshots are ignored without rewriting", () => {
+  writeRatingFields();
+  const { profileRevision: _revision, ...unversioned } = ratingSnapshot;
+  values.set("playerRatingSnapshot", JSON.stringify(ratingSnapshot));
+  assert.equal(storage.getPlayerRatingSnapshot(), null);
+  writes.length = 0;
+  for (const serialized of [
+    "invalid JSON",
+    "null",
+    JSON.stringify(unversioned),
+    JSON.stringify({ ...ratingSnapshot, win: 1 }),
+    JSON.stringify({ ...ratingSnapshot, extra: true }),
+    ...[0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1, "3"].map((profileRevision) =>
+      JSON.stringify({ ...ratingSnapshot, profileRevision }),
+    ),
+  ]) {
+    put("playerRatingSnapshot", serialized);
+    assert.equal(storage.getPlayerRatingSnapshot(), null);
+    assert.equal(raw("playerRatingSnapshot"), serialized);
+  }
+  assert.deepEqual(writes, []);
+});
+
 test("canonical text rejects old raw text and primitive coercions without rewriting", () => {
   for (const serialized of [
     "profile-one",

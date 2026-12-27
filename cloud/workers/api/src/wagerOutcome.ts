@@ -109,20 +109,21 @@ export function resolveWagerMatchResult(
   return winner === "player" ? "win" : "gg";
 }
 
-async function readMatchPair(
-  inviteId: string,
+async function readSettlementPair(
+  { inviteId, matchId }: WagerKey,
   playerUid: string,
   opponentUid: string,
-  matchId: string,
   repository: Pick<GameplayRepository, "readMatchPair">,
+  forSettlement: boolean,
   signal?: AbortSignal,
-): Promise<[MatchRecord | null, MatchRecord | null]> {
+) {
   const pair = await repository.readMatchPair(
     {
       inviteId,
       matchId,
       playerId: playerUid,
       opponentId: opponentUid,
+      ...(forSettlement && { forSettlement: "wagers" }),
     },
     signal,
   );
@@ -132,10 +133,12 @@ async function readMatchPair(
       "failed-precondition",
       "match-result-unavailable",
     );
-  return [
-    parseMatchRecord(pair.playerMatch),
-    parseMatchRecord(pair.opponentMatch),
-  ];
+  return {
+    player: parseMatchRecord(pair.playerMatch),
+    opponent: parseMatchRecord(pair.opponentMatch),
+    disposition: pair.settlementDisposition,
+    imported: pair.revision === 0 && !pair.settlementDisposition,
+  };
 }
 
 export async function buildWagerClaim(
@@ -433,32 +436,45 @@ function matchesClaim(
 async function matchesQueuedResult(
   task: WagerSettlementRetryTask,
   repository: WagerWriteRepository,
-  repair?: SettlementRepair,
+  source?:
+    | SettlementRepair
+    | Extract<WagerSettlement, { kind: "proposals"; state: "pending" }>,
 ): Promise<boolean> {
   const { inviteId, matchId, resolution } = task;
-  const playerUid = resolution?.winnerUid ?? repair?.playerUid;
-  const opponentUid = resolution?.loserUid ?? repair?.opponentUid;
+  const refund = source?.kind === "proposals";
+  const [playerUid, opponentUid] = refund
+    ? source.releases.map(({ uid }) => uid)
+    : [
+        resolution?.winnerUid ?? source?.playerUid,
+        resolution?.loserUid ?? source?.opponentUid,
+      ];
   if (!playerUid || !opponentUid) return false;
+  const invite = readInviteDocument(
+    await repository.readInviteMetadata(inviteId),
+  );
+  if (!invite || !inviteMatchesParticipants(invite, playerUid, opponentUid))
+    return false;
+  const registered = isRegisteredMatch(invite, inviteId, matchId);
   if (
-    resolution &&
-    !inviteMatchesParticipants(
-      await registeredInvite(task, repository),
-      playerUid,
-      opponentUid,
-    )
+    !registered &&
+    (!refund ||
+      task.operationId !==
+        (await createOperationId("wager-settlement", inviteId, matchId)) ||
+      (resolution &&
+        !inviteMatchesParticipants(
+          invite,
+          resolution.winnerUid,
+          resolution.loserUid,
+        )))
   )
     return false;
   try {
-    const [player, opponent] = await readMatchPair(
-      inviteId,
-      playerUid,
-      opponentUid,
-      matchId,
-      repository,
-    );
-    if (!player || !opponent) return false;
+    const { player, opponent, imported, disposition } =
+      await readSettlementPair(task, playerUid, opponentUid, repository, true);
+    if (disposition || (registered && !imported) || !player || !opponent)
+      return false;
     const result = resolveWagerMatchResult(player, opponent);
-    return resolution ? result === "win" : result !== "none";
+    return resolution && !refund ? result === "win" : result !== "none";
   } catch (error) {
     if (
       error instanceof AuthApiFailure &&
@@ -472,12 +488,12 @@ async function matchesQueuedResult(
 
 async function reservationsForRelease(
   key: WagerKey,
-  settlement: WagerSettlement,
+  players: readonly string[],
 ) {
   return Object.fromEntries(
     await Promise.all(
-      settlement.releases.map(
-        async ({ uid }) => [uid, await reservationIdsFor(key, uid)] as const,
+      players.map(
+        async (uid) => [uid, await reservationIdsFor(key, uid)] as const,
       ),
     ),
   );
@@ -496,7 +512,11 @@ async function readWagerSettlementRetry(
       claim: ClaimWagerSettlementCommand;
       wager: DecodedWager | null;
     }
-  | { settlement: WagerSettlement; state: "pending"; ids: RoundReservations }
+  | {
+      settlement: Extract<WagerSettlement, { state: "pending" }>;
+      state: "pending";
+      ids: RoundReservations;
+    }
 > {
   if (
     parseInviteMatchIndex(task.inviteId, task.matchId) === null ||
@@ -519,7 +539,10 @@ async function readWagerSettlementRetry(
   if (settlement) {
     if (settlement.operationId !== task.operationId) return { state: "stale" };
     if (settlement.state === "pending" && wager) {
-      const ids = await reservationsForRelease(task, settlement);
+      const ids = await reservationsForRelease(
+        task,
+        settlement.releases.map(({ uid }) => uid),
+      );
       await assertWagerReservations(task, wager, ids, {
         reader: repository.wagers,
         operationId: task.operationId,
@@ -621,6 +644,11 @@ export async function resumeWagerSettlement(
       settlement = claimed;
     } else if (retry.state === "pending") {
       settlement = retry.settlement;
+      if (
+        settlement.kind === "proposals" &&
+        !(await matchesQueuedResult(task, repository, settlement))
+      )
+        return "stale";
     } else {
       return retry.state;
     }
@@ -678,6 +706,115 @@ function denyUnregisteredRound(): never {
   throw new AuthApiFailure(403, "permission-denied", "permission-denied");
 }
 
+function terminalWagerReason({ wager, resolutionMarker }: WagerReadSnapshot) {
+  return (!wager && !resolutionMarker) ||
+    wager?.settlement?.failureReason ===
+      WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
+    ? "no-wager"
+    : "already-resolved";
+}
+
+async function replayRoomWager(
+  key: WagerKey,
+  participants: {
+    playerUid: string;
+    opponentUid: string;
+    playerProfileId: string;
+    registered: boolean;
+  },
+  disposition: "waiting" | "done" | undefined,
+  repository: WagerWriteRepository,
+  { signal, assertMutationAllowed, now = Date.now }: WagerOutcomeDependencies,
+  requireResult: () => void,
+): Promise<WagerOutcomeResolveResponse> {
+  if (participants.registered && !disposition)
+    throw new AuthApiFailure(
+      409,
+      "failed-precondition",
+      "match-result-unavailable",
+    );
+  const snapshot = await repository.wagers.readWagerSnapshot(key, signal);
+  const { wager, resolutionMarker } = snapshot;
+  if (wager?.state === "blocked")
+    return { ok: false, reason: "manual-review-required" };
+  if (hasUncertainWagerMarker(wager, resolutionMarker))
+    throw new AuthApiFailure(503, "unavailable", "wager-settlement-uncertain");
+  if (!participants.registered && wager?.settlement?.state !== "completed")
+    denyUnregisteredRound();
+  if (
+    !canRepairWagerHolds(wager, resolutionMarker) ||
+    (!wager && !resolutionMarker && disposition === "waiting")
+  ) {
+    if (disposition === "done")
+      return { ok: false, reason: "manual-review-required" };
+    throw new AuthApiFailure(503, "unavailable", "wager-settlement-pending");
+  }
+  if (wager || disposition === "waiting") {
+    const [ids, operationId] = await Promise.all([
+      reservationsForRelease(key, [
+        participants.playerUid,
+        participants.opponentUid,
+      ]),
+      createOperationId("wager-settlement", key.inviteId, key.matchId),
+    ]);
+    if (wager) {
+      try {
+        await assertWagerReservations(key, wager, ids, {
+          reader: repository.wagers,
+          operationId,
+        });
+        if (!participants.registered) {
+          requireResult();
+          if (
+            wager.settlement?.operationId !== operationId ||
+            !wager.settlement.releases.every(({ uid }) =>
+              Object.hasOwn(ids, uid),
+            )
+          )
+            return { ok: false, reason: "manual-review-required" };
+          const repair = await planSettlementRepair(
+            key,
+            wager,
+            repository,
+            { operationId, reservationOperationIdsByUid: ids },
+            signal,
+          );
+          if (repair)
+            await repairLegacySettlement(
+              key,
+              repair,
+              repository,
+              now,
+              assertMutationAllowed,
+              signal,
+            );
+        }
+      } catch (error) {
+        if (error instanceof WagerReservationLineageError)
+          return { ok: false, reason: "manual-review-required" };
+        throw error;
+      }
+    }
+    if (disposition === "waiting") {
+      const holds = Object.entries(ids).flatMap(([uid, { send, accept }]) => [
+        { uid, operationId: send },
+        { uid, operationId: accept },
+      ]);
+      if (await repository.wagers.needsReservationRepair(holds, signal))
+        throw new AuthApiFailure(
+          503,
+          "unavailable",
+          "wager-settlement-pending",
+        );
+    }
+  }
+  return {
+    ok: true,
+    reason: terminalWagerReason(snapshot),
+    mining: await repository.getMiningSnapshot(participants.playerProfileId),
+  };
+}
+
 export async function resolveWagerOutcome(
   identity: RequestIdentity,
   request: WagerOutcomeResolveRequest,
@@ -694,28 +831,43 @@ export async function resolveWagerOutcome(
   if ("ok" in participants) {
     return participants;
   }
-  const [playerMatch, opponentMatch] = await readMatchPair(
-    request.inviteId,
+  const pair = await readSettlementPair(
+    request,
     participants.playerUid,
     participants.opponentUid,
-    request.matchId,
     repository,
+    participants.registered,
     dependencies.signal,
   );
+  const { player: playerMatch, opponent: opponentMatch } = pair;
   if (!playerMatch || !opponentMatch) {
     return { ok: false, reason: "match-not-found" };
   }
-  const result = (dependencies.resolveResult || resolveWagerMatchResult)(
-    playerMatch,
-    opponentMatch,
-  );
-  if (result === "none") {
-    throw new AuthApiFailure(
-      409,
-      "failed-precondition",
-      "match-result-unavailable",
+  if (pair.disposition === "review")
+    return { ok: false, reason: "manual-review-required" };
+  const requireResult = () => {
+    const result = (dependencies.resolveResult || resolveWagerMatchResult)(
+      playerMatch,
+      opponentMatch,
     );
-  }
+    if (result === "none")
+      throw new AuthApiFailure(
+        409,
+        "failed-precondition",
+        "match-result-unavailable",
+      );
+    return result;
+  };
+  if (!pair.imported)
+    return replayRoomWager(
+      request,
+      participants,
+      pair.disposition,
+      repository,
+      dependencies,
+      requireResult,
+    );
+  const result = requireResult();
   await dependencies.assertMutationAllowed?.();
 
   const resolution: WagerSettlementResolution =
@@ -825,11 +977,7 @@ export async function settleVerifiedWager(
         dependencies.assertMutationAllowed,
         dependencies.signal,
       );
-    return (!wager && !resolutionMarker) ||
-      wager?.settlement?.failureReason ===
-        WAGER_SETTLEMENT_INSUFFICIENT_MATERIALS_REASON
-      ? "no-wager"
-      : "already-resolved";
+    return terminalWagerReason(snapshot);
   }
   if (!settlement) {
     if (wager?.agreementOperation?.reservationLineageReady === false)

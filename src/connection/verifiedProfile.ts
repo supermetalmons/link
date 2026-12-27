@@ -40,4 +40,5 @@ export function applyVerifiedProfile(
     uid,
     options,
   );
+  connection.onVerifiedProfileApplied(uid, profile);
 }

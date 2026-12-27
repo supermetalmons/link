@@ -4,7 +4,13 @@ import {
   GameplayApiError,
   type MatchCommandOptions,
 } from "../services/gameplayApi";
+import type { SessionUser } from "../session/sessionAuth";
+import type { PlayerProfile } from "./connectionModels";
 import { matchPairState } from "./matchCompletion";
+import {
+  refreshMatchProfiles,
+  type RatingSession,
+} from "./matchProfileRefresh";
 import type {
   MatchRuntimeContext,
   WritableMatchRuntimeContext,
@@ -29,6 +35,7 @@ export type LiveMatchCommandDependencies = {
   wagers: Pick<WagerClient, "trackMatchEnd" | "cancelProvisionalEnd">;
   ensureAuthenticated(): Promise<void>;
   isProfileActor(): boolean;
+  ratingProfile(): PlayerProfile | undefined;
   refreshAfterMatch(): void;
   logContextEvent(event: string, payload: Record<string, unknown>): void;
 };
@@ -36,6 +43,18 @@ export type LiveMatchCommandDependencies = {
 type TokenProvider = ReturnType<
   MoveJournalSession["transport"]["tokenProvider"]
 >;
+
+type RatingState =
+  | "initial"
+  | "playing"
+  | "done"
+  | NonNullable<ReturnType<typeof refreshMatchProfiles>>;
+
+type RatingRecovery = {
+  opponentUid: string;
+  user: SessionUser | null;
+  state: RatingState;
+};
 
 class StaleMatchCommand extends GameplayApiError {
   constructor() {
@@ -50,7 +69,8 @@ function writable(
 }
 
 export function createLiveMatchCommands(
-  session: MoveJournalSession & { opponentId(actorUid: string): string },
+  session: MoveJournalSession &
+    RatingSession & { opponentId(actorUid: string): string },
   deps: LiveMatchCommandDependencies,
 ) {
   if (!writable(session.context)) return null;
@@ -61,6 +81,32 @@ export function createLiveMatchCommands(
   const scope = moveScope(context);
   const key = moveDeliveryStorageKey(scope);
   let checkedCompletionRevision = -1;
+  let ratings: RatingState = "initial";
+  let ratingUser: SessionUser | null = null;
+
+  function isRatingSessionActive() {
+    return (
+      isActive() &&
+      (ratingUser === null || ratingUser === services.sessionAuth.currentUser)
+    );
+  }
+
+  function refreshProfiles() {
+    if (
+      typeof ratings !== "string" ||
+      ratings === "done" ||
+      !isRatingSessionActive() ||
+      !deps.isProfileActor()
+    )
+      return;
+    ratingUser = services.sessionAuth.currentUser;
+    ratings =
+      refreshMatchProfiles(
+        session,
+        session.opponentId(actorUid),
+        deps.ratingProfile,
+      ) ?? "done";
+  }
 
   function observeCompletion(snapshot: MatchSyncSnapshot) {
     if (
@@ -73,8 +119,10 @@ export function createLiveMatchCommands(
     const phase = matchPairState(snapshot);
     if (phase === "completed") {
       wagers.trackMatchEnd(context);
+      if (!initial || ratings === "playing") refreshProfiles();
       return;
     }
+    if (ratings === "initial") ratings = "playing";
     if (!initial || phase !== "ongoing") return;
     const actor =
       actorUid === snapshot.hostPlayerId
@@ -276,11 +324,47 @@ export function createLiveMatchCommands(
     const token = tokenProvider();
     if ((await write) === false) return;
     token.assertCurrentUser();
-    if (isActive()) deps.refreshAfterMatch();
+    if (isActive()) {
+      refreshProfiles();
+      deps.refreshAfterMatch();
+    }
   }
 
   return {
     context,
+    get ratingRecovery(): RatingRecovery | undefined {
+      if (!isRatingSessionActive()) return undefined;
+      return {
+        opponentUid: session.opponentId(actorUid),
+        user: ratingUser,
+        state: ratings,
+      };
+    },
+    resumeRatings(previous: RatingRecovery) {
+      const opponentUid = session.opponentId(actorUid);
+      if (previous.opponentUid !== opponentUid) {
+        if (
+          context.role === "host" &&
+          !previous.opponentUid &&
+          previous.state === "playing"
+        )
+          ratings = "playing";
+        return;
+      }
+      ratingUser = previous.user;
+      ratings = previous.state;
+      if (
+        typeof ratings !== "string" &&
+        !ratings.resume(session, deps.ratingProfile)
+      )
+        ratings = "done";
+    },
+    onProfileReady() {
+      if (ratings === "awaiting-profile") refreshProfiles();
+    },
+    startRematch() {
+      if (ratings === "initial") ratings = "playing";
+    },
     observeCompletion,
     afterMoves,
     startTimer,

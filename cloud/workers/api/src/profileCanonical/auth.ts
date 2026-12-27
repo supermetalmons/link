@@ -19,7 +19,6 @@ import {
   type AuthOperationRow,
   type CanonicalAuthRecoverySnapshot,
   type CanonicalProfileSnapshot,
-  type CanonicalPublicProfileSnapshot,
   type CanonicalProfileAggregateSnapshot,
   CANONICAL_PROFILE_INTERNAL_REDIRECT_LIMIT,
   type CanonicalOwnershipResolutionRow,
@@ -34,6 +33,8 @@ import {
 import { record, nonempty, safeInteger, nullableString } from "./validation.ts";
 import {
   CANONICAL_PUBLIC_PROFILE_COLUMNS,
+  publicProfileProjection,
+  type PublicProfileRead,
   resolveCanonicalProfile,
   resolveCanonicalPublicProfile,
   parseCanonicalPublicProfileRow,
@@ -98,10 +99,13 @@ export async function readCanonicalProfileByLogin(
 export async function readCanonicalPublicProfileByLogin(
   db: D1Database,
   loginUid: string,
-): Promise<CanonicalPublicProfileSnapshot | null> {
+  includeProfileRevision = false,
+): Promise<PublicProfileRead | null> {
+  const { columns, parse } = publicProfileProjection(includeProfileRevision);
   const row = await db
     .prepare(
-      `SELECT ${CANONICAL_PUBLIC_PROFILE_COLUMNS.split(",")
+      `SELECT ${columns
+        .split(",")
         .map((column) => `profile.${column.trim()}`)
         .join(", ")},
               owner.login_uid AS lookup_login_uid,
@@ -128,10 +132,16 @@ export async function readCanonicalPublicProfileByLogin(
     updated_at_ms: row.lookup_updated_at_ms,
   });
   if (row.lookup_merge_source_profile_id !== null) {
-    return resolveCanonicalPublicProfile(db, owner.profileId);
+    return resolveCanonicalPublicProfile(
+      db,
+      owner.profileId,
+      CANONICAL_PROFILE_INTERNAL_REDIRECT_LIMIT,
+      "throw",
+      includeProfileRevision,
+    );
   }
   if (row.profile_id === null) return null;
-  const profile = parseCanonicalPublicProfileRow(row);
+  const profile = parse(row);
   if (profile.state === "retiring") throw new CanonicalProfileCorruption();
   return profile;
 }

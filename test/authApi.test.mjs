@@ -1,5 +1,11 @@
-import { required } from "./fixtures/canonicalData.mjs";
-import { canonicalAppearance } from "./fixtures/canonicalData.mjs";
+import {
+  required,
+  canonicalAppearance,
+  canonicalProfile,
+} from "./fixtures/canonicalData.mjs";
+import { rememberServerRating } from "../src/utils/playerRatings.ts";
+import { resetPlayerMetadataCaches } from "../src/utils/playerMetadataCache.ts";
+import { storage } from "../src/utils/storage.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -14,6 +20,8 @@ const {
   completeXRedirectAuthViaApi,
   createUserBoundAuthTokenProvider,
   getLinkedAuthMethodsViaApi,
+  hydrateLoginProfile,
+  isCurrentLoginResponse,
   syncProfileViaApi,
   unlinkAuthMethodViaApi,
   verifyAppleTokenViaApi,
@@ -143,6 +151,99 @@ test("a missing profile sync route never retries through the retired alias", asy
     },
   );
   assert.deepEqual(attempts, ["https://api.mons.link/auth/profile/sync"]);
+});
+
+/** @param {import("../src/services/authApi.ts").AuthTokenProvider} [provider] */
+async function verifiedLogin(provider = async () => "session-token") {
+  globalThis.fetch = async () =>
+    jsonResponse({
+      ok: true,
+      uid: "login-1",
+      profileId: "profile-1",
+      username: null,
+      linkedMethods: { apple: true, eth: false, sol: false, x: false },
+      appleLinked: true,
+      ...canonicalAppearance(),
+      opId: "operation-1",
+    });
+  const result = await verifyAppleTokenViaApi(
+    {
+      intentId: "intent-apple",
+      idToken: "apple-token",
+      consentSource: "signin",
+      emoji: 1,
+      aura: "none",
+    },
+    provider,
+  );
+  assert.ok(result.ok);
+  return result;
+}
+
+test("a login response keeps stats confirmed after its request began", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const player = canonicalProfile({ id: "profile-1" });
+  const result = await verifiedLogin();
+  const confirmed = { ...player, rating: 1611, win: true };
+  rememberServerRating(confirmed);
+  assert.deepEqual(hydrateLoginProfile(result, player), confirmed);
+  assert.equal(result.rating, undefined);
+});
+
+for (const [scenario, keepSaved] of /** @type {const} */ ([
+  ["same counters", true],
+  ["newer saved counters", true],
+  ["unchanged storage", false],
+  ["different login", false],
+  ["different profile", false],
+  ["newer verified game count", false],
+  ["newer verified mana", false],
+  ["unavailable storage", false],
+])) {
+  test(`interactive sign-in reconciles a saved rating (${scenario})`, async (t) => {
+    t.after(resetPlayerMetadataCaches);
+    const player = canonicalProfile({
+      id: "profile-1",
+      username: "Verified name",
+      nonce: scenario === "newer verified game count" ? 5 : 4,
+      totalManaPoints: scenario === "newer verified mana" ? 9 : 8,
+    });
+    const saved = {
+      id: scenario === "different profile" ? "another" : player.id,
+      rating: 1610,
+      nonce: scenario === "newer saved counters" ? 5 : 4,
+      totalManaPoints: 8,
+      win: false,
+      profileRevision: 5,
+    };
+    let current =
+      scenario === "unchanged storage" || scenario === "newer saved counters"
+        ? saved
+        : { ...saved, rating: 1400, profileRevision: 3 };
+    t.mock.method(storage, "getLoginId", () =>
+      scenario === "different login" ? "another" : "login-1",
+    );
+    t.mock.method(storage, "getPlayerRatingSnapshot", () => {
+      if (scenario === "unavailable storage") throw new Error("unavailable");
+      return current;
+    });
+    const result = await verifiedLogin();
+    current = saved;
+    assert.deepEqual(
+      hydrateLoginProfile(result, player),
+      keepSaved ? { ...player, ...saved } : player,
+    );
+  });
+}
+
+test("a replacement session for the same login invalidates a verified reply before application", async () => {
+  let user = { uid: "login-1", getIdToken: async () => "token" };
+  const result = await verifiedLogin(
+    createUserBoundAuthTokenProvider(user, () => user),
+  );
+  assert.equal(isCurrentLoginResponse(result), true);
+  user = { ...user };
+  assert.equal(isCurrentLoginResponse(result), false);
 });
 
 test("auth mutation clients use exact Worker routes and preserve typed responses", async () => {

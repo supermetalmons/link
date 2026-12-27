@@ -292,7 +292,7 @@ export function attachMemoryWagerFrozenStore(
       (async (input, signal) => ({
         ...input,
         epoch: 1,
-        revision: 1,
+        revision: 0,
         claim: null,
         playerMatch: (await repository.readState(
           `players/${input.playerId}/matches/${input.matchId}`,

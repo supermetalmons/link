@@ -7,6 +7,7 @@ import {
 } from "../gameplayCoordinationD1.ts";
 import type { GameplayRepository } from "../gameplayRepository.ts";
 import type { RatingRepository } from "../ratingContracts.ts";
+import type { readMatchRatings } from "../ratingCompletionD1.ts";
 import type {
   StartMatchTimerDependencies,
   ClaimMatchVictoryByTimerDependencies,
@@ -42,6 +43,7 @@ export type GameplayRouteDependencies = {
   repository?: GameplayRepository;
   rating?: Partial<RatingUpdateDependencies>;
   ratingRepository?: RatingRepository;
+  readMatchRatings?: typeof readMatchRatings;
   timer?: Partial<
     StartMatchTimerDependencies & ClaimMatchVictoryByTimerDependencies
   >;

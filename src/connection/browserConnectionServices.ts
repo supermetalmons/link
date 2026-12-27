@@ -43,6 +43,7 @@ import {
 import {
   getPlayersEmojiId,
   didGetPlayerProfile,
+  refreshPlayerRatings,
   setupPlayerId,
 } from "../game/board";
 import { storage } from "../utils/storage";
@@ -63,6 +64,7 @@ import {
   surrenderMatchViaApi,
   submitMoveViaApi,
   proposeRematchViaApi,
+  readMatchRatingsViaApi,
   readMatchSnapshotViaApi,
 } from "../services/gameplayApi";
 import { profilesForUids } from "../utils/playerMetadataCache";
@@ -160,8 +162,10 @@ export const browserServices = {
   readInviteMetadataViaApi,
   readInviteRoleViaApi,
   readMatchPresentationViaApi,
+  readMatchRatingsViaApi,
   readMatchSnapshotViaApi,
   readMatchSyncViaApi,
+  refreshPlayerRatings,
   sessionAuth,
   setupPlayerId,
   startMatchTimerViaApi,

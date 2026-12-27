@@ -120,4 +120,4 @@ export type MatchWagerState = {
   resolved?: PublicWagerResolution | null;
 };
 
-export type PlayerProfile = SharedPlayerProfile;
+export type PlayerProfile = SharedPlayerProfile & { profileRevision?: number };

@@ -9,12 +9,20 @@ import type { Aura } from "@mons/shared/appearance";
 import type {
   LeaderboardReadType,
   ProfileCustomizationUpdateRequest,
+  ReadablePlayerProfile,
 } from "@mons/shared/profiles";
 import type { UsernameEditResponse } from "@mons/shared/usernames";
+import type { MatchRatingStats } from "@mons/shared/ratings";
 import type { AuthTokenProvider } from "../services/apiTransport";
+import type { SessionUser } from "../session/sessionAuth";
 import type { PlayerProfile } from "./connectionModels";
 import { resolvePlayerProfileWithRetry } from "./playerProfileLookup";
 import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
+import {
+  applyRating,
+  captureRatingRead,
+  rememberServerRating,
+} from "../utils/playerRatings";
 
 type BoundAuthTokenProvider = AuthTokenProvider & {
   readonly assertCurrentUser: () => void;
@@ -32,9 +40,14 @@ export type ProfileClientApi = Pick<
 
 export type ProfileClientDependencies = {
   ensureAuthenticated: () => Promise<void>;
+  getCurrentUser: () => SessionUser | null;
+  getVerifiedProfile?: () => PlayerProfile | undefined;
   getAuthApiToken: AuthTokenProvider;
   getUserBoundAuthTokenProvider: () => BoundAuthTokenProvider;
   getLocalProfileId: () => string | null;
+  getPlayerRatingSnapshot?: (
+    profileId?: string,
+  ) => Required<MatchRatingStats> | null;
   getStoredEmojiAura: () => Aura;
   invalidateInitialIdentity: () => void;
   api: ProfileClientApi;
@@ -55,6 +68,13 @@ export class ProfileClient {
     this.dependencies = dependencies;
   }
 
+  private captureRatings() {
+    return captureRatingRead(
+      this.dependencies.getPlayerRatingSnapshot?.(),
+      this.dependencies.getVerifiedProfile,
+    );
+  }
+
   private async readLoginProfile(loginId: string, token: AuthTokenProvider) {
     const revision = nextMiningRevision();
     const profile = await this.dependencies.api.getProfileByLoginIdViaApi(
@@ -65,9 +85,33 @@ export class ProfileClient {
     return profile;
   }
 
-  public async getProfileByLoginId(loginId: string): Promise<PlayerProfile> {
+  private async readPublicProfile<T extends ReadablePlayerProfile | null>(
+    read: (token: AuthTokenProvider) => Promise<T>,
+  ): Promise<T> {
+    const generation = this.profileGeneration;
+    const { getCurrentUser } = this.dependencies;
+    const initialUser = getCurrentUser();
     await this.dependencies.ensureAuthenticated();
-    return this.readLoginProfile(loginId, this.dependencies.getAuthApiToken);
+    const user = initialUser ?? getCurrentUser();
+    const ratings = this.captureRatings();
+    const profile = await read(this.dependencies.getAuthApiToken);
+    if (
+      !profile ||
+      !user ||
+      user !== getCurrentUser() ||
+      generation !== this.profileGeneration
+    )
+      return profile;
+    return ratings.publish(
+      profile,
+      this.dependencies.getPlayerRatingSnapshot?.(profile.id),
+    );
+  }
+
+  public async getProfileByLoginId(loginId: string): Promise<PlayerProfile> {
+    return this.readPublicProfile((token) =>
+      this.readLoginProfile(loginId, token),
+    );
   }
 
   public async getProfileById(
@@ -77,10 +121,8 @@ export class ProfileClient {
     if (!normalizedProfileId) {
       return null;
     }
-    await this.dependencies.ensureAuthenticated();
-    return this.dependencies.api.getProfileByIdViaApi(
-      normalizedProfileId,
-      this.dependencies.getAuthApiToken,
+    return this.readPublicProfile((token) =>
+      this.dependencies.api.getProfileByIdViaApi(normalizedProfileId, token),
     );
   }
 
@@ -114,12 +156,20 @@ export class ProfileClient {
       loginId,
       {
         getProfileByLoginId: async (playerLoginId) => {
+          const ratings = this.captureRatings();
           const profile = await this.readLoginProfile(
             playerLoginId,
             tokenProvider,
           );
           tokenProvider.assertCurrentUser();
-          return profile;
+          if (!isCurrent()) return profile;
+          const saved = this.dependencies.getPlayerRatingSnapshot?.(profile.id);
+          const { value, fromVerified } = ratings.reconcile(profile, saved);
+          const identity = this.dependencies.getVerifiedProfile?.();
+          rememberServerRating(profile, value, identity);
+          if (identity?.id !== profile.id || !ratings.predates(identity))
+            return value;
+          return fromVerified ? identity : applyRating(identity, value);
         },
       },
       isCurrent,
@@ -142,10 +192,14 @@ export class ProfileClient {
 
     let pending = this.pendingLeaderboards.get(type);
     if (!pending) {
-      pending = this.dependencies.api.readLeaderboardViaApi(
-        type,
-        this.dependencies.getAuthApiToken,
-      );
+      const ratings = this.captureRatings();
+      pending = this.dependencies.api
+        .readLeaderboardViaApi(type, this.dependencies.getAuthApiToken)
+        .then((profiles) => {
+          this.assertLeaderboardRequestCurrent(generation);
+          const saved = this.dependencies.getPlayerRatingSnapshot?.();
+          return profiles.map((profile) => ratings.publish(profile, saved));
+        });
       this.pendingLeaderboards.set(type, pending);
     }
     try {

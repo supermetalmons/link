@@ -41,7 +41,7 @@ import {
 import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
 type LeaderboardReadResponse = ApiResponse<"POST /leaderboards/read">;
 type ProfileCustomizationUpdateResponse = ApiResponse<"POST /profiles/custom">;
-type ProfileLookupResponse = ApiResponse<"POST /profiles/lookup">;
+type ProfileLookupWireResponse = ApiResponse<"POST /profiles/lookup">;
 type CanonicalIdResponse = ApiResponse<"POST /profiles/canonical-id">;
 type UsernameEditResponse = ApiResponse<"POST /profiles/username">;
 
@@ -295,9 +295,12 @@ export async function handleProfileRoute(
         }
         const profile =
           body.kind === "login"
-            ? await repository.getProfileByLoginId(id)
-            : await repository.getProfileById(id);
-        const response: ProfileLookupResponse = { ok: true, profile };
+            ? await repository.getProfileByLoginId(
+                id,
+                body.includeProfileRevision,
+              )
+            : await repository.getProfileById(id, body.includeProfileRevision);
+        const response: ProfileLookupWireResponse = { ok: true, profile };
         return authJsonResponse<`POST ${typeof pathname}`, 200>(
           response,
           200,
@@ -315,7 +318,10 @@ export async function handleProfileRoute(
         }
         const response: LeaderboardReadResponse = {
           ok: true,
-          profiles: await repository.readLeaderboard(body.type),
+          profiles: await repository.readLeaderboard(
+            body.type,
+            body.includeProfileRevision,
+          ),
         };
         return authJsonResponse<`POST ${typeof pathname}`, 200>(
           response,

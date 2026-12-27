@@ -7,13 +7,16 @@ import {
   useState,
 } from "react";
 import { createEmptyMaterials } from "@mons/shared/mining";
-import type {
-  PlayerProfile,
-  MiningMaterialName,
-} from "../connection/connectionModels";
+import type { MatchRatingStats } from "@mons/shared/ratings";
+import type { PlayerProfile } from "../connection/connectionModels";
 import { flushDeferredProfilePresentation } from "../connection/deferredProfilePresentation";
 import { resolveENS } from "../utils/ensResolver";
 import { getStashedPlayerProfile } from "../utils/playerMetadata";
+import {
+  getNewerRating,
+  observeLocalRating,
+  subscribeToRatings,
+} from "../utils/playerRatings";
 import { storage } from "../utils/storage";
 import {
   leaderboardCache,
@@ -31,6 +34,57 @@ type UseLeaderboardOptions = {
   leaderboardType: LeaderboardType;
 };
 
+function localStats(
+  id: string,
+  source?: PlayerProfile | MatchRatingStats,
+): MatchRatingStats {
+  return {
+    id,
+    ...(source?.profileRevision !== undefined && {
+      profileRevision: source.profileRevision,
+    }),
+    nonce: source?.nonce ?? storage.getPlayerNonce(-1),
+    rating: source?.rating ?? storage.getPlayerRating(1500),
+    win: source?.win ?? true,
+    totalManaPoints:
+      source?.totalManaPoints ?? storage.getPlayerTotalManaPoints(0),
+  };
+}
+
+function localEntry(
+  profile: PlayerProfile | undefined,
+  stats: MatchRatingStats,
+  cached?: LeaderboardEntry,
+): LeaderboardEntry {
+  const row = createLeaderboardEntry({
+    ...stats,
+    emoji: profile?.emoji ?? storage.getPlayerEmojiId(1),
+    aura: profile?.aura ?? storage.getPlayerEmojiAura("none"),
+    cardBackgroundId:
+      profile?.cardBackgroundId ?? storage.getCardBackgroundId(30),
+    cardSubtitleId: profile?.cardSubtitleId ?? storage.getCardSubtitleId(0),
+    profileCounter: profile?.profileCounter ?? storage.getProfileCounter("gp"),
+    profileMons: profile ? profile.profileMons : storage.getProfileMons(null),
+    cardStickers: profile?.cardStickers ?? storage.getCardStickers({}),
+    username: profile?.username ?? (storage.getUsername("") || null),
+    eth: profile?.eth ?? (storage.getEthAddress("") || null),
+    sol: profile?.sol ?? (storage.getSolAddress("") || null),
+    ...(profile?.completedProblemIds === undefined
+      ? {}
+      : { completedProblemIds: profile.completedProblemIds }),
+    ...(profile?.isTutorialCompleted === undefined
+      ? {}
+      : { isTutorialCompleted: profile.isTutorialCompleted }),
+    mining: profile?.mining ?? {
+      lastRockDate: storage.getMiningLastRockDate(null),
+      materials: storage.getMiningMaterials(createEmptyMaterials()),
+    },
+  });
+  row.isLocalFallback = true;
+  if (row.eth && row.eth === cached?.eth) row.ensName = cached.ensName ?? null;
+  return row;
+}
+
 export const useLeaderboard = ({
   show,
   leaderboardType,
@@ -40,124 +94,176 @@ export const useLeaderboard = ({
   );
   const [failedType, setFailedType] = useState<LeaderboardType | null>(null);
   const [attempt, retry] = useReducer((value: number) => value + 1, 0);
-  const currentFetchRef = useRef<number>(0);
   const currentProfileId = storage.getProfileId("");
   const currentLoginId = storage.getLoginId("");
+  const localRating = useRef<{
+    profile: PlayerProfile | undefined;
+    stats: MatchRatingStats;
+  } | null>(null);
 
-  const getCurrentPlayerEntry = useCallback((): LeaderboardEntry | null => {
-    if (!currentProfileId) return null;
-    flushDeferredProfilePresentation();
-    const storedUsername = storage.getUsername("");
-    const storedEth = storage.getEthAddress("");
-    const storedSol = storage.getSolAddress("");
-    const storedEmoji = storage.getPlayerEmojiId(1);
-    const storedAura = storage.getPlayerEmojiAura("none");
-    const storedMaterials = storage.getMiningMaterials(
-      createEmptyMaterials(),
-    ) as Record<MiningMaterialName, number>;
-    const storedMining = {
-      lastRockDate: storage.getMiningLastRockDate(null),
-      materials: { ...createEmptyMaterials(), ...storedMaterials },
+  const isCurrentPlayer = useCallback(
+    (id: string) => {
+      try {
+        return (
+          !!currentProfileId &&
+          id === currentProfileId &&
+          storage.getProfileId("") === id &&
+          storage.getLoginId("") === currentLoginId
+        );
+      } catch {
+        return false;
+      }
+    },
+    [currentProfileId, currentLoginId],
+  );
+
+  const readLocalPlayer = useCallback(() => {
+    const stashed = getStashedPlayerProfile(currentLoginId);
+    const profile = stashed?.id === currentProfileId ? stashed : undefined;
+    const saved = storage.getPlayerRatingSnapshot();
+    const stats = localStats(currentProfileId, profile ?? saved ?? undefined);
+    const previous = localRating.current;
+    if (
+      previous &&
+      previous.profile === profile &&
+      previous.stats.id === stats.id &&
+      previous.stats.profileRevision === stats.profileRevision &&
+      previous.stats.rating === stats.rating &&
+      previous.stats.win === stats.win &&
+      previous.stats.nonce === stats.nonce &&
+      previous.stats.totalManaPoints === stats.totalManaPoints
+    )
+      return { ...previous, saved };
+    localRating.current = {
+      profile,
+      stats: observeLocalRating(stats, profile),
     };
-    const stashedProfile = currentLoginId
-      ? getStashedPlayerProfile(currentLoginId)
-      : undefined;
-    const profile =
-      stashedProfile && stashedProfile.id === currentProfileId
-        ? stashedProfile
-        : undefined;
-    const mergedProfile: PlayerProfile = {
-      id: currentProfileId,
-      nonce: profile?.nonce ?? storage.getPlayerNonce(-1),
-      rating: profile?.rating ?? storage.getPlayerRating(1500),
-      win: profile?.win ?? true,
-      emoji: profile?.emoji ?? storedEmoji,
-      aura: profile?.aura ?? storedAura,
-      totalManaPoints:
-        profile?.totalManaPoints ?? storage.getPlayerTotalManaPoints(0),
-      cardBackgroundId:
-        profile?.cardBackgroundId ?? storage.getCardBackgroundId(30),
-      cardSubtitleId: profile?.cardSubtitleId ?? storage.getCardSubtitleId(0),
-      profileCounter:
-        profile?.profileCounter ?? storage.getProfileCounter("gp"),
-      profileMons: profile ? profile.profileMons : storage.getProfileMons(null),
-      cardStickers: profile?.cardStickers ?? storage.getCardStickers({}),
-      username: profile?.username ?? (storedUsername ? storedUsername : null),
-      eth: profile?.eth ?? (storedEth ? storedEth : null),
-      sol: profile?.sol ?? (storedSol ? storedSol : null),
-      ...(profile?.completedProblemIds === undefined
-        ? {}
-        : { completedProblemIds: profile.completedProblemIds }),
-      ...(profile?.isTutorialCompleted === undefined
-        ? {}
-        : { isTutorialCompleted: profile.isTutorialCompleted }),
-      mining: profile?.mining ?? storedMining,
-    };
-    return { ...createLeaderboardEntry(mergedProfile), isLocalFallback: true };
-  }, [currentProfileId, currentLoginId]);
+    return { ...localRating.current, saved };
+  }, [currentLoginId, currentProfileId]);
+
+  const currentEntry = useCallback(
+    (cached?: LeaderboardEntry) => {
+      if (!isCurrentPlayer(cached?.id ?? currentProfileId)) return null;
+      flushDeferredProfilePresentation();
+      const { profile, stats, saved } = readLocalPlayer();
+      return localEntry(profile, getNewerRating(stats, saved) ?? stats, cached);
+    },
+    [currentProfileId, isCurrentPlayer, readLocalPlayer],
+  );
+
+  const refreshEntry = useCallback(
+    (row: LeaderboardEntry) => {
+      if (row.isLocalFallback) return currentEntry(row);
+      const stats = getNewerRating(
+        row.profile,
+        isCurrentPlayer(row.id) ? storage.getPlayerRatingSnapshot() : null,
+      );
+      if (!stats) return row;
+      const { profileRevision: _revision, ...profile } = row.profile;
+      return {
+        ...createLeaderboardEntry({ ...profile, ...stats }),
+        ensName: row.ensName ?? null,
+      };
+    },
+    [currentEntry, isCurrentPlayer],
+  );
+
+  const publish = useCallback(
+    (rows: LeaderboardEntry[]) => {
+      leaderboardCache.set(leaderboardType, rows);
+      setData(rows);
+    },
+    [leaderboardType],
+  );
+
+  const refreshPlayer = useCallback(
+    (id: string) => {
+      const rows = leaderboardCache.get(leaderboardType);
+      const cached = rows?.find((row) => row.id === id);
+      if (!rows || !cached) return null;
+      const next = refreshEntry(cached);
+      if (next && next !== cached)
+        publish(rows.map((row) => (row === cached ? next : row)));
+      return next;
+    },
+    [leaderboardType, publish, refreshEntry],
+  );
 
   useLayoutEffect(() => {
-    setData(leaderboardCache.get(leaderboardType) ?? null);
-  }, [leaderboardType]);
+    localRating.current = null;
+  }, [currentLoginId, currentProfileId]);
+
+  useLayoutEffect(() => {
+    const cached = leaderboardCache.get(leaderboardType);
+    if (show && cached) publish(cached.map((row) => refreshEntry(row) ?? row));
+    else setData(cached ?? null);
+    if (show) return subscribeToRatings(({ id }) => refreshPlayer(id));
+  }, [show, leaderboardType, refreshEntry, refreshPlayer, publish]);
 
   useEffect(() => {
     setFailedType(null);
-    if (!show) {
-      currentFetchRef.current += 1;
-      return;
-    }
-
-    const fetchId = ++currentFetchRef.current;
+    if (!show) return;
+    let active = true;
+    if (isCurrentPlayer(currentProfileId)) readLocalPlayer();
 
     getLeaderboardProfiles(leaderboardType)
       .then((profiles) => {
-        if (fetchId !== currentFetchRef.current) return;
+        if (!active) return;
+        const rows = profilesToLeaderboardEntries(profiles).map(
+          (row) => refreshEntry(row) ?? row,
+        );
+        const own = currentEntry(
+          leaderboardCache
+            .get(leaderboardType)
+            ?.find((row) => row.id === currentProfileId),
+        );
+        if (own && !rows.some((row) => row.id === own.id)) rows.push(own);
+        publish(rows);
 
-        const leaderboardData = profilesToLeaderboardEntries(profiles);
-        const currentEntry = getCurrentPlayerEntry();
-        const displayLeaderboardData =
-          currentEntry &&
-          !leaderboardData.some((entry) => entry.id === currentEntry.id)
-            ? [...leaderboardData, currentEntry]
-            : leaderboardData;
-        leaderboardCache.set(leaderboardType, displayLeaderboardData);
-        setData(displayLeaderboardData);
-
-        displayLeaderboardData.forEach((entry, index) => {
-          if (entry.eth && !entry.username) {
-            void resolveENS(entry.eth).then((ensName) => {
-              if (!ensName || fetchId !== currentFetchRef.current) {
-                return;
-              }
-              setData((prevData) => {
-                if (
-                  !prevData ||
-                  fetchId !== currentFetchRef.current ||
-                  index >= prevData.length
-                ) {
-                  return prevData;
-                }
-                const newData = [...prevData];
-                newData[index] = { ...newData[index]!, ensName };
-                leaderboardCache.set(leaderboardType, newData);
-                return newData;
-              });
+        rows.forEach((entry, index) => {
+          if (!entry.eth || entry.username) return;
+          void resolveENS(entry.eth).then((ensName) => {
+            if (!active || !ensName) return;
+            setData((previous) => {
+              const row = previous?.[index];
+              if (
+                !active ||
+                !previous ||
+                row?.id !== entry.id ||
+                row.eth !== entry.eth
+              )
+                return previous;
+              const updated = [...previous];
+              updated[index] = { ...row, ensName };
+              leaderboardCache.set(leaderboardType, updated);
+              return updated;
             });
-          }
+          });
         });
       })
       .catch((error) => {
-        if (fetchId !== currentFetchRef.current) return;
+        if (!active) return;
         setFailedType(leaderboardType);
         console.error("Failed to fetch leaderboard data:", error);
       });
     return () => {
-      currentFetchRef.current += 1;
+      active = false;
     };
-  }, [show, leaderboardType, getCurrentPlayerEntry, attempt]);
+  }, [
+    show,
+    leaderboardType,
+    currentProfileId,
+    currentEntry,
+    isCurrentPlayer,
+    readLocalPlayer,
+    refreshEntry,
+    publish,
+    attempt,
+  ]);
 
   return {
     data,
+    resolveCardEntry: (row: LeaderboardEntry) => refreshPlayer(row.id),
     currentProfileId,
     currentLoginId,
     retry: show && !data && failedType === leaderboardType ? retry : null,

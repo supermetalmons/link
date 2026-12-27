@@ -1,3 +1,4 @@
+import { withLatestRatings } from "../utils/playerRatings";
 import {
   isHistoricalMatchPair,
   normalizeHistoricalMatchRecord,
@@ -14,6 +15,7 @@ import type {
 } from "./connectionModels";
 import type { MoveDelivery } from "./moveDelivery";
 import type { MatchSyncChannel } from "./matchSyncChannel";
+
 import type { LiveMatchTransport } from "./liveMatchTransport";
 
 type BoardDependencies = {
@@ -37,6 +39,13 @@ function playerMatch(snapshot: MatchSyncSnapshot, uid: string) {
 export class LiveMatchBoard {
   private readonly deps: BoardDependencies;
   private readonly records = new Map<string, Match>();
+  private readonly loadingProfiles = new Set<string>();
+  private confirmedOpponent?: {
+    uid: string;
+    id: string;
+    current(): boolean;
+    recovery?: Promise<boolean>;
+  };
   private subscription: {
     players: Set<string>;
     channel: MatchSyncChannel;
@@ -126,6 +135,7 @@ export class LiveMatchBoard {
     const previous = this.subscription;
     this.subscription = null;
     this.records.clear();
+    this.loadingProfiles.clear();
     if (previous) this.deps.transport.stop(previous.channel);
   }
 
@@ -193,16 +203,62 @@ export class LiveMatchBoard {
     }
     for (const uid of added) {
       if (!current() || (stillAdmitting && !stillAdmitting())) return;
-      void this.deps
-        .profile(uid, current)
-        .then((profile) => {
-          if (profile && current())
-            services.didGetPlayerProfile(profile, uid, false);
-        })
-        .catch((error) => {
-          if (current())
-            services.console.error("Error getting player profile:", error);
-        });
+      this.loadingProfiles.add(uid);
+      void this.loadProfile(uid, current, "initial").then((loaded) => {
+        if (!current()) return;
+        this.loadingProfiles.delete(uid);
+        if (!loaded && this.confirmedOpponent?.uid === uid)
+          this.reloadOpponent();
+      });
+    }
+  }
+
+  confirmOpponentProfile(uid: string, id: string, current: () => boolean) {
+    const { profilesForUids } = this.deps.transport.services;
+    const cached = profilesForUids[uid];
+    this.confirmedOpponent = {
+      uid,
+      id,
+      current: () => current() && profilesForUids[uid] === cached,
+    };
+    if (cached || !this.loadingProfiles.has(uid)) this.reloadOpponent();
+  }
+
+  private reloadOpponent() {
+    const opponent = this.confirmedOpponent;
+    if (!opponent || opponent.recovery || !opponent.current()) return;
+    const { profilesForUids } = this.deps.transport.services;
+    if (profilesForUids[opponent.uid]?.id === opponent.id) return;
+    opponent.recovery = this.loadProfile(
+      opponent.uid,
+      opponent.current,
+      "recovery",
+    );
+  }
+
+  private async loadProfile(
+    uid: string,
+    current: () => boolean,
+    source: "initial" | "recovery",
+  ): Promise<boolean> {
+    const { services } = this.deps.transport;
+    try {
+      const profile = await this.deps.profile(uid, current);
+      if (!profile || !current()) return false;
+      const opponent = this.confirmedOpponent;
+      if (opponent?.uid === uid) {
+        if (opponent.id !== profile.id) return false;
+        if (source === "initial" && opponent.recovery) {
+          const recovered = await opponent.recovery;
+          if (recovered || !current() || !opponent.current()) return false;
+        }
+      }
+      services.didGetPlayerProfile(withLatestRatings(profile), uid, false);
+      return true;
+    } catch (error) {
+      if (current())
+        services.console.error("Error getting player profile:", error);
+      return false;
     }
   }
 

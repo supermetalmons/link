@@ -5,9 +5,5 @@
     "checkJs": true,
     "jsx": "react-jsx"
   },
-  "include": [
-    "./**/*.js",
-    "../workers/api/.cloudflare/types",
-    "../../src/glicko2.d.ts"
-  ]
+  "include": ["./**/*.js", "../workers/api/.cloudflare/types"]
 }

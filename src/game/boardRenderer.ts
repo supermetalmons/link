@@ -4,6 +4,7 @@ import * as MonsRules from "mons-rules";
 import { cropAddress } from "@mons/shared/profiles";
 import { emojis, type EmojiId } from "../content/emojis";
 import * as SVG from "../utils/svg";
+import { gameConnection, isGameConnectionBound } from "./gameConnectionPort";
 import { gameInputRuntime } from "./gameInputPort";
 import {
   Highlight,
@@ -39,12 +40,13 @@ import {
   getStashedPlayerEthAddress,
   getStashedPlayerSolAddress,
   getEnsNameForUid,
-  getRatingForUid,
   updatePlayerMetadataWithProfile,
   getStashedUsername,
   getStashedPlayerProfile,
 } from "../utils/playerMetadata";
 import type { PlayerMetadata } from "../utils/playerMetadata";
+import { getNewerRating, subscribeToRatings } from "../utils/playerRatings";
+import type { PlayerProfile } from "../connection/connectionModels";
 import { preventTouchstartIfNeeded } from "../runtime/touchInputGuard";
 import {
   createEmptyPlayerInfoOverlayState,
@@ -63,7 +65,11 @@ import type {
 } from "./boardUiPort";
 import { storage } from "../utils/storage";
 import { hasProfilePopupVisible } from "../ui/identity/profileUiPort";
-import { showShinyCard, showsShinyCardSomewhere } from "../ui/shinyCardUiPort";
+import {
+  replaceBoardCardProfile,
+  showShinyCard,
+  showsShinyCardSomewhere,
+} from "../ui/shinyCardUiPort";
 import { instructor } from "../assets/talkingDude";
 import { soundPlayer } from "../utils/SoundPlayer";
 import {
@@ -135,6 +141,11 @@ export function createRenderer({
 
   let playerSideMetadata = newEmptyPlayerMetadata();
   let opponentSideMetadata = newEmptyPlayerMetadata();
+  let boardCard: {
+    matchId: string;
+    uid: string;
+    profile: PlayerProfile;
+  } | null = null;
 
   function clearVoiceReactionState() {
     playerSideMetadata.voiceReactionText = "";
@@ -648,6 +659,7 @@ export function createRenderer({
 
   function resetPlayersMetadataForSession() {
     clearVoiceReactionState();
+    boardCard = null;
     const nextPlayerMetadata = newEmptyPlayerMetadata();
     nextPlayerMetadata.emojiId = storage.getPlayerEmojiId(null);
     nextPlayerMetadata.aura = storage.getPlayerEmojiAura("none");
@@ -1056,26 +1068,15 @@ export function createRenderer({
 
     const profile = getStashedPlayerProfile(metadata.uid);
     const stashedUsername = getStashedUsername(metadata.uid);
-    const username =
-      stashedUsername !== undefined
-        ? stashedUsername
-        : (profile?.username ?? metadata.username ?? "");
-    const ethAddress =
-      getStashedPlayerEthAddress(metadata.uid) ??
-      profile?.eth ??
-      metadata.ethAddress;
-    const solAddress =
-      getStashedPlayerSolAddress(metadata.uid) ??
-      profile?.sol ??
-      metadata.solAddress;
-    const ens = username
-      ? metadata.ens
-      : (metadata.ens ?? getEnsNameForUid(metadata.uid));
+    const username = stashedUsername ?? profile?.username;
+    const ethAddress = getStashedPlayerEthAddress(metadata.uid) ?? profile?.eth;
+    const solAddress = getStashedPlayerSolAddress(metadata.uid) ?? profile?.sol;
+    const ens = username ? undefined : getEnsNameForUid(metadata.uid);
     const normalizedUsername = metadataValue(username);
     const normalizedEthAddress = metadataValue(ethAddress);
     const normalizedSolAddress = metadataValue(solAddress);
 
-    let displayName = metadata.displayName;
+    let displayName: string | undefined;
 
     if (normalizedUsername) {
       displayName = normalizedUsername;
@@ -1109,14 +1110,29 @@ export function createRenderer({
     );
   }
 
+  function boardCardProfile(metadata: PlayerMetadata, profile: PlayerProfile) {
+    return { ...profile, emoji: metadata.emojiId ?? profile.emoji };
+  }
+
   function refreshPlayerMetadataDisplayFields(metadata: PlayerMetadata) {
     const snapshot = getPlayerMetadataDisplaySnapshot(metadata);
+    if (!snapshot) return;
     if (
-      !snapshot ||
-      !playerMetadataDisplaySnapshotIsDirty(metadata, snapshot)
+      boardCard?.uid === metadata.uid &&
+      boardCard.matchId === gameConnection.getActiveMatchId()
     ) {
-      return;
+      const profile = getStashedPlayerProfile(metadata.uid);
+      if (profile && profile.id !== boardCard.profile.id) {
+        const previous = boardCard.profile;
+        boardCard.profile = boardCardProfile(metadata, profile);
+        replaceBoardCardProfile(
+          previous,
+          boardCard.profile,
+          snapshot.displayName ?? "anon",
+        );
+      }
     }
+    if (!playerMetadataDisplaySnapshotIsDirty(metadata, snapshot)) return;
 
     metadata.username = snapshot.username;
     metadata.ethAddress = snapshot.ethAddress;
@@ -1125,19 +1141,25 @@ export function createRenderer({
     metadata.displayName = snapshot.displayName;
   }
 
+  const unsubscribeRatings = subscribeToRatings(({ id }) => {
+    if (
+      getStashedPlayerProfile(playerSideMetadata.uid)?.id === id ||
+      getStashedPlayerProfile(opponentSideMetadata.uid)?.id === id
+    )
+      recalculateDisplayNames();
+  });
+
   function recalculateDisplayNames() {
     if (scheduler.disposed) return;
-    refreshPlayerMetadataDisplayFields(playerSideMetadata);
-    refreshPlayerMetadataDisplayFields(opponentSideMetadata);
-
-    const playerRating = getRatingForUid(playerSideMetadata.uid);
-    if (playerRating !== undefined) {
-      playerSideMetadata.rating = playerRating;
-    }
-
-    const opponentRating = getRatingForUid(opponentSideMetadata.uid);
-    if (opponentRating !== undefined) {
-      opponentSideMetadata.rating = opponentRating;
+    let saved;
+    try {
+      saved = storage.getPlayerRatingSnapshot();
+    } catch {}
+    for (const metadata of [playerSideMetadata, opponentSideMetadata]) {
+      refreshPlayerMetadataDisplayFields(metadata);
+      const profile = getStashedPlayerProfile(metadata.uid);
+      if (profile)
+        metadata.rating = (getNewerRating(profile, saved) ?? profile).rating;
     }
 
     renderPlayersNamesLabels();
@@ -1175,10 +1197,14 @@ export function createRenderer({
     const displayName = metadata.displayName;
     if (displayName !== undefined) {
       const profile = getStashedPlayerProfile(metadata.uid);
-      if (profile && metadata.emojiId !== null) {
-        profile.emoji = metadata.emojiId;
-      }
-      showShinyCard(profile ?? null, displayName, true);
+      if (!profile) return;
+      const card = boardCardProfile(metadata, profile);
+      const matchId =
+        isGameConnectionBound() && gameConnection.getActiveMatchId();
+      boardCard = matchId
+        ? { matchId, uid: metadata.uid, profile: card }
+        : null;
+      showShinyCard(card, displayName, true);
     }
   }
 
@@ -2127,6 +2153,7 @@ export function createRenderer({
 
   function dispose(nextInviteId: string | null = null) {
     if (scheduler.disposed) return;
+    unsubscribeRatings();
     const frame = nextInviteId ? waitingAnimation.snapshot() : null;
     scheduler.dispose();
     stopConfetti();

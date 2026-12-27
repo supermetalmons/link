@@ -797,6 +797,101 @@ test(
 );
 
 test(
+  "the unranked player's row shows a verified loss when only the outcome changed",
+  { timeout: 60_000, skip: Boolean(buildDirectory) },
+  async () => {
+    await fixture(
+      async ({ page, origin, sessionRequested, sessionGate }) => {
+        await withinDeadline(sessionRequested.promise);
+        await page.route("**/leaderboards/read", (route) =>
+          route.fulfill({
+            headers: { "Access-Control-Allow-Origin": origin },
+            json: { ok: true, profiles: [] },
+          }),
+        );
+        await page.evaluate(async ({ id, rating, nonce, totalManaPoints }) => {
+          const { storage } = await import("/src/utils/storage.ts");
+          storage.setProfileId(id);
+          storage.setPlayerRating(rating);
+          storage.setPlayerNonce(nonce);
+          storage.setPlayerTotalManaPoints(totalManaPoints);
+          storage.setPlayerRatingSnapshot({
+            id,
+            rating,
+            nonce,
+            totalManaPoints,
+            win: true,
+            profileRevision: 5,
+          });
+        }, profile);
+        sessionGate.resolve();
+        await assertVerifiedProfile(page);
+        await page.locator('button:has(img[alt=""])').dispatchEvent("click");
+        const row = page.locator('tr[data-current="true"]');
+        await row.getByText(String(profile.rating), { exact: true }).waitFor();
+        assert.deepEqual(
+          await page.evaluate(async () => {
+            const { leaderboardCache } =
+              await import("/src/ui/leaderboardCache.ts");
+            const entry = leaderboardCache.get("rating")?.[0];
+            return [entry?.isLocalFallback, entry?.win, entry?.profile.win];
+          }),
+          [true, false, false],
+        );
+      },
+      {
+        holdSession: true,
+        identity: "missing",
+        fallbackIdentity: { ok: true, profile: { ...profile, win: false } },
+      },
+    );
+  },
+);
+
+test(
+  "the editable home card follows a leaderboard response and retains it on reopen",
+  { timeout: 30_000 },
+  async () => {
+    await fixture(async ({ page, origin }) => {
+      await assertVerifiedProfile(page);
+      const requested = deferred();
+      const release = deferred();
+      await page.route("**/leaderboards/read", async (route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        requested.resolve();
+        await release.promise;
+        const profiles = [{ ...profile, rating: 1884, profileRevision: 2 }];
+        await route.fulfill({
+          headers: { "Access-Control-Allow-Origin": origin },
+          json: { ok: true, profiles },
+        });
+      });
+      try {
+        const name = page.getByRole("button", {
+          name: profile.username,
+          exact: true,
+        });
+        const card = page.locator('[data-shiny-card="true"]');
+        await page.locator('button:has(img[alt=""])').hover();
+        await withinDeadline(requested.promise);
+        await name.click();
+        await card
+          .getByText(String(profile.rating))
+          .waitFor({ timeout: 5_000 });
+        release.resolve();
+        await card.getByText("1884").waitFor({ timeout: 5_000 });
+        await name.click();
+        await card.waitFor({ state: "hidden", timeout: 5_000 });
+        await name.click();
+        await card.getByText("1884").waitFor({ timeout: 5_000 });
+      } finally {
+        release.resolve();
+      }
+    });
+  },
+);
+
+test(
   "the own leaderboard fallback flushes pending cosmetics before caching its profile",
   { timeout: 60_000, skip: Boolean(buildDirectory) },
   async () => {
@@ -1629,6 +1724,217 @@ test(
     );
   },
 );
+
+for (const [source, path = "/"] of /** @type {const} */ ([
+  ["another tab"],
+  ["a newer leaderboard"],
+  ["during verification"],
+  ["after verification"],
+  ["during verification", "/watch"],
+])) {
+  const earlier =
+    source === "during verification" || source === "after verification";
+  const late = source === "after verification";
+  test(
+    earlier
+      ? `linking a method in Settings keeps the verified rating when an earlier leaderboard arrives ${source} on ${path}`
+      : `linking a method in Settings preserves a rating confirmed in ${source} while verification is pending`,
+    { timeout: 60_000, skip: Boolean(buildDirectory) },
+    async () => {
+      /** @param {IdentityFixtureContext} context */
+      const run = async ({ page, context, origin }) => {
+        await assertVerifiedProfile(page);
+        if (path === "/watch")
+          await page.waitForFunction(async () => {
+            const { getWatchOnlySnapshot } =
+              await import("/src/game/gameControlsStore.ts");
+            return getWatchOnlySnapshot();
+          });
+        const other = earlier ? null : await context.newPage();
+        await other?.goto(`${origin}/__identity-seed`);
+        const requested = deferred();
+        const release = deferred();
+        const saved = {
+          id: profile.id,
+          rating: 1610,
+          nonce: profile.nonce,
+          totalManaPoints: profile.totalManaPoints,
+          win: false,
+          profileRevision: 5,
+        };
+        const ranked = {
+          ...saved,
+          rating: profile.rating,
+          win: true,
+          profileRevision: 6,
+        };
+        const expected = earlier
+          ? null
+          : source === "another tab"
+            ? saved
+            : ranked;
+        const verifiedRating = earlier ? 1610 : profile.rating;
+        const expectedRating = expected?.rating ?? verifiedRating;
+        const rankingRequested = deferred();
+        const releaseRanking = deferred();
+        const ownRow = page.locator('tr[data-current="true"]');
+        const fallbackRating = () =>
+          page.evaluate(async () => {
+            const { leaderboardCache } =
+              await import("/src/ui/leaderboardCache.ts");
+            return leaderboardCache.get("mp")?.[0]?.rating;
+          });
+        await page.route("**/leaderboards/read", async (route) => {
+          if (route.request().method() !== "POST") return route.fallback();
+          if (route.request().postDataJSON().type === "mp")
+            return route.fulfill({
+              headers: { "Access-Control-Allow-Origin": origin },
+              json: { ok: true, profiles: [] },
+            });
+          rankingRequested.resolve();
+          await releaseRanking.promise;
+          await route.fulfill({
+            headers: { "Access-Control-Allow-Origin": origin },
+            json: { ok: true, profiles: [{ ...profile, ...ranked }] },
+          });
+        });
+        const readRanking = () =>
+          page.evaluate(async () => {
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            return connection.getLeaderboard("rating");
+          });
+        const pendingRanking = earlier ? readRanking() : null;
+        if (pendingRanking) await withinDeadline(rankingRequested.promise);
+        await page.route("**/auth/methods/apple/verify", async (route) => {
+          if (route.request().method() !== "POST") return route.fallback();
+          requested.resolve();
+          await release.promise;
+          await route.fulfill({
+            headers: { "Access-Control-Allow-Origin": origin },
+            json: {
+              ...canonicalAppearance({ emoji: 2, aura: "rainbow" }),
+              ok: true,
+              uid,
+              profileId: profile.id,
+              username: "LinkedPlayer",
+              rating: verifiedRating,
+              nonce: profile.nonce,
+              totalManaPoints: profile.totalManaPoints,
+              linkedMethods: { apple: true, eth: true, sol: false, x: false },
+              appleLinked: true,
+              opId: "link-apple",
+            },
+          });
+        });
+        const linking = page.evaluate(async () => {
+          const { connection } = await import("/src/connection/connection.ts");
+          const { handleLoginSuccess } =
+            await import("/src/connection/loginSuccess.ts");
+          const { setAuthStatusGlobally } =
+            await import("/src/connection/authentication.ts");
+          const result = await connection.verifyAppleToken(
+            "intent",
+            "token",
+            "settings",
+          );
+          if (!result.ok || !handleLoginSuccess(result))
+            throw new Error("verification-rejected");
+          setAuthStatusGlobally("authenticated");
+        });
+        try {
+          await withinDeadline(requested.promise);
+          await other?.evaluate(async (rating) => {
+            const { storage } = await import("/src/utils/storage.ts");
+            storage.setPlayerRating(rating.rating);
+            storage.setPlayerRatingSnapshot(rating);
+          }, saved);
+          if (source !== "another tab") {
+            if (late) {
+              release.resolve();
+              await linking;
+              await page
+                .locator('button:has(img[alt=""])')
+                .dispatchEvent("click");
+              await page
+                .getByRole("button", { name: "MP", exact: true })
+                .click();
+              await ownRow.getByText("∅", { exact: true }).waitFor();
+              assert.equal(await fallbackRating(), verifiedRating);
+            }
+            releaseRanking.resolve();
+            const result = await (pendingRanking ?? readRanking());
+            assert.deepEqual(result, [
+              late
+                ? { ...profile, rating: verifiedRating }
+                : { ...profile, ...ranked },
+            ]);
+          }
+        } finally {
+          releaseRanking.resolve();
+          release.resolve();
+          await linking;
+          await other?.close();
+        }
+        await page
+          .getByRole("button", { name: "LinkedPlayer", exact: true })
+          .waitFor();
+        assert.deepEqual(
+          await page.evaluate(async (uid) => {
+            const { storage } = await import("/src/utils/storage.ts");
+            const { getStashedPlayerProfile } =
+              await import("/src/utils/playerMetadata.ts");
+            const player = getStashedPlayerProfile(uid);
+            return [
+              storage.getPlayerRatingSnapshot(),
+              storage.getPlayerRating(0),
+              player?.rating,
+              player?.username,
+              player?.emoji,
+              player?.aura,
+            ];
+          }, uid),
+          [
+            expected,
+            expectedRating,
+            expectedRating,
+            "LinkedPlayer",
+            2,
+            "rainbow",
+          ],
+        );
+        if (late) {
+          await ownRow.click();
+          const card = page.locator('[data-shiny-card="true"]');
+          await card.getByText("LinkedPlayer", { exact: true }).waitFor();
+          assert.equal(await fallbackRating(), verifiedRating);
+          assert.ok(
+            await card
+              .getByText(String(verifiedRating), { exact: true })
+              .isVisible(),
+          );
+        }
+        if (earlier) {
+          const name = page.getByRole("button", {
+            name: "LinkedPlayer",
+            exact: true,
+          });
+          const card = page.locator('[data-shiny-card="true"]');
+          await name.click();
+          await card
+            .getByText(String(verifiedRating))
+            .waitFor({ timeout: 5_000 });
+          await name.click();
+          await name.click();
+          await card
+            .getByText(String(verifiedRating))
+            .waitFor({ timeout: 5_000 });
+        }
+      };
+      await fixture(run, { path });
+    },
+  );
+}
 
 test(
   "a newer successful login prevents a delayed identity read from restoring an older profile",

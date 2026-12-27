@@ -27,6 +27,7 @@ const {
   isProfileCustomizationUpdateResponse,
   isProfileLookupRequest,
   isProfileLookupResponse,
+  isProfileLookupWireResponse,
   isResolveProfileIdRequest,
   isResolveProfileIdResponse,
   MAX_PROFILE_ID_BATCH_SIZE,
@@ -89,6 +90,58 @@ test("shared profile contracts validate exact requests and responses", () => {
   assert.equal(isLeaderboardReadRequest({ type: "ice" }), true);
   assert.equal(isLeaderboardReadRequest({ type: "total" }), true);
   assert.equal(isLeaderboardReadRequest({ type: "other" }), false);
+  assert.ok(
+    isLeaderboardReadRequest({ type: "rating", includeProfileRevision: true }),
+  );
+  assert.equal(
+    isLeaderboardReadRequest({ type: "rating", includeProfileRevision: false }),
+    false,
+  );
+  const versioned = { ...profile, profileRevision: 7 };
+  assert.ok(isLeaderboardReadResponse({ ok: true, profiles: [versioned] }));
+  assert.equal(
+    isProfileLookupResponse({ ok: true, profile: versioned }),
+    false,
+  );
+  assert.ok(isProfileLookupWireResponse({ ok: true, profile: versioned }));
+  assert.ok(
+    isProfileLookupRequest({
+      kind: "login",
+      id: "uid",
+      includeProfileRevision: true,
+    }),
+  );
+  assert.equal(
+    isProfileLookupRequest({
+      kind: "login",
+      id: "uid",
+      includeProfileRevision: false,
+    }),
+    false,
+  );
+  for (const profileRevision of [
+    0,
+    -1,
+    0.5,
+    "7",
+    null,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    assert.equal(
+      isProfileLookupWireResponse({
+        ok: true,
+        profile: { ...profile, profileRevision },
+      }),
+      false,
+    );
+    assert.equal(
+      isLeaderboardReadResponse({
+        ok: true,
+        profiles: [{ ...profile, profileRevision }],
+      }),
+      false,
+    );
+  }
   assert.equal(isPlayerProfile(profile), true);
   assert.equal(isPlayerProfile({ ...profile, mining: {} }), false);
   assert.equal(isPlayerProfile({ ...profile, privateField: true }), false);
@@ -325,9 +378,9 @@ test("sends exact authenticated profile requests", async () => {
   /** @type {Array<{ input: string; init: RequestInit | undefined; }>} */
   const calls = [];
   const responses = [
-    { ok: true, profile },
+    { ok: true, profile: { ...profile, profileRevision: 6 } },
     { ok: true, profile: null },
-    { ok: true, profiles: [profile] },
+    { ok: true, profiles: [{ ...profile, profileRevision: 7 }] },
     { ok: true },
     { ok: true },
   ];
@@ -338,14 +391,13 @@ test("sends exact authenticated profile requests", async () => {
   const tokenProvider = async () => "session-token";
 
   assert.equal(
-    (await getProfileByLoginIdViaApi("login-1", tokenProvider)).id,
-    "profile-1",
+    (await getProfileByLoginIdViaApi("login-1", tokenProvider)).profileRevision,
+    6,
   );
   assert.equal(await getProfileByIdViaApi("missing", tokenProvider), null);
-  assert.equal(
-    required((await readLeaderboardViaApi("rating", tokenProvider))[0]).id,
-    "profile-1",
-  );
+  assert.deepEqual(await readLeaderboardViaApi("rating", tokenProvider), [
+    { ...profile, profileRevision: 7 },
+  ]);
   assert.deepEqual(await editUsernameViaApi("Mons", tokenProvider), {
     ok: true,
   });
@@ -369,17 +421,17 @@ test("sends exact authenticated profile requests", async () => {
     [
       [
         "https://api.mons.link/profiles/lookup",
-        { kind: "login", id: "login-1" },
+        { kind: "login", id: "login-1", includeProfileRevision: true },
         "default",
       ],
       [
         "https://api.mons.link/profiles/lookup",
-        { kind: "profile", id: "missing" },
+        { kind: "profile", id: "missing", includeProfileRevision: true },
         "default",
       ],
       [
         "https://api.mons.link/leaderboards/read",
-        { type: "rating" },
+        { type: "rating", includeProfileRevision: true },
         "default",
       ],
       [
@@ -426,7 +478,10 @@ test("refreshes once after 401 and preserves missing-login compatibility", async
         401,
       );
     }
-    return jsonResponse({ ok: true, profiles: [profile] });
+    return jsonResponse({
+      ok: true,
+      profiles: [{ ...profile, profileRevision: 2 }],
+    });
   };
   assert.equal(
     required(
@@ -450,6 +505,70 @@ test("refreshes once after 401 and preserves missing-login compatibility", async
       error.code === "not-found" &&
       error.message === "Profile not found",
   );
+});
+
+test("a versioned leaderboard read requires a revision on every returned profile", async () => {
+  globalThis.fetch = async () =>
+    jsonResponse({
+      ok: true,
+      profiles: [{ ...profile, id: "profile-2", profileRevision: 3 }, profile],
+    });
+  await assert.rejects(
+    readLeaderboardViaApi("rating", async () => "token"),
+    ProfileApiError,
+  );
+});
+
+test("an API rollback can reject the revision flag without breaking profile and leaderboard reads", async () => {
+  const token = async () => "token";
+  /** @type {unknown[]} */
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    requests.push(body);
+    if (body.includeProfileRevision)
+      return jsonResponse(
+        { ok: false, error: "invalid-argument", message: "invalid-request" },
+        400,
+      );
+    return jsonResponse(
+      String(url).endsWith("/leaderboards/read")
+        ? { ok: true, profiles: [profile] }
+        : { ok: true, profile },
+    );
+  };
+  assert.deepEqual(await getProfileByIdViaApi(profile.id, token), profile);
+  assert.deepEqual(await getProfileByLoginIdViaApi("alice", token), profile);
+  assert.deepEqual(await readLeaderboardViaApi("mp", token), [profile]);
+  assert.deepEqual(
+    requests,
+    [
+      { kind: "profile", id: profile.id },
+      { kind: "login", id: "alice" },
+      { type: "mp" },
+    ].flatMap((body) => [{ ...body, includeProfileRevision: true }, body]),
+  );
+});
+
+test("revision fallback stops at one retry and never retries a failed permission check", async () => {
+  for (const [error, status] of /** @type {const} */ ([
+    ["permission-denied", 403],
+    ["invalid-argument", 400],
+  ])) {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return jsonResponse(
+        { ok: false, error, message: "invalid-request" },
+        status,
+      );
+    };
+    await assert.rejects(
+      readLeaderboardViaApi("rating", async () => "token"),
+      { code: error },
+    );
+    assert.equal(calls, status === 403 ? 1 : 2);
+  }
 });
 
 test("serializes profile edits after each token and retains keepalive", async () => {

@@ -28,8 +28,11 @@ const {
 const {
   LEADERBOARD_READ_TYPES,
   isLeaderboardReadResponse,
-  isProfileLookupResponse,
+  isProfileLookupWireResponse,
 }: typeof import("@mons/shared/profiles") = require("@mons/shared/profiles");
+const {
+  isMatchRatingsWireResponse,
+}: typeof import("@mons/shared/ratings") = require("@mons/shared/ratings");
 const {
   EVENT_BOOKMARK_HEADER,
   MAX_EVENT_READ_RESPONSE_BYTES,
@@ -1265,13 +1268,18 @@ async function smokeAuthenticatedAuthState(
         {
           method: "POST",
           headers,
-          body: JSON.stringify({ type }),
+          body: JSON.stringify({ type, includeProfileRevision: true }),
         },
         200,
         dependencies,
       );
       const leaderboardPayload = parseJson(leaderboard.body);
-      if (!isLeaderboardReadResponse(leaderboardPayload)) {
+      if (
+        !isLeaderboardReadResponse(leaderboardPayload) ||
+        leaderboardPayload.profiles.some(
+          (profile) => profile.profileRevision === undefined,
+        )
+      ) {
         throw new Error("Profile leaderboard smoke response was invalid.");
       }
       if (type === "rating") {
@@ -1286,15 +1294,20 @@ async function smokeAuthenticatedAuthState(
       {
         method: "POST",
         headers,
-        body: JSON.stringify({ kind: "profile", id: lookupProfileId }),
+        body: JSON.stringify({
+          kind: "profile",
+          id: lookupProfileId,
+          includeProfileRevision: true,
+        }),
       },
       200,
       dependencies,
     );
     const profileLookupPayload = parseJson(profileLookup.body);
     if (
-      !isProfileLookupResponse(profileLookupPayload) ||
-      profileLookupPayload.profile?.id !== lookupProfileId
+      !isProfileLookupWireResponse(profileLookupPayload) ||
+      profileLookupPayload.profile?.id !== lookupProfileId ||
+      profileLookupPayload.profile.profileRevision === undefined
     ) {
       throw new Error("Profile ID lookup smoke response was invalid.");
     }
@@ -1303,18 +1316,42 @@ async function smokeAuthenticatedAuthState(
       {
         method: "POST",
         headers,
-        body: JSON.stringify({ kind: "login", id: smokeProfile.loginId }),
+        body: JSON.stringify({
+          kind: "login",
+          id: smokeProfile.loginId,
+          includeProfileRevision: true,
+        }),
       },
       200,
       dependencies,
     );
     const loginLookupPayload = parseJson(loginLookup.body);
     if (
-      !isProfileLookupResponse(loginLookupPayload) ||
-      loginLookupPayload.profile?.id !== smokeProfile.profileId
+      !isProfileLookupWireResponse(loginLookupPayload) ||
+      loginLookupPayload.profile?.id !== smokeProfile.profileId ||
+      loginLookupPayload.profile.profileRevision === undefined
     ) {
       throw new Error("Profile login lookup smoke response was invalid.");
     }
+    const inviteId = `auto_smoke_${dependencies.randomState()}`;
+    const round = {
+      inviteId,
+      matchId: inviteId,
+      playerId: session?.uid ?? smokeProfile.loginId,
+      opponentId: `smoke-${dependencies.randomState()}`,
+    };
+    const ratings = await request(
+      `${baseUrl}/ratings/read`,
+      { method: "POST", headers, body: JSON.stringify(round) },
+      200,
+      dependencies,
+    );
+    const ratingPayload = parseJson(ratings.body);
+    if (
+      !isMatchRatingsWireResponse(ratingPayload, round) ||
+      ratingPayload.state !== "pending"
+    )
+      throw new Error("Match rating smoke response was invalid.");
     const navigation = await request(
       `${baseUrl}/navigation/games/read`,
       {

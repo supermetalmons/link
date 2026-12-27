@@ -26,6 +26,10 @@ import { GAME_SESSION_OPERATION_ID_PATTERN } from "@mons/shared/game-sessions";
 import { isSafeRecordKey } from "@mons/shared/ids";
 import { isMiningMaterials, type MiningMaterials } from "@mons/shared/mining";
 import {
+  isMatchRatingStats,
+  type MatchRatingStats,
+} from "@mons/shared/ratings";
+import {
   applicationStorageKey,
   isRetiredApplicationStorageKey,
 } from "../session/applicationDataStorage.ts";
@@ -70,6 +74,7 @@ const STORAGE_KEYS = {
   SOL_ADDRESS: "solAddress",
   USERNAME: "username",
   PLAYER_RATING: "playerRating",
+  PLAYER_RATING_SNAPSHOT: "playerRatingSnapshot",
   PLAYER_TOTAL_MANA_POINTS: "playerTotalManaPoints",
   PLAYER_MINING_LAST_ROCK_DATE: "playerMiningLastRockDate",
   PLAYER_MINING_MATERIALS: "playerMiningMaterials",
@@ -164,6 +169,7 @@ type StorageReadValues = {
   solAddress: string;
   username: string;
   playerRating: number;
+  playerRatingSnapshot: Required<MatchRatingStats> | null;
   playerTotalManaPoints: number;
   playerMiningLastRockDate: string | null;
   playerMiningMaterials: MiningMaterials;
@@ -262,6 +268,8 @@ const storageDecoders: {
   solAddress: textValue,
   username: textValue,
   playerRating: numberValue,
+  playerRatingSnapshot: (value) =>
+    isMatchRatingStats(value) ? value : undefined,
   playerTotalManaPoints: numberValue,
   playerMiningLastRockDate: (value) =>
     value === null ? null : textValue(value),
@@ -494,6 +502,24 @@ export const storage = {
 
   setPlayerRating: (value: number | null): void => {
     setItem(STORAGE_KEYS.PLAYER_RATING, value);
+  },
+
+  getPlayerRatingSnapshot: (): Required<MatchRatingStats> | null => {
+    const snapshot = getItem(STORAGE_KEYS.PLAYER_RATING_SNAPSHOT, null);
+    return snapshot &&
+      snapshot.id === getItem(STORAGE_KEYS.PROFILE_ID, "") &&
+      snapshot.rating === getItem(STORAGE_KEYS.PLAYER_RATING, NaN) &&
+      snapshot.nonce === getItem(STORAGE_KEYS.PLAYER_NONCE, NaN) &&
+      snapshot.totalManaPoints ===
+        getItem(STORAGE_KEYS.PLAYER_TOTAL_MANA_POINTS, NaN)
+      ? snapshot
+      : null;
+  },
+
+  setPlayerRatingSnapshot: (
+    snapshot: Required<MatchRatingStats> | null,
+  ): void => {
+    setItem(STORAGE_KEYS.PLAYER_RATING_SNAPSHOT, snapshot);
   },
 
   getPlayerTotalManaPoints: (defaultValue: number): number => {

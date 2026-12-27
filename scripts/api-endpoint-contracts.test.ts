@@ -20,9 +20,10 @@ authMutationRequest("/auth/x/flows", { method: "sol" }, endpointToken, isXRedire
 `,
   "src/services/profileApi.ts": `
 declare const endpointToken: AuthTokenProvider;
-profileRequest("/profiles/lookup", { kind: "login", id: "login" }, endpointToken, isProfileLookupResponse);
+profileRequest("/profiles/lookup", { kind: "login", id: "login", includeProfileRevision: true }, endpointToken, isProfileLookupWireResponse);
+profileRequest("/profiles/lookup", { kind: "profile", id: "profile" }, endpointToken, isProfileLookupWireResponse);
 // @ts-expect-error Lookup cannot infer the canonical-id request from the body.
-profileRequest("/profiles/lookup", { profileId: "profile" }, endpointToken, isProfileLookupResponse);
+profileRequest("/profiles/lookup", { profileId: "profile" }, endpointToken, isProfileLookupWireResponse);
 // @ts-expect-error A username validator cannot replace the lookup response.
 profileRequest("/profiles/lookup", { kind: "login", id: "login" }, endpointToken, isUsernameEditResponse);
 `,

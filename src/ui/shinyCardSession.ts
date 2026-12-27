@@ -7,15 +7,23 @@ import {
   withStickerSelection,
   type CardBackgroundId,
   type CardSubtitleId,
+  type ProfileCounter,
   type SelectedMons,
   type MonSelectionKind,
   type StickerMap,
   type StickerName,
   type StickerSlot,
 } from "@mons/shared/appearance";
+import type { MatchRatingStats } from "@mons/shared/ratings";
 import { emojipackSize, getIncrementedEmojiId } from "../content/emojis";
 import { asciimojisCount, getAsciimojiAtIndex } from "../utils/asciimoji";
 import { isMobile, getStableRandomIdForProfileId } from "../utils/misc";
+import { profilesForUids } from "../utils/playerMetadataCache";
+import {
+  getNewerRating,
+  profileRatingSnapshot,
+  subscribeToRatings,
+} from "../utils/playerRatings";
 import { storage } from "../utils/storage";
 import { handleEditDisplayName } from "./identity/profileUiPort";
 import {
@@ -176,7 +184,11 @@ export class ShinyCardSession {
   private nameElement: HTMLElement | null = null;
   private ownMonImages: Partial<Record<MonType, HTMLImageElement>> = {};
   private ownCardContentsLayer: HTMLDivElement | null = null;
-  private ownCounterElement: HTMLElement | null = null;
+  private ratingElement: HTMLElement | null = null;
+  private profileRevision: number | undefined;
+  private counterElement: HTMLElement | null = null;
+  private viewCounter: ProfileCounter = "gp";
+  private counters = { gp: 0, mp: 0 };
   private editingPanel: HTMLDivElement | null = null;
   private editingPanelKeyboardCleanup: (() => void) | null = null;
 
@@ -208,17 +220,19 @@ export class ShinyCardSession {
   constructor(options: ShinyCardSessionOptions) {
     this.options = options;
     this.profile = options.profile;
+    this.profileRevision = options.profile?.profileRevision;
     this.isOtherPlayer = options.isOtherPlayer;
     this.ownerProfileId = options.ownerProfileId;
   }
 
   private isLive(): boolean {
-    return (
-      !this.disposed &&
-      this.root?.isConnected === true &&
-      (this.isOtherPlayer ||
-        this.ownerProfileId === (storage.getProfileId("").trim() || null))
-    );
+    if (this.disposed || !this.root?.isConnected) return false;
+    if (this.isOtherPlayer) return true;
+    try {
+      return this.ownerProfileId === (storage.getProfileId("").trim() || null);
+    } catch {
+      return false;
+    }
   }
 
   private updateContent(edit: ShinyCardEdit): void {
@@ -330,7 +344,8 @@ export class ShinyCardSession {
     this.nameElement = null;
     this.ownMonImages = {};
     this.ownCardContentsLayer = null;
-    this.ownCounterElement = null;
+    this.ratingElement = null;
+    this.counterElement = null;
     this.textElements = [];
     this.stickerElements = {};
     this.stickerHitAreas = {};
@@ -1065,7 +1080,7 @@ export class ShinyCardSession {
     const ratingText = isOtherPlayer
       ? (profile?.rating ?? 1500).toString()
       : storage.getPlayerRating(1500).toString();
-    this.addTextBubble(
+    this.ratingElement = this.addTextBubble(
       cardContentsLayer,
       ratingText,
       "34.3%",
@@ -1097,34 +1112,20 @@ export class ShinyCardSession {
       },
     );
 
-    const gpValue =
-      (isOtherPlayer ? (profile?.nonce ?? -1) : storage.getPlayerNonce(-1)) + 1;
-    const mpValue = isOtherPlayer
-      ? (profile?.totalManaPoints ?? 0)
-      : storage.getPlayerTotalManaPoints(0);
-
-    const profileCounter = isOtherPlayer
+    this.viewCounter = isOtherPlayer
       ? (profile?.profileCounter ?? "gp")
       : storage.getProfileCounter("gp");
-    const counterText =
-      profileCounter === "mp" ? `mp: ${mpValue}` : `gp: ${gpValue}`;
-
-    let currentViewCounter = profileCounter;
-
-    this.ownCounterElement = this.addTextBubble(
+    if (isOtherPlayer && profile) this.updateCounters(profile);
+    else this.readOwnerCounters();
+    this.counterElement = this.addTextBubble(
       cardContentsLayer,
-      counterText,
+      this.counterText(),
       "7.4%",
       "58.7%",
       textBubbleHeight,
       () => {
         if (isOtherPlayer) {
-          currentViewCounter = currentViewCounter === "gp" ? "mp" : "gp";
-          const newCounterText =
-            currentViewCounter === "mp" ? `mp: ${mpValue}` : `gp: ${gpValue}`;
-          if (this.ownCounterElement) {
-            this.ownCounterElement.textContent = newCounterText;
-          }
+          this.showCounter(this.viewCounter === "gp" ? "mp" : "gp");
           return;
         }
         const currentCounter = storage.getProfileCounter("gp");
@@ -1140,6 +1141,12 @@ export class ShinyCardSession {
 
     cardContainer.appendChild(card);
     document.body.appendChild(cardContainer);
+    const latest = this.latestRating();
+    if (latest) this.updateRatings(latest);
+    this.trackCleanup(
+      cardContainer,
+      subscribeToRatings((stats) => this.updateRatings(stats)),
+    );
 
     this.removalObserver = new MutationObserver(() => {
       if (!cardContainer.isConnected) this.dispose();
@@ -1746,6 +1753,77 @@ export class ShinyCardSession {
     }
   }
 
+  private latestRating() {
+    const id = this.isOtherPlayer ? this.profile?.id : this.ownerProfileId;
+    if (!id) return;
+    if (id !== this.ownerProfileId && this.profile)
+      return getNewerRating(this.profile);
+
+    const saved = storage.getPlayerRatingSnapshot();
+    const owner = profilesForUids[storage.getLoginId("")];
+    const source = owner?.id === id ? owner : (this.profile ?? saved ?? { id });
+    return getNewerRating(source, saved) ?? profileRatingSnapshot(source);
+  }
+
+  private updateCounters({
+    nonce = -1,
+    totalManaPoints = 0,
+  }: Pick<PlayerProfile, "nonce" | "totalManaPoints">) {
+    this.counters.gp = Math.max(this.counters.gp, nonce + 1);
+    this.counters.mp = Math.max(this.counters.mp, totalManaPoints);
+  }
+
+  private readOwnerCounters() {
+    try {
+      this.updateCounters({
+        nonce: storage.getPlayerNonce(-1),
+        totalManaPoints: storage.getPlayerTotalManaPoints(0),
+      });
+    } catch {}
+  }
+
+  private counterText(): string {
+    return `${this.viewCounter}: ${this.counters[this.viewCounter]}`;
+  }
+
+  private showCounter(counter: ProfileCounter) {
+    this.viewCounter = counter;
+    if (this.counterElement)
+      this.counterElement.textContent = this.counterText();
+  }
+
+  updateRatings(stats: MatchRatingStats): void {
+    const id = this.isOtherPlayer ? this.profile?.id : this.ownerProfileId;
+    if (id !== stats.id || !this.isLive()) return;
+    if (
+      this.profileRevision !== undefined &&
+      (stats.profileRevision === undefined ||
+        stats.profileRevision <= this.profileRevision)
+    )
+      return;
+    if (!this.isOtherPlayer) {
+      this.readOwnerCounters();
+      try {
+        const saved = storage.getPlayerRatingSnapshot();
+        if (
+          saved?.id === id &&
+          saved.profileRevision > (stats.profileRevision ?? 0)
+        )
+          stats = saved;
+      } catch {}
+    }
+    if (
+      stats.nonce + 1 >= this.counters.gp &&
+      stats.totalManaPoints >= this.counters.mp
+    ) {
+      this.profileRevision = stats.profileRevision;
+      this.updateCounters(stats);
+      if (this.ratingElement)
+        this.ratingElement.textContent = String(stats.rating);
+    }
+    this.showCounter(this.viewCounter);
+  }
+
   updateUndoButton(): void {
     if (this.isLive() && this.panelUndoButton) {
       this.panelUndoButton.disabled = this.options.getUndoSize() === 0;
@@ -1756,15 +1834,10 @@ export class ShinyCardSession {
     if (!this.isLive() || this.isOtherPlayer) return;
     const { contentType, value } = change;
     switch (contentType) {
-      case "profileCounter": {
-        const gpValue = storage.getPlayerNonce(-1) + 1;
-        const mpValue = storage.getPlayerTotalManaPoints(0);
-        if (this.ownCounterElement) {
-          this.ownCounterElement.textContent =
-            value === "mp" ? `mp: ${mpValue}` : `gp: ${gpValue}`;
-        }
+      case "profileCounter":
+        this.readOwnerCounters();
+        this.showCounter(value);
         break;
-      }
       case "emojiAndAura": {
         const url = `https://cdn.lil.org/mons/emojipack/regular/${value?.emojiId}.webp`;
         if (this.ownEmojiImg) this.ownEmojiImg.src = url;

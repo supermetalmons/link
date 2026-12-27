@@ -10,6 +10,7 @@ import { createDefaultProfileAppearance } from "@mons/shared/appearance";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import { canonicalMatchEnvironment } from "./canonicalMatchTestFixture.ts";
 import {
+  admittedLocalMatchRoom,
   evictCanonicalMatchRoom,
   runInCanonicalMatchRoom as runInDurableObject,
   runInCanonicalMatchWriterFixture as withWriter,
@@ -24,6 +25,7 @@ import {
   type ReadMatchSnapshotResponse,
 } from "@mons/shared/game-sessions";
 import { createEmptyMaterials } from "@mons/shared/mining";
+import type { LeaderboardReadResponse } from "@mons/shared/profiles";
 import {
   WAGER_STORAGE_VERSION,
   WAGER_STORAGE_VERSION_HEADER,
@@ -43,7 +45,7 @@ import { decodeEventUpdates } from "../test/eventLegacyFixtureCodec.ts";
 import { readEventSnapshot } from "../src/eventD1.ts";
 import { createEventGameplayRepository } from "../src/eventRepository.ts";
 import { createGameplayRepository } from "../src/gameplayRepository.ts";
-import { buildWagerClaim } from "../src/wagerOutcome.ts";
+import { buildWagerClaim, resumeWagerSettlement } from "../src/wagerOutcome.ts";
 import { createWagerReservationRuntime } from "../src/wagerReservationRuntime.ts";
 import {
   readGameplayMatchPair,
@@ -55,6 +57,7 @@ import type { MatchStateStore } from "../src/matchStateStore.ts";
 import { handleGameplayRoute } from "../src/gameplayRoute.ts";
 import { readHistoricalMatch } from "../src/historicalMatchRoute.ts";
 import { handleMatchSnapshotRoute } from "../src/matchSnapshotRoute.ts";
+import { handleProfileRoute } from "../src/profileRoute.ts";
 import {
   buildDurableMatchRouteStatements,
   readMatchStateRoutes,
@@ -753,13 +756,16 @@ describe("gameplay with canonical Durable Object storage", () => {
     });
   });
 
-  async function ratedMatch() {
+  async function ratedMatch(...hostAliases: string[]) {
     const state = runtime();
     const { post } = state;
     const id = crypto.randomUUID().slice(0, 8);
     const host = `rated-host-${id}`;
     const guest = `rated-guest-${id}`;
-    await Promise.all([insertProfile(host), insertProfile(guest)]);
+    await Promise.all([
+      insertProfile(host, ...hostAliases),
+      insertProfile(guest),
+    ]);
     const created = await post(
       host,
       `/automatch/start?operationId=${crypto.randomUUID()}`,
@@ -776,6 +782,286 @@ describe("gameplay with canonical Durable Object storage", () => {
     expect(joined.inviteId).toBe(inviteId);
     return { ...state, inviteId, host, guest };
   }
+
+  it("confirms only a committed rating for the requested round and pair, in either order", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const alias = `linked-${crypto.randomUUID()}`;
+    const { workerEnv, post, host, guest, inviteId } = await ratedMatch(alias);
+    const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+    const first = {
+      inviteId,
+      matchId: inviteId,
+      playerId: host,
+      opponentId: guest,
+    };
+    const second = { ...first, matchId: inviteId + "1" };
+    const read = (request: typeof first) =>
+      post(alias, "/ratings/read", request);
+    const pending = { ok: true, state: "pending" };
+    await post(guest, "/ratings/read", first, 403);
+    await post(guest, "/matches/surrender", {
+      inviteId,
+      matchId: inviteId,
+      playerId: guest,
+    });
+    expect(await read(first)).toEqual({ ...first, ...pending });
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    const stats = async (uid: string) => {
+      const { profile, revision } = (await readCanonicalProfile(
+        env.PROFILE_DB,
+        "profile-" + uid,
+      ))!;
+      const { id, rating, nonce, totalManaPoints, win } = profile;
+      return {
+        id,
+        rating,
+        nonce,
+        totalManaPoints,
+        win,
+        profileRevision: revision,
+      };
+    };
+    const leaderboard = async (
+      type: "rating" | "total",
+      versioned: boolean,
+    ) => {
+      const response = await handleProfileRoute(
+        new Request("https://api.mons.link/leaderboards/read", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://mons.link",
+          },
+          body: JSON.stringify({
+            type,
+            ...(versioned && { includeProfileRevision: true }),
+          }),
+        }),
+        workerEnv,
+        { waitUntil() {} },
+        { verifyIdentity: async () => ({ uid: alias }) },
+      );
+      expect(response.status).toBe(200);
+      return (await response.json<LeaderboardReadResponse>()).profiles;
+    };
+    const settled = {
+      ok: true,
+      state: "settled",
+      player: await stats(host),
+      opponent: await stats(guest),
+    };
+    expect(settled.player.nonce).toBe(1);
+    expect(settled.player.rating).toBeGreaterThan(1500);
+    expect(await read(first)).toEqual({ ...first, ...settled });
+    for (const type of ["rating", "total"] as const) {
+      const ranked = await leaderboard(type, true);
+      expect(ranked).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining(settled.player),
+          expect.objectContaining(settled.opponent),
+        ]),
+      );
+      expect(await leaderboard(type, false)).toEqual(
+        ranked.map(({ profileRevision: _revision, ...profile }) => profile),
+      );
+    }
+    const reversed = { ...first, playerId: guest, opponentId: host };
+    expect(await post(guest, "/ratings/read", reversed)).toEqual({
+      ...reversed,
+      ...settled,
+      player: settled.opponent,
+      opponent: settled.player,
+    });
+    const mismatched = { ...first, opponentId: alias };
+    expect(await read(mismatched)).toEqual({ ...mismatched, ...pending });
+    await post(host, "/rematches/propose", mutation(inviteId));
+    await post(guest, "/rematches/propose", mutation(inviteId));
+    await post(host, "/matches/surrender", {
+      inviteId,
+      matchId: second.matchId,
+      playerId: host,
+    });
+    expect(await read(second)).toEqual({ ...second, ...pending });
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    const nextPlayer = await stats(host);
+    expect(nextPlayer.nonce).toBe(settled.player.nonce);
+    expect(nextPlayer.totalManaPoints).toBe(settled.player.totalManaPoints);
+    expect(nextPlayer.profileRevision).toBeGreaterThan(
+      settled.player.profileRevision,
+    );
+    expect(await read(second)).toEqual({
+      ...second,
+      ok: true,
+      state: "settled",
+      player: nextPlayer,
+      opponent: await stats(guest),
+    });
+    const ranked = await leaderboard("rating", true);
+    expect(ranked.find((entry) => entry.id === nextPlayer.id)).toMatchObject(
+      nextPlayer,
+    );
+  });
+
+  it("leaves first-round ratings and wagers to the room across participant requests and eviction", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const { workerEnv, post, host, guest, inviteId } = await ratedMatch();
+    const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+    const key = { inviteId, matchId: inviteId };
+    const rating = { ...key, playerId: guest, opponentId: host };
+    const read = () =>
+      readCanonicalRatingUpdate(env.PROFILE_DB, inviteId + "__" + inviteId);
+    const repository = createGameplayRepository(workerEnv);
+    await post(host, "/wagers/proposals/send", {
+      ...key,
+      material: "dust",
+      count: 2,
+    });
+    await post(guest, "/wagers/proposals/accept", key);
+    await post(guest, "/ratings/update", rating, 409);
+    await post(guest, "/wagers/outcomes/resolve", key, 409);
+    await post(host, "/matches/surrender", { ...key, playerId: host });
+    await evictCanonicalMatchRoom(room);
+    expect(await post(guest, "/ratings/update", rating)).toEqual({
+      ok: true,
+      skipped: true,
+    });
+    expect(
+      await post(guest, "/wagers/outcomes/resolve", key, 503),
+    ).toMatchObject({ message: "wager-settlement-pending" });
+    expect(await read()).toBeNull();
+    expect(await repository.wagers.readWager(key)).toMatchObject({
+      state: "agreed",
+      settlement: null,
+    });
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    const completed = await read();
+    expect(completed).toMatchObject({
+      status: "done",
+      ownerUid: "system:match-completion",
+    });
+    expect(await post(guest, "/ratings/update", rating)).toEqual({ ok: true });
+    expect(await read()).toEqual(completed);
+    expect(await post(guest, "/wagers/outcomes/resolve", key)).toMatchObject({
+      reason: "already-resolved",
+    });
+    expect(await repository.wagers.readWager(key)).toMatchObject({
+      state: "settled",
+      resolved: { winnerId: guest, loserId: host, count: 2 },
+    });
+  });
+
+  it.each([false, true])(
+    "checks the room receipt once before refunding a retained rematch (timer replay during invite read: %s)",
+    async (seal) => {
+      const now = Date.now() + 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { workerEnv, post, inviteId, host, guest } = await ratedMatch();
+      const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+      const key = { inviteId, matchId: inviteId + "1" };
+      await post(host, "/rematches/propose", mutation(inviteId));
+      await post(guest, "/rematches/propose", mutation(inviteId));
+      await runDurableObjectAlarm(room);
+      await post(host, "/wagers/proposals/send", {
+        ...key,
+        material: "dust",
+        count: 2,
+      });
+      const repository = createGameplayRepository(workerEnv);
+      const pair = await repository.readMatchPair({
+        ...key,
+        playerId: host,
+        opponentId: guest,
+      });
+      const active = resolveMatchTimerGame(
+        pair.playerMatch!,
+        pair.opponentMatch!,
+      ).activeColor;
+      const playerId = pair.playerMatch!.color === active ? guest : host;
+      const opponentId = playerId === host ? guest : host;
+      const claim = await buildWagerClaim(
+        key,
+        { winnerUid: playerId, loserUid: opponentId },
+        now,
+      );
+      const reservations = createWagerReservationRuntime(workerEnv, repository);
+      await reservations.run("claim", (admitted) =>
+        admitted.wagerWriter.claimSettlement(key, claim),
+      );
+      await db
+        .prepare(
+          `UPDATE invite_sources_canonical SET source_json = json_set(source_json,
+           '$.hostRematches.indices', json('[]'), '$.guestRematches.indices', json('[]')),
+           revision = revision + 1 WHERE invite_id = ?`,
+        )
+        .bind(inviteId)
+        .run();
+      await withWriter(room, async (instance, { storage }) => {
+        storage.sql.exec(
+          `UPDATE match_state_records_canonical SET value_json = json_set(value_json, '$.timer', json(?))
+           WHERE match_id = ? AND player_id = ?`,
+          JSON.stringify(MATCH_TIMER_TERMINAL),
+          key.matchId,
+          playerId,
+        );
+        if (seal) {
+          const inviteReader = instance["inviteReader"];
+          Object.assign(instance, {
+            async inviteReader(this: InviteReactions, id: string) {
+              Object.assign(this, { inviteReader });
+              const invite = await inviteReader(id);
+              unwrapMatchStateWireFixture(
+                await admittedLocalMatchRoom(this).claimCanonicalMatchTimer({
+                  ...key,
+                  playerId,
+                  opponentId,
+                  epoch: pair.epoch,
+                  eventId: null,
+                }),
+              );
+              return invite;
+            },
+          });
+        }
+      });
+      const task = {
+        ...key,
+        kind: "wager-settlement" as const,
+        operationId: claim.operationId,
+      };
+      const read = vi.spyOn(repository, "readMatchPair");
+      const retry = () =>
+        reservations.run("queue", (admitted, guard) =>
+          resumeWagerSettlement(task, admitted, Date.now, guard),
+        );
+      expect((await reservations.readBalance(host)).frozen.dust).toBe(2);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(await retry()).toBe(seal ? "stale" : "completed");
+        expect(read.mock.calls.map(([input]) => input.forSettlement)).toEqual(
+          seal && attempt === 1 ? ["wagers", "wagers"] : ["wagers"],
+        );
+        expect((await reservations.readBalance(host)).frozen.dust).toBe(
+          seal ? 2 : 0,
+        );
+        expect(await repository.wagers.readWager(key)).toMatchObject({
+          settlement: {
+            kind: "proposals",
+            state: seal ? "pending" : "completed",
+          },
+          resolved: null,
+        });
+      }
+      await runInDurableObject(room, (_, { storage }) => {
+        expect(
+          storage.sql
+            .exec(
+              "SELECT wagers FROM match_completions_canonical WHERE match_id = ?",
+              key.matchId,
+            )
+            .toArray(),
+        ).toEqual(seal ? [{ wagers: 1 }] : []);
+      });
+    },
+  );
 
   it("rejects an unregistered legacy rematch and parks an already queued stale result without delaying the next approved rating", async () => {
     const now = Date.now() + 60_000;
@@ -832,13 +1118,23 @@ describe("gameplay with canonical Durable Object storage", () => {
     expect(await post(host, "/ratings/update", request, 404)).toMatchObject({
       message: "match-not-found",
     });
+    const rpc = getMatchStateRpc(env, inviteId);
+    const retained = { ...request, epoch: 2 };
     expect(
-      await getMatchStateRpc(env, inviteId).readCanonicalMatchPair({
-        ...request,
-        epoch: 2,
-        forRating: true,
+      await rpc.readCanonicalMatchPair({
+        ...retained,
+        forSettlement: "ratings",
       }),
     ).toMatchObject({ ok: false, status: 404 });
+    const wager = await rpc.readCanonicalMatchPair({
+      ...retained,
+      forSettlement: "wagers",
+    });
+    expect(wager).toMatchObject({
+      ok: true,
+      value: { ...retained, revision: 2 },
+    });
+    expect(wager.ok && wager.value).not.toHaveProperty("settlementDisposition");
     await withWriter(room, async (instance, { storage }) => {
       const { completions } = (
         instance as unknown as { matchState: MatchStateStore }

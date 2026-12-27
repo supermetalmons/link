@@ -8,7 +8,7 @@
       "/src/*": ["./src/*"]
     }
   },
-  "include": ["test/**/*", "src/glicko2.d.ts", "src/vite-env.d.ts"],
+  "include": ["test/**/*", "src/vite-env.d.ts"],
   "exclude": [
     "test/moveDeliveryIntegration.test.mjs",
     "test/eventDataBoundary.test.mjs"
