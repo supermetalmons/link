@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -141,7 +141,7 @@ test("the browser gate requires all selected cases from every suite", async (t) 
   });
 
   await t.test(
-    "a timed-out suite awaits cleanup of a late browser launch",
+    "a timed-out suite closes a late browser before removing the Vite cache",
     () => {
       const late = join(dir, "late.browser.mjs");
       const harness = new URL("test/browserViteServer.mjs", root).href;
@@ -149,9 +149,12 @@ test("the browser gate requires all selected cases from every suite", async (t) 
         late,
         `
       import { EventEmitter } from "node:events";
+      import { mkdirSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
       import { after } from "node:test";
       import { browserTest as test } from ${JSON.stringify(helper)};
       import { createSharedBrowser } from ${JSON.stringify(harness)};
+      const cache = join("node_modules", ".vite-browser-tests", String(process.pid));
       const ready = Promise.withResolvers();
       const acquire = createSharedBrowser(async () => {
         await ready.promise;
@@ -163,8 +166,16 @@ test("the browser gate requires all selected cases from every suite", async (t) 
           },
         };
       });
-      after(() => ready.resolve());
-      test("slow launch", { smoke: true, timeout: 30 }, async () => {
+      after(() => {
+        console.log("suite-cleanup-finished");
+        setImmediate(() => {
+          mkdirSync(cache, { recursive: true });
+          writeFileSync(join(cache, "late-optimizer"), "done");
+          console.log("cache-written", process.pid);
+        });
+      });
+      test("slow launch", { smoke: true, timeout: 30 }, async (t) => {
+        t.signal.addEventListener("abort", () => setImmediate(ready.resolve), { once: true });
         const watchdog = setTimeout(() => ready.reject(new Error("no teardown")), 2000);
         try {
           await acquire();
@@ -183,6 +194,14 @@ test("the browser gate requires all selected cases from every suite", async (t) 
         result.output,
         /closed-late-session[\s\S]*browser-suite-closed/,
       );
+      assert.match(
+        result.output,
+        /closed-late-session[\s\S]*suite-cleanup-finished/,
+      );
+      const pid = result.output.match(/cache-written (\d+)/)?.[1];
+      assert.ok(pid, result.output);
+      const cache = new URL(`node_modules/.vite-browser-tests/${pid}`, root);
+      assert.equal(existsSync(cache), false, result.output);
     },
   );
 

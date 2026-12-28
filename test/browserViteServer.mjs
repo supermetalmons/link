@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { rm } from "node:fs/promises";
+import { rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -19,8 +19,24 @@ const cacheDir = fileURLToPath(
   ),
 );
 const suiteCleanup = new AsyncDisposableStack();
-suiteCleanup.defer(() => rm(cacheDir, { recursive: true, force: true }));
+/** @type {Set<Promise<unknown>>} */
+const pendingLaunches = new Set();
+suiteCleanup.defer(async () => {
+  await Promise.allSettled(pendingLaunches);
+});
 after(() => suiteCleanup.disposeAsync());
+// Vite can finish writing optimized dependencies after server.close() resolves.
+process.once("exit", () => rmSync(cacheDir, { recursive: true, force: true }));
+
+/** @template T @param {Promise<T>} pending */
+async function trackLaunch(pending) {
+  pendingLaunches.add(pending);
+  try {
+    return await pending;
+  } finally {
+    pendingLaunches.delete(pending);
+  }
+}
 
 /** @param {import("vite").InlineConfig} [overrides] */
 export async function createBrowserViteServer(overrides = {}) {
@@ -104,11 +120,14 @@ async function rejectLateLaunch(close) {
 }
 
 /** @param {TestServer} server */
-export async function startSharedBrowser(server) {
-  const session = await startBrowser(server);
-  if (suiteCleanup.disposed) return rejectLateLaunch(session.close);
-  suiteCleanup.defer(session.close);
-  return session;
+export function startSharedBrowser(server) {
+  return trackLaunch(
+    startBrowser(server).then((session) => {
+      if (suiteCleanup.disposed) return rejectLateLaunch(session.close);
+      suiteCleanup.defer(session.close);
+      return session;
+    }),
+  );
 }
 
 /**
@@ -146,7 +165,7 @@ export function createSharedBrowser(launch) {
   }
 
   return () => {
-    shared ??= open().catch((error) => {
+    shared ??= trackLaunch(open()).catch((error) => {
       shared = undefined;
       throw error;
     });
