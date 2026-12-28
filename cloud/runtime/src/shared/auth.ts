@@ -1,3 +1,4 @@
+import { isProfileRevision } from "./data-contract.js";
 import type { MiningSnapshot } from "./mining.js";
 import { isMiningSnapshot } from "./mining.js";
 import {
@@ -53,6 +54,7 @@ export interface AuthProfileResponse extends ProfileAppearance {
   ok: true;
   uid: string;
   profileId: string;
+  profileRevision?: number;
   username: string | null;
   eth?: string | null;
   sol?: string | null;
@@ -62,6 +64,7 @@ export interface AuthProfileResponse extends ProfileAppearance {
   rating?: number | null;
   nonce?: number | null;
   totalManaPoints?: number | null;
+  win?: boolean;
   completedProblems?: string[] | null;
   tutorialCompleted?: boolean | null;
   mining?: MiningSnapshot;
@@ -176,12 +179,14 @@ const AUTH_PROFILE_RESPONSE_REQUIRED_KEYS = Object.freeze([
 ]);
 const AUTH_PROFILE_RESPONSE_KEYS = Object.freeze([
   ...AUTH_PROFILE_RESPONSE_REQUIRED_KEYS,
+  "profileRevision",
   "eth",
   "sol",
   "aura",
   "rating",
   "nonce",
   "totalManaPoints",
+  "win",
   "cardBackgroundId",
   "cardStickers",
   "cardSubtitleId",
@@ -360,6 +365,8 @@ const isAuthProfileResponse = (value: unknown): value is AuthProfileResponse =>
   value.ok === true &&
   cleanString(value.uid) !== "" &&
   cleanString(value.profileId) !== "" &&
+  (!Object.hasOwn(value, "profileRevision") ||
+    isProfileRevision(value.profileRevision)) &&
   isNullableString(value.username) &&
   isEmojiId(value.emoji) &&
   isLinkedAuthMethods(value.linkedMethods) &&
@@ -371,6 +378,7 @@ const isAuthProfileResponse = (value: unknown): value is AuthProfileResponse =>
   isOptionalNullableFiniteNumber(value.rating) &&
   isOptionalNullableFiniteNumber(value.nonce) &&
   isOptionalNullableFiniteNumber(value.totalManaPoints) &&
+  (!Object.hasOwn(value, "win") || typeof value.win === "boolean") &&
   isCardBackgroundId(value.cardBackgroundId) &&
   isCardSubtitleId(value.cardSubtitleId) &&
   isProfileCounter(value.profileCounter) &&

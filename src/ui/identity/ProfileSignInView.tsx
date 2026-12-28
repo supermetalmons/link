@@ -9,6 +9,7 @@ import styled from "styled-components";
 import type { EmojiId } from "../../content/emojis";
 import { storage } from "../../utils/storage";
 import { connection } from "../../connection/connection";
+import { getOwnProfilePresentation } from "../../connection/ownProfileStore";
 import { ModalOverlay, ModalPopup, ModalTitle } from "../SharedModalComponents";
 import { didDismissSomethingWithOutsideTapJustNow } from "../controls/outsideTapState";
 import {
@@ -215,6 +216,7 @@ interface ProfileSignInProps {
 
 const ProfileSignIn: React.FC<ProfileSignInProps> = ({ authState }) => {
   const { authStatus } = authState;
+  const ownProfile = getOwnProfilePresentation(authState.profileId);
   const [isOpen, setIsOpen] = useState(false);
   const [popupMode, setPopupMode] = useState<ProfileSignInPopupMode>("inline");
   const [isEventModalVisible, setIsEventModalVisible] = useState(() => {
@@ -771,12 +773,14 @@ const ProfileSignIn: React.FC<ProfileSignInProps> = ({ authState }) => {
   };
 
   const handleSaveDisplayName = (newName: string) => {
-    updateProfileDisplayName(
-      newName,
-      storage.getEthAddress(""),
-      storage.getSolAddress(""),
-    );
-    storage.setUsername(newName);
+    if (!ownProfile) {
+      updateProfileDisplayName(
+        newName,
+        storage.getEthAddress(""),
+        storage.getSolAddress(""),
+      );
+      storage.setUsername(newName);
+    }
     setIsEditingName(false);
   };
 
@@ -944,7 +948,9 @@ const ProfileSignIn: React.FC<ProfileSignInProps> = ({ authState }) => {
       )}
       {isEditingName && (
         <NameEditModal
-          initialName={storage.getUsername("")}
+          initialName={
+            ownProfile ? (ownProfile.username ?? "") : storage.getUsername("")
+          }
           onSave={handleSaveDisplayName}
           onCancel={handleCancelEditName}
         />

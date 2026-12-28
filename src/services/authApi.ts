@@ -27,9 +27,9 @@ import {
   type XRedirectStartResponse,
 } from "@mons/shared/x-redirect";
 import {
-  isProfileLookupResponse,
+  isProfileLookupWireResponse,
   type PlayerProfile,
-  type ProfileLookupResponse,
+  type ProfileLookupWireResponse,
 } from "@mons/shared/profiles";
 import {
   API_ROOT,
@@ -239,12 +239,12 @@ export function syncProfileViaApi(
 
 export function getIdentityViaApi(
   tokenProvider: AuthTokenProvider,
-): Promise<ProfileLookupResponse> {
+): Promise<ProfileLookupWireResponse> {
   return authRequest(
     "/auth/identity",
     { method: "GET" },
     tokenProvider,
-    isProfileLookupResponse,
+    isProfileLookupWireResponse,
     AUTH_API_TIMEOUT_MS,
     4 * 1024 * 1024,
   );

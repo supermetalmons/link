@@ -178,7 +178,9 @@ export class LiveMatchSession {
   }
 
   resumeRecovery() {
-    if (!this.reconnectReason || !this.transport.isActive()) return;
+    if (!this.transport.isActive()) return;
+    if (this.manualJoinPending) this.requestInviteRefresh();
+    if (!this.reconnectReason) return;
     this.deps.cancelAdmission();
     if (this.reconnectReason === "board") this.recover();
     else this.deps.reconnect();
@@ -354,6 +356,10 @@ export class LiveMatchSession {
       needsHttpRefresh,
       ...(initialSnapshot ? { initialSnapshot } : {}),
       getProtocols: transport.protocols(createInviteMetadataSocketProtocols),
+      createReadGuard: () => {
+        const user = services.sessionAuth.currentUser;
+        return () => user === services.sessionAuth.currentUser;
+      },
       readMetadata: (signal) =>
         services.readInviteMetadataViaApi(
           context.inviteId,

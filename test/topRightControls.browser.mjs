@@ -46,6 +46,7 @@ export const getNftIdentityKey = identity => identity?.profileId
   ? JSON.stringify([identity.profileId, identity.solAddress, identity.ethAddress]) : null;
 export const storage = {
   getAuthIdentity: () => environment.owner,
+  getProfileId: () => environment.owner.profileId,
   getPlayerEmojiAura: () => environment.aura,
   getPreferredAssetsSet: fallback => fallback,
   getBoardStyleSet: fallback => fallback,
@@ -56,15 +57,22 @@ export const storage = {
   setLeaderboardType: value => environment.calls.push(['leaderboard', value]),
   getUsername: () => '',
 };
+export const getOwnProfilePresentation = () => environment.selection;
+export const subscribeOwnProfilePresentation = listener => {
+  window.addEventListener('profile-change', listener);
+  return () => window.removeEventListener('profile-change', listener);
+};
 export const getActiveInventoryItemSelection = () => environment.selection;
 export const setOwnershipVerifiedIdCardEmoji = (id, aura) => {
   environment.calls.push(['avatar', id, aura]);
   environment.selection = { ...environment.selection, avatarId: id - 1000 };
   environment.aura = aura;
+  window.dispatchEvent(new Event("profile-change"));
 };
 export const setOwnershipVerifiedSpecialItem = id => {
   environment.calls.push(['special', id]);
   environment.selection = { ...environment.selection, specialIds: new Set([id]) };
+  window.dispatchEvent(new Event("profile-change"));
 };
 export const showsShinyCardSomewhere = false;
 export const hideShinyCard = () => environment.calls.push(['shiny-close']);
@@ -180,6 +188,7 @@ const stubSources = new Map([
   ["services/nftService", environmentSource],
   ["utils/storage", environmentSource],
   ["ui/shinyCardUiPort", environmentSource],
+  ["connection/ownProfileStore", environmentSource],
   ["ui/profileSurfaceDataPort", environmentSource],
   ["content/music", environmentSource],
   [

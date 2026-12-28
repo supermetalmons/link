@@ -853,6 +853,538 @@ test(
 );
 
 test(
+  "refreshing owner cosmetics preserves unrelated edits and sets the next click and undo baselines",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, {
+        ProfileId: "owner",
+        CardStickers: { "bottom-right": "star" },
+        ProfileMons: { demon: 1, angel: 0, drainer: 0, spirit: 0, mystic: 0 },
+      });
+      const next = createDefaultProfileAppearance(0);
+      next.aura = "rainbow";
+      next.cardBackgroundId = 8;
+      next.cardSubtitleId = 3;
+      next.profileCounter = "mp";
+      next.cardStickers = { "bottom-left": "heart", mana: "blue-mana" };
+      next.profileMons = {
+        demon: 0,
+        angel: 2,
+        drainer: 0,
+        spirit: 0,
+        mystic: 0,
+      };
+      await page.evaluate(() =>
+        window.shinyCardHarness.clickSticker("bottom-left"),
+      );
+      const before = await editState(page);
+      const expected = await page.evaluate((next) => {
+        const h = window.shinyCardHarness;
+        const card = () => document.querySelector('[data-shiny-card="true"]');
+        const original = card();
+        h.refreshOwn("owner", next);
+        return {
+          kept: card() === original,
+          subtitle: h.subtitleForId(3),
+          demon: `data:image/webp;base64,${h.spriteForKey("borgalo_demon")}`,
+          angel: `data:image/webp;base64,${h.spriteForKey("goxfold_angel")}`,
+        };
+      }, next);
+      await page.waitForFunction(({ demon, angel }) => {
+        const { mons } = window.shinyCardHarness.snapshot();
+        return mons[0] === demon && mons[1] === angel;
+      }, expected);
+      const refreshed = await editState(page);
+      assert.equal(expected.kept, true);
+      assert.equal(refreshed.presentation.editing, true);
+      assert.match(required(refreshed.presentation.emoji), /\/0\.webp$/);
+      assert.equal(refreshed.presentation.aura, "visible");
+      assert.match(required(refreshed.presentation.background), /\/8\.webp$/);
+      assert.equal(refreshed.presentation.subtitle, expected.subtitle);
+      assert.equal(refreshed.presentation.counter, "mp: 7");
+      assert.deepEqual(refreshed.presentation.stickers, next.cardStickers);
+      assert.deepEqual(refreshed.writes, before.writes);
+      assert.deepEqual(refreshed.values, before.values);
+      await page.evaluate(() => {
+        const h = window.shinyCardHarness;
+        h.clickBackground();
+        h.clickSubtitle();
+        h.clickCounter();
+        h.clickEmoji();
+        h.clickSticker("mana");
+        h.clickMon(1);
+      });
+      const changed = await editState(page);
+      assert.deepEqual(changed.writes.slice(before.writes.length), [
+        ["background", 9],
+        ["subtitle", 4],
+        ["counter", "gp"],
+        emojiWrite(1),
+        ["stickers", { "bottom-left": "heart", mana: "metal-mana" }],
+        ["mons", { ...next.profileMons, angel: 3 }],
+      ]);
+      await page.evaluate(() => {
+        for (let i = 0; i < 7; i++) window.shinyCardHarness.undo();
+      });
+      const restored = await editState(page);
+      assert.deepEqual(restored.writes.slice(changed.writes.length), [
+        ["mons", next.profileMons],
+        ["stickers", refreshed.presentation.stickers],
+        emojiWrite(0, "rainbow"),
+        ["counter", "mp"],
+        ["subtitle", 3],
+        ["background", 8],
+        ["stickers", { mana: "blue-mana" }],
+      ]);
+      assert.equal(restored.presentation.undoDisabled, true);
+    });
+  },
+);
+
+test(
+  "a failed Undo clears the affected field and preserves intervening edits",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
+      await page.evaluate((defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", { ...defaults, cardBackgroundId: 7 });
+        h.clickBackground();
+        h.clickBackground();
+        h.holdSaves();
+        h.undo();
+        h.clickSubtitle();
+        h.finishSave("failed");
+        h.finishSave("saved");
+      }, createDefaultProfileAppearance());
+      const failed = await editState(page);
+      assert.match(required(failed.presentation.background), /\/9\.webp$/);
+      await page.evaluate(() => {
+        const h = window.shinyCardHarness;
+        h.undo();
+        h.undo();
+        h.undo();
+      });
+      const restored = await editState(page);
+      assert.deepEqual(restored.writes.slice(failed.writes.length), [
+        ["subtitle", 0],
+      ]);
+      assert.equal(restored.presentation.undoDisabled, true);
+    });
+  },
+);
+
+test(
+  "a denied collectible clears background history without affecting subtitle Undo",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
+      await page.evaluate((defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", { ...defaults, cardBackgroundId: 7 });
+        h.inventorySpecial(1);
+        h.clickSubtitle();
+        h.clickBackground();
+        h.holdSaves();
+        h.undo();
+        h.finishSave("failed");
+      }, createDefaultProfileAppearance());
+      const denied = await editState(page);
+      assert.match(required(denied.presentation.background), /\/0\.webp$/);
+      assert.deepEqual(denied.writes.at(-1), ["background", 100]);
+      await page.evaluate(() => {
+        const h = window.shinyCardHarness;
+        h.clickBackground();
+        h.undo();
+        h.undo();
+        h.undo();
+      });
+      const restored = await editState(page);
+      assert.deepEqual(restored.writes.slice(denied.writes.length), [
+        ["background", 1],
+        ["background", 0],
+        ["subtitle", 0],
+      ]);
+      assert.equal(restored.presentation.undoDisabled, true);
+      await page.evaluate(() => {
+        const h = window.shinyCardHarness;
+        h.holdSaves();
+        h.inventorySpecial(1);
+        h.finishSave("failed");
+      });
+      const deniedGrant = await editState(page);
+      assert.match(required(deniedGrant.presentation.background), /\/0\.webp$/);
+      assert.equal(deniedGrant.presentation.undoDisabled, true);
+    });
+  },
+);
+
+test(
+  "a failed edit with no visible rollback still discards its history",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      await page.evaluate((defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", defaults);
+        h.holdSaves();
+        h.clickCounter();
+        h.clickCounter();
+        h.finishSave("failed");
+        h.finishSave("failed");
+      }, createDefaultProfileAppearance());
+      const failed = await editState(page);
+      assert.match(required(failed.presentation.counter), /^gp:/);
+      assert.equal(failed.presentation.undoDisabled, true);
+      await page.evaluate(() => window.shinyCardHarness.undo());
+      assert.deepEqual((await editState(page)).writes, [
+        ["counter", "mp"],
+        ["counter", "gp"],
+      ]);
+    });
+  },
+);
+
+test(
+  "rapid edits undo in order while saves are pending and after reopening",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
+      await page.evaluate(async (defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", { ...defaults, cardBackgroundId: 7 });
+        h.holdSaves();
+        h.clickBackground();
+        h.clickSubtitle();
+        h.clickBackground();
+        h.undo();
+        h.hide();
+        h.finishSave("saved");
+        h.finishSave("saved");
+        h.finishSave("failed");
+        await h.own();
+        h.edit();
+      }, createDefaultProfileAppearance());
+      const reopened = await editState(page);
+      assert.match(required(reopened.presentation.background), /\/8\.webp$/);
+      assert.equal(reopened.presentation.undoDisabled, false);
+      await page.evaluate(() => {
+        const h = window.shinyCardHarness;
+        h.undo();
+        h.undo();
+        h.finishSave("saved");
+        h.finishSave("saved");
+        h.finishSave("saved");
+      });
+      const restored = await editState(page);
+      assert.deepEqual(restored.writes, [
+        ["background", 8],
+        ["subtitle", 1],
+        ["background", 9],
+        ["background", 8],
+        ["subtitle", 0],
+        ["background", 7],
+      ]);
+      assert.match(required(restored.presentation.background), /\/7\.webp$/);
+      assert.equal(restored.presentation.undoDisabled, true);
+    });
+  },
+);
+
+for (const remoteId of /** @type {const} */ ([9, 10])) {
+  test(
+    `a failed edit revealing remote background ${remoteId} drops only the superseded Undo history`,
+    { timeout: 30_000 },
+    async (t) => {
+      await fixture(t, async ({ page }) => {
+        await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
+        const remote = createDefaultProfileAppearance();
+        remote.cardBackgroundId = remoteId;
+        remote.cardSubtitleId = 1;
+        const pending = await page.evaluate((remote) => {
+          const h = window.shinyCardHarness;
+          h.refreshOwn("owner", {
+            ...remote,
+            cardBackgroundId: 7,
+            cardSubtitleId: 0,
+          });
+          h.clickSubtitle();
+          h.clickBackground();
+          h.holdSaves();
+          h.clickBackground();
+          h.refreshOwn("owner", remote);
+          const background = h.snapshot().background;
+          h.finishSave("failed");
+          h.refreshOwn("owner", remote);
+          return background;
+        }, remote);
+        assert.match(required(pending), /\/9\.webp$/);
+        await page.evaluate(() => window.shinyCardHarness.undo());
+        const after = await editState(page);
+        assert.deepEqual(after.writes, [
+          ["subtitle", 1],
+          ["background", 8],
+          ["background", 9],
+          ["subtitle", 0],
+        ]);
+        assert.ok(
+          required(after.presentation.background).endsWith(`/${remoteId}.webp`),
+        );
+        assert.equal(after.presentation.undoDisabled, true);
+      });
+    },
+  );
+}
+
+test(
+  "a saved sticker merge discards Undo only for the superseded slot",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      await page.evaluate((defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", defaults);
+        h.clickSticker("bottom-left");
+        h.holdSaves();
+        h.clickSticker("mana");
+        h.finishSave("saved", {
+          field: "cardStickers",
+          value: { "bottom-left": "rock", mana: "blue-mana" },
+        });
+        h.undo();
+        h.undo();
+      }, createDefaultProfileAppearance());
+      const restored = await editState(page);
+      assert.deepEqual(restored.writes, [
+        ["stickers", { "bottom-left": "heart" }],
+        ["stickers", { "bottom-left": "heart", mana: "blue-mana" }],
+        ["stickers", { "bottom-left": "rock" }],
+      ]);
+      assert.deepEqual(restored.presentation.stickers, {
+        "bottom-left": "rock",
+      });
+      assert.equal(restored.presentation.undoDisabled, true);
+    });
+  },
+);
+
+test(
+  "a failed sticker edit keeps Undo for another slot",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      await page.evaluate((defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", defaults);
+        h.clickSticker("mana");
+        h.clickSticker("bottom-left");
+        h.holdSaves();
+        h.clickSticker("mana");
+        h.finishSave("failed");
+        h.undo();
+        h.undo();
+      }, createDefaultProfileAppearance());
+      const restored = await editState(page);
+      assert.deepEqual(restored.writes.slice(3), [
+        ["stickers", { mana: "blue-mana" }],
+      ]);
+      assert.deepEqual(restored.presentation.stickers, { mana: "blue-mana" });
+      assert.equal(restored.presentation.undoDisabled, true);
+    });
+  },
+);
+
+test(
+  "remote changes invalidate only superseded undo entries, even while the card is hidden",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      await openEditing(page, { ProfileId: "owner" });
+      await page.evaluate(async (defaults) => {
+        const h = window.shinyCardHarness;
+        h.refreshOwn("owner", defaults);
+        h.clickSubtitle();
+        h.clickBackground();
+        h.refreshOwn("owner", {
+          ...defaults,
+          cardBackgroundId: 5,
+          cardSubtitleId: 1,
+        });
+        h.undo();
+      }, createDefaultProfileAppearance());
+      const after = await editState(page);
+      assert.deepEqual(after.writes, [
+        ["subtitle", 1],
+        ["background", 31],
+        ["subtitle", 0],
+      ]);
+      assert.match(required(after.presentation.background), /\/5\.webp$/);
+      assert.equal(after.presentation.undoDisabled, true);
+      await page.evaluate(async (defaults) => {
+        const h = window.shinyCardHarness;
+        h.clickBackground();
+        h.hide();
+        h.refreshOwn("owner", { ...defaults, cardBackgroundId: 9 });
+        await h.own();
+        h.edit();
+      }, createDefaultProfileAppearance());
+      const reopened = await editState(page);
+      assert.equal(reopened.presentation.undoDisabled, true);
+      assert.match(required(reopened.presentation.background), /\/9\.webp$/);
+      assert.deepEqual(reopened.writes.slice(after.writes.length), [
+        ["background", 6],
+      ]);
+    });
+  },
+);
+
+test(
+  "owner refresh restores default Mons and removes stickers outside edit mode only on the matching card",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(t, async ({ page }) => {
+      const defaults = createDefaultProfileAppearance();
+      const customized = createDefaultProfileAppearance(9);
+      customized.aura = "rainbow";
+      customized.profileMons = {
+        demon: 1,
+        angel: 2,
+        drainer: 5,
+        spirit: 2,
+        mystic: 2,
+      };
+      customized.cardStickers = { "big-mon-top-right": "gate" };
+      await page.evaluate(async () => {
+        const h = window.shinyCardHarness;
+        h.reset({ ProfileId: "owner", ProfileMons: null });
+        await h.own();
+      });
+      await waitForMons(page);
+      const baseline = await editState(page);
+      await page.evaluate(
+        (next) => window.shinyCardHarness.refreshOwn("owner", next),
+        customized,
+      );
+      await page.waitForFunction(() => {
+        const h = window.shinyCardHarness;
+        return (
+          h.snapshot().mons[2] ===
+          `data:image/webp;base64,${h.spriteForKey("royal_aguapwoshi_drainer")}`
+        );
+      });
+      assert.deepEqual(
+        (await editState(page)).presentation.stickers,
+        customized.cardStickers,
+      );
+      await page.evaluate(
+        (next) => window.shinyCardHarness.refreshOwn("owner", next),
+        defaults,
+      );
+      await page.waitForFunction(
+        (mons) =>
+          JSON.stringify(window.shinyCardHarness.snapshot().mons) ===
+          JSON.stringify(mons),
+        baseline.presentation.mons,
+      );
+      assert.deepEqual(await editState(page), baseline);
+      assert.equal(
+        await page.locator('[data-shiny-card="true"] svg').count(),
+        0,
+      );
+      const guarded = await page.evaluate(async (customized) => {
+        const h = window.shinyCardHarness;
+        const refresh = () => h.refreshOwn("owner", customized);
+        h.refreshOwn("someone-else", customized);
+        h.environment.values.ProfileId = "replacement";
+        refresh();
+        const stale = h.snapshot();
+        h.environment.values.ProfileId = "owner";
+        await h.other("owner");
+        refresh();
+        const other = h.snapshot();
+        h.hide();
+        refresh();
+        return {
+          stale,
+          other,
+          hidden: h.snapshot(),
+          writes: h.environment.writes,
+        };
+      }, customized);
+      assert.deepEqual(guarded.stale, baseline.presentation);
+      assert.match(required(guarded.other.emoji), /\/2\.webp$/);
+      assert.deepEqual(guarded.other.stickers, {});
+      assert.equal(guarded.hidden.visible, false);
+      assert.deepEqual(guarded.writes, []);
+    });
+  },
+);
+
+test(
+  "late owner images and sprites use the appearance accepted while loading",
+  { timeout: 30_000 },
+  async (t) => {
+    await fixture(
+      t,
+      async ({ page, imageStarted, releaseImages }) => {
+        await page.evaluate(() => window.shinyCardHarness.own());
+        await imageStarted;
+        await page.evaluate((defaults) => {
+          const h = window.shinyCardHarness;
+          h.refreshOwn(h.environment.values.ProfileId, {
+            ...defaults,
+            emoji: 9,
+            aura: "rainbow",
+            profileMons: {
+              demon: 1,
+              angel: 1,
+              drainer: 1,
+              spirit: 1,
+              mystic: 1,
+            },
+          });
+          h.environment.releaseSprites();
+        }, createDefaultProfileAppearance());
+        await releaseImages();
+        await waitForMons(page);
+        await page.waitForFunction(() => {
+          const image = document.querySelector(
+            'img[src*="/emojipack/regular/9.webp"]',
+          );
+          return (
+            image instanceof HTMLImageElement &&
+            image.style.visibility === "visible"
+          );
+        });
+        const state = await editState(page);
+        assert.equal(state.presentation.aura, "visible");
+        assert.deepEqual(state.writes, []);
+        assert.deepEqual(
+          await page.evaluate(
+            () => window.shinyCardHarness.environment.spriteRequests,
+          ),
+          [
+            "notchur_demon",
+            "gerp_angel",
+            "greenseech_drainer",
+            "omenstatue_spirit",
+            "dart_mystic",
+          ],
+        );
+      },
+      { deferredSprites: true, deferredImages: true },
+    );
+  },
+);
+
+test(
   "a merged opponent replaces only the matching open board card",
   { timeout: 30_000 },
   async (t) => {

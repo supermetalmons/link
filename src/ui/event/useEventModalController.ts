@@ -4,6 +4,7 @@ import {
 } from "@mons/shared/event-prizes";
 import { isMonsLinkAdmin } from "@mons/shared/events";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useOwnUsername } from "../identity/useOwnUsername";
 import { storage } from "../../utils/storage";
 import { EMPTY_EVENT_PRIZES } from "./eventLayout";
 import {
@@ -100,7 +101,7 @@ export function useEventModalController() {
     () => getWatchableMatch(eventRecord, currentProfileId, eventUiState),
     [currentProfileId, eventRecord, eventUiState],
   );
-  const currentUsername = storage.getUsername("").trim().toLowerCase();
+  const currentUsername = useOwnUsername().trim().toLowerCase();
   const canManageDisqualifications = isMonsLinkAdmin(currentUsername);
   const livePendingMatches = useMemo(
     () => getActivePendingMatches(eventRecord),

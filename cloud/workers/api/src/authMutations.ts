@@ -12,6 +12,7 @@ import {
   type AuthProfileResponse,
   type LinkedAuthMethodsResponse,
 } from "@mons/shared/auth";
+import { PROFILE_REVISION_HEADER } from "@mons/shared/data-contract";
 import { ParsedMessage } from "@spruceid/siwe-parser";
 import bs58 from "bs58";
 import { getAddress, verifyMessage } from "ethers";
@@ -637,7 +638,7 @@ export async function handleAuthMutation(
     dependencies.operationDeadlineMs ?? AUTH_MUTATION_DEADLINE_MS,
   );
   try {
-    return await executeAuthMutation(
+    const response = await executeAuthMutation(
       request,
       identity,
       env,
@@ -645,6 +646,14 @@ export async function handleAuthMutation(
       dependencies,
       operationSignal,
     );
+    if (
+      "uid" in response &&
+      request.headers.get(PROFILE_REVISION_HEADER) !== "1"
+    ) {
+      const { profileRevision: _revision, win: _win, ...legacy } = response;
+      return legacy;
+    }
+    return response;
   } catch (error) {
     if (operationSignal.aborted) {
       throw new AuthApiFailure(

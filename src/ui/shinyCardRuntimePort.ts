@@ -1,5 +1,7 @@
 import type {
   CardBackgroundId,
+  MonSelectionKind,
+  StickerSlot,
   CardSubtitleId,
   ProfileCounter,
   SelectedMons,
@@ -12,8 +14,8 @@ export type ShinyCardRuntime = {
   updateProfileCounter(counter: ProfileCounter): void;
   updateCardBackgroundId(id: CardBackgroundId): void;
   updateCardSubtitleId(id: CardSubtitleId): void;
-  updateProfileMons(mons: SelectedMons | null): void;
-  updateCardStickers(stickers: StickerMap): void;
+  updateProfileMons(mons: SelectedMons | null, slot?: MonSelectionKind): void;
+  updateCardStickers(stickers: StickerMap, slot?: StickerSlot): void;
   didClickAndChangePlayerEmoji(
     newId: EmojiId,
     newEmojiUrl: string,
@@ -44,11 +46,15 @@ export const updateShinyCardBackgroundId = (id: CardBackgroundId): void =>
 export const updateShinyCardSubtitleId = (id: CardSubtitleId): void =>
   getRuntime().updateCardSubtitleId(id);
 
-export const updateShinyCardProfileMons = (mons: SelectedMons | null): void =>
-  getRuntime().updateProfileMons(mons);
+export const updateShinyCardProfileMons = (
+  mons: SelectedMons | null,
+  slot?: MonSelectionKind,
+): void => getRuntime().updateProfileMons(mons, slot);
 
-export const updateShinyCardStickers = (stickers: StickerMap): void =>
-  getRuntime().updateCardStickers(stickers);
+export const updateShinyCardStickers = (
+  stickers: StickerMap,
+  slot?: StickerSlot,
+): void => getRuntime().updateCardStickers(stickers, slot);
 
 export const notifyShinyCardPlayerEmojiChange = (
   newId: EmojiId,

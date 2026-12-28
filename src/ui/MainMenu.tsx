@@ -25,6 +25,7 @@ import {
   LEADERBOARD_TYPE_ICON_URLS,
 } from "./Leaderboard";
 import { setAnimatedMonsEnabled } from "./mainMenuRuntimePort";
+import { useOwnUsername } from "./identity/useOwnUsername";
 import { closeProfilePopupIfAny } from "./identity/profileUiPort";
 import { FaTelegramPlane, FaUniversity } from "react-icons/fa";
 import { showsShinyCardSomewhere } from "./shinyCardUiPort";
@@ -780,7 +781,7 @@ const MainMenu: React.FC = () => {
 
   const showTotalAsIcons = MATERIAL_TYPES.every((name) => !!materialUrls[name]);
   const canCreatePilotEvents = isMonsLinkAdmin(
-    storage.getUsername("").trim().toLowerCase(),
+    useOwnUsername().trim().toLowerCase(),
   );
 
   return (

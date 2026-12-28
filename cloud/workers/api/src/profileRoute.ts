@@ -2,6 +2,7 @@ import type {
   ApiRequestValidator,
   ApiResponse,
 } from "@mons/shared/api-contracts";
+import { PROFILE_REVISION_HEADER } from "@mons/shared/data-contract";
 import {
   isLeaderboardReadRequest,
   isProfileCustomizationUpdateRequest,
@@ -164,9 +165,12 @@ export async function handleProfileRoute(
         }
         const usernameRepository =
           dependencies.usernameRepository || createUsernameRepository(env);
+        const includeProfileRevision =
+          request.headers.get(PROFILE_REVISION_HEADER) === "1";
         const outcome = await usernameRepository.editUsername(
           identity.uid,
           username,
+          includeProfileRevision,
         );
         if (outcome === "taken") {
           return authJsonResponse<`POST ${typeof pathname}`, 200>(
@@ -188,8 +192,16 @@ export async function handleProfileRoute(
             corsHeaders,
           );
         }
+        const response: UsernameEditResponse =
+          includeProfileRevision && typeof outcome === "object"
+            ? {
+                ok: true,
+                profileRevision: outcome.profileRevision,
+                profile: outcome.profile,
+              }
+            : { ok: outcome !== "profile-not-found" };
         return authJsonResponse<`POST ${typeof pathname}`, 200>(
-          { ok: outcome === "updated" } satisfies UsernameEditResponse,
+          response,
           200,
           corsHeaders,
         );
@@ -215,12 +227,26 @@ export async function handleProfileRoute(
         const outcome = await customizationRepository.updateCustomization(
           identity.uid,
           body,
-          (profile) =>
+          (profile, selection) =>
             (
               dependencies.authorizeCustomization ||
               authorizeProfileCustomization
-            )(body, profile, env, { signal }),
+            )(selection ?? body, profile, env, { signal }),
         );
+        if (outcome === "stale-edit") {
+          throw new AuthApiFailure(
+            409,
+            "aborted",
+            "profile-customization-stale",
+          );
+        }
+        if (outcome === "edit-conflict") {
+          throw new AuthApiFailure(
+            409,
+            "aborted",
+            "profile-customization-conflict",
+          );
+        }
         if (outcome === "profile-not-found") {
           throw new AuthApiFailure(404, "not-found", "profile-not-found");
         }
@@ -231,8 +257,15 @@ export async function handleProfileRoute(
             "login-profile-conflict",
           );
         }
+        const response: ProfileCustomizationUpdateResponse = { ok: true };
+        if (outcome !== "updated") {
+          const { revision, profile, ...applied } = outcome;
+          response.profileRevision = revision;
+          response.applied = applied;
+          if (profile) response.profile = profile;
+        }
         return authJsonResponse<`POST ${typeof pathname}`, 200>(
-          { ok: true } satisfies ProfileCustomizationUpdateResponse,
+          response,
           200,
           corsHeaders,
         );

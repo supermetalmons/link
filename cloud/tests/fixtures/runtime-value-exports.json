@@ -353,6 +353,7 @@
     "PROFILE_FALLBACK_EMOJI_COUNT",
     "PROFILE_STICKER_CATALOG",
     "createDefaultProfileAppearance",
+    "getDefaultMonsSelection",
     "getProfileFallbackEmojiId",
     "isAura",
     "isCardBackgroundId",
@@ -398,12 +399,15 @@
     "APPLICATION_RELEASE_PATH",
     "GAME_PROTOCOL_ACCEPT",
     "MATCH_SETTLEMENT_HEADER",
+    "PROFILE_REVISION_HEADER",
     "SERVER_MATCH_SETTLEMENT",
     "applicationDataHeaders",
     "hasApplicationDataEpoch",
     "hasApplicationSocketEpoch",
     "isApplicationReleaseStatus",
-    "usesGameProtocol"
+    "isProfileRevision",
+    "usesGameProtocol",
+    "usesProfileRevisions"
   ],
   "shared/event-prizes.js": [
     "AAHNGEEZ_PRIZES_EVENT_ID",
@@ -776,7 +780,9 @@
     "isResolveProfileIdRequest",
     "isResolveProfileIdResponse",
     "isResolveProfileIdsRequest",
-    "isResolveProfileIdsResponse"
+    "isResolveProfileIdsResponse",
+    "profileCustomizationValue",
+    "resolveProfileSelection"
   ],
   "shared/ratings.js": [
     "GLICKO_SETTINGS",

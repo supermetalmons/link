@@ -1,11 +1,18 @@
 import { requireValue } from "./browserAssertions.ts";
 import {
   createDefaultProfileAppearance,
+  type ProfileAppearance,
   type StickerSlot,
 } from "@mons/shared/appearance";
 import "../../src/ui/ShinyCard";
 import "../../src/index.css";
 import * as cardUi from "../../src/ui/shinyCardUiPort";
+import {
+  ownProfileStore,
+  type ProfileEdit,
+  type ProfileEditEvent,
+} from "../../src/connection/ownProfileStore";
+import { captureRatingRead } from "../../src/utils/playerRatings";
 import { bindShinyCardRuntime } from "../../src/ui/shinyCardRuntimePort";
 import {
   STICKER_ADD_PROMPTS_FRAMES,
@@ -20,20 +27,56 @@ import {
   type FixtureValues,
 } from "./shinyCardEnvironment";
 
-const recordWrite = (write: unknown[]) => {
+const user = {
+  uid: initialValues.LoginId,
+  sessionId: "session",
+  generation: "generation",
+  getIdToken: async () => "fixture",
+};
+
+const pendingSaves: ProfileEditEvent[] = [];
+let holdSaves = false;
+const recordWrite = (write: unknown[], edit?: ProfileEdit) => {
+  if (edit && ownProfileStore.get(environment.values.ProfileId)) {
+    const event: ProfileEditEvent = {
+      edit,
+      token: crypto.randomUUID(),
+      status: "pending",
+    };
+    ownProfileStore.apply(event);
+    if (holdSaves) pendingSaves.push(event);
+    else ownProfileStore.apply({ ...event, status: "saved" });
+  }
   environment.writes.push(write);
   environment.onWrite?.(write);
 };
 
 bindShinyCardRuntime({
-  updateProfileCounter: (value) => recordWrite(["counter", value]),
-  updateCardBackgroundId: (value) => recordWrite(["background", value]),
-  updateCardSubtitleId: (value) => recordWrite(["subtitle", value]),
-  updateProfileMons: (value) => recordWrite(["mons", value]),
-  updateCardStickers: (value) => recordWrite(["stickers", value]),
+  updateProfileCounter: (value) =>
+    recordWrite(["counter", value], { field: "profileCounter", value }),
+  updateCardBackgroundId: (value) =>
+    recordWrite(["background", value], { field: "cardBackgroundId", value }),
+  updateCardSubtitleId: (value) =>
+    recordWrite(["subtitle", value], { field: "cardSubtitleId", value }),
+  updateProfileMons: (value, slot) =>
+    recordWrite(["mons", value], {
+      field: "profileMons",
+      value,
+      ...(slot && { slot }),
+    }),
+  updateCardStickers: (value, slot) =>
+    recordWrite(["stickers", value], {
+      field: "cardStickers",
+      value,
+      ...(slot && { slot }),
+    }),
   didClickAndChangePlayerEmoji: (value, url, aura) => {
-    storage.setPlayerEmojiId(value);
-    recordWrite(["emoji", value, url, aura]);
+    if (!ownProfileStore.get(environment.values.ProfileId))
+      storage.setPlayerEmojiId(value);
+    recordWrite(["emoji", value, url, aura], {
+      field: "emojiAndAura",
+      value: { emoji: value, aura: aura ?? "none" },
+    });
   },
   didUpdateIdCardMons: async () => {
     recordWrite(["monsChanged"]);
@@ -49,7 +92,9 @@ const textBubble = (top: string) =>
     (element) => element.style.top === top && element.querySelector("span"),
   );
 const stickerTarget = (type: StickerSlot) => {
-  const selected = environment.values.CardStickers;
+  const selected =
+    ownProfileStore.get(environment.values.ProfileId)?.cardStickers ??
+    environment.values.CardStickers;
   const sticker = STICKER_PATHS[type].find(
     ({ name }) => name === selected[type],
   );
@@ -89,6 +134,9 @@ export const harness = {
   ),
   reset(values: Partial<FixtureValues> = {}) {
     cardUi.hideShinyCard();
+    ownProfileStore.reset();
+    holdSaves = false;
+    pendingSaves.length = 0;
     environment.values = {
       ...initialValues,
       ProfileId: `fixture-${++resetCount}`,
@@ -98,6 +146,29 @@ export const harness = {
     environment.onWrite = null;
   },
   show: cardUi.showShinyCard,
+  holdSaves() {
+    holdSaves = true;
+  },
+  finishSave(
+    status: "saved" | "failed",
+    applied?: ProfileEditEvent["applied"],
+  ) {
+    const event = requireValue(pendingSaves.shift());
+    ownProfileStore.apply({ ...event, status, applied });
+    holdSaves = pendingSaves.length > 0;
+  },
+  refreshOwn(id: string, next: ProfileAppearance) {
+    const profile = captureRatingRead().reconcile({
+      id,
+      username: "Owner A",
+      eth: null,
+      sol: null,
+      ...next,
+    }).value;
+    if (!ownProfileStore.profileFor(user))
+      ownProfileStore.verify(user, profile);
+    else ownProfileStore.acceptLookup(user, profile);
+  },
   own: () => cardUi.showShinyCard(null, "Owner A", false),
   other: (id = "other-b") =>
     cardUi.showShinyCard(

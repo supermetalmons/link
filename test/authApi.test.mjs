@@ -19,6 +19,7 @@ const {
   bindAuthSessionResult,
   completeXRedirectAuthViaApi,
   createUserBoundAuthTokenProvider,
+  getIdentityViaApi,
   getLinkedAuthMethodsViaApi,
   hydrateLoginProfile,
   isCurrentLoginResponse,
@@ -121,6 +122,7 @@ test("auth API clients send exact bearer requests and validate responses", async
     const headers = new Headers(required(call.init).headers);
     assert.equal(headers.get("Authorization"), "Bearer session-token");
     assert.equal(headers.get("Accept"), "application/json");
+    assert.equal(headers.has("X-Mons-Profile-Revision"), false);
     assert.equal(required(call.init).cache, "no-store");
     assert.ok(required(call.init).signal instanceof AbortSignal);
   }
@@ -135,6 +137,26 @@ test("auth API clients send exact bearer requests and validate responses", async
     parseRequestJson(required(required(calls[2]).init).body),
     {},
   );
+});
+
+test("identity GET requests canonical revisions and validates both profile formats", async () => {
+  const token = async () => "session-token";
+  const profile = canonicalProfile();
+  for (const identity of [null, profile, { ...profile, profileRevision: 9 }]) {
+    const response = { ok: true, profile: identity };
+    globalThis.fetch = async (input, init) => {
+      assert.equal(String(input), "https://api.mons.link/auth/identity");
+      assert.equal(required(init).method, "GET");
+      const headers = new Headers(required(init).headers);
+      assert.equal(headers.get("Authorization"), "Bearer session-token");
+      assert.equal(headers.get("X-Mons-Profile-Revision"), "1");
+      return jsonResponse(response);
+    };
+    assert.deepEqual(await getIdentityViaApi(token), response);
+  }
+  globalThis.fetch = async () =>
+    jsonResponse({ ok: true, profile: { ...profile, profileRevision: 0 } });
+  await assert.rejects(getIdentityViaApi(token), AuthApiError);
 });
 
 test("a missing profile sync route never retries through the retired alias", async () => {
@@ -261,11 +283,12 @@ test("auth mutation clients use exact Worker routes and preserve typed responses
     ...canonicalAppearance(),
     opId: "operation-1",
   };
+  const versioned = { ...profile, profileRevision: 7, win: false };
   const responses = [
-    profile,
-    profile,
-    profile,
-    profile,
+    versioned,
+    versioned,
+    versioned,
+    versioned,
     {
       ok: true,
       profileId: "profile-1",
@@ -278,40 +301,48 @@ test("auth mutation clients use exact Worker routes and preserve typed responses
     return jsonResponse(responses.shift());
   };
   const token = async () => "session-token";
-  await verifySolanaAddressViaApi(
-    {
-      intentId: "intent-sol",
-      address: "11111111111111111111111111111111",
-      signature: "signature",
-      emoji: 1,
-      aura: "none",
-    },
-    token,
-  );
-  await verifyEthereumAddressViaApi(
-    {
-      intentId: "intent-eth",
-      message: "message",
-      signature: "signature",
-      emoji: 1,
-      aura: "none",
-    },
-    token,
-  );
-  await verifyAppleTokenViaApi(
-    {
-      intentId: "intent-apple",
-      idToken: "apple-token",
-      consentSource: "signin",
-      emoji: 1,
-      aura: "none",
-    },
-    token,
-  );
-  await completeXRedirectAuthViaApi(
-    { flowId: "flow-1", emoji: 1, aura: "none" },
-    token,
-  );
+  const verifications = [
+    () =>
+      verifySolanaAddressViaApi(
+        {
+          intentId: "intent-sol",
+          address: "11111111111111111111111111111111",
+          signature: "signature",
+          emoji: 1,
+          aura: "none",
+        },
+        token,
+      ),
+    () =>
+      verifyEthereumAddressViaApi(
+        {
+          intentId: "intent-eth",
+          message: "message",
+          signature: "signature",
+          emoji: 1,
+          aura: "none",
+        },
+        token,
+      ),
+    () =>
+      verifyAppleTokenViaApi(
+        {
+          intentId: "intent-apple",
+          idToken: "apple-token",
+          consentSource: "signin",
+          emoji: 1,
+          aura: "none",
+        },
+        token,
+      ),
+    () =>
+      completeXRedirectAuthViaApi(
+        { flowId: "flow-1", emoji: 1, aura: "none" },
+        token,
+      ),
+  ];
+  for (const verify of verifications)
+    assert.deepEqual(await verify(), versioned);
   await unlinkAuthMethodViaApi("apple", token);
   assert.deepEqual(
     calls.map((call) => call.input),
@@ -325,15 +356,25 @@ test("auth mutation clients use exact Worker routes and preserve typed responses
   );
   for (const call of calls) {
     assert.equal(required(call.init).method, "POST");
+    const headers = new Headers(required(call.init).headers);
+    assert.equal(headers.get("Authorization"), "Bearer session-token");
     assert.equal(
-      new Headers(required(call.init).headers).get("Authorization"),
-      "Bearer session-token",
+      headers.get("X-Mons-Profile-Revision"),
+      call.input.endsWith("/unlink") ? null : "1",
     );
   }
   const unlinkBody = parseRequestJson(required(required(calls[4]).init).body);
   assert.equal(unlinkBody.method, "apple");
   assert.ok(typeof unlinkBody.opId === "string");
   assert.match(unlinkBody.opId, /^[0-9a-f-]{36}$/);
+
+  for (const verify of verifications) {
+    globalThis.fetch = async () => jsonResponse(profile);
+    assert.deepEqual(await verify(), profile);
+    globalThis.fetch = async () =>
+      jsonResponse({ ...profile, profileRevision: 1.5 });
+    await assert.rejects(verify(), AuthApiError);
+  }
 });
 
 test("retries exactly once with a forced token refresh after 401", async () => {

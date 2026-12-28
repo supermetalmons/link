@@ -21,6 +21,7 @@ import { rocksMiningService } from "../services/rocksMiningService";
 import { sessionAuth } from "../session/sessionAuth";
 import {
   peekInitialIdentity,
+  rememberOwnLookup,
   wasInitialIdentityConsumed,
 } from "../services/initialIdentityBootstrap";
 import {
@@ -70,6 +71,8 @@ import {
   readMatchSnapshotViaApi,
 } from "../services/gameplayApi";
 import { profilesForUids } from "../utils/playerMetadataCache";
+import { saveProfileEdit } from "./ownProfilePresentation";
+import { ownProfileStore } from "./ownProfileStore";
 import {
   getCurrentRouteState,
   getCurrentViewUrl,
@@ -161,6 +164,7 @@ export const browserServices = {
   joinInviteViaApi,
   peekInitialIdentity,
   profilesForUids,
+  rememberOwnLookup,
   proposeRematchViaApi,
   readGameBootstrapViaApi,
   readInviteMetadataViaApi,
@@ -169,6 +173,8 @@ export const browserServices = {
   readMatchRatingsViaApi,
   readMatchSnapshotViaApi,
   readMatchSyncViaApi,
+  ownProfileStore,
+  saveProfileEdit,
   refreshPlayerRatings,
   sessionAuth,
   setupPlayerId,

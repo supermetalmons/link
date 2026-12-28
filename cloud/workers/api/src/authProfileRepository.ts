@@ -2,7 +2,8 @@ import {
   getLinkedAuthMethodsFromProfile,
   type LinkedAuthMethodsResponse,
 } from "@mons/shared/auth";
-import type { ProfileLookupResponse } from "@mons/shared/profiles";
+import { PROFILE_REVISION_HEADER } from "@mons/shared/data-contract";
+import type { ProfileLookupWireResponse } from "@mons/shared/profiles";
 import { AuthApiFailure } from "./authErrors.ts";
 import { hasValidUsername } from "./authIdentityCanonical/policy.ts";
 import { readCanonicalAuthReadSnapshotByLogin } from "./profileCanonical/authProfile.ts";
@@ -11,16 +12,35 @@ export type AuthProfileRepository = {
   getLinkedAuthMethods: (uid: string) => Promise<LinkedAuthMethodsResponse>;
 };
 
+export type AuthIdentityReader = (
+  uid: string,
+  includeProfileRevision: boolean,
+) => Promise<ProfileLookupWireResponse>;
+
 export class AuthProfileRepositoryFailure extends Error {
   constructor() {
     super("profile-repository-unavailable");
   }
 }
 
+export function readRequestedAuthIdentity(
+  request: Request,
+  db: D1Database,
+  uid: string,
+  readIdentity?: AuthIdentityReader,
+): Promise<ProfileLookupWireResponse> {
+  const includeProfileRevision =
+    request.headers.get(PROFILE_REVISION_HEADER) === "1";
+  return readIdentity
+    ? readIdentity(uid, includeProfileRevision)
+    : readAuthIdentityProfile(db, uid, includeProfileRevision);
+}
+
 export async function readAuthIdentityProfile(
   db: D1Database,
   uid: string,
-): Promise<ProfileLookupResponse> {
+  includeProfileRevision = false,
+): Promise<ProfileLookupWireResponse> {
   const snapshot = await readCanonicalAuthReadSnapshotByLogin(db, uid);
   if (!snapshot) return { ok: true, profile: null };
   const methods = new Set(snapshot.authMethods.map((method) => method.method));
@@ -36,7 +56,13 @@ export async function readAuthIdentityProfile(
       "profile-repair-required",
     );
   }
-  return { ok: true, profile: snapshot.profile.profile };
+  const { profile, revision } = snapshot.profile;
+  return {
+    ok: true,
+    profile: includeProfileRevision
+      ? { ...profile, profileRevision: revision }
+      : profile,
+  };
 }
 
 function createCanonicalAuthProfileRepository(

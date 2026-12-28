@@ -154,6 +154,12 @@ export function createAuthRestoration({
             if (!isStillValid() || initialIdentity.user.uid !== uid) return;
             identity = initialIdentity.read();
           }
+          const refresh = initialIdentity.refreshIfEdited?.();
+          if (refresh) {
+            await refresh;
+            if (!isStillValid()) return;
+            identity = initialIdentity.read();
+          }
           if (identity.ok) {
             if (identity.profile) {
               applyVerifiedProfile(identity.profile, uid, {

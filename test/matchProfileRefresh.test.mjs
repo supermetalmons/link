@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   getServerRating,
+  presentationRevision,
   subscribeToRatings,
 } from "../src/utils/playerRatings.ts";
 import { profilesForUids } from "../src/utils/playerMetadataCache.ts";
@@ -1367,6 +1368,51 @@ for (const revision of [6, 8]) {
   });
 }
 
+test("a delayed settlement cannot supply the missing win for a newer verified revision", async (t) => {
+  const h = harness(t);
+  const { storage, profilesForUids } = h.connection["services"];
+  const release = holdNextRatingRead(h);
+  const delayed = { ...h.server.actor, rating: 1410, profileRevision: 5 };
+  h.server.actor = delayed;
+  await h.connection.finishMatch();
+  await h.tick();
+
+  const latest = {
+    ...h.server.actor,
+    username: "Linked",
+    rating: 1610,
+    win: true,
+    profileRevision: 6,
+  };
+  const { win: _win, ...identity } = latest;
+  const verified = captureIdentityHydration()("login", identity);
+  profilesForUids.actor = verified;
+  h.connection.onVerifiedProfileApplied("login", verified);
+  Object.assign(h.local, verified);
+  release();
+  await flush();
+
+  assert.equal(storage.getPlayerRatingSnapshot(), null);
+  assert.deepEqual(h.profiles.actor, identity);
+  assert.deepEqual(h.profiles.login, identity);
+  assert.equal(h.reads.length, 1);
+  let ranked = delayed;
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ ok: true, profiles: [ranked] }),
+  );
+  const stale = required((await h.connection.getLeaderboard())[0]);
+  assert.equal(stale.rating, latest.rating);
+  assert.equal(stale.profileRevision, undefined);
+  assert.equal(presentationRevision(stale), delayed.profileRevision);
+  assert.equal(storage.getPlayerRatingSnapshot(), null);
+  ranked = latest;
+  await h.connection.getLeaderboard();
+  assert.deepEqual(h.profiles.actor, latest);
+  assert.deepEqual(h.profiles.login, latest);
+  assert.equal(storage.getPlayerRatingSnapshot()?.win, true);
+  assert.equal(storage.getPlayerRatingSnapshot()?.profileRevision, 6);
+});
+
 for (const outcome of ["omitted", "conflicting"]) {
   test(`the final rating read handles verification with the win flag ${outcome}`, async (t) => {
     const h = harness(t);
@@ -1595,6 +1641,47 @@ for (const [order, profileRevision] of /** @type {const} */ ([
   });
 }
 
+test("an overlapping reconnect keeps the settlement lookup's mining data and newer appearance", async (t) => {
+  const gate = Promise.withResolvers();
+  const settlement = {
+    ...canonicalProfile({ username: "Before", nonce: 13, eth: "stale" }),
+    rating: 1600,
+    profileRevision: 4,
+  };
+  settlement.mining.materials.dust = 6;
+  const reconnect = {
+    ...structuredClone(settlement),
+    username: "After",
+    cardBackgroundId: /** @type {const} */ (9),
+    rating: 1700,
+    profileRevision: 5,
+  };
+  const h = profileLookupHarness(t, async (uid) => {
+    if (uid === "actor") return reconnect;
+    await gate.promise;
+    return settlement;
+  });
+  const verified = canonicalProfile({ nonce: 13, eth: "verified" });
+  verified.mining.materials.dust = 1;
+  h.connection.onVerifiedProfileApplied("login", verified);
+  const pending = h.connection["getPlayerProfileWithRetry"](
+    "login",
+    () => true,
+  );
+  await flush();
+  h.connection["hydrateSameProfilePlayer"]("actor");
+  await flush();
+  assert.equal(h.profiles.actor.username, "After");
+  gate.resolve(undefined);
+  const result = required(await pending);
+  assert.equal(result.mining, settlement.mining);
+  assert.equal(result.username, "After");
+  assert.equal(result.cardBackgroundId, 9);
+  assert.equal(result.rating, 1700);
+  assert.equal(result.profileRevision, 5);
+  assert.equal(result.eth, "verified");
+});
+
 for (const last of ["verification", "settlement"]) {
   test(`a delayed reconnect keeps the later rating from ${last}`, async (t) => {
     const release = Promise.withResolvers();
@@ -1699,7 +1786,7 @@ for (const cachedId of ["", "unrelated"]) {
       };
     });
     const { storage, didGetPlayerProfile } = h.connection["services"];
-    h.connection["verifiedProfile"] = null;
+    h.connection["services"].ownProfileStore.reset();
     Reflect.deleteProperty(h.profiles, "actor");
     Reflect.deleteProperty(h.profiles, "login");
     storage.getProfileId = () => cachedId;

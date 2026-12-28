@@ -185,6 +185,71 @@ mounted(
 );
 
 mounted(
+  "verified appearance updates the local fallback without refetching or replacing a ranked row",
+  async (page) => {
+    const stashed = canonicalProfile({
+      id: "own",
+      username: "Old",
+      rating: 1680,
+    });
+    await call(page, "writeStorage", {
+      profileId: stashed.id,
+      loginId: "login",
+      username: "Stale",
+    });
+    await call(page, "stashProfile", "login", stashed);
+    await call(page, "render", { mode: "view", show: true });
+    await call(page, "complete", await latestRequest(page), []);
+    const row = page.locator('tr[data-current="true"]');
+    await row.getByText("Old", { exact: true }).waitFor();
+    await page.evaluate(
+      async (value) => {
+        const { ownProfileStore } =
+          await import("/src/connection/ownProfileStore.ts");
+        ownProfileStore.verify(
+          {
+            uid: "login",
+            sessionId: "test",
+            generation: "generation",
+            getIdToken: async () => "token",
+          },
+          value,
+        );
+      },
+      {
+        ...stashed,
+        username: "New",
+        emoji: 0,
+        rating: 1400,
+        profileRevision: 2,
+      },
+    );
+    await row.getByText("New", { exact: true }).waitFor();
+    const state = await snapshot(page);
+    assert.deepEqual(state.requests, ["rating"]);
+    const fallback = required(state.cache.rating?.[0]);
+    assert.equal(fallback.isLocalFallback, true);
+    assert.equal(fallback.profile.emoji, 0);
+    assert.equal(fallback.rating, stashed.rating);
+    await refresh(page);
+    const ranked = { ...stashed, username: "Ranked" };
+    await call(page, "complete", await latestRequest(page), [ranked]);
+    await page.evaluate(async () => {
+      const { ownProfileStore } =
+        await import("/src/connection/ownProfileStore.ts");
+      ownProfileStore.apply({
+        edit: { field: "cardBackgroundId", value: 7 },
+        token: "edit",
+        status: "pending",
+      });
+    });
+    const latest = await snapshot(page);
+    assert.deepEqual(latest.requests, ["rating", "rating"]);
+    assert.deepEqual(latest.cache.rating?.[0]?.profile, ranked);
+  },
+);
+
+mounted(
   "own fallback reads current fields after flushing cosmetics and rejects another profile's stash",
   async (page) => {
     await call(page, "writeStorage", {

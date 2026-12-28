@@ -311,7 +311,7 @@ export type ApiEndpoints = {
     { state?: string; code?: string; error?: string },
     never
   >;
-  "GET /auth/identity": Endpoint<undefined, Profiles.ProfileLookupResponse>;
+  "GET /auth/identity": Endpoint<undefined, Profiles.ProfileLookupWireResponse>;
   "POST /auth/intents": Endpoint<
     Auth.AuthIntentRequest,
     Auth.AuthIntentResponse

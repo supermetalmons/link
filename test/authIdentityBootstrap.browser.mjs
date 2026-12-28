@@ -1009,27 +1009,60 @@ test(
 );
 
 test(
-  "own board sprite selection flushes verified cosmetics before reading them",
+  "animated Mons and selection reads use the verified profile without flushing cosmetics",
   { timeout: 60_000, skip: Boolean(buildDirectory) },
   async () => {
     await fixture(
-      async ({ page }) => {
+      async ({ page, sessionRequested, sessionGate }) => {
+        await withinDeadline(sessionRequested.promise);
+        await page
+          .locator('#itemsLayer [data-asset-type="angel"]')
+          .first()
+          .waitFor();
+        await page.evaluate(async () => {
+          const { setAnimatedMonsEnabled } = await import("/src/game/board.ts");
+          setAnimatedMonsEnabled(true);
+        });
+        const angel = page.locator(
+          '#itemsLayer [data-asset-type="angel"][data-is-sprite-sheet] div',
+        );
+        await angel.waitFor();
+        sessionGate.resolve();
         await assertVerifiedProfile(page);
         const selection = await page.evaluate(async () => {
-          const { getMonsIndexes } = await import("/src/utils/namedMons.ts");
+          const { getMonsIndexes, getMonId, MonType } =
+            await import("/src/utils/namedMons.ts");
+          const { getSpriteByKey } = await import("/src/assets/monsSprites.ts");
+          const staleSprites = Object.values(MonType).filter((kind) => {
+            const sprite = getSpriteByKey(getMonId(kind, 1));
+            const rendered = document.querySelector(
+              `#itemsLayer [data-asset-type="${kind}"][data-is-sprite-sheet] div`,
+            );
+            return !rendered?.getAttribute("style")?.includes(sprite);
+          });
           const before = globalThis.identityCosmeticWrites.length;
           const indexes = getMonsIndexes(false, null);
           const writes = globalThis.identityCosmeticWrites.length;
-          globalThis.releaseIdentityPresentationFrames();
-          return { before, indexes, writes };
+          return { before, indexes, writes, staleSprites };
         });
         assert.deepEqual(selection, {
+          staleSprites: [],
           before: 0,
           indexes: [1, 1, 1, 1, 1],
-          writes: 5,
+          writes: 0,
         });
+        await page.evaluate(() =>
+          globalThis.releaseIdentityPresentationFrames(),
+        );
+        await page.waitForFunction(
+          () =>
+            globalThis.identityCosmeticWrites.length === 5 &&
+            new Set(globalThis.identityCosmeticWrites.map(({ key }) => key))
+              .size === 5,
+        );
       },
       {
+        holdSession: true,
         identity: {
           ok: true,
           profile: {
@@ -1546,13 +1579,43 @@ test(
   },
 );
 
+/** @param {import("playwright").Page} page @param {string} origin @param {string} username */
+async function editCardName(page, origin, username) {
+  await page
+    .getByRole("button", { name: profile.username, exact: true })
+    .click();
+  const card = page.locator('[data-shiny-card="true"]');
+  const name = card.getByText(profile.username, { exact: true });
+  await name.evaluate((element) => {
+    if (!(element instanceof HTMLElement)) throw new Error("Missing card name");
+    element.click();
+    element.click();
+  });
+  const input = page.getByPlaceholder("Enter name");
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.ok(
+    await input.evaluate((element) => element === document.activeElement),
+  );
+  assert.equal(await input.inputValue(), profile.username);
+  await page.route("**/profiles/username", (route) =>
+    route.fulfill({
+      headers: { "Access-Control-Allow-Origin": origin },
+      json: { ok: true },
+    }),
+  );
+  await input.fill(username);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await input.waitFor({ state: "hidden", timeout: 5000 });
+  return card;
+}
+
 test(
-  "username cache quota failures still measure the verified name after it reaches the DOM",
+  "username cache quota failures preserve the verified name through first paint and editing",
   { timeout: 60_000 },
   async () => {
     const storedUsername = "OldName";
     await fixture(
-      async ({ page, requests }) => {
+      async ({ page, requests, origin }) => {
         await page
           .getByRole("button", { name: profile.username, exact: true })
           .waitFor({ state: "visible" });
@@ -1575,6 +1638,10 @@ test(
               .map((mark) => mark.nameInDom),
             [true],
           );
+        await editCardName(page, origin, "UpdatedName");
+        await page
+          .getByRole("button", { name: "UpdatedName", exact: true })
+          .waitFor({ timeout: 5000 });
         assertSingleIdentitySession(requests);
         assert.equal(
           requests.some(
@@ -1721,6 +1788,75 @@ test(
         );
       },
       { identity: { ok: false, status: 409 } },
+    );
+  },
+);
+
+test(
+  "clearing the name after unlinking Ethereum shows only the remaining wallet",
+  { timeout: 30_000, skip: Boolean(buildDirectory) },
+  async () => {
+    const linked = {
+      ...profile,
+      eth: "0x" + "a".repeat(40),
+      sol: "1".repeat(32),
+    };
+    await fixture(
+      async ({ page, origin }) => {
+        await assertVerifiedProfile(page);
+        const headers = { "Access-Control-Allow-Origin": origin };
+        const methods = {
+          ok: true,
+          profileId: profile.id,
+          linkedMethods: { apple: false, eth: true, sol: true, x: false },
+          appleLinked: false,
+        };
+        await page.route("**/auth/methods", (route) =>
+          route.request().method() === "GET"
+            ? route.fulfill({ headers, json: methods })
+            : route.fallback(),
+        );
+        await page.route("**/auth/methods/unlink", (route) => {
+          if (route.request().method() !== "POST") return route.fallback();
+          assert.equal(route.request().postDataJSON().method, "eth");
+          methods.linkedMethods.eth = false;
+          return route.fulfill({ headers, json: methods });
+        });
+        await page.getByRole("button", { name: "More", exact: true }).click();
+        await page
+          .getByRole("button", { name: "Settings", exact: true })
+          .click();
+        const settings = page.getByRole("dialog", { name: "Settings" });
+        const eth = settings
+          .getByText("Ethereum", { exact: true })
+          .locator("../..");
+        await eth.getByRole("button", { name: "×" }).click();
+        await settings.getByRole("button", { name: "Remove" }).click();
+        await settings.getByRole("button", { name: "Confirm" }).click();
+        await eth.getByRole("button", { name: "+" }).waitFor();
+        await settings.getByRole("button", { name: "OK" }).click();
+        const card = await editCardName(page, origin, "");
+        await page
+          .getByRole("button", { name: "1111...1111", exact: true })
+          .waitFor({ timeout: 5000 });
+        await card
+          .getByText("1111...1111", { exact: true })
+          .waitFor({ timeout: 5000 });
+        assert.deepEqual(
+          await page.evaluate(async (uid) => {
+            const { getStashedPlayerProfile, getStashedPlayerEthAddress } =
+              await import("/src/utils/playerMetadata.ts");
+            const owner = getStashedPlayerProfile(uid);
+            return [
+              owner?.eth,
+              owner?.sol,
+              getStashedPlayerEthAddress(uid) ?? null,
+            ];
+          }, uid),
+          [null, linked.sol, null],
+        );
+      },
+      { identity: { ok: true, profile: linked } },
     );
   },
 );

@@ -31,6 +31,7 @@ import {
 } from "@mons/shared/ratings";
 import {
   applicationStorageKey,
+  pendingProfileEditPrefix,
   isRetiredApplicationStorageKey,
 } from "../session/applicationDataStorage.ts";
 import {
@@ -70,6 +71,7 @@ const STORAGE_KEYS = {
   PLAYER_EMOJI_AURA: "playerEmojiAura",
   LOGIN_ID: "loginId",
   PROFILE_ID: "profileId",
+  LAST_PROFILE_SAVE: "lastProfileSave",
   ETH_ADDRESS: "ethAddress",
   SOL_ADDRESS: "solAddress",
   USERNAME: "username",
@@ -165,6 +167,7 @@ type StorageReadValues = {
   playerEmojiAura: Aura;
   loginId: string;
   profileId: string;
+  lastProfileSave: string;
   ethAddress: string;
   solAddress: string;
   username: string;
@@ -264,6 +267,7 @@ const storageDecoders: {
   playerEmojiAura: (value) => (isAura(value) ? value : undefined),
   loginId: textValue,
   profileId: textValue,
+  lastProfileSave: textValue,
   ethAddress: textValue,
   solAddress: textValue,
   username: textValue,
@@ -462,6 +466,20 @@ export const storage = {
 
   setProfileId: (value: string): void => {
     setItem(STORAGE_KEYS.PROFILE_ID, value);
+  },
+
+  getLastProfileSave(): string {
+    try {
+      return getItem(STORAGE_KEYS.LAST_PROFILE_SAVE, "");
+    } catch {
+      return "";
+    }
+  },
+
+  setLastProfileSave(value: string): void {
+    try {
+      setItem(STORAGE_KEYS.LAST_PROFILE_SAVE, value);
+    } catch {}
   },
 
   getLoginId: (defaultValue: string): string => {
@@ -702,6 +720,7 @@ export const storage = {
         (key) =>
           key === applicationStorageKey("appleIntentByStateV1") ||
           isRetiredApplicationStorageKey(key) ||
+          key.startsWith(pendingProfileEditPrefix) ||
           key.startsWith(applicationStorageKey("pending-moves:")) ||
           key.startsWith(applicationStorageKey("pending-rematch-ends:")) ||
           key.startsWith(
@@ -725,7 +744,9 @@ export const storage = {
     removeMatchingStorageKeys(localStorage, shouldClearExternalUserStorageKey);
     removeMatchingStorageKeys(
       sessionStorage,
-      shouldClearExternalUserStorageKey,
+      (key) =>
+        key.startsWith(pendingProfileEditPrefix) ||
+        shouldClearExternalUserStorageKey(key),
     );
   },
 };

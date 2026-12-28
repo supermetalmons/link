@@ -1,4 +1,8 @@
-import { required, canonicalEvent } from "./fixtures/canonicalData.mjs";
+import {
+  required,
+  canonicalEvent,
+  canonicalProfile,
+} from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -79,6 +83,10 @@ test("session endpoints send exact independent capabilities without ambient cook
   );
   for (const call of calls) {
     assert.equal(call.options.method, "POST");
+    assert.equal(
+      new Headers(call.options.headers).has("X-Mons-Profile-Revision"),
+      false,
+    );
     assert.equal(call.options.credentials, "omit");
     assert.equal(call.options.cache, "no-store");
     assert.equal(call.options.redirect, "error");
@@ -102,6 +110,10 @@ test("optional bootstrap uses only validated query parameters on session create 
   }
   for (const call of calls) {
     const url = new URL(String(call.url));
+    assert.equal(
+      new Headers(call.options.headers).has("X-Mons-Profile-Revision"),
+      false,
+    );
     assert.equal(
       url.search,
       "?bootstrapInviteId=game-a&bootstrapSelection=approved",
@@ -570,6 +582,7 @@ test("network and body time consume token lifetime without depending on later wa
 });
 
 test("identity opt-in composes with route seeds and preserves strict token parsing", async () => {
+  const legacy = canonicalProfile();
   for (const target of /** @type {Parameters<typeof sessionApi.create>[1][]} */ ([
     undefined,
     { inviteId: "game-a", selection: "current" },
@@ -581,20 +594,38 @@ test("identity opt-in composes with route seeds and preserves strict token parsi
         ? { eventBootstrap: { ...target, result: { ok: false, status: 404 } } }
         : { gameBootstrap: { ...target, result: { ok: false, status: 404 } } };
     for (const operation of [sessionApi.create, sessionApi.refresh]) {
-      globalThis.fetch = async (url) => {
-        assert.equal(
-          new URL(String(url)).searchParams.get("bootstrapIdentity"),
-          "1",
-        );
-        assert.equal(String(url).includes(session.refreshSecret), false);
-        return json({
-          ...response(),
-          ...route,
-          identityBootstrap: { ok: true, profile: null },
-        });
-      };
-      const result = await operation(session, target, true);
-      assert.deepEqual(result.identityBootstrap, { ok: true, profile: null });
+      for (const profile of [
+        null,
+        legacy,
+        { ...legacy, profileRevision: 14 },
+      ]) {
+        const identityBootstrap = { ok: true, profile };
+        globalThis.fetch = async (url, options) => {
+          assert.equal(
+            new URL(String(url)).searchParams.get("bootstrapIdentity"),
+            "1",
+          );
+          const headers = new Headers(required(options).headers);
+          assert.equal(headers.get("X-Mons-Profile-Revision"), "1");
+          if (target && "inviteId" in target)
+            assert.equal(
+              headers.get("Accept"),
+              "application/json; mons-game=2",
+            );
+          assert.equal(String(url).includes(session.refreshSecret), false);
+          return json({
+            ...response(),
+            ...route,
+            identityBootstrap,
+          });
+        };
+        const result = await operation(session, target, true);
+        assert.deepEqual(result.identityBootstrap, identityBootstrap);
+        if ("gameBootstrap" in route)
+          assert.deepEqual(result.gameBootstrap, route.gameBootstrap);
+        if ("eventBootstrap" in route)
+          assert.deepEqual(result.eventBootstrap, route.eventBootstrap);
+      }
     }
   }
   globalThis.fetch = async () =>
@@ -612,6 +643,7 @@ test("missing or malformed identity remains absent while explicit repair and out
     undefined,
     null,
     {},
+    { ok: true, profile: { ...canonicalProfile(), profileRevision: -1 } },
     { ok: false, status: 401 },
     { ok: false, status: 409 },
     { ok: false, status: 503 },

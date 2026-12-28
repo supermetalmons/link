@@ -18,6 +18,7 @@ export function canonicalRowMutationStatement<
   row: Row,
   insert: boolean,
   current?: Row,
+  customizationTargets: readonly string[] = [],
 ): D1PreparedStatement {
   const fields = Object.entries(row);
   if (insert) {
@@ -34,14 +35,28 @@ export function canonicalRowMutationStatement<
     ([column, value]) =>
       !keys.has(column) && (!current || current[column] !== value),
   );
+  const assignments = updates.map(([column]) => `${column} = ?`);
+  if (table === "profile_records_canonical") {
+    // A full replacement or a gap left by an older writer ends the known edit history.
+    assignments.push(
+      current
+        ? `customization_revisions_json = json_set(
+             CASE WHEN json_extract(customization_revisions_json, '$.seen') = revision
+               THEN customization_revisions_json ELSE json_object('floor', revision) END,
+             '$.seen', revision + 1${customizationTargets.map(() => ", ?, revision + 1").join("")})`
+        : "customization_revisions_json = NULL",
+    );
+  }
+  assignments.push("revision = revision + 1");
   return db
     .prepare(
       `UPDATE ${table} SET
-         ${[...updates.map(([column]) => `${column} = ?`), "revision = revision + 1"].join(", ")}
+         ${assignments.join(", ")}
        WHERE ${keyColumns.map((column) => `${column} = ?`).join(" AND ")}`,
     )
     .bind(
       ...updates.map(([, value]) => value),
+      ...customizationTargets.map((target) => `$.${JSON.stringify(target)}`),
       ...keyColumns.map((column) => row[column]),
     );
 }

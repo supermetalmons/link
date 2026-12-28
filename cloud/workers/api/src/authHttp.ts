@@ -4,6 +4,10 @@ import type {
   ApiJsonStatus,
 } from "@mons/shared/api-contracts";
 import { AuthApiFailure } from "./authErrors.ts";
+import {
+  PROFILE_REVISION_HEADER,
+  usesProfileRevisions,
+} from "@mons/shared/data-contract";
 const ALLOWED_AUTH_ORIGINS = new Set([
   "https://mons.link",
   "https://www.mons.link",
@@ -50,13 +54,15 @@ export function getAuthCorsHeaders(request: Request): Record<string, string> {
   if (origin && !isAllowedAuthOrigin(origin)) {
     throw new AuthApiFailure(403, "permission-denied", "origin-not-allowed");
   }
+  const url = new URL(request.url);
+  const headers = ["Authorization", "Content-Type"];
+  if (url.pathname.startsWith("/wagers/"))
+    headers.push("X-Mons-Wager-Storage-Version");
+  if (usesProfileRevisions(url)) headers.push(PROFILE_REVISION_HEADER);
+  headers.push("X-Mons-Data-Epoch");
   return {
     ...(origin ? { "Access-Control-Allow-Origin": origin } : {}),
-    "Access-Control-Allow-Headers": new URL(request.url).pathname.startsWith(
-      "/wagers/",
-    )
-      ? "Authorization, Content-Type, X-Mons-Wager-Storage-Version, X-Mons-Data-Epoch"
-      : "Authorization, Content-Type, X-Mons-Data-Epoch",
+    "Access-Control-Allow-Headers": headers.join(", "),
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",

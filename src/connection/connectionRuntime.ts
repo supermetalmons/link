@@ -10,6 +10,8 @@ import { LiveMatchSession, type LiveMatchSeed } from "./liveMatchSession";
 import type { LiveMatchRound } from "./liveMatchRound";
 import type {
   CardBackgroundId,
+  MonSelectionKind,
+  StickerSlot,
   CardSubtitleId,
   ProfileCounter,
   SelectedMons,
@@ -160,18 +162,6 @@ import { showNotificationBanner } from "../ui/identity/profileUiPort";
 import { createPollingAuthTokenProvider } from "./pollingAuthTokenProvider";
 import type { ConnectionServices } from "./browserConnectionServices";
 
-const getStoredAuthPresentation = (
-  storage: ConnectionServices["storage"],
-): {
-  emoji: number;
-  aura: Aura;
-} => {
-  return createAuthPresentation(
-    storage.getPlayerEmojiId(1),
-    storage.getPlayerEmojiAura("none"),
-  );
-};
-
 const NAVIGATION_GAMES_POLL_INTERVAL_MS = 5_000;
 const NAVIGATION_GAMES_MAX_CONSECUTIVE_FAILURES = 3;
 
@@ -223,10 +213,6 @@ export class Connection {
   > | null = null;
   private matchPresentations = new Map<string, MatchPresentation>();
 
-  private verifiedProfile: {
-    user: SessionUser;
-    profile: PlayerProfile;
-  } | null = null;
   private sameProfilePlayerUid: string | null = null;
   private sameProfileHydrationRequest: {
     uid: string;
@@ -499,8 +485,11 @@ export class Connection {
 
   public createPlayerMetadataGuard(): () => boolean {
     const context = this.activeContext;
-    if (!context) return this.createSessionGuard();
-    return () => this.isContextActive(context.contextId, context.sessionEpoch);
+    const user = this.auth.currentUser;
+    const active = context
+      ? () => this.isContextActive(context.contextId, context.sessionEpoch)
+      : this.createSessionGuard();
+    return () => user === this.auth.currentUser && active();
   }
 
   private createMatchContextGuard(
@@ -663,10 +652,7 @@ export class Connection {
       getUserBoundAuthTokenProvider: (uid) =>
         this.getUserBoundAuthTokenProvider(uid),
       storage: this.services.storage,
-      getPlayerPresentation: () => ({
-        emojiId: this.services.getPlayersEmojiId(),
-        aura: this.services.storage.getPlayerEmojiAura("none"),
-      }),
+      getPlayerPresentation: () => this.getPlayerPresentation(),
       withOperationLock: withAutomatchOperationLock,
       api: { startAutomatchViaApi, cancelAutomatchViaApi },
       seedGameBootstrap: seedAutomatchGameBootstrap,
@@ -677,7 +663,9 @@ export class Connection {
     this.profileClient = new ProfileClient({
       ensureAuthenticated: () => this.ensureAuthenticated(),
       getCurrentUser: () => this.auth.currentUser,
-      getVerifiedProfile: () => this.currentVerifiedProfile,
+      getVerifiedProfile: () =>
+        services.ownProfileStore.confirmedFor(this.auth.currentUser),
+      saveProfileEdit: services.saveProfileEdit,
       getAuthApiToken: this.getAuthApiToken,
       getUserBoundAuthTokenProvider: () => this.getUserBoundAuthTokenProvider(),
       getLocalProfileId: () => this.getLocalProfileId(),
@@ -693,6 +681,7 @@ export class Connection {
         }
       },
       getStoredEmojiAura: () =>
+        this.currentVerifiedProfile?.aura ??
         this.services.storage.getPlayerEmojiAura("none"),
       invalidateInitialIdentity,
       api: {
@@ -1111,7 +1100,7 @@ export class Connection {
   }
 
   public detachFromProfileSession(): void {
-    this.verifiedProfile = null;
+    this.services.ownProfileStore.reset();
     this.setSameProfilePlayerUid(null);
     this.wagerClient.resetProfile();
     this.profileClient.resetProfile();
@@ -1226,12 +1215,44 @@ export class Connection {
       const tokenProvider = this.getUserBoundAuthTokenProvider();
       const result = await unlinkAuthMethodViaApi(method, tokenProvider);
       tokenProvider.assertCurrentUser();
+      const user = this.auth.currentUser;
+      if (
+        user &&
+        result.profileId &&
+        (method === "eth" || method === "sol") &&
+        !result.linkedMethods[method]
+      )
+        this.services.ownProfileStore.unlinkWallet(
+          user,
+          result.profileId,
+          method,
+        );
       invalidateInitialIdentity();
       return bindAuthSessionResult(result, tokenProvider.assertCurrentUser);
     } catch (error) {
       this.services.console.error("Error unlinking auth method:", error);
       throw error;
     }
+  }
+
+  private getAuthPresentation() {
+    const owner = this.services.ownProfileStore.confirmedFor(
+      this.auth.currentUser,
+    );
+    return createAuthPresentation(
+      owner?.emoji ?? this.services.storage.getPlayerEmojiId(1),
+      owner?.aura ?? this.services.storage.getPlayerEmojiAura("none"),
+    );
+  }
+
+  private getPlayerPresentation() {
+    const owner = this.services.ownProfileStore.confirmedFor(
+      this.auth.currentUser,
+    );
+    return {
+      emojiId: owner?.emoji ?? this.services.getPlayersEmojiId(),
+      aura: owner?.aura ?? this.services.storage.getPlayerEmojiAura("none"),
+    };
   }
 
   public async verifyAppleToken(
@@ -1241,7 +1262,7 @@ export class Connection {
   ): Promise<AuthVerificationResponse> {
     try {
       await this.ensureAuthenticated();
-      const presentation = getStoredAuthPresentation(this.services.storage);
+      const presentation = this.getAuthPresentation();
       const tokenProvider = this.getUserBoundAuthTokenProvider();
       return verifyAppleTokenViaApi(
         {
@@ -1284,7 +1305,7 @@ export class Connection {
   }): Promise<AuthVerificationResponse> {
     try {
       await this.ensureAuthenticated();
-      const presentation = getStoredAuthPresentation(this.services.storage);
+      const presentation = this.getAuthPresentation();
       const tokenProvider = this.getUserBoundAuthTokenProvider();
       return completeXRedirectAuthViaApi(
         { flowId: params.flowId, ...presentation },
@@ -1303,7 +1324,7 @@ export class Connection {
   ): Promise<AuthVerificationResponse> {
     try {
       await this.ensureAuthenticated();
-      const presentation = getStoredAuthPresentation(this.services.storage);
+      const presentation = this.getAuthPresentation();
       const tokenProvider = this.getUserBoundAuthTokenProvider();
       return verifySolanaAddressViaApi(
         { address, signature, intentId, ...presentation },
@@ -1335,7 +1356,7 @@ export class Connection {
   ): Promise<AuthVerificationResponse> {
     try {
       await this.ensureAuthenticated();
-      const presentation = getStoredAuthPresentation(this.services.storage);
+      const presentation = this.getAuthPresentation();
       const tokenProvider = this.getUserBoundAuthTokenProvider();
       return verifyEthereumAddressViaApi(
         { message, signature, intentId, ...presentation },
@@ -1348,7 +1369,8 @@ export class Connection {
   }
 
   private handleMatchAuthChange(user: SessionUser | null, revoked: boolean) {
-    if (this.verifiedProfile?.user !== user) this.verifiedProfile = null;
+    if (!this.services.ownProfileStore.profileFor(user))
+      this.services.ownProfileStore.reset();
     const uid = user?.uid ?? null;
     const live = this.live;
     if (
@@ -1432,10 +1454,7 @@ export class Connection {
   }
 
   private get currentVerifiedProfile() {
-    const verified = this.verifiedProfile;
-    return verified && verified.user === this.auth.currentUser
-      ? verified.profile
-      : undefined;
+    return this.services.ownProfileStore.profileFor(this.auth.currentUser);
   }
 
   public onVerifiedProfileApplied(
@@ -1445,7 +1464,8 @@ export class Connection {
     const user = this.auth.currentUser;
     if (!user || user.uid !== loginUid) return;
     const previousId = this.currentVerifiedProfile?.id;
-    this.verifiedProfile = { user, profile };
+    this.services.ownProfileStore.verify(user, profile);
+    profile = this.currentVerifiedProfile ?? profile;
     const live = this.live;
     if (live && live.context.loginUid !== loginUid) return;
     const alias = this.services.profilesForUids[loginUid];
@@ -1810,8 +1830,7 @@ export class Connection {
             operationId,
             inviteId,
             matchId: targetMatchId,
-            emojiId: this.services.getPlayersEmojiId(),
-            aura: this.services.storage.getPlayerEmojiAura("none"),
+            ...this.getPlayerPresentation(),
           },
           tokenProvider,
           { ...options, assertTarget },
@@ -2265,6 +2284,16 @@ export class Connection {
     matchOnly: boolean,
     aura: Aura | undefined,
   ): void {
+    if (!matchOnly && this.currentVerifiedProfile) {
+      const round = this.live?.round();
+      const user = this.auth.currentUser;
+      this.profileClient.updateStoredEmoji(newId, aura, () => {
+        if (!round?.currentBoard() || round.user !== user) return;
+        const owner = this.services.ownProfileStore.confirmedFor(user);
+        if (owner?.emoji === newId) this.updateEmoji(newId, true, owner.aura);
+      });
+      return;
+    }
     if (!matchOnly) {
       this.updateStoredEmoji(newId, aura);
     }
@@ -2324,6 +2353,7 @@ export class Connection {
     const canUseInitialIdentity =
       reuseInitialIdentity && initialUser?.uid === uid;
     const verifiedIdAtStart = this.currentVerifiedProfile?.id;
+    let fromLookup = false;
     let canApplyProfile = () => true;
     const loadProfile = async (): Promise<PlayerProfile | null> => {
       const profileId = this.getLocalProfileId();
@@ -2369,6 +2399,7 @@ export class Connection {
         }
       }
       if (!isHydrationActive()) return null;
+      fromLookup = true;
       return this.getPlayerProfileWithRetry(uid, isHydrationActive);
     };
     request.done = loadProfile()
@@ -2388,6 +2419,18 @@ export class Connection {
           if (!canApplyProfile()) return;
         } catch {
           return;
+        }
+        if (fromLookup && initialUser) {
+          if (
+            this.auth.currentUser !== initialUser ||
+            this.auth.isStoppedForLogout
+          )
+            return;
+          this.services.rememberOwnLookup(initialUser, profile);
+          profile = this.services.ownProfileStore.acceptLookup(
+            initialUser,
+            profile,
+          );
         }
         this.services.didGetPlayerProfile(
           withLatestRatings(profile),
@@ -2464,12 +2507,15 @@ export class Connection {
     this.profileClient.updateProfileCounter(counter);
   }
 
-  public updateProfileMons(mons: SelectedMons | null): void {
-    this.profileClient.updateProfileMons(mons);
+  public updateProfileMons(
+    mons: SelectedMons | null,
+    slot?: MonSelectionKind,
+  ): void {
+    this.profileClient.updateProfileMons(mons, slot);
   }
 
-  public updateCardStickers(stickers: StickerMap): void {
-    this.profileClient.updateCardStickers(stickers);
+  public updateCardStickers(stickers: StickerMap, slot?: StickerSlot): void {
+    this.profileClient.updateCardStickers(stickers, slot);
   }
 
   public updateCompletedProblems(ids: string[]): void {
@@ -2571,6 +2617,7 @@ export class Connection {
       autojoin,
       tokenProvider,
       cachedMetadata,
+      presentation: () => this.getPlayerPresentation(),
       services: this.services,
       automatch: this.automatchClient,
       moves: this.journals.beginRecovery(uid, inviteId),
@@ -2770,8 +2817,7 @@ export class Connection {
         {
           operationId: crypto.randomUUID(),
           inviteId,
-          emojiId: this.services.getPlayersEmojiId(),
-          aura: this.services.storage.getPlayerEmojiAura("none"),
+          ...this.getPlayerPresentation(),
         },
         tokenProvider,
       );

@@ -7,6 +7,7 @@ import {
   withStickerSelection,
   type CardBackgroundId,
   type CardSubtitleId,
+  type ProfileAppearance,
   type ProfileCounter,
   type SelectedMons,
   type MonSelectionKind,
@@ -48,7 +49,7 @@ import {
   demonTypes,
   angelTypes,
   drainerTypes,
-  getMonsSelection,
+  getDefaultMonsSelection,
 } from "../utils/namedMons";
 import {
   attachRainbowAura,
@@ -85,32 +86,24 @@ const cardContentsAspectRatio = 2430 / 1886;
 const defaultCardBgIndex = 30;
 const defaultSubtitleIndex = 0;
 
-export const CARD_MONS: Record<
-  MonType,
-  { index: number; left: string; regularCount: number }
-> = {
+const CARD_MONS: Record<MonType, { left: string; regularCount: number }> = {
   [MonType.DEMON]: {
-    index: 0,
     left: "32.13%",
     regularCount: demonTypes.length,
   },
   [MonType.ANGEL]: {
-    index: 1,
     left: "44.35%",
     regularCount: angelTypes.length,
   },
   [MonType.DRAINER]: {
-    index: 2,
     left: "56.85%",
     regularCount: drainerTypes.length - 1,
   },
   [MonType.SPIRIT]: {
-    index: 3,
     left: "69.2%",
     regularCount: spiritTypes.length,
   },
   [MonType.MYSTIC]: {
-    index: 4,
     left: "81.5%",
     regularCount: mysticTypes.length,
   },
@@ -128,6 +121,7 @@ const SHINY_CARD_Z_INDEX = 100200;
 
 type ShinyCardSessionOptions = {
   profile: PlayerProfile | null;
+  appearance: ProfileAppearance;
   displayName: string;
   isOtherPlayer: boolean;
   ownerProfileId: string | null;
@@ -137,23 +131,6 @@ type ShinyCardSessionOptions = {
   onMonsChanged: () => void;
   onDispose: (session: ShinyCardSession) => void;
 };
-
-function getBgIdForProfile(profile: PlayerProfile | null): CardBackgroundId {
-  return profile?.cardBackgroundId ?? defaultCardBgIndex;
-}
-
-function getEmojiIdForProfile(profile: PlayerProfile | null): number {
-  return (
-    profile?.emoji ??
-    getStableRandomIdForProfileId(profile?.id ?? "", emojipackSize)
-  );
-}
-
-function getSubtitleIdForProfile(
-  profile: PlayerProfile | null,
-): CardSubtitleId {
-  return profile?.cardSubtitleId ?? defaultSubtitleIndex;
-}
 
 const getNextRegularCardBackgroundId = (
   currentBgId: CardBackgroundId,
@@ -177,6 +154,10 @@ export class ShinyCardSession {
   private isEditingMode = false;
 
   private ownEmojiImg: HTMLImageElement | null = null;
+  private displayedEmoji: Pick<ProfileAppearance, "emoji" | "aura"> = {
+    emoji: 1,
+    aura: "none",
+  };
   private ownEmojiAuraInner: HTMLDivElement | null = null;
   private ownEmojiAuraBackground: HTMLDivElement | null = null;
   private ownBgImg: HTMLImageElement | null = null;
@@ -359,9 +340,14 @@ export class ShinyCardSession {
   mount(): void {
     if (this.disposed || this.root) return;
     const { profile, isOtherPlayer } = this;
-    const { displayName } = this.options;
-    this.cardIndex = storage.getCardBackgroundId(defaultCardBgIndex);
-    this.asciimojiIndex = storage.getCardSubtitleId(defaultSubtitleIndex);
+    const { displayName, appearance } = this.options;
+    this.cardIndex = appearance.cardBackgroundId ?? defaultCardBgIndex;
+    this.asciimojiIndex = appearance.cardSubtitleId ?? defaultSubtitleIndex;
+    this.displayedMons =
+      appearance.profileMons ??
+      getDefaultMonsSelection(
+        (isOtherPlayer ? profile?.id : this.ownerProfileId) ?? "",
+      );
     this.isEditingMode = false;
 
     if (!this.cardResizeObserver) {
@@ -464,8 +450,7 @@ export class ShinyCardSession {
     img.style.userSelect = "none";
     img.style.pointerEvents = "none";
     img.draggable = false;
-    const bgId = isOtherPlayer ? getBgIdForProfile(profile) : this.cardIndex;
-    img.src = `https://cdn.lil.org/mons/id_cards/backgrounds/${bgId}.webp`;
+    img.src = `https://cdn.lil.org/mons/id_cards/backgrounds/${this.cardIndex}.webp`;
     img.style.visibility = "hidden";
     this.setImageCallbacks(
       img,
@@ -545,7 +530,13 @@ export class ShinyCardSession {
     emojiImg.style.visibility = "hidden";
     emojiImg.style.zIndex = "2";
     emojiImg.draggable = false;
-    emojiImg.src = `https://cdn.lil.org/mons/emojipack/regular/${isOtherPlayer ? getEmojiIdForProfile(profile) : storage.getPlayerEmojiId(1)}.webp`;
+    this.displayedEmoji = {
+      emoji:
+        appearance.emoji ??
+        getStableRandomIdForProfileId(profile?.id ?? "", emojipackSize),
+      aura: appearance.aura ?? "none",
+    };
+    emojiImg.src = `https://cdn.lil.org/mons/emojipack/regular/${this.displayedEmoji.emoji}.webp`;
     this.setImageCallbacks(
       emojiImg,
       () => {
@@ -554,10 +545,7 @@ export class ShinyCardSession {
         if (rainbowAuraInner)
           setRainbowAuraMask(rainbowAuraInner, emojiImg.src);
         if (rainbowAuraBackground) {
-          const currentAura = isOtherPlayer
-            ? (profile?.aura ?? "none")
-            : storage.getPlayerEmojiAura("none");
-          if (currentAura === "rainbow") {
+          if (this.displayedEmoji.aura === "rainbow") {
             showRainbowAura(rainbowAuraBackground);
           } else {
             hideRainbowAura(rainbowAuraBackground);
@@ -600,8 +588,7 @@ export class ShinyCardSession {
         }, 130);
       }
 
-      const oldEmojiId = storage.getPlayerEmojiId(1);
-      const oldAura = storage.getPlayerEmojiAura("none");
+      const { emoji: oldEmojiId, aura: oldAura } = this.displayedEmoji;
       const playerEmojiId = getIncrementedEmojiId(oldEmojiId);
       this.updateContent({
         contentType: "emojiAndAura",
@@ -751,7 +738,10 @@ export class ShinyCardSession {
           if (hitArea) {
             hitArea.style.opacity = "0";
             this.scheduleTimeout(() => {
-              if (!this.disposed && this.isEditingMode) {
+              if (
+                this.isEditingMode ||
+                this.currentlySelectedStickers[stickerType]
+              ) {
                 hitArea.style.opacity = "1";
                 return;
               }
@@ -847,6 +837,7 @@ export class ShinyCardSession {
         editingPanelKeyboardHandler,
       );
       this.panelUndoButton = undoBtn;
+      doneButton.focus();
 
       const panelToShow = this.editingPanel;
       this.requestFrame(() => {
@@ -854,7 +845,6 @@ export class ShinyCardSession {
           return;
         }
         panelToShow.style.opacity = "1";
-        doneButton.focus();
       });
     };
 
@@ -1088,9 +1078,7 @@ export class ShinyCardSession {
       textBubbleHeight,
     );
 
-    const subtitleText = getAsciimojiAtIndex(
-      isOtherPlayer ? getSubtitleIdForProfile(profile) : this.asciimojiIndex,
-    );
+    const subtitleText = getAsciimojiAtIndex(this.asciimojiIndex);
     this.ownSubtitleElement = this.addTextBubble(
       cardContentsLayer,
       subtitleText,
@@ -1112,9 +1100,7 @@ export class ShinyCardSession {
       },
     );
 
-    this.viewCounter = isOtherPlayer
-      ? (profile?.profileCounter ?? "gp")
-      : storage.getProfileCounter("gp");
+    this.viewCounter = appearance.profileCounter ?? "gp";
     if (isOtherPlayer && profile) this.updateCounters(profile);
     else this.readOwnerCounters();
     this.counterElement = this.addTextBubble(
@@ -1128,7 +1114,7 @@ export class ShinyCardSession {
           this.showCounter(this.viewCounter === "gp" ? "mp" : "gp");
           return;
         }
-        const currentCounter = storage.getProfileCounter("gp");
+        const currentCounter = this.viewCounter;
         const newCounter = currentCounter === "gp" ? "mp" : "gp";
         this.updateContent({
           contentType: "profileCounter",
@@ -1152,17 +1138,12 @@ export class ShinyCardSession {
       if (!cardContainer.isConnected) this.dispose();
     });
     this.removalObserver.observe(document.body, { childList: true });
-    void this.showMons(cardContentsLayer, isOtherPlayer, profile).catch(
-      () => {},
-    );
+    void this.showMons(cardContentsLayer, isOtherPlayer).catch(() => {});
     if (!this.isLive() || !card.isConnected) {
       return;
     }
 
-    const stickers = isOtherPlayer
-      ? (profile?.cardStickers ?? {})
-      : storage.getCardStickers({});
-    this.displayStickers(cardContentsLayer, stickers);
+    this.displayStickers(cardContentsLayer, appearance.cardStickers ?? {});
     this.updateUndoButton();
   }
 
@@ -1176,6 +1157,11 @@ export class ShinyCardSession {
     stickerType: StickerType,
     nextSticker: StickerName | undefined,
   ) {
+    this.currentlySelectedStickers = withStickerSelection(
+      this.currentlySelectedStickers,
+      stickerType,
+      nextSticker,
+    );
     if (nextSticker) {
       const element = this.stickerElements[stickerType];
       if (element) {
@@ -1200,7 +1186,16 @@ export class ShinyCardSession {
         delete this.stickerElements[stickerType];
       }
 
-      this.setupHitAreaForStickerType(stickerType, true, false);
+      if (this.isEditingMode) {
+        this.setupHitAreaForStickerType(stickerType, true, false);
+      } else {
+        const hitArea = this.stickerHitAreas[stickerType];
+        if (hitArea) {
+          this.releaseElement(hitArea);
+          hitArea.remove();
+          delete this.stickerHitAreas[stickerType];
+        }
+      }
     }
   }
 
@@ -1708,7 +1703,6 @@ export class ShinyCardSession {
   private async showMons(
     cardContentsLayer: HTMLElement,
     isOtherPlayer: boolean,
-    profile: PlayerProfile | null,
   ) {
     const getSpriteByKey = (await import(`../assets/monsSprites`))
       .getSpriteByKey;
@@ -1719,9 +1713,6 @@ export class ShinyCardSession {
     ) {
       return;
     }
-    const selectedMons = getMonsSelection(isOtherPlayer, profile);
-    if (!this.isLive()) return;
-    this.displayedMons = selectedMons;
     for (const monType of Object.values(MonType)) {
       const { left } = CARD_MONS[monType];
       this.addImageToCard(
@@ -1830,6 +1821,17 @@ export class ShinyCardSession {
     }
   }
 
+  get displayedAppearance(): ProfileAppearance {
+    return {
+      ...this.displayedEmoji,
+      cardBackgroundId: this.cardIndex,
+      cardSubtitleId: this.asciimojiIndex,
+      profileCounter: this.viewCounter,
+      profileMons: this.displayedMons,
+      cardStickers: this.currentlySelectedStickers,
+    };
+  }
+
   applyPresentationChange(change: ShinyCardChange): void {
     if (!this.isLive() || this.isOtherPlayer) return;
     const { contentType, value } = change;
@@ -1839,12 +1841,13 @@ export class ShinyCardSession {
         this.showCounter(value);
         break;
       case "emojiAndAura": {
-        const url = `https://cdn.lil.org/mons/emojipack/regular/${value?.emojiId}.webp`;
+        this.displayedEmoji = { emoji: value.emojiId, aura: value.aura };
+        const url = `https://cdn.lil.org/mons/emojipack/regular/${value.emojiId}.webp`;
         if (this.ownEmojiImg) this.ownEmojiImg.src = url;
         if (this.ownEmojiAuraInner)
           setRainbowAuraMask(this.ownEmojiAuraInner, url);
         if (this.ownEmojiAuraBackground) {
-          if (value?.aura === "rainbow")
+          if (value.aura === "rainbow")
             showRainbowAura(this.ownEmojiAuraBackground);
           else hideRainbowAura(this.ownEmojiAuraBackground);
         }
@@ -1868,25 +1871,26 @@ export class ShinyCardSession {
       case MonType.ANGEL:
       case MonType.DRAINER:
       case MonType.SPIRIT:
-      case MonType.MYSTIC: {
-        const selectedMons = getMonsSelection(false, null);
-        if (!this.isLive()) return;
-        this.displayedMons = selectedMons;
-        const revision = (this.monRevisions[contentType] ?? 0) + 1;
-        this.monRevisions[contentType] = revision;
-        const image = this.ownMonImages[contentType];
-        if (image)
-          void this.updateMonImage(contentType, value, image, revision).catch(
-            () => {},
-          );
+      case MonType.MYSTIC:
+        this.showMon(contentType, value);
         break;
-      }
       default: {
         if (!(contentType in STICKER_ADD_PROMPTS_FRAMES)) return;
-        this.currentlySelectedStickers = storage.getCardStickers({});
         this.didUpdateSticker(contentType, value);
       }
     }
+  }
+
+  private showMon(
+    type: MonSelectionKind,
+    value: SelectedMons[MonSelectionKind],
+  ) {
+    this.displayedMons = withMonSelection(this.displayedMons, type, value);
+    const revision = (this.monRevisions[type] ?? 0) + 1;
+    this.monRevisions[type] = revision;
+    const image = this.ownMonImages[type];
+    if (image)
+      void this.updateMonImage(type, value, image, revision).catch(() => {});
   }
 
   private async updateMonImage(

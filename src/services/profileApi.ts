@@ -241,7 +241,25 @@ export function updateProfileCustomizationViaApi(
     "/profiles/custom",
     request,
     tokenProvider,
-    isProfileCustomizationUpdateResponse,
+    (result): result is ProfileCustomizationUpdateResponse => {
+      if (!isProfileCustomizationUpdateResponse(result)) return false;
+      if (
+        request.ifCurrent === undefined &&
+        !("slot" in request && request.slot)
+      )
+        return result.applied === undefined;
+      if (result.applied?.field !== request.field) return false;
+      if (!request.ifProfileId) return !result.profile;
+      const base = request.ifProfileRevision;
+      return (
+        !!base &&
+        !!result.profileRevision &&
+        result.profileRevision > base &&
+        (result.profile
+          ? result.profile.id === request.ifProfileId
+          : result.profileRevision === base + 1)
+      );
+    },
     { keepalive: true },
   );
 }

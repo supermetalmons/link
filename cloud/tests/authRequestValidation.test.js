@@ -121,4 +121,28 @@ test("rejects the retired address key while accepting complete canonical respons
   assert.equal(isAuthProfileResponse({ ...response, address: 1 }), false);
   const { address: _address, ...currentResponse } = response;
   assert.equal(isAuthProfileResponse(currentResponse), true);
+  assert.equal(
+    isAuthProfileResponse({ ...currentResponse, profileRevision: 7 }),
+    true,
+  );
+  for (const win of [true, false, 0, 1, "false", null, undefined]) {
+    assert.equal(
+      isAuthProfileResponse({ ...currentResponse, profileRevision: 7, win }),
+      typeof win === "boolean",
+    );
+  }
+  for (const profileRevision of [
+    0,
+    -1,
+    1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+    "7",
+    null,
+    undefined,
+  ]) {
+    assert.equal(
+      isAuthProfileResponse({ ...currentResponse, profileRevision }),
+      false,
+    );
+  }
 });

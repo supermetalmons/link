@@ -6,8 +6,13 @@ import {
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { rememberServerRating } from "../src/utils/playerRatings.ts";
+import {
+  captureRatingRead,
+  getServerRating,
+  rememberServerRating,
+} from "../src/utils/playerRatings.ts";
 import { resetPlayerMetadataCaches } from "../src/utils/playerMetadataCache.ts";
+import { profileEditScope } from "../src/session/applicationDataStorage.ts";
 
 registerTypeScriptTestHooks();
 
@@ -17,11 +22,12 @@ const { AuthApiError } = await import("../src/services/authApi.ts");
 /** @typedef {Parameters<typeof createInitialIdentityBootstrap>[0]} Dependencies */
 /** @template [T=Awaited<ReturnType<Dependencies["read"]>>] @returns {PromiseWithResolvers<T>} */
 const deferred = () => Promise.withResolvers();
-/** @param {{ bootstrap?: import("../src/session/sessionAuth.ts").InitialIdentitySession["bootstrap"] | null, fetch?: () => ReturnType<Dependencies["read"]>, storage?: Dependencies["storage"] }} [options] */
+/** @param {{ bootstrap?: import("../src/session/sessionAuth.ts").InitialIdentitySession["bootstrap"] | null, fetch?: () => ReturnType<Dependencies["read"]>, storage?: Dependencies["storage"], lookup?: Dependencies["lookup"] }} [options] */
 const make = ({
   bootstrap = { ok: true, profile: null },
   fetch = async () => ({ ok: true, profile: null }),
   storage,
+  lookup,
 } = {}) => {
   const user = {
     uid: "u",
@@ -43,6 +49,7 @@ const make = ({
   const input = {
     auth,
     ...(storage && { storage }),
+    ...(lookup && { lookup }),
     read: async (provider) => {
       reads++;
       await provider(false);
@@ -67,6 +74,132 @@ test("startup and simultaneous consumers share a verified seed until successful 
   h.helper.consume(result);
   assert.deepEqual(result.read(), { ok: true, profile: null });
   await h.helper.read();
+  assert.equal(h.counts().preparations, 2);
+});
+
+test("a retained identity only rechecks saves for the current session and profile", async (t) => {
+  const profile = canonicalProfile({ username: "Alice", rating: 1610 });
+  let marker = "";
+  const lookup = t.mock.fn(async () => ({
+    ...profile,
+    username: "Ava",
+    profileRevision: 2,
+    rating: 1500,
+  }));
+  const h = make({
+    bootstrap: { ok: true, profile },
+    storage: {
+      getLoginId: () => "u",
+      getLastProfileSave: () => marker,
+      getPlayerRatingSnapshot: () => null,
+    },
+    lookup,
+  });
+  const retained = await h.helper.read();
+  const refresh = required(retained.refreshIfEdited);
+  assert.equal(refresh(), undefined);
+  marker =
+    profileEditScope({ ...h.user, generation: "previous" }, profile.id) + "old";
+  assert.equal(refresh(), undefined);
+  marker = profileEditScope(h.user, "other") + "other";
+  assert.equal(refresh(), undefined);
+  marker = profileEditScope(h.user, profile.id) + "new";
+  await refresh();
+  assert.deepEqual(retained.read(), {
+    ok: true,
+    profile: { ...profile, username: "Ava" },
+  });
+  assert.equal(refresh(), undefined);
+  assert.equal(lookup.mock.callCount(), 1);
+});
+
+for (const latest of ["refresh", "reconnect"]) {
+  test(`startup keeps the newer ${latest} presentation when the other lookup finishes last`, async (t) => {
+    t.after(resetPlayerMetadataCaches);
+    const profile = canonicalProfile({ username: "Alice" });
+    const versioned = latest === "reconnect";
+    let marker = "";
+    const h = make({
+      bootstrap: { ok: true, profile },
+      storage: {
+        getLoginId: () => "u",
+        getLastProfileSave: () => marker,
+        getPlayerRatingSnapshot: () => null,
+      },
+      lookup: async () => ({
+        ...profile,
+        username: "refresh",
+        ...(versioned && { profileRevision: 2 }),
+      }),
+    });
+    const retained = await h.helper.read();
+    const reconnect = captureRatingRead();
+    marker = profileEditScope(h.user, profile.id) + "new";
+    const refresh = required(retained.refreshIfEdited?.());
+    const rating = versioned ? { rating: 1610, profileRevision: 4 } : {};
+    if (versioned) rememberServerRating({ ...profile, ...rating });
+    if (latest === "refresh") await refresh;
+    h.helper.rememberOwnLookup(
+      h.user,
+      reconnect.reconcile({
+        ...profile,
+        username: "reconnect",
+        ...(versioned && { profileRevision: 3 }),
+      }).value,
+    );
+    await refresh;
+    assert.deepEqual(retained.read(), {
+      ok: true,
+      profile: { ...profile, ...rating, username: latest },
+    });
+    assert.equal(retained.refreshIfEdited?.(), undefined);
+  });
+}
+
+test("pre-startup and unrelated lookups cannot displace a current lookup", async () => {
+  const profile = canonicalProfile({ username: "Alice" });
+  const h = make({ bootstrap: { ok: true, profile } });
+  const older = captureRatingRead();
+  const retained = await h.helper.read();
+  const current = { ...profile, username: "Ava" };
+  h.helper.rememberOwnLookup(
+    h.user,
+    captureRatingRead().reconcile({ ...current, profileRevision: 2 }).value,
+  );
+  h.helper.rememberOwnLookup(
+    h.user,
+    older.reconcile({ ...profile, profileRevision: 3 }).value,
+  );
+  h.helper.rememberOwnLookup(
+    h.user,
+    captureRatingRead().reconcile({ ...profile, id: "other" }).value,
+  );
+  assert.deepEqual(retained.read(), { ok: true, profile: current });
+});
+
+test("a failed peer refresh cannot apply the stale identity or block a fresh read", async () => {
+  const profile = canonicalProfile();
+  let marker = "";
+  const h = make({
+    bootstrap: { ok: true, profile },
+    storage: {
+      getLoginId: () => "u",
+      getLastProfileSave: () => marker,
+      getPlayerRatingSnapshot: () => null,
+    },
+    lookup: async () => {
+      throw new Error("offline");
+    },
+  });
+  const retained = await h.helper.read();
+  marker = profileEditScope(h.user, profile.id) + "new";
+  await assert.rejects(
+    required(retained.refreshIfEdited?.()),
+    /authentication-changed/,
+  );
+  assert.throws(retained.read, /authentication-changed/);
+  const fresh = await h.helper.read();
+  assert.equal(fresh.refreshIfEdited?.(), undefined);
   assert.equal(h.counts().preparations, 2);
 });
 
@@ -211,6 +344,152 @@ for (const [first, higherCounters] of /** @type {const} */ ([
           ? { ...profile, ...stats }
           : profile,
     });
+  });
+}
+
+test("a newer own lookup refreshes retained identity presentation without replacing verified account fields", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const profile = canonicalProfile({
+    username: "Alice",
+    emoji: 2,
+    eth: "verified",
+    rating: 1800,
+    nonce: 8,
+  });
+  const h = make({ bootstrap: { ok: true, profile } });
+  const pending = h.helper.read();
+  const presentation = /** @type {const} */ ({
+    username: "Alicia",
+    emoji: 5,
+    aura: "rainbow",
+    cardBackgroundId: 8,
+    cardSubtitleId: 4,
+    profileCounter: "mp",
+  });
+  const lookup = captureRatingRead().publish(
+    canonicalProfile({
+      ...presentation,
+      eth: "different",
+      rating: 1600,
+      nonce: 7,
+    }),
+  );
+  h.helper.rememberOwnLookup(h.user, lookup);
+  const result = await pending;
+  const expected = { ok: true, profile: { ...profile, ...presentation } };
+  assert.deepEqual(result.read(), expected);
+  assert.deepEqual((await required(h.helper.peek(h.user))).read(), expected);
+  h.helper.consume(result);
+  assert.equal(profile.username, "Alice");
+  assert.deepEqual((await h.helper.read()).read(), { ok: true, profile });
+});
+
+test("a newer name cannot make an earlier identity rating supersede a pending leaderboard", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const profile = canonicalProfile({
+    username: "Alice",
+    emoji: 2,
+    rating: 1800,
+    nonce: 8,
+  });
+  const h = make({ bootstrap: { ok: true, profile } });
+  const pending = h.helper.read();
+  /** @type {import("../src/connection/connectionModels.ts").PlayerProfile | undefined} */
+  let verified;
+  const leaderboard = captureRatingRead(null, () => verified);
+  const lookup = captureRatingRead().publish({
+    ...profile,
+    username: "Alicia",
+    emoji: 5,
+    rating: 1600,
+    nonce: 7,
+    profileRevision: 7,
+  });
+  h.helper.rememberOwnLookup(h.user, lookup);
+  const identity = (await pending).read();
+  assert.ok(identity.ok && identity.profile);
+  verified = identity.profile;
+  assert.equal(verified.username, "Alicia");
+  assert.equal(verified.emoji, 5);
+  assert.equal(verified.rating, 1800);
+  assert.equal(leaderboard.predatesPresentation(verified), true);
+  const ranked = leaderboard.publish({
+    ...profile,
+    rating: 1750,
+    profileRevision: 9,
+  });
+  assert.equal(ranked.rating, 1750);
+  assert.equal(ranked.profileRevision, 9);
+  assert.equal(getServerRating(profile.id)?.profileRevision, 9);
+});
+
+test("a cosmetic refresh preserves the rating revision already seen by the identity request", async (t) => {
+  t.after(resetPlayerMetadataCaches);
+  const profile = canonicalProfile({
+    username: "Alice",
+    rating: 1800,
+    nonce: 8,
+  });
+  const saved = {
+    id: profile.id,
+    rating: 1600,
+    nonce: 8,
+    totalManaPoints: 0,
+    win: false,
+    profileRevision: 7,
+  };
+  const h = make({
+    bootstrap: { ok: true, profile },
+    storage: { getLoginId: () => "u", getPlayerRatingSnapshot: () => saved },
+  });
+  const pending = h.helper.read();
+  const lookup = captureRatingRead().publish({
+    ...profile,
+    ...saved,
+    username: "Alicia",
+  });
+  h.helper.rememberOwnLookup(h.user, lookup);
+  const identity = (await pending).read();
+  assert.ok(identity.ok && identity.profile);
+  const verified = identity.profile;
+  assert.equal(verified.username, "Alicia");
+  assert.equal(verified.rating, 1800);
+  const repeated = captureRatingRead(saved, () => verified).publish({
+    ...profile,
+    ...saved,
+  });
+  assert.equal(repeated.rating, 1800);
+});
+
+for (const mismatch of [
+  "older request",
+  "other profile",
+  "other session",
+  "no verified profile",
+]) {
+  test(`startup ignores an ineligible own lookup (${mismatch})`, async (t) => {
+    t.after(resetPlayerMetadataCaches);
+    const profile =
+      mismatch === "no verified profile"
+        ? null
+        : canonicalProfile({ username: "Verified" });
+    const h = make({ bootstrap: { ok: true, profile } });
+    const older = captureRatingRead();
+    const pending = h.helper.read();
+    const read = mismatch === "older request" ? older : captureRatingRead();
+    const lookup = read.reconcile(
+      canonicalProfile({
+        username: "Ignored",
+        id: mismatch === "other profile" ? "other" : "profile",
+      }),
+    ).value;
+    h.helper.rememberOwnLookup(
+      mismatch === "other session"
+        ? { ...h.user, generation: "different" }
+        : h.user,
+      lookup,
+    );
+    assert.deepEqual((await pending).read(), { ok: true, profile });
   });
 }
 

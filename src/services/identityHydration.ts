@@ -1,5 +1,9 @@
 import type { PlayerProfile } from "../connection/connectionModels";
-import { captureRatingRead } from "../utils/playerRatings";
+import {
+  captureRatingRead,
+  hasNewerPresentation,
+  mergeProfilePresentation,
+} from "../utils/playerRatings";
 import type { storage } from "../utils/storage";
 
 export type IdentityRatingStorage = Pick<
@@ -18,9 +22,23 @@ export function captureIdentityHydration(store?: IdentityRatingStorage) {
     }
   };
   const previous = savedRating();
-  const { reconcile } = captureRatingRead(previous?.stats);
-  return <T extends PlayerProfile>(uid: string, profile: T): T => {
+  const { reconcile, predatesPresentation } = captureRatingRead(
+    previous?.stats,
+  );
+  return <T extends PlayerProfile>(
+    uid: string,
+    profile: T,
+    ownLookup?: PlayerProfile,
+  ): T => {
     const saved = savedRating();
-    return reconcile(profile, saved?.uid === uid ? saved.stats : null).value;
+    const { value } = reconcile(
+      profile,
+      saved?.uid === uid ? saved.stats : null,
+    );
+    return ownLookup?.id === profile.id &&
+      predatesPresentation(ownLookup) &&
+      hasNewerPresentation(ownLookup, value)
+      ? mergeProfilePresentation(value, ownLookup)
+      : value;
   };
 }

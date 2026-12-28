@@ -3,8 +3,10 @@ import React, {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import styled from "styled-components";
 import { useInventory } from "./useInventory";
@@ -15,6 +17,10 @@ import {
 } from "./shinyCardUiPort";
 import { AvatarImage } from "./AvatarImage";
 import { storage } from "../utils/storage";
+import {
+  getOwnProfilePresentation,
+  subscribeOwnProfilePresentation,
+} from "../connection/ownProfileStore";
 import type { AuthState } from "../connection/authModels";
 import { TopRightPopoverBase } from "./TopRightPopoverBase";
 import type { MaterialName } from "../services/rocksMiningService";
@@ -510,8 +516,12 @@ export const InventoryModal = React.forwardRef<
     useInventory(authState);
   const [eventPrizes, setEventPrizes] = useState<EventPrizeAssignment[]>([]);
   const [areEventPrizesLoading, setAreEventPrizesLoading] = useState(true);
-  const [activeItemSelection, setActiveItemSelection] = useState(
-    getActiveInventoryItemSelection,
+  const profile = useSyncExternalStore(subscribeOwnProfilePresentation, () =>
+    getOwnProfilePresentation(authState.profileId),
+  );
+  const activeItemSelection = useMemo(
+    () => getActiveInventoryItemSelection(profile),
+    [profile],
   );
   const [previewItem, setPreviewItem] = useState<InventoryPreviewItem | null>(
     null,
@@ -555,11 +565,12 @@ export const InventoryModal = React.forwardRef<
   const desiredPreviewAvatarAura =
     previewItem?.kind === "avatar" && previewItem.item.count >= 3
       ? "rainbow"
-      : "";
+      : "none";
   const isPreviewItemCurrent =
     previewItem?.kind === "avatar"
       ? activeItemSelection.avatarId === previewItem.item.id &&
-        storage.getPlayerEmojiAura("none") === desiredPreviewAvatarAura
+        (profile?.aura ?? storage.getPlayerEmojiAura("none")) ===
+          desiredPreviewAvatarAura
       : previewItem?.kind === "special"
         ? activeItemSelection.specialIds.has(previewItem.item.id)
         : false;
@@ -602,7 +613,6 @@ export const InventoryModal = React.forwardRef<
     } else {
       setOwnershipVerifiedSpecialItem(item.item.id);
     }
-    setActiveItemSelection(getActiveInventoryItemSelection());
     return true;
   };
 

@@ -361,6 +361,7 @@ describe("canonical auth and profile runtime", () => {
       rating: null,
       nonce: null,
       totalManaPoints: null,
+      win: true,
       emoji: 7,
     });
     expect(
@@ -388,9 +389,10 @@ describe("canonical auth and profile runtime", () => {
         )
       ).profile,
     ).toMatchObject({ winPresent: false, emojiPresent: true });
-    expect((await service.linkVerifiedMethod(ethInput)).profileId).toBe(
-      first.profileId,
-    );
+    await expect(service.linkVerifiedMethod(ethInput)).resolves.toMatchObject({
+      profileId: first.profileId,
+      profileRevision: first.profileRevision,
+    });
 
     const sparseSnapshot = await readCanonicalProfile(
       testBindings.PROFILE_DB,
@@ -398,6 +400,7 @@ describe("canonical auth and profile runtime", () => {
     );
     expect(sparseSnapshot).not.toBeNull();
     if (!sparseSnapshot) throw new Error("missing sparse profile");
+    expect(first.profileRevision).toBe(sparseSnapshot.revision);
     await commitCanonicalPlan(testBindings.PROFILE_DB, {
       expectations: [
         {
@@ -447,6 +450,7 @@ describe("canonical auth and profile runtime", () => {
     expect(
       await readCanonicalProfile(testBindings.PROFILE_DB, first.profileId),
     ).toMatchObject({
+      revision: sparseResponse.profileRevision,
       sortPresence: { rating: true, nonce: true, mp: false },
       sortValues: { rating: null, nonce: null, mp: null },
       winPresent: false,
@@ -459,9 +463,16 @@ describe("canonical auth and profile runtime", () => {
         async () => undefined,
       ),
     ).resolves.toBe("updated");
-    expect(
-      await readCanonicalProfile(testBindings.PROFILE_DB, first.profileId),
-    ).toMatchObject({ profile: { emoji: 9 }, emojiPresent: true });
+    const edited = await readCanonicalProfile(
+      testBindings.PROFILE_DB,
+      first.profileId,
+    );
+    expect(edited).toMatchObject({ profile: { emoji: 9 }, emojiPresent: true });
+    await expect(service.linkVerifiedMethod(ethInput)).resolves.toMatchObject({
+      profileId: first.profileId,
+      profileRevision: edited?.revision,
+      emoji: 9,
+    });
 
     nowMs += 1_000;
     const solInput = {
@@ -484,6 +495,25 @@ describe("canonical auth and profile runtime", () => {
       "operation-unlink",
     );
     expect(unlinked.linkedMethods).toMatchObject({ eth: false, sol: true });
+    await expect(
+      createProfileCustomizationRepository(d1Env, {
+        now: () => nowMs,
+      }).updateCustomization(
+        ethInput.uid,
+        {
+          field: "cardBackgroundId",
+          value: 8,
+          ifCurrent: linked.cardBackgroundId,
+          ifProfileId: linked.profileId,
+          ifProfileRevision: linked.profileRevision!,
+        },
+        async () => undefined,
+      ),
+    ).resolves.toMatchObject({
+      field: "cardBackgroundId",
+      value: 8,
+      profile: { id: linked.profileId, eth: null, cardBackgroundId: 8 },
+    });
     await expect(
       service.linkVerifiedMethod({
         ...ethInput,
@@ -676,7 +706,7 @@ describe("canonical auth and profile runtime", () => {
       now: () => nowMs,
       randomInteger: () => 0,
     });
-    const xUserId = "successful-replay-x-user";
+    const xUserId = "12345678901234";
     const source = await service.linkVerifiedMethod({
       uid: "successful-replay-source-login",
       method: "x",
@@ -720,13 +750,22 @@ describe("canonical auth and profile runtime", () => {
       }),
     ).resolves.toMatchObject({ profileId: target.profileId });
 
+    const merged = await readCanonicalProfile(
+      testBindings.PROFILE_DB,
+      target.profileId,
+    );
+    if (!merged) throw new Error("missing-merged-profile");
+    const expected = {
+      profileId: merged.profileId,
+      profileRevision: merged.revision,
+      username: merged.profile.username,
+    };
     await expect(
-      service.peekVerifyReplay(
-        "successful-replay-source-operation",
-        "x",
-        "successful-replay-source-login",
-      ),
-    ).resolves.toMatchObject({ profileId: target.profileId });
+      service.peekVerifyReplay(source.opId, "x", source.uid),
+    ).resolves.toMatchObject(expected);
+    await expect(
+      service.refreshCompletedVerifyResult(source, "x", source.uid, xUserId),
+    ).resolves.toMatchObject(expected);
     await expect(
       readCanonicalProfileByLogin(
         testBindings.PROFILE_DB,
@@ -1540,6 +1579,7 @@ describe("canonical auth and profile runtime", () => {
     });
     expect(merged.profileId).toBe(target.profileId);
     expect(merged.username).toBe("TargetName");
+    expect(merged.win).toBe(false);
     expect(merged.eth).toBe(targetEthNormalized);
     expect(merged.sol).toBe("22222222222222222222222222222222");
     expect(merged.linkedMethods).toMatchObject({ eth: true, sol: true });
@@ -1548,6 +1588,7 @@ describe("canonical auth and profile runtime", () => {
       target.profileId,
     );
     expect(mergedSnapshot).toMatchObject({
+      revision: merged.profileRevision,
       profile: {
         win: false,
         emoji: 11,

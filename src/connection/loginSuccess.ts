@@ -1,5 +1,6 @@
 import { updateEmojiAndAuraIfNeeded } from "../game/board";
 import { connection } from "./connection";
+import { getOwnProfilePresentation } from "./ownProfileStore";
 import { applyVerifiedProfile } from "./verifiedProfile";
 import {
   hydrateLoginProfile,
@@ -30,6 +31,9 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
 
   const profile: PlayerProfile = {
     id: profileId,
+    ...(res.profileRevision !== undefined && {
+      profileRevision: res.profileRevision,
+    }),
     username,
     cardBackgroundId: res.cardBackgroundId,
     cardSubtitleId: res.cardSubtitleId,
@@ -44,6 +48,7 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
   };
 
   if (typeof res.rating === "number") profile.rating = res.rating;
+  if (typeof res.win === "boolean") profile.win = res.win;
   if (typeof res.nonce === "number") profile.nonce = res.nonce;
   if (typeof res.totalManaPoints === "number")
     profile.totalManaPoints = res.totalManaPoints;
@@ -60,7 +65,12 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
   clearPendingLogoutWipeAfterSignIn();
 
   if (!getWatchOnlySnapshot()) {
-    updateEmojiAndAuraIfNeeded(emoji, res.aura, false);
+    const current = getOwnProfilePresentation(profileId);
+    updateEmojiAndAuraIfNeeded(
+      current?.emoji ?? emoji,
+      current?.aura ?? res.aura,
+      false,
+    );
   }
 
   handleFreshlySignedInProfileInGameIfNeeded();

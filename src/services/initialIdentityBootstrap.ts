@@ -1,4 +1,13 @@
 import type { SessionIdentityBootstrap } from "@mons/shared/session-bootstrap";
+import type { PlayerProfile } from "../connection/connectionModels";
+import { profileEditScope } from "../session/applicationDataStorage";
+import {
+  captureRatingRead,
+  hasNewerPresentation,
+  nextProfileOrder,
+  presentationOrder,
+} from "../utils/playerRatings";
+import { getProfileByLoginIdViaApi } from "./profileApi";
 import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 import {
   captureIdentityHydration,
@@ -23,6 +32,7 @@ import {
 export type InitialIdentityRead = {
   readonly user: SessionUser;
   readonly read: () => SessionIdentityBootstrap;
+  readonly refreshIfEdited?: () => Promise<void> | undefined;
 };
 
 type Dependencies = {
@@ -31,7 +41,9 @@ type Dependencies = {
     prepareInitialIdentity: () => Promise<InitialIdentitySession>;
   };
   read: typeof getIdentityViaApi;
-  storage?: IdentityRatingStorage;
+  storage?: IdentityRatingStorage &
+    Partial<Pick<typeof storage, "getLastProfileSave">>;
+  lookup?: typeof getProfileByLoginIdViaApi;
 };
 
 export function createInitialIdentityBootstrap(dependencies: Dependencies) {
@@ -40,6 +52,23 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
   let retained: InitialIdentityRead | null = null;
   let pendingUser: SessionUser | null = null;
   let consumedUser: SessionUser | null = null;
+  const ownLookups = new WeakMap<SessionUser, Map<string, PlayerProfile>>();
+  let lookupStart = 0;
+  const rememberLookup = (user: SessionUser, profile: PlayerProfile) => {
+    if (presentationOrder(profile) <= lookupStart) return;
+    let profiles = ownLookups.get(user);
+    if (!profiles) {
+      profiles = new Map();
+      ownLookups.set(user, profiles);
+    }
+    const current = profiles.get(profile.id);
+    if (
+      !current ||
+      presentationOrder(current) <= lookupStart ||
+      hasNewerPresentation(profile, current)
+    )
+      profiles.set(profile.id, profile);
+  };
   const repairs = new WeakMap<
     InitialIdentityRead,
     Promise<InitialIdentityRead>
@@ -62,7 +91,10 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
     markAuthRestoreStart();
     const expectedRevision = revision;
     let miningRevision = nextMiningRevision();
+    lookupStart = nextProfileOrder();
     let hydrate = captureIdentityHydration(dependencies.storage);
+    const lastSave = dependencies.storage?.getLastProfileSave;
+    let saveAtStart = lastSave?.();
     pendingUser = dependencies.auth.currentUser;
     const assertCurrent = (user: SessionUser) => {
       if (
@@ -79,7 +111,9 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
         if (bootstrap?.ok || bootstrap?.status === 409) value = bootstrap;
         else {
           miningRevision = nextMiningRevision();
+          lookupStart = nextProfileOrder();
           hydrate = captureIdentityHydration(dependencies.storage);
+          saveAtStart = lastSave?.();
           try {
             value = await dependencies.read(
               createUserBoundAuthTokenProvider(
@@ -104,10 +138,47 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
         }
         const result: InitialIdentityRead = {
           user,
+          refreshIfEdited() {
+            assertCurrent(user);
+            if (!value.ok || !value.profile || !dependencies.lookup) return;
+            const marker = lastSave?.();
+            const id = value.profile.id;
+            if (
+              !marker ||
+              marker === saveAtStart ||
+              !marker.startsWith(profileEditScope(user, id))
+            )
+              return;
+            const read = captureRatingRead();
+            const token = createUserBoundAuthTokenProvider(
+              user,
+              () => dependencies.auth.currentUser,
+            );
+            return dependencies
+              .lookup(user.uid, token)
+              .catch(() => null)
+              .then((latest) => {
+                assertCurrent(user);
+                // A failed or superseded refresh invalidates the retained identity.
+                if (latest?.id !== id || lastSave?.() !== marker) {
+                  invalidate();
+                  throw new AuthApiError(
+                    "unauthenticated",
+                    "authentication-changed",
+                  );
+                }
+                rememberLookup(user, read.reconcile(latest).value);
+                saveAtStart = marker;
+              });
+          },
           read: () => {
             assertCurrent(user);
             if (value.ok && value.profile) {
-              const profile = hydrate(user.uid, value.profile);
+              const profile = hydrate(
+                user.uid,
+                value.profile,
+                ownLookups.get(user)?.get(value.profile.id),
+              );
               if (profile !== value.profile) return { ...value, profile };
             }
             return value;
@@ -128,6 +199,10 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
   };
   return {
     read,
+    rememberOwnLookup(user: SessionUser, profile: PlayerProfile) {
+      if (pending && user === dependencies.auth.currentUser)
+        rememberLookup(user, profile);
+    },
     start: () => {
       void read().catch(() => undefined);
     },
@@ -170,11 +245,13 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
 const initialIdentityBootstrap = createInitialIdentityBootstrap({
   auth: sessionAuth,
   read: getIdentityViaApi,
+  lookup: getProfileByLoginIdViaApi,
   storage,
 });
 
 export const startInitialIdentityBootstrap = initialIdentityBootstrap.start;
 export const readInitialIdentity = initialIdentityBootstrap.read;
+export const rememberOwnLookup = initialIdentityBootstrap.rememberOwnLookup;
 export const invalidateInitialIdentity = initialIdentityBootstrap.invalidate;
 export const consumeInitialIdentity = initialIdentityBootstrap.consume;
 export const peekInitialIdentity = initialIdentityBootstrap.peek;

@@ -1,12 +1,12 @@
 import {
   MON_SELECTION_CATALOG,
-  isMonSelectionIndex,
+  getDefaultMonsSelection,
   type MonSelectionKind,
   type SelectedMons,
 } from "@mons/shared/appearance";
-import { getStableRandomIdForProfileId } from "../utils/misc";
 import { PlayerProfile } from "../connection/connectionModels";
 import { storage } from "../utils/storage";
+import { getOwnProfilePresentation } from "../connection/ownProfileStore";
 import { flushDeferredProfilePresentation } from "../connection/deferredProfilePresentation";
 
 export enum MonType {
@@ -23,7 +23,7 @@ export const drainerTypes = MON_SELECTION_CATALOG.drainer;
 export const spiritTypes = MON_SELECTION_CATALOG.spirit;
 export const mysticTypes = MON_SELECTION_CATALOG.mystic;
 export const royalAguapwoshiDrainerIndex = 5;
-const randomizableDrainerIndexes = [0, 1, 2, 3, 4] as const;
+export { getDefaultMonsSelection };
 
 export function getMonId(type: MonSelectionKind, index: number): string {
   const name = MON_SELECTION_CATALOG[type][index];
@@ -31,49 +31,22 @@ export function getMonId(type: MonSelectionKind, index: number): string {
   return `${name}_${type}`;
 }
 
-function getDefaultMonIndex<Kind extends MonSelectionKind>(
-  kind: Kind,
-  profileId: string,
-): SelectedMons[Kind] {
-  let index = getStableRandomIdForProfileId(
-    profileId,
-    MON_SELECTION_CATALOG[kind].length,
-  );
-  if (kind === "drainer" && index === royalAguapwoshiDrainerIndex) {
-    const alternate =
-      randomizableDrainerIndexes[
-        getStableRandomIdForProfileId(
-          profileId,
-          randomizableDrainerIndexes.length,
-        )
-      ];
-    if (alternate === undefined) throw new Error("invalid-default-mon-index");
-    index = alternate;
-  }
-  if (!isMonSelectionIndex(kind, index))
-    throw new Error("invalid-default-mon-index");
-  return index;
-}
-
 export function getMonsSelection(
   isOtherPlayer: boolean,
   profile: PlayerProfile | null,
 ): SelectedMons {
-  if (!isOtherPlayer) flushDeferredProfilePresentation();
-  const selected = isOtherPlayer
-    ? (profile?.profileMons ?? null)
-    : storage.getProfileMons(null);
-  if (selected !== null) return { ...selected };
   const profileId = isOtherPlayer
     ? (profile?.id ?? "")
     : storage.getProfileId("");
-  return {
-    demon: getDefaultMonIndex("demon", profileId),
-    angel: getDefaultMonIndex("angel", profileId),
-    drainer: getDefaultMonIndex("drainer", profileId),
-    spirit: getDefaultMonIndex("spirit", profileId),
-    mystic: getDefaultMonIndex("mystic", profileId),
-  };
+  const owner = isOtherPlayer ? profile : getOwnProfilePresentation(profileId);
+  if (!owner && !isOtherPlayer) flushDeferredProfilePresentation();
+  const selected = owner
+    ? owner.profileMons
+    : isOtherPlayer
+      ? null
+      : storage.getProfileMons(null);
+  if (selected !== null) return { ...selected };
+  return getDefaultMonsSelection(profileId);
 }
 
 export function getMonsIndexes(

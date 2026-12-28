@@ -1,9 +1,16 @@
+import { isProfileRevision } from "./data-contract.js";
+import {
+  isReadablePlayerProfile,
+  type ReadablePlayerProfile,
+} from "./profiles.js";
+
 export type UsernameEditRequest = {
   username: string;
 };
 
 export type UsernameEditResponse =
-  { ok: true } | { ok: false; validationError?: string };
+  | { ok: true; profileRevision?: number; profile?: ReadablePlayerProfile }
+  | { ok: false; validationError?: string };
 
 const USERNAME_MAX_LENGTH = 14;
 const USERNAME_ALLOWED_RE = /^[a-zA-Z0-9]+$/;
@@ -55,7 +62,15 @@ const isUsernameEditResponse = (
     return false;
   }
   if (value.ok === true) {
-    return hasExactKeys(value, ["ok"]);
+    if (hasExactKeys(value, ["ok"])) return true;
+    const { profileRevision, profile } = value;
+    return (
+      isProfileRevision(profileRevision) &&
+      (hasExactKeys(value, ["ok", "profileRevision"]) ||
+        (hasExactKeys(value, ["ok", "profileRevision", "profile"]) &&
+          isReadablePlayerProfile(profile) &&
+          profile.profileRevision === profileRevision))
+    );
   }
   return (
     value.ok === false &&

@@ -21,11 +21,32 @@ import { decodeEnsProfile } from "../src/utils/ensResolver.ts";
 registerTypeScriptTestHooks();
 const { updatePlayerMetadataWithProfile: hydrate, resetPlayerMetadataCaches } =
   await import("../src/utils/playerMetadata.ts");
+const { ownProfileStore } =
+  await import("../src/connection/ownProfileStore.ts");
+const { bindOwnProfilePresentation } =
+  await import("../src/connection/ownProfilePresentation.ts");
+const owner = {
+  uid: "login",
+  sessionId: "session",
+  generation: "generation",
+  getIdToken: async () => "token",
+};
+bindOwnProfilePresentation(
+  () => owner,
+  () => "actor",
+  {
+    didUpdateIdCardMons: async () => {},
+    updateEmojiAndAuraIfNeeded: () => {},
+    refreshPlayerRatings: () => {},
+  },
+  () => false,
+);
 const originalStorage = Object.getOwnPropertyDescriptor(
   globalThis,
   "localStorage",
 );
 test.afterEach(() => {
+  ownProfileStore.reset();
   resetPlayerMetadataCaches();
   if (originalStorage)
     Object.defineProperty(globalThis, "localStorage", originalStorage);
@@ -37,6 +58,8 @@ test.afterEach(() => {
  * @typedef {typeof import("../src/utils/storage.ts").storage} StorageContract
  * @typedef {typeof import("../src/utils/playerMetadataRuntimePort.ts")} RuntimePort
  * @typedef {object} FixtureData
+ * @property {string} [loginId]
+ * @property {string} [profileId]
  * @property {Exclude<Parameters<StorageContract["setCardBackgroundId"]>[0], null>} [cardBackgroundId]
  * @property {Exclude<Parameters<StorageContract["setCardStickers"]>[0], null>} [cardStickers]
  * @property {Exclude<Parameters<StorageContract["setCardSubtitleId"]>[0], null>} [cardSubtitleId]
@@ -61,6 +84,8 @@ const cosmeticKeys = /** @type {const} */ ([
 ]);
 /** @type {(keyof FixtureData)[]} */
 const storageFields = [
+  "loginId",
+  "profileId",
   "cardBackgroundId",
   "cardStickers",
   "cardSubtitleId",
@@ -195,6 +220,267 @@ function harness({ watchOnly = false, unreadableCosmetic = null } = {}) {
     },
   };
 }
+
+test("a later own lookup updates presentation independently of a newer verified rating", () => {
+  const h = harness();
+  const verified = captureRatingRead().reconcile(
+    {
+      ...fetchedProfile,
+      ...storedCosmetics,
+      eth: "verified",
+      profileRevision: 5,
+    },
+    {
+      id: fetchedProfile.id,
+      nonce: 8,
+      rating: 1800,
+      totalManaPoints: 0,
+      win: true,
+      profileRevision: 9,
+    },
+  ).value;
+  Object.assign(h.data, {
+    loginId: "login",
+    profileId: verified.id,
+    username: verified.username,
+    playerEmojiId: verified.emoji,
+    playerEmojiAura: verified.aura,
+    playerRating: verified.rating,
+    playerNonce: verified.nonce,
+  });
+  ownProfileStore.verify(owner, verified);
+  const lookup = captureRatingRead(null, () => verified).reconcile({
+    ...fetchedProfile,
+    username: "NewName",
+    emoji: 5,
+    rating: 1600,
+    nonce: 7,
+    profileRevision: 7,
+    eth: "unverified",
+  }).value;
+  ownProfileStore.acceptLookup(owner, lookup);
+  const updated = required(ownProfileStore.profileFor(owner));
+  assert.equal(updated.eth, verified.eth);
+  assert.equal(updated.rating, 1800);
+  assert.equal(updated.profileRevision, 9);
+  assert.equal(h.data.playerRating, 1800);
+  assert.equal(h.data.playerNonce, 8);
+  assert.equal(h.data.username, "NewName");
+  assert.equal(h.data.playerEmojiId, 5);
+  for (const key of cosmeticKeys) {
+    assert.deepEqual(updated[key], lookup[key]);
+    assert.deepEqual(h.data[key], lookup[key] ?? undefined);
+  }
+});
+
+test("a reconnect displays pending edits locally and caches only confirmed values", () => {
+  const h = harness();
+  const verified = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    ...storedCosmetics,
+    profileRevision: 5,
+    cardStickers: /** @type {const} */ ({
+      mana: "blue-mana",
+      "bottom-left": "heart",
+    }),
+  }).value;
+  Object.assign(h.data, {
+    loginId: "login",
+    profileId: verified.id,
+    username: verified.username,
+    playerEmojiId: verified.emoji,
+    playerEmojiAura: verified.aura,
+    cardStickers: verified.cardStickers,
+  });
+  ownProfileStore.verify(owner, verified);
+  const avatar = /** @type {const} */ ({
+    edit: { field: "emojiAndAura", value: { emoji: 3, aura: "rainbow" } },
+    token: "avatar",
+  });
+  const subtitle = /** @type {const} */ ({
+    edit: { field: "cardSubtitleId", value: 7 },
+    token: "subtitle",
+  });
+  ownProfileStore.apply({ ...avatar, status: "pending" });
+  ownProfileStore.apply({ ...subtitle, status: "pending" });
+  assert.deepEqual(h.events.writes, []);
+  const stale = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    username: "Remote",
+    profileRevision: 6,
+  }).value;
+  ownProfileStore.apply({
+    edit: { field: "username", value: "LocalName" },
+    token: "name",
+    status: "saved",
+    profileRevision: 7,
+  });
+  ownProfileStore.acceptLookup(owner, stale);
+  assert.equal(h.data.username, "LocalName");
+  assert.equal(h.data.cardBackgroundId, verified.cardBackgroundId);
+  assert.equal(h.data.cardSubtitleId, verified.cardSubtitleId);
+  assert.equal(h.data.playerEmojiId, verified.emoji);
+  const lookup = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    username: "LocalName",
+    emoji: 5,
+    profileRevision: 8,
+  }).value;
+  ownProfileStore.acceptLookup(owner, lookup);
+  const updated = required(ownProfileStore.profileFor(owner));
+  assert.equal(updated.username, "LocalName");
+  assert.equal(updated.emoji, 3);
+  assert.equal(updated.aura, "rainbow");
+  assert.equal(updated.cardSubtitleId, 7);
+  assert.equal(h.data.cardSubtitleId, lookup.cardSubtitleId);
+  assert.deepEqual(h.data.cardStickers, lookup.cardStickers);
+  assert.equal(h.data.cardBackgroundId, lookup.cardBackgroundId);
+  assert.equal(h.data.username, "LocalName");
+  assert.equal(h.data.playerEmojiId, lookup.emoji);
+  assert.equal(h.data.playerEmojiAura, lookup.aura);
+  ownProfileStore.apply({
+    ...avatar,
+    status: "saved",
+    applied: avatar.edit,
+    profileRevision: 9,
+  });
+  ownProfileStore.apply({ ...subtitle, status: "failed" });
+  assert.equal(
+    ownProfileStore.get(verified.id)?.cardSubtitleId,
+    lookup.cardSubtitleId,
+  );
+  assert.equal(h.data.cardSubtitleId, lookup.cardSubtitleId);
+  assert.equal(h.data.playerEmojiId, 3);
+  assert.equal(h.data.playerEmojiAura, "rainbow");
+});
+
+test("versioned lookups keep the newest profile across tabs and repair stale cached fields", () => {
+  const h = harness();
+  const verified = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    ...storedCosmetics,
+    username: "Alicia",
+    emoji: 5,
+    profileRevision: 2,
+  }).value;
+  Object.assign(h.data, {
+    loginId: "login",
+    profileId: verified.id,
+    username: "Alice",
+    playerEmojiId: 2,
+    playerEmojiAura: "none",
+  });
+  ownProfileStore.verify(owner, verified);
+  const reconnect = captureRatingRead();
+  const remote = captureRatingRead().reconcile(
+    /** @type {const} */ ({
+      ...verified,
+      cardBackgroundId: 7,
+      cardStickers: { "bottom-left": "heart" },
+      profileRevision: 4,
+    }),
+  ).value;
+  ownProfileStore.acceptLookup(owner, remote);
+  ownProfileStore.acceptLookup(
+    owner,
+    reconnect.reconcile({
+      ...verified,
+      profileRevision: 3,
+    }).value,
+  );
+  const updated = required(ownProfileStore.profileFor(owner));
+  assert.equal(updated.cardBackgroundId, 7);
+  assert.equal(h.data.cardBackgroundId, 7);
+  assert.deepEqual(updated.cardStickers, { "bottom-left": "heart" });
+  assert.deepEqual(h.data.cardStickers, updated.cardStickers);
+  assert.equal(h.data.username, "Alicia");
+  assert.equal(h.data.playerEmojiId, 5);
+  const newer = captureRatingRead();
+  const older = captureRatingRead().reconcile({
+    ...remote,
+    emoji: 4,
+    profileRevision: 5,
+  }).value;
+  ownProfileStore.acceptLookup(owner, older);
+  assert.equal(h.data.playerEmojiId, 4);
+  const latest = newer.reconcile({
+    ...verified,
+    aura: /** @type {const} */ ("rainbow"),
+    profileRevision: 6,
+  }).value;
+  const final = ownProfileStore.acceptLookup(owner, latest);
+  assert.equal(final.emoji, 5);
+  assert.equal(final.aura, "rainbow");
+  assert.equal(h.data.playerEmojiId, latest.emoji);
+  assert.equal(h.data.playerEmojiAura, latest.aura);
+  assert.equal(h.data.cardBackgroundId, latest.cardBackgroundId);
+  assert.deepEqual(h.data.cardStickers, latest.cardStickers);
+});
+
+test("an unreadable cosmetic does not block a reconnect or other cache updates", () => {
+  const h = harness({ unreadableCosmetic: "cardBackgroundId" });
+  const verified = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    ...storedCosmetics,
+    profileRevision: 1,
+  }).value;
+  Object.assign(h.data, {
+    loginId: "login",
+    profileId: verified.id,
+    username: verified.username,
+  });
+  ownProfileStore.verify(owner, verified);
+  const lookup = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    username: "Alicia",
+    emoji: 5,
+    profileRevision: 2,
+  }).value;
+  ownProfileStore.acceptLookup(owner, lookup);
+  const updated = required(ownProfileStore.profileFor(owner));
+  assert.equal(updated.cardBackgroundId, lookup.cardBackgroundId);
+  assert.equal(h.data.cardBackgroundId, verified.cardBackgroundId);
+  assert.equal(h.data.username, lookup.username);
+  assert.equal(h.data.playerEmojiId, lookup.emoji);
+  assert.equal(h.data.cardSubtitleId, lookup.cardSubtitleId);
+  assert.deepEqual(h.data.cardStickers, lookup.cardStickers);
+});
+
+test("stale and cross-account lookups cannot refresh the account presentation", () => {
+  const h = harness();
+  const older = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    username: "Old",
+    profileRevision: 1,
+  }).value;
+  const verified = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    profileRevision: 2,
+  }).value;
+  const current = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    username: "New",
+    profileRevision: 3,
+  }).value;
+  const other = captureRatingRead().reconcile({
+    ...fetchedProfile,
+    id: "other",
+    profileRevision: 4,
+  }).value;
+  Object.assign(h.data, {
+    loginId: "login",
+    profileId: verified.id,
+    username: verified.username,
+  });
+  ownProfileStore.verify(owner, verified);
+  ownProfileStore.acceptLookup(owner, older);
+  ownProfileStore.acceptLookup(owner, other);
+  ownProfileStore.acceptLookup({ ...owner }, current);
+  assert.equal(ownProfileStore.get(verified.id)?.username, verified.username);
+  h.data.profileId = "switched";
+  ownProfileStore.acceptLookup(owner, current);
+  assert.deepEqual(h.events.writes, []);
+});
 
 test("delayed profile hydration updates metadata without publishing stale match cosmetics", async () => {
   const h = harness();

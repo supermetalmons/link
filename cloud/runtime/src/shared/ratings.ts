@@ -1,3 +1,4 @@
+import { isProfileRevision } from "./data-contract.js";
 import type { CompletePlayerProfile } from "./profiles.js";
 
 export interface GlickoSettings {
@@ -152,9 +153,7 @@ export const isMatchRatingStats = (
     "win",
     "profileRevision",
   ]) &&
-  typeof value.profileRevision === "number" &&
-  Number.isSafeInteger(value.profileRevision) &&
-  value.profileRevision > 0 &&
+  isProfileRevision(value.profileRevision) &&
   typeof value.id === "string" &&
   value.id !== "" &&
   value.id.trim() === value.id &&

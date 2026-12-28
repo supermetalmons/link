@@ -14,6 +14,7 @@ const HTTP_ERROR_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
 export type SnapshotChannelContext<TSnapshot = never> =
   SocketChannelDependencies<TSnapshot> & {
     isVisible: () => boolean;
+    createReadGuard?: () => () => boolean;
   };
 
 export type SnapshotChannelDependencies<
@@ -178,17 +179,18 @@ export class SnapshotChannel<
   private async read(): Promise<void> {
     const readSnapshot = this.dependencies.readSnapshot;
     if (!readSnapshot) return;
+    const isCurrent = this.dependencies.createReadGuard?.() ?? (() => true);
     try {
       const requestGeneration = this.dependencies.captureGeneration?.() ?? 0;
       const response = await readSnapshot(this.signal);
-      if (!this.isActive()) return;
+      if (!this.isActive() || !isCurrent()) return;
       this.httpFailures = 0;
       this.dependencies.onSnapshot(response.snapshot, response, {
         source: "http",
         requestGeneration,
       });
     } catch (error) {
-      if (!this.isActive()) return;
+      if (!this.isActive() || !isCurrent()) return;
       const retryDelay =
         HTTP_ERROR_DELAYS_MS[
           Math.min(this.httpFailures++, HTTP_ERROR_DELAYS_MS.length - 1)
@@ -205,7 +207,10 @@ export class SnapshotChannel<
         if (this.refreshAgain) {
           this.refreshAgain = false;
           this.requestRefresh();
-        } else if (!this.healthy || this.dependencies.needsHttpRefresh?.()) {
+        } else if (
+          (this.httpTimer === null || isCurrent()) &&
+          (!this.healthy || this.dependencies.needsHttpRefresh?.())
+        ) {
           this.scheduleRefresh();
         }
       }

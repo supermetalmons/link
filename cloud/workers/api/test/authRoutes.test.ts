@@ -161,6 +161,42 @@ test("auth routes apply exact origin-aware preflight policy", async () => {
   }
 });
 
+test("profile revision preflights allow the opt-in header for identity, verification and username edits", async () => {
+  for (const path of [
+    "/auth/identity",
+    "/auth/session/anonymous?bootstrapIdentity=1",
+    "/auth/session/refresh?bootstrapIdentity=1&bootstrapInviteId=game-a&bootstrapSelection=current",
+    "/auth/methods/apple/verify",
+    "/auth/methods/eth/verify",
+    "/auth/methods/sol/verify",
+    "/auth/x/flows/complete",
+    "/profiles/username",
+  ]) {
+    const preflight = new Request(`https://api.mons.link${path}`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://mons.link",
+        "Access-Control-Request-Method":
+          path === "/auth/identity" ? "GET" : "POST",
+        "Access-Control-Request-Headers":
+          "authorization, content-type, x-mons-data-epoch, x-mons-profile-revision",
+      },
+    });
+    const response = await handleRequest(preflight, env, {}, ctx);
+    assert.equal(response.status, 204, path);
+    assert.equal(
+      response.headers.get("Access-Control-Allow-Origin"),
+      "https://mons.link",
+      path,
+    );
+    assert.equal(
+      response.headers.get("Access-Control-Allow-Headers"),
+      "Authorization, Content-Type, X-Mons-Profile-Revision, X-Mons-Data-Epoch",
+      path,
+    );
+  }
+});
+
 test("auth routes enforce methods and authentication before repository work", async () => {
   let repositoryCalls = 0;
   const methods = await handleAuthRoute(

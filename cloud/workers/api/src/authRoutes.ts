@@ -4,7 +4,8 @@ import { base64url } from "jose";
 import { normalizeServerXConsentSource } from "@mons/shared/x-redirect";
 import {
   createAuthProfileRepository,
-  readAuthIdentityProfile,
+  readRequestedAuthIdentity,
+  type AuthIdentityReader,
   type AuthProfileRepository,
 } from "./authProfileRepository.ts";
 import {
@@ -50,7 +51,6 @@ import { secureAlphanumericId, secureRandomBytes } from "./authRandom.ts";
 import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
 type AuthIntentResponse = ApiResponse<"POST /auth/intents">;
 type XRedirectStartResponse = ApiResponse<"POST /auth/x/flows">;
-type ProfileLookupResponse = ApiResponse<"GET /auth/identity">;
 
 const AUTH_INTENT_TTL_MS = 5 * 60 * 1_000;
 const CREATE_ID_ATTEMPTS = 3;
@@ -62,7 +62,7 @@ export type AuthRouteDependencies = {
   profileSync?: ProfileSyncDependencies;
   randomBytes?: (length: number) => Uint8Array;
   repository?: AuthProfileRepository;
-  readIdentity?: (uid: string) => Promise<ProfileLookupResponse>;
+  readIdentity?: AuthIdentityReader;
   stateRepository?: AuthStateRepository;
   mutation?: AuthMutationDependencies;
   verifyIdentity?: (
@@ -285,10 +285,12 @@ export async function handleAuthRoute(
       }
       return respond<`GET ${typeof pathname}`, 200>(
         await measure("identity", () =>
-          (
-            dependencies.readIdentity ||
-            ((uid) => readAuthIdentityProfile(env.PROFILE_DB, uid))
-          )(identity.uid),
+          readRequestedAuthIdentity(
+            request,
+            env.PROFILE_DB,
+            identity.uid,
+            dependencies.readIdentity,
+          ),
         ),
         200,
         corsHeaders,

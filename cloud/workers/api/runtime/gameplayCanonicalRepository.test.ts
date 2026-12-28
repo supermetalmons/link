@@ -195,18 +195,27 @@ function expectNarrowProfileWrite(
 ) {
   const assignments = write.query.match(/\bSET\b([\s\S]*?)\bWHERE\b/i)?.[1];
   expect(assignments).toBeDefined();
+  const expected = [
+    ...changedColumns,
+    "customization_revisions_json",
+    "revision",
+  ];
   expect(
     Array.from(
-      assignments!.matchAll(/\b([a-z_]+)\s*=/g),
+      assignments!.matchAll(/(?:^|,)\s*([a-z_]+)\s*=/g),
       ([, key]) => key,
     ).sort(),
-  ).toEqual([...changedColumns, "revision"].sort());
+  ).toEqual(expected.sort());
   for (const [column, value] of Object.entries(before)) {
-    if (column !== "revision" && !changedColumns.includes(column)) {
+    if (!expected.includes(column)) {
       expect(after[column], column).toEqual(value);
     }
   }
   expect(after.revision).toBe(Number(before.revision) + 1);
+  expect(JSON.parse(String(after.customization_revisions_json))).toEqual({
+    floor: before.revision,
+    seen: after.revision,
+  });
   const fullBindings = Object.entries(after)
     .filter(([column]) => column !== "revision")
     .map(([, value]) => value);

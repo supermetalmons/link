@@ -5,6 +5,11 @@ export const APPLICATION_DATA_SOCKET_PROTOCOL = "mons-data-v1";
 export const APPLICATION_RELEASE_PATH = "/release";
 export const MATCH_SETTLEMENT_HEADER = "X-Mons-Match-Settlement";
 export const SERVER_MATCH_SETTLEMENT = "server-v1";
+export const PROFILE_REVISION_HEADER = "X-Mons-Profile-Revision";
+
+export function isProfileRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
 
 export type ApplicationDataEpoch = typeof APPLICATION_DATA_EPOCH;
 
@@ -68,6 +73,18 @@ export function hasApplicationSocketEpoch(headers: Headers): boolean {
 
 export const GAME_PROTOCOL_ACCEPT = "application/json; mons-game=2";
 
+export function usesProfileRevisions(url: URL): boolean {
+  const path = url.pathname;
+  return (
+    path === "/auth/identity" ||
+    (path.startsWith("/auth/session/") &&
+      url.searchParams.has("bootstrapIdentity")) ||
+    (path.startsWith("/auth/methods/") && path.endsWith("/verify")) ||
+    path === "/auth/x/flows/complete" ||
+    path === "/profiles/username"
+  );
+}
+
 export function usesGameProtocol(url: URL): boolean {
   const path = url.pathname;
   return (
@@ -88,6 +105,8 @@ export function applicationDataHeaders(
 ): Headers {
   const result = new Headers(headers);
   result.set(APPLICATION_DATA_HEADER, String(APPLICATION_DATA_EPOCH));
+  if (url && usesProfileRevisions(url))
+    result.set(PROFILE_REVISION_HEADER, "1");
   if (url && usesGameProtocol(url)) result.set("Accept", GAME_PROTOCOL_ACCEPT);
   return result;
 }

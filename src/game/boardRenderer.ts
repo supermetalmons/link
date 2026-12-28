@@ -64,6 +64,8 @@ import type {
   BoardTimerColor,
 } from "./boardUiPort";
 import { storage } from "../utils/storage";
+import { MonType } from "../utils/namedMons";
+import { getOwnProfilePresentation } from "../connection/ownProfileStore";
 import { hasProfilePopupVisible } from "../ui/identity/profileUiPort";
 import {
   replaceBoardCardProfile,
@@ -84,6 +86,7 @@ import { createConfetti } from "./confetti";
 import {
   boardImagesNeedRefresh,
   createBoardImages,
+  getProfileMonSprites,
   refreshBoardImageSources,
   loadImage,
 } from "./boardImages";
@@ -206,6 +209,7 @@ export function createRenderer({
   const opponentMoveStatusItems: SVGElement[] = [];
   const playerMoveStatusItems: SVGElement[] = [];
   const rotatedItemImageCache: Map<ItemKind, string> = new Map();
+  const faintedMons = new WeakMap<SVGElement, { kind: ItemKind }>();
   const minHorizontalOffset = 0.21;
   let activeItemOverlay: SVGElement | null = null;
   let dimmingOverlay: SVGElement | undefined;
@@ -531,12 +535,52 @@ export function createRenderer({
     return background;
   }
 
+  function profileMonColor() {
+    if (gameInputRuntime.isWatchOnly) return null;
+    // A move history flip swaps both the board and the player labels.
+    return isFlipped !== isMetadataDisplaySwapped ? "black" : "white";
+  }
+
+  function refreshProfileMons() {
+    if (!images.profileColor) return;
+    const sprite = getProfileMonSprites();
+    if (!sprite) return;
+    rotatedItemImageCache.clear();
+    for (const kind of Object.values(MonType)) {
+      const key =
+        images.profileColor === "black" ? (`${kind}B` as const) : kind;
+      const template = images[key];
+      const div = template.firstElementChild as HTMLElement;
+      const url = `data:image/webp;base64,${sprite(kind)}`;
+      const background = `url("${url}")`;
+      if (div.style.backgroundImage === background) continue;
+      div.style.backgroundImage = background;
+      const selector = `[data-asset-type="${key}"]`;
+      const rendered = new Set([
+        ...(board?.querySelectorAll<SVGElement>(selector) ?? []),
+        ...(itemsLayer?.querySelectorAll<SVGElement>(selector) ?? []),
+      ]);
+      for (const image of rendered) {
+        if (image.hasAttribute("data-base-signature"))
+          image.setAttribute("data-base-signature", baseSignature(template));
+        const fainted = faintedMons.get(image);
+        if (fainted) rotateFaintedMon(image, fainted.kind, url);
+        else if (image instanceof SVGImageElement)
+          image.setAttribute("href", url);
+        else
+          (image.firstElementChild as HTMLElement).style.backgroundImage =
+            background;
+      }
+    }
+  }
+
   async function didToggleItemsStyleSet(isProfileMonsChange = false) {
     if (scheduler.disposed) return;
+    if (isProfileMonsChange && images.animated) return refreshProfileMons();
     const request = ++imageRequest;
     await refreshBoardImageSources();
     if (scheduler.disposed || imageRequest !== request) return;
-    images = createBoardImages(isProfileMonsChange ? images : undefined);
+    images = createBoardImages(profileMonColor());
     removeHighlights();
     cleanAllPixels();
     waves.refresh(board);
@@ -661,8 +705,9 @@ export function createRenderer({
     clearVoiceReactionState();
     boardCard = null;
     const nextPlayerMetadata = newEmptyPlayerMetadata();
-    nextPlayerMetadata.emojiId = storage.getPlayerEmojiId(null);
-    nextPlayerMetadata.aura = storage.getPlayerEmojiAura("none");
+    const owner = getOwnProfilePresentation(storage.getProfileId(""));
+    nextPlayerMetadata.emojiId = owner?.emoji ?? storage.getPlayerEmojiId(null);
+    nextPlayerMetadata.aura = owner?.aura ?? storage.getPlayerEmojiAura("none");
     playerSideMetadata = nextPlayerMetadata;
     opponentSideMetadata = newEmptyPlayerMetadata();
     updateWagerPlayerUids("", "");
@@ -709,6 +754,11 @@ export function createRenderer({
 
   function setBoardFlipped(flipped: boolean) {
     isFlipped = flipped;
+    if (!images.animated) return;
+    const color = profileMonColor();
+    if (color === images.profileColor) return;
+    images = createBoardImages(color, images.randomSprites);
+    rotatedItemImageCache.clear();
   }
 
   function setBoardMetadataDisplaySwapped(swapped: boolean) {
@@ -1912,7 +1962,8 @@ export function createRenderer({
       incrementLifecycleCounter("boardDomListeners");
     }
 
-    const storedEmojiId = storage.getPlayerEmojiId(null);
+    const owner = getOwnProfilePresentation(storage.getProfileId(""));
+    const storedEmojiId = owner?.emoji ?? storage.getPlayerEmojiId(null);
     const playerEmojiId = storedEmojiId ?? emojis.getRandomEmojiId();
     if (storedEmojiId === null)
       saveBoardPreference(() => storage.setPlayerEmojiId(playerEmojiId));
@@ -1967,7 +2018,8 @@ export function createRenderer({
         opponentSideMetadata.aura = opponentSideMetadata.aura ?? "none";
       } else {
         if (!gameInputRuntime.isWatchOnly) {
-          playerSideMetadata.aura = storage.getPlayerEmojiAura("none") ?? "";
+          playerSideMetadata.aura =
+            owner?.aura ?? storage.getPlayerEmojiAura("none");
         } else {
           playerSideMetadata.aura = playerSideMetadata.aura ?? "none";
         }
@@ -2056,9 +2108,9 @@ export function createRenderer({
     _newEmojiUrl: string,
     aura?: Aura,
   ) {
-    storage.setPlayerEmojiId(newId);
-    if (aura !== undefined) {
-      storage.setPlayerEmojiAura(aura);
+    if (!getOwnProfilePresentation(storage.getProfileId(""))) {
+      storage.setPlayerEmojiId(newId);
+      if (aura !== undefined) storage.setPlayerEmojiAura(aura);
     }
     gameInputRuntime.sendPlayerEmojiUpdate(newId, aura);
 
@@ -2372,6 +2424,39 @@ export function createRenderer({
     item.style.transformOrigin = `${centerX}px ${centerY}px`;
   }
 
+  function rotateFaintedMon(img: SVGElement, kind: ItemKind, url?: string) {
+    const rotation = { kind };
+    faintedMons.set(img, rotation);
+    const div = img.firstChild as HTMLDivElement;
+    const cachedRotated = rotatedItemImageCache.get(kind);
+    if (cachedRotated) {
+      div.style.backgroundImage = `url(${cachedRotated})`;
+      return;
+    }
+    const imgElem = new Image();
+    imgElem.src =
+      url ?? div.style.backgroundImage.slice(4, -1).replace(/"/g, "");
+    if (!url) div.style.backgroundImage = "none";
+    imgElem.onload = () => {
+      if (
+        scheduler.disposed ||
+        !img.isConnected ||
+        faintedMons.get(img) !== rotation
+      )
+        return;
+      const canvas = document.createElement("canvas");
+      canvas.width = imgElem.height;
+      canvas.height = imgElem.width;
+      const ctx = canvas.getContext("2d");
+      ctx!.translate(canvas.width / 2, canvas.height / 2);
+      ctx!.rotate((90 * Math.PI) / 180);
+      ctx!.drawImage(imgElem, -imgElem.width / 2, -imgElem.height / 2);
+      const rotatedData = canvas.toDataURL("image/webp");
+      rotatedItemImageCache.set(kind, rotatedData);
+      div.style.backgroundImage = `url(${rotatedData})`;
+    };
+  }
+
   function placeItem(
     item: SVGElement,
     location: Location,
@@ -2390,29 +2475,7 @@ export function createRenderer({
 
     if (fainted) {
       SVG.setOrigin(img, location.j, location.i);
-      const div = img.firstChild as HTMLDivElement;
-      const bgUrl = div.style.backgroundImage.slice(4, -1).replace(/"/g, "");
-      const cachedRotated = rotatedItemImageCache.get(kind);
-      if (cachedRotated) {
-        div.style.backgroundImage = `url(${cachedRotated})`;
-      } else {
-        div.style.backgroundImage = "none";
-        const imgElem = new Image();
-        imgElem.src = bgUrl;
-        imgElem.onload = () => {
-          if (scheduler.disposed || !img.isConnected) return;
-          const canvas = document.createElement("canvas");
-          canvas.width = imgElem.height;
-          canvas.height = imgElem.width;
-          const ctx = canvas.getContext("2d");
-          ctx!.translate(canvas.width / 2, canvas.height / 2);
-          ctx!.rotate((90 * Math.PI) / 180);
-          ctx!.drawImage(imgElem, -imgElem.width / 2, -imgElem.height / 2);
-          const rotatedData = canvas.toDataURL("image/webp");
-          rotatedItemImageCache.set(kind, rotatedData);
-          div.style.backgroundImage = `url(${rotatedData})`;
-        };
-      }
+      rotateFaintedMon(img, kind);
       addElementToItemsLayer(img, location.i);
       items[key] = img;
     } else if (sparkles && !isCustomPictureBoardEnabled()) {
@@ -2430,24 +2493,29 @@ export function createRenderer({
     startAnimation(img, fainted, fainted);
   }
 
+  function baseSignature(item: SVGElement) {
+    const sourceChild = item.children[0] as HTMLElement | undefined;
+    const sourceBackgroundImage = sourceChild?.style.backgroundImage ?? "";
+    return [
+      item.getAttribute("data-asset-type"),
+      sourceBackgroundImage,
+      item.hasAttribute("data-is-sprite-sheet") ? "sprite" : "static",
+      item.getAttribute("data-total-frames") ?? "",
+      item.getAttribute("data-frame-duration") ?? "",
+    ].join("|");
+  }
+
   function setBase(item: SVGElement, location: Location) {
     const logicalLocation = location;
     location = inBoardCoordinates(location);
     const key = location.toString();
     const isSpriteSheet = item.getAttribute("data-is-sprite-sheet") === "true";
-    const sourceChild = item.children[0] as HTMLElement | undefined;
-    const sourceBackgroundImage = sourceChild?.style.backgroundImage ?? "";
-    const baseSignature = [
-      sourceBackgroundImage,
-      isSpriteSheet ? "sprite" : "static",
-      item.getAttribute("data-total-frames") ?? "",
-      item.getAttribute("data-frame-duration") ?? "",
-    ].join("|");
+    const signature = baseSignature(item);
     if (hasBasePlaceholder(logicalLocation)) {
       const existing = basesPlaceholders[key];
       const existingSignature =
         existing?.getAttribute("data-base-signature") ?? "";
-      if (existing && existingSignature === baseSignature) {
+      if (existing && existingSignature === signature) {
         SVG.setHidden(existing, false);
         return;
       }
@@ -2476,6 +2544,10 @@ export function createRenderer({
         img.setAttribute("href", firstChild.style.backgroundImage.slice(5, -2));
 
         if (isSpriteSheet) {
+          img.setAttribute(
+            "data-asset-type",
+            item.getAttribute("data-asset-type")!,
+          );
           img.setAttribute("data-is-sprite-sheet", "true");
           img.setAttribute(
             "data-total-frames",
@@ -2496,7 +2568,7 @@ export function createRenderer({
         SVG.setFrame(img, location.j + 0.2, location.i + 0.2, 0.6, 0.6);
       }
 
-      img.setAttribute("data-base-signature", baseSignature);
+      img.setAttribute("data-base-signature", signature);
       board?.appendChild(img);
       basesPlaceholders[key] = img;
 

@@ -1029,6 +1029,178 @@ for (const [stage, reads] of Object.entries({
   });
 }
 
+for (const [stage, { reads, outcome }] of Object.entries({
+  "initial read": { reads: 2, outcome: "open" },
+  "join request": { reads: 2, outcome: "guest" },
+  "follow-up read": { reads: 3, outcome: "watch" },
+})) {
+  test(`a same-UID session replacement rechecks a manual join during the ${stage}`, async (t) => {
+    const open = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const updated =
+      outcome === "open"
+        ? open
+        : response(
+            snapshot({ revision: 2 }),
+            outcome === "guest"
+              ? { role: "guest", actorUid: "guest" }
+              : open.viewer,
+          );
+    const pending = deferred();
+    const h = harness({
+      initial: open,
+      async read(attempt) {
+        if (attempt > reads) return updated;
+        if (attempt === reads && stage !== "join request")
+          await pending.promise;
+        return open;
+      },
+      async join() {
+        if (stage === "join request") await pending.promise;
+        return { joined: false, guestId: null, matchId: null };
+      },
+    });
+    t.after(() => pending.resolve());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    await h.connect(true);
+    const stale = required(h.events.bootstrapReads[reads - 1]);
+    h.sessionAuth.emit(h.sessionAuth.currentUser);
+    await settle();
+    assert.equal(stale.signal?.aborted, false);
+    assert.equal(h.events.bootstrapReads.length, reads);
+
+    h.authChange({ uid: "login", generation: "replacement" });
+    await settle();
+    assert.equal(stale.signal?.aborted, true);
+    assert.equal(h.events.bootstrapReads.length, reads + 1);
+    assert.equal(h.context()?.role, updated.viewer.role);
+    assert.equal(
+      h.events.ui.filter((event) => event === "join-button").length,
+      outcome === "open" ? 2 : 1,
+    );
+    assert.equal(h.events.ui.includes("watch"), outcome === "watch");
+    const current = h.context();
+    pending.resolve();
+    await settle();
+    assert.deepEqual(h.context(), current);
+    assert.equal(h.events.bootstrapReads.length, reads + 1);
+    assert.equal(
+      h.events.ui.filter((event) => event === "join-request").length,
+      stage === "initial read" ? 0 : 1,
+    );
+    assert.deepEqual(h.events.ensuredMatches, []);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+test("a same-UID session replacement respects Retry-After during a manual join", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const open = response(snapshot({ guestId: null }), {
+    role: "watch",
+    actorUid: null,
+  });
+  const { metadataChannel, wake } = createMetadataFeed();
+  const pending = deferred();
+  const failure = new InviteMetadataApiError("http-429", 429, 60_000);
+  const h = harness({
+    initial: open,
+    metadataChannel,
+    async read(attempt) {
+      if (attempt === 2) await pending.promise;
+      if (attempt === 3) throw failure;
+      return open;
+    },
+  });
+  t.after(() => pending.resolve());
+  t.after(h.instance.subscribeToAuthChanges(() => {}));
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  await h.connect(true);
+  wake();
+  await settle();
+  assert.equal(loggedError(h.events.errors[0]), failure);
+  h.authChange({ uid: "login", generation: "replacement" });
+  pending.resolve();
+  t.mock.timers.tick(59_999);
+  await settle();
+  assert.equal(h.events.reads.length, 3);
+  assert.equal(h.events.bootstrapReads[1]?.signal?.aborted, true);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(
+    h.events.ui.filter((event) => event === "join-button").length,
+    2,
+  );
+  assert.ok(!h.events.ui.includes("join-request"));
+});
+
+for (const outcome of ["revocation", "paired snapshot"]) {
+  test(`manual join recovery ignores a ${outcome} from the previous session's metadata read`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const open = response(snapshot({ guestId: null }), {
+      role: "watch",
+      actorUid: null,
+    });
+    const { metadataChannel, wake } = createMetadataFeed();
+    const admission = deferred();
+    const refresh = deferred();
+    const limit = new GameBootstrapApiError("http-429", 429, 60_000);
+    const h = harness({
+      initial: open,
+      metadataChannel,
+      async read(attempt) {
+        if (attempt === 2) await admission.promise;
+        if (attempt === 3) {
+          await refresh.promise;
+          if (outcome === "revocation")
+            throw new SessionApiError("session-revoked", "session ended", 401);
+          return response(snapshot({ revision: 2 }), {
+            role: "guest",
+            actorUid: "guest",
+          });
+        }
+        if (attempt === 4) throw limit;
+        return open;
+      },
+    });
+    t.after(() => admission.resolve());
+    t.after(() => refresh.resolve());
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    await h.connect(true);
+    wake();
+    await settle();
+    assert.equal(h.events.reads.length, 3);
+    h.authChange({ uid: "login", generation: "replacement" });
+    await settle();
+    assert.equal(loggedError(h.events.errors[0]), limit);
+    assert.equal(h.events.ui.at(-1), "retrying");
+
+    t.mock.timers.tick(59_999);
+    admission.resolve();
+    refresh.resolve();
+    await settle();
+    assert.equal(h.context()?.role, "watch");
+    assert.equal(h.events.ui.at(-1), "retrying");
+    assert.equal(h.events.reads.length, 4);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 4);
+    assert.equal(
+      h.events.ui.filter((event) => event === "join-button").length,
+      2,
+    );
+    assert.ok(!h.events.ui.includes("join-request"));
+    assert.equal(h.events.errors.length, 1);
+  });
+}
+
 test("a replacement login reopens an interrupted invite without repeating the manual join", async (t) => {
   const initial = response(snapshot({ guestId: null }), {
     role: "watch",

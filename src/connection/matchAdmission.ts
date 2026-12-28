@@ -1,6 +1,7 @@
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
 import { isAutoInviteId } from "@mons/shared/ids";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
+import type { MatchPresentation } from "@mons/shared/match-presentation";
 import { rematchSeriesEnded } from "@mons/shared/rematches";
 import type { SessionUser } from "../session/sessionAuth";
 import type { AuthTokenProvider } from "../services/authApi";
@@ -20,14 +21,13 @@ type Dependencies = {
   inviteId: string;
   autojoin: boolean;
   tokenProvider: AuthTokenProvider & { assertCurrentUser(): void };
+  presentation: () => Pick<MatchPresentation, "emojiId" | "aura">;
   services: Pick<
     ConnectionServices,
     | "joinInviteViaApi"
     | "ensureMatchViaApi"
     | "takeInitialGameBootstrap"
     | "readGameBootstrapViaApi"
-    | "getPlayersEmojiId"
-    | "storage"
     | "console"
   >;
   automatch: Pick<
@@ -173,16 +173,9 @@ export function createMatchAdmission(deps: Dependencies) {
     return readInvite();
   }
 
-  function presentation() {
-    return {
-      emojiId: services.getPlayersEmojiId(),
-      aura: services.storage.getPlayerEmojiAura("none"),
-    };
-  }
-
   async function joinAsGuest() {
     const { guestId } = await services.joinInviteViaApi(
-      { operationId: crypto.randomUUID(), inviteId, ...presentation() },
+      { operationId: crypto.randomUUID(), inviteId, ...deps.presentation() },
       tokenProvider,
       { signal },
     );
@@ -278,7 +271,7 @@ export function createMatchAdmission(deps: Dependencies) {
             operationId: crypto.randomUUID(),
             inviteId,
             matchId,
-            ...presentation(),
+            ...deps.presentation(),
           },
           tokenProvider,
           { signal },

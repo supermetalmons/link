@@ -1,4 +1,5 @@
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
+import { applicationDataHeaders } from "@mons/shared/data-contract";
 import { xFlowFixture } from "./authStateFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -43,6 +44,13 @@ function request(path: string, body: unknown): Request {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+  });
+}
+
+function versionedRequest(path: string, body: unknown): Request {
+  const input = request(path, body);
+  return new Request(input, {
+    headers: applicationDataHeaders(input.headers, new URL(input.url)),
   });
 }
 
@@ -100,7 +108,7 @@ test("verifies the exact Solana nonce message before linking", async () => {
   const calls: unknown[] = [];
   const phases: string[] = [];
   const response = await handleAuthMutation(
-    request("/auth/methods/sol/verify", {
+    versionedRequest("/auth/methods/sol/verify", {
       intentId: INTENT_ID,
       address: bs58.encode(keys.publicKey),
       signature,
@@ -126,12 +134,22 @@ test("verifies the exact Solana nonce message before linking", async () => {
         linkVerifiedMethod: async (input) => {
           phases.push("link");
           calls.push(input);
-          return { ...profile, opId: input.opId };
+          return {
+            ...profile,
+            opId: input.opId,
+            profileRevision: 3,
+            win: false,
+          };
         },
       }),
     },
   );
-  assert.equal(response.ok, true);
+  assert.deepEqual(response, {
+    ...profile,
+    opId: `intent:${INTENT_ID}`,
+    profileRevision: 3,
+    win: false,
+  });
   assert.equal(calls.length, 1);
   assert.equal((calls[0] as { opId: string }).opId, `intent:${INTENT_ID}`);
   assert.deepEqual(phases, [`prepare:sol:${INTENT_ID}`, "link"]);
@@ -236,18 +254,23 @@ test("links a valid Ethereum proof with the consumed nonce", async () => {
         linkVerifiedMethod: async (input) => {
           phases.push("link");
           linkedMethod = input.method;
-          return { ...profile, opId: input.opId };
+          return {
+            ...profile,
+            opId: input.opId,
+            profileRevision: 4,
+            win: false,
+          };
         },
       }),
     },
   );
-  assert.equal(response.ok, true);
+  assert.deepEqual(response, { ...profile, opId: `intent:${INTENT_ID}` });
   assert.equal(linkedMethod, "eth");
   assert.deepEqual(phases, [`prepare:eth:${INTENT_ID}`, "link"]);
 
   let replayPrepares = 0;
   const replay = await handleAuthMutation(
-    request("/auth/methods/eth/verify", {
+    versionedRequest("/auth/methods/eth/verify", {
       intentId: INTENT_ID,
       message,
       signature,
@@ -268,7 +291,7 @@ test("links a valid Ethereum proof with the consumed nonce", async () => {
         }),
         prepareVerifiedMethod: async () => {
           replayPrepares += 1;
-          return profile;
+          return { ...profile, profileRevision: 5, win: true };
         },
         linkVerifiedMethod: async () => {
           throw new Error("unexpected link");
@@ -279,7 +302,7 @@ test("links a valid Ethereum proof with the consumed nonce", async () => {
   if (!replay.ok) {
     assert.fail("expected replay success");
   }
-  assert.equal(replay.profileId, profile.profileId);
+  assert.deepEqual(replay, { ...profile, profileRevision: 5, win: true });
   assert.equal(replayPrepares, 1);
 });
 
@@ -317,7 +340,7 @@ test("validates production, local, and account-owned SIWE origins", () => {
 test("verifies Apple through the injected bounded provider", async () => {
   let expectedNonce = "";
   const response = await handleAuthMutation(
-    request("/auth/methods/apple/verify", {
+    versionedRequest("/auth/methods/apple/verify", {
       intentId: INTENT_ID,
       idToken: "apple-token",
       consentSource: "settings",
@@ -328,14 +351,16 @@ test("verifies Apple through the injected bounded provider", async () => {
     env,
     ctx,
     {
-      identityService: service(),
+      identityService: service({
+        linkVerifiedMethod: async () => ({ ...profile, profileRevision: 6 }),
+      }),
       verifyApple: async (_token, nonce) => {
         expectedNonce = nonce;
         return { sub: "apple-subject", emailMasked: "a***e@example.com" };
       },
     },
   );
-  assert.equal(response.ok, true);
+  assert.deepEqual(response, { ...profile, profileRevision: 6 });
   assert.equal(expectedNonce, "nonceABC123456789012345");
 });
 
@@ -586,7 +611,7 @@ test("replays and persists completed X flows without consuming again", async () 
   const writes: unknown[] = [];
   let consumes = 0;
   const response = await handleAuthMutation(
-    request("/auth/x/flows/complete", {
+    versionedRequest("/auth/x/flows/complete", {
       flowId: FLOW_ID,
       emoji: 1,
       aura: "none",
@@ -612,11 +637,11 @@ test("replays and persists completed X flows without consuming again", async () 
           consumes++;
           throw new Error("unexpected consume");
         },
-        peekVerifyReplay: async () => profile,
+        peekVerifyReplay: async () => ({ ...profile, profileRevision: 8 }),
       }),
     },
   );
-  assert.equal(response.ok, true);
+  assert.deepEqual(response, { ...profile, profileRevision: 8 });
   assert.equal(consumes, 0);
   assert.equal(writes.length, 1);
   assert.equal((writes[0] as StateWrite).expectedRevision, 1);

@@ -1,9 +1,12 @@
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
+import { PROFILE_REVISION_HEADER } from "@mons/shared/data-contract";
 import { MAX_EVENT_PARTICIPANTS } from "@mons/shared/events";
 import {
   MAX_PROFILE_ID_BATCH_SIZE,
+  isProfileCustomizationUpdateResponse,
   isResolveProfileIdsResponse,
 } from "@mons/shared/profiles";
+import { isUsernameEditResponse } from "@mons/shared/usernames";
 import { applicationRequest } from "./testEnv.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -410,6 +413,10 @@ test("authenticates before parsing and strictly validates request bodies", async
     { field: "emoji", value: 7 },
     { field: "aura", value: "rainbow" },
     { field: "cardBackgroundId", value: -1 },
+    { field: "cardBackgroundId", value: 1, slot: "mana" },
+    { field: "profileMons", slot: "angel", value: null },
+    { field: "cardStickers", slot: "angel", value: {} },
+    { field: "cardStickers", slot: "mana", value: {}, extra: true },
     {
       field: "emojiAndAura",
       value: { emoji: 7, aura: "rainbow" },
@@ -533,6 +540,74 @@ test("preserves username validation and repository outcomes", async () => {
   }
 });
 
+test("returns the canonical profile only on successful opted-in username edits", async () => {
+  const updated = {
+    profileRevision: 7,
+    profile: { ...profile, username: "Mons", profileRevision: 7 },
+  };
+  for (const header of [undefined, "0", "true", "1"]) {
+    const edit = request("/profiles/username", { username: "Mons" });
+    if (header !== undefined) edit.headers.set(PROFILE_REVISION_HEADER, header);
+    const response = await handleProfileRoute(edit, TELEGRAM_TEST_ENV, ctx, {
+      verifyIdentity: async () => identity,
+      usernameRepository: {
+        editUsername: async (_uid, _username, includeProfileRevision) => {
+          assert.equal(includeProfileRevision, header === "1");
+          return updated;
+        },
+      },
+    });
+    assert.equal(response.status, 200);
+    const body = await responseJson(response);
+    assert.ok(isUsernameEditResponse(body));
+    assert.deepEqual(
+      body,
+      header === "1" ? { ok: true, ...updated } : { ok: true },
+    );
+  }
+  const edit = request("/profiles/username", { username: "Mons" });
+  edit.headers.set(PROFILE_REVISION_HEADER, "1");
+  const response = await handleProfileRoute(edit, TELEGRAM_TEST_ENV, ctx, {
+    verifyIdentity: async () => identity,
+    usernameRepository: usernameRepository("taken"),
+  });
+  assert.deepEqual(await responseJson(response), {
+    ok: false,
+    validationError: "That name has been taken. Choose another.",
+  });
+});
+
+test("username responses accept only positive safe revisions on success", () => {
+  for (const profileRevision of [1, Number.MAX_SAFE_INTEGER])
+    assert.ok(isUsernameEditResponse({ ok: true, profileRevision }));
+  for (const profileRevision of [
+    undefined,
+    null,
+    "1",
+    0,
+    -1,
+    1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+  ])
+    assert.ok(!isUsernameEditResponse({ ok: true, profileRevision }));
+  assert.ok(!isUsernameEditResponse({ ok: false, profileRevision: 1 }));
+  assert.ok(
+    !isUsernameEditResponse({ ok: true, profileRevision: 1, extra: true }),
+  );
+});
+
+test("username profiles require a matching revision and complete profile", () => {
+  const updated = { ...profile, profileRevision: 2 };
+  for (const invalid of [
+    { ok: true, profile: updated },
+    { ok: true, profileRevision: 1, profile: updated },
+    { ok: true, profileRevision: 2, profile },
+    { ok: true, profileRevision: 2, profile: { profileRevision: 2 } },
+    { ok: false, profileRevision: 2, profile: updated },
+  ])
+    assert.ok(!isUsernameEditResponse(invalid));
+});
+
 test("returns exact lookup and leaderboard responses", async () => {
   const calls: Array<[string, string]> = [];
   const testRepository = repository({
@@ -645,6 +720,113 @@ test("updates one exact customization field for the verified login", async () =>
   ]);
 });
 
+test("guarded scalar writes return the profile revision while unguarded writes retain the legacy response", async () => {
+  const edit = { field: "cardBackgroundId", value: 8 } as const;
+  const outcome = { ...edit, revision: 4 };
+  for (const guard of [
+    undefined,
+    { ifCurrent: 7 },
+    { ifCurrent: 7, ifProfileRevision: 3 },
+  ]) {
+    const response = await handleProfileRoute(
+      request("/profiles/custom", { ...edit, ...guard }),
+      TELEGRAM_TEST_ENV,
+      ctx,
+      {
+        verifyIdentity: async () => identity,
+        customizationRepository: customizationRepository(
+          guard ? outcome : "updated",
+        ),
+      },
+    );
+    assert.equal(response.status, 200);
+    const body = await responseJson(response);
+    assert.ok(isProfileCustomizationUpdateResponse(body));
+    assert.deepEqual(
+      body,
+      guard ? { ok: true, profileRevision: 4, applied: edit } : { ok: true },
+    );
+  }
+});
+
+test("a guarded edit across unrelated writes returns the committed profile separately", async () => {
+  const edit = { field: "cardBackgroundId", value: 8 } as const;
+  const current = {
+    ...profile,
+    cardBackgroundId: edit.value,
+    profileRevision: 6,
+  };
+  const response = await handleProfileRoute(
+    request("/profiles/custom", {
+      ...edit,
+      ifCurrent: 7,
+      ifProfileRevision: 3,
+      ifProfileId: profile.id,
+    }),
+    TELEGRAM_TEST_ENV,
+    ctx,
+    {
+      verifyIdentity: async () => identity,
+      customizationRepository: customizationRepository({
+        ...edit,
+        revision: 6,
+        profile: current,
+      }),
+    },
+  );
+  const body = await responseJson(response);
+  assert.ok(isProfileCustomizationUpdateResponse(body));
+  assert.deepEqual(body, {
+    ok: true,
+    profileRevision: 6,
+    applied: edit,
+    profile: current,
+  });
+});
+
+test("authorizes the effective selection and returns it only to slot-aware clients", async () => {
+  const full = { field: "cardStickers", value: { mana: "blue-mana" } };
+  const merged = {
+    field: "cardStickers",
+    value: { "big-mon-top-right": "gate", mana: "blue-mana" },
+  } as const;
+  for (const [edit, applied] of [
+    [full, undefined],
+    [{ ...full, slot: "mana" }, merged],
+  ] as const) {
+    let authorized = false;
+    const response = await handleProfileRoute(
+      request("/profiles/custom", edit),
+      TELEGRAM_TEST_ENV,
+      ctx,
+      {
+        verifyIdentity: async () => identity,
+        authorizeCustomization: async (selection, owner) => {
+          assert.deepEqual(selection, applied ?? full);
+          assert.deepEqual(owner, customizationProfile);
+          authorized = true;
+        },
+        customizationRepository: {
+          async updateCustomization(uid, update, authorize) {
+            assert.equal(uid, identity.uid);
+            assert.deepEqual(update, edit);
+            await authorize(customizationProfile, applied);
+            assert.ok(authorized);
+            return applied ? { ...applied, revision: 3 } : "updated";
+          },
+        },
+      },
+    );
+    assert.equal(response.status, 200);
+    const body = await responseJson(response);
+    assert.ok(isProfileCustomizationUpdateResponse(body));
+    assert.deepEqual(
+      body,
+      applied ? { ok: true, profileRevision: 3, applied } : { ok: true },
+    );
+  }
+});
+
 test("authorizes protected customization before writing", async () => {
   let writes = 0;
   const response = await handleProfileRoute(
@@ -673,9 +855,11 @@ test("authorizes protected customization before writing", async () => {
   assert.equal(writes, 0);
 });
 
-test("maps missing and conflicting customization owners", async () => {
+test("maps missing owners, stale preconditions and retryable edit conflicts", async () => {
   for (const [outcome, status, error, message] of [
     ["profile-not-found", 404, "not-found", "profile-not-found"],
+    ["edit-conflict", 409, "aborted", "profile-customization-conflict"],
+    ["stale-edit", 409, "aborted", "profile-customization-stale"],
     [
       "login-profile-conflict",
       409,
@@ -684,7 +868,11 @@ test("maps missing and conflicting customization owners", async () => {
     ],
   ] as const) {
     const response = await handleProfileRoute(
-      request("/profiles/custom", { field: "tutorialCompleted", value: true }),
+      request("/profiles/custom", {
+        field: "cardBackgroundId",
+        value: 9,
+        ifCurrent: 8,
+      }),
       TELEGRAM_TEST_ENV,
       ctx,
       {

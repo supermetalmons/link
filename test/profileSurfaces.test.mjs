@@ -76,6 +76,19 @@ test("profile scoped undo history clears entries across identities", () => {
   assert.equal(history.pop("two"), undefined);
 });
 
+test("discarding changed card fields leaves other Undo steps in order", () => {
+  const history = new ProfileScopedUndoHistory();
+  history.enqueue("one", "one", { contentType: "bg", value: 7 });
+  history.enqueue("one", "one", { contentType: "angel", value: 1 });
+  history.enqueue("one", "one", { contentType: "mana", value: undefined });
+  history.enqueue("one", "one", { contentType: "subtitle", value: 2 });
+  history.enqueue("one", "one", { contentType: "angel", value: 2 });
+  history.discard("mana", "angel");
+  assert.equal(history.size, 2);
+  assert.deepEqual(history.pop("one"), { contentType: "subtitle", value: 2 });
+  assert.deepEqual(history.pop("one"), { contentType: "bg", value: 7 });
+});
+
 test("card history retains absent sticker values and rejects anonymous or stale owners", () => {
   const history = new ProfileScopedUndoHistory();
   history.enqueue(null, null, { contentType: "bg", value: 7 });

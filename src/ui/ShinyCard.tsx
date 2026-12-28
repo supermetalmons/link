@@ -2,16 +2,23 @@ import {
   withMonSelection,
   withStickerSelection,
   isAura,
+  isStickerSlot,
+  PROFILE_STICKER_CATALOG,
   type EmojiId,
-  type StickerMap,
+  type ProfileAppearance,
 } from "@mons/shared/appearance";
 import type { Aura } from "@mons/shared/appearance";
 import { emojis, swagpackStart } from "../content/emojis";
 import { storage } from "../utils/storage";
 import type { PlayerProfile } from "../connection/connectionModels";
 import {
+  getOwnProfilePresentation,
+  ownProfileStore,
+  type ProfileEdit,
+} from "../connection/ownProfileStore";
+import {
   MonType,
-  getMonsIndexes,
+  getDefaultMonsSelection,
   getMonsSelection,
   royalAguapwoshiDrainerIndex,
 } from "../utils/namedMons";
@@ -31,6 +38,9 @@ import {
 } from "./shinyCardUiPort";
 import {
   ProfileScopedUndoHistory,
+  createMonCardEdit,
+  createStickerCardEdit,
+  type ShinyCardChange,
   getShinyCardUndoEntry,
   getShinyCardUndoUpdateSource,
   isInventoryEmojiId,
@@ -38,12 +48,14 @@ import {
   type ShinyCardUndoEntry,
   type ShinyCardUpdateSource,
 } from "./shinyCardModels";
-import { CARD_MONS, ShinyCardSession } from "./shinyCardSession";
+import { ShinyCardSession } from "./shinyCardSession";
 
 const defaultCardBgIndex = 30;
 const INVENTORY_ONLY_BG_ID = 100;
 const INVENTORY_ONLY_STICKER_TYPE = "big-mon-top-right";
 const INVENTORY_ONLY_STICKER_NAME = "gate";
+const stickerSlots = Object.keys(PROFILE_STICKER_CATALOG).filter(isStickerSlot);
+const monSlots = Object.values(MonType);
 type UpdateSource = ShinyCardUpdateSource;
 
 const undoHistory = new ProfileScopedUndoHistory();
@@ -62,7 +74,100 @@ const getOwnSession = (): ShinyCardSession | null =>
     ? activeSession
     : null;
 
-const getStoredOwnStickers = (): StickerMap => storage.getCardStickers({});
+function getOwnAppearance(
+  profileId = getCurrentProfileId(),
+): ProfileAppearance {
+  return (
+    getOwnProfilePresentation(profileId) ?? {
+      emoji: storage.getPlayerEmojiId(1),
+      aura: storage.getPlayerEmojiAura("none"),
+      cardBackgroundId: storage.getCardBackgroundId(defaultCardBgIndex),
+      cardSubtitleId: storage.getCardSubtitleId(0),
+      profileCounter: storage.getProfileCounter("gp"),
+      profileMons: storage.getProfileMons(null),
+      cardStickers: storage.getCardStickers({}),
+    }
+  );
+}
+
+function changedCardValues(
+  profileId: string,
+  before: ProfileAppearance,
+  next: ProfileAppearance,
+) {
+  const changes: ShinyCardChange[] = [];
+  if (before.emoji !== next.emoji || before.aura !== next.aura)
+    changes.push({
+      contentType: "emojiAndAura",
+      value: { emojiId: next.emoji, aura: next.aura },
+    });
+  if (before.cardBackgroundId !== next.cardBackgroundId)
+    changes.push({ contentType: "bg", value: next.cardBackgroundId });
+  if (before.cardSubtitleId !== next.cardSubtitleId)
+    changes.push({ contentType: "subtitle", value: next.cardSubtitleId });
+  if (before.profileCounter !== next.profileCounter)
+    changes.push({ contentType: "profileCounter", value: next.profileCounter });
+  if (before.cardStickers !== next.cardStickers) {
+    for (const slot of stickerSlots) {
+      if (before.cardStickers[slot] !== next.cardStickers[slot])
+        changes.push(
+          createStickerCardEdit(slot, before.cardStickers, next.cardStickers),
+        );
+    }
+  }
+  if (before.profileMons !== next.profileMons) {
+    const oldMons = before.profileMons ?? getDefaultMonsSelection(profileId);
+    const newMons = next.profileMons ?? getDefaultMonsSelection(profileId);
+    for (const type of monSlots) {
+      if (oldMons[type] !== newMons[type])
+        changes.push(createMonCardEdit(type, oldMons, newMons));
+    }
+  }
+  return changes;
+}
+
+function editedCardFields(edit: ProfileEdit): ShinyCardChange["contentType"][] {
+  switch (edit.field) {
+    case "username":
+      return [];
+    case "cardBackgroundId":
+      return ["bg"];
+    case "cardSubtitleId":
+      return ["subtitle"];
+    case "profileMons":
+      return edit.slot ? [edit.slot] : monSlots;
+    case "cardStickers":
+      return edit.slot ? [edit.slot] : stickerSlots;
+    default:
+      return [edit.field];
+  }
+}
+
+ownProfileStore.subscribe((next, previous, source, failedEdit) => {
+  if (!next) {
+    undoHistory.synchronize(null);
+    return;
+  }
+  if (next.id !== getCurrentProfileId()) return;
+  undoHistory.synchronize(next.id);
+  if (next === previous && !failedEdit) return;
+  const session = getOwnSession();
+  if (!session && source === "preview") return;
+  const before =
+    session?.displayedAppearance ??
+    (previous?.id === next.id ? previous : undefined);
+  const changes =
+    before && next !== previous ? changedCardValues(next.id, before, next) : [];
+  if (source !== "preview") {
+    const fields = changes.map(({ contentType }) => contentType);
+    if (failedEdit) fields.push(...editedCardFields(failedEdit));
+    undoHistory.discard(...fields);
+  }
+  if (session) {
+    for (const change of changes) session.applyPresentationChange(change);
+    session.updateUndoButton();
+  }
+});
 
 const isInventoryOnlyEmojiId = (
   emojiId: EmojiId | null | undefined,
@@ -70,32 +175,21 @@ const isInventoryOnlyEmojiId = (
   return isInventoryEmojiId(emojiId, swagpackStart);
 };
 
-const getActiveInventoryItemSelection = (): ActiveInventoryItemSelection => {
-  const storedEmojiId = storage.getPlayerEmojiId(1);
+const getActiveInventoryItemSelection = (
+  profile = getOwnAppearance(),
+): ActiveInventoryItemSelection => {
   const specialIds = new Set<number>();
-
-  if (
-    royalAguapwoshiDrainerIndex >= 0 &&
-    getMonsIndexes(false, null)[CARD_MONS[MonType.DRAINER].index] ===
-      royalAguapwoshiDrainerIndex
-  ) {
+  if (profile.profileMons?.drainer === royalAguapwoshiDrainerIndex)
     specialIds.add(0);
-  }
+  if (profile.cardBackgroundId === INVENTORY_ONLY_BG_ID) specialIds.add(1);
   if (
-    storage.getCardBackgroundId(defaultCardBgIndex) === INVENTORY_ONLY_BG_ID
-  ) {
-    specialIds.add(1);
-  }
-  if (
-    getStoredOwnStickers()[INVENTORY_ONLY_STICKER_TYPE] ===
+    profile.cardStickers[INVENTORY_ONLY_STICKER_TYPE] ===
     INVENTORY_ONLY_STICKER_NAME
-  ) {
+  )
     specialIds.add(2);
-  }
-
   return {
-    avatarId: isInventoryOnlyEmojiId(storedEmojiId)
-      ? storedEmojiId - swagpackStart
+    avatarId: isInventoryOnlyEmojiId(profile.emoji)
+      ? profile.emoji - swagpackStart
       : null,
     specialIds,
   };
@@ -128,13 +222,16 @@ const showShinyCard = async (
   if (isOtherPlayer && !profile) return;
 
   hideShinyCard();
-  if (!isOtherPlayer) synchronizeUndoQueueWithCurrentProfile();
+  const ownerProfileId = getCurrentProfileId();
+  if (!isOtherPlayer) undoHistory.synchronize(ownerProfileId);
 
   const session = new ShinyCardSession({
     profile,
     displayName,
     isOtherPlayer,
-    ownerProfileId: getCurrentProfileId(),
+    ownerProfileId,
+    appearance:
+      isOtherPlayer && profile ? profile : getOwnAppearance(ownerProfileId),
     onUpdateContent: (edit) => {
       if (getOwnSession() === session) updateContent(edit);
     },
@@ -146,7 +243,11 @@ const showShinyCard = async (
       return undoHistory.size;
     },
     onMonsChanged: () => {
-      if (getOwnSession() === session) void notifyShinyCardMonsChange();
+      if (
+        getOwnSession() === session &&
+        !getOwnProfilePresentation(ownerProfileId)
+      )
+        void notifyShinyCardMonsChange();
     },
     onDispose: (disposedSession) => {
       if (activeSession !== disposedSession) return;
@@ -178,11 +279,27 @@ function updateContent(
   source: UpdateSource = "default",
 ): void {
   const updateProfileId = getCurrentProfileId();
+  const profile = getOwnProfilePresentation(updateProfileId);
   const session = getOwnSession();
+  if (!submitEdit(edit, source, profile)) return;
+  const undoEntry = getShinyCardUndoEntry(edit);
+  if (undoEntry)
+    undoHistory.enqueue(updateProfileId, getCurrentProfileId(), undoEntry);
+  if (!profile && session && getOwnSession() === session) {
+    session.applyPresentationChange(edit);
+  }
+  updateUndoButton();
+}
+
+function submitEdit(
+  edit: ShinyCardEdit,
+  source: UpdateSource,
+  profile: ProfileAppearance | undefined,
+): boolean {
   const { contentType, value: newId } = edit;
   switch (contentType) {
     case "profileCounter":
-      storage.setProfileCounter(newId);
+      if (!profile) storage.setProfileCounter(newId);
       updateShinyCardProfileCounter(newId);
       break;
     case "emojiAndAura": {
@@ -192,9 +309,9 @@ function updateContent(
         source !== "inventory" &&
         (isInventoryOnlyEmojiId(nextEmojiId) || nextAura === "rainbow")
       ) {
-        return;
+        return false;
       }
-      storage.setPlayerEmojiAura(nextAura);
+      if (!profile) storage.setPlayerEmojiAura(nextAura);
       notifyShinyCardPlayerEmojiChange(
         nextEmojiId,
         emojis.getEmojiUrl(nextEmojiId),
@@ -203,12 +320,13 @@ function updateContent(
       break;
     }
     case "bg":
-      if (source !== "inventory" && newId === INVENTORY_ONLY_BG_ID) return;
-      storage.setCardBackgroundId(newId);
+      if (source !== "inventory" && newId === INVENTORY_ONLY_BG_ID)
+        return false;
+      if (!profile) storage.setCardBackgroundId(newId);
       updateShinyCardBackgroundId(newId);
       break;
     case "subtitle":
-      storage.setCardSubtitleId(newId);
+      if (!profile) storage.setCardSubtitleId(newId);
       updateShinyCardSubtitleId(newId);
       break;
     case MonType.DEMON:
@@ -221,15 +339,15 @@ function updateContent(
         source !== "inventory" &&
         newId === royalAguapwoshiDrainerIndex
       ) {
-        return;
+        return false;
       }
       const selection = withMonSelection(
         getMonsSelection(false, null),
         contentType,
         newId,
       );
-      storage.setProfileMons(selection);
-      updateShinyCardProfileMons(selection);
+      if (!profile) storage.setProfileMons(selection);
+      updateShinyCardProfileMons(selection, contentType);
       break;
     }
     case "big-mon-top-right":
@@ -245,35 +363,24 @@ function updateContent(
         contentType === INVENTORY_ONLY_STICKER_TYPE &&
         newId === INVENTORY_ONLY_STICKER_NAME
       ) {
-        return;
+        return false;
       }
       const updatedStickers = withStickerSelection(
-        getStoredOwnStickers(),
+        profile?.cardStickers ?? storage.getCardStickers({}),
         contentType,
         newId,
       );
-      storage.setCardStickers(updatedStickers);
-      updateShinyCardStickers(updatedStickers);
+      if (!profile) storage.setCardStickers(updatedStickers);
+      updateShinyCardStickers(updatedStickers, contentType);
       break;
     }
     default: {
       const unhandled: never = contentType;
-      return void unhandled;
+      void unhandled;
+      return false;
     }
   }
-
-  const undoEntry = getShinyCardUndoEntry(edit);
-  if (undoEntry !== null) {
-    undoHistory.enqueue(
-      updateProfileId,
-      synchronizeUndoQueueWithCurrentProfile(),
-      undoEntry,
-    );
-  }
-  if (session && getOwnSession() === session) {
-    session.applyPresentationChange(edit);
-  }
-  updateUndoButton();
+  return true;
 }
 
 function updateUndoButton(): void {
@@ -307,7 +414,8 @@ function setOwnershipVerifiedSpecialItem(id: number) {
         },
         "inventory",
       );
-      void notifyShinyCardMonsChange();
+      if (!getOwnProfilePresentation(getCurrentProfileId()))
+        void notifyShinyCardMonsChange();
       break;
     }
     case 1:
@@ -317,7 +425,7 @@ function setOwnershipVerifiedSpecialItem(id: number) {
           value: INVENTORY_ONLY_BG_ID,
           undo: {
             kind: "record",
-            value: storage.getCardBackgroundId(defaultCardBgIndex),
+            value: getOwnAppearance().cardBackgroundId,
           },
         },
         "inventory",
@@ -325,7 +433,7 @@ function setOwnershipVerifiedSpecialItem(id: number) {
       break;
     case 2: {
       const type = INVENTORY_ONLY_STICKER_TYPE;
-      const currentSticker = getStoredOwnStickers()[type];
+      const currentSticker = getOwnAppearance().cardStickers[type];
       updateContent(
         {
           contentType: type,
@@ -343,8 +451,7 @@ function setOwnershipVerifiedIdCardEmoji(id: number, aura: Aura) {
   if (!isInventoryOnlyEmojiId(id) || !isAura(aura)) {
     return;
   }
-  const oldEmojiId = storage.getPlayerEmojiId(1);
-  const oldAura = storage.getPlayerEmojiAura("none");
+  const { emoji: oldEmojiId, aura: oldAura } = getOwnAppearance();
   updateContent(
     {
       contentType: "emojiAndAura",

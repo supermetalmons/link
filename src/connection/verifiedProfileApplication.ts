@@ -1,3 +1,4 @@
+import type { ProfileAppearance } from "@mons/shared/appearance";
 import type { PlayerProfile } from "./connectionModels";
 import type { connection } from "./connection";
 import type { setupLoggedInPlayerProfile } from "../game/board";
@@ -64,7 +65,10 @@ export function applyVerifiedProfileTo(
   }: VerifiedProfileDependencies,
   profile: PlayerProfile,
   uid: string,
-  options?: { deferPresentationCache?: boolean },
+  options?: {
+    deferPresentationCache?: boolean;
+    cacheAppearance?: ProfileAppearance;
+  },
 ): void {
   const applicationRevision = beginVerifiedProfileApplication();
   const user = sessionAuth.currentUser;
@@ -79,16 +83,16 @@ export function applyVerifiedProfileTo(
         throw error;
     }
   };
-  const presentationWrites = createProfileCosmeticWrites(profile);
-  const emoji = profile.emoji;
+  const appearance = options?.cacheAppearance ?? profile;
+  const presentationWrites = createProfileCosmeticWrites(appearance);
   storage.setLoginId(uid);
   storage.setProfileId(profile.id);
   storage.setEthAddress(profile.eth ?? "");
   storage.setSolAddress(profile.sol ?? "");
   applyOptional(() => {
     storage.setUsername(profile.username ?? "");
-    storage.setPlayerEmojiId(emoji);
-    storage.setPlayerEmojiAura(profile.aura);
+    storage.setPlayerEmojiId(appearance.emoji);
+    storage.setPlayerEmojiAura(appearance.aura);
     storage.setPlayerRating(profile.rating ?? null);
     storage.setPlayerNonce(profile.nonce ?? null);
     storage.setPlayerTotalManaPoints(profile.totalManaPoints ?? null);

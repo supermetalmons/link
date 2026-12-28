@@ -189,6 +189,38 @@ test("shared profile contracts validate exact requests and responses", () => {
       value: { demon: 1, angel: 2, drainer: 3, spirit: 1, mystic: 2 },
     },
     { field: "cardStickers", value: {} },
+    { field: "cardStickers", slot: "mana", value: {} },
+    { field: "profileMons", slot: "demon", value: profile.profileMons },
+    { field: "cardBackgroundId", value: 9, ifCurrent: 0 },
+    { field: "cardBackgroundId", value: 9, ifCurrent: 0, ifProfileRevision: 1 },
+    {
+      field: "cardBackgroundId",
+      value: 9,
+      ifCurrent: 0,
+      ifProfileRevision: 1,
+      ifProfileId: profile.id,
+    },
+    { field: "cardSubtitleId", value: 0, ifCurrent: 4 },
+    { field: "profileCounter", value: "gp", ifCurrent: "mp" },
+    { field: "cardStickers", slot: "mana", value: {}, ifCurrent: "blue-mana" },
+    {
+      field: "cardStickers",
+      slot: "mana",
+      value: { mana: "blue-mana" },
+      ifCurrent: null,
+      ifProfileRevision: 3,
+    },
+    {
+      field: "profileMons",
+      slot: "demon",
+      value: profile.profileMons,
+      ifCurrent: 0,
+    },
+    {
+      field: "emojiAndAura",
+      value: { emoji: 0, aura: "none" },
+      ifCurrent: { emoji: 1009, aura: "rainbow" },
+    },
     { field: "completedProblems", value: ["one"] },
     { field: "tutorialCompleted", value: true },
   ]) {
@@ -209,12 +241,84 @@ test("shared profile contracts validate exact requests and responses", () => {
     { field: "aura", value: "x".repeat(33) },
     { field: "profileCounter", value: "xp" },
     { field: "profileMons", value: "0,0,6,0,0" },
+    { field: "cardStickers", slot: "demon", value: {} },
+    { field: "profileMons", slot: "angel", value: null },
+    { field: "profileMons", slot: "mana", value: profile.profileMons },
+    { field: "cardBackgroundId", slot: "mana", value: 7 },
+    { field: "cardBackgroundId", value: 7, ifCurrent: "8" },
+    { field: "cardBackgroundId", value: 7, ifProfileRevision: 1 },
+    {
+      field: "cardBackgroundId",
+      value: 7,
+      ifCurrent: 8,
+      ifProfileId: profile.id,
+    },
+    {
+      field: "cardBackgroundId",
+      value: 7,
+      ifCurrent: 8,
+      ifProfileRevision: 1,
+      ifProfileId: " ",
+    },
+    ...[0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, "1"].map(
+      (ifProfileRevision) => ({
+        field: "cardBackgroundId",
+        value: 7,
+        ifCurrent: 8,
+        ifProfileRevision,
+      }),
+    ),
+    { field: "cardSubtitleId", value: 0, ifCurrent: 100 },
+    { field: "profileCounter", value: "gp", ifCurrent: "xp" },
+    { field: "cardStickers", slot: "mana", value: {}, ifCurrent: "heart" },
+    {
+      field: "profileMons",
+      slot: "demon",
+      value: profile.profileMons,
+      ifCurrent: 3,
+    },
+    { field: "profileMons", value: profile.profileMons, ifCurrent: 0 },
+    {
+      field: "emojiAndAura",
+      value: { emoji: 0, aura: "none" },
+      ifCurrent: { emoji: 1009 },
+    },
+    { field: "tutorialCompleted", value: true, ifCurrent: 0 },
     { field: "cardStickers", value: '{"unknown":"sticker"}' },
     { field: "completedProblems", value: [1] },
     { field: "tutorialCompleted", value: true, extra: true },
   ]) {
     assert.equal(isProfileCustomizationUpdateRequest(request), false);
   }
+  const applied = {
+    field: "cardStickers",
+    value: { mana: "blue-mana" },
+  };
+  const saved = { ok: true, profileRevision: 4, applied };
+  assert.ok(isProfileCustomizationUpdateResponse(saved));
+  for (const profileRevision of [
+    0,
+    -1,
+    1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+    "4",
+    null,
+  ])
+    assert.equal(
+      isProfileCustomizationUpdateResponse({ ...saved, profileRevision }),
+      false,
+    );
+  for (const response of [
+    { ok: true, applied },
+    { ok: true, profileRevision: 4 },
+    { ok: true, applied: { ...applied, revision: 4 } },
+    { ...saved, applied: { ...applied, revision: 4 } },
+    { ...saved, applied: { ...applied, slot: "mana" } },
+    { ...saved, applied: { ...applied, field: "profileMons" } },
+    { ...saved, applied: { field: "profileMons", value: null } },
+    { ...saved, extra: true },
+  ])
+    assert.equal(isProfileCustomizationUpdateResponse(response), false);
   assert.equal(isProfileCustomizationUpdateResponse({ ok: true }), true);
   assert.equal(
     isProfileCustomizationUpdateResponse({ ok: true, extra: true }),
@@ -454,10 +558,38 @@ test("sends exact authenticated profile requests", async () => {
     assert.ok(required(call.init).signal instanceof AbortSignal);
     const headers = new Headers(required(call.init).headers);
     assert.equal(headers.get("Authorization"), "Bearer session-token");
+    assert.equal(
+      headers.get("X-Mons-Profile-Revision"),
+      call.input.endsWith("/username") ? "1" : null,
+    );
     assert.equal(headers.get("Accept"), "application/json");
     assert.equal(headers.get("Content-Type"), "application/json");
   }
   assert.equal(required(required(calls.at(-1)).init).keepalive, true);
+});
+
+test("username edits preserve canonical revisions and reject invalid success or failure payloads", async () => {
+  const token = async () => "session-token";
+  const versioned = { ok: true, profileRevision: 13 };
+  globalThis.fetch = async () => jsonResponse(versioned);
+  assert.deepEqual(await editUsernameViaApi("Mons", token), versioned);
+  const committed = {
+    ...versioned,
+    profile: { ...profile, username: "Mons", profileRevision: 13 },
+  };
+  globalThis.fetch = async () => jsonResponse(committed);
+  assert.deepEqual(await editUsernameViaApi("Mons", token), committed);
+  for (const response of [
+    { ...committed, profileRevision: 14 },
+    { ...committed, profile: null },
+    { ok: true, profileRevision: 0 },
+    { ok: true, profileRevision: "13" },
+    { ok: true, profileRevision: Number.MAX_SAFE_INTEGER + 1 },
+    { ok: false, profileRevision: 13 },
+  ]) {
+    globalThis.fetch = async () => jsonResponse(response);
+    await assert.rejects(editUsernameViaApi("Mons", token), ProfileApiError);
+  }
 });
 
 test("refreshes once after 401 and preserves missing-login compatibility", async () => {
@@ -568,6 +700,105 @@ test("revision fallback stops at one retry and never retries a failed permission
       { code: error },
     );
     assert.equal(calls, status === 403 ? 1 : 2);
+  }
+});
+
+test("guarded saves require a matching field and profile revision while legacy saves accept only ok", async () => {
+  const edit = /** @type {const} */ ({ field: "cardBackgroundId", value: 8 });
+  const guarded = { ...edit, ifCurrent: 7, ifProfileRevision: 3 };
+  const saved = { ok: true, profileRevision: 4, applied: edit };
+  const token = async () => "token";
+  globalThis.fetch = async () => jsonResponse(saved);
+  assert.deepEqual(
+    await updateProfileCustomizationViaApi(guarded, token),
+    saved,
+  );
+  await assert.rejects(
+    updateProfileCustomizationViaApi(edit, token),
+    ProfileApiError,
+  );
+  for (const response of [
+    { ok: true },
+    { ok: true, applied: edit },
+    { ok: true, profileRevision: 4 },
+    { ...saved, profileRevision: 0 },
+    { ...saved, applied: { ...edit, field: "cardSubtitleId" } },
+    { ...saved, applied: { ...edit, value: 37 } },
+    { ...saved, applied: { ...edit, ifCurrent: 7 } },
+    { ...saved, applied: { ...edit, ifProfileRevision: 3 } },
+    { ...saved, applied: { field: "tutorialCompleted", value: true } },
+  ]) {
+    globalThis.fetch = async () => jsonResponse(response);
+    await assert.rejects(
+      updateProfileCustomizationViaApi(guarded, token),
+      ProfileApiError,
+    );
+  }
+  globalThis.fetch = async () => jsonResponse({ ok: true });
+  assert.deepEqual(await updateProfileCustomizationViaApi(edit, token), {
+    ok: true,
+  });
+});
+
+test("a save crossing revisions requires the committed profile for this owner", async () => {
+  const applied = /** @type {const} */ ({
+    field: "cardBackgroundId",
+    value: 8,
+  });
+  const request = {
+    ...applied,
+    ifCurrent: 7,
+    ifProfileId: profile.id,
+    ifProfileRevision: 3,
+  };
+  const token = async () => "token";
+  const reply = { ok: true, applied, profileRevision: 6 };
+  const current = { ...profile, cardBackgroundId: 8, profileRevision: 6 };
+  for (const result of [
+    reply,
+    { ...reply, profileRevision: 3 },
+    { ...reply, profile: { ...current, id: "other" } },
+    { ...reply, profile: { ...current, profileRevision: 5 } },
+  ]) {
+    globalThis.fetch = async () => jsonResponse(result);
+    await assert.rejects(
+      updateProfileCustomizationViaApi(request, token),
+      ProfileApiError,
+    );
+  }
+  const full = { ...reply, profile: current };
+  globalThis.fetch = async () => jsonResponse(full);
+  assert.deepEqual(
+    await updateProfileCustomizationViaApi(request, token),
+    full,
+  );
+});
+
+test("slot saves require a profile revision and the merged selection", async () => {
+  const selection = /** @type {const} */ ({
+    field: "cardStickers",
+    value: { mana: "blue-mana" },
+  });
+  const edit = /** @type {const} */ ({ ...selection, slot: "mana" });
+  const applied = {
+    field: selection.field,
+    value: { ...selection.value, "big-mon-top-right": "gate" },
+  };
+  const saved = { ok: true, profileRevision: 5, applied };
+  const token = async () => "token";
+  globalThis.fetch = async () => jsonResponse(saved);
+  assert.deepEqual(await updateProfileCustomizationViaApi(edit, token), saved);
+  for (const response of [
+    { ok: true },
+    { ok: true, applied },
+    { ok: true, profileRevision: 5 },
+    { ...saved, applied: edit },
+  ]) {
+    globalThis.fetch = async () => jsonResponse(response);
+    await assert.rejects(
+      updateProfileCustomizationViaApi(edit, token),
+      ProfileApiError,
+    );
   }
 });
 

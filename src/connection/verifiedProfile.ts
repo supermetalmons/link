@@ -15,6 +15,7 @@ import {
   syncOwnProfileMiningState,
 } from "../services/ownProfileMiningHydration";
 
+import { ownProfileStore } from "./ownProfileStore";
 import { applyVerifiedProfileTo } from "./verifiedProfileApplication";
 
 export function applyVerifiedProfile(
@@ -22,6 +23,11 @@ export function applyVerifiedProfile(
   uid: string,
   options?: { deferPresentationCache?: boolean },
 ): void {
+  const user = sessionAuth.currentUser;
+  const { visible, cached } = ownProfileStore.previewIdentity(
+    user?.uid === uid ? user : null,
+    profile,
+  );
   applyVerifiedProfileTo(
     {
       connection,
@@ -36,9 +42,9 @@ export function applyVerifiedProfile(
       flushPendingOwnProfileMiningState,
       syncOwnProfileMiningState,
     },
-    profile,
+    visible,
     uid,
-    options,
+    { ...options, cacheAppearance: cached },
   );
   connection.onVerifiedProfileApplied(uid, profile);
 }

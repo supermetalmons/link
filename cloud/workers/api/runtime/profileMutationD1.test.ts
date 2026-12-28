@@ -1,7 +1,12 @@
 import { materializeProfileFixture as materializeCanonicalProfile } from "../test/profileDataBoundaryFixture.ts";
 import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
-import type { CompletePlayerProfile } from "@mons/shared/profiles";
+import { getDefaultMonsSelection } from "@mons/shared/appearance";
+import type {
+  CompletePlayerProfile,
+  ProfileCustomizationUpdateRequest,
+  ProfileSelection,
+} from "@mons/shared/profiles";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   CanonicalProfileConflict,
@@ -195,6 +200,31 @@ function observeDatabase(
   return { database, firstQueries, allQueries, batchQueries, batchBindings };
 }
 
+async function expectSupersededEdit(
+  initial: CanonicalProfileMutationSnapshot,
+  stale: ProfileCustomizationUpdateRequest,
+  recovered: ProfileCustomizationUpdateRequest[],
+  outcome: "edit-conflict" | "stale-edit" = "edit-conflict",
+) {
+  const uid = initial.owner.loginUid;
+  const observed = observeDatabase({
+    beforeFirstBatch: async () => {
+      const current = createProfileCustomizationRepository(testEnv);
+      for (const edit of recovered)
+        await current.updateCustomization(uid, edit, async () => undefined);
+    },
+  });
+  const repository = createProfileCustomizationRepository(testEnv, {
+    d1: observed.database,
+  });
+  await expect(
+    repository.updateCustomization(uid, stale, async () => undefined),
+  ).resolves.toBe(outcome);
+  const saved = await readCanonicalProfile(db, initial.profile.profileId);
+  expect(saved?.revision).toBe(initial.profile.revision + recovered.length);
+  return saved?.profile;
+}
+
 async function readProfileRow(profileId: string) {
   const row = await db
     .prepare("SELECT * FROM profile_records_canonical WHERE profile_id = ?")
@@ -208,6 +238,7 @@ async function expectProfileUpdate(
   observed: ReturnType<typeof observeDatabase>,
   original: Record<string, unknown>,
   changes: Record<string, unknown>,
+  touched?: ProfileCustomizationUpdateRequest["field"],
 ) {
   const updates = observed.batchQueries.flatMap((queries, batchIndex) =>
     queries.flatMap((query, statementIndex) =>
@@ -223,21 +254,34 @@ async function expectProfileUpdate(
   );
   expect(updates).toHaveLength(1);
   const { query, bindings } = updates[0]!;
-  const columns = query
-    .split("SET")[1]!
-    .split("WHERE")[0]!
-    .split(",")
-    .map((assignment) => assignment.split("=")[0]!.trim());
-  expect([...columns].sort()).toEqual(Object.keys(changes).sort());
+  const assignments = query.split("SET")[1]!.split("WHERE")[0]!;
+  const columns = Array.from(
+    assignments.matchAll(/(?:^|,)\s*([a-z_]+)\s*=/g),
+    (match) => match[1]!,
+  );
+  expect([...columns].sort()).toEqual(
+    [...Object.keys(changes), "customization_revisions_json"].sort(),
+  );
   expect(bindings).toEqual([
     ...columns
-      .filter((column) => column !== "revision")
+      .filter(
+        (column) =>
+          column !== "revision" && column !== "customization_revisions_json",
+      )
       .map((column) => changes[column]),
+    ...(touched ? [`$."${touched}"`] : []),
     original.profile_id,
   ]);
-  await expect(readProfileRow(String(original.profile_id))).resolves.toEqual({
+  const row = await readProfileRow(String(original.profile_id));
+  expect(row).toEqual({
     ...original,
     ...changes,
+    customization_revisions_json: expect.any(String),
+  });
+  expect(JSON.parse(String(row.customization_revisions_json))).toEqual({
+    floor: 1,
+    seen: changes.revision,
+    ...(touched ? { [touched]: changes.revision } : {}),
   });
 }
 
@@ -615,14 +659,637 @@ describe("canonical profile mutation reads", () => {
     expect(observed.firstQueries).toHaveLength(1);
     expect(observed.allQueries).toHaveLength(0);
     expect(observed.batchQueries.map((queries) => queries.length)).toEqual([6]);
-    await expectProfileUpdate(observed, original, {
-      payload_json: JSON.stringify({
-        ...initial.profile.profile,
-        cardBackgroundId: 4,
+    await expectProfileUpdate(
+      observed,
+      original,
+      {
+        payload_json: JSON.stringify({
+          ...initial.profile.profile,
+          cardBackgroundId: 4,
+        }),
+        updated_at_ms: 4_000,
+        revision: 2,
+      },
+      "cardBackgroundId",
+    );
+  });
+
+  it("retries overlapping background edits from an older client", async () => {
+    const initial = await createProfile({ cardBackgroundId: 7 });
+    const uid = initial.owner.loginUid;
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        await createProfileCustomizationRepository(testEnv).updateCustomization(
+          uid,
+          { field: "cardBackgroundId", value: 8 },
+          async () => undefined,
+        );
+      },
+    });
+    const repo = createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    });
+    await expect(
+      repo.updateCustomization(
+        uid,
+        { field: "cardBackgroundId", value: 9 },
+        async () => undefined,
+      ),
+    ).resolves.toBe("updated");
+    const saved = await readCanonicalProfile(db, initial.profile.profileId);
+    expect(saved?.profile.cardBackgroundId).toBe(9);
+    expect(observed.firstQueries).toHaveLength(2);
+  });
+
+  it("acknowledges guarded appearance edits at the revision committed after rebase", async () => {
+    const initial = await createProfile({
+      cardBackgroundId: 7,
+      cardSubtitleId: 0,
+      profileCounter: "gp",
+      emoji: 2,
+      aura: "none",
+    });
+    const uid = initial.owner.loginUid;
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        await createProfileCustomizationRepository(testEnv).updateCustomization(
+          uid,
+          { field: "completedProblems", value: ["one", "two"] },
+          async () => undefined,
+        );
+      },
+    });
+    const repository = createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    });
+    for (const [index, request] of (
+      [
+        { field: "cardBackgroundId", value: 9, ifCurrent: 7 },
+        { field: "cardSubtitleId", value: 4, ifCurrent: 0 },
+        { field: "profileCounter", value: "mp", ifCurrent: "gp" },
+        {
+          field: "emojiAndAura",
+          value: { emoji: 0, aura: "none" },
+          ifCurrent: { emoji: 2, aura: "none" },
+        },
+      ] as const
+    ).entries()) {
+      const applied = await repository.updateCustomization(
+        uid,
+        { ...request, ifProfileRevision: initial.profile.revision },
+        async () => undefined,
+      );
+      const saved = await readCanonicalProfile(db, initial.profile.profileId);
+      expect(applied).toEqual({
+        field: request.field,
+        value: request.value,
+        revision: 3 + index,
+      });
+      expect(saved?.revision).toBe(3 + index);
+    }
+  });
+
+  it("rejects replay if the current field already changed before its first database read", async () => {
+    await expectSupersededEdit(
+      await createProfile({ cardBackgroundId: 10 }),
+      { field: "cardBackgroundId", value: 9, ifCurrent: 8 },
+      [],
+      "stale-edit",
+    );
+  });
+
+  it.each([
+    {
+      field: "cardBackgroundId",
+      undo: { field: "cardBackgroundId", value: 7, ifCurrent: 7 },
+      late: { field: "cardBackgroundId", value: 8, ifCurrent: 7 },
+    },
+    {
+      field: "cardStickers",
+      undo: { field: "cardStickers", slot: "mana", value: {}, ifCurrent: null },
+      late: {
+        field: "cardStickers",
+        slot: "mana",
+        value: { mana: "blue-mana" },
+        ifCurrent: null,
+      },
+    },
+  ] as const)(
+    "rejects a delayed $field save that arrives after a recovered Undo",
+    async ({ field, undo, late }) => {
+      const initial = await createProfile({
+        cardBackgroundId: 7,
+        cardStickers: {},
+      });
+      const repo = createProfileCustomizationRepository(testEnv);
+      const submit = (edit: ProfileCustomizationUpdateRequest) =>
+        repo.updateCustomization(
+          initial.owner.loginUid,
+          {
+            ...edit,
+            ifProfileRevision: initial.profile.revision,
+            ifProfileId: initial.profile.profileId,
+          },
+          async () => undefined,
+        );
+      const recovered = await submit(undo);
+      await expect(submit(late)).resolves.toBe("edit-conflict");
+      expect(recovered).toEqual({ field, value: undo.value, revision: 2 });
+      const saved = await readCanonicalProfile(db, initial.profile.profileId);
+      expect(saved?.revision).toBe(2);
+      expect(saved?.profile[field]).toEqual(undo.value);
+    },
+  );
+
+  it("returns the merged profile when a guarded edit retries across progress, mining and another field", async () => {
+    const initial = await createProfile({
+      cardBackgroundId: 7,
+      cardSubtitleId: 0,
+    });
+    const uid = initial.owner.loginUid;
+    const writer = createProfileCustomizationRepository(testEnv);
+    const mining = {
+      lastRockDate: "2026-09-11",
+      materials: { dust: 0, slime: 3, gum: 4, metal: 5, ice: 6 },
+    };
+    await writer.updateCustomization(
+      uid,
+      { field: "completedProblems", value: ["one", "two"] },
+      async () => undefined,
+    );
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        const snapshot =
+          await createMiningRepository(testEnv).getOwnedProfileSnapshot(uid);
+        await expect(snapshot!.commitMining(mining)).resolves.toBe("updated");
+        await writer.updateCustomization(
+          uid,
+          { field: "cardSubtitleId", value: 4 },
+          async () => undefined,
+        );
+      },
+    });
+    const applied = await createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    }).updateCustomization(
+      uid,
+      {
+        field: "cardBackgroundId",
+        value: 8,
+        ifCurrent: 7,
+        ifProfileRevision: initial.profile.revision,
+        ifProfileId: initial.profile.profileId,
+      },
+      async () => undefined,
+    );
+    const profile = {
+      ...initial.profile.profile,
+      completedProblemIds: ["one", "two"],
+      mining,
+      cardBackgroundId: 8,
+      cardSubtitleId: 4,
+    };
+    expect(observed.batchQueries).toHaveLength(2);
+    expect(applied).toEqual({
+      field: "cardBackgroundId",
+      value: 8,
+      revision: 5,
+      profile: { ...profile, profileRevision: 5 },
+    });
+    await expect(
+      readCanonicalProfile(db, initial.profile.profileId),
+    ).resolves.toMatchObject({
+      revision: 5,
+      profile,
+    });
+  });
+
+  it("keeps sticker guards independent and rejects a delayed placement after removal", async () => {
+    const initial = await createProfile({ cardStickers: {} });
+    const repo = createProfileCustomizationRepository(testEnv);
+    const submit = (edit: ProfileCustomizationUpdateRequest) =>
+      repo.updateCustomization(
+        initial.owner.loginUid,
+        { ifProfileRevision: initial.profile.revision, ...edit },
+        async () => undefined,
+      );
+    const place = {
+      field: "cardStickers",
+      slot: "mana",
+      value: { mana: "blue-mana" },
+      ifCurrent: null,
+    } as const;
+    await expect(submit(place)).resolves.toMatchObject({ revision: 2 });
+    await expect(submit(place)).resolves.toBe("stale-edit");
+    await expect(
+      submit({
+        field: "cardStickers",
+        slot: "bottom-left",
+        value: { "bottom-left": "heart" },
+        ifCurrent: null,
       }),
-      updated_at_ms: 4_000,
+    ).resolves.toEqual({
+      field: "cardStickers",
+      value: { mana: "blue-mana", "bottom-left": "heart" },
+      revision: 3,
+    });
+    await expect(
+      submit({
+        ...place,
+        value: {},
+        ifCurrent: "blue-mana",
+        ifProfileRevision: 2,
+      }),
+    ).resolves.toEqual({
+      field: "cardStickers",
+      value: { "bottom-left": "heart" },
+      revision: 4,
+    });
+    await expect(submit(place)).resolves.toBe("edit-conflict");
+    const saved = await readCanonicalProfile(db, initial.profile.profileId);
+    expect(saved?.revision).toBe(4);
+    expect(saved?.profile.cardStickers).toEqual({ "bottom-left": "heart" });
+  });
+
+  it("refuses to replay a guarded edit onto a merged profile with the same value and revision", async () => {
+    const source = await createProfile({ cardBackgroundId: 7 });
+    const target = await createProfile({ cardBackgroundId: 7 });
+    const observed = observeDatabase({
+      beforeFirstBatch: () => mergeOwner(source, target),
+    });
+    const repo = createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    });
+    const submit = () =>
+      repo.updateCustomization(
+        source.owner.loginUid,
+        {
+          field: "cardBackgroundId",
+          value: 8,
+          ifCurrent: 7,
+          ifProfileRevision: source.profile.revision,
+          ifProfileId: source.profile.profileId,
+        },
+        async () => undefined,
+      );
+    await expect(submit()).resolves.toBe("edit-conflict");
+    expect(observed.firstQueries).toHaveLength(2);
+    await expect(submit()).resolves.toBe("edit-conflict");
+    expect(observed.batchQueries).toHaveLength(1);
+    await expect(
+      readCanonicalProfile(db, target.profile.profileId),
+    ).resolves.toEqual(target.profile);
+  });
+
+  it.each([false, true])(
+    "rejects guards spanning an older writer with existing history %s",
+    async (tracked) => {
+      const initial = await createProfile({ cardBackgroundId: 7 });
+      const uid = initial.owner.loginUid;
+      const repo = createProfileCustomizationRepository(testEnv);
+      const unrelated = () =>
+        repo.updateCustomization(
+          uid,
+          { field: "cardSubtitleId", value: 4 },
+          async () => undefined,
+        );
+      const submit = (ifProfileRevision: number) =>
+        repo.updateCustomization(
+          uid,
+          {
+            field: "cardBackgroundId",
+            value: 8,
+            ifCurrent: 7,
+            ifProfileRevision,
+          },
+          async () => undefined,
+        );
+      if (tracked) await unrelated();
+      const base = tracked ? 2 : 1;
+      await db
+        .prepare(
+          "UPDATE profile_records_canonical SET revision = revision + 1 WHERE profile_id = ?",
+        )
+        .bind(initial.profile.profileId)
+        .run();
+      await expect(submit(base)).resolves.toBe("edit-conflict");
+      await unrelated();
+      await expect(submit(base)).resolves.toBe("edit-conflict");
+      await expect(submit(base + 3)).resolves.toBe("edit-conflict");
+      await expect(submit(base + 1)).resolves.toEqual({
+        field: "cardBackgroundId",
+        value: 8,
+        revision: base + 3,
+      });
+    },
+  );
+
+  it.each([
+    { recovered: [9] },
+    { recovered: [7] },
+    { recovered: [9, 7] },
+  ] as const)(
+    "keeps recovered background saves $recovered when an older keepalive conflicts",
+    async ({ recovered }) => {
+      const saved = await expectSupersededEdit(
+        await createProfile({ cardBackgroundId: 7 }),
+        { field: "cardBackgroundId", value: 8, ifCurrent: 7 },
+        recovered.map((value) => ({ field: "cardBackgroundId", value })),
+        recovered.at(-1) === 7 ? "edit-conflict" : "stale-edit",
+      );
+      expect(saved?.cardBackgroundId).toBe(recovered.at(-1));
+    },
+  );
+
+  it("protects a recovered Undo followed by an unrelated edit before the reread", async () => {
+    const saved = await expectSupersededEdit(
+      await createProfile({ cardBackgroundId: 7 }),
+      { field: "cardBackgroundId", value: 8, ifCurrent: 7 },
+      [
+        { field: "cardBackgroundId", value: 7 },
+        { field: "cardSubtitleId", value: 4 },
+      ],
+    );
+    expect(saved).toMatchObject({ cardBackgroundId: 7, cardSubtitleId: 4 });
+  });
+
+  it("preserves Undo back to a default Mon when the previous selection was implicit", async () => {
+    const initial = await createProfile({ profileMons: null });
+    const defaults = getDefaultMonsSelection(initial.profile.profileId);
+    const saved = await expectSupersededEdit(
+      initial,
+      {
+        field: "profileMons",
+        slot: "demon",
+        ifCurrent: defaults.demon,
+        value: { ...defaults, demon: defaults.demon ? 0 : 1 },
+      },
+      [{ field: "profileMons", slot: "demon", value: defaults }],
+    );
+    expect(saved?.profileMons).toEqual(defaults);
+  });
+
+  it.each(
+    ["sticker", "selected Mon", "default Mon"].flatMap((kind) =>
+      [1, 2].map((commits) => ({ kind, commits })),
+    ),
+  )(
+    "applies a legacy Undo for $kind after $commits concurrent commits",
+    async ({ kind, commits }) => {
+      const initial = await createProfile({
+        cardStickers: {},
+        profileMons:
+          kind === "selected Mon"
+            ? { demon: 0, angel: 0, drainer: 0, spirit: 0, mystic: 0 }
+            : null,
+      });
+      const uid = initial.owner.loginUid;
+      const mons =
+        initial.profile.profile.profileMons ??
+        getDefaultMonsSelection(initial.profile.profileId);
+      const undo: ProfileSelection =
+        kind === "sticker"
+          ? {
+              field: "cardStickers",
+              value: commits === 1 ? {} : { "bottom-left": "heart" },
+            }
+          : {
+              field: "profileMons",
+              value:
+                commits === 1 ? mons : { ...mons, demon: mons.demon ? 0 : 1 },
+            };
+      const edit: ProfileSelection =
+        undo.field === "cardStickers"
+          ? { field: undo.field, value: { ...undo.value, mana: "blue-mana" } }
+          : {
+              field: undo.field,
+              value: { ...undo.value, angel: mons.angel ? 0 : 1 },
+            };
+      const observed = observeDatabase({
+        beforeFirstBatch: async () => {
+          const writer = createProfileCustomizationRepository(testEnv);
+          if (commits === 2)
+            await writer.updateCustomization(uid, undo, async () => undefined);
+          await writer.updateCustomization(uid, edit, async () => undefined);
+        },
+      });
+      const repo = createProfileCustomizationRepository(testEnv, {
+        d1: observed.database,
+      });
+      const authorized: Array<ProfileSelection | undefined> = [];
+      await expect(
+        repo.updateCustomization(uid, undo, async (_profile, selection) => {
+          authorized.push(selection);
+        }),
+      ).resolves.toBe("updated");
+      const saved = await readCanonicalProfile(db, initial.profile.profileId);
+      expect(saved?.revision).toBe(initial.profile.revision + commits + 1);
+      expect(saved?.profile[undo.field]).toEqual(undo.value);
+      expect(authorized).toEqual([undefined, undo]);
+    },
+  );
+
+  it("rebases a legacy sticker edit without losing a concurrent slot or skipping authorization", async () => {
+    const initial = await createProfile({
+      cardStickers: { "bottom-right": "star" },
+    });
+    const uid = initial.owner.loginUid;
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        await createProfileCustomizationRepository(testEnv).updateCustomization(
+          uid,
+          {
+            field: "cardStickers",
+            slot: "big-mon-top-right",
+            value: { "big-mon-top-right": "gate" },
+          },
+          async () => undefined,
+        );
+      },
+    });
+    const repo = createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    });
+    const authorized: Array<ProfileSelection | undefined> = [];
+    await expect(
+      repo.updateCustomization(
+        uid,
+        { field: "cardStickers", value: { "bottom-left": "heart" } },
+        async (_profile, selection) => {
+          authorized.push(selection);
+        },
+      ),
+    ).resolves.toBe("updated");
+    const expected = { "bottom-left": "heart", "big-mon-top-right": "gate" };
+    expect(authorized).toEqual([
+      undefined,
+      { field: "cardStickers", value: expected },
+    ]);
+    const saved = await readCanonicalProfile(db, initial.profile.profileId);
+    expect(saved?.profile.cardStickers).toEqual(expected);
+  });
+
+  it("merges a legacy Mon change from defaults with a concurrent selection", async () => {
+    const initial = await createProfile({ profileMons: null });
+    const uid = initial.owner.loginUid;
+    const defaults = getDefaultMonsSelection(initial.profile.profileId);
+    const angel = defaults.angel ? 0 : 1;
+    const demon = defaults.demon ? 0 : 1;
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        await createProfileCustomizationRepository(testEnv).updateCustomization(
+          uid,
+          { field: "profileMons", value: { ...defaults, angel } },
+          async () => undefined,
+        );
+      },
+    });
+    const repo = createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    });
+    await expect(
+      repo.updateCustomization(
+        uid,
+        { field: "profileMons", value: { ...defaults, demon } },
+        async () => undefined,
+      ),
+    ).resolves.toBe("updated");
+    const saved = await readCanonicalProfile(db, initial.profile.profileId);
+    expect(saved?.profile.profileMons).toEqual({ ...defaults, demon, angel });
+  });
+
+  it("rechecks the sticker precondition after a concurrent placement", async () => {
+    const saved = await expectSupersededEdit(
+      await createProfile({ cardStickers: {} }),
+      {
+        field: "cardStickers",
+        slot: "mana",
+        value: { mana: "blue-mana" },
+        ifCurrent: null,
+      },
+      [{ field: "cardStickers", slot: "mana", value: { mana: "metal-mana" } }],
+      "stale-edit",
+    );
+    expect(saved?.cardStickers).toEqual({ mana: "metal-mana" });
+  });
+
+  it("protects a legacy Undo that leaves the whole sticker map unchanged", async () => {
+    const initial = await createProfile({ cardStickers: {} });
+    const saved = await expectSupersededEdit(
+      initial,
+      {
+        field: "cardStickers",
+        slot: "mana",
+        value: { mana: "blue-mana" },
+        ifCurrent: null,
+        ifProfileRevision: initial.profile.revision,
+      },
+      [{ field: "cardStickers", value: {} }],
+    );
+    expect(saved?.cardStickers).toEqual({});
+  });
+
+  it("rebases a Mon slot on the latest selection and reauthorizes it after a conflict", async () => {
+    const base = {
+      demon: 0,
+      angel: 2,
+      drainer: 0,
+      spirit: 0,
+      mystic: 0,
+    } as const;
+    const concurrent = { ...base, drainer: 5, spirit: 1 } as const;
+    const initial = await createProfile({ profileMons: base });
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        await expect(
+          createProfileCustomizationRepository(testEnv).updateCustomization(
+            initial.owner.loginUid,
+            { field: "profileMons", value: concurrent },
+            async () => undefined,
+          ),
+        ).resolves.toBe("updated");
+      },
+    });
+    const authorized: Array<ProfileSelection | undefined> = [];
+    const applied = await createProfileCustomizationRepository(testEnv, {
+      d1: observed.database,
+    }).updateCustomization(
+      initial.owner.loginUid,
+      {
+        field: "profileMons",
+        slot: "demon",
+        ifCurrent: 0,
+        ifProfileRevision: initial.profile.revision,
+        value: { ...base, demon: 1, angel: 0 },
+      },
+      async (_profile, selection) => {
+        authorized.push(selection);
+      },
+    );
+    const expected = {
+      field: "profileMons",
+      value: { ...concurrent, demon: 1 },
+    };
+    expect(authorized).toEqual([
+      { field: "profileMons", value: { ...base, demon: 1 } },
+      expected,
+    ]);
+    expect(applied).toEqual({ ...expected, revision: 3 });
+    await expect(
+      readCanonicalProfile(db, initial.profile.profileId),
+    ).resolves.toMatchObject({
+      revision: 3,
+      profile: { profileMons: expected.value },
+    });
+  });
+
+  it("uses the profile's default Mons for untouched slots on the first edit", async () => {
+    const initial = await createProfile({ profileMons: null });
+    const defaults = getDefaultMonsSelection(initial.profile.profileId);
+    const demon = defaults.demon === 0 ? 1 : 0;
+    const applied = await createProfileCustomizationRepository(
+      testEnv,
+    ).updateCustomization(
+      initial.owner.loginUid,
+      {
+        field: "profileMons",
+        slot: "demon",
+        value: { demon, angel: 0, drainer: 5, spirit: 0, mystic: 0 },
+      },
+      async () => undefined,
+    );
+    const expected = { ...defaults, demon };
+    expect(applied).toEqual({
+      field: "profileMons",
+      value: expected,
       revision: 2,
     });
+    const saved = await readCanonicalProfile(db, initial.profile.profileId);
+    expect(saved?.profile.profileMons).toEqual(expected);
+  });
+
+  it("adds and removes a single sticker while ignoring stale unrelated slots", async () => {
+    const base = {
+      "bottom-left": "heart",
+      "big-mon-top-right": "gate",
+    } as const;
+    const initial = await createProfile({ cardStickers: base });
+    const repository = createProfileCustomizationRepository(testEnv);
+    for (const [value, expected] of [
+      [{ mana: "blue-mana" }, { ...base, mana: "blue-mana" }],
+      [{ "bottom-right": "cursor" }, base],
+    ] as const) {
+      const applied = await repository.updateCustomization(
+        initial.owner.loginUid,
+        { field: "cardStickers", slot: "mana", value },
+        async (_profile, selection) => {
+          expect(selection).toEqual({ field: "cardStickers", value: expected });
+        },
+      );
+      expect(applied).toMatchObject({ field: "cardStickers", value: expected });
+      const saved = await readCanonicalProfile(db, initial.profile.profileId);
+      expect(saved?.profile.cardStickers).toEqual(expected);
+    }
   });
 
   it("increments the revision for an unchanged customization at the same timestamp", async () => {
@@ -733,16 +1400,21 @@ describe("canonical profile mutation reads", () => {
     expect(observed.firstQueries).toHaveLength(1);
     expect(observed.allQueries).toHaveLength(0);
     expect(observed.batchQueries.map((queries) => queries.length)).toEqual([6]);
-    await expectProfileUpdate(observed, original, {
-      payload_json: JSON.stringify({
-        ...initial.profile.profile,
-        emoji: 0,
-        aura: "none",
-      }),
-      emoji_present: 1,
-      updated_at_ms: 4_000,
-      revision: 2,
-    });
+    await expectProfileUpdate(
+      observed,
+      original,
+      {
+        payload_json: JSON.stringify({
+          ...initial.profile.profile,
+          emoji: 0,
+          aura: "none",
+        }),
+        emoji_present: 1,
+        updated_at_ms: 4_000,
+        revision: 2,
+      },
+      "emojiAndAura",
+    );
   });
 
   it("updates every mining sort while preserving unrelated sparse fields", async () => {
@@ -849,7 +1521,12 @@ describe("canonical profile mutation reads", () => {
       expect(observed.batchQueries.map((queries) => queries.length)).toEqual([
         6,
       ]);
-      await expectProfileUpdate(observed, original, { revision: 2 });
+      await expectProfileUpdate(
+        observed,
+        original,
+        { revision: 2 },
+        operation === "customization" ? "cardBackgroundId" : undefined,
+      );
     },
   );
 
@@ -1141,13 +1818,17 @@ describe("canonical profile mutation reads", () => {
       );
       const original = await readProfileRow(initial.profile.profileId);
       const username = `Rename${crypto.randomUUID()}`;
+      const expected = {
+        profileRevision: 2,
+        profile: { ...initial.profile.profile, username, profileRevision: 2 },
+      };
       const renamed = observeDatabase();
       await expect(
         createUsernameRepository(testEnv, {
           d1: renamed.database,
           now: () => 4_000,
-        }).editUsername(initial.owner.loginUid, username),
-      ).resolves.toBe("updated");
+        }).editUsername(initial.owner.loginUid, username, true),
+      ).resolves.toEqual(expected);
       expect(renamed.firstQueries).toHaveLength(2);
       expect(renamed.allQueries).toHaveLength(0);
       expect(renamed.batchQueries.map((queries) => queries.length)).toEqual([
@@ -1165,8 +1846,8 @@ describe("canonical profile mutation reads", () => {
         createUsernameRepository(testEnv, {
           d1: unchanged.database,
           now: () => 5_000,
-        }).editUsername(initial.owner.loginUid, username),
-      ).resolves.toBe("updated");
+        }).editUsername(initial.owner.loginUid, username, true),
+      ).resolves.toEqual(expected);
       expect(unchanged.firstQueries).toHaveLength(1);
       expect(unchanged.allQueries).toHaveLength(0);
       expect(unchanged.batchQueries).toHaveLength(0);
@@ -1195,6 +1876,43 @@ describe("canonical profile mutation reads", () => {
       });
     },
   );
+
+  it("returns the committed profile after a concurrent edit during rename", async () => {
+    const initial = await createProfile();
+    const username = `Retry${crypto.randomUUID()}`;
+    const observed = observeDatabase({
+      beforeFirstBatch: async () => {
+        await createProfileCustomizationRepository(testEnv).updateCustomization(
+          initial.owner.loginUid,
+          { field: "cardBackgroundId", value: 4 },
+          async () => undefined,
+        );
+      },
+    });
+    await expect(
+      createUsernameRepository(testEnv, { d1: observed.database }).editUsername(
+        initial.owner.loginUid,
+        username,
+        true,
+      ),
+    ).resolves.toEqual({
+      profileRevision: 3,
+      profile: {
+        ...initial.profile.profile,
+        username,
+        cardBackgroundId: 4,
+        profileRevision: 3,
+      },
+    });
+    expect(observed.firstQueries).toHaveLength(4);
+    expect(observed.batchQueries).toHaveLength(2);
+    await expect(
+      readCanonicalProfile(db, initial.profile.profileId),
+    ).resolves.toMatchObject({
+      profile: { username, cardBackgroundId: 4 },
+      revision: 3,
+    });
+  });
 
   it("reports a username claimed between its read and guarded commit", async () => {
     const initial = await createProfile();
@@ -1324,8 +2042,15 @@ describe("canonical profile mutation reads", () => {
       createUsernameRepository(testEnv, {
         d1: observed.database,
         now: () => 4_000,
-      }).editUsername(source.owner.loginUid, ""),
-    ).resolves.toBe("updated");
+      }).editUsername(source.owner.loginUid, "", true),
+    ).resolves.toEqual({
+      profileRevision: 2,
+      profile: {
+        ...target.profile.profile,
+        username: null,
+        profileRevision: 2,
+      },
+    });
     expect(observed.allQueries).toHaveLength(0);
     expect(observed.batchQueries.map((queries) => queries.length)).toEqual([
       2, 6, 2, 6,
@@ -1345,14 +2070,20 @@ describe("canonical profile mutation reads", () => {
     const initial = await createProfile();
     for (const [loginUid, outcome] of [
       [`missing-clear-${crypto.randomUUID()}`, "profile-not-found"],
-      [initial.owner.loginUid, "updated"],
+      [
+        initial.owner.loginUid,
+        {
+          profileRevision: 1,
+          profile: { ...initial.profile.profile, profileRevision: 1 },
+        },
+      ],
     ] as const) {
       const observed = observeDatabase();
       await expect(
         createUsernameRepository(testEnv, {
           d1: observed.database,
-        }).editUsername(loginUid, ""),
-      ).resolves.toBe(outcome);
+        }).editUsername(loginUid, "", true),
+      ).resolves.toEqual(outcome);
       expect(observed.allQueries).toHaveLength(0);
       expect(observed.firstQueries).toHaveLength(0);
       expect(observed.batchQueries.map((queries) => queries.length)).toEqual([

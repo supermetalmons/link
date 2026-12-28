@@ -1,21 +1,21 @@
 import type { ReadGameBootstrapResponse } from "./game-bootstrap.js";
 import type { SessionTokenResponse } from "./session-auth.js";
 import type { EventSnapshotSeed } from "./events.js";
-import type { ProfileLookupResponse } from "./profiles.js";
+import type { ProfileLookupWireResponse } from "./profiles.js";
 import { normalizeRecordKey } from "./ids.js";
 import {
   GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
   isReadGameBootstrapResponse,
 } from "./game-bootstrap.js";
 import { selectInviteMatch } from "./rematches.js";
-import { isProfileLookupResponse } from "./profiles.js";
+import { isProfileLookupWireResponse } from "./profiles.js";
 import {
   isEventSnapshotSeed,
   MAX_EVENT_READ_RESPONSE_BYTES,
 } from "./events.js";
 
 export type SessionIdentityBootstrap =
-  ProfileLookupResponse | { ok: false; status: 409 | 503 };
+  ProfileLookupWireResponse | { ok: false; status: 409 | 503 };
 
 export type SessionBootstrapTarget = {
   inviteId: string;
@@ -127,7 +127,7 @@ function isSessionIdentityBootstrap(
   value: unknown,
 ): value is SessionIdentityBootstrap {
   return (
-    isProfileLookupResponse(value) ||
+    isProfileLookupWireResponse(value) ||
     (record(value) &&
       exactKeys(value, ["ok", "status"]) &&
       value.ok === false &&

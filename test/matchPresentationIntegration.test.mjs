@@ -178,6 +178,7 @@ function connectionHarness({ paired = true } = {}) {
   current.startReactions();
   return {
     connection,
+    sessionAuth: services.sessionAuth,
     live: () => current,
     room: () => required(room),
     pendingRead,
@@ -241,6 +242,62 @@ test("actual connection hydrates before pairing and isolates optimistic appearan
   ]);
   h.connection.detachFromMatchSession();
 });
+
+for (const change of ["none", "reconnect", "rematch", "new login"]) {
+  test(`a verified player's emoji reaches only the original round after the profile save (${change})`, (t) => {
+    const h = connectionHarness();
+    t.after(() => h.connection.detachFromMatchSession());
+    h.room().onPresentationSnapshot(snapshot(appearance()));
+    const { ownProfileStore } = h.connection["services"];
+    const user = required(h.sessionAuth.currentUser);
+    ownProfileStore.verify(user, canonicalProfile({ emoji: 1 }));
+    const save = t.mock.method(
+      h.connection["profileClient"],
+      "updateStoredEmoji",
+      () => {},
+    );
+    h.connection.updateEmoji(1002, false, "rainbow");
+    assert.equal(h.saves.length, 0);
+    const onSaved = required(save.mock.calls[0]?.arguments[2]);
+    if (change === "reconnect" || change === "rematch") {
+      const previous = h.live();
+      const matchId = change === "reconnect" ? "invite" : "invite1";
+      const next = h.connection["activateContext"](
+        h.connection["buildRuntimeContext"]({ ...previous.context, matchId }),
+        {
+          metadata: previous.metadataState,
+          viewer: previous.viewer,
+          myMatch: previous.board.own,
+        },
+        change,
+        false,
+        change === "reconnect" ? previous.round() : undefined,
+      );
+      next.startReactions();
+      h.room().onPresentationSnapshot({
+        matchId,
+        players: { actor: { ...appearance(2), matchId } },
+      });
+    } else if (change === "new login") {
+      h.sessionAuth.emit({ ...user, generation: "replacement" });
+    }
+    ownProfileStore.apply({
+      edit: { field: "emojiAndAura", value: { emoji: 1002, aura: "rainbow" } },
+      token: "emoji",
+      status: "saved",
+    });
+    onSaved();
+    if (change === "rematch" || change === "new login") {
+      assert.equal(h.saves.length, 0);
+      return;
+    }
+    assert.equal(h.saves.length, 1);
+    const request = required(h.saves[0])[2];
+    assert.equal(request.expectedRevision, change === "reconnect" ? 2 : 1);
+    assert.equal(request.emojiId, 1002);
+    assert.equal(request.aura, "rainbow");
+  });
+}
 
 function surrenderHarness() {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").SurrenderMatchResponse>} */

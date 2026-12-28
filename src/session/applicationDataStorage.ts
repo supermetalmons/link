@@ -6,6 +6,21 @@ export const APPLICATION_RELOAD_MARKER = "__mons_link_data_reload__";
 export const applicationStorageKey = (key: string): string =>
   `${APPLICATION_STORAGE_PREFIX}${key}`;
 
+export const pendingProfileEditPrefix = applicationStorageKey(
+  "pendingProfileEdit:",
+);
+
+export function profileEditScope(
+  user: { generation: string; uid: string },
+  profileId: string,
+) {
+  return (
+    pendingProfileEditPrefix +
+    JSON.stringify([user.generation, user.uid, profileId]) +
+    ":"
+  );
+}
+
 const retiredApplicationKeys = new Set([
   "isMuted",
   "preferredAssetsSet",

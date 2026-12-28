@@ -6,7 +6,17 @@ import {
   isEmojiId,
   isProfileCounter,
   isSelectedMons,
+  isMonSelectionIndex,
+  isStickerName,
   isStickerMap,
+  isStickerSlot,
+  MON_SELECTION_CATALOG,
+  getDefaultMonsSelection,
+  withMonSelection,
+  withStickerSelection,
+  type MonSelectionKind,
+  type StickerSlot,
+  type StickerName,
   PROFILE_FALLBACK_EMOJI_COUNT,
   PROFILE_STICKER_CATALOG,
   INVENTORY_EMOJI_START,
@@ -18,6 +28,7 @@ import {
   type SelectedMons,
   type StickerMap,
 } from "./appearance.js";
+import { isProfileRevision } from "./data-contract.js";
 import type { MiningMaterialName, MiningSnapshot } from "./mining.js";
 import { MATERIAL_KEYS, isMiningSnapshot } from "./mining.js";
 
@@ -105,20 +116,100 @@ export type ProfileCustomizationField =
   | "completedProblems"
   | "tutorialCompleted";
 
-export type ProfileCustomizationUpdateRequest =
+type ProfileScalarEdit =
   | {
       field: "emojiAndAura";
       value: Pick<ProfileAppearance, "emoji" | "aura">;
     }
   | { field: "cardBackgroundId"; value: CardBackgroundId }
   | { field: "cardSubtitleId"; value: CardSubtitleId }
-  | { field: "profileCounter"; value: ProfileCounter }
-  | { field: "profileMons"; value: SelectedMons | null }
-  | { field: "cardStickers"; value: StickerMap }
+  | { field: "profileCounter"; value: ProfileCounter };
+
+type ProfileCustomizationEdit =
+  | ProfileScalarEdit
+  | {
+      field: "profileMons";
+      value: SelectedMons | null;
+      slot?: MonSelectionKind;
+    }
+  | { field: "cardStickers"; value: StickerMap; slot?: StickerSlot }
   | { field: "completedProblems"; value: string[] }
   | { field: "tutorialCompleted"; value: boolean };
 
-export type ProfileCustomizationUpdateResponse = { ok: true };
+export type ProfileCustomizationValue =
+  | number
+  | ProfileCounter
+  | StickerName
+  | null
+  | Pick<ProfileAppearance, "emoji" | "aura">;
+
+export type ProfileCustomizationUpdateRequest = ProfileCustomizationEdit & {
+  ifCurrent?: ProfileCustomizationValue;
+  ifProfileRevision?: number;
+  ifProfileId?: string;
+};
+
+export function profileCustomizationValue(
+  current: ProfileAppearance & { id: string },
+  request: ProfileCustomizationEdit,
+): ProfileCustomizationValue | undefined {
+  switch (request.field) {
+    case "emojiAndAura":
+      return { emoji: current.emoji, aura: current.aura };
+    case "cardBackgroundId":
+    case "cardSubtitleId":
+    case "profileCounter":
+      return current[request.field];
+    case "profileMons":
+      return request.slot
+        ? (current.profileMons ?? getDefaultMonsSelection(current.id))[
+            request.slot
+          ]
+        : undefined;
+    case "cardStickers":
+      return request.slot
+        ? (current.cardStickers[request.slot] ?? null)
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+export type ProfileSelection =
+  | { field: "profileMons"; value: SelectedMons }
+  | { field: "cardStickers"; value: StickerMap };
+
+export type ProfileCustomizationUpdateResponse = {
+  ok: true;
+  profileRevision?: number;
+  profile?: ReadablePlayerProfile;
+  applied?: ProfileScalarEdit | ProfileSelection;
+};
+
+export function resolveProfileSelection(
+  current: Pick<PlayerProfile, "id" | "profileMons" | "cardStickers">,
+  request: ProfileCustomizationUpdateRequest,
+): ProfileSelection | undefined {
+  if (request.field === "profileMons" && request.slot && request.value) {
+    const { slot, value } = request;
+    return {
+      field: request.field,
+      value: withMonSelection(
+        current.profileMons ?? getDefaultMonsSelection(current.id),
+        slot,
+        value[slot],
+      ),
+    };
+  }
+  if (request.field === "cardStickers" && request.slot) {
+    const { slot, value } = request;
+    return {
+      field: request.field,
+      value: withStickerSelection(current.cardStickers, slot, value[slot]),
+    };
+  }
+  return undefined;
+}
 
 const PROFILE_KEYS = Object.freeze([
   "id",
@@ -303,12 +394,7 @@ export function isReadablePlayerProfile(
   if (!isRecord(value) || !("profileRevision" in value))
     return isPlayerProfile(value);
   const { profileRevision, ...profile } = value;
-  return (
-    typeof profileRevision === "number" &&
-    Number.isSafeInteger(profileRevision) &&
-    profileRevision > 0 &&
-    isPlayerProfile(profile)
-  );
+  return isProfileRevision(profileRevision) && isPlayerProfile(profile);
 }
 
 const isLeaderboardReadResponse = (
@@ -320,12 +406,24 @@ const isLeaderboardReadResponse = (
   Array.isArray(value.profiles) &&
   value.profiles.every(isReadablePlayerProfile);
 
-const isProfileCustomizationUpdateRequest = (
+const isCustomizationEdit = (
   value: unknown,
-): value is ProfileCustomizationUpdateRequest => {
-  if (!isRecord(value) || !hasExactKeys(value, ["field", "value"])) {
-    return false;
+): value is ProfileCustomizationEdit => {
+  if (!isRecord(value)) return false;
+  if (hasExactKeys(value, ["field", "value", "slot"])) {
+    if (value.field === "profileMons")
+      return (
+        typeof value.slot === "string" &&
+        Object.hasOwn(MON_SELECTION_CATALOG, value.slot) &&
+        isSelectedMons(value.value)
+      );
+    return (
+      value.field === "cardStickers" &&
+      isStickerSlot(value.slot) &&
+      isStickerMap(value.value)
+    );
   }
+  if (!hasExactKeys(value, ["field", "value"])) return false;
   switch (value.field) {
     case "emojiAndAura":
       return (
@@ -358,10 +456,58 @@ const isProfileCustomizationUpdateRequest = (
   }
 };
 
+const isProfileCustomizationUpdateRequest = (
+  value: unknown,
+): value is ProfileCustomizationUpdateRequest => {
+  if (!isRecord(value) || !("ifCurrent" in value))
+    return isCustomizationEdit(value);
+  const { ifCurrent, ifProfileRevision, ifProfileId, ...edit } = value;
+  if ("ifProfileRevision" in value && !isProfileRevision(ifProfileRevision))
+    return false;
+  if (
+    "ifProfileId" in value &&
+    (!isProfileId(ifProfileId) || !ifProfileRevision)
+  )
+    return false;
+  if (!isCustomizationEdit(edit)) return false;
+  switch (edit.field) {
+    case "profileMons":
+      return !!edit.slot && isMonSelectionIndex(edit.slot, ifCurrent);
+    case "cardStickers":
+      return (
+        !!edit.slot &&
+        (ifCurrent === null || isStickerName(edit.slot, ifCurrent))
+      );
+    case "emojiAndAura":
+      return isEmojiAppearance(ifCurrent);
+    case "cardBackgroundId":
+    case "cardSubtitleId":
+    case "profileCounter":
+      return isCustomizationEdit({ field: edit.field, value: ifCurrent });
+    default:
+      return false;
+  }
+};
+
 const isProfileCustomizationUpdateResponse = (
   value: unknown,
-): value is ProfileCustomizationUpdateResponse =>
-  isRecord(value) && hasExactKeys(value, ["ok"]) && value.ok === true;
+): value is ProfileCustomizationUpdateResponse => {
+  if (!isRecord(value) || value.ok !== true) return false;
+  if (hasExactKeys(value, ["ok"])) return true;
+  const { applied, profileRevision, profile } = value;
+  return (
+    (hasExactKeys(value, ["ok", "profileRevision", "applied"]) ||
+      (hasExactKeys(value, ["ok", "profileRevision", "applied", "profile"]) &&
+        isReadablePlayerProfile(profile) &&
+        profile.profileRevision === profileRevision)) &&
+    isProfileRevision(profileRevision) &&
+    isCustomizationEdit(applied) &&
+    !("slot" in applied) &&
+    applied.field !== "completedProblems" &&
+    applied.field !== "tutorialCompleted" &&
+    applied.value !== null
+  );
+};
 
 const cropAddress = (address: string): string =>
   `${address.slice(0, 4)}...${address.slice(-4)}`;

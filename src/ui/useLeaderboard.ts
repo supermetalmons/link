@@ -10,6 +10,10 @@ import { createEmptyMaterials } from "@mons/shared/mining";
 import type { MatchRatingStats } from "@mons/shared/ratings";
 import type { PlayerProfile } from "../connection/connectionModels";
 import { flushDeferredProfilePresentation } from "../connection/deferredProfilePresentation";
+import {
+  getOwnProfilePresentation,
+  subscribeOwnProfilePresentation,
+} from "../connection/ownProfileStore";
 import { resolveENS } from "../utils/ensResolver";
 import { getStashedPlayerProfile } from "../utils/playerMetadata";
 import {
@@ -58,17 +62,20 @@ function localEntry(
 ): LeaderboardEntry {
   const row = createLeaderboardEntry({
     ...stats,
-    emoji: profile?.emoji ?? storage.getPlayerEmojiId(1),
-    aura: profile?.aura ?? storage.getPlayerEmojiAura("none"),
-    cardBackgroundId:
-      profile?.cardBackgroundId ?? storage.getCardBackgroundId(30),
-    cardSubtitleId: profile?.cardSubtitleId ?? storage.getCardSubtitleId(0),
-    profileCounter: profile?.profileCounter ?? storage.getProfileCounter("gp"),
-    profileMons: profile ? profile.profileMons : storage.getProfileMons(null),
-    cardStickers: profile?.cardStickers ?? storage.getCardStickers({}),
-    username: profile?.username ?? (storage.getUsername("") || null),
-    eth: profile?.eth ?? (storage.getEthAddress("") || null),
-    sol: profile?.sol ?? (storage.getSolAddress("") || null),
+    ...(getOwnProfilePresentation(stats.id) ?? {
+      eth: profile?.eth ?? (storage.getEthAddress("") || null),
+      sol: profile?.sol ?? (storage.getSolAddress("") || null),
+      emoji: profile?.emoji ?? storage.getPlayerEmojiId(1),
+      aura: profile?.aura ?? storage.getPlayerEmojiAura("none"),
+      cardBackgroundId:
+        profile?.cardBackgroundId ?? storage.getCardBackgroundId(30),
+      cardSubtitleId: profile?.cardSubtitleId ?? storage.getCardSubtitleId(0),
+      profileCounter:
+        profile?.profileCounter ?? storage.getProfileCounter("gp"),
+      profileMons: profile ? profile.profileMons : storage.getProfileMons(null),
+      cardStickers: profile?.cardStickers ?? storage.getCardStickers({}),
+      username: profile?.username ?? (storage.getUsername("") || null),
+    }),
     ...(profile?.completedProblemIds === undefined
       ? {}
       : { completedProblemIds: profile.completedProblemIds }),
@@ -197,8 +204,23 @@ export const useLeaderboard = ({
     const cached = leaderboardCache.get(leaderboardType);
     if (show && cached) publish(cached.map((row) => refreshEntry(row) ?? row));
     else setData(cached ?? null);
-    if (show) return subscribeToRatings(({ id }) => refreshPlayer(id));
-  }, [show, leaderboardType, refreshEntry, refreshPlayer, publish]);
+    if (!show) return;
+    const stopRatings = subscribeToRatings(({ id }) => refreshPlayer(id));
+    const stopProfile = subscribeOwnProfilePresentation((next) => {
+      if (next?.id === currentProfileId) refreshPlayer(next.id);
+    });
+    return () => {
+      stopRatings();
+      stopProfile();
+    };
+  }, [
+    show,
+    leaderboardType,
+    currentProfileId,
+    refreshEntry,
+    refreshPlayer,
+    publish,
+  ]);
 
   useEffect(() => {
     setFailedType(null);

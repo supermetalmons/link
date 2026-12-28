@@ -495,7 +495,8 @@ export function createCanonicalAuthIdentityService(
               ],
               mutations: [
                 {
-                  kind: "update-active-profile",
+                  kind: "patch-active-profile",
+                  current: profile.profile,
                   value: profileValue(
                     profile.profile,
                     profileWithoutMethod(profile.profile.profile, method),

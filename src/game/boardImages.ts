@@ -37,43 +37,52 @@ export async function refreshBoardImageSources() {
 }
 
 type Mon = "demon" | "angel" | "drainer" | "spirit" | "mystic";
-type OpponentImages = Record<`${Mon}B`, SVGElement>;
+type RandomSprites = Partial<Record<Mon, string>>;
 
-export function createBoardImages(previousOpponent?: OpponentImages) {
+export function getProfileMonSprites() {
+  const { sprites } = sources;
+  if (!sprites || getCurrentRouteState().mode === "watch") return;
+  if (!storage.getProfileId("")) return;
+  const selected = getMonsSelection(false, null);
+  return (kind: Mon) => sprites.getSpriteByKey(getMonId(kind, selected[kind]));
+}
+
+export function createBoardImages(
+  profileColor: "white" | "black" | null = "white",
+  randomSprites: { player: RandomSprites; opponent: RandomSprites } = {
+    player: {},
+    opponent: {},
+  },
+) {
   const { assets, sprites } = sources;
-  const selected =
-    sprites &&
-    storage.getProfileId("") &&
-    getCurrentRouteState().mode !== "watch"
-      ? getMonsSelection(false, null)
-      : null;
-  function mon(kind: Mon) {
-    if (!sprites) return loadImage(assets[kind], kind);
-    const sprite = selected
-      ? sprites.getSpriteByKey(getMonId(kind, selected[kind]))
-      : sprites.getRandomSpriteOfType(kind);
-    return loadImage(sprite, kind, true);
-  }
-  function opponent(kind: Mon) {
-    const key = `${kind}B` as const;
+  const profileSprite = profileColor ? getProfileMonSprites() : undefined;
+  function mon(kind: Mon, color: "white" | "black") {
+    const key = color === "black" ? (`${kind}B` as const) : kind;
     if (!sprites) return loadImage(assets[key], key);
-    const previous = previousOpponent?.[key];
-    if (previous?.getAttribute("data-is-sprite-sheet") === "true")
-      return previous;
-    return loadImage(sprites.getRandomSpriteOfType(kind), key, true);
+    const player = color === (profileColor ?? "white");
+    const random = player ? randomSprites.player : randomSprites.opponent;
+    const selected = player ? profileSprite?.(kind) : undefined;
+    return loadImage(
+      selected ?? (random[kind] ??= sprites.getRandomSpriteOfType(kind)),
+      key,
+      true,
+    );
   }
   return {
     assets,
-    drainer: mon("drainer"),
-    angel: mon("angel"),
-    demon: mon("demon"),
-    spirit: mon("spirit"),
-    mystic: mon("mystic"),
-    drainerB: opponent("drainer"),
-    angelB: opponent("angel"),
-    demonB: opponent("demon"),
-    spiritB: opponent("spirit"),
-    mysticB: opponent("mystic"),
+    animated: !!sprites,
+    profileColor,
+    randomSprites,
+    drainer: mon("drainer", "white"),
+    angel: mon("angel", "white"),
+    demon: mon("demon", "white"),
+    spirit: mon("spirit", "white"),
+    mystic: mon("mystic", "white"),
+    drainerB: mon("drainer", "black"),
+    angelB: mon("angel", "black"),
+    demonB: mon("demon", "black"),
+    spiritB: mon("spirit", "black"),
+    mysticB: mon("mystic", "black"),
     mana: loadImage(assets.mana, "mana"),
     manaB: loadImage(assets.manaB, "manaB"),
     bombOrPotion: loadImage(assets.bombOrPotion, "bombOrPotion"),

@@ -1,3 +1,4 @@
+import { getDefaultMonsSelection } from "@mons/shared/appearance";
 import type {
   CanonicalProfileValue,
   CanonicalProfileSnapshot,
@@ -40,6 +41,37 @@ type LoginOwnerMutation = Extract<
   }
 >;
 
+function changedCustomizations(
+  before: CanonicalProfileValue["profile"],
+  after: CanonicalProfileValue["profile"],
+  target?: string,
+): string[] {
+  const changed: string[] = [];
+  if (before.emoji !== after.emoji || before.aura !== after.aura)
+    changed.push("emojiAndAura");
+  for (const field of [
+    "cardBackgroundId",
+    "cardSubtitleId",
+    "profileCounter",
+  ] as const)
+    if (before[field] !== after[field]) changed.push(field);
+  function compareSlots<T extends object>(field: string, from: T, to: T) {
+    for (const slot in { ...from, ...to })
+      if (from[slot] !== to[slot]) changed.push(`${field}.${slot}`);
+  }
+  if (before.profileMons !== after.profileMons)
+    compareSlots(
+      "profileMons",
+      before.profileMons ?? getDefaultMonsSelection(before.id),
+      after.profileMons ?? getDefaultMonsSelection(after.id),
+    );
+  if (before.cardStickers !== after.cardStickers)
+    compareSlots("cardStickers", before.cardStickers, after.cardStickers);
+  // An explicit Undo can leave the stored value unchanged.
+  if (!changed.length && target) changed.push(target);
+  return changed;
+}
+
 function profileMutationStatement(
   db: D1Database,
   value: CanonicalProfileValue,
@@ -53,6 +85,7 @@ function profileMutationStatement(
     profileWriteRow(value),
     insert,
     current ? profileWriteRow(current) : undefined,
+    current ? changedCustomizations(current.profile, value.profile) : undefined,
   );
 }
 
@@ -257,6 +290,11 @@ export function buildProfileMutationStatements(
           mutableProfileWriteRow({ ...mutation.current, ...mutation.value }),
           false,
           mutableProfileWriteRow(mutation.current),
+          changedCustomizations(
+            mutation.current.profile,
+            mutation.value.profile,
+            mutation.customizationTarget,
+          ),
         ),
       ];
     case "retire-profile-with-redirect":

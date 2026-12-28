@@ -270,7 +270,8 @@ export function createCanonicalIdentityProfiles({
     const mutations: CanonicalMutation[] = [
       ...cooldown.mutations,
       {
-        kind: "update-active-profile",
+        kind: "patch-active-profile",
+        current: profile,
         value: profileValue(
           profile,
           profileWithMethod(profile.profile, input),

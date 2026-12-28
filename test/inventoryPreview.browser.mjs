@@ -53,15 +53,22 @@ export const storage = {
   setBoardStyleSet: () => {},
   getBoardColorSetsByTheme: fallback => fallback,
 };
+export const getOwnProfilePresentation = () => environment.selection;
+export const subscribeOwnProfilePresentation = listener => {
+  window.addEventListener('profile-change', listener);
+  return () => window.removeEventListener('profile-change', listener);
+};
 export const getActiveInventoryItemSelection = () => environment.selection;
 export const setOwnershipVerifiedIdCardEmoji = (id, aura) => {
   environment.writes.push(['avatar', id, aura]);
   environment.selection = { ...environment.selection, avatarId: id - 1000 };
   environment.aura = aura;
+  window.dispatchEvent(new Event("profile-change"));
 };
 export const setOwnershipVerifiedSpecialItem = id => {
   environment.writes.push(['special', id]);
   environment.selection = { ...environment.selection, specialIds: new Set([id]) };
+  window.dispatchEvent(new Event("profile-change"));
 };
 export const subscribeToProfileEventPrizes = (profileId, update) => {
   update(environment.hasEventPrizes
@@ -122,6 +129,7 @@ async function fixture(run, { eventPrizes = true } = {}) {
       "services/nftService",
       "utils/storage",
       "ui/shinyCardUiPort",
+      "connection/ownProfileStore",
       "ui/profileSurfaceDataPort",
     ].map((name) => path.join(repository, "src", name)),
   );
@@ -226,6 +234,47 @@ const nftSnapshot = (avatars, expiresAtMs = 1010000) => ({
   },
   expiresAtMs,
 });
+
+test(
+  "an open Collectibles preview follows the current profile selection without writing",
+  { timeout: 30_000 },
+  async () => {
+    await fixture(async (page) => {
+      const tile = page.getByRole("button", { name: /View collectible 1/ });
+      await tile.click();
+      const use = page.getByRole("button", {
+        name: "Use card background",
+        exact: true,
+      });
+      await use.waitFor();
+      const select = (/** @type {boolean} */ active) =>
+        page.evaluate((active) => {
+          window.inventoryHarness.environment.selection = {
+            avatarId: null,
+            specialIds: new Set(active ? [1] : []),
+          };
+          window.dispatchEvent(new Event("profile-change"));
+        }, active);
+      await select(true);
+      const current = page.getByRole("button", {
+        name: "Current Background",
+        exact: true,
+      });
+      assert.equal(await current.isDisabled(), true);
+      assert.equal(
+        await tile.getAttribute("aria-label"),
+        "View collectible 1, current",
+      );
+      await select(false);
+      assert.equal(await use.isEnabled(), true);
+      assert.equal(await tile.getAttribute("aria-label"), "View collectible 1");
+      assert.deepEqual(
+        await page.evaluate(() => window.inventoryHarness.environment.writes),
+        [],
+      );
+    });
+  },
+);
 
 test(
   "inventory preview preserves apply rules, focus, Escape capture, and outside dismissal",

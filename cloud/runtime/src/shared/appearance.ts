@@ -200,10 +200,32 @@ export function createDefaultProfileAppearance(
   };
 }
 
-export function getProfileFallbackEmojiId(profileId: string): EmojiId {
+function profileHash(profileId: string) {
   let hash = 0;
   for (let index = 0; index < profileId.length; index++) {
     hash += profileId.charCodeAt(index);
   }
-  return (hash % PROFILE_FALLBACK_EMOJI_COUNT) + 1;
+  return hash;
+}
+
+export function getDefaultMonsSelection(profileId: string): SelectedMons {
+  const hash = profileHash(profileId);
+  function select<K extends MonSelectionKind>(kind: K): SelectedMons[K] {
+    let index = hash % MON_SELECTION_CATALOG[kind].length;
+    if (kind === "drainer" && index === 5) index = hash % 5;
+    if (!isMonSelectionIndex(kind, index))
+      throw new Error("invalid-default-mon-index");
+    return index;
+  }
+  return {
+    demon: select("demon"),
+    angel: select("angel"),
+    drainer: select("drainer"),
+    spirit: select("spirit"),
+    mystic: select("mystic"),
+  };
+}
+
+export function getProfileFallbackEmojiId(profileId: string): EmojiId {
+  return (profileHash(profileId) % PROFILE_FALLBACK_EMOJI_COUNT) + 1;
 }

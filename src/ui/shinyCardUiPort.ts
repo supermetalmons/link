@@ -1,4 +1,4 @@
-import type { Aura } from "@mons/shared/appearance";
+import type { Aura, ProfileAppearance } from "@mons/shared/appearance";
 import type { MatchRatingStats } from "@mons/shared/ratings";
 import type { PlayerProfile } from "../connection/connectionModels";
 import { flushDeferredProfilePresentation } from "../connection/deferredProfilePresentation";
@@ -22,7 +22,9 @@ export type ShinyCardUiApi = {
     profile: PlayerProfile,
     displayName: string,
   ) => void;
-  getActiveInventoryItemSelection: () => ActiveInventoryItemSelection;
+  getActiveInventoryItemSelection: (
+    profile?: ProfileAppearance,
+  ) => ActiveInventoryItemSelection;
   setOwnershipVerifiedSpecialItem: (id: number) => void;
   setOwnershipVerifiedIdCardEmoji: (id: number, aura: Aura) => void;
 };
@@ -81,11 +83,12 @@ export function replaceBoardCardProfile(
   api?.replaceBoardProfile?.(previous, profile, displayName);
 }
 
-export const getActiveInventoryItemSelection =
-  (): ActiveInventoryItemSelection => {
-    flushDeferredProfilePresentation();
-    return getApi().getActiveInventoryItemSelection();
-  };
+export const getActiveInventoryItemSelection = (
+  profile?: ProfileAppearance,
+): ActiveInventoryItemSelection => {
+  flushDeferredProfilePresentation();
+  return getApi().getActiveInventoryItemSelection(profile);
+};
 
 export const setOwnershipVerifiedSpecialItem = (id: number): void => {
   getApi().setOwnershipVerifiedSpecialItem(id);

@@ -13,6 +13,7 @@ import {
   usernamesForUids,
 } from "./playerMetadataCache";
 import {
+  acceptOwnLookup,
   createPlayerMetadataSessionGuard,
   getPlayerProfileByLoginId,
   isPlayerMetadataWatchOnly,
@@ -151,16 +152,21 @@ export function updatePlayerMetadataWithProfile(
         ) {
           return;
         }
-        const { value: profile } = reconcile(fetched);
+        const { value } = reconcile(fetched);
+        const accepted = own ? acceptOwnLookup(value) : undefined;
+        const profile = accepted ?? value;
         profilesForUids[loginId] = profile;
+        if (accepted) usernamesForUids[loginId] = profile.username ?? "";
         if (profile.emoji !== undefined && own) {
           syncPlayerTutorialProgress(
             profile.completedProblemIds ?? [],
             profile.isTutorialCompleted ?? false,
           );
-          storage.setPlayerEmojiId(profile.emoji);
-          storage.setPlayerEmojiAura(profile.aura ?? "none");
-          storage.setUsername(profile.username ?? "");
+          if (!accepted) {
+            storage.setPlayerEmojiId(profile.emoji);
+            storage.setPlayerEmojiAura(profile.aura ?? "none");
+            storage.setUsername(profile.username ?? "");
+          }
           storage.setPlayerRating(profile.rating ?? 1500);
           storage.setPlayerNonce(profile.nonce ?? -1);
           if (profile.totalManaPoints !== undefined) {
@@ -173,14 +179,14 @@ export function updatePlayerMetadataWithProfile(
             } catch {}
           }
 
+          syncPlayerMiningState(profile);
+          if (accepted) return onSuccess();
           createProfileCosmeticWrites(profile).forEach((field, index) => {
             const baseline = cosmeticBaselines[index];
             if (baseline !== undefined && field.read() === baseline) {
               field.write();
             }
           });
-
-          syncPlayerMiningState(profile);
 
           updatePlayerProfileDisplayName(
             profile.username ?? "",

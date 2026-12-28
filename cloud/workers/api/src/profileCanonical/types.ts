@@ -639,6 +639,7 @@ export type CanonicalMutation =
       kind: "patch-profile-fields";
       current: CanonicalProfileFieldsSnapshot;
       value: CanonicalMutableProfileValue;
+      customizationTarget?: string;
     }
   | {
       kind: "retire-profile-with-redirect";

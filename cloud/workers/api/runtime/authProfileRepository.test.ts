@@ -1,4 +1,5 @@
 import { materializeProfileFixture as materializeCanonicalProfile } from "../test/profileDataBoundaryFixture.ts";
+import { PROFILE_REVISION_HEADER } from "@mons/shared/data-contract";
 import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,8 @@ import {
 } from "../src/authProfileRepository.ts";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import { handleAuthRoute } from "../src/authRoutes.ts";
+import { readSessionIdentityBootstrap } from "../src/sessionBootstrap.ts";
+import { createUsernameRepository } from "../src/usernameRepository.ts";
 import {
   readCanonicalAuthProfileByLogin,
   readCanonicalAuthReadSnapshotByLogin,
@@ -315,6 +318,52 @@ describe("canonical auth profile reads", () => {
           /legacy_fields|auth_method|revision|normalized_value/,
         );
       }
+    }
+  });
+
+  it("returns the same opt-in revision for direct and bundled identity reads in one batch each", async () => {
+    const { loginUid, profileId } = await createProfile({
+      sol: validMethodValues.sol,
+    });
+    await expect(
+      createUsernameRepository(testEnv).editUsername(loginUid, "Updated"),
+    ).resolves.toBe("updated");
+    const snapshot = await readCanonicalProfile(db, profileId);
+    if (!snapshot) throw new Error("missing-canonical-profile");
+    for (const header of [null, "0", "1"]) {
+      const observed = observeDatabase();
+      const environment = { ...testEnv, PROFILE_DB: observed.database };
+      const headers = new Headers();
+      if (header !== null) headers.set(PROFILE_REVISION_HEADER, header);
+      const expected = {
+        ok: true,
+        profile:
+          header === "1"
+            ? { ...snapshot.profile, profileRevision: snapshot.revision }
+            : snapshot.profile,
+      };
+      const response = await handleAuthRoute(
+        new Request("https://api.mons.link/auth/identity", { headers }),
+        environment,
+        { waitUntil() {} },
+        { verifyIdentity: async () => ({ uid: loginUid }) },
+      );
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual(expected);
+      expect(observed.batchQueries).toHaveLength(1);
+      const seed = await readSessionIdentityBootstrap(
+        new Request(
+          "https://api.mons.link/auth/session/refresh?bootstrapIdentity=1",
+          {
+            method: "POST",
+            headers,
+          },
+        ),
+        loginUid,
+        environment,
+      );
+      expect(seed).toEqual(expected);
+      expect(observed.batchQueries).toHaveLength(2);
     }
   });
 

@@ -18,8 +18,10 @@ import {
   type SessionTokenResponse,
 } from "@mons/shared/session-auth";
 import { AuthApiFailure } from "./authErrors.ts";
-import type { ProfileLookupResponse } from "@mons/shared/profiles";
-import { readAuthIdentityProfile } from "./authProfileRepository.ts";
+import {
+  readRequestedAuthIdentity,
+  type AuthIdentityReader,
+} from "./authProfileRepository.ts";
 import {
   GameBootstrapRateLimitFailure,
   readAuthenticatedGameBootstrap,
@@ -38,7 +40,7 @@ type SessionQuery = ApiQuery<
 type Timer = ReturnType<typeof setTimeout> | number;
 
 export type SessionIdentityBootstrapDependencies = {
-  readIdentity?: (uid: string) => Promise<ProfileLookupResponse>;
+  readIdentity?: AuthIdentityReader;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => Timer;
   clearTimer?: (timer: Timer) => void;
@@ -106,10 +108,12 @@ export async function readSessionIdentityBootstrap(
   try {
     if (request.signal.aborted) return unavailable();
     const result = await Promise.race([
-      (
-        dependencies.readIdentity ||
-        ((uid) => readAuthIdentityProfile(env.PROFILE_DB, uid))
-      )(uid),
+      readRequestedAuthIdentity(
+        request,
+        env.PROFILE_DB,
+        uid,
+        dependencies.readIdentity,
+      ),
       cancellation,
     ]);
     if (

@@ -1,5 +1,7 @@
 import type {
   CardBackgroundId,
+  MonSelectionKind,
+  StickerSlot,
   CardSubtitleId,
   ProfileCounter,
   SelectedMons,
@@ -9,6 +11,7 @@ import type { Aura } from "@mons/shared/appearance";
 import type {
   LeaderboardReadType,
   ProfileCustomizationUpdateRequest,
+  ProfileCustomizationValue,
   ReadablePlayerProfile,
 } from "@mons/shared/profiles";
 import type { UsernameEditResponse } from "@mons/shared/usernames";
@@ -19,8 +22,9 @@ import type { PlayerProfile } from "./connectionModels";
 import { resolvePlayerProfileWithRetry } from "./playerProfileLookup";
 import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 import {
-  applyRating,
   captureRatingRead,
+  hasNewerPresentation,
+  mergeProfilePresentation,
   rememberServerRating,
 } from "../utils/playerRatings";
 
@@ -50,6 +54,7 @@ export type ProfileClientDependencies = {
   ) => Required<MatchRatingStats> | null;
   getStoredEmojiAura: () => Aura;
   invalidateInitialIdentity: () => void;
+  saveProfileEdit?: typeof import("./ownProfilePresentation").saveProfileEdit;
   api: ProfileClientApi;
   wait: (milliseconds: number) => Promise<void>;
 };
@@ -63,7 +68,6 @@ export class ProfileClient {
     Promise<PlayerProfile[]>
   >();
   private profileGeneration = 0;
-
   constructor(dependencies: ProfileClientDependencies) {
     this.dependencies = dependencies;
   }
@@ -167,9 +171,15 @@ export class ProfileClient {
           const { value, fromVerified } = ratings.reconcile(profile, saved);
           const identity = this.dependencies.getVerifiedProfile?.();
           rememberServerRating(profile, value, identity);
-          if (identity?.id !== profile.id || !ratings.predates(identity))
-            return value;
-          return fromVerified ? identity : applyRating(identity, value);
+          if (!identity || !hasNewerPresentation(identity, value)) return value;
+          const merged: PlayerProfile = mergeProfilePresentation(
+            value,
+            identity,
+          );
+          merged.eth = identity.eth;
+          merged.sol = identity.sol;
+          if (fromVerified && identity.win === undefined) delete merged.win;
+          return merged;
         },
       },
       isCurrent,
@@ -216,28 +226,53 @@ export class ProfileClient {
     try {
       await this.dependencies.ensureAuthenticated();
       const tokenProvider = this.dependencies.getUserBoundAuthTokenProvider();
-      const result = await this.dependencies.api.editUsernameViaApi(
-        username,
-        tokenProvider,
-      );
-      tokenProvider.assertCurrentUser();
-      if (result.ok) this.dependencies.invalidateInitialIdentity();
-      return result;
+      const user = this.dependencies.getCurrentUser();
+      const profileId = this.dependencies.getLocalProfileId();
+      const save = async () => {
+        const result = await this.dependencies.api.editUsernameViaApi(
+          username,
+          tokenProvider,
+        );
+        tokenProvider.assertCurrentUser();
+        if (result.ok) this.dependencies.invalidateInitialIdentity();
+        return result;
+      };
+      return await (user && profileId && this.dependencies.saveProfileEdit
+        ? this.dependencies.saveProfileEdit(
+            user,
+            profileId,
+            { field: "username", value: username || null },
+            save,
+          )
+        : save());
     } catch (error) {
+      if (error instanceof Error && error.message === "profile-edit-superseded")
+        return {
+          ok: false,
+          validationError:
+            "Your name changed elsewhere. Reopen the editor to try again.",
+        };
       console.error("Error editing username:", error);
       throw error;
     }
   }
 
-  public updateStoredEmoji(newId: number, aura: Aura | undefined): void {
+  public updateStoredEmoji(
+    newId: number,
+    aura: Aura | undefined,
+    onSaved?: () => void,
+  ): void {
     const storedAura = aura ?? this.dependencies.getStoredEmojiAura();
-    this.updateCustomField({
-      field: "emojiAndAura",
-      value: {
-        emoji: newId,
-        aura: storedAura,
+    this.updateCustomField(
+      {
+        field: "emojiAndAura",
+        value: {
+          emoji: newId,
+          aura: storedAura,
+        },
       },
-    });
+      onSaved,
+    );
   }
 
   public updateCardBackgroundId(newId: CardBackgroundId): void {
@@ -254,12 +289,23 @@ export class ProfileClient {
     }
   }
 
-  public updateProfileMons(mons: SelectedMons | null): void {
-    this.updateCustomField({ field: "profileMons", value: mons });
+  public updateProfileMons(
+    mons: SelectedMons | null,
+    slot?: MonSelectionKind,
+  ): void {
+    this.updateCustomField({
+      field: "profileMons",
+      value: mons,
+      ...(slot && { slot }),
+    });
   }
 
-  public updateCardStickers(stickers: StickerMap): void {
-    this.updateCustomField({ field: "cardStickers", value: stickers });
+  public updateCardStickers(stickers: StickerMap, slot?: StickerSlot): void {
+    this.updateCustomField({
+      field: "cardStickers",
+      value: stickers,
+      ...(slot && { slot }),
+    });
   }
 
   public updateCompletedProblems(ids: string[]): void {
@@ -270,7 +316,10 @@ export class ProfileClient {
     this.updateCustomField({ field: "tutorialCompleted", value: completed });
   }
 
-  private updateCustomField(request: ProfileCustomizationUpdateRequest): void {
+  private updateCustomField(
+    request: ProfileCustomizationUpdateRequest,
+    onSaved?: () => void,
+  ): void {
     const profileId = this.dependencies.getLocalProfileId();
     if (profileId === null) {
       return;
@@ -281,11 +330,40 @@ export class ProfileClient {
     } catch {
       return;
     }
-    void this.dependencies.api
-      .updateProfileCustomizationViaApi(request, tokenProvider)
-      .then(() => {
+    const user = this.dependencies.getCurrentUser();
+    const save = async (
+      ifCurrent?: ProfileCustomizationValue,
+      ifProfileRevision?: number,
+    ) => {
+      const result =
+        await this.dependencies.api.updateProfileCustomizationViaApi(
+          ifCurrent === undefined
+            ? request
+            : {
+                ...request,
+                ifCurrent,
+                ...(ifProfileRevision !== undefined && {
+                  ifProfileRevision,
+                  ifProfileId: profileId,
+                }),
+              },
+          tokenProvider,
+        );
+      tokenProvider.assertCurrentUser?.();
+      return result;
+    };
+    const pending =
+      user &&
+      this.dependencies.saveProfileEdit &&
+      request.field !== "tutorialCompleted" &&
+      request.field !== "completedProblems"
+        ? this.dependencies.saveProfileEdit(user, profileId, request, save)
+        : save();
+    void pending
+      .then((result) => {
         tokenProvider.assertCurrentUser?.();
         this.dependencies.invalidateInitialIdentity();
+        if (result.ok) onSaved?.();
       })
       .catch(() => undefined);
   }

@@ -15,6 +15,7 @@ import {
   handleModalKeyDown,
 } from "../SharedModalComponents";
 import { connection } from "../../connection/connection";
+import { getOwnProfilePresentation } from "../../connection/ownProfileStore";
 import { formatAuthCooldownErrorMessage } from "../../connection/authCooldownErrors";
 import { storage } from "../../utils/storage";
 import { updateProfileDisplayName } from "./profileUiPort";
@@ -639,11 +640,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             clearAppleSignInTransientState();
             clearAppleIntent();
           }
-          updateProfileDisplayName(
-            storage.getUsername(""),
-            storage.getEthAddress(""),
-            storage.getSolAddress(""),
-          );
+          if (!getOwnProfilePresentation(storage.getProfileId("")))
+            updateProfileDisplayName(
+              storage.getUsername(""),
+              storage.getEthAddress(""),
+              storage.getSolAddress(""),
+            );
           if (method === "eth" || method === "sol") {
             resetNftCache();
             storage.setReactionExtraStickerCache(null);

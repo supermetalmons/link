@@ -5,6 +5,8 @@ registerTypeScriptTestHooks();
 const { InviteMetadataState } =
   await import("../../src/connection/inviteMetadataState.ts");
 const { MoveDelivery } = await import("../../src/connection/moveDelivery.ts");
+const { OwnProfileStore } =
+  await import("../../src/connection/ownProfileStore.ts");
 const { Connection } =
   await import("../../src/connection/connectionRuntime.ts");
 
@@ -93,6 +95,9 @@ export function createTestConnection(overrides = {}) {
     incrementLifecycleCounter() {},
     decrementLifecycleCounter() {},
     didDeferMatchResult() {},
+    rememberOwnLookup() {},
+    ownProfileStore: new OwnProfileStore(),
+    saveProfileEdit: (_user, _id, _edit, save) => save(),
     setMatchRepairStalled() {},
     profilesForUids: {},
     storage: {},

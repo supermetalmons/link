@@ -25,69 +25,35 @@ type ShinyCardValues = {
   subtitle: CardSubtitleId;
 } & SelectedMons & { [Slot in StickerSlot]: StickerName<Slot> | undefined };
 
-export type ShinyCardChange = {
-  [Type in keyof ShinyCardValues]: {
+type CardField = keyof ShinyCardValues;
+export type ShinyCardChange<K extends CardField = CardField> = {
+  [Type in K]: {
     readonly contentType: Type;
     readonly value: ShinyCardValues[Type];
   };
-}[keyof ShinyCardValues];
+}[K];
 
-export type ShinyCardEdit = {
-  [Type in keyof ShinyCardValues]: {
+type EditFor<Fields, K extends keyof Fields> = {
+  [Type in K]-?: {
     readonly contentType: Type;
-    readonly value: ShinyCardValues[Type];
-    readonly undo: UndoIntent<ShinyCardValues[Type]>;
+    readonly value: Fields[Type];
+    readonly undo: UndoIntent<Fields[Type]>;
   };
-}[keyof ShinyCardValues];
+}[K];
 
+export type ShinyCardEdit<K extends CardField = CardField> = EditFor<
+  ShinyCardValues,
+  K
+>;
 export type ShinyCardUndoEntry = ShinyCardChange;
 
-export const getShinyCardUndoEntry = (
-  edit: ShinyCardEdit,
-): ShinyCardUndoEntry | null => {
-  if (edit.undo.kind === "skip") return null;
-
-  switch (edit.contentType) {
-    case "profileCounter":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "emojiAndAura":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "bg":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "subtitle":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "demon":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "angel":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "drainer":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "spirit":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "mystic":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "big-mon-top-right":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "bottom-left":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "bottom-right":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "mana":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "middle-left":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "middle-right":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "mini-logo":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    case "type-logo":
-      return { contentType: edit.contentType, value: edit.undo.value };
-    default: {
-      const unhandled: never = edit;
-      return unhandled;
-    }
-  }
-};
+export function getShinyCardUndoEntry<K extends CardField>(
+  edit: ShinyCardEdit<K>,
+): ShinyCardChange<K> | null {
+  return edit.undo.kind === "skip"
+    ? null
+    : { contentType: edit.contentType, value: edit.undo.value };
+}
 
 export class ProfileScopedUndoHistory {
   private profileId: string | null = null;
@@ -115,105 +81,40 @@ export class ProfileScopedUndoHistory {
     return this.entries.pop();
   }
 
+  discard(...fields: CardField[]): void {
+    if (fields.length)
+      this.entries = this.entries.filter(
+        ({ contentType }) => !fields.includes(contentType),
+      );
+  }
+
   get size(): number {
     return this.entries.length;
   }
 }
 
-export function createMonCardEdit(
-  kind: MonSelectionKind,
+export function createMonCardEdit<K extends MonSelectionKind>(
+  kind: K,
   current: SelectedMons,
   next: SelectedMons,
-): ShinyCardEdit {
-  switch (kind) {
-    case "demon":
-      return {
-        contentType: kind,
-        value: next[kind],
-        undo: { kind: "record", value: current[kind] },
-      };
-    case "angel":
-      return {
-        contentType: kind,
-        value: next[kind],
-        undo: { kind: "record", value: current[kind] },
-      };
-    case "drainer":
-      return {
-        contentType: kind,
-        value: next[kind],
-        undo: { kind: "record", value: current[kind] },
-      };
-    case "spirit":
-      return {
-        contentType: kind,
-        value: next[kind],
-        undo: { kind: "record", value: current[kind] },
-      };
-    case "mystic":
-      return {
-        contentType: kind,
-        value: next[kind],
-        undo: { kind: "record", value: current[kind] },
-      };
-  }
+): EditFor<SelectedMons, K> {
+  return {
+    contentType: kind,
+    value: next[kind],
+    undo: { kind: "record", value: current[kind] },
+  };
 }
 
-export function createStickerCardEdit(
-  slot: StickerSlot,
+export function createStickerCardEdit<K extends StickerSlot>(
+  slot: K,
   current: StickerMap,
   next: StickerMap,
-): ShinyCardEdit {
-  switch (slot) {
-    case "big-mon-top-right":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "bottom-left":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "bottom-right":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "mana":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "middle-left":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "middle-right":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "mini-logo":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-    case "type-logo":
-      return {
-        contentType: slot,
-        value: next[slot],
-        undo: { kind: "record", value: current[slot] },
-      };
-  }
+): EditFor<StickerMap, K> {
+  return {
+    contentType: slot,
+    value: next[slot],
+    undo: { kind: "record", value: current[slot] },
+  };
 }
 
 export const isInventoryEmojiId = (

@@ -4,6 +4,7 @@ import type { PlayerProfile } from "../connection/connectionModels";
 export type PlayerMetadataRuntime = {
   createSessionGuard(): () => boolean;
   getProfileByLoginId(loginId: string): Promise<PlayerProfile>;
+  acceptOwnLookup?(profile: PlayerProfile): PlayerProfile | undefined;
   updateEmojiAndAuraIfNeeded(
     emojiId: number,
     aura: Aura | undefined,
@@ -43,6 +44,9 @@ export const createPlayerMetadataSessionGuard = (): (() => boolean) =>
 export const getPlayerProfileByLoginId = (
   loginId: string,
 ): Promise<PlayerProfile> => getRuntime().getProfileByLoginId(loginId);
+
+export const acceptOwnLookup = (profile: PlayerProfile) =>
+  getRuntime().acceptOwnLookup?.(profile);
 
 export const updatePlayerEmojiAndAura = (
   emojiId: number,

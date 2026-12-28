@@ -16,6 +16,9 @@ import { TopRightControls } from "./ui/TopRightControls";
 import { closeAllKindsOfPopups } from "./ui/controls/menuPort";
 import { useAuthStatus } from "./connection/authentication";
 import { connection } from "./connection/connection";
+import { ownProfileStore } from "./connection/ownProfileStore";
+import { bindOwnProfilePresentation } from "./connection/ownProfilePresentation";
+import { sessionAuth } from "./session/sessionAuth";
 import BottomControls from "./ui/BottomControls";
 import { isMobile } from "./utils/misc";
 import { preventTouchstartIfNeeded } from "./runtime/touchInputGuard";
@@ -47,6 +50,7 @@ import { bindMiningConnection } from "./island/miningConnectionPort";
 import {
   didClickAndChangePlayerEmoji,
   didUpdateIdCardMons,
+  refreshPlayerRatings,
   setAnimatedMonsEnabled,
   updateEmojiAndAuraIfNeeded,
 } from "./game/board";
@@ -65,6 +69,12 @@ import { bindShinyCardRuntime } from "./ui/shinyCardRuntimePort";
 import { bindTutorialPersistence } from "./content/tutorialPersistencePort";
 
 bindGameConnection(connection);
+bindOwnProfilePresentation(
+  () => sessionAuth.currentUser,
+  () => connection.getSameProfilePlayerUid(),
+  { didUpdateIdCardMons, refreshPlayerRatings, updateEmojiAndAuraIfNeeded },
+  getWatchOnlySnapshot,
+);
 bindMiningConnection(connection);
 bindTutorialPersistence({
   updateCompletedProblems: (problemIds) =>
@@ -75,6 +85,12 @@ bindTutorialPersistence({
 bindPlayerMetadataRuntime({
   createSessionGuard: () => connection.createPlayerMetadataGuard(),
   getProfileByLoginId: (loginId) => connection.getProfileByLoginId(loginId),
+  acceptOwnLookup: (profile) => {
+    const user = sessionAuth.currentUser;
+    return user && ownProfileStore.get(profile.id)
+      ? ownProfileStore.acceptLookup(user, profile)
+      : undefined;
+  },
   updateEmojiAndAuraIfNeeded,
   isWatchOnly: getWatchOnlySnapshot,
   updateProfileDisplayName,
@@ -94,8 +110,9 @@ bindShinyCardRuntime({
   updateProfileCounter: (counter) => connection.updateProfileCounter(counter),
   updateCardBackgroundId: (id) => connection.updateCardBackgroundId(id),
   updateCardSubtitleId: (id) => connection.updateCardSubtitleId(id),
-  updateProfileMons: (mons) => connection.updateProfileMons(mons),
-  updateCardStickers: (stickers) => connection.updateCardStickers(stickers),
+  updateProfileMons: (mons, slot) => connection.updateProfileMons(mons, slot),
+  updateCardStickers: (stickers, slot) =>
+    connection.updateCardStickers(stickers, slot),
   didClickAndChangePlayerEmoji,
   didUpdateIdCardMons,
 });

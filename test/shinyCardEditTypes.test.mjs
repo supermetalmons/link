@@ -35,7 +35,13 @@ import type {
   UndoIntent,
 } from "../../src/ui/shinyCardModels";
 import type { ShinyCardSession } from "../../src/ui/shinyCardSession";
+import { createMonCardEdit, createStickerCardEdit, getShinyCardUndoEntry } from "../../src/ui/shinyCardModels";
+import type { SelectedMons, StickerMap } from "@mons/shared/appearance";
 import { MonType } from "../../src/utils/namedMons";
+declare const mons: SelectedMons;
+declare const stickers: StickerMap;
+createMonCardEdit("demon", mons, mons) satisfies ShinyCardEdit<"demon">;
+getShinyCardUndoEntry(createStickerCardEdit("mana", stickers, {})) satisfies ShinyCardChange<"mana"> | null;
 declare function acceptChange(change: ShinyCardChange): void;
 declare function acceptEdit(edit: ShinyCardEdit): void;
 declare function acceptUndo(entry: ShinyCardUndoEntry): void;
@@ -94,6 +100,7 @@ const validSource =
         `acceptEdit(${skip});`,
         `acceptUndo(${change});`,
         `history.enqueue("owner", "owner", ${change});`,
+        `history.discard(${contentType});`,
         `emit(${record});`,
         `session.applyPresentationChange(${change});`,
       ].join("\n");
@@ -197,9 +204,22 @@ test("card edit contracts reject mismatched payloads, undo values, and uncorrela
     ],
     ["invalid restore", 'acceptUndo({ contentType: "bg", value: "7" });'],
     [
+      "wrong monster selection",
+      'createMonCardEdit("demon", mons, { ...mons, demon: 3 });',
+    ],
+    [
+      "wrong sticker slot",
+      'createStickerCardEdit("mana", stickers, { mana: "heart" });',
+    ],
+    [
+      "uncorrelated undo extraction",
+      'getShinyCardUndoEntry({ contentType: uncertainKind, value: uncertainValue, undo: { kind: "skip" } });',
+    ],
+    [
       "invalid history entry",
       'history.enqueue("owner", "owner", { contentType: "mana", value: 2 });',
     ],
+    ["unsupported Undo field", 'history.discard("unknown");'],
     ["old history tuple", 'acceptUndo(["bg", 7]);'],
     [
       "invalid session callback",

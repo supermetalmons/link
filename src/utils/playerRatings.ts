@@ -1,10 +1,16 @@
+import type { ProfileAppearance } from "@mons/shared/appearance";
 import type { MatchRatingStats } from "@mons/shared/ratings";
 import type { PlayerProfile } from "../connection/connectionModels";
 
 type Profile = Pick<PlayerProfile, keyof MatchRatingStats>;
 type Snapshot = Required<MatchRatingStats>;
 type RatingListener = (stats: Snapshot) => void;
-type Read = { order: number; knownRevision: number };
+type Read = {
+  order: number;
+  knownRevision: number;
+  presentationOrder?: number;
+  presentationRevision?: number;
+};
 
 const ratings = new Map<string, MatchRatingStats>();
 const listeners = new Set<RatingListener>();
@@ -63,6 +69,83 @@ function order(profile: Profile) {
   return reads.get(profile)?.order ?? 0;
 }
 
+export function nextProfileOrder() {
+  return ++sequence;
+}
+
+export function presentationOrder(profile: Profile) {
+  const read = reads.get(profile);
+  return read?.presentationOrder ?? read?.order ?? 0;
+}
+
+// A rating overlay can replace profileRevision without changing the appearance.
+export function presentationRevision(profile: Profile) {
+  return (
+    reads.get(profile)?.presentationRevision ?? profile.profileRevision ?? 0
+  );
+}
+
+// A cosmetic acknowledgement advances appearance without certifying rating data.
+export function recordPresentationWrite(
+  profile: PlayerProfile,
+  revision?: number,
+) {
+  const read = reads.get(profile);
+  reads.set(profile, {
+    order: read?.order ?? 0,
+    knownRevision: read?.knownRevision ?? 0,
+    presentationOrder: nextProfileOrder(),
+    presentationRevision: revision ?? presentationRevision(profile),
+  });
+}
+
+export function hasNewerPresentation(next: Profile, current: Profile) {
+  if (next.id !== current.id) return false;
+  const incoming = presentationRevision(next);
+  const existing = presentationRevision(current);
+  const nextOrder = presentationOrder(next);
+  const currentOrder = presentationOrder(current);
+  // Only legacy responses need the order in which reads began.
+  if ((!incoming || !existing) && (nextOrder || currentOrder))
+    return nextOrder > currentOrder;
+  return incoming > existing;
+}
+
+export function profilePresentation(
+  source: PlayerProfile,
+): ProfileAppearance & Pick<PlayerProfile, "username"> {
+  return {
+    username: source.username,
+    emoji: source.emoji,
+    aura: source.aura,
+    cardBackgroundId: source.cardBackgroundId,
+    cardSubtitleId: source.cardSubtitleId,
+    cardStickers: source.cardStickers,
+    profileCounter: source.profileCounter,
+    profileMons: source.profileMons,
+  };
+}
+
+export function mergeProfilePresentation<T extends PlayerProfile>(
+  profile: T,
+  source: PlayerProfile = profile,
+): T {
+  const merged =
+    source === profile
+      ? { ...profile }
+      : { ...profile, ...profilePresentation(source) };
+  const read = reads.get(profile);
+  const nextOrder = presentationOrder(source);
+  if (read || nextOrder || presentationRevision(source))
+    reads.set(merged, {
+      order: read?.order ?? 0,
+      knownRevision: read?.knownRevision ?? 0,
+      presentationOrder: nextOrder,
+      presentationRevision: presentationRevision(source),
+    });
+  return merged;
+}
+
 function confirmsRating(next: Profile, cached: Profile) {
   return (
     next.profileRevision !== undefined &&
@@ -79,7 +162,12 @@ export function isNewerRating(next: Profile, current: Profile) {
   const incoming = next.profileRevision;
   const existing = current.profileRevision;
   if (incoming !== undefined && existing !== undefined)
-    return incoming > existing;
+    return (
+      incoming > existing ||
+      (incoming === existing &&
+        current.win === undefined &&
+        next.win !== undefined)
+    );
   if (hasNewerCounters(next, current)) return true;
   // An unversioned response supersedes revisions already seen when its request began.
   if (
@@ -204,7 +292,7 @@ export function captureRatingRead(
   saved?: Snapshot | null,
   verified?: () => Profile | undefined,
 ) {
-  const startedAt = ++sequence;
+  const startedAt = nextProfileOrder();
   const knownRatings = new Map(ratings);
   function reconcile<T extends Profile>(profile: T, stored?: Snapshot | null) {
     if (order(profile) > startedAt)
@@ -216,7 +304,12 @@ export function captureRatingRead(
         ? (previous.profileRevision ?? 0)
         : 0,
     );
-    reads.set(profile, { order: startedAt, knownRevision });
+    const revision = presentationRevision(profile);
+    reads.set(profile, {
+      order: startedAt,
+      knownRevision,
+      presentationRevision: revision,
+    });
     const owner = verified?.();
     const cached = owner?.id === profile.id && getNewerRating(profile);
     const candidate =
@@ -229,7 +322,12 @@ export function captureRatingRead(
     if (local) {
       current = applyRating(profile, local);
       const read = reads.get(owner);
-      if (read) reads.set(current, read);
+      if (read)
+        reads.set(current, {
+          ...read,
+          presentationOrder: startedAt,
+          presentationRevision: revision,
+        });
     }
     const latest = getNewerRating(current, stored);
     if (
@@ -238,13 +336,15 @@ export function captureRatingRead(
       isNewerRating(profile, latest)
     )
       return { value: profile, fromVerified: false };
+    if (local && owner.win === undefined) delete current.profileRevision;
     return {
       value: latest ? applyRating(current, latest) : current,
       fromVerified: !!local && !latest,
     };
   }
   return {
-    predates: (identity: Profile) => order(identity) > startedAt,
+    predatesPresentation: (identity: Profile) =>
+      presentationOrder(identity) > startedAt,
     reconcile,
     publish<T extends MatchRatingStats>(profile: T, stored?: Snapshot | null) {
       const { value } = reconcile(profile, stored);
