@@ -97,11 +97,61 @@ export async function startBrowser(server, options = {}) {
   return { browser, origin, close: () => resources.disposeAsync() };
 }
 
+/** @param {() => Promise<void>} close @returns {Promise<never>} */
+async function rejectLateLaunch(close) {
+  await close();
+  throw new Error("browser-suite-closed");
+}
+
 /** @param {TestServer} server */
 export async function startSharedBrowser(server) {
   const session = await startBrowser(server);
+  if (suiteCleanup.disposed) return rejectLateLaunch(session.close);
   suiteCleanup.defer(session.close);
   return session;
+}
+
+/**
+ * @template {Awaited<ReturnType<typeof startBrowser>>} Session
+ * @param {() => Promise<Session>} launch
+ */
+export function createSharedBrowser(launch) {
+  /** @type {Promise<Session> | undefined} */
+  let shared;
+  let cleanup = Promise.resolve();
+
+  async function open() {
+    await cleanup;
+    if (suiteCleanup.disposed) throw new Error("browser-suite-closed");
+    const session = await launch();
+    const { browser, close } = session;
+    if (suiteCleanup.disposed) return rejectLateLaunch(close);
+    if (!browser.isConnected()) {
+      await close();
+      throw new Error("browser-disconnected-during-launch");
+    }
+    /** @type {Promise<void> | undefined} */
+    let closing;
+    function disconnected() {
+      shared = undefined;
+      closing = close();
+      cleanup = closing.catch(() => {});
+    }
+    browser.once("disconnected", disconnected);
+    suiteCleanup.defer(() => {
+      browser.off("disconnected", disconnected);
+      return closing ?? close();
+    });
+    return session;
+  }
+
+  return () => {
+    shared ??= open().catch((error) => {
+      shared = undefined;
+      throw error;
+    });
+    return shared;
+  };
 }
 
 /**

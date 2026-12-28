@@ -101,7 +101,13 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 `check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`).
 
-The browser smoke tests exercise session restoration, spectator recovery, reconnects, match teardown, navigation, automatch, menu bindings and prize layout. They use local fixtures and run against the working tree even when benchmark or build overrides are set. The smoke command rejects Node test filters and sharding. Run individual suites directly with `node --test` for filtered debugging.
+## Browser tests
+
+Game tests live in feature suites under `test/`. To run only the profile reconnect cases, use `node --test test/profileReconnect.browser.mjs` after generating the runtime. Each game suite shares a server and Chromium process. Each call to [`fixture`](test/support/gameFixture.ts) creates a fresh browser context and [simulated game room](test/support/gameRoom.ts). Open additional tabs in that context when a test needs shared storage.
+
+The startup benchmark stays in `test/gameLoading.browser.mjs`. Set `MONS_LOADING_BENCHMARK=1` and point `MONS_LOADING_BUILD` at the built frontend directory containing `index.html` to run it. Each sample starts its own server and browser.
+
+The browser smoke tests exercise session restoration, spectator recovery, reconnects, match teardown, navigation, automatch, menu bindings and prize layout. They use local fixtures and run against the working tree even when benchmark or build overrides are set. The smoke command rejects Node test filters and sharding.
 
 To include a case, mark it with `smoke: true` using `browserTest` from `test/support/browserTest.ts` and include its suite in `test:browser:smoke:core`. The runner checks that every listed file exists before starting any suite. Each suite must report at least one passing smoke test. The gate rejects missing results, failed tests, and any test or suite marked `skip`, `todo`, or `expectFailure`.
 

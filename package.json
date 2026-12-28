@@ -33,7 +33,7 @@
     "test:client:core": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/*.test.mjs",
     "test:browser": "npm run generate:runtime && node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test --test-concurrency=1 test/*.browser.mjs",
     "test:browser:smoke": "npm run generate:runtime && npm run test:browser:smoke:core --",
-    "test:browser:smoke:core": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON test/support/runBrowserSmoke.ts test/authIdentityBootstrap.browser.mjs test/gameLoading.browser.mjs test/bottomControls.browser.mjs test/topRightControls.browser.mjs test/eventPrizeSelection.browser.mjs",
+    "test:browser:smoke:core": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON test/support/runBrowserSmoke.ts test/authIdentityBootstrap.browser.mjs test/inviteAdmission.browser.mjs test/matchRecovery.browser.mjs test/gameRematches.browser.mjs test/bottomControls.browser.mjs test/topRightControls.browser.mjs test/eventPrizeSelection.browser.mjs",
     "check": "npm run generate:runtime && npm run types:api && npm run check:client:core",
     "check:client:core": "npm run lint && npm run typecheck && npm run typecheck:client-tests:core && npm run typecheck:config && npm run test:client:core",
     "build": "npm run check:runtime && npm run check:client:core && vite build",

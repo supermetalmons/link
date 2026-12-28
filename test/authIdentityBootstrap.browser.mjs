@@ -1,4 +1,8 @@
-import { createBrowserViteServer, startBrowser } from "./browserViteServer.mjs";
+import {
+  createBrowserViteServer,
+  createSharedBrowser,
+  startBrowser,
+} from "./browserViteServer.mjs";
 import {
   canonicalAppearance,
   canonicalEvent,
@@ -8,29 +12,22 @@ import { readFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { extname, resolve } from "node:path";
 import { browserTest as test } from "./support/browserTest.ts";
-import { Game } from "mons-rules";
+import {
+  deferred,
+  guestId,
+  jsonRecord,
+  present,
+  record as matchRecord,
+} from "./support/gameData.ts";
+import {
+  fixtureSessionId,
+  seedSession,
+  sessionTokenResponse,
+} from "./support/browserSession.ts";
 import { eventSnapshotEtag } from "@mons/shared/events";
 
-/** @template Value @param {Value} value @returns {NonNullable<Value>} */
-function present(value) {
-  assert.ok(value !== null && value !== undefined);
-  return value;
-}
-/** @param {unknown} value @returns {Record<string, unknown>} */
-function jsonRecord(value) {
-  assert.ok(
-    value !== null && typeof value === "object" && !Array.isArray(value),
-  );
-  return /** @type {Record<string, unknown>} */ (value);
-}
-/** @param {unknown} value @returns {string} */
-function stringValue(value) {
-  assert.ok(typeof value === "string");
-  return value;
-}
 const buildDirectory = process.env.MONS_IDENTITY_BUILD;
 const uid = "u".repeat(28);
-const guestId = "g".repeat(28);
 const inviteId = "IdentityBootstrapGame";
 const eventId = "identity-bootstrap-event";
 const cachedName = "CachedBeforeVerification";
@@ -63,20 +60,6 @@ const presentationProfile = {
   profileCounter: "mp",
   profileMons: { demon: 0, angel: 0, drainer: 0, spirit: 0, mystic: 0 },
 };
-const fen = new Game({ variant: "Classic" }).toFen();
-/** @param {"white" | "black"} color @returns {import("@mons/shared/game-sessions").GameSessionMatch} */
-const matchRecord = (color) => ({
-  schemaVersion: 1,
-  version: 2,
-  color,
-  emojiId: 1,
-  aura: "none",
-  gameVariant: "Classic",
-  fen,
-  status: "active",
-  flatMovesString: "",
-  timer: { state: "idle" },
-});
 /**
  * @typedef {import("@mons/shared/game-bootstrap").ReadGameBootstrapResponse} IdentityGameFixture
  * @typedef {{path: string, query: string, method: string, body: Record<string, unknown> | undefined}} IdentityRequest
@@ -122,9 +105,6 @@ const eventSeed = {
   etag: eventSnapshotEtag(eventId, 1),
   bookmark: "mons-d1-v1:11111111-1111-4111-8111-111111111111:identity",
 };
-
-/** @returns {PromiseWithResolvers<void>} */
-const deferred = () => Promise.withResolvers();
 
 /** @template Value @param {Promise<Value>} promise @returns {Promise<Value>} */
 async function withinDeadline(promise) {
@@ -190,6 +170,11 @@ async function createIdentityServer() {
   });
   return { server, appPath };
 }
+
+const sharedBrowser = createSharedBrowser(async () => {
+  const { server, appPath } = await createIdentityServer();
+  return { ...(await startBrowser(server)), appPath };
+});
 
 /** @param {(context: IdentityFixtureContext) => Promise<void>} run @param {IdentityOptions} [options] */
 async function fixture(
@@ -279,12 +264,11 @@ async function fixture(
   if (!holdApp) appGate.resolve();
   if (!holdSession) sessionGate.resolve();
   if (!holdIdentity) identityGate.resolve();
-  const { server, appPath } = await createIdentityServer();
-  const { browser, origin, close } = await startBrowser(server);
+  const { browser, origin, appPath } = await sharedBrowser();
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 1000 },
+  });
   try {
-    const context = await browser.newContext({
-      viewport: { width: 1280, height: 1000 },
-    });
     context.setDefaultTimeout(20_000);
     await context.routeWebSocket(/wss:\/\/api\.mons\.link\/.*/, (socket) => {
       if (!unpaired || !socket.url().includes("/metadata/socket")) return;
@@ -344,22 +328,11 @@ async function fixture(
       /** @type {unknown} */
       let json;
       if (/^\/auth\/session\/(anonymous|refresh)$/.test(url.pathname)) {
-        const sessionId = url.pathname.endsWith("/anonymous")
-          ? stringValue(jsonRecord(body).sessionId)
-          : stringValue(present(request.headers().authorization).split(".")[1]);
-        if (url.pathname.endsWith("/anonymous")) sessions.add(sessionId);
-        assert.ok(sessions.has(sessionId));
+        const sessionId = fixtureSessionId(request, sessions);
         sessionRequested.resolve();
         await sessionGate.promise;
-        const exp = Math.floor(Date.now() / 1000) + 300;
         /** @type {Record<string, unknown>} */
-        const sessionResponse = {
-          ok: true,
-          uid,
-          sessionId,
-          accessToken: `header.${Buffer.from(JSON.stringify({ sub: uid, sid: sessionId, iat: exp - 300, exp })).toString("base64url")}.signature`,
-          accessExpiresAtMs: exp * 1000,
-        };
+        const sessionResponse = sessionTokenResponse(sessionId, uid);
         if (
           url.searchParams.get("bootstrapIdentity") === "1" &&
           identity !== "missing"
@@ -578,51 +551,7 @@ async function fixture(
       const sessionId = crypto.randomUUID();
       sessions.add(sessionId);
       await page.goto(`${origin}/__identity-seed`);
-      await page.evaluate(
-        ({ sessionId, uid, cachedName }) =>
-          /** @type {Promise<void>} */ (
-            new Promise((resolve, reject) => {
-              localStorage.setItem("mons:data:v1:loginId", JSON.stringify(uid));
-              localStorage.setItem(
-                "mons:data:v1:profileId",
-                JSON.stringify("cached-before-canonical-merge"),
-              );
-              localStorage.setItem(
-                "mons:data:v1:username",
-                JSON.stringify(cachedName),
-              );
-              const open = indexedDB.open("mons-link-sessions-v1", 1);
-              open.onupgradeneeded = () =>
-                open.result.createObjectStore("state");
-              open.onerror = () => reject(open.error);
-              open.onsuccess = () => {
-                const db = open.result;
-                const transaction = db.transaction("state", "readwrite");
-                transaction.objectStore("state").put(
-                  {
-                    generation: crypto.randomUUID(),
-                    revision: 1,
-                    initialized: true,
-                    session: {
-                      sessionId,
-                      uid,
-                      refreshSecret: "a".repeat(42) + "A",
-                      revokeSecret: "b".repeat(42) + "A",
-                    },
-                    revocations: [],
-                  },
-                  "current",
-                );
-                transaction.oncomplete = () => {
-                  db.close();
-                  resolve();
-                };
-                transaction.onerror = () => reject(transaction.error);
-              };
-            })
-          ),
-        { sessionId, uid, cachedName: storedUsername },
-      );
+      await seedSession(page, sessionId, uid, storedUsername);
     }
     await page.goto(`${origin}${path}`, { waitUntil: "commit" });
     try {
@@ -654,7 +583,7 @@ async function fixture(
     appGate.resolve();
     sessionGate.resolve();
     identityGate.resolve();
-    await close();
+    await context.close();
   }
 }
 

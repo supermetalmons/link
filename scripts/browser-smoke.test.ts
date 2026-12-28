@@ -140,6 +140,52 @@ test("the browser gate requires all selected cases from every suite", async (t) 
     assert.doesNotMatch(result.output, /leaked-server/);
   });
 
+  await t.test(
+    "a timed-out suite awaits cleanup of a late browser launch",
+    () => {
+      const late = join(dir, "late.browser.mjs");
+      const harness = new URL("test/browserViteServer.mjs", root).href;
+      writeFileSync(
+        late,
+        `
+      import { EventEmitter } from "node:events";
+      import { after } from "node:test";
+      import { browserTest as test } from ${JSON.stringify(helper)};
+      import { createSharedBrowser } from ${JSON.stringify(harness)};
+      const ready = Promise.withResolvers();
+      const acquire = createSharedBrowser(async () => {
+        await ready.promise;
+        return {
+          browser: Object.assign(new EventEmitter(), { isConnected: () => true }),
+          async close() {
+            await new Promise(setImmediate);
+            console.log("closed-late-session");
+          },
+        };
+      });
+      after(() => ready.resolve());
+      test("slow launch", { smoke: true, timeout: 30 }, async () => {
+        const watchdog = setTimeout(() => ready.reject(new Error("no teardown")), 2000);
+        try {
+          await acquire();
+        } catch (error) {
+          console.log(error.message);
+        } finally {
+          clearTimeout(watchdog);
+        }
+      });
+      `,
+      );
+      const result = run("", late);
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, /test timed out/);
+      assert.match(
+        result.output,
+        /closed-late-session[\s\S]*browser-suite-closed/,
+      );
+    },
+  );
+
   await t.test("a missing suite prevents the entire run", () => {
     const missing = run("", suite, join(dir, "missing.browser.mjs"));
     assert.equal(missing.status, 1, missing.output);
