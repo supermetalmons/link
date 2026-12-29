@@ -8,6 +8,7 @@ import { Game } from "mons-rules";
 import {
   bootstrap,
   deferred,
+  guestId,
   hostId,
   inviteId,
   present,
@@ -25,11 +26,14 @@ import {
   waitForSilentRetry,
 } from "./support/gameActions.ts";
 import {
+  agreedWager,
   assertCanProposeRematch,
   assertResultPending,
   claimedTurn,
   confirmRejectedResignation,
+  historicalPair,
   holdMatchRepair,
+  rematchWithArchive,
   whiteOpening,
 } from "./support/matchScenarios.ts";
 /** @typedef {import("./support/gameData.ts").MatchSnapshot} MatchSnapshot */
@@ -487,6 +491,50 @@ test(
 );
 
 test(
+  "a flipped history view stays on the opening position when another tab moves",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    const opening = ["l10,5;l9,4", "l9,4;l8,5"];
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        const history = await openHistoryAt(page, 0);
+        await page.getByRole("button", { name: "Flip Board" }).click();
+        const drainer = '#itemsLayer [data-asset-type="drainer"]';
+        const home = page.locator(`${drainer}[x="500"][y="0"]`);
+        const latest = page.locator(`${drainer}[x="600"][y="300"]`);
+        await home.waitFor();
+        publishMatch({
+          revision: 2,
+          hostMatch: whiteOpening([...opening, "l8,5;l7,4"]),
+        });
+        const move = page.getByText("3.", { exact: true });
+        await move.waitFor();
+        assert.equal(await home.isVisible(), true);
+        assert.equal(await latest.count(), 0);
+        assert.equal(
+          await page
+            .locator('[aria-current="step"]')
+            .getByText("0.", { exact: true })
+            .isVisible(),
+          true,
+        );
+        await move.locator("../..").click();
+        await latest.waitFor();
+        await history.click();
+        assert.equal(await latest.isVisible(), true);
+        await page.getByRole("button", { name: "Undo", exact: true }).click();
+        await page.locator(`${drainer}[x="500"][y="200"]`).waitFor();
+      },
+      {
+        healthyCoreSockets: true,
+        initialMatch: { hostMatch: whiteOpening(opening) },
+      },
+    );
+  },
+);
+
+test(
   "a reconnect redraws a selected history entry replaced by another tab",
   {
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
@@ -522,6 +570,49 @@ test(
       {
         healthyCoreSockets: true,
         initialMatch: { hostMatch: whiteOpening(initial) },
+      },
+    );
+  },
+);
+
+test(
+  "a reconnect follows live moves when takebacks remove the selected history entry",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const opening = ["l10,5;l9,4", "l9,4;l8,5", "l8,5;l7,4"];
+    const shortened = [...opening, "z", "z"];
+    await fixture(
+      async ({ page, coreSocketsReady, reconnectHost, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        await openHistoryAt(page, 2);
+        const selected = page.locator('[aria-current="step"]');
+        const drainer = '#itemsLayer [data-asset-type="drainer"]';
+        const undo = page.getByRole("button", { name: "Undo", exact: true });
+        await page.locator(`${drainer}[x="500"][y="800"]`).waitFor();
+        assert.equal(await undo.isEnabled(), false);
+        await reconnectHost({
+          revision: 2,
+          hostMatch: whiteOpening(shortened),
+        });
+        await selected.getByText("1.", { exact: true }).waitFor();
+        await page.locator(`${drainer}[x="400"][y="900"]`).waitFor();
+        assert.equal(await undo.isEnabled(), true);
+        publishMatch({
+          revision: 3,
+          hostMatch: whiteOpening([...shortened, "l9,4;l9,5", "l9,5;l8,4"]),
+        });
+        await selected.getByText("3.", { exact: true }).waitFor();
+        await page.locator(`${drainer}[x="400"][y="800"]`).waitFor();
+        await undo.press("Enter");
+        await selected.getByText("2.", { exact: true }).waitFor();
+        await page.locator(`${drainer}[x="500"][y="900"]`).waitFor();
+      },
+      {
+        healthyCoreSockets: true,
+        initialMatch: { hostMatch: whiteOpening(opening) },
       },
     );
   },
@@ -570,6 +661,553 @@ test(
     );
   },
 );
+
+test(
+  "a spectator keeps a flipped move and both stakes until the approved rematch loads",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const opening = whiteOpening(["l10,5;l9,5", "l9,5;l10,5"]);
+    await fixture(
+      async ({ page, coreSocketsReady, publishNextRematch, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        await installGameStateProbe(page);
+        const winner = page.locator('[data-wager-pile="winner"] img');
+        const selected = page.locator('[aria-current="step"]');
+        const drainer = '#itemsLayer [data-asset-type="drainer"]';
+        const flipped = page.locator(`${drainer}[x="500"][y="0"]`);
+        await winner.nth(5).waitFor();
+        await openHistoryAt(page, 0);
+        await page.getByRole("button", { name: "Flip Board" }).click();
+        await flipped.waitFor();
+        await winner.first().waitFor({ state: "detached" });
+
+        await publishNextRematch({ guestMatch: null, approved: true });
+        const pending = await page.evaluate(() => window.gameStateProbe());
+        assert.equal(pending.context.didConnect, false);
+        assert.equal(pending.selectedMatchId, inviteId);
+        assert.equal(
+          await selected.getByText("0.", { exact: true }).isVisible(),
+          true,
+        );
+        assert.equal(await flipped.isVisible(), true);
+        assert.equal(pending.playerInfo.player.endOfGameMarker, "none");
+        assert.equal(pending.playerInfo.opponent.endOfGameMarker, "none");
+        assert.equal(await winner.count(), 0);
+        for (const side of ["player", "opponent"]) {
+          assert.equal(
+            await page.locator(`[data-wager-pile="${side}"] img`).count(),
+            3,
+          );
+        }
+
+        publishMatch({ revision: 2, guestMatch: whiteOpening(["l10,5;l9,4"]) });
+        await selected.getByText("1.", { exact: true }).waitFor();
+        await page.locator(`${drainer}[x="400"][y="900"]`).waitFor();
+        const live = await page.evaluate(() => window.gameStateProbe());
+        assert.equal(live.selectedMatchId, inviteId + "1");
+        assert.equal(live.context.isWatchOnly, true);
+        assert.equal(live.context.didConnect, true);
+        assert.equal(live.wager, null);
+      },
+      {
+        spectator: true,
+        healthyCoreSockets: true,
+        holdMatchSnapshots: true,
+        initialMatch: { hostMatch: { ...opening, status: "surrendered" } },
+        initialWagers: {
+          [inviteId]: {
+            ...agreedWager,
+            state: "settled",
+            resolved: {
+              winnerId: guestId,
+              loserId: hostId,
+              material: "dust",
+              count: 3,
+              total: 6,
+              resolvedAt: 2,
+            },
+          },
+        },
+      },
+    );
+  },
+);
+
+for (const { name, archive, partial, reconnectAgain } of [
+  { name: "from the live board" },
+  { name: "with an archive open", archive: true },
+  { name: "and picks an archive while it loads", partial: true },
+  {
+    name: "and keeps a later archive choice through another reconnect",
+    partial: true,
+    reconnectAgain: true,
+  },
+]) {
+  test(
+    `a spectator discovers an approved rematch on reconnect ${name}`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const next = inviteId + "2";
+      const guestMatch = whiteOpening(["l10,5;l9,4"]);
+      await fixture(
+        async ({ page, coreSocketsReady }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const state = () => page.evaluate(() => window.gameStateProbe());
+          const openArchive = async () => {
+            await rounds.first().click();
+            await page.waitForFunction(
+              (id) => window.gameStateProbe().selectedMatchId === id,
+              inviteId,
+            );
+          };
+          assert.equal((await state()).context.isGameOver, true);
+          if (archive) await openArchive();
+          const repair = partial && (await holdMatchRepair(page, next));
+          const pair = {
+            ...bootstrap.match,
+            matchId: next,
+            hostMatch: record("black"),
+            guestMatch,
+          };
+          let snapshot = repair ? { ...pair, guestMatch: null } : pair;
+          await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+            route.fulfill({
+              json: {
+                ...bootstrap,
+                viewer: { ...bootstrap.viewer, role: "watch", actorUid: null },
+                metadata: {
+                  ...bootstrap.metadata,
+                  ...rematchWithArchive.initialMetadata,
+                  revision: 2,
+                  hostRematches: { state: "open", indices: [1, 2] },
+                  guestRematches: { state: "open", indices: [1, 2] },
+                },
+                match: snapshot,
+              },
+            }),
+          );
+          const reconnect = () =>
+            page.evaluate(async (id) => {
+              const { connection } =
+                await import("/src/connection/connection.ts");
+              connection.signInIfNeededAndConnectToGame(id, false);
+            }, inviteId);
+          await reconnect();
+          if (repair) {
+            await withinDeadline(repair.requested);
+            const pending = await state();
+            assert.equal(pending.context.didConnect, false);
+            assert.equal(pending.selectedMatchId, inviteId + "1");
+            await openArchive();
+            if (reconnectAgain) {
+              snapshot = { ...pair, revision: 2 };
+              await reconnect();
+            } else await repair.respond({ ...pair, revision: 2 });
+          }
+          await page.waitForFunction((id) => {
+            const { activeMatchId, context } = window.gameStateProbe();
+            return activeMatchId === id && context.didConnect;
+          }, next);
+          if (repair) {
+            assert.equal((await state()).selectedMatchId, inviteId);
+            await rounds.nth(2).click();
+          }
+          const live = await state();
+          assert.equal(live.selectedMatchId, next);
+          assert.equal(live.context.boardViewMode, "activeLive");
+          assert.equal(live.context.isWatchOnly, true);
+          assert.equal(live.context.isGameOver, false);
+          assert.equal(live.playerInfo.player.endOfGameMarker, "none");
+          assert.equal(live.playerInfo.opponent.endOfGameMarker, "none");
+          assert.equal(
+            await page.evaluate(async () => {
+              const { getFenForMoveHistoryIndex } =
+                await import("/src/game/gameController.ts");
+              return getFenForMoveHistoryIndex(1);
+            }),
+            guestMatch.fen,
+          );
+          await page
+            .locator(
+              '#itemsLayer [data-asset-type="drainer"][x="400"][y="900"]',
+            )
+            .waitFor();
+        },
+        {
+          ...rematchWithArchive,
+          spectator: true,
+          initialMatch: {
+            ...rematchWithArchive.initialMatch,
+            hostMatch: { ...record("white"), status: "surrendered" },
+          },
+        },
+      );
+    },
+  );
+}
+
+for (const timing of [
+  "before approval",
+  "after approval",
+  "after the board",
+  "reselected",
+]) {
+  test(
+    `a proposer's archive choice follows the approval timing (${timing})`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          extrasGate,
+          publishMatch,
+          publishMetadata,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const archive = rounds.first();
+          const live = rounds.nth(1);
+          const assertArchive = async () => {
+            const state = await page.evaluate(() => window.gameStateProbe());
+            assert.equal(state.selectedMatchId, inviteId);
+            assert.equal(state.context.boardViewMode, "historicalView");
+            assert.equal(state.playerInfo.player.endOfGameMarker, "victory");
+          };
+          const loadArchive = async () => {
+            extrasGate.resolve();
+            await archive.and(page.locator("button:enabled")).waitFor();
+            await assertArchive();
+          };
+          await page
+            .getByRole("button", { name: "End Match", exact: true })
+            .waitFor();
+          if (timing === "before approval" || timing === "reselected") {
+            await archive.click();
+            await loadArchive();
+          }
+          publishMetadata({
+            revision: 2,
+            guestRematches: { state: "open", indices: [1] },
+          });
+          await live.filter({ hasText: "00" }).waitFor();
+          if (timing !== "before approval") {
+            await archive.click();
+            if (timing === "after approval") await loadArchive();
+            if (timing === "after the board")
+              await archive.and(page.locator("button:disabled")).waitFor();
+          }
+          publishMatch({ revision: 2, guestMatch: record("black") });
+          await page.waitForFunction(
+            () => window.gameStateProbe().context.didConnect,
+          );
+          if (timing !== "before approval") {
+            if (timing === "after the board") await loadArchive();
+            else await assertArchive();
+            await live.click();
+          }
+          await assertBoardAcceptsInput(page);
+        },
+        {
+          ...rematchWithArchive,
+          pendingRematch: true,
+          holdExtras: true,
+          holdMatchSnapshots: true,
+          initialMetadata: { hostColor: "black" },
+          historicalPairs: [
+            {
+              ...historicalPair,
+              ...canonicalScoreMatchPair({ hostColor: "black" }),
+            },
+          ],
+        },
+      );
+    },
+  );
+}
+
+for (const { source, archiveFirst } of [
+  { source: "rematch bootstrap", archiveFirst: true },
+  { source: "rematch bootstrap", archiveFirst: false },
+  { source: "Play Again", archiveFirst: true },
+  { source: "Play Again", archiveFirst: false },
+]) {
+  test(
+    `a player keeps an archive chosen during ${source} when the ${archiveFirst ? "archive" : "rematch"} arrives first`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          sessionBootstrapGate,
+          bootstrapGate,
+          extrasGate,
+          publishNextRematch,
+        }) => {
+          sessionBootstrapGate.resolve();
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const archive = rounds.first();
+          const loadArchive = async () => {
+            extrasGate.resolve();
+            await archive.and(page.locator("button:enabled")).waitFor();
+          };
+          const assertArchive = async () => {
+            const state = await page.evaluate(() => window.gameStateProbe());
+            assert.equal(state.selectedMatchId, inviteId);
+            assert.equal(state.context.boardViewMode, "historicalView");
+          };
+          const proposing = source === "Play Again";
+          const requested = page.waitForRequest(
+            proposing
+              ? "**/rematches/propose"
+              : `**/invites/${inviteId}/bootstrap*`,
+          );
+          if (proposing) {
+            await page.route("**/rematches/propose", async (route) => {
+              if (route.request().method() !== "POST") return route.fallback();
+              await bootstrapGate.promise;
+              return route.fulfill({
+                headers: { "Access-Control-Allow-Origin": "*" },
+                json: {
+                  ok: true,
+                  inviteId,
+                  actorUid: hostId,
+                  matchId: inviteId + "2",
+                  rematches: { state: "open", indices: [1, 2] },
+                  match: record("black"),
+                },
+              });
+            });
+            await page
+              .getByRole("button", { name: "Play Again", exact: true })
+              .click();
+            await requested;
+          }
+          const connected = publishNextRematch();
+          try {
+            if (!proposing) await requested;
+            await rounds.nth(2).waitFor();
+            assert.equal(
+              await page.evaluate(() => window.gameStateProbe().activeMatchId),
+              inviteId + "1",
+            );
+            await archive.click();
+            await archive.and(page.locator("button:disabled")).waitFor();
+            if (archiveFirst) {
+              await loadArchive();
+              await assertArchive();
+            }
+          } finally {
+            bootstrapGate.resolve();
+            await connected;
+          }
+          await page.waitForFunction((id) => {
+            const { activeMatchId, context } = window.gameStateProbe();
+            return activeMatchId === id && context.didConnect;
+          }, inviteId + "2");
+          if (!archiveFirst) await loadArchive();
+          await assertArchive();
+        },
+        {
+          ...rematchWithArchive,
+          holdSessionBootstrap: true,
+          holdBootstrap: true,
+          holdExtras: true,
+          initialMatch: {
+            ...rematchWithArchive.initialMatch,
+            hostMatch: { ...record("white"), status: "surrendered" },
+          },
+        },
+      );
+    },
+  );
+}
+
+for (const { name, beforeApproval, delayed, reselect, followLive, asHost } of [
+  {
+    name: "a spectator leaves an earlier archive only when the approved rematch loads",
+    beforeApproval: true,
+  },
+  {
+    name: "a spectator follows the rematch when a pre-approval archive request finishes during loading",
+    beforeApproval: true,
+    delayed: true,
+  },
+  {
+    name: "a spectator keeps the displayed archive and seat order when selecting it again during rematch loading",
+    beforeApproval: true,
+    reselect: true,
+  },
+  {
+    name: "a spectator can switch back to following the loading rematch without replacing the archive early",
+    followLive: true,
+  },
+  {
+    name: "a spectator keeps an archive selected during rematch loading and returns to the new white player",
+  },
+  {
+    name: "a spectator keeps the archive and seat order selected during loading even when the rematch arrives first",
+    delayed: true,
+  },
+  {
+    name: "a player follows the loading rematch after opening an archive during approval",
+    asHost: true,
+    followLive: true,
+  },
+  {
+    name: "a player keeps the archive reselected after following the loading rematch",
+    asHost: true,
+    followLive: true,
+    reselect: true,
+  },
+  {
+    name: "a player keeps the archive selected during loading when the archive arrives first",
+    asHost: true,
+  },
+  {
+    name: "a player keeps the archive selected during loading when the rematch arrives first",
+    asHost: true,
+    delayed: true,
+  },
+]) {
+  test(
+    name,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          extrasGate,
+          publishNextRematch,
+          publishMatch,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const archive = rounds.first();
+          const resign = page.getByRole("button", {
+            name: "Resign",
+            exact: true,
+          });
+          const selectArchive = async () => {
+            await archive.click();
+            if (delayed)
+              return archive.and(page.locator("button:disabled")).waitFor();
+            await page.waitForFunction(
+              () =>
+                window.gameStateProbe().context.boardViewMode ===
+                "historicalView",
+            );
+          };
+          const releaseArchive = async () => {
+            extrasGate.resolve();
+            await archive.and(page.locator("button:enabled")).waitFor();
+          };
+          const seats = () =>
+            page.evaluate(async () => {
+              const board = await import("/src/game/board.ts");
+              return [
+                board.getPlayerUid(),
+                board.getOpponentUid(),
+                board.isBoardFlipped(),
+              ];
+            });
+          const assertArchive = async () => {
+            const state = await page.evaluate(() => window.gameStateProbe());
+            assert.equal(state.selectedMatchId, inviteId);
+            if (asHost) assert.equal(await resign.isVisible(), false);
+            assert.deepEqual(await seats(), [hostId, guestId, true]);
+            const { opponent, player } = state.playerInfo;
+            assert.deepEqual(
+              [opponent.scoreText, player.scoreText],
+              ["3", "5"],
+            );
+            assert.equal(
+              await archive.textContent(),
+              opponent.scoreText + player.scoreText,
+            );
+          };
+
+          if (beforeApproval) await selectArchive();
+          await publishNextRematch({ guestMatch: null, approved: true });
+          await rounds.nth(2).filter({ hasText: "·" }).waitFor();
+          if (!beforeApproval) await selectArchive();
+          if (!delayed) await assertArchive();
+          if (followLive) {
+            await rounds.nth(2).click();
+            await assertArchive();
+          }
+          if (reselect) await selectArchive();
+          if (beforeApproval && delayed) await releaseArchive();
+
+          publishMatch({ revision: 2, guestMatch: record("white") });
+          await page.waitForFunction(
+            () => window.gameStateProbe().context.didConnect,
+          );
+          if (reselect || (!beforeApproval && !followLive)) {
+            if (delayed) await releaseArchive();
+            await assertArchive();
+            await rounds.nth(2).click();
+          }
+          const live = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(live.selectedMatchId, inviteId + "2");
+          assert.equal(live.context.boardViewMode, "activeLive");
+          assert.deepEqual(
+            await seats(),
+            asHost ? [hostId, guestId, true] : [guestId, hostId, false],
+          );
+          if (asHost) await resign.waitFor();
+        },
+        {
+          ...rematchWithArchive,
+          spectator: !asHost,
+          holdExtras: Boolean(delayed),
+          holdMatchSnapshots: true,
+          initialMatch: {
+            ...rematchWithArchive.initialMatch,
+            hostMatch: { ...record("white"), status: "surrendered" },
+          },
+          historicalPairs: [
+            {
+              ...historicalPair,
+              ...canonicalScoreMatchPair({ hostColor: "black" }),
+            },
+          ],
+        },
+      );
+    },
+  );
+}
 
 test(
   "a takeback from another tab keeps move history visible and resumes live play on the same socket",

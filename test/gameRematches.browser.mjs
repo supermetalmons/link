@@ -1,3 +1,4 @@
+import { canonicalProfile } from "./fixtures/canonicalData.mjs";
 import {
   canonicalScoreMatchPair,
   manaTurn,
@@ -765,6 +766,62 @@ for (const retry of [false, true]) {
   );
 }
 
+test(
+  "a rematch proposed in another tab keeps the completed score visible while awaiting a response",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const completed = canonicalScoreMatchPair();
+    await fixture(
+      async ({
+        page,
+        sessionBootstrapGate,
+        coreSocketsReady,
+        publishNextRematch,
+        bootstrapGate,
+      }) => {
+        sessionBootstrapGate.resolve();
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("button", { name: "Play Again", exact: true })
+          .waitFor();
+        await page.waitForFunction(
+          () =>
+            performance.getEntriesByName("main-game:initial-view-ready")
+              .length > 0,
+        );
+        const rounds = page
+          .getByRole("group", { name: "Rematch series" })
+          .getByRole("button");
+        const connected = publishNextRematch({ guestMatch: null });
+        await rounds.nth(1).waitFor();
+        bootstrapGate.resolve();
+        await connected;
+        await page.waitForFunction(async () => {
+          const { getGameControlsSnapshot } =
+            await import("/src/game/gameControlsStore.ts");
+          return getGameControlsSnapshot().context.isWaitingForRematchResponse;
+        });
+        await rounds
+          .first()
+          .filter({ hasText: "53" })
+          .waitFor({ timeout: 4000 });
+        assert.deepEqual(await rounds.allTextContents(), ["53", ""]);
+      },
+      {
+        healthyCoreSockets: true,
+        holdSessionBootstrap: true,
+        holdBootstrap: true,
+        holdExtras: false,
+        initialMatch: completed,
+        historicalPairs: [{ ...historicalPair, ...completed }],
+      },
+    );
+  },
+);
+
 for (const pendingIndex of [2, 3]) {
   test(
     `ending pending rematch ${pendingIndex} keeps each player's scores in place`,
@@ -825,7 +882,7 @@ for (const pendingIndex of [2, 3]) {
 }
 
 test(
-  "accepting another rematch while viewing an archive clears completed-game actions on return",
+  "selecting an approved rematch from an open archive returns to live play once both records arrive",
   {
     skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
     timeout: 60_000,
@@ -863,7 +920,10 @@ test(
             await route.fallback();
           },
         );
-        const connected = publishNextRematch();
+        const connected = publishNextRematch({
+          guestMatch: null,
+          approved: true,
+        });
         try {
           await withinDeadline(loading.promise);
           assert.equal(
@@ -888,17 +948,607 @@ test(
         const archive = await page.evaluate(() => window.gameStateProbe());
         assert.equal(archive.activeMatchId, inviteId + "2");
         assert.equal(archive.selectedMatchId, inviteId);
+        assert.equal(archive.context.didConnect, false);
         assert.equal(await completedActions.count(), 0);
-        await series.nth(2).click();
-        await page
-          .getByRole("button", { name: "Resign", exact: true })
-          .waitFor();
+        await series.nth(2).press("Enter");
+        const pending = await page.evaluate(() => window.gameStateProbe());
+        assert.equal(pending.selectedMatchId, inviteId);
+        assert.equal(pending.context.boardViewMode, "historicalView");
+        assert.equal(pending.context.didConnect, false);
+        const resign = page.getByRole("button", {
+          name: "Resign",
+          exact: true,
+        });
+        assert.equal(await resign.count(), 0);
+        publishMatch({ revision: 2, guestMatch: record("white") });
+        await page.waitForFunction(
+          () => window.gameStateProbe().context.didConnect,
+        );
         const live = await page.evaluate(() => window.gameStateProbe());
         assert.equal(live.selectedMatchId, inviteId + "2");
+        assert.equal(live.context.boardViewMode, "activeLive");
         assert.equal(live.context.isGameOver, false);
+        await resign.waitFor();
         assert.equal(await completedActions.count(), 0);
       },
-      rematchWithArchive,
+      { ...rematchWithArchive, holdMatchSnapshots: true },
+    );
+  },
+);
+
+/**
+ * @param {string} winnerId
+ * @param {string} loserId
+ * @returns {import("@mons/shared/invite-wagers").PublicMatchWagerState}
+ */
+function settledWager(winnerId, loserId) {
+  return {
+    ...agreedWager,
+    state: "settled",
+    resolved: {
+      winnerId,
+      loserId,
+      material: "dust",
+      count: 3,
+      total: 6,
+      resolvedAt: 2,
+    },
+  };
+}
+
+for (const hostWins of [false, true]) {
+  test(
+    `a fresh pending rematch shows the archived ${hostWins ? "host" : "guest"} payout on the winner's side`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const winnerId = hostWins ? hostId : guestId;
+      const loserId = hostWins ? guestId : hostId;
+      const white = whiteOpening(["l10,5;l9,5", "l9,5;l10,5"]);
+      white.status = "surrendered";
+      await fixture(
+        async ({ page, coreSocketsReady }) => {
+          await withinDeadline(coreSocketsReady);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          const end = page.getByRole("button", {
+            name: "End Match",
+            exact: true,
+          });
+          const winner = page.locator('[data-wager-pile="winner"] img');
+          await end.waitFor();
+          await rounds.first().click();
+          await installGameStateProbe(page);
+          await page.waitForFunction(async () => {
+            const { hasConfirmedWagerSnapshot } =
+              await import("/src/game/wagerState.ts");
+            return (
+              hasConfirmedWagerSnapshot() &&
+              window.gameStateProbe().wager?.resolved?.total === 6
+            );
+          });
+          const archive = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(archive.selectedMatchId, inviteId);
+          assert.equal(archive.wager?.resolved?.winnerId, winnerId);
+          assert.equal(archive.context.isWaitingForRematchResponse, true);
+          assert.equal(await canWagerInCurrentGame(page), false);
+          assert.equal(
+            await page
+              .getByRole("button", { name: /^(Undo|Bot|Resign|Play Again)$/ })
+              .count(),
+            0,
+          );
+          await winner.nth(5).waitFor({ timeout: 3000 });
+          assert.equal(await winner.count(), 6);
+          const board = present(await page.locator("#monsboard").boundingBox());
+          const pile = present(await winner.first().boundingBox());
+          assert.equal(pile.y < board.y + board.height / 2, !hostWins);
+
+          const history = await openHistoryAt(page, 1);
+          await winner.first().waitFor({ state: "detached" });
+          for (const side of ["player", "opponent"]) {
+            const stake = page.locator(`[data-wager-pile="${side}"] img`);
+            await stake.nth(2).waitFor();
+            assert.equal(await stake.count(), 3);
+          }
+          assert.equal(await canWagerInCurrentGame(page), false);
+          await rounds.nth(1).press("Enter");
+          await history.waitFor({ state: "hidden" });
+          await page
+            .locator("[data-wager-pile] img")
+            .first()
+            .waitFor({ state: "detached" });
+          assert.equal(await end.isVisible(), true);
+          assert.equal(await canWagerInCurrentGame(page), false);
+        },
+        {
+          pendingRematch: true,
+          healthyCoreSockets: true,
+          holdExtras: false,
+          initialMetadata: { hostColor: hostWins ? "black" : "white" },
+          initialMatch: { hostMatch: record(hostWins ? "white" : "black") },
+          historicalPairs: [
+            {
+              ...historicalPair,
+              hostMatch: hostWins ? record("black") : white,
+              guestMatch: hostWins ? white : record("black"),
+            },
+          ],
+          initialWagers: { [inviteId]: settledWager(winnerId, loserId) },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "a signed-in spectator keeps both archived players and the host's payout as the live guest arrives",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    await fixture(
+      async ({
+        page,
+        sessionBootstrapGate,
+        bootstrapGate,
+        coreSocketsReady,
+        publishMatch,
+      }) => {
+        await page.locator("#monsboard").waitFor();
+        sessionBootstrapGate.resolve();
+        await page
+          .getByRole("button", { name: "Viewer", exact: true })
+          .waitFor();
+        bootstrapGate.resolve();
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("group", { name: "Rematch series" })
+          .getByRole("button")
+          .first()
+          .click();
+        await installGameStateProbe(page);
+        const winner = page.locator('[data-wager-pile="winner"] img');
+        const checkArchive = async () => {
+          const { context, selectedMatchId, playerInfo } = await page.evaluate(
+            () => window.gameStateProbe(),
+          );
+          assert.equal(context.boardViewMode, "historicalView");
+          assert.equal(selectedMatchId, inviteId);
+          assert.match(playerInfo.player.nameText, /^Alice/);
+          assert.match(playerInfo.opponent.nameText, /^Bob/);
+          assert.equal(await winner.count(), 6);
+          const board = present(await page.locator("#monsboard").boundingBox());
+          const pile = present(await winner.first().boundingBox());
+          assert.ok(pile.y > board.y + board.height / 2);
+        };
+        await page.getByText(/^Alice/).waitFor({ timeout: 4000 });
+        await page.getByText(/^Bob/).waitFor({ timeout: 4000 });
+        await winner.nth(5).waitFor({ timeout: 4000 });
+        assert.equal(
+          await page.evaluate(() => window.gameStateProbe().context.didConnect),
+          false,
+        );
+        await checkArchive();
+        publishMatch({ revision: 2, guestMatch: record("black") });
+        await page.waitForFunction(
+          () => window.gameStateProbe().context.didConnect,
+        );
+        await checkArchive();
+      },
+      {
+        ...rematchWithArchive,
+        spectator: true,
+        sessionMode: "restored",
+        sessionBootstrapResult: "missing",
+        holdSessionBootstrap: true,
+        holdBootstrap: true,
+        holdMatchSnapshots: true,
+        initialMatch: { ...rematchWithArchive.initialMatch, guestMatch: null },
+        historicalPairs: [
+          {
+            ...historicalPair,
+            hostMatch: record("black"),
+            guestMatch: { ...record("white"), status: "surrendered" },
+          },
+        ],
+        initialWagers: { [inviteId]: settledWager(hostId, guestId) },
+        async beforeNavigate(page) {
+          const headers = { "Access-Control-Allow-Origin": "*" };
+          const viewer = canonicalProfile({ username: "Viewer" });
+          await page.route("**/auth/identity", (route) =>
+            route.fulfill({ headers, json: { ok: true, profile: viewer } }),
+          );
+          await page.route("**/profiles/lookup", (route) => {
+            const { id } = route.request().postDataJSON();
+            if (id !== hostId && id !== guestId) return route.fallback();
+            const profile = canonicalProfile({
+              id,
+              username: id === hostId ? "Alice" : "Bob",
+            });
+            return route.fulfill({ headers, json: { ok: true, profile } });
+          });
+        },
+      },
+    );
+  },
+);
+
+for (const spectator of [false, true]) {
+  test(
+    `a ${spectator ? "spectator" : "player"} keeps the previous avatar until both approved rematch records arrive`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          publishNextRematch,
+          publishMatch,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const avatar = () =>
+            page.evaluate(async () => {
+              const board = await import("/src/game/board.ts");
+              return [board.getPlayerUid(), board.getPlayersEmojiId()];
+            });
+          await page.waitForFunction(async () => {
+            const board = await import("/src/game/board.ts");
+            return board.getPlayersEmojiId() === 7;
+          });
+          assert.deepEqual(await avatar(), [hostId, 7]);
+
+          await publishNextRematch({
+            approved: true,
+            hostMatch: { ...record("black"), emojiId: 6, aura: "none" },
+            guestMatch: null,
+          });
+          await page.waitForFunction(
+            async ({ matchId, guestId }) => {
+              const { connection } =
+                await import("/src/connection/connection.ts");
+              const guest = connection.getMatchPresentation(matchId, guestId);
+              return guest?.emojiId === 10;
+            },
+            { matchId: inviteId + "1", guestId },
+          );
+          const pending = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(pending.context.didConnect, false);
+          assert.equal(pending.selectedMatchId, inviteId);
+          assert.deepEqual(await avatar(), [hostId, 7]);
+
+          publishMatch({ revision: 2, guestMatch: record("white") });
+          await page.waitForFunction(
+            () => window.gameStateProbe().context.didConnect,
+          );
+          assert.deepEqual(
+            await avatar(),
+            spectator ? [guestId, 10] : [hostId, 9],
+          );
+        },
+        {
+          spectator,
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          initialMatch: {
+            hostMatch: { ...record("white"), status: "surrendered" },
+          },
+          presentationFor(matchId, actorUid) {
+            const host = actorUid === hostId;
+            return matchId === inviteId
+              ? { emojiId: host ? 7 : 8, aura: "none", revision: 1 }
+              : { emojiId: host ? 9 : 10, aura: "rainbow", revision: 1 };
+          },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "a spectator keeps the host's seat when an archive missing the host record loads after the rematch",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    await fixture(
+      async ({
+        page,
+        coreSocketsReady,
+        extrasGate,
+        publishNextRematch,
+        publishMatch,
+      }) => {
+        await withinDeadline(coreSocketsReady);
+        await installGameStateProbe(page);
+        const archive = page
+          .getByRole("group", { name: "Rematch series" })
+          .getByRole("button")
+          .first();
+        const seats = () =>
+          page.evaluate(async () => {
+            const board = await import("/src/game/board.ts");
+            return [
+              board.getPlayerUid(),
+              board.getOpponentUid(),
+              board.isBoardFlipped(),
+            ];
+          });
+        await publishNextRematch({ guestMatch: null, approved: true });
+        await page.waitForFunction(
+          () => !window.gameStateProbe().context.didConnect,
+        );
+        assert.deepEqual(await seats(), [hostId, guestId, false]);
+        await archive.click();
+        await archive.and(page.locator("button:disabled")).waitFor();
+        publishMatch({ revision: 2, guestMatch: record("white") });
+        await page.waitForFunction(
+          () => window.gameStateProbe().context.didConnect,
+        );
+        assert.deepEqual(await seats(), [guestId, hostId, false]);
+
+        extrasGate.resolve();
+        await archive.and(page.locator("button:enabled")).waitFor();
+        const state = await page.evaluate(() => window.gameStateProbe());
+        assert.equal(state.selectedMatchId, inviteId);
+        const { player, opponent } = state.playerInfo;
+        assert.deepEqual([player.scoreText, opponent.scoreText], ["4", "3"]);
+        assert.deepEqual(await seats(), [hostId, guestId, true]);
+      },
+      {
+        ...rematchWithArchive,
+        spectator: true,
+        holdExtras: true,
+        holdMatchSnapshots: true,
+        initialMatch: {
+          ...rematchWithArchive.initialMatch,
+          hostMatch: { ...record("white"), status: "surrendered" },
+        },
+        historicalPairs: [
+          {
+            ...historicalPair,
+            hostMatch: null,
+            guestMatch: canonicalScoreMatchPair({ hostColor: "black" })
+              .guestMatch,
+          },
+        ],
+      },
+    );
+  },
+);
+
+test(
+  "a complete rematch bootstrap updates the player's avatar before presentation arrives",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady, publishNextRematch }) => {
+        await withinDeadline(coreSocketsReady);
+        const avatar = () =>
+          page
+            .locator("#avatarLayer image")
+            .last()
+            .evaluate((image) => ({
+              file: image
+                .getAttributeNS("http://www.w3.org/1999/xlink", "href")
+                ?.split("/")
+                .pop(),
+              aura: image.getAttribute("data-aura-visible"),
+            }));
+        await page.getByRole("button", { name: "Play Again" }).waitFor();
+        assert.deepEqual(await avatar(), { file: "7.webp", aura: "0" });
+        await publishNextRematch({
+          hostMatch: { ...record("black"), emojiId: 9, aura: "rainbow" },
+          guestMatch: record("white"),
+        });
+        await page.getByRole("button", { name: "Resign" }).waitFor();
+        assert.deepEqual(await avatar(), { file: "9.webp", aura: "1" });
+      },
+      {
+        healthyCoreSockets: true,
+        initialMatch: {
+          hostMatch: { ...record("white"), status: "surrendered", emojiId: 7 },
+        },
+        presentationFor: () => null,
+      },
+    );
+  },
+);
+
+for (const dismiss of [false, true]) {
+  test(
+    dismiss
+      ? "an approved rematch preserves the previous result when history closes before both players arrive"
+      : "an approved rematch keeps the selected move and board together until both players arrive",
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      const opening = whiteOpening(["l10,5;l9,5", "l9,5;l10,5"]);
+      const payout = settledWager(guestId, hostId);
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          publishNextRematch,
+          publishMatch,
+          publishWagers,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          const replay = page.getByRole("button", {
+            name: "Play Again",
+            exact: true,
+          });
+          const selected = page.locator('[aria-current="step"]');
+          const drainer = '#itemsLayer [data-asset-type="drainer"][x="500"]';
+          const prior = page.locator(`${drainer}[y="900"]`);
+          const winner = page.locator('[data-wager-pile="winner"] img');
+          const result = page.locator(
+            '#playerInfoLayer image[href$="/resign_1.webp"]',
+          );
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          await replay.waitFor();
+          await result.waitFor();
+          const resultY = await result.getAttribute("y");
+          if (!dismiss) await winner.nth(5).waitFor();
+          const history = await openHistoryAt(page, 1);
+          await prior.waitFor();
+          await winner.first().waitFor({ state: "detached" });
+          await result.waitFor({ state: "detached" });
+
+          await publishNextRematch({ guestMatch: null, approved: true });
+          await replay.waitFor({ state: "hidden" });
+          assert.equal(await prior.isVisible(), true);
+          assert.equal(
+            await selected.getByText("1.", { exact: true }).isVisible(),
+            true,
+          );
+          assert.equal(
+            await page
+              .getByRole("button", { name: /^(Undo|Bot|Resign)$/ })
+              .count(),
+            0,
+          );
+
+          await rounds.nth(1).filter({ hasText: "·" }).waitFor();
+          for (const side of ["player", "opponent"]) {
+            assert.equal(
+              await page.locator(`[data-wager-pile="${side}"] img`).count(),
+              3,
+            );
+          }
+          if (dismiss) {
+            await history.click();
+            await selected.waitFor({ state: "detached" });
+            await page
+              .locator(`${drainer}[y="1000"]`)
+              .waitFor({ timeout: 3000 });
+            await result.waitFor({ timeout: 3000 });
+            assert.equal(await result.getAttribute("y"), resultY);
+            assert.equal(await winner.count(), 0);
+            await publishWagers({
+              revision: 2,
+              wagers: { [inviteId]: payout },
+            });
+            await winner.nth(5).waitFor({ timeout: 3000 });
+          } else {
+            await rounds.nth(1).press("Enter");
+            assert.equal(await prior.isVisible(), true);
+            assert.equal(
+              await selected.getByText("1.", { exact: true }).isVisible(),
+              true,
+            );
+            assert.equal(await winner.count(), 0);
+          }
+
+          publishMatch({ revision: 2, guestMatch: opening });
+          await page.locator(`${drainer}[y="0"]`).waitFor();
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          await page
+            .locator("[data-wager-pile] img")
+            .first()
+            .waitFor({ state: "detached" });
+          await result.waitFor({ state: "detached" });
+          if (dismiss) await history.click();
+          await selected.getByText("2.", { exact: true }).waitFor();
+          assert.equal(await prior.count(), 0);
+        },
+        {
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          initialMatch: { hostMatch: { ...opening, status: "surrendered" } },
+          initialWagers: { [inviteId]: dismiss ? agreedWager : payout },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "an archived move keeps both stakes through a live resignation and reconnect",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch, reconnectHost }) => {
+        await withinDeadline(coreSocketsReady);
+        await installGameStateProbe(page);
+        const rounds = page
+          .getByRole("group", { name: "Rematch series" })
+          .getByRole("button");
+        const selected = page.locator('[aria-current="step"]');
+        const drainer = '#itemsLayer [data-asset-type="drainer"]';
+        const winner = page.locator('[data-wager-pile="winner"] img');
+        await rounds.first().click();
+        await winner.first().waitFor();
+        await openHistoryAt(page, 1);
+        const previous = page.locator(`${drainer}[x="500"][y="100"]`);
+        await previous.waitFor();
+        await winner.first().waitFor({ state: "detached" });
+        const assertArchive = async () => {
+          assert.equal(await previous.isVisible(), true);
+          assert.equal(
+            await selected.getByText("1.", { exact: true }).isVisible(),
+            true,
+          );
+          for (const side of ["player", "opponent"]) {
+            assert.equal(
+              await page.locator(`[data-wager-pile="${side}"] img`).count(),
+              3,
+            );
+          }
+          const state = await page.evaluate(() => window.gameStateProbe());
+          assert.equal(state.selectedMatchId, inviteId);
+          assert.equal(state.playerInfo.player.endOfGameMarker, "none");
+          assert.equal(state.playerInfo.opponent.endOfGameMarker, "none");
+        };
+        publishMatch({
+          revision: 2,
+          hostMatch: whiteOpening(["l10,5;l9,4", "l9,4;l8,5", "l8,5;l7,4"]),
+          guestMatch: { ...record("black"), status: "surrendered" },
+        });
+        await page.waitForFunction(
+          () => window.gameStateProbe().context.isGameOver,
+        );
+        await assertArchive();
+        await reconnectHost();
+        await assertArchive();
+        await rounds.nth(1).press("Enter");
+        await selected.getByText("3.", { exact: true }).waitFor();
+        await page.locator(`${drainer}[x="400"][y="700"]`).waitFor();
+        await page
+          .locator("[data-wager-pile] img")
+          .first()
+          .waitFor({ state: "detached" });
+        const live = await page.evaluate(() => window.gameStateProbe());
+        assert.equal(live.selectedMatchId, inviteId + "1");
+        assert.equal(live.playerInfo.opponent.endOfGameMarker, "resign");
+        assert.equal(live.wager, null);
+      },
+      {
+        ...rematchWithArchive,
+        historicalPairs: [
+          {
+            ...historicalPair,
+            hostMatch: { ...record("black"), status: "surrendered" },
+            guestMatch: whiteOpening(["l10,5;l9,5", "l9,5;l10,5"]),
+          },
+        ],
+        initialWagers: { [inviteId]: settledWager(guestId, hostId) },
+      },
     );
   },
 );
@@ -955,18 +1605,7 @@ for (const partial of [false, true]) {
           initialMatch: { matchId, hostMatch, guestMatch, revision: 2 },
           initialWagers: {
             [matchId]: agreedWager,
-            [inviteId]: {
-              ...agreedWager,
-              state: "settled",
-              resolved: {
-                winnerId: hostId,
-                loserId: guestId,
-                material: "dust",
-                count: 3,
-                total: 6,
-                resolvedAt: 2,
-              },
-            },
+            [inviteId]: settledWager(hostId, guestId),
           },
         },
       );

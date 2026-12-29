@@ -1,5 +1,5 @@
 import type { BoardRenderer } from "./board";
-import * as MonsRules from "mons-rules";
+import type * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
 import { resolveResignation } from "./resignation";
@@ -11,7 +11,6 @@ type MatchResultsDependencies = {
     | "hideItemSelectionOrConfirmationOverlay"
     | "hideTimerCountdownDigits"
     | "removeHighlights"
-    | "updateScore"
   >;
   connection: Pick<
     GameConnectionPort,
@@ -39,7 +38,8 @@ type MatchResultsDependencies = {
   playResultSound(won: boolean): void;
   syncInviteBotIntoLocalGameButton(): void;
   syncWagerOutcome(): void;
-  updateBoardMoveStatuses(game: MonsRules.Game, flashback: boolean): void;
+  updateBoardScore(): void;
+  updateBoardMoveStatuses(): void;
   finishOnlineMatch(): void;
 };
 
@@ -57,10 +57,10 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     matchTimers.clearCooldown();
     deps.batchGameControlsUpdates(() => {
       session.refreshControls();
-      if (session.boardViewMode !== "activeLive") return;
+      if (!session.boardView.isLiveRound) return;
       deps.hideTimerButtons();
       Board.hideTimerCountdownDigits();
-      if (!session.isWatchOnly && !session.flashbackMode)
+      if (!session.isWatchOnly && session.boardView.isLivePosition)
         deps.clearBoardViewInputs();
     });
   }
@@ -117,7 +117,6 @@ export function createMatchResults(deps: MatchResultsDependencies) {
   function handleResignStatus(
     onConnect: boolean,
     sender: MonsRules.Color | "self",
-    shouldRenderLiveBoard = true,
   ) {
     const resignation = resolveResignation({
       sender,
@@ -146,7 +145,7 @@ export function createMatchResults(deps: MatchResultsDependencies) {
       deps.playResultSound(won);
       if (resignation.shouldFinishMatch) deps.finishOnlineMatch();
     }
-    if (shouldRenderLiveBoard)
+    if (session.boardView.isLiveRound)
       renderMatchResult(!onConnect || remoteMoveSync.hasInitializedBothSides());
   }
 
@@ -154,19 +153,10 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     Board.hideTimerCountdownDigits();
     Board.removeHighlights();
     Board.hideItemSelectionOrConfirmationOverlay();
-    if (!session.flashbackMode) {
-      if (showScore) {
-        Board.updateScore(
-          deps.game.scores[MonsRules.Color.White],
-          deps.game.scores[MonsRules.Color.Black],
-          deps.game.winner,
-          session.resignedColor,
-          session.winnerByTimerColor,
-        );
-      }
-      deps.updateBoardMoveStatuses(deps.game, false);
-    }
-    if (!session.flashbackMode) deps.syncWagerOutcome();
+    if (!session.boardView.isLivePosition) return;
+    if (showScore) deps.updateBoardScore();
+    deps.updateBoardMoveStatuses();
+    deps.syncWagerOutcome();
   }
   return {
     didDeferMatchResult,
@@ -184,7 +174,6 @@ interface ResignActionDependencies {
   handleResignStatus(
     onConnect: boolean,
     sender: MonsRules.Color | "self",
-    shouldRenderLiveBoard?: boolean,
   ): void;
 }
 

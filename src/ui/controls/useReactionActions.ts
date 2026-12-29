@@ -9,6 +9,7 @@ import {
 import { getGameControlsSnapshot } from "../../game/gameControlsStore";
 import { Sound } from "../../utils/gameModels";
 import {
+  getOpponentReactionUid,
   isMetadataSideDisplayedAtOpponentSlot,
   showVideoReaction,
   showVoiceReactionText,
@@ -43,6 +44,10 @@ export const useReactionActions = ({
           playReaction,
           playSentSound: () => playSounds([Sound.EmoteSent]),
           playReceivedSound: () => playSounds([Sound.EmoteReceived]),
+          isLocalPlayerOnOpponentSide() {
+            const uid = connection.getSameProfilePlayerUid();
+            return !!uid && uid === getOpponentReactionUid();
+          },
           isMetadataSideDisplayedAtOpponentSlot,
           showVideoReaction,
           showVoiceReactionText,

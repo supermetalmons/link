@@ -107,15 +107,25 @@ export function setupLoggedInPlayerProfile(
     updatePlayerMetadataWithProfile(profile, loginId, true, () => {});
     return;
   }
-  renderer.setupPlayerId(loginId, false);
+  setupPlayerId(loginId, false);
   renderer.didGetPlayerProfile(profile, loginId, true);
 }
 
 export const didGetPlayerProfile: BoardRenderer["didGetPlayerProfile"] = (
   ...args
 ) => active?.didGetPlayerProfile(...args);
-export const setupPlayerId: BoardRenderer["setupPlayerId"] = (...args) =>
-  active?.setupPlayerId(...args);
+export const setupPlayerId: BoardRenderer["setupPlayerId"] = (...args) => {
+  if (!active) return;
+  const hasBothPlayers =
+    active.playerSideMetadata.uid && active.opponentSideMetadata.uid;
+  if (
+    gameInputRuntime.isOnlineGame &&
+    (gameInputRuntime.boardViewMode === "historicalView" ||
+      (gameInputRuntime.boardViewMode === "activeLive" && hasBothPlayers))
+  )
+    return;
+  active.setupPlayerId(...args);
+};
 export const updateEmojiAndAuraIfNeeded: BoardRenderer["updateEmojiAndAuraIfNeeded"] =
   (...args) => active?.updateEmojiAndAuraIfNeeded(...args);
 export const didClickAndChangePlayerEmoji: BoardRenderer["didClickAndChangePlayerEmoji"] =

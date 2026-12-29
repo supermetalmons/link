@@ -44,7 +44,7 @@ type LocalMatchDependencies = {
   dismissNotificationBannerIfNeeded(): void;
   ensureLocalRematchSeriesInitialized(): void;
   prepareForNewLocalLiveMatch(): void;
-  setNewBoard(flashback: boolean): void;
+  setNewBoard(): void;
   syncInviteBotIntoLocalGameButton(): void;
   triggerMoveHistoryPopupReload(): void;
 };
@@ -89,7 +89,7 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
         deps.buildGameSeedForStoredVariant(legacyDefaultGameVariant),
       );
       session.refreshControls();
-      deps.setNewBoard(false);
+      deps.setNewBoard();
       deps.syncInviteBotIntoLocalGameButton();
       deps.triggerMoveHistoryPopupReload();
     });
@@ -110,9 +110,10 @@ export function createLocalMatch(deps: LocalMatchDependencies) {
       Board.resetForNewGame();
       deps.applyGameSeedToCurrentGame(nextSeed);
       session.refreshControls();
-      deps.setNewBoard(false);
+      deps.setNewBoard();
       session.lastBotMoveTimestamp = 0;
       deps.syncInviteBotIntoLocalGameButton();
+      deps.triggerMoveHistoryPopupReload();
       if (deps.game.activeColor === deps.botPlayerColor) {
         deps.automove();
       }

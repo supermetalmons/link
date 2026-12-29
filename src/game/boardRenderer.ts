@@ -969,7 +969,7 @@ export function createRenderer({
       currentTime - opponentMetadata.voiceReactionDate < thresholdDelta;
 
     if (
-      gameInputRuntime.isWaitingForRematchResponse ||
+      gameInputRuntime.boardViewMode === "waitingLive" ||
       playerScoreDisplayText === ""
     ) {
       return {
@@ -1042,11 +1042,18 @@ export function createRenderer({
   function getPlayerInfoProfileMetadataSide(
     metadataIsOpponent: boolean,
   ): boolean | null {
-    if (!metadataIsOpponent && !gameInputRuntime.isWatchOnly) {
+    const metadata = metadataIsOpponent
+      ? opponentSideMetadata
+      : playerSideMetadata;
+    if (metadata.ethAddress === undefined && metadata.solAddress === undefined)
       return null;
-    }
-    if (!canRedirectToExplorer(metadataIsOpponent)) {
-      return null;
+    if (!gameInputRuntime.isWatchOnly) {
+      const actorUid =
+        gameInputRuntime.isOnlineGame && isGameConnectionBound()
+          ? gameConnection.getSameProfilePlayerUid()
+          : null;
+      if (actorUid ? actorUid === metadata.uid : !metadataIsOpponent)
+        return null;
     }
     return metadataIsOpponent;
   }
@@ -1232,16 +1239,6 @@ export function createRenderer({
     }, 3000);
   }
 
-  function canRedirectToExplorer(opponent: boolean) {
-    let ethAddress = opponent
-      ? opponentSideMetadata.ethAddress
-      : playerSideMetadata.ethAddress;
-    let solAddress = opponent
-      ? opponentSideMetadata.solAddress
-      : playerSideMetadata.solAddress;
-    return ethAddress !== undefined || solAddress !== undefined;
-  }
-
   function redirectToAddressOnExplorer(opponent: boolean) {
     const metadata = opponent ? opponentSideMetadata : playerSideMetadata;
     const displayName = metadata.displayName;
@@ -1260,7 +1257,7 @@ export function createRenderer({
 
   function openBoardPlayerInfoProfile(metadataIsOpponent: boolean) {
     if (
-      canRedirectToExplorer(metadataIsOpponent) &&
+      getPlayerInfoProfileMetadataSide(metadataIsOpponent) !== null &&
       didNotDismissAnythingWithOutsideTapJustNow()
     ) {
       redirectToAddressOnExplorer(metadataIsOpponent);

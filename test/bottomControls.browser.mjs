@@ -148,6 +148,7 @@ export const connection = {
     return () => { subscription.active = false; };
   },
   rematchSeriesEndIsIndicated: () => false,
+  getSameProfilePlayerUid: () => environment.wagerPlayers.playerUid,
   sendVoiceReaction: reaction => environment.calls.push(['reaction', reaction]),
   sendWagerProposal: async (material, count) => {
     environment.calls.push(['wager', material, count]);

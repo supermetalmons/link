@@ -1,6 +1,6 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
-import { createTestSession } from "./fixtures/gameSession.mjs";
+import { createTestSession, showTestArchive } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -39,6 +39,7 @@ function harness({
   let activeMatchId = "match";
   let sessionVersion = 0;
   let popupReloads = 0;
+  let completions = 0;
   let wagerUpdates = 0;
   /** @type {Array<string>} */
   const played = [];
@@ -62,10 +63,10 @@ function harness({
   };
   const noop = () => {};
   const session = createTestSession();
+  if (historical) showTestArchive(session);
   session.didConnect = connected;
   session.transition({
     mode: isWatchOnly ? "spectator" : "onlinePlayer",
-    boardViewMode: historical ? "historicalView" : "activeLive",
   });
   const dependencies = {
     /** @template T @param {() => T} work */
@@ -75,7 +76,6 @@ function harness({
     playerSideColor: Color.White,
     session,
     restoreLiveBoardView: noop,
-    prepareLiveBoardView: noop,
     playConnectionSound: noop,
     connection: {
       getActiveMatchId: () => activeMatchId,
@@ -90,7 +90,6 @@ function harness({
       const captured = sessionVersion;
       return () => captured === sessionVersion;
     },
-    isMoveHistoryPopupOpen: () => false,
     getHistoricalWinnerByTimerColor: () => undefined,
     getHistoricalResignedColor: () => undefined,
     Board: {
@@ -101,7 +100,7 @@ function harness({
       updateEmojiAndAuraIfNeeded: noop,
       stopMonsBoardAsDisplayAnimations: noop,
     },
-    ensureBoardViewInvariants: noop,
+    finishOnlineMatch: () => completions++,
     applyWagerState: () => wagerUpdates++,
     triggerMoveHistoryPopupReload: () => popupReloads++,
     matchTimers: {
@@ -121,10 +120,8 @@ function harness({
     handleResignStatus: (
       /** @type {boolean} */ onConnect,
       /** @type {Match["color"] | "self"} */ color,
-      shouldRenderLiveBoard = true,
     ) => {
       assert.equal(onConnect, false);
-      assert.equal(shouldRenderLiveBoard, !historical);
       session.transition({ isGameOver: true });
       surrendered.push({
         color: color === "self" ? dependencies.playerSideColor : color,
@@ -228,6 +225,7 @@ function harness({
     contentReady,
     isGameOver: () => session.isGameOver,
     popupReloads: () => popupReloads,
+    completions: () => completions,
     wagerUpdates: () => wagerUpdates,
     invalidate: (matchId = activeMatchId) => {
       activeMatchId = matchId;
@@ -783,4 +781,16 @@ test("trusted hydration initializes both sides even when their histories are emp
   assert.deepEqual(h.counts(), { white: 0, black: 0 });
   assert.equal(h.initialized(), true);
   assert.deepEqual(h.played, []);
+});
+
+test("a score behind an archive finishes the live round once without painting the archived board", () => {
+  for (const isWatchOnly of [false, true]) {
+    const h = harness({ historical: true, isWatchOnly });
+    const { hostMatch, guestMatch } = canonicalScoreMatchPair();
+    h.receiveBatch([hostMatch, guestMatch]);
+    h.receiveBatch([hostMatch, guestMatch]);
+    assert.equal(h.isGameOver(), true);
+    assert.deepEqual(h.rendered, []);
+    assert.equal(h.completions(), isWatchOnly ? 0 : 1);
+  }
 });

@@ -80,10 +80,16 @@ export function deriveBoardViewControls(
 
   return {
     gameControls: {
-      undo: { visible: moves, enabled: moves && facts.canUndo },
+      undo: {
+        visible: moves,
+        enabled: moves && !context.isReviewingMove && facts.canUndo,
+      },
       automove: {
         visible: moves && !puzzleMode,
-        enabled: !facts.automovePending && (!isGameWithBot || isPlayerSideTurn),
+        enabled:
+          !context.isReviewingMove &&
+          !facts.automovePending &&
+          (!isGameWithBot || isPlayerSideTurn),
       },
       resignVisible,
       primaryAction:

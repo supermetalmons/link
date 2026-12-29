@@ -1,8 +1,9 @@
 import type { BoardRenderer } from "./board";
-import type * as MonsRules from "mons-rules";
-import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
-import type { HistoricalMatchPair } from "../connection/connectionModels";
+import type {
+  HistoricalMatchPair,
+  RematchSeriesDescriptor,
+} from "../connection/connectionModels";
 import type { RematchSelectionRequest, ViewedRematch } from "./rematchViewing";
 
 interface ArchiveRefreshDependencies {
@@ -20,7 +21,7 @@ export function createArchiveRefresh(deps: ArchiveRefreshDependencies) {
   function scheduleHistoricalMatchArchiveRefresh(): void {
     if (!session.isOnlineGame) return;
     rematchViewing.refreshSelectedArchive(
-      () => session.boardViewMode === "historicalView",
+      () => session.boardView.archive !== null,
       () => {
         deps.refreshDisplayedMatchPresentation();
         deps.triggerMoveHistoryPopupReload();
@@ -33,68 +34,69 @@ export function createArchiveRefresh(deps: ArchiveRefreshDependencies) {
 }
 
 interface RematchNavigationDependencies {
-  Board: Pick<BoardRenderer, "setBoardFlipped"> & {
-    playerSideMetadata: { uid: string };
-  };
+  Board: Pick<BoardRenderer, "setBoardFlipped">;
   boardViewDebugLogsEnabled: boolean;
-  connection: Pick<GameConnectionPort, "setWagerViewMatchId">;
+  bindDisplayedMatch(playerUid: string): void;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
-    "beginSelection" | "commitSelection" | "getSelection" | "loadSelection"
+    "beginSelection" | "commitSelection" | "loadSelection"
   >;
   session: GameSessionState;
-  flashbackStateGame: MonsRules.Game;
   applyBoardUiForCurrentView(): void;
   applyWagerState(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   clearBoardViewInputs(): void;
-  ensureBoardViewInvariants(source: string): void;
-  getActiveRematchSeriesDescriptor(): { activeMatchId: string | null } | null;
+  getActiveRematchSeriesDescriptor(): Pick<
+    RematchSeriesDescriptor,
+    "activeMatchId" | "latestApprovedMatchId" | "matches"
+  > | null;
+  getArchivePlayerUid(): string;
   getViewedMatchBoardFlipped(
     matchId: string,
     pair: HistoricalMatchPair,
+    playerUid: string,
   ): boolean;
   isBoardRenderSessionActive(id: number): boolean;
-  isMoveHistoryPopupOpen(): boolean;
   nextBoardRenderSession(): number;
   refreshDisplayedMatchPresentation(): void;
   restoreLiveBoardView(): void;
   scheduleHistoricalMatchArchiveRefresh(): void;
-  setMoveHistorySelection(value: "latest" | null): void;
-  setNewBoard(flashback: boolean): void;
+  setNewBoard(): void;
   triggerMoveHistoryPopupReload(): void;
 }
 
 export function createRematchNavigation(deps: RematchNavigationDependencies) {
-  const {
-    Board,
-    boardViewDebugLogsEnabled,
-    connection,
-    rematchViewing,
-    session,
-  } = deps;
+  const { Board, boardViewDebugLogsEnabled, rematchViewing, session } = deps;
   function enterHistoricalView(
     selection: ViewedRematch,
     request: RematchSelectionRequest,
+    playerUid: string,
+    pinnedForMatchId: string | null = null,
   ): boolean {
     return deps.batchGameControlsUpdates(() => {
-      if (!rematchViewing.commitSelection(request, selection)) {
+      if (
+        !rematchViewing.commitSelection(request, selection, pinnedForMatchId)
+      ) {
         return false;
       }
-      const { matchId, pair, game: historicalGame } = selection;
-      session.transition({ boardViewMode: "historicalView" });
+      const { matchId, pair } = selection;
+      const seatUid =
+        session.mode === "spectator" &&
+        playerUid !== pair.hostPlayerId &&
+        playerUid !== pair.guestPlayerId
+          ? ""
+          : playerUid;
+      session.refreshControls();
       deps.nextBoardRenderSession();
-      if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");
-      connection.setWagerViewMatchId(matchId);
-      Board.setBoardFlipped(deps.getViewedMatchBoardFlipped(matchId, pair));
-      session.flashbackMode = true;
-      deps.flashbackStateGame = historicalGame;
+      Board.setBoardFlipped(
+        deps.getViewedMatchBoardFlipped(matchId, pair, seatUid),
+      );
+      deps.bindDisplayedMatch(seatUid);
       deps.clearBoardViewInputs();
       deps.applyBoardUiForCurrentView();
       deps.applyWagerState();
       deps.refreshDisplayedMatchPresentation();
-      deps.ensureBoardViewInvariants("enterHistoricalView");
-      deps.setNewBoard(true);
+      deps.setNewBoard();
       deps.scheduleHistoricalMatchArchiveRefresh();
       if (boardViewDebugLogsEnabled) {
         console.log(`[board-view] entered historicalView for ${matchId}`);
@@ -107,38 +109,50 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
   async function didSelectRematchSeriesMatch(
     matchId: string,
   ): Promise<boolean> {
-    const descriptor = deps.getActiveRematchSeriesDescriptor();
-    const activeMatchId = descriptor?.activeMatchId ?? null;
-    if (!activeMatchId) {
-      return false;
-    }
-    const selectedMatchId = rematchViewing.getSelection()?.matchId ?? null;
-    if (
-      session.boardViewMode === "historicalView" &&
-      selectedMatchId === matchId
-    ) {
-      return false;
-    }
-    if (matchId === activeMatchId) {
-      const didHaveHistoricalSelection =
-        session.boardViewMode === "historicalView" ||
-        selectedMatchId !== null ||
-        session.flashbackMode;
-      if (!didHaveHistoricalSelection) {
-        return false;
-      }
+    const series = deps.getActiveRematchSeriesDescriptor();
+    const targetMatchId = session.rematchTargetId(series);
+    if (!targetMatchId) return false;
+    const { boardView: view, mode } = session;
+    const awaitingRematch =
+      series?.latestApprovedMatchId === targetMatchId &&
+      session.isLoadingApprovedRound(targetMatchId);
+    if (view.archive?.matchId === matchId)
+      return (
+        awaitingRematch && view.chooseRematchView(targetMatchId, "archive")
+      );
+    if (matchId === targetMatchId) {
+      if (awaitingRematch && view.archive && view.liveMatchId !== targetMatchId)
+        return view.chooseRematchView(targetMatchId, "live");
+      if (session.isOnlineGame && view.liveMatchId !== matchId) return false;
+      if (!view.archive && !view.isScrubbing) return false;
       deps.restoreLiveBoardView();
-      return didHaveHistoricalSelection;
+      return true;
     }
     const renderSessionId = session.boardRenderSessionId;
-    const request = rematchViewing.beginSelection(() =>
-      deps.isBoardRenderSessionActive(renderSessionId),
-    );
+    const playerUid = deps.getArchivePlayerUid();
+    const request = rematchViewing.beginSelection(() => {
+      const sameRender = deps.isBoardRenderSessionActive(renderSessionId);
+      if (!awaitingRematch) return sameRender;
+      const currentSeries = deps.getActiveRematchSeriesDescriptor();
+      return (
+        session.mode === mode &&
+        (sameRender || view.liveMatchId === targetMatchId) &&
+        currentSeries?.latestApprovedMatchId === targetMatchId &&
+        session.rematchTargetId(currentSeries) === targetMatchId
+      );
+    });
     const selection = await rematchViewing.loadSelection(request, matchId, {
       online: session.isOnlineGame,
-      localPlayerUid: Board.playerSideMetadata.uid,
+      localPlayerUid: playerUid,
     });
-    return selection ? enterHistoricalView(selection, request) : false;
+    return selection
+      ? enterHistoricalView(
+          selection,
+          request,
+          playerUid,
+          awaitingRematch ? targetMatchId : null,
+        )
+      : false;
   }
   return { didSelectRematchSeriesMatch, enterHistoricalView };
 }

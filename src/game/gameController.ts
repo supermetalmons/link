@@ -86,6 +86,8 @@ export const didClickClaimVictoryByTimerButton = () =>
   sessions.current?.didClickClaimVictoryByTimerButton() ?? false;
 export const didClickPrimaryActionButton = (action: PrimaryAction) =>
   sessions.current?.didClickPrimaryActionButton(action) ?? false;
+export const getMoveHistorySelection = () =>
+  sessions.current?.session.boardView.historySelection ?? null;
 export const getVerboseTrackingEntities = () =>
   sessions.current?.getVerboseTrackingEntities() ?? [];
 export const getFenForMoveHistoryIndex = (index: number) =>
@@ -185,8 +187,8 @@ bindGameInputRuntime({
   get isGameWithBot() {
     return sessions.current?.session.isGameWithBot ?? false;
   },
-  get isWaitingForRematchResponse() {
-    return sessions.current?.session.isWaitingForRematchResponse ?? false;
+  get boardViewMode() {
+    return sessions.current?.session.boardViewMode ?? "activeLive";
   },
   didClickOutsideBoard,
   canChangeEmoji: (opponents) =>

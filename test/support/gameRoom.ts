@@ -15,6 +15,7 @@ import {
   type SocketMoveReply,
 } from "@mons/shared/game-sessions";
 import type { InviteMetadataViewer } from "@mons/shared/invite-metadata";
+import type { MatchPresentation } from "@mons/shared/match-presentation";
 import { rematchSeriesEnded, selectInviteMatch } from "@mons/shared/rematches";
 import { fixtureSessionId, sessionTokenResponse } from "./browserSession.ts";
 import {
@@ -55,6 +56,10 @@ export type GameRoomOptions = {
   initialSessionGame?: unknown;
   initialMetadata?: Partial<Metadata>;
   initialMatch?: Partial<MatchSnapshot>;
+  presentationFor?: (
+    matchId: string,
+    actorUid: string,
+  ) => Pick<MatchPresentation, "emojiId" | "aura" | "revision"> | null;
   approvedMatch?: MatchSnapshot;
   conflictingHostMatch?: GameSessionMatch;
   onMove?: (command: MoveCommand) => void | SocketMoveReply["result"];
@@ -89,6 +94,7 @@ export function createGameRoom({
   initialSessionGame,
   initialMetadata,
   initialMatch,
+  presentationFor = () => ({ emojiId: 1, aura: "none", revision: 0 }),
   approvedMatch,
   conflictingHostMatch,
   onMove,
@@ -240,12 +246,13 @@ export function createGameRoom({
     if (matchId === approvedMatch?.matchId) approvedSocketReady.resolve();
     const actors =
       pendingRematch && !currentMatch.guestMatch ? [hostId] : [hostId, guestId];
-    const players = Object.fromEntries(
-      actors.map((actorUid) => [
-        actorUid,
-        { matchId, actorUid, emojiId: 1, aura: "none", revision: 0 },
-      ]),
-    );
+    const players: Record<string, MatchPresentation> = {};
+    for (const actorUid of actors) {
+      const presentation = presentationFor(matchId, actorUid);
+      if (presentation)
+        players[actorUid] = { matchId, actorUid, ...presentation };
+    }
+    if (!Object.keys(players).length) return;
     socket.send(
       JSON.stringify({
         channel: "reaction",

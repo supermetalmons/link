@@ -775,8 +775,6 @@ test(
           const controller = await import("/src/game/gameController.ts");
           const { getGameControlsSnapshot } =
             await import("/src/game/gameControlsStore.ts");
-          const { getMoveHistorySelection } =
-            await import("/src/ui/controls/moveHistoryPopupStore.ts");
           const { openEventModal, closeEventModal } =
             await import("/src/ui/event/modalState.ts");
           const { getLifecycleCounters } =
@@ -813,7 +811,7 @@ test(
                 isGameOver,
                 pendingClaim:
                   !!connection["live"]?.round().pendingTimerClaim?.dispatched,
-                selected: getMoveHistorySelection(),
+                selected: controller.getMoveHistorySelection(),
                 firstMove: controller.getFenForMoveHistoryIndex(1),
               };
             },

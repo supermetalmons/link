@@ -266,6 +266,7 @@ export class LiveMatchBoard {
     const players = this.subscription?.players ?? new Set<string>();
     for (const uid of added) players.add(uid);
     const current = () => this.subscription?.players === players && isActive();
+    const canStart = () => current() && (stillAdmitting?.() ?? true);
     if (this.subscription) {
       const { snapshot, channel } = this.subscription;
       if (
@@ -328,15 +329,20 @@ export class LiveMatchBoard {
         channel,
         snapshot: initialSnapshot ?? null,
       };
-      if (initialSnapshot)
-        this.apply(
-          initialSnapshot,
-          players,
-          () => current() && (stillAdmitting?.() ?? true),
+      if (initialSnapshot) this.apply(initialSnapshot, players, canStart);
+    }
+    if (actorUid && players.size === 0 && canStart()) {
+      const { hostId, guestId } = this.deps.invite();
+      const opponent = actorUid === hostId ? guestId : hostId;
+      if (opponent && !services.profilesForUids[opponent])
+        void this.loadProfile(
+          opponent,
+          () => current() && players.size === 0,
+          "initial",
         );
     }
     for (const uid of added) {
-      if (!current() || (stillAdmitting && !stillAdmitting())) return;
+      if (!canStart()) return;
       this.loadingProfiles.add(uid);
       void this.loadProfile(uid, current, "initial").then((loaded) => {
         if (!current()) return;

@@ -196,7 +196,13 @@ test("view selectors use published role, completion, series and puzzle facts", (
     deriveGameControlsView(store.getSnapshot()).canWagerInCurrentGame,
     true,
   );
+  store.updateContext({ isReviewingMove: true });
+  assert.equal(
+    deriveGameControlsView(store.getSnapshot()).canWagerInCurrentGame,
+    false,
+  );
   store.updateContext({
+    isReviewingMove: false,
     isWatchOnly: true,
     isGameOver: true,
     isSeriesEnded: true,

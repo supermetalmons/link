@@ -36,8 +36,8 @@ const { createHistorySelection } =
  * @typedef {import("../src/game/gameControlsModel.ts").BoardViewMode} ViewMode
  * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} MatchPair
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
- * @typedef {Parameters<ReturnType<typeof createTestSession>["transition"]>[0] & Pick<ReturnType<typeof createTestSession>, "flashbackMode" | "isReconnect" | "didStartLocalGame">} ViewOptions
- * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "flashbackMode" | "currentInputs" | "moveHistoryFlipOverrideEnabled"> & { flashbackStateGame: Game | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
+ * @typedef {Parameters<ReturnType<typeof createTestSession>["transition"]>[0] & Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "isReconnect" | "didStartLocalGame">} ViewOptions
+ * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "currentInputs"> & { isScrubbing: boolean, flipped: boolean, displayedGame: Game | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
  * @typedef {{ state(): HarnessState, setWaiting(value: boolean): void, wait(): void, restore(): void, prepareLocal(): void, history(matchId: string, pair: MatchPair, game: Game, sessionId: number): boolean, applyUi(): void, selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity }} HarnessApi
  * @typedef {{ name: string, args: unknown[], state: HarnessState, snapshot: ControlsSnapshot, notifications: number }} RecordedEvent
  */
@@ -68,28 +68,26 @@ function harness(
   session.transition({
     mode: overrides.mode ?? "onlinePlayer",
     phase: overrides.phase ?? "playing",
-    boardViewMode: overrides.boardViewMode ?? "historicalView",
     isGameOver: overrides.isGameOver ?? true,
     isWaitingForRematchResponse: overrides.isWaitingForRematchResponse ?? false,
   });
   session.isReconnect = overrides.isReconnect ?? false;
   session.didStartLocalGame = overrides.didStartLocalGame ?? false;
   session.boardRenderSessionId = 5;
-  session.flashbackMode = overrides.flashbackMode ?? true;
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
-  session.moveHistoryFlipOverrideEnabled = true;
-  session.moveHistoryFlipOverrideSessionId = 5;
-  session.moveHistoryFlipOverrideBaseBoardFlipped = false;
+  session.boardView.flipOrigin = false;
   const controlsStore = createGameControlsStore(timerConfig);
   /** @type {ControlsSnapshot[]} */
   const observedSnapshots = [];
   const rematchViewing = createRematchViewingHarness({
-    selection: {
-      matchId: "old",
-      pair: matchPair("old"),
-      game: labelledGame("old"),
-    },
+    boardView: session.boardView,
+    selection:
+      (overrides.boardViewMode ?? "historicalView") === "historicalView"
+        ? { matchId: "old", pair: matchPair("old"), game: labelledGame("old") }
+        : null,
   });
+  if (overrides.boardViewMode === "waitingLive")
+    session.boardView.showWaiting();
   if (rejectHistoricalCommit) {
     rematchViewing.commitSelection = () => false;
   }
@@ -181,17 +179,17 @@ function harness(
     batchGameControlsUpdates: controlsStore.batchUpdates,
     session,
     boardViewDebugLogsEnabled: false,
-    flashbackStateGame: labelledGame("old"),
-    game: new Game(),
-    setMoveHistorySelection: record("setMoveHistorySelection"),
+    game: historyGame,
     isPlayerSideTurn: () => timerHarness.context.isPlayerSideTurn,
     getActiveRematchSeriesDescriptor: () => null,
+    getArchivePlayerUid: () => board.playerSideMetadata.uid,
     restoreLiveBoardView: () => required(api).restore(),
     Board: board,
+    bindDisplayedMatch: () =>
+      record("wagerView")(session.boardView.displayedMatchId),
     connection: {
       sendEndMatchIndicator: () => false,
       isAwaitingMatchResult: () => awaitingMatchResult,
-      setWagerViewMatchId: record("wagerView"),
       getRematchSeriesDescriptor: () => ({
         matches: [
           {
@@ -203,14 +201,12 @@ function harness(
     },
     activeBoardShouldBeFlipped: () => false,
     getViewedMatchBoardFlipped: () => true,
-    getMoveHistorySourceGame: () => historyGame,
     syncInviteBotIntoLocalGameButton: record(
       "syncInviteBotIntoLocalGameButton",
     ),
     refreshDisplayedMatchPresentation: record(
       "refreshDisplayedMatchPresentation",
     ),
-    isMoveHistoryPopupOpen: () => false,
     triggerMoveHistoryPopupReload: record("triggerMoveHistoryPopupReload"),
     setNewBoard: record("setNewBoard"),
     applyWagerState: record("applyWagerState"),
@@ -219,9 +215,6 @@ function harness(
     ),
     scheduleHistoricalMatchArchiveRefresh: record(
       "scheduleHistoricalMatchArchiveRefresh",
-    ),
-    updateWagerDisplayForMoveNavigation: record(
-      "updateWagerDisplayForMoveNavigation",
     ),
     hideTimerButtons() {
       record("hideTimerButtons")();
@@ -255,10 +248,10 @@ function harness(
     state: () => ({
       boardViewMode: session.boardViewMode,
       boardRenderSessionId: session.boardRenderSessionId,
-      flashbackMode: session.flashbackMode,
+      isScrubbing: session.boardView.isScrubbing,
       currentInputs: session.currentInputs,
-      moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
-      flashbackStateGame: controls.flashbackStateGame,
+      flipped: session.boardView.flipOrigin !== null,
+      displayedGame: session.boardView.displayedGame(historyGame),
       selection: rematchViewing.getSelection(),
     }),
     setWaiting: (value) => {
@@ -273,6 +266,7 @@ function harness(
         rematchViewing.beginSelection(() =>
           controls.isBoardRenderSessionActive(sessionId),
         ),
+        controls.getArchivePlayerUid(),
       ),
     applyUi: controls.applyBoardUiForCurrentView,
     selectMove: createHistorySelection(controls).didSelectVerboseTrackingEntity,
@@ -301,8 +295,8 @@ function assertLivePreparation(h, mode) {
   assert.equal(state.boardViewMode, mode);
   assert.equal(state.boardRenderSessionId, 6);
   assert.equal(state.selection, null);
-  assert.equal(state.flashbackMode, false);
-  assert.equal(state.moveHistoryFlipOverrideEnabled, false);
+  assert.equal(state.isScrubbing, false);
+  assert.equal(state.flipped, false);
   assert.deepEqual(state.currentInputs, []);
   assert.deepEqual(h.names().slice(0, 5), [
     "setBoardMetadataDisplaySwapped",
@@ -316,7 +310,7 @@ function assertLivePreparation(h, mode) {
   assert.equal(required(wagerView).state.selection, null);
   assert.equal(required(wagerView).snapshot.context.boardViewMode, mode);
   const flip = h.events.find(({ name }) => name === "setBoardFlipped");
-  assert.equal(required(flip).state.flashbackMode, false);
+  assert.equal(required(flip).state.isScrubbing, false);
   assert.deepEqual(required(flip).state.currentInputs, []);
 }
 
@@ -387,7 +381,6 @@ test("syncLiveControls restores the reconnect cooldown and publishes once per tu
     boardViewMode: "activeLive",
     isGameOver: false,
     isReconnect: true,
-    flashbackMode: false,
   });
   const { controller, context, advance } = h.timerHarness;
   controller.seed("live", [
@@ -497,7 +490,6 @@ test("reconnecting and returning from history publish the same controls on eithe
         boardViewMode: "activeLive",
         isGameOver: false,
         isReconnect: true,
-        flashbackMode: false,
       },
       { playerTurn },
     );
@@ -670,7 +662,7 @@ test("local restoration hides Resign in puzzles and disables Automove during the
     h.restore();
     const { presentation } = h.controlsStore.getSnapshot();
     const direct = harness(
-      { ...session, boardViewMode: "activeLive", flashbackMode: false },
+      { ...session, boardViewMode: "activeLive" },
       { playerTurn },
     );
     assert.deepEqual(presentation, direct.presentation());
@@ -745,7 +737,7 @@ test("new local preparation stops after base UI without restoring the previous g
 });
 
 test("historical entry installs the selection before effects and renders before archive refresh", () => {
-  const h = harness({ boardViewMode: "activeLive", flashbackMode: false });
+  const h = harness({ boardViewMode: "activeLive" });
   const pair = matchPair("older");
   const historicalGame = labelledGame("older");
   assert.equal(h.history("older", pair, historicalGame, 5), true);
@@ -758,12 +750,12 @@ test("historical entry installs the selection before effects and renders before 
   const state = h.state();
   assert.equal(state.boardViewMode, "historicalView");
   assert.equal(state.boardRenderSessionId, 6);
-  assert.equal(state.moveHistoryFlipOverrideEnabled, false);
-  assert.equal(state.flashbackStateGame, historicalGame);
+  assert.equal(state.flipped, false);
+  assert.equal(state.displayedGame, historicalGame);
   assert.deepEqual(h.names().slice(0, 5), [
     "setBoardMetadataDisplaySwapped",
-    "wagerView",
     "setBoardFlipped",
+    "wagerView",
     "removeHighlights",
     "hideItemSelectionOrConfirmationOverlay",
   ]);
@@ -771,8 +763,9 @@ test("historical entry installs the selection before effects and renders before 
     required(required(h.events[0]).state.selection).matchId,
     "older",
   );
-  assert.equal(required(required(h.events[1]).state.selection).pair, pair);
-  assert.equal(required(h.events[3]).state.flashbackMode, true);
+  assert.equal(required(required(h.events[2]).state.selection).pair, pair);
+  assert.deepEqual(required(h.events[2]).args, ["older"]);
+  assert.equal(required(h.events[3]).state.displayedGame, historicalGame);
   assert.deepEqual(required(h.events[3]).state.currentInputs, []);
   assert.deepEqual(h.names().slice(-5), [
     "applyWagerState",
@@ -881,7 +874,6 @@ test("switching views clears unavailable confirmations without resetting timer d
         {
           boardViewMode: "activeLive",
           isGameOver: false,
-          flashbackMode: false,
         },
         { automovePending: true },
       );
@@ -938,23 +930,23 @@ test("switching views clears unavailable confirmations without resetting timer d
   }
 });
 
-test("scrubbing a live match changes flashback without entering historical view", () => {
-  const h = harness({ boardViewMode: "activeLive", flashbackMode: false });
+test("scrubbing a live match pins a move without entering an archive", () => {
+  const h = harness({ boardViewMode: "activeLive" });
   h.selectMove(0);
   assert.equal(h.state().boardViewMode, "activeLive");
-  assert.equal(h.state().flashbackMode, true);
+  assert.equal(h.state().isScrubbing, true);
   assert.equal(
-    required(h.state().flashbackStateGame).toFen(),
+    required(h.state().displayedGame).toFen(),
     required(h.historyGame.trackingEntries[0]).fen,
   );
   h.selectMove(h.historyGame.trackingEntries.length - 1);
   assert.equal(h.state().boardViewMode, "activeLive");
-  assert.equal(h.state().flashbackMode, false);
+  assert.equal(h.state().isScrubbing, false);
 });
 
 test("a rejected historical selection preserves the live board and controls", () => {
   const h = harness(
-    { boardViewMode: "activeLive", flashbackMode: false },
+    { boardViewMode: "activeLive" },
     { rejectHistoricalCommit: true },
   );
   const before = h.state();

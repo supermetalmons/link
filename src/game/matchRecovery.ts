@@ -9,6 +9,7 @@ type MatchRecoveryDependencies = {
   Board: Pick<
     BoardRenderer,
     | "hideTimerCountdownDigits"
+    | "recalculateDisplayNames"
     | "setBoardFlipped"
     | "stopMonsBoardAsDisplayAnimations"
     | "updateEmojiAndAuraIfNeeded"
@@ -31,12 +32,10 @@ type MatchRecoveryDependencies = {
   applyWagerState(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   clearBoardViewInputs(): void;
-  ensureBoardViewInvariants(source: string): void;
   gameModelFromFen(fen: string): MonsRules.Game | null;
   handleResignStatus(
     onConnect: boolean,
     sender: MonsRules.Color | "self",
-    shouldRenderLiveBoard?: boolean,
   ): void;
   installCurrentGameModel(game: MonsRules.Game): void;
   markKnownWagerInitialStateReceived(): void;
@@ -44,8 +43,8 @@ type MatchRecoveryDependencies = {
   nextBoardRenderSession(): number;
   preloadRematchScoresAfterGameLoaded(): void;
   resetForOnlineRematch(): void;
-  resetWagerStateForMatch(matchId: string): void;
-  shouldPreserveHistoricalViewForCurrentInvite(): boolean;
+  installLiveMatch(matchId: string): void;
+  shouldPreserveHistoricalViewForCurrentInvite(matchId: string): boolean;
   verifyMovesIfNeeded(
     matchId: string,
     flatMovesString: unknown,
@@ -85,41 +84,45 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
         return;
       }
       deps.clearBoardViewInputs();
-      deps.ensureBoardViewInvariants("didRecoverMyMatch:before");
       const shouldRenderLiveBoard =
-        !deps.shouldPreserveHistoricalViewForCurrentInvite();
+        !deps.shouldPreserveHistoricalViewForCurrentInvite(matchId);
       session.isReconnect = true;
       session.didConnect = false;
-      const changedRound =
-        previousMatchId !== null && previousMatchId !== matchId;
+      const installed = session.boardView.liveMatchId;
+      const previous = previousMatchId ?? installed;
+      const changedRound = previous !== null && previous !== matchId;
       const changedSeat =
-        previousMatchId === matchId && deps.playerSideColor !== match.color;
-      deps.playerSideColor = match.color;
+        (installed ?? previousMatchId) === matchId &&
+        deps.playerSideColor !== match.color;
+      const awaitingReplacement =
+        paired && installed !== null && (installed !== matchId || changedSeat);
+      const wasWatching = session.isWatchOnly;
+      if (!awaitingReplacement) deps.playerSideColor = match.color;
       if (paired)
         session.admitOnlineBoard("onlinePlayer", changedRound, changedSeat);
       else session.transition({ mode: "onlinePlayer", loadStatus: "ready" });
+      if (wasWatching || awaitingReplacement || session.boardView.archive)
+        Board.recalculateDisplayNames();
       const recoveredGame = paired ? null : deps.gameModelFromFen(match.fen);
       if (!paired && !recoveredGame) return;
 
-      if (changedRound) {
-        deps.resetForOnlineRematch();
-        if (shouldRenderLiveBoard) session.flashbackMode = false;
-      }
+      if (changedRound) deps.resetForOnlineRematch();
 
       if (!recoveredGame) {
         if (match.timer.state !== "finished")
           matchTimers.setStash(matchId, match.color, match.timer);
-        if (shouldRenderLiveBoard)
+        if (shouldRenderLiveBoard && !awaitingReplacement)
           Board.updateEmojiAndAuraIfNeeded(match.emojiId, match.aura, false);
         return;
       }
 
       if (shouldRenderLiveBoard) {
         rematchViewing.clearSelection();
-        session.transition({ boardViewMode: "activeLive" });
+        session.boardView.showLive();
+        session.refreshControls();
         deps.nextBoardRenderSession();
       }
-      deps.resetWagerStateForMatch(matchId);
+      deps.installLiveMatch(matchId);
       session.botScoreReactionPlayedTurns.clear();
       deps.installCurrentGameModel(recoveredGame);
       if (shouldRenderLiveBoard) {
@@ -137,11 +140,10 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       }
 
       if (match.status === "surrendered") {
-        deps.handleResignStatus(true, match.color, shouldRenderLiveBoard);
+        deps.handleResignStatus(true, match.color);
       }
 
       matchTimers.update(true, [match], matchId);
-      deps.ensureBoardViewInvariants("didRecoverMyMatch:after");
       deps.preloadRematchScoresAfterGameLoaded();
     });
   }

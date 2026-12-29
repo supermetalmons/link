@@ -20,7 +20,7 @@ type OnlineRematchDependencies = {
   >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
-    "clearSelection" | "seedProvisional" | "setScore"
+    "cancelPendingSelection" | "seedProvisional" | "setScore"
   >;
   remoteMoveSync: Pick<
     ReturnType<
@@ -37,7 +37,7 @@ type OnlineRematchDependencies = {
   enterWaitingLiveView(): void;
   loadCurrentGameFromFen(fen: string): boolean;
   markMainGameWaiting(): void;
-  resetWagerStateForMatch(matchId: string): void;
+  installLiveMatch(matchId: string): void;
   restoreLiveBoardView(): void;
   triggerMoveHistoryPopupReload(): void;
 };
@@ -53,6 +53,7 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
   }
 
   function resetForOnlineRematch() {
+    if (session.isGameOver) session.boardView.retainLiveResult(session);
     session.transition({ isGameOver: false });
     session.clearInputsAndResult();
     session.lastReactionTime = 0;
@@ -67,9 +68,6 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
     previousMatchPair: HistoricalMatchPair | null,
   ) {
     return deps.batchGameControlsUpdates(() => {
-      if (session.boardViewMode !== "historicalView") {
-        rematchViewing.clearSelection();
-      }
       const hasCompleteHistoricalPair = !!(
         previousMatchPair?.hostMatch && previousMatchPair?.guestMatch
       );
@@ -94,7 +92,7 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
         loadStatus: "ready",
       });
       resetForOnlineRematch();
-      deps.resetWagerStateForMatch(matchId);
+      deps.installLiveMatch(matchId);
       deps.playerSideColor =
         nextMatch.color === "black"
           ? MonsRules.Color.Black
@@ -105,9 +103,7 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
         );
       }
 
-      if (session.boardViewMode !== "historicalView") {
-        deps.enterWaitingLiveView();
-      }
+      if (session.boardView.isLiveRound) deps.enterWaitingLiveView();
       deps.markMainGameWaiting();
       deps.triggerMoveHistoryPopupReload();
     });
@@ -121,7 +117,7 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
         ending: false,
         loadStatus: "ready",
       });
-      if (session.boardViewMode !== "historicalView") {
+      if (!session.boardView.archive) {
         deps.enterWaitingLiveView();
         deps.markMainGameWaiting();
       }
@@ -129,21 +125,26 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
     });
   }
 
+  function admitSpectatorRound(changedRound: boolean) {
+    session.admitOnlineBoard("spectator", changedRound);
+    if (!changedRound) return;
+    rematchViewing.cancelPendingSelection();
+    resetForOnlineRematch();
+  }
+
   function didUpdateRematchSeriesMetadata() {
     return deps.batchGameControlsUpdates(() => {
-      session.refreshControls();
       if (
         session.isWatchOnly &&
         connection.tryNavigateWatchOnlyToLatestApprovedMatch()
-      ) {
-        session.didConnect = false;
-        resetForOnlineRematch();
-        deps.restoreLiveBoardView();
-      }
+      )
+        admitSpectatorRound(true);
+      else session.refreshControls();
       deps.triggerMoveHistoryPopupReload();
     });
   }
   return {
+    admitSpectatorRound,
     didDiscoverExistingRematchProposalWaitingForResponse,
     didJustCreateRematchProposalSuccessfully,
     didUpdateRematchSeriesMetadata,

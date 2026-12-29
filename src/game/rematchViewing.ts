@@ -1,3 +1,4 @@
+import type { BoardView, ViewedRematch } from "./boardView";
 import * as MonsRules from "mons-rules";
 import type {
   HistoricalMatchPair,
@@ -9,11 +10,7 @@ import {
   HISTORICAL_MATCH_RETRY_DELAY_MS,
 } from "./rematchHistory";
 
-export type ViewedRematch = {
-  readonly matchId: string;
-  readonly pair: HistoricalMatchPair;
-  readonly game: MonsRules.Game;
-};
+export type { ViewedRematch } from "./boardView";
 
 export type RematchSelectionRequest = {
   readonly isCurrent: () => boolean;
@@ -37,6 +34,7 @@ type LocalMatchSnapshotInput = Pick<
 >;
 
 type RematchViewingDependencies = {
+  boardView: BoardView;
   loadMatchPair: (matchId: string) => Promise<HistoricalMatchPair | null>;
   buildHistoricalGame: (
     matchId: string,
@@ -71,6 +69,7 @@ const createLocalRematchSeries = () => {
       inviteId,
       activeMatchId,
       activeMatchIndex: matchIds.length - 1,
+      latestApprovedMatchId: activeMatchId,
       hasSeries: matchIds.length > 1,
       matches: matchIds.map((matchId, index) => ({
         index,
@@ -175,7 +174,7 @@ const moveHistoryEntitiesCount = (game: MonsRules.Game): number => {
 export const createRematchViewing = (
   dependencies: RematchViewingDependencies,
 ) => {
-  let selection: ViewedRematch | null = null;
+  const { boardView } = dependencies;
   let requestGeneration = 0;
   let displayedGeneration = 0;
   const localSeries = createLocalRematchSeries();
@@ -199,7 +198,7 @@ export const createRematchViewing = (
   const clearSelection = (): void => {
     cancelPendingSelection();
     displayedGeneration += 1;
-    selection = null;
+    if (boardView.archive) boardView.showLive();
   };
 
   const beginSelection = (
@@ -305,17 +304,18 @@ export const createRematchViewing = (
   };
 
   return {
-    getSelection: (): ViewedRematch | null => selection,
+    getSelection: () => boardView.archive,
     beginSelection,
     cancelPendingSelection,
     loadSelection,
     commitSelection: (
       request: RematchSelectionRequest,
       nextSelection: ViewedRematch,
+      pinnedForMatchId: string | null = null,
     ): boolean => {
       if (!request.isCurrent()) return false;
       displayedGeneration += 1;
-      selection = nextSelection;
+      boardView.showArchive(nextSelection, pinnedForMatchId);
       return true;
     },
     getCachedSelection: (matchId: string): ViewedRematch | null => {
@@ -330,20 +330,19 @@ export const createRematchViewing = (
       onAppearanceChanged: () => void,
       onError: (error: unknown) => void,
     ): void => {
+      const selection = boardView.archive;
       if (!selection) return;
       const { matchId } = selection;
       const generation = displayedGeneration;
       history.refreshArchive(matchId, {
         isCurrent: () =>
           generation === displayedGeneration &&
-          selection?.matchId === matchId &&
+          boardView.archive === selection &&
           isDisplayed(),
         onRefresh: (pair) => {
-          if (!selection) return;
-          selection = {
-            ...selection,
-            pair: mergeHistoricalMatchPresentation(selection.pair, pair),
-          };
+          boardView.refreshArchivePair(
+            mergeHistoricalMatchPresentation(selection.pair, pair),
+          );
           onAppearanceChanged();
         },
         onError,

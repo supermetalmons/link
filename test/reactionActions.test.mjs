@@ -9,7 +9,11 @@ import { STICKER_ID_WHITELIST } from "@mons/shared/reactions";
  * @typedef {["guard" | "random" | "dismiss"] | ["send" | "createVoice" | "createSticker" | "voice", TraceReaction] | ["sounds", string[]] | ["sticker", boolean, number] | ["text", string, boolean] | ["entitlement" | "schedule", number] | ["disabled", boolean]} TraceEvent
  */
 
-function fixture({ isVisible = true, allowed = true } = {}) {
+function fixture({
+  isVisible = true,
+  allowed = true,
+  guestAtTop = false,
+} = {}) {
   /** @type {TraceEvent[]} */
   const events = [];
   /** @type {{ callback: () => void, at: number, fired?: boolean }[]} */
@@ -70,6 +74,7 @@ function fixture({ isVisible = true, allowed = true } = {}) {
       playReaction: (reaction) => events.push(["voice", reaction]),
       playSentSound: () => events.push(["sounds", ["sent"]]),
       playReceivedSound: () => events.push(["sounds", ["received"]]),
+      isLocalPlayerOnOpponentSide: () => guestAtTop,
       isMetadataSideDisplayedAtOpponentSlot: (opponent) =>
         state.flipped ? !opponent : opponent,
       showVideoReaction: (opponent, id) =>
@@ -137,6 +142,22 @@ test("network stickers preserve presentation order and the 9999ms cooldown", () 
   assert.deepEqual(h.events.at(-1), ["schedule", 9999]);
   h.advance(1);
   assert.deepEqual(h.events.at(-1), ["disabled", false]);
+});
+
+test("archived reactions follow the sender's seat through a board flip", () => {
+  const h = fixture({ guestAtTop: true });
+  h.handleStickerSelect(1);
+  h.state.flipped = true;
+  h.handleStickerSelect(1);
+  h.handleReactionSelect("yo");
+  assert.deepEqual(
+    h.events.filter(([kind]) => kind === "sticker" || kind === "text"),
+    [
+      ["sticker", true, 1],
+      ["sticker", false, 1],
+      ["text", "yo", true],
+    ],
+  );
 });
 
 test("network voice reactions send the same object that was played locally", () => {

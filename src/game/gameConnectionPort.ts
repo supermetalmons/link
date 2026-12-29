@@ -31,7 +31,6 @@ export interface GameConnectionPort {
   signInIfNeededAndConnectToGame(inviteId: string, autojoin: boolean): void;
   getSameProfilePlayerUid(): string | null;
   getHostColorForMatch(matchId: string): PlayerColor | null;
-  getSameProfileColorForMatch(matchId: string): PlayerColor | null;
   loadHistoricalMatchPair(matchId: string): Promise<HistoricalMatchPair | null>;
   hasPendingInviteCreationFor(inviteId: string): boolean;
   setupConnection(autojoin: boolean, routeStateOverride?: RouteState): void;
@@ -107,10 +106,6 @@ export const gameConnection: GameConnectionPort = {
   get getHostColorForMatch() {
     const connection = requireGameConnection();
     return connection.getHostColorForMatch.bind(connection);
-  },
-  get getSameProfileColorForMatch() {
-    const connection = requireGameConnection();
-    return connection.getSameProfileColorForMatch.bind(connection);
   },
   get loadHistoricalMatchPair() {
     const connection = requireGameConnection();

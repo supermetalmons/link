@@ -1929,6 +1929,7 @@ export class Connection {
     if (!this.live) return null;
     const { inviteId, matchId: activeMatchId } = this.live.context;
     const approvedIndices = getApprovedRematchIndices(this.live.invite);
+    const latestApproved = approvedIndices.at(-1);
     const pendingIndex = this.pendingRematchIndexForCurrentPlayer(
       approvedIndices.length,
     );
@@ -1955,6 +1956,9 @@ export class Connection {
       inviteId,
       activeMatchId,
       activeMatchIndex,
+      latestApprovedMatchId: latestApproved
+        ? inviteId + latestApproved
+        : inviteId,
       hasSeries: matches.length > 1,
       matches,
     };
@@ -1971,11 +1975,6 @@ export class Connection {
 
   public matchBelongsToCurrentInvite(matchId: string): boolean {
     return parseInviteMatchIndex(this.inviteId, matchId) !== null;
-  }
-
-  public getSameProfileColorForMatch(matchId: string) {
-    const uid = this.getSameProfilePlayerUid();
-    return uid ? this.getPlayerColorForMatch(matchId, uid) : null;
   }
 
   public getPlayerColorForMatch(

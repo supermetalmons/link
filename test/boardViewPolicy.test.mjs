@@ -214,3 +214,21 @@ test("the navigation phase changes when an opponent arrives and stays stable acr
     );
   }
 });
+
+test("an earlier move disables play without discarding the live timer", () => {
+  const reviewing = {
+    isOnlineGame: true,
+    isReviewingMove: true,
+    didConnect: true,
+  };
+  const player = controls(reviewing, { isPlayerSideTurn: true, canUndo: true });
+  assert.equal(player.gameControls.undo.enabled, false);
+  assert.equal(player.gameControls.automove.enabled, false);
+  const timer = { ...idle.timer, mode: /** @type {const} */ ("claim") };
+  const opponent = deriveBoardViewControls(
+    { ...createGameControlsContext(), ...reviewing },
+    { ...createSessionControlFacts(), phase: "playing" },
+    { ...idle, timer },
+  );
+  assert.equal(opponent.gameControls.timer, timer);
+});

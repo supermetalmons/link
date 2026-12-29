@@ -62,8 +62,6 @@ test("requires explicit game connection binding and forwards with receiver conte
     getSameProfilePlayerUid: () =>
       assert.fail("unexpected getSameProfilePlayerUid"),
     getHostColorForMatch: () => assert.fail("unexpected getHostColorForMatch"),
-    getSameProfileColorForMatch: () =>
-      assert.fail("unexpected getSameProfileColorForMatch"),
     loadHistoricalMatchPair: () =>
       assert.fail("unexpected loadHistoricalMatchPair"),
     hasPendingInviteCreationFor: () =>

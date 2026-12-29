@@ -4,7 +4,10 @@ import type {
   InviteMetadataViewer,
 } from "@mons/shared/invite-metadata";
 import type { MatchPresentation } from "@mons/shared/match-presentation";
-import { rematchSeriesEnded } from "@mons/shared/rematches";
+import {
+  getLatestApprovedRematchIndex,
+  rematchSeriesEnded,
+} from "@mons/shared/rematches";
 import { createInviteMetadataSocketProtocols } from "../services/inviteMetadataApi";
 import { LiveMatchRound } from "./liveMatchRound";
 import type { PlayerProfile } from "./connectionModels";
@@ -319,17 +322,21 @@ export class LiveMatchSession {
     const rematchesChanged =
       !rematchSeriesEqual(previous.hostRematches, next.hostRematches) ||
       !rematchSeriesEqual(previous.guestRematches, next.guestRematches);
-    if (rematchSeriesEnded(next)) {
-      if (notifyInitially || !rematchSeriesEnded(previous))
-        services.didReceiveRematchesSeriesEndIndicator();
-    } else if (
-      !refreshViewer &&
-      (rematchesChanged || notifyInitially) &&
-      (next.hostRematches.indices.length || next.guestRematches.indices.length)
-    ) {
+    const ended = rematchSeriesEnded(next);
+    const shouldUpdateSeries = ended
+      ? context.role === "watch" &&
+        getLatestApprovedRematchIndex(next) >
+          getLatestApprovedRematchIndex(previous)
+      : (rematchesChanged || notifyInitially) &&
+        (next.hostRematches.indices.length > 0 ||
+          next.guestRematches.indices.length > 0);
+    if (!refreshViewer && shouldUpdateSeries)
       services.didUpdateRematchSeriesMetadata();
-    }
     if (!this.transport.isActive()) return;
+    if (ended && (notifyInitially || !rematchSeriesEnded(previous))) {
+      services.didReceiveRematchesSeriesEndIndicator();
+      if (!this.transport.isActive()) return;
+    }
     if (refreshViewer || this.reconnectReason) {
       if (
         !refreshViewer &&
@@ -457,7 +464,10 @@ export class LiveMatchSession {
       if (!guestId && hostId !== this.context.loginUid)
         services.setInviteJoinable(true);
       else {
-        services.enterWatchOnlyMode(admitted.reuseInitialIdentity);
+        services.enterWatchOnlyMode(
+          admitted.reuseInitialIdentity,
+          previousMatchId,
+        );
         if (guestId) observe(hostId, guestId);
         else observe(hostId);
       }

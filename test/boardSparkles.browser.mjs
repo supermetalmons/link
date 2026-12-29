@@ -18,7 +18,7 @@ async function createTestBoard() {
     isOnlineGame: false,
     isWatchOnly: false,
     isGameWithBot: false,
-    isWaitingForRematchResponse: false,
+    boardViewMode: "activeLive",
     didClickSquare() {},
     didClickOutsideBoard() {},
     didSelectInputModifier() {},

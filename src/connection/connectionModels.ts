@@ -59,6 +59,7 @@ export interface RematchSeriesDescriptor {
   inviteId: string;
   activeMatchId: string | null;
   activeMatchIndex: number | null;
+  latestApprovedMatchId: string;
   hasSeries: boolean;
   matches: RematchSeriesMatchDescriptor[];
 }

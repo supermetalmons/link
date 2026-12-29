@@ -1,11 +1,12 @@
 import type { Aura } from "@mons/shared/appearance";
+import type { BoardViewMode } from "./boardView";
 import type { InputModifier, Location } from "../utils/gameModels";
 
 export type GameInputRuntime = {
   readonly isOnlineGame: boolean;
   readonly isWatchOnly: boolean;
   readonly isGameWithBot: boolean;
-  readonly isWaitingForRematchResponse: boolean;
+  readonly boardViewMode: BoardViewMode;
   didClickSquare(location: Location): void;
   didClickOutsideBoard(): void;
   didSelectInputModifier(inputModifier: InputModifier): void;
@@ -48,8 +49,8 @@ export const gameInputRuntime: GameInputRuntime = {
   get isGameWithBot() {
     return getRuntime().isGameWithBot;
   },
-  get isWaitingForRematchResponse() {
-    return getRuntime().isWaitingForRematchResponse;
+  get boardViewMode() {
+    return getRuntime().boardViewMode;
   },
   didClickSquare(location) {
     const { didClickSquare } = getRuntime();

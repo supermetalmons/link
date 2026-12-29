@@ -19,6 +19,7 @@ type ReactionRuntime = {
   playReaction(reaction: Reaction): void;
   playSentSound(): void;
   playReceivedSound(): void;
+  isLocalPlayerOnOpponentSide(): boolean;
   isMetadataSideDisplayedAtOpponentSlot(opponent: boolean): boolean;
   showVideoReaction(opponent: boolean, stickerId: number): void;
   showVoiceReactionText(reaction: string, opponent: boolean): void;
@@ -41,6 +42,7 @@ export function createReactionActions(
     playReaction,
     playSentSound,
     playReceivedSound,
+    isLocalPlayerOnOpponentSide,
     isMetadataSideDisplayedAtOpponentSlot,
     showVideoReaction,
     showVoiceReactionText,
@@ -80,7 +82,10 @@ export function createReactionActions(
       return;
     }
     dismissPicker();
-    showVideoReaction(isMetadataSideDisplayedAtOpponentSlot(false), stickerId);
+    showVideoReaction(
+      isMetadataSideDisplayedAtOpponentSlot(isLocalPlayerOnOpponentSide()),
+      stickerId,
+    );
     playSentSound();
     completeReaction(
       () => newStickerReaction(stickerId),
@@ -109,7 +114,7 @@ export function createReactionActions(
     dismissPicker();
     const reactionObj = newReactionOfKind(reaction);
     playReaction(reactionObj);
-    showVoiceReactionText(reaction, false);
+    showVoiceReactionText(reaction, isLocalPlayerOnOpponentSide());
     completeReaction(
       () => reactionObj,
       () => {

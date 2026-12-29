@@ -7,6 +7,7 @@ import {
   didOpenMoveHistoryPopup,
   didDismissMoveHistoryPopup,
   getFenForMoveHistoryIndex,
+  getMoveHistorySelection,
   didToggleMoveHistoryBoardFlip,
 } from "../game/gameController";
 import { getSessionGuard } from "../game/matchSession";
@@ -19,11 +20,7 @@ import type {
 } from "../game/moveEventStrings";
 import { colors } from "../content/boardStyles";
 import { emojis } from "../content/emojis";
-import {
-  getMoveHistorySelection,
-  setMoveHistorySelection,
-  subscribeMoveHistoryPopupReload,
-} from "./controls/moveHistoryPopupStore";
+import { subscribeMoveHistoryPopupReload } from "./controls/moveHistoryPopupStore";
 
 const ITEM_HEIGHT = 24;
 const VISIBLE_ITEMS = 7;
@@ -307,52 +304,46 @@ function readHistory(): MoveHistoryEntry[] {
 
 function selectedMoveIndex(latest: number): number {
   const selected = getMoveHistorySelection();
-  return typeof selected === "number" ? Math.min(selected, latest) : latest;
+  return typeof selected === "number" ? selected : latest;
 }
 
 const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const { assets } = useGameAssets();
   const [isCurrent] = React.useState(getSessionGuard);
   const [items, setItems] = React.useState(readHistory);
-  const [selectedIndex, setSelectedIndex] = React.useState(items.length - 1);
+  const latestItems = React.useRef(items);
+  const isCurrentHistory = React.useCallback(
+    () => isCurrent() && items === latestItems.current,
+    [isCurrent, items],
+  );
+  const [, refreshSelection] = React.useReducer((v: number) => v + 1, 0);
+  const selectedIndex = selectedMoveIndex(items.length - 1);
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const isDraggingRef = React.useRef(false);
   const startYRef = React.useRef(0);
   const startScrollTopRef = React.useRef(0);
-  const resumeLatestRef = React.useRef(false);
   const [isAtTop, setIsAtTop] = React.useState(false);
 
   React.useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (!el || !isCurrent()) {
-      return;
-    }
-    const latest = items.length - 1;
-    el.scrollTop = selectedMoveIndex(latest) * ITEM_HEIGHT;
+    if (!el || !isCurrentHistory()) return;
+    el.scrollTop = selectedMoveIndex(items.length - 1) * ITEM_HEIGHT;
     setIsAtTop(el.scrollTop <= 1);
-    if (resumeLatestRef.current) {
-      resumeLatestRef.current = false;
-      if (getMoveHistorySelection() === "latest")
-        didSelectVerboseTrackingEntity(latest);
-    }
-  }, [isCurrent, items]);
+  }, [isCurrentHistory, items.length]);
 
   const handleScroll = React.useCallback(() => {
     const el = scrollRef.current;
-    if (!isCurrent() || !el || items.length === 0) return;
+    if (!isCurrentHistory() || !el || items.length === 0) return;
     const atTop = el.scrollTop <= 1;
     setIsAtTop((prev) => (prev === atTop ? prev : atTop));
     const newIndex = Math.round(el.scrollTop / ITEM_HEIGHT);
     const clamped = Math.max(0, Math.min(items.length - 1, newIndex));
     if (clamped !== selectedMoveIndex(items.length - 1)) {
-      setMoveHistorySelection(
-        clamped === items.length - 1 ? "latest" : clamped,
-      );
-      setSelectedIndex(clamped);
-      setSnapshotIndex(null);
       didSelectVerboseTrackingEntity(clamped);
+      refreshSelection();
+      setSnapshotIndex(null);
     }
-  }, [isCurrent, items.length]);
+  }, [isCurrentHistory, items.length]);
 
   const handleMouseDown = React.useCallback((e: React.MouseEvent) => {
     isDraggingRef.current = true;
@@ -395,7 +386,7 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
   const handleSnapshotOpen = React.useCallback(
     (e: React.MouseEvent, index: number) => {
       e.stopPropagation();
-      if (!isCurrent()) return;
+      if (!isCurrentHistory()) return;
       const fen = getFenForMoveHistoryIndex(index);
       if (fen) {
         const link =
@@ -404,20 +395,20 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
       }
       setSnapshotIndex(null);
     },
-    [isCurrent],
+    [isCurrentHistory],
   );
 
   const handleFlipBoard = React.useCallback(
     (e: React.MouseEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      if (isCurrent()) didToggleMoveHistoryBoardFlip(selectedIndex);
+      if (isCurrentHistory()) didToggleMoveHistoryBoardFlip();
     },
-    [isCurrent, selectedIndex],
+    [isCurrentHistory],
   );
 
   const handleItemClick = React.useCallback(
     (index: number) => {
-      if (!isCurrent() || isDraggingRef.current) return;
+      if (!isCurrentHistory() || isDraggingRef.current) return;
 
       if (snapshotIndex !== null) {
         setSnapshotIndex(null);
@@ -442,15 +433,13 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
         return;
       }
 
-      setMoveHistorySelection(index === items.length - 1 ? "latest" : index);
-      setSelectedIndex(index);
-      const el = scrollRef.current;
-      if (el) {
-        el.scrollTop = index * ITEM_HEIGHT;
-      }
       didSelectVerboseTrackingEntity(index);
+      refreshSelection();
+      const el = scrollRef.current;
+      if (el && isCurrentHistory())
+        el.scrollTop = selectedMoveIndex(items.length - 1) * ITEM_HEIGHT;
     },
-    [isCurrent, items.length, snapshotIndex],
+    [isCurrentHistory, items.length, snapshotIndex],
   );
 
   React.useEffect(() => {
@@ -461,15 +450,10 @@ const MoveHistoryPopup = React.forwardRef<HTMLDivElement>((_, ref) => {
 
     const unsubscribe = subscribeMoveHistoryPopupReload(() => {
       if (!isCurrent()) return;
-      const nextItems = readHistory();
-      const latest = nextItems.length - 1;
-      const index = selectedMoveIndex(latest);
-      if (typeof getMoveHistorySelection() === "number" && index === latest)
-        resumeLatestRef.current = true;
-      setMoveHistorySelection(index === latest ? "latest" : index);
-      setSelectedIndex(index);
+      latestItems.current = readHistory();
+      clickCountRef.current = 0;
       setSnapshotIndex(null);
-      setItems(nextItems);
+      setItems(latestItems.current);
     });
 
     return () => {

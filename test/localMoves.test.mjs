@@ -30,7 +30,7 @@ function snapshot(game) {
 }
 
 const context = {
-  flashback: false,
+  isLivePosition: true,
   puzzleInProgress: false,
   playerColor: null,
 };
@@ -249,9 +249,11 @@ test("a winning mana move confirms on automove, scores once and preserves remote
   assert.deepEqual(effects.sounds, ["ScoreMana", "Victory"]);
   const replay = planMoveEffects(
     { source: "remote", output: move.output },
-    { ...context, playerColor: "white", flashback: true },
+    { ...context, playerColor: "white", isLivePosition: false },
   );
   assert.deepEqual(replay.animations, []);
+  assert.deepEqual(replay.squares, []);
+  assert.deepEqual(replay.traces, []);
   assert.deepEqual(replay.sounds, ["ScoreMana", "Defeat"]);
   assert.equal(replay.victory, false);
 });

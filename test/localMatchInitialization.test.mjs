@@ -40,12 +40,10 @@ function harness({ bot = false, reconnecting = false } = {}) {
     phase: "playing",
     isGameOver: true,
     isWaitingForRematchResponse: true,
-    boardViewMode: "historicalView",
   });
   session.isReconnect = true;
   session.didConnect = !reconnecting;
   session.isWaitingForInviteToGetAccepted = true;
-  session.flashbackMode = true;
   session.resignedColor = MonsRules.Color.White;
   session.winnerByTimerColor = MonsRules.Color.Black;
   session.isInviteBotIntoLocalGameUnavailable = !bot;
@@ -53,9 +51,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
   session.botScoreReactionPlayedTurns.add(1);
   session.boardRenderSessionId = 4;
-  session.moveHistoryFlipOverrideEnabled = true;
-  session.moveHistoryFlipOverrideSessionId = 4;
-  session.moveHistoryFlipOverrideBaseBoardFlipped = false;
+  session.boardView.flipOrigin = false;
   session.lastBotMoveTimestamp = 1234;
   const initial = {
     game: originalGame,
@@ -85,8 +81,8 @@ function harness({ bot = false, reconnecting = false } = {}) {
     isReconnect: session.isReconnect,
     didConnect: session.didConnect,
     didStartLocalGame: session.didStartLocalGame,
-    flashbackMode: session.flashbackMode,
-    moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
+    isLivePosition: session.boardView.isLivePosition,
+    flipOrigin: session.boardView.flipOrigin,
     currentInputs: session.currentInputs,
     resignedColor: session.resignedColor,
     winnerByTimerColor: session.winnerByTimerColor,
@@ -108,6 +104,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
    */
   const seeds = [];
   const rematchViewing = createRematchViewingHarness({
+    boardView: session.boardView,
     selection: {
       matchId: "older-match",
       pair: {
@@ -168,6 +165,8 @@ function harness({ bot = false, reconnecting = false } = {}) {
     notifications: observedSnapshots.length,
   });
   const noop = () => {};
+  /** @type {Capture[]} */
+  const historyReloads = [];
   const dependencies = {
     remoteMoveSync,
     rematchViewing,
@@ -177,12 +176,10 @@ function harness({ bot = false, reconnecting = false } = {}) {
     session,
     isTransitionInProgress: () => false,
     getViewedMatchPlayerColor: () => null,
-    isMoveHistoryPopupOpen: () => false,
     boardViewDebugLogsEnabled: false,
     isPlayerSideTurn() {
       return this.game.activeColor === this.playerSideColor;
     },
-    setMoveHistorySelection: noop,
     refreshDisplayedMatchPresentation: noop,
     applyWagerState: noop,
     markKnownWagerInitialStateReceived: noop,
@@ -217,13 +214,13 @@ function harness({ bot = false, reconnecting = false } = {}) {
       getRematchSeriesDescriptor: () => null,
       isAwaitingMatchResult: () => false,
       sendRematchProposal: () => false,
-      setWagerViewMatchId: (/** @type {string | null} */ value) =>
-        (ui.wagerMatch = value),
     },
+    bindDisplayedMatch: () =>
+      (ui.wagerMatch = session.boardView.displayedMatchId),
     applyBoardUiForCurrentView: noop,
     setNewBoard: () => renders.push(capture()),
     syncInviteBotIntoLocalGameButton: () => (ui.inviteBotSynchronized = true),
-    triggerMoveHistoryPopupReload: noop,
+    triggerMoveHistoryPopupReload: () => historyReloads.push(capture()),
     dismissNotificationBannerIfNeeded: noop,
     automove: () => automoves.push(capture()),
   };
@@ -285,6 +282,7 @@ function harness({ bot = false, reconnecting = false } = {}) {
     originalGame,
     ui,
     renders,
+    historyReloads,
     automoves,
     seeds,
     rematchViewing,
@@ -311,14 +309,13 @@ function assertFreshMatch(state, bot) {
     "didConnect",
     "isWaitingForInviteToGetAccepted",
     "isWaitingForRematchResponse",
-    "flashbackMode",
     "didMakeFirstLocalPlayerMoveOnLocalBoard",
     "remoteMovesInitialized",
     "hasPendingRemoteMoves",
-    "moveHistoryFlipOverrideEnabled",
   ]))
     assert.equal(state[name], false, name);
   assert.equal(state.timerMatchId, null);
+  assert.equal(state.flipOrigin, null);
   assert.equal(state.resignedColor, undefined);
   assert.equal(state.winnerByTimerColor, undefined);
   assert.equal(state.whiteProcessedMovesCount, 0);
@@ -327,6 +324,7 @@ function assertFreshMatch(state, bot) {
   assert.deepEqual(state.currentInputs, []);
   assert.equal(state.didStartLocalGame, true);
   assert.equal(state.selection, null);
+  assert.equal(state.isLivePosition, true);
   assert.equal(state.isGameWithBot, bot);
   assert.equal(state.isInviteBotIntoLocalGameUnavailable, bot);
   assert.equal(state.boardViewMode, "activeLive");
@@ -436,11 +434,15 @@ test("white bot start opens with one automove only after the new model, colors a
 
 test("bot rematch preserves the previous game, switches the bot to black and waits for the human", () => {
   const h = harness({ bot: true });
+  h.session.boardView.openHistory();
   h.rematch();
   h.assertVerificationReset();
   const render = assertInitialRender(h, MonsRules.Color.Black);
   const state = h.state();
   assertFreshMatch(state, true);
+  assert.equal(h.session.boardView.historySelection, "latest");
+  assert.equal(h.historyReloads.length, 1);
+  assert.equal(required(h.historyReloads[0]).game, state.game);
   assert.equal(state.botPlayerColor, MonsRules.Color.Black);
   assert.equal(state.playerSideColor, MonsRules.Color.White);
   assert.equal(state.game.activeColor, state.playerSideColor);
@@ -471,6 +473,7 @@ test("a rematch while reconnecting returns without publishing controls or starti
   assert.deepEqual(h.renders, []);
   assert.deepEqual(h.seeds, []);
   assert.deepEqual(h.observedSnapshots, []);
-  h.session.transition({ boardViewMode: "activeLive" });
+  h.session.boardView.showLive();
+  h.session.refreshControls();
   assert.deepEqual(h.observedSnapshots, [h.controlsStore.getSnapshot()]);
 });

@@ -1,3 +1,4 @@
+import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import type { BoardRenderer } from "./board";
 import * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
@@ -62,8 +63,7 @@ export function createBoardInputPolicy(deps: BoardInputPolicyDependencies) {
   const { session, connection } = deps;
   function canHandleLiveBoardInput(): boolean {
     return (
-      session.boardViewMode === "activeLive" &&
-      !session.flashbackMode &&
+      session.boardView.isLivePosition &&
       (!session.isReconnect || session.didConnect) &&
       (!session.isOnlineGame || !connection.isAwaitingMatchResult()) &&
       !deps.isTransitionInProgress()
@@ -100,36 +100,23 @@ type BoardOrientationDependencies = BoardInputPolicyDependencies & {
     | "getLocalSeriesDescriptor"
     | "getLocalSnapshot"
     | "getScore"
-    | "getSelection"
   >;
   getViewedMatchPlayerColor(
     matchId: string,
     pair: HistoricalMatchPair,
+    playerUid: string,
   ): "white" | "black" | null;
   isCreateInviteRoute(): boolean;
 };
 
 export function createBoardOrientation(deps: BoardOrientationDependencies) {
   const { Board, connection, rematchViewing, session } = deps;
-  function hasMoveHistoryFlipOverrideForCurrentSession(): boolean {
-    return (
-      session.moveHistoryFlipOverrideEnabled &&
-      session.moveHistoryFlipOverrideSessionId === session.boardRenderSessionId
-    );
-  }
-
-  function clearMoveHistoryFlipOverrideForCurrentSession(): boolean {
-    if (!hasMoveHistoryFlipOverrideForCurrentSession()) {
-      return false;
-    }
-    const baseBoardFlipped = session.moveHistoryFlipOverrideBaseBoardFlipped;
-    session.clearFlipOverride();
+  function clearHistoryFlip(): boolean {
+    const baseBoardFlipped = session.boardView.flipOrigin;
+    if (baseBoardFlipped === null) return false;
+    session.boardView.flipOrigin = null;
     Board.setBoardMetadataDisplaySwapped(false);
-    if (baseBoardFlipped !== null) {
-      Board.setBoardFlipped(baseBoardFlipped);
-    } else {
-      Board.setBoardFlipped(!Board.isFlipped);
-    }
+    Board.setBoardFlipped(baseBoardFlipped);
     return true;
   }
 
@@ -166,35 +153,39 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
   }
 
   function activeBoardShouldBeFlipped(): boolean {
-    return hasMoveHistoryFlipOverrideForCurrentSession()
+    return session.boardView.flipOrigin !== null
       ? !baseBoardShouldBeFlipped()
       : baseBoardShouldBeFlipped();
   }
 
-  function getMoveHistorySourceGame(): MonsRules.Game {
-    return rematchViewing.getSelection()?.game ?? deps.game;
+  function liveBoardIndex(descriptor: RematchSeriesDescriptor) {
+    return (
+      parseInviteMatchIndex(
+        descriptor.inviteId,
+        session.boardView.liveMatchId,
+      ) ?? descriptor.activeMatchIndex
+    );
   }
 
   function getViewedMatchBoardFlipped(
     matchId: string,
     pair: HistoricalMatchPair,
+    playerUid: string,
   ): boolean {
     const localSnapshot = rematchViewing.getLocalSnapshot(matchId);
     if (localSnapshot) {
       return localSnapshot.boardFlipped;
     }
+    if (session.isOnlineGame) {
+      const color = deps.getViewedMatchPlayerColor(matchId, pair, playerUid);
+      if (color) return color === "black";
+    }
     const descriptor = getActiveRematchSeriesDescriptor();
     const target = descriptor?.matches.find((item) => item.matchId === matchId);
-    const activeIndex = descriptor?.activeMatchIndex;
-    if (target && activeIndex != null) {
-      const flipParityChanged = Math.abs(target.index - activeIndex) % 2 === 1;
-      return flipParityChanged
-        ? !activeBoardShouldBeFlipped()
-        : activeBoardShouldBeFlipped();
-    }
-    const viewedPlayerColor = deps.getViewedMatchPlayerColor(matchId, pair);
-    if (viewedPlayerColor) {
-      return viewedPlayerColor === "black";
+    const liveIndex = descriptor && liveBoardIndex(descriptor);
+    if (target && liveIndex !== null) {
+      const swapped = Math.abs(target.index - liveIndex) % 2 === 1;
+      return swapped ? !baseBoardShouldBeFlipped() : baseBoardShouldBeFlipped();
     }
     return activeBoardShouldBeFlipped();
   }
@@ -204,47 +195,49 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     if (!descriptor || !descriptor.hasSeries) {
       return [];
     }
-    const activeMatchId = descriptor.activeMatchId;
+    const { archive, liveMatchId } = session.boardView;
+    const targetMatchId = session.rematchTargetId(descriptor);
+    const boardMatchId = session.isOnlineGame
+      ? liveMatchId
+      : descriptor.activeMatchId;
     const selectedMatchId =
-      rematchViewing.getSelection()?.matchId ?? activeMatchId;
-    const activeMatchIndex = descriptor.activeMatchIndex ?? 0;
-    const activePlayerIsWhite = deps.playerSideColor !== MonsRules.Color.Black;
-    return descriptor.matches.map(
-      (descriptorItem: RematchSeriesMatchDescriptor) => {
-        let whiteScore: number | null = null;
-        let blackScore: number | null = null;
-        if (descriptorItem.matchId === activeMatchId) {
-          whiteScore = deps.game.scores[MonsRules.Color.White];
-          blackScore = deps.game.scores[MonsRules.Color.Black];
-        } else {
-          const localSnapshot = rematchViewing.getLocalSnapshot(
-            descriptorItem.matchId,
-          );
-          if (localSnapshot) {
-            whiteScore = localSnapshot.whiteScore;
-            blackScore = localSnapshot.blackScore;
-          }
-          const cachedScore = rematchViewing.getScore(descriptorItem.matchId);
-          if (!localSnapshot && cachedScore) {
-            whiteScore = cachedScore.white;
-            blackScore = cachedScore.black;
-          }
-        }
-        const indexDiff = Math.abs(descriptorItem.index - activeMatchIndex);
-        const playerIsWhite =
-          indexDiff % 2 === 0 ? activePlayerIsWhite : !activePlayerIsWhite;
-        return {
-          matchId: descriptorItem.matchId,
-          index: descriptorItem.index,
-          whiteScore,
-          blackScore,
-          isPendingResponse: descriptorItem.isPendingResponse,
-          isActiveMatch: descriptorItem.isActiveMatch,
-          isSelected: selectedMatchId === descriptorItem.matchId,
-          playerIsWhite,
-        };
-      },
-    );
+      archive?.matchId ?? boardMatchId ?? descriptor.activeMatchId;
+    const archiveIndex =
+      session.isOnlineGame && archive
+        ? parseInviteMatchIndex(descriptor.inviteId, archive.matchId)
+        : null;
+    const baseIndex = archiveIndex ?? liveBoardIndex(descriptor) ?? 0;
+    const baseFlipped =
+      archiveIndex === null
+        ? baseBoardShouldBeFlipped()
+        : (session.boardView.flipOrigin ?? Board.isFlipped);
+
+    function scoresForMatch({
+      matchId,
+      isPendingResponse,
+    }: RematchSeriesMatchDescriptor) {
+      if (matchId === archive?.matchId) return archive.game.scores;
+      if (matchId !== targetMatchId && !isPendingResponse) {
+        const snapshot = rematchViewing.getLocalSnapshot(matchId);
+        if (snapshot)
+          return { white: snapshot.whiteScore, black: snapshot.blackScore };
+        const cached = rematchViewing.getScore(matchId);
+        if (cached) return cached;
+      }
+      return matchId === boardMatchId ? deps.game.scores : null;
+    }
+
+    return descriptor.matches.map((match) => {
+      const scores = scoresForMatch(match);
+      const indexDiff = Math.abs(match.index - baseIndex);
+      return {
+        ...match,
+        whiteScore: scores?.white ?? null,
+        blackScore: scores?.black ?? null,
+        isSelected: selectedMatchId === match.matchId,
+        playerIsWhite: indexDiff % 2 === 0 ? !baseFlipped : baseFlipped,
+      };
+    });
   }
 
   return {
@@ -252,11 +245,10 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     baseBoardShouldBeFlipped,
     ...createBoardInputPolicy(deps),
     canTrackLocalRematchSeries,
-    clearMoveHistoryFlipOverrideForCurrentSession,
+    clearHistoryFlip,
     ensureLocalRematchSeriesInitialized,
     getActiveRematchSeriesDescriptor,
     getLocalRematchSeriesDescriptor,
-    getMoveHistorySourceGame,
     getRematchSeriesNavigatorItems,
     getViewedMatchBoardFlipped,
   };

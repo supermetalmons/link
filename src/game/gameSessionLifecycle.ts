@@ -62,14 +62,15 @@ export function createGameSessionLifecycle(
   function startRoute(automatch: boolean) {
     const { mode } = route;
     if (mode === "invite") {
+      const waiting = automatch || board.hasMonsBoardDisplayAnimationRunning();
+      if (waiting) session.boardView.showWaiting();
       session.transition({
         mode: "onlinePlayer",
         phase: automatch ? "automatch" : "invite",
       });
       session.isWaitingForInviteToGetAccepted = automatch;
       if (automatch) board.runMonsBoardAsDisplayWaitingAnimation();
-      else if (!board.hasMonsBoardDisplayAnimationRunning())
-        effects.updateSquareTypes();
+      else if (!waiting) effects.updateSquareTypes();
     } else {
       const snapshot =
         mode === "snapshot"

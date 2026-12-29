@@ -57,6 +57,9 @@ export const syncCurrentWagerMatchState = (
 
 export const getWagerState = () => currentState;
 
+export const getWagerStateForMatch = (matchId: string | null) =>
+  matchId === currentStateMatchId ? currentState : null;
+
 export const hasConfirmedWagerSnapshot = () => hasConfirmedSnapshot;
 
 export const subscribeToWagerState = (listener: WagerStateListener) => {

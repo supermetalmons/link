@@ -10,11 +10,11 @@ type PuzzleActionsDependencies = {
   >;
   session: GameSessionState;
   batchGameControlsUpdates<T>(work: () => T): T;
-  clearMoveHistoryFlipOverrideForCurrentSession(): boolean;
+  clearHistoryFlip(): boolean;
   dismissNotificationBannerIfNeeded(): void;
   loadCurrentGameFromFen(fen: string): boolean;
   playUndoSound(): void;
-  setNewBoard(flashback: boolean): void;
+  setNewBoard(): void;
   showPuzzleInstructions(): void;
   triggerMoveHistoryPopupReload(): void;
 };
@@ -32,7 +32,7 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
       if (!deps.loadCurrentGameFromFen(session.selectedProblem!.fen)) {
         return;
       }
-      deps.setNewBoard(false);
+      deps.setNewBoard();
       deps.playUndoSound();
       Board.removeHighlights();
       Board.hideItemSelectionOrConfirmationOverlay();
@@ -50,12 +50,12 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
       session.currentInputs = [];
 
       if (!deps.loadCurrentGameFromFen(problem.fen)) return;
-      deps.clearMoveHistoryFlipOverrideForCurrentSession();
-      session.flashbackMode = false;
+      deps.clearHistoryFlip();
+      session.boardView.showLive();
       session.didStartLocalGame = true;
       deps.closeNavigationAndAppearancePopupIfAny();
 
-      deps.setNewBoard(false);
+      deps.setNewBoard();
 
       session.transition({
         phase: "playing",

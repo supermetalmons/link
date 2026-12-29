@@ -8,7 +8,6 @@ type BoardViewControlsDependencies = {
   hideTimerButtons(): void;
   Board: Pick<
     BoardRenderer,
-    | "hasMonsBoardDisplayAnimationRunning"
     | "hideAllMoveStatuses"
     | "hideBoardPlayersInfo"
     | "hideTimerCountdownDigits"
@@ -16,7 +15,6 @@ type BoardViewControlsDependencies = {
     | "showBoardPlayersInfo"
     | "stopMonsBoardAsDisplayAnimations"
   >;
-  boardViewDebugLogsEnabled: boolean;
   matchTimers: Pick<
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
@@ -28,7 +26,7 @@ type BoardViewControlsDependencies = {
 };
 
 export function createBoardViewControls(deps: BoardViewControlsDependencies) {
-  const { Board, boardViewDebugLogsEnabled, matchTimers, session } = deps;
+  const { Board, matchTimers, session } = deps;
   function applyBoardUiForCurrentView() {
     const mode = session.boardViewMode;
     const live = mode === "activeLive";
@@ -45,33 +43,17 @@ export function createBoardViewControls(deps: BoardViewControlsDependencies) {
       Board.hideTimerCountdownDigits();
       Board.hideAllMoveStatuses();
     }
-    if (live) ensureBoardViewInvariants("applyBoardUiForCurrentView");
     deps.syncInviteBotIntoLocalGameButton();
   }
 
-  function ensureBoardViewInvariants(source: string) {
-    if (
-      session.boardViewMode === "historicalView" &&
-      Board.hasMonsBoardDisplayAnimationRunning()
-    ) {
-      Board.stopMonsBoardAsDisplayAnimations();
-      if (boardViewDebugLogsEnabled) {
-        console.warn(
-          `[board-view] waiting animation stopped during historical view: ${source}`,
-        );
-      }
-    }
-  }
-  return { applyBoardUiForCurrentView, ensureBoardViewInvariants };
+  return { applyBoardUiForCurrentView };
 }
 
 type LiveBoardViewDependencies = {
   Board: Pick<BoardRenderer, "setBoardFlipped">;
   boardViewDebugLogsEnabled: boolean;
-  connection: Pick<
-    GameConnectionPort,
-    "setWagerViewMatchId" | "isAwaitingMatchResult"
-  >;
+  connection: Pick<GameConnectionPort, "isAwaitingMatchResult">;
+  bindDisplayedMatch(): void;
   matchTimers: Pick<
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
@@ -89,13 +71,11 @@ type LiveBoardViewDependencies = {
   applyWagerState(): void;
   batchGameControlsUpdates<T>(work: () => T): T;
   clearBoardViewInputs(): void;
-  isMoveHistoryPopupOpen(): boolean;
   isPlayerSideTurn(): boolean;
   markKnownWagerInitialStateReceived(): void;
   nextBoardRenderSession(): number;
   refreshDisplayedMatchPresentation(): void;
-  setMoveHistorySelection(value: "latest" | null): void;
-  setNewBoard(flashback: boolean): void;
+  setNewBoard(): void;
   triggerMoveHistoryPopupReload(): void;
 };
 
@@ -113,10 +93,11 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
 
   function prepareLiveBoardView(mode: "activeLive" | "waitingLive") {
     deps.nextBoardRenderSession();
-    session.transition({ boardViewMode: mode });
     rematchViewing.clearSelection();
-    connection.setWagerViewMatchId(null);
-    session.flashbackMode = false;
+    if (mode === "waitingLive") session.boardView.showWaiting();
+    else session.boardView.showLive();
+    session.refreshControls();
+    deps.bindDisplayedMatch();
     deps.clearBoardViewInputs();
     Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
     deps.applyBoardUiForCurrentView();
@@ -159,9 +140,8 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
         session.isWaitingForRematchResponse ? "waitingLive" : "activeLive",
       );
       deps.refreshDisplayedMatchPresentation();
-      if (deps.isMoveHistoryPopupOpen()) deps.setMoveHistorySelection("latest");
-      if (session.boardViewMode === "activeLive") {
-        deps.setNewBoard(false);
+      if (session.boardView.isLiveRound) {
+        deps.setNewBoard();
         const awaitingResult = awaitingMatchResult();
         const timerRestored = !awaitingResult && matchTimers.restore();
         deps.applyWagerState();
@@ -185,7 +165,6 @@ export function createLiveBoardView(deps: LiveBoardViewDependencies) {
   return {
     enterWaitingLiveView,
     prepareForNewLocalLiveMatch,
-    prepareLiveBoardView,
     restoreLiveBoardView,
     syncLiveControls,
   };

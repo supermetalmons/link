@@ -1,4 +1,6 @@
+import { BoardView } from "./boardView.ts";
 import type { Color } from "mons-rules";
+import type { RematchSeriesDescriptor } from "../connection/connectionModels";
 import type { Problem } from "../content/problems";
 import type { RouteState } from "../navigation/routeState";
 import type { Location } from "../utils/gameModels";
@@ -6,7 +8,6 @@ import {
   createGameControlsContext,
   createSessionControlFacts,
   type SessionControlFacts,
-  type BoardViewMode,
   type GameControlsContext,
 } from "./gameControlsModel.ts";
 
@@ -23,7 +24,6 @@ type SessionView = Pick<
 > & {
   mode: "local" | "bot" | "puzzle" | "watch" | "onlinePlayer" | "spectator";
   selectedProblem: Problem | null;
-  boardViewMode: BoardViewMode;
   isWaitingForRematchResponse: boolean;
   isGameOver: boolean;
 };
@@ -47,7 +47,6 @@ export class GameSessionState {
     matchRepairStalled: false,
     mode: "local",
     selectedProblem: null,
-    boardViewMode: "activeLive",
     isWaitingForRematchResponse: false,
     isGameOver: false,
   };
@@ -68,15 +67,11 @@ export class GameSessionState {
   winnerByTimerColor: Color | undefined;
   currentInputs: Location[] = [];
 
-  flashbackMode = false;
+  readonly boardView = new BoardView();
   boardRenderSessionId = 0;
-  moveHistoryFlipOverrideSessionId: number | null = null;
-  moveHistoryFlipOverrideEnabled = false;
-  moveHistoryFlipOverrideBaseBoardFlipped: boolean | null = null;
 
   initialWagersMatchId: string | null = null;
   cancelRematchScoresPreload: (() => void) | null = null;
-  wagerMatchId: string | null = null;
   wagerOutcomeAnimationAllowed = false;
 
   lastReactionTime = 0;
@@ -118,11 +113,33 @@ export class GameSessionState {
   }
 
   get boardViewMode() {
-    return this.view.boardViewMode;
+    return this.boardView.mode;
   }
 
   get isWaitingForRematchResponse() {
     return this.view.isWaitingForRematchResponse;
+  }
+
+  rematchTargetId(
+    series: Pick<
+      RematchSeriesDescriptor,
+      "activeMatchId" | "latestApprovedMatchId" | "matches"
+    > | null,
+  ) {
+    if (!series?.activeMatchId) return null;
+    return series.matches.some(
+      (match) => match.isActiveMatch && match.isPendingResponse,
+    )
+      ? series.activeMatchId
+      : series.latestApprovedMatchId;
+  }
+
+  isLoadingApprovedRound(matchId: string) {
+    return (
+      this.isOnlineGame &&
+      (this.boardView.liveMatchId !== matchId ||
+        this.boardView.livePlayers === null)
+    );
   }
 
   get disposed() {
@@ -132,6 +149,7 @@ export class GameSessionState {
   dispose(preserveAutomatch = false) {
     if (this.closed) return;
     this.closed = true;
+    this.boardView.reset();
     const controls = this.controls;
     this.controls = undefined;
     this.cancelRematchScoresPreload?.();
@@ -196,6 +214,7 @@ export class GameSessionState {
         puzzleMode: this.puzzleMode,
         isGameOver: this.isGameOver,
         boardViewMode: this.boardViewMode,
+        isReviewingMove: this.boardView.isScrubbing,
         isSeriesEnded: controls.isSeriesEnded(),
         selectedPuzzleId: this.puzzleMode
           ? (this.selectedProblem?.id ?? null)
@@ -237,16 +256,10 @@ export class GameSessionState {
     this.reconnectRequest = null;
   }
 
-  clearFlipOverride() {
-    this.moveHistoryFlipOverrideEnabled = false;
-    this.moveHistoryFlipOverrideSessionId = null;
-    this.moveHistoryFlipOverrideBaseBoardFlipped = null;
-  }
-
   beginBoardRender(setMetadataSwapped: (swapped: boolean) => void) {
     this.boardRenderSessionId += 1;
+    this.boardView.flipOrigin = null;
     setMetadataSwapped(false);
-    this.clearFlipOverride();
     return this.boardRenderSessionId;
   }
 
@@ -255,7 +268,6 @@ export class GameSessionState {
     this.isReconnect = false;
     this.didConnect = false;
     this.isWaitingForInviteToGetAccepted = false;
-    this.flashbackMode = false;
     this.clearInputsAndResult();
     this.isInviteBotIntoLocalGameUnavailable = mode === "bot";
     this.didMakeFirstLocalPlayerMoveOnLocalBoard = false;

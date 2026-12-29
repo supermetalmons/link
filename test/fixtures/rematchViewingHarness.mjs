@@ -1,3 +1,4 @@
+import { BoardView } from "../../src/game/boardView.ts";
 import { registerTypeScriptTestHooks } from "../support/typescriptHooks.mjs";
 
 registerTypeScriptTestHooks();
@@ -15,6 +16,7 @@ export function createRematchViewingHarness({
   ...dependencies
 } = {}) {
   const viewer = createRematchViewing({
+    boardView: new BoardView(),
     loadMatchPair: async () => null,
     buildHistoricalGame: () => null,
     countRecordedMoves: () => 0,

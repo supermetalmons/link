@@ -60,7 +60,18 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   let loads = 0;
   let paints = 0;
   let sessionVersion = 1;
+  const session = createTestSession();
+  const series = {
+    activeMatchId: "invite2",
+    latestApprovedMatchId: "invite2",
+    pending: false,
+  };
+  session.boardView.installLiveMatch(series.activeMatchId, {
+    player: "host",
+    opponent: "guest",
+  });
   const rematchViewing = createRematchViewingHarness({
+    boardView: session.boardView,
     loadMatchPair: async (matchId) => {
       loads++;
       return load(matchId);
@@ -85,7 +96,6 @@ function harness(load = async () => null, buildGame = () => new Game()) {
       retryWaits.push(delay);
     },
   });
-  const session = createTestSession();
   session.boardRenderSessionId = 1;
   session.transition({ mode: "onlinePlayer" });
   session.bindControls({
@@ -96,33 +106,37 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   });
   const dependencies = {
     batchGameControlsUpdates: controlsStore.batchUpdates,
-    isMoveHistoryPopupOpen: () => false,
     session,
-    flashbackStateGame: new Game(),
     restoreLiveBoardView: () => assert.fail("unexpected live view"),
-    setMoveHistorySelection: () => {},
     rematchViewing,
-    connection: {
-      setWagerViewMatchId: () => {},
-    },
+    bindDisplayedMatch: () => {},
     refreshDisplayedMatchPresentation: () => {
       paints++;
     },
     triggerMoveHistoryPopupReload: () => {},
     Board: {
-      playerSideMetadata: { uid: "host" },
       setBoardFlipped: () => {},
       setBoardMetadataDisplaySwapped: () => {},
       removeHighlights: () => {},
       hideItemSelectionOrConfirmationOverlay: () => {},
     },
+    getArchivePlayerUid: () => "host",
     getViewedMatchBoardFlipped: () => false,
     applyBoardUiForCurrentView: () => {},
     applyWagerState: () => {},
-    ensureBoardViewInvariants: () => {},
     setNewBoard: () => {},
     boardViewDebugLogsEnabled: false,
-    getActiveRematchSeriesDescriptor: () => ({ activeMatchId: "invite2" }),
+    getActiveRematchSeriesDescriptor: () => ({
+      ...series,
+      matches: [
+        {
+          index: Number(series.activeMatchId.slice("invite".length)),
+          matchId: series.activeMatchId,
+          isActiveMatch: true,
+          isPendingResponse: series.pending,
+        },
+      ],
+    }),
   };
   const context = Object.assign(
     dependencies,
@@ -139,28 +153,26 @@ function harness(load = async () => null, buildGame = () => new Game()) {
         rematchViewing.beginSelection(() =>
           context.isBoardRenderSessionActive(sessionId),
         ),
+        context.getArchivePlayerUid(),
       );
     },
     navigate: navigation.didSelectRematchSeriesMatch,
     leave: () => {
       context.nextBoardRenderSession();
-      session.transition({ boardViewMode: "activeLive" });
       rematchViewing.clearSelection();
+      session.refreshControls();
     },
   };
   return {
     ...api,
     session,
+    series,
     state: () => ({
       boardRenderSessionId: session.boardRenderSessionId,
       boardViewMode: session.boardViewMode,
-      flashbackMode: session.flashbackMode,
+      isLivePosition: session.boardView.isLivePosition,
       currentInputs: [...session.currentInputs],
-      moveHistoryFlipOverrideEnabled: session.moveHistoryFlipOverrideEnabled,
-      moveHistoryFlipOverrideSessionId:
-        session.moveHistoryFlipOverrideSessionId,
-      moveHistoryFlipOverrideBaseBoardFlipped:
-        session.moveHistoryFlipOverrideBaseBoardFlipped,
+      flipOrigin: session.boardView.flipOrigin,
       context: controlsStore.getSnapshot().context,
     }),
     provisional: rematchViewing.seedProvisional,
@@ -190,8 +202,7 @@ test("a pending archive preserves the live board until a successful switch", asy
     const pending = deferred();
     const h = harness(() => pending.promise);
     const { session } = h;
-    session.moveHistoryFlipOverrideEnabled = true;
-    session.moveHistoryFlipOverrideSessionId = session.boardRenderSessionId;
+    session.boardView.flipOrigin = false;
     const before = h.state();
     const selection = h.navigate("invite");
     assert.deepEqual(h.state(), before);
@@ -203,7 +214,9 @@ test("a pending archive preserves the live board until a successful switch", asy
         before.boardRenderSessionId + 1,
       );
       assert.equal(session.boardViewMode, "historicalView");
-      assert.equal(session.moveHistoryFlipOverrideEnabled, false);
+      assert.equal(session.boardView.archive?.pair, result);
+      assert.equal(session.boardView.isLivePosition, false);
+      assert.equal(session.boardView.flipOrigin, null);
       assert.equal(h.displayed(), result);
     } else {
       assert.deepEqual(h.state(), before);
@@ -223,6 +236,44 @@ test("a late archive cannot replace a newly rendered live board", async () => {
   assert.deepEqual(h.state(), before);
   assert.equal(h.displayed(), null);
   assert.equal(h.paints(), 0);
+});
+
+test("a delayed archive request survives only the approved round and role it was selected for", async () => {
+  for (const scenario of [
+    "approved",
+    "newer round",
+    "next proposal",
+    "role change",
+    "pending proposal",
+  ]) {
+    const pending = deferred();
+    const h = harness(() => pending.promise);
+    h.series.activeMatchId = "invite3";
+    if (scenario !== "pending proposal")
+      h.series.latestApprovedMatchId = "invite3";
+    if (scenario === "pending proposal") {
+      h.series.pending = true;
+      h.session.transition({ isWaitingForRematchResponse: true });
+    }
+    const selection = h.navigate("invite");
+    h.session.beginBoardRender(() => {});
+    h.session.boardView.installLiveMatch("invite3");
+    if (scenario === "newer round") h.series.latestApprovedMatchId = "invite4";
+    if (scenario === "next proposal") {
+      h.series.activeMatchId = "invite4";
+      h.series.pending = true;
+      h.session.transition({ isWaitingForRematchResponse: true });
+    }
+    if (scenario === "role change") h.session.transition({ mode: "spectator" });
+    const result = pair();
+    pending.resolve(result);
+    assert.equal(await selection, scenario === "approved", scenario);
+    assert.equal(
+      h.displayed(),
+      scenario === "approved" ? result : null,
+      scenario,
+    );
+  }
 });
 
 test("a late archive cannot replace a newer selection", async () => {

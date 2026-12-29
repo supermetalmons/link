@@ -26,7 +26,7 @@ import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 registerTypeScriptTestHooks();
 
 const { createResignAction } = await import("../src/game/matchResults.ts");
-const { createMatchAppearance } =
+const { createMatchAppearance, playersForBoard } =
   await import("../src/game/matchAppearance.ts");
 const { createBoardInput } = await import("../src/game/boardOrientation.ts");
 const { createLiveBoardView } =
@@ -1134,6 +1134,45 @@ for (const [label, auras] of auraCases) {
   });
 }
 
+test("a guest's archived seat follows their identity even when one record is missing", () => {
+  const pair = {
+    matchId: "previous",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    hostMatch: canonicalMatch({ color: "white" }),
+    guestMatch: null,
+  };
+  assert.deepEqual(playersForBoard(pair, "black", "guest"), {
+    player: "guest",
+    opponent: "host",
+  });
+  assert.equal(playersForBoard(pair, "white", "unrelated"), null);
+  assert.equal(
+    playersForBoard({ ...pair, guestPlayerId: null }, "white"),
+    null,
+  );
+});
+
+test("either player record can establish both spectator seats when the archive has both IDs", () => {
+  const host = { player: "host", opponent: "guest" };
+  const guest = { player: "guest", opponent: "host" };
+  const pair = {
+    matchId: "previous",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    hostMatch: canonicalMatch({ color: "black" }),
+    guestMatch: canonicalMatch({ color: "white" }),
+  };
+  for (const partial of [
+    { ...pair, hostMatch: null },
+    { ...pair, guestMatch: null },
+  ]) {
+    assert.deepEqual(playersForBoard(partial, "black"), host);
+    assert.deepEqual(playersForBoard(partial, "white"), guest);
+    assert.equal(playersForBoard(partial, "black", "unrelated"), null);
+  }
+});
+
 test("watch-only player identity changes restore the same rainbow appearance", () => {
   const h = watchOnlyAuraHarness(["rainbow", "rainbow"]);
   h.board.restore();
@@ -1161,21 +1200,27 @@ test("actual presentation callback is appearance-only and respects hydration, ac
   /** @type {Array<Parameters<BoardContract["updateEmojiAndAuraIfNeeded"]>>} */
   const rendered = [];
   const board = {
-    playerSideMetadata: { uid: "" },
-    opponentSideMetadata: { uid: "guest" },
+    playerSideMetadata: {
+      uid: "",
+      emojiId: 7,
+      aura: /** @type {const} */ ("rainbow"),
+    },
+    opponentSideMetadata: {
+      uid: "guest",
+      emojiId: null,
+      aura: /** @type {const} */ ("none"),
+    },
     updateEmojiAndAuraIfNeeded: (
       /** @type {Parameters<BoardContract["updateEmojiAndAuraIfNeeded"]>} */ ...args
     ) => rendered.push(args),
   };
   const session = createTestSession();
   session.transition({ mode: "onlinePlayer" });
-  const rematchViewing = createRematchViewingHarness();
   const {
     didReceiveMatchPresentationUpdate: notify,
     refreshDisplayedMatchPresentation: refresh,
   } = createMatchAppearance({
     session,
-    rematchViewing,
     Board: board,
     connection: {
       getActiveMatchId: () => "invite1",
@@ -1190,29 +1235,33 @@ test("actual presentation callback is appearance-only and respects hydration, ac
   assert.deepEqual(rendered.pop(), [8, "none", false]);
   notify("invite1", "login-alias");
   assert.deepEqual(rendered, []);
-  session.transition({ boardViewMode: "historicalView" });
-  rematchViewing.commitSelection(
-    rematchViewing.beginSelection(() => true),
-    {
+  session.boardView.installLiveMatch("invite");
+  notify("invite1", "actor");
+  assert.deepEqual(rendered, []);
+  refresh();
+  assert.deepEqual(rendered.pop(), [7, "none", false]);
+  values.delete("invite/actor");
+  refresh();
+  assert.deepEqual(rendered.pop(), [7, "rainbow", false]);
+  session.boardView.installLiveMatch("invite1");
+  session.boardView.showArchive({
+    matchId: "invite",
+    pair: {
       matchId: "invite",
-      pair: {
-        matchId: "invite",
-        hostPlayerId: "actor",
-        hostMatch: canonicalMatch({ emojiId: 5, aura: "none" }),
-        guestPlayerId: null,
-        guestMatch: null,
-      },
-      game: new Game(),
+      hostPlayerId: "actor",
+      hostMatch: canonicalMatch({ emojiId: 5, aura: "none" }),
+      guestPlayerId: null,
+      guestMatch: null,
     },
-  );
+    game: new Game(),
+  });
   notify("invite1", "actor");
   assert.deepEqual(rendered, []);
   refresh();
   assert.deepEqual(rendered.pop(), [5, "none", false]);
   notify("invite", "actor");
   assert.deepEqual(rendered, []);
-  session.transition({ boardViewMode: "activeLive" });
-  rematchViewing.clearSelection();
+  session.boardView.showLive();
   refresh();
   assert.deepEqual(rendered.pop(), [8, "none", false]);
 });
@@ -1223,8 +1272,16 @@ function historyAppearanceHarness({
   bot = false,
   canRematch = true,
 } = {}) {
-  const player = { uid: "signed-in-login", emojiId: 1001, aura: "rainbow" };
-  const opponent = { uid: "opponent", emojiId: 4, aura: "none" };
+  const player = {
+    uid: "signed-in-login",
+    emojiId: 1001,
+    aura: /** @type {const} */ ("rainbow"),
+  };
+  const opponent = {
+    uid: "opponent",
+    emojiId: 4,
+    aura: /** @type {const} */ ("none"),
+  };
   /** @type {Array<{emojiId: number; aura: "rainbow"}>} */
   const requests = [];
   /**
@@ -1258,20 +1315,13 @@ function historyAppearanceHarness({
   session.transition({
     mode: online ? "onlinePlayer" : bot ? "bot" : "local",
     isGameOver: true,
-    boardViewMode: "historicalView",
   });
-  session.bindControls({
-    getCurrentSessionId: () => 1,
-    isAwaitingMatchResult: () => false,
-    isSeriesEnded: () => false,
-    updateGameControlsContext: (context) => contexts.push(context),
-  });
-  session.flashbackMode = true;
   const dependencies = {
     session,
     boardViewDebugLogsEnabled: false,
     batchGameControlsUpdates,
     rematchViewing: createRematchViewingHarness({
+      boardView: session.boardView,
       selection: {
         matchId: "old-match",
         pair: {
@@ -1308,7 +1358,6 @@ function historyAppearanceHarness({
         uid === player.uid
           ? { emojiId: 1001, aura: /** @type {const} */ ("rainbow") }
           : null,
-      setWagerViewMatchId: noop,
       sendRematchProposal: (/** @type {() => void} */ onAccepted) => {
         if (!canRematch) return false;
         onAccepted();
@@ -1321,17 +1370,16 @@ function historyAppearanceHarness({
       },
     },
 
+    bindDisplayedMatch: noop,
     activeBoardShouldBeFlipped: () => false,
     applyBoardUiForCurrentView: () =>
       board.runMonsBoardAsDisplayWaitingAnimation(),
-    isMoveHistoryPopupOpen: () => false,
     triggerMoveHistoryPopupReload: noop,
     setNewBoard: noop,
     applyWagerState: noop,
     markKnownWagerInitialStateReceived: noop,
     game: new Game(),
     botPlayerColor: new Game().activeColor,
-    setMoveHistorySelection: noop,
     hideTimerButtons: noop,
     showTimerButtonProgressing: noop,
     isPlayerSideTurn: () => false,
@@ -1343,6 +1391,12 @@ function historyAppearanceHarness({
     startFreshLocalMatch: noop,
     transitionToHome: noop,
   };
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => false,
+    isSeriesEnded: () => false,
+    updateGameControlsContext: (context) => contexts.push(context),
+  });
   const context = Object.assign(
     dependencies,
     createMatchAppearance(dependencies),

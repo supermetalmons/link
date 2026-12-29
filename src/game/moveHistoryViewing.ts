@@ -1,128 +1,80 @@
 import type { BoardRenderer } from "./board";
-import * as MonsRules from "mons-rules";
+import type { Game } from "mons-rules";
 import type { GameSessionState } from "./gameSessionState";
 
 interface HistorySelectionDependencies {
   session: GameSessionState;
-  flashbackStateGame: MonsRules.Game;
-  applyWagerState(): void;
+  game: Game;
+  applyWagerState(reason?: "history"): void;
   clearBoardViewInputs(): void;
-  getMoveHistorySourceGame(): MonsRules.Game;
-  setNewBoard(flashback: boolean): void;
+  setNewBoard(): void;
   syncInviteBotIntoLocalGameButton(): void;
-  updateWagerDisplayForMoveNavigation(index: number, total: number): void;
 }
 
 export function createHistorySelection(deps: HistorySelectionDependencies) {
   const { session } = deps;
   function didSelectVerboseTrackingEntity(index: number) {
-    const entities = deps.getMoveHistorySourceGame().trackingEntries;
-    const entity = entities[index];
-    if (!entity) return;
-
-    const live =
-      session.boardViewMode === "activeLive" && index === entities.length - 1;
-    session.flashbackMode = !live;
-    if (!live) deps.flashbackStateGame = MonsRules.Game.fromFen(entity.fen)!;
+    if (!session.boardView.selectMove(deps.game, index)) return;
     deps.clearBoardViewInputs();
-    deps.setNewBoard(!live);
+    deps.setNewBoard();
     session.refreshControls();
-    if (live) {
-      deps.applyWagerState();
-    } else {
-      deps.updateWagerDisplayForMoveNavigation(index, entities.length);
-    }
+    deps.applyWagerState("history");
     deps.syncInviteBotIntoLocalGameButton();
   }
   return { didSelectVerboseTrackingEntity };
 }
 
-interface MoveHistoryViewingDependencies {
+interface MoveHistoryViewingDependencies extends HistorySelectionDependencies {
   Board: Pick<
     BoardRenderer,
     "isFlipped" | "setBoardFlipped" | "setBoardMetadataDisplaySwapped"
   >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
-    "clearSelection" | "getSelection"
+    "cancelPendingSelection"
   >;
-  session: GameSessionState;
-  flashbackStateGame: MonsRules.Game;
-  game: MonsRules.Game;
   activeBoardShouldBeFlipped(): boolean;
-  applyWagerState(): void;
-  clearBoardViewInputs(): void;
-  clearMoveHistoryFlipOverrideForCurrentSession(): boolean;
-  getMoveHistorySourceGame(): MonsRules.Game;
-  isMoveHistoryPopupOpen(): boolean;
-  setMoveHistorySelection(value: "latest" | null): void;
-  setNewBoard(flashback: boolean): void;
-  syncInviteBotIntoLocalGameButton(): void;
+  clearHistoryFlip(): boolean;
   triggerMoveHistoryPopupReload(): void;
-  updateBoardMoveStatuses(game: MonsRules.Game, flashback: boolean): void;
-  updateWagerDisplayForMoveNavigation(index: number, total: number): void;
+  updateBoardMoveStatuses(): void;
 }
 
 export function createMoveHistoryViewing(deps: MoveHistoryViewingDependencies) {
-  const { Board, rematchViewing, session } = deps;
-  function didToggleMoveHistoryBoardFlip(selectedIndex?: number) {
-    if (!deps.clearMoveHistoryFlipOverrideForCurrentSession()) {
-      session.moveHistoryFlipOverrideSessionId = session.boardRenderSessionId;
-      session.moveHistoryFlipOverrideEnabled = true;
-      session.moveHistoryFlipOverrideBaseBoardFlipped = Board.isFlipped;
+  const { Board, session } = deps;
+  const view = session.boardView;
+  function didToggleMoveHistoryBoardFlip() {
+    if (!view.historyOpen) return;
+    if (!deps.clearHistoryFlip()) {
+      session.boardView.flipOrigin = Board.isFlipped;
       Board.setBoardMetadataDisplaySwapped(true);
       Board.setBoardFlipped(!Board.isFlipped);
     }
-
-    const inFlashbackMode = session.flashbackMode;
-    deps.setNewBoard(inFlashbackMode);
-    if (deps.isMoveHistoryPopupOpen() && inFlashbackMode) {
-      const count = deps.getMoveHistorySourceGame().trackingEntries.length;
-      if (
-        selectedIndex !== undefined &&
-        selectedIndex >= 0 &&
-        selectedIndex < count
-      ) {
-        deps.updateWagerDisplayForMoveNavigation(selectedIndex, count);
-      }
-    } else {
-      deps.applyWagerState();
-    }
+    deps.setNewBoard();
+    deps.applyWagerState("history");
     deps.triggerMoveHistoryPopupReload();
   }
 
   function didOpenMoveHistoryPopup() {
-    if (deps.isMoveHistoryPopupOpen()) {
-      return;
-    }
-    deps.setMoveHistorySelection("latest");
-    const displayGame = session.flashbackMode
-      ? deps.flashbackStateGame
-      : deps.getMoveHistorySourceGame();
-    deps.updateBoardMoveStatuses(displayGame, session.flashbackMode);
+    if (view.historyOpen) return;
+    view.openHistory();
+    if (view.historyOpen) deps.updateBoardMoveStatuses();
   }
 
   function didDismissMoveHistoryPopup() {
-    deps.setMoveHistorySelection(null);
-    if (session.boardViewMode === "waitingLive") return;
-    if (session.boardViewMode === "historicalView") {
-      const selection = rematchViewing.getSelection();
-      if (selection) {
-        session.flashbackMode = true;
-        deps.flashbackStateGame = selection.game;
-        deps.clearBoardViewInputs();
-        deps.setNewBoard(true);
-      }
+    if (!view.historyOpen) return;
+    const wasScrubbing = view.isScrubbing;
+    view.closeHistory();
+    if (!view.archive) deps.rematchViewing.cancelPendingSelection();
+    if (view.archive) {
+      deps.clearBoardViewInputs();
+      deps.setNewBoard();
+      if (wasScrubbing) session.refreshControls();
+    } else if (wasScrubbing) {
+      Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
+      deps.setNewBoard();
+      session.refreshControls();
     } else {
-      rematchViewing.clearSelection();
-      if (session.flashbackMode) {
-        session.flashbackMode = false;
-        Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
-        deps.setNewBoard(false);
-        session.refreshControls();
-      } else {
-        deps.updateBoardMoveStatuses(deps.game, false);
-      }
+      deps.updateBoardMoveStatuses();
     }
     deps.applyWagerState();
     deps.syncInviteBotIntoLocalGameButton();

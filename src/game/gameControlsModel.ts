@@ -3,7 +3,8 @@ import type {
   GameControlsState,
 } from "../ui/controls/bottomControlsState";
 
-export type BoardViewMode = "activeLive" | "waitingLive" | "historicalView";
+import type { BoardViewMode } from "./boardView";
+export type { BoardViewMode } from "./boardView";
 
 export type SessionControlFacts = {
   phase:
@@ -52,6 +53,7 @@ export type GameControlsContext = {
   puzzleMode: boolean;
   isGameOver: boolean;
   boardViewMode: BoardViewMode;
+  isReviewingMove: boolean;
   isSeriesEnded: boolean;
   selectedPuzzleId: string | null;
 };
@@ -92,6 +94,7 @@ export const createGameControlsContext = (): GameControlsContext => ({
   puzzleMode: false,
   isGameOver: false,
   boardViewMode: "activeLive",
+  isReviewingMove: false,
   isSeriesEnded: false,
   selectedPuzzleId: null,
 });
@@ -101,6 +104,7 @@ export const wagerActionsReadOnly = (context: GameControlsContext) =>
   context.isWatchOnly ||
   context.isGameOver ||
   context.isAwaitingMatchResult ||
+  context.isReviewingMove ||
   context.boardViewMode !== "activeLive";
 
 export const deriveGameControlsView = ({

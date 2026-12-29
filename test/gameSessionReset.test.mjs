@@ -1,4 +1,5 @@
 import { required } from "./fixtures/canonicalData.mjs";
+import { showTestArchive } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -245,19 +246,19 @@ test("restarting the same route replaces the controller and its session state", 
   await h.go(home);
   const first = required(h.host.current);
   const old = first.session;
+  showTestArchive(old);
+  old.boardView.openHistory();
   old.transition({
     mode: "spectator",
     isWaitingForRematchResponse: true,
     selectedProblem: oldProblem,
     isGameOver: true,
-    boardViewMode: "historicalView",
   });
   old.beginReconnect("old", 123);
   old.currentInputs.push(oldSelection);
   old.botScoreReactionPlayedTurns.add(1);
   old.processedVoiceReactions.add("old");
-  old.wagerMatchId = "old";
-  old.flashbackMode = true;
+  old.boardView.installLiveMatch("old");
   old.cancelRematchScoresPreload = () => h.events.push(["cancel-preload"]);
   h.events.length = 0;
 
@@ -266,14 +267,20 @@ test("restarting the same route replaces the controller and its session state", 
   assert.notEqual(current, first);
   assert.notEqual(current.session, old);
   assert.equal(old.disposed, true);
+  assert.equal(old.boardView.historyOpen, false);
+  assert.equal(old.boardView.archive, null);
+  assert.equal(old.boardView.liveMatchId, null);
   assert.equal(current.session.disposed, false);
+  assert.notEqual(old.boardView, current.session.boardView);
+  assert.equal(current.session.boardView.historyOpen, false);
   assert.equal(current.session.activeRouteState, home);
   assert.equal(current.session.beginReconnect("old", 124), true);
   assert.deepEqual(current.session.currentInputs, []);
   assert.equal(current.session.processedVoiceReactions.size, 0);
   assert.equal(current.session.botScoreReactionPlayedTurns.size, 0);
-  assert.equal(current.session.wagerMatchId, null);
-  assert.equal(current.session.flashbackMode, false);
+  assert.equal(current.session.boardView.liveMatchId, null);
+  assert.equal(current.session.boardView.isLivePosition, true);
+  assert.equal(current.session.boardView.archive, null);
   assert.equal(current.session.selectedProblem, null);
   assert.deepEqual(h.controlsStore.getSnapshot().context, {
     ...createGameControlsContext(),
@@ -401,6 +408,7 @@ test("automatch handoff transfers only the waiting invite ID to one new session"
   assert.equal(h.ui.preserveAnimation, false);
   assert.equal(h.session.pendingAutomatch, null);
   assert.equal(h.session.isWaitingForInviteToGetAccepted, true);
+  assert.equal(h.session.boardView.mode, "waitingLive");
   assertRouteControls(h.presentation(), "automatch");
   const setup = h.events.findIndex(([name]) => name === "setup-connection");
   const controls = h.events.findIndex(

@@ -3,7 +3,7 @@ import {
   createTestSessionAuth,
 } from "./fixtures/connection.mjs";
 import { canonicalProfile, required } from "./fixtures/canonicalData.mjs";
-import { createTestSession } from "./fixtures/gameSession.mjs";
+import { createTestSession, showTestArchive } from "./fixtures/gameSession.mjs";
 import {
   harness,
   match,
@@ -78,15 +78,12 @@ function clickEndMatch(
   { reconnecting = false, waiting = false, historical = false } = {},
 ) {
   const session = createTestSession();
+  if (historical) showTestArchive(session);
+  else if (waiting) session.boardView.showWaiting();
   session.transition({
     mode: "onlinePlayer",
     isGameOver: !waiting,
     isWaitingForRematchResponse: waiting,
-    boardViewMode: historical
-      ? "historicalView"
-      : waiting
-        ? "waitingLive"
-        : "activeLive",
   });
   session.isReconnect = reconnecting;
   session.didConnect = !reconnecting;
@@ -2044,6 +2041,47 @@ test("acceptance during participant creation opens the approved rematch without 
   h.instance.detachFromMatchSession();
 });
 
+for (const outcome of ["succeeds", "fails"]) {
+  test(`rematch approval loads the live opponent before the preview ${outcome}`, async (t) => {
+    const pending = snapshot({
+      hostRematches: { state: "open", indices: [1] },
+    });
+    const h = harness({ initial: response(pending) });
+    t.after(() => h.instance.detachFromMatchSession());
+    const preview = deferred();
+    const profiles = h.instance["profileClient"]["dependencies"];
+    profiles.wait = async () => {};
+    let reads = 0;
+    profiles.api.getProfileByLoginIdViaApi = async (uid) => {
+      if (uid === "guest" && ++reads === 1) {
+        await preview.promise;
+        return canonicalProfile({ id: uid, username: "Preview" });
+      }
+      return canonicalProfile({ id: uid, username: "Live" });
+    };
+    const services = h.instance["services"];
+    services.didGetPlayerProfile = (profile, uid) => {
+      services.profilesForUids[uid] = profile;
+    };
+
+    await h.connect();
+    assert.equal(reads, 1);
+    required(h.channel()).emit({
+      ...pending,
+      revision: 2,
+      guestRematches: pending.hostRematches,
+    });
+    await settle();
+    assert.equal(services.profilesForUids.guest?.username, "Live");
+
+    if (outcome === "fails") preview.reject(new Error("unavailable"));
+    else preview.resolve();
+    await settle();
+    assert.equal(reads, 2);
+    assert.equal(services.profilesForUids.guest?.username, "Live");
+  });
+}
+
 test("a superseded participant creation cannot read or replace the new live session", async () => {
   /** @type {PromiseWithResolvers<{}>} */
   const ensure = deferred();
@@ -2863,6 +2901,34 @@ test("both rematch sides update atomically and spectator navigation discards the
   h.instance.detachFromMatchSession();
 });
 
+test("a spectator follows the last approved round when its approval arrives with the series end", async (t) => {
+  const h = harness({
+    initial: response(snapshot(), { actorUid: null, role: "watch" }),
+    onMetadata: (instance) =>
+      instance.tryNavigateWatchOnlyToLatestApprovedMatch(),
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const ended = snapshot({
+    revision: 3,
+    hostRematches: { state: "ended", indices: [1] },
+    guestRematches: { state: "open", indices: [1] },
+  });
+  const previous = required(h.channel());
+  previous.emit(ended);
+  assert.equal(h.context()?.matchId, "invite1");
+  assert.equal(h.context()?.role, "watch");
+  assert.equal(previous.stops, 1);
+  assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+
+  const current = required(h.channel());
+  current.emit(ended);
+  current.emit(ended);
+  assert.equal(h.events.metadata.length, 1);
+  assert.equal(h.events.ui.filter((event) => event === "ended").length, 1);
+  assert.equal(h.events.bootstrapReads.length, 1);
+});
+
 test("an unchanged first snapshot still reconciles rematch UI once for its new context", async () => {
   const value = snapshot({
     hostRematches: { state: "open", indices: [1] },
@@ -2959,6 +3025,10 @@ test("Play Again adopts a rematch approved while the previous move is flushing",
   h.setResponse(response(approved));
   required(h.channel()).emit(approved);
   assert.equal(h.context()?.matchId, "invite");
+  assert.equal(
+    h.instance.getRematchSeriesDescriptor()?.latestApprovedMatchId,
+    "invite1",
+  );
   move.resolve();
   await settle();
   assert.ok(!h.events.ui.includes("proposal-request"));
@@ -3012,6 +3082,7 @@ for (const state of ["pending", "approved"]) {
     assert.equal(h.events.bootstrapReads.length, 1);
     const series = required(h.instance.getRematchSeriesDescriptor());
     assert.equal(series.activeMatchId, "invite1");
+    assert.equal(series.latestApprovedMatchId, pending ? "invite" : "invite1");
     assert.equal(series.matches.at(-1)?.isPendingResponse, pending);
     assert.ok(h.events.ui.includes("proposal-created"));
     assert.deepEqual(h.events.errors, []);

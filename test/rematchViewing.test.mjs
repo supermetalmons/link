@@ -1,3 +1,4 @@
+import { BoardView } from "../src/game/boardView.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -95,6 +96,7 @@ function harness({ load = async (matchId) => pair(matchId), wait } = {}) {
   /** @type {Map<number, {callback: () => void; delay: number}>} */
   const timers = new Map();
   const viewer = createRematchViewing({
+    boardView: new BoardView(),
     loadMatchPair: (matchId) => {
       reads.push(matchId);
       return load(matchId);

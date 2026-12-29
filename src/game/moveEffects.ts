@@ -14,14 +14,14 @@ type Animation = {
 };
 
 type MoveContext = {
-  flashback: boolean;
+  isLivePosition: boolean;
   playerColor: Color | null;
   puzzleInProgress: boolean;
 };
 
 export function planMoveEffects(
   { output, source }: CommittedMove,
-  { flashback, playerColor, puzzleInProgress }: MoveContext,
+  { isLivePosition, playerColor, puzzleInProgress }: MoveContext,
 ) {
   const sounds: (keyof typeof Sound)[] = [];
   const animations: Animation[] = [];
@@ -38,11 +38,11 @@ export function planMoveEffects(
   }
 
   function animate(kind: Animation["kind"], at: Position) {
-    if (!flashback) animations.push({ kind, at });
+    if (isLivePosition) animations.push({ kind, at });
   }
 
   for (const event of output.events) {
-    if ("from" in event && event.kind !== "use-potion") {
+    if (isLivePosition && "from" in event && event.kind !== "use-potion") {
       update(event.from);
       update(event.to);
       if (
@@ -52,10 +52,7 @@ export function planMoveEffects(
       ) {
         traces.push({ from: event.from, to: event.to });
       }
-    } else if (
-      "at" in event &&
-      !(flashback && event.kind === "bomb-explosion")
-    ) {
+    } else if (isLivePosition && "at" in event) {
       update(event.at);
     }
 
@@ -130,7 +127,7 @@ export function planMoveEffects(
     animations,
     squares: [...squares.values()],
     traces,
-    selection: releaseSelection ? undefined : selection,
+    selection: isLivePosition && !releaseSelection ? selection : undefined,
     nextTurn,
     victory,
   };

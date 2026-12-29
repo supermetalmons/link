@@ -31,23 +31,14 @@ type MatchHydrationDependencies = {
     pair: HistoricalMatchPair,
   ): MonsRules.Color | undefined;
   installCurrentGameModel(game: MonsRules.Game): void;
-  isMoveHistoryPopupOpen(): boolean;
   triggerMoveHistoryPopupReload(): void;
 };
 
 export function createMatchHydration(deps: MatchHydrationDependencies) {
   const { remoteMoveSync, session } = deps;
-  function bindVerifiedGameToMatch(matchId: string): void {
-    remoteMoveSync.bindVerifiedGame(matchId);
-    showVerifiedMoveHistory();
-  }
-
   function showVerifiedMoveHistory(): void {
     session.transition({ hasHistory: true });
-    if (
-      deps.isMoveHistoryPopupOpen() &&
-      session.boardViewMode !== "historicalView"
-    ) {
+    if (session.boardView.historyOpen && !session.boardView.archive) {
       deps.triggerMoveHistoryPopupReload();
     }
   }
@@ -87,7 +78,7 @@ export function createMatchHydration(deps: MatchHydrationDependencies) {
     trustedGame: TrustedMatchPairGame,
   ): void {
     deps.installCurrentGameModel(trustedGame.gameModel);
-    bindVerifiedGameToMatch(matchId);
+    remoteMoveSync.bindVerifiedGame(matchId);
     remoteMoveSync.setProcessedCounts(
       trustedGame.whiteMovesCount,
       trustedGame.blackMovesCount,
