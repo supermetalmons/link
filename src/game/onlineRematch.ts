@@ -20,7 +20,7 @@ type OnlineRematchDependencies = {
   >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
-    "cancelPendingSelection" | "seedProvisional" | "setScore"
+    "cancelPendingSelection" | "seedProvisional"
   >;
   remoteMoveSync: Pick<
     ReturnType<
@@ -68,17 +68,12 @@ export function createOnlineRematch(deps: OnlineRematchDependencies) {
     previousMatchPair: HistoricalMatchPair | null,
   ) {
     return deps.batchGameControlsUpdates(() => {
-      const hasCompleteHistoricalPair = !!(
-        previousMatchPair?.hostMatch && previousMatchPair?.guestMatch
-      );
-      if (previousMatchId && previousMatchPair && hasCompleteHistoricalPair) {
-        rematchViewing.seedProvisional(previousMatchPair);
-      }
       if (previousMatchId) {
-        rematchViewing.setScore(previousMatchId, {
-          white: deps.game.scores[MonsRules.Color.White],
-          black: deps.game.scores[MonsRules.Color.Black],
-        });
+        rematchViewing.seedProvisional(
+          previousMatchId,
+          previousMatchPair,
+          deps.game.scores,
+        );
       }
       session.botScoreReactionPlayedTurns.clear();
 

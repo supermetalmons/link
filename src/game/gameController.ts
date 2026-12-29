@@ -95,7 +95,7 @@ export const getFenForMoveHistoryIndex = (index: number) =>
 export const getRematchSeriesNavigatorItems = () =>
   sessions.current?.getRematchSeriesNavigatorItems() ?? [];
 export const preloadRematchSeriesScores = () =>
-  sessions.current?.preloadRematchSeriesScores() ?? Promise.resolve(false);
+  sessions.current?.preloadRematchSeriesScores();
 export const didSelectRematchSeriesMatch = (matchId: string) =>
   sessions.current?.didSelectRematchSeriesMatch(matchId) ??
   Promise.resolve(false);

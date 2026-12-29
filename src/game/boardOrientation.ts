@@ -93,13 +93,19 @@ type BoardOrientationDependencies = BoardInputPolicyDependencies & {
     BoardRenderer,
     "isFlipped" | "setBoardFlipped" | "setBoardMetadataDisplaySwapped"
   >;
-  connection: Pick<GameConnectionPort, "getRematchSeriesDescriptor">;
+  connection: Pick<
+    GameConnectionPort,
+    | "getRematchSeriesDescriptor"
+    | "getHostColorForMatch"
+    | "getPlayerColorForMatch"
+  >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
     | "ensureLocalSeries"
     | "getLocalSeriesDescriptor"
     | "getLocalSnapshot"
     | "getScore"
+    | "getConfirmedScore"
   >;
   getViewedMatchPlayerColor(
     matchId: string,
@@ -167,6 +173,51 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     );
   }
 
+  function liveSeriesFlipped(): boolean {
+    const { liveMatchId, livePlayers } = session.boardView;
+    if (!session.isOnlineGame || !liveMatchId || !livePlayers)
+      return baseBoardShouldBeFlipped();
+    const color = connection.getPlayerColorForMatch(
+      liveMatchId,
+      livePlayers.player,
+    );
+    return (color ?? deps.playerSideColor) === MonsRules.Color.Black;
+  }
+
+  function hostColorDiffers(matchId: string, color?: MonsRules.Color) {
+    if (!color) return false;
+    const expected = connection.getHostColorForMatch(matchId);
+    return expected !== null && expected !== color;
+  }
+
+  function seatsReversed(matchId: string) {
+    const { archive, liveMatchId, livePlayers } = session.boardView;
+    if (matchId === liveMatchId && livePlayers && matchId !== archive?.matchId)
+      return liveSeriesFlipped() !== baseBoardShouldBeFlipped();
+    if (matchId === archive?.matchId) {
+      const score = rematchViewing.getConfirmedScore(matchId);
+      return hostColorDiffers(
+        matchId,
+        score ? score.hostColor : archive.recoveredHostColor,
+      );
+    }
+    return hostColorDiffers(
+      matchId,
+      rematchViewing.getScore(matchId)?.hostColor,
+    );
+  }
+
+  function roundIsFlipped(
+    match: RematchSeriesMatchDescriptor,
+    baseIndex: number,
+    baseFlipped: boolean,
+  ) {
+    const alternate = Math.abs(match.index - baseIndex) % 2 === 1;
+    return alternate !== seatsReversed(match.matchId)
+      ? !baseFlipped
+      : baseFlipped;
+  }
+
   function getViewedMatchBoardFlipped(
     matchId: string,
     pair: HistoricalMatchPair,
@@ -183,10 +234,8 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
     const descriptor = getActiveRematchSeriesDescriptor();
     const target = descriptor?.matches.find((item) => item.matchId === matchId);
     const liveIndex = descriptor && liveBoardIndex(descriptor);
-    if (target && liveIndex !== null) {
-      const swapped = Math.abs(target.index - liveIndex) % 2 === 1;
-      return swapped ? !baseBoardShouldBeFlipped() : baseBoardShouldBeFlipped();
-    }
+    if (target && liveIndex !== null)
+      return roundIsFlipped(target, liveIndex, liveSeriesFlipped());
     return activeBoardShouldBeFlipped();
   }
 
@@ -208,15 +257,17 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
         : null;
     const baseIndex = archiveIndex ?? liveBoardIndex(descriptor) ?? 0;
     const baseFlipped =
-      archiveIndex === null
-        ? baseBoardShouldBeFlipped()
-        : (session.boardView.flipOrigin ?? Board.isFlipped);
+      archiveIndex === null || !archive
+        ? liveSeriesFlipped()
+        : (session.boardView.flipOrigin ?? Board.isFlipped) !==
+          hostColorDiffers(archive.matchId, archive.recoveredHostColor);
 
     function scoresForMatch({
       matchId,
       isPendingResponse,
     }: RematchSeriesMatchDescriptor) {
-      if (matchId === archive?.matchId) return archive.game.scores;
+      if (matchId === archive?.matchId)
+        return rematchViewing.getConfirmedScore(matchId) ?? archive.game.scores;
       if (matchId !== targetMatchId && !isPendingResponse) {
         const snapshot = rematchViewing.getLocalSnapshot(matchId);
         if (snapshot)
@@ -229,13 +280,12 @@ export function createBoardOrientation(deps: BoardOrientationDependencies) {
 
     return descriptor.matches.map((match) => {
       const scores = scoresForMatch(match);
-      const indexDiff = Math.abs(match.index - baseIndex);
       return {
         ...match,
         whiteScore: scores?.white ?? null,
         blackScore: scores?.black ?? null,
         isSelected: selectedMatchId === match.matchId,
-        playerIsWhite: indexDiff % 2 === 0 ? !baseFlipped : baseFlipped,
+        playerIsWhite: !roundIsFlipped(match, baseIndex, baseFlipped),
       };
     });
   }

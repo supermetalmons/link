@@ -73,6 +73,7 @@ import {
   toggleEventPrizeSelectionViaApi,
   postponeEventStartViaApi,
   readHistoricalMatchPairViaApi,
+  readMatchScoresViaApi,
 } from "../services/gameplayApi";
 import { takeInitialEventBootstrap } from "../services/initialEventBootstrap";
 import { resetNftCache } from "../services/nftCache";
@@ -1956,6 +1957,10 @@ export class Connection {
       inviteId,
       activeMatchId,
       activeMatchIndex,
+      activeWhitePlayerId:
+        this.getHostColorForMatch(activeMatchId) === "white"
+          ? this.live.invite.hostId
+          : this.live.invite.guestId,
       latestApprovedMatchId: latestApproved
         ? inviteId + latestApproved
         : inviteId,
@@ -2002,6 +2007,13 @@ export class Connection {
         matchId,
       })
     ).pair;
+  }
+
+  public async loadHistoricalMatchScores(matchIds: readonly string[]) {
+    const inviteId = this.inviteId;
+    if (!inviteId || !matchIds.length) return [];
+    const { scores } = await readMatchScoresViaApi(inviteId, matchIds);
+    return this.inviteId === inviteId ? scores : [];
   }
 
   public getCachedHistoricalMatchPair(

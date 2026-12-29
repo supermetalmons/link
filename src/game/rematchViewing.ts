@@ -1,4 +1,5 @@
 import type { BoardView, ViewedRematch } from "./boardView";
+import type { GameConnectionPort } from "./gameConnectionPort";
 import * as MonsRules from "mons-rules";
 import type {
   HistoricalMatchPair,
@@ -8,6 +9,8 @@ import type { StoredGameVariant } from "./gameVariants";
 import {
   createRematchHistory,
   HISTORICAL_MATCH_RETRY_DELAY_MS,
+  rematchScoresDiffer,
+  type RematchHistoryScore,
 } from "./rematchHistory";
 
 export type { ViewedRematch } from "./boardView";
@@ -36,11 +39,10 @@ type LocalMatchSnapshotInput = Pick<
 type RematchViewingDependencies = {
   boardView: BoardView;
   loadMatchPair: (matchId: string) => Promise<HistoricalMatchPair | null>;
-  buildHistoricalGame: (
-    matchId: string,
-    pair: HistoricalMatchPair,
-  ) => MonsRules.Game | null;
-  countRecordedMoves: (matchId: string, pair: HistoricalMatchPair) => number;
+  loadScores: GameConnectionPort["loadHistoricalMatchScores"];
+  onArchiveScoreChanged: () => void;
+  buildArchivedRound: (pair: HistoricalMatchPair) => ViewedRematch | null;
+  countRecordedMoves: (pair: HistoricalMatchPair) => number;
   createSessionGuard: () => () => boolean;
   setTimeout: (callback: () => void, delay: number) => number;
   clearTimeout: (timeoutId: number) => void;
@@ -171,6 +173,15 @@ const moveHistoryEntitiesCount = (game: MonsRules.Game): number => {
   }
 };
 
+function archiveScore({
+  game,
+  recoveredHostColor,
+}: ViewedRematch): RematchHistoryScore {
+  return recoveredHostColor
+    ? { ...game.scores, hostColor: recoveredHostColor }
+    : game.scores;
+}
+
 export const createRematchViewing = (
   dependencies: RematchViewingDependencies,
 ) => {
@@ -178,16 +189,23 @@ export const createRematchViewing = (
   let requestGeneration = 0;
   let displayedGeneration = 0;
   const localSeries = createLocalRematchSeries();
+  const archives = new WeakMap<HistoricalMatchPair, ViewedRematch>();
+  const archiveFor = (pair: HistoricalMatchPair) => {
+    const cached = archives.get(pair);
+    if (cached) return cached;
+    const archive = dependencies.buildArchivedRound(pair);
+    if (archive) archives.set(pair, archive);
+    return archive;
+  };
   const history = createRematchHistory({
     ...dependencies,
-    scoreFromPair: (matchId, pair) => {
-      const game = dependencies.buildHistoricalGame(matchId, pair);
-      return game
-        ? {
-            white: game.scores[MonsRules.Color.White],
-            black: game.scores[MonsRules.Color.Black],
-          }
-        : null;
+    getSelectedScore(matchId) {
+      const { archive } = boardView;
+      return archive?.matchId === matchId ? archiveScore(archive) : undefined;
+    },
+    scoreFromPair(pair) {
+      const archive = archiveFor(pair);
+      return archive && archiveScore(archive);
     },
   });
 
@@ -214,24 +232,41 @@ export const createRematchViewing = (
     };
   };
 
-  const shouldPreferRefreshedData = (
-    matchId: string,
-    pair: HistoricalMatchPair,
-    game: MonsRules.Game,
-    refreshedPair: HistoricalMatchPair,
-    refreshedGame: MonsRules.Game,
-  ): boolean => {
-    const count = moveHistoryEntitiesCount(game);
-    const refreshedCount = moveHistoryEntitiesCount(refreshedGame);
-    if (refreshedCount !== count) return refreshedCount > count;
-    if (refreshedGame.turnNumber !== game.turnNumber) {
-      return refreshedGame.turnNumber > game.turnNumber;
+  function reconcileArchive(
+    original: ViewedRematch,
+    refreshed: ViewedRematch,
+    wasProvisional: boolean,
+  ): ViewedRematch {
+    const { game, pair } = refreshed;
+    if (
+      rematchScoresDiffer(archiveScore(original), archiveScore(refreshed)) ||
+      original.game.toFen() !== game.toFen() ||
+      original.game.winner !== game.winner ||
+      original.game.turnNumber !== game.turnNumber ||
+      moveHistoryEntitiesCount(original.game) !==
+        moveHistoryEntitiesCount(game) ||
+      dependencies.countRecordedMoves(original.pair) !==
+        dependencies.countRecordedMoves(pair)
+    )
+      return refreshed;
+    for (const side of ["hostMatch", "guestMatch"] as const) {
+      const before = original.pair[side];
+      const after = pair[side];
+      if (
+        before?.flatMovesString !== after?.flatMovesString ||
+        (before?.status !== after?.status &&
+          (wasProvisional || after?.status === "surrendered")) ||
+        (before?.timer.state !== after?.timer.state &&
+          (wasProvisional || after?.timer.state === "finished")) ||
+        (wasProvisional && before?.color !== after?.color)
+      )
+        return refreshed;
     }
-    return (
-      dependencies.countRecordedMoves(matchId, refreshedPair) >
-      dependencies.countRecordedMoves(matchId, pair)
-    );
-  };
+    return {
+      ...original,
+      pair: mergeHistoricalMatchPresentation(original.pair, pair),
+    };
+  }
 
   const loadSelection = async (
     request: RematchSelectionRequest,
@@ -249,47 +284,35 @@ export const createRematchViewing = (
           }
         : null;
     }
-    const hadRecentMiss = history.hasRecentMiss(matchId);
-    let pair = await history.load(matchId);
-    if (!request.isCurrent()) return null;
-    if (!pair && !hadRecentMiss) {
-      pair = await history.load(matchId, { forceRefresh: true });
-    }
-    if (!request.isCurrent() || !pair) return null;
-    let game = dependencies.buildHistoricalGame(matchId, pair);
-    if (!game || !request.isCurrent()) return null;
-    const historyCount = moveHistoryEntitiesCount(game);
-    if (
-      historyCount <= 1 &&
-      dependencies.countRecordedMoves(matchId, pair) > historyCount
-    ) {
-      await dependencies.wait(HISTORICAL_MATCH_RETRY_DELAY_MS);
+    const coolingDown = history.hasRecentMiss(matchId);
+    let short: ViewedRematch | undefined;
+    // A selection can retry a miss and a concurrent score correction once each.
+    for (let attempt = 0; attempt < 3 && request.isCurrent(); attempt++) {
+      const provisional = history.isProvisional(matchId);
+      const pair = await history.load(matchId, { forceRefresh: attempt > 0 });
       if (!request.isCurrent()) return null;
-      const refreshedPair = await history.load(matchId, { forceRefresh: true });
-      if (!request.isCurrent()) return null;
-      if (refreshedPair) {
-        const refreshedGame = dependencies.buildHistoricalGame(
-          matchId,
-          refreshedPair,
-        );
+      const archive = pair && archiveFor(pair);
+      const score = history.getConfirmedScore(matchId);
+      if (
+        archive &&
+        (!score || !rematchScoresDiffer(archiveScore(archive), score))
+      ) {
+        if (short && archive !== short)
+          return reconcileArchive(short, archive, provisional);
+        const count = moveHistoryEntitiesCount(archive.game);
         if (
-          refreshedGame &&
-          shouldPreferRefreshedData(
-            matchId,
-            pair,
-            game,
-            refreshedPair,
-            refreshedGame,
-          )
-        ) {
-          pair = refreshedPair;
-          game = refreshedGame;
-        } else if (!history.isProvisional(matchId)) {
-          pair = mergeHistoricalMatchPresentation(pair, refreshedPair);
-        }
+          attempt ||
+          count > 1 ||
+          dependencies.countRecordedMoves(archive.pair) <= count
+        )
+          return archive;
+        short = archive;
+      } else if (coolingDown || (attempt && history.hasRecentMiss(matchId))) {
+        return null;
       }
+      if (pair) await dependencies.wait(HISTORICAL_MATCH_RETRY_DELAY_MS);
     }
-    return { matchId, pair, game };
+    return null;
   };
 
   const snapshotLocalMatch = (
@@ -320,14 +343,12 @@ export const createRematchViewing = (
     },
     getCachedSelection: (matchId: string): ViewedRematch | null => {
       const pair = history.getCachedPair(matchId);
-      if (!pair) return null;
-      const game = dependencies.buildHistoricalGame(matchId, pair);
-      return game ? { matchId, pair, game } : null;
+      return pair ? archiveFor(pair) : null;
     },
     clearSelection,
     refreshSelectedArchive: (
       isDisplayed: () => boolean,
-      onAppearanceChanged: () => void,
+      onRefresh: (gameplayChanged: boolean) => void,
       onError: (error: unknown) => void,
     ): void => {
       const selection = boardView.archive;
@@ -340,16 +361,19 @@ export const createRematchViewing = (
           boardView.archive === selection &&
           isDisplayed(),
         onRefresh: (pair) => {
-          boardView.refreshArchivePair(
-            mergeHistoricalMatchPresentation(selection.pair, pair),
-          );
-          onAppearanceChanged();
+          const refreshed = archiveFor(pair);
+          if (!refreshed) return;
+          const next = reconcileArchive(selection, refreshed, true);
+          boardView.refreshArchive(next);
+          onRefresh(next === refreshed);
         },
         onError,
       });
     },
     seedProvisional: history.seedProvisional,
     getScore: history.getScore,
+    getConfirmedScore: history.getConfirmedScore,
+    scoreRetryDelay: history.scoreRetryDelay,
     setScore: history.setScore,
     prefetchScores: history.prefetchScores,
     ensureLocalSeries: localSeries.ensure,

@@ -4,10 +4,12 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   MAX_GAME_SESSION_GAME_VARIANT_BYTES,
+  MAX_MATCH_SCORE_BATCH,
   isGameSessionMatch,
   isHistoricalMatchPair,
   isReadHistoricalMatchRequest,
   isReadHistoricalMatchResponse,
+  isReadMatchScoresResponse,
   normalizeHistoricalMatchRecord,
 } = require("@mons/shared/game-sessions");
 const {
@@ -113,6 +115,40 @@ test("validates exact historical match contracts", () => {
       normalizeHistoricalMatchRecord({ ...pair.hostMatch, ...patch }),
       null,
     );
+});
+
+test("accepts bounded, distinct match scores with an optional host color", () => {
+  const row = { matchId: "invite-1", white: 2, black: 0 };
+  const scores = Array.from({ length: MAX_MATCH_SCORE_BATCH }, (_, index) => ({
+    ...row,
+    matchId: `invite-${index}`,
+  }));
+  assert.equal(isReadMatchScoresResponse({ ok: true, scores }), true);
+  assert.equal(isReadMatchScoresResponse({ ok: true, scores: [] }), true);
+  for (const hostColor of ["white", "black"])
+    assert.equal(
+      isReadMatchScoresResponse({ ok: true, scores: [{ ...row, hostColor }] }),
+      true,
+    );
+  for (const response of [
+    { ok: false, scores },
+    { ok: true, scores: null },
+    { ok: true, scores, pair },
+    { ok: true, scores: [row, row] },
+    { ok: true, scores: [...scores, { ...row, matchId: "extra" }] },
+    { ok: true, scores: Array(1) },
+    { ok: true, scores: [{ ...row, fen: "extra" }] },
+    { ok: true, scores: [{ ...row, hostColor: "white", fen: "extra" }] },
+    { ok: true, scores: [{ ...row, hostColor: "other" }] },
+    { ok: true, scores: [{ ...row, hostColor: null }] },
+    { ok: true, scores: [{ ...row, hostColor: undefined }] },
+    { ok: true, scores: [{ ...row, matchId: "bad/key" }] },
+    { ok: true, scores: [{ ...row, white: -1 }] },
+    { ok: true, scores: [{ ...row, black: 0.5 }] },
+    { ok: true, scores: [{ ...row, white: "2" }] },
+    { ok: true, scores: [{ ...row, black: Infinity }] },
+  ])
+    assert.equal(isReadMatchScoresResponse(response), false);
 });
 
 test("accepts only canonical rematch indices", () => {

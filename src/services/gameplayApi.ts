@@ -4,6 +4,7 @@ import {
   type ReadMatchRatingsResponse,
 } from "@mons/shared/ratings";
 import type { GameSocket } from "../connection/gameSocket";
+import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import type { MoveDeliveryRequest } from "../connection/moveDelivery";
 import type {
   ApiQuery,
@@ -19,12 +20,15 @@ import type {
 import {
   GAME_SESSION_OPERATION_ID_PATTERN,
   MAX_GAME_SESSION_RESPONSE_BYTES,
+  MAX_MATCH_SCORE_BATCH,
   MATCH_SNAPSHOT_PATH,
   MATCH_MOVE_PATH,
   isCreateInviteResponse,
   isEndRematchResponse,
   isEnsureMatchResponse,
   isReadHistoricalMatchResponse,
+  isReadHistoricalMatchRequest,
+  isReadMatchScoresResponse,
   isReadMatchSnapshotRequest,
   isReadMatchSnapshotResponse,
   isJoinInviteResponse,
@@ -328,7 +332,44 @@ export async function readHistoricalMatchPairViaApi(
       return url;
     },
     GAMEPLAY_API_MAX_RESPONSE_BYTES,
-    isReadHistoricalMatchResponse,
+    (value): value is ReadHistoricalMatchResponse =>
+      isReadHistoricalMatchResponse(value) &&
+      (!value.pair || value.pair.matchId === request.matchId),
+  );
+}
+
+export async function readMatchScoresViaApi(
+  inviteId: string,
+  matchIds: readonly string[],
+): Promise<ApiResponse<"GET /matches/scores">> {
+  const requested = new Set(matchIds);
+  if (
+    !requested.size ||
+    requested.size > MAX_MATCH_SCORE_BATCH ||
+    requested.size !== matchIds.length ||
+    matchIds.some(
+      (matchId) => !isReadHistoricalMatchRequest({ inviteId, matchId }),
+    )
+  )
+    throw new GameplayApiError("invalid-argument", "invalid-request");
+  const query: ApiQuery<"GET /matches/scores"> = {
+    inviteId,
+    indices: matchIds
+      .map((id) => parseInviteMatchIndex(inviteId, id))
+      .join(","),
+  };
+  return readPublicGameplay(
+    () => {
+      const url = new URL(
+        `${GAMEPLAY_API_ROOT}/matches/scores` satisfies ApiHttpUrl<"GET /matches/scores">,
+      );
+      url.search = new URLSearchParams(query).toString();
+      return url;
+    },
+    GAMEPLAY_API_MAX_RESPONSE_BYTES,
+    (value): value is ApiResponse<"GET /matches/scores"> =>
+      isReadMatchScoresResponse(value) &&
+      value.scores.every(({ matchId }) => requested.has(matchId)),
   );
 }
 

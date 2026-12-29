@@ -187,6 +187,13 @@ export type ApiEndpoints = {
     undefined,
     Sessions.ReadHistoricalMatchRequest
   >;
+  "GET /matches/scores": Endpoint<
+    undefined,
+    Sessions.ReadMatchScoresResponse,
+    ApiJson<Sessions.ReadMatchScoresResponse>,
+    undefined,
+    Sessions.ReadMatchScoresRequest
+  >;
   "POST /internal/telegram/command": Endpoint<
     TelegramCommandRequest,
     TelegramCommandResponse,

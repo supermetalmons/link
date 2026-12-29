@@ -42,6 +42,7 @@ const inviteId = "invite-1";
 const eventId = "NN3eRzoZo80";
 const eventPath = `/events/snapshot?eventId=${eventId}`;
 const historyPath = "/matches/history?inviteId=invite-1&matchId=invite-1";
+const scoresPath = "/matches/scores?inviteId=invite-1&indices=0,1,2";
 const environment: Env = {
   ...env,
   SESSION_JWT_KEYS: JSON.stringify({
@@ -104,7 +105,9 @@ function request(path: string, body?: unknown, auth = authorization) {
   return new Request(url, {
     headers: applicationDataHeaders(
       {
-        ...(path === historyPath ? {} : { Authorization: auth }),
+        ...(path === historyPath || path === scoresPath
+          ? {}
+          : { Authorization: auth }),
         Origin: "https://mons.link",
         "Content-Type": "application/json",
       },
@@ -183,6 +186,12 @@ it.each([
     expect(await response.json()).toEqual({ ok: true, ...result });
   },
 );
+
+it("reads a score batch with one query between generation checks", async () => {
+  const response = await readOnlyFetch(request(scoresPath), 3);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true, scores: [] });
+});
 
 it("paginates a linked player's games without admission writes", async () => {
   const loginUid = "c".repeat(28);

@@ -256,7 +256,7 @@ import { flushSync } from 'react-dom';
 import BottomControls from '/src/ui/BottomControls.tsx';
 import * as port from '/src/ui/controls/bottomControlsPort.ts';
 import * as controlsStore from '/src/game/gameControlsStore.ts';
-import { triggerMoveHistoryPopupReload } from '/src/ui/controls/moveHistoryPopupStore.ts';
+import { triggerMoveHistoryPopupReload, triggerRematchSeriesReload } from '/src/ui/controls/moveHistoryPopupStore.ts';
 import { getLifecycleCounters } from '/src/lifecycle/lifecycleDiagnostics.ts';
 import { resolveNavigationGamesCacheScope, writeNavigationGamesRuntimeCache } from '/src/services/navigationGamesCache.ts';
 import { environment, pendingGame } from 'bottom-environment';
@@ -327,14 +327,17 @@ window.bottomControlsHarness = {
       triggerMoveHistoryPopupReload();
     });
   },
-  async respondRematchPreload(index, updates = [], reject = false) {
+  async respondRematchPreload(index, updates = [], reject = false, needsRetry = updates.length === 0) {
     await settle(async () => {
       environment.rematchItems = environment.rematchItems.map(item => ({
         ...item, ...updates.find(update => update.matchId === item.matchId),
       }));
       const request = environment.rematchPreloads[index];
       if (reject) request.reject(new Error('temporary score load failure'));
-      else request.resolve(updates.length > 0);
+      else {
+        if (updates.length) triggerRematchSeriesReload();
+        request.resolve(needsRetry ? 3000 : null);
+      }
     });
   },
   async respondRematchSelection(index, didSwitch) {
@@ -1236,6 +1239,86 @@ test(
   },
 );
 
+for (const change of ["proposal receipt", "approval"]) {
+  test(
+    `a rematch ${change} starts score loading for the previous round without changing the series IDs`,
+    { timeout: 30_000 },
+    async () => {
+      await fixture(async (page) => {
+        const counts = await page.evaluate(
+          async ({ items, change }) => {
+            const { environment, publishRematches, respondRematchPreload } =
+              window.bottomControlsHarness;
+            publishRematches(items);
+            await respondRematchPreload(0, [], false, false);
+            const displayed = items.map((item) => ({
+              ...item,
+              isSelected: !item.isSelected,
+              playerIsWhite: false,
+            }));
+            publishRematches(displayed);
+            const before = environment.rematchPreloads.length;
+            publishRematches(
+              displayed.map((item) =>
+                change === "proposal receipt"
+                  ? { ...item, isActiveMatch: !item.isActiveMatch }
+                  : { ...item, isPendingResponse: false },
+              ),
+            );
+            return [before, environment.rematchPreloads.length];
+          },
+          {
+            change,
+            items: [
+              rematchItem("previous", {
+                isActiveMatch: true,
+                isSelected: true,
+              }),
+              rematchItem("next", { index: 1, isPendingResponse: true }),
+            ],
+          },
+        );
+        assert.deepEqual(counts, [1, 2]);
+      });
+    },
+  );
+}
+
+test(
+  "a visible provisional score retries until the archive score arrives",
+  { timeout: 60000 },
+  async () => {
+    await fixture(async (page) => {
+      await page.evaluate(
+        (items) => window.bottomControlsHarness.publishRematches(items),
+        [
+          rematchItem("previous", { whiteScore: 4, blackScore: 2 }),
+          rematchItem("live", { index: 1, isActiveMatch: true }),
+        ],
+      );
+      const archive = rematchButtons(page).first();
+      await page.evaluate(() =>
+        window.bottomControlsHarness.respondRematchPreload(0, [], false, true),
+      );
+      assert.equal(await archive.textContent(), "24");
+      await page.clock.runFor(3000);
+      await page.evaluate(() =>
+        window.bottomControlsHarness.respondRematchPreload(1, [
+          { matchId: "previous", whiteScore: 5, blackScore: 2 },
+        ]),
+      );
+      assert.equal(await archive.textContent(), "25");
+      await page.clock.runFor(3000);
+      assert.equal(
+        await page.evaluate(
+          () => window.bottomControlsHarness.environment.rematchPreloads.length,
+        ),
+        2,
+      );
+    });
+  },
+);
+
 test(
   "rematch score retries are bounded and cancelled on series changes, match reset, and unmount",
   { timeout: 60000 },
@@ -1250,7 +1333,7 @@ test(
           (index) => window.bottomControlsHarness.respondRematchPreload(index),
           index,
         );
-        await page.clock.runFor(650);
+        await page.clock.runFor(3000);
       }
       assert.equal(
         await page.evaluate(
@@ -1301,7 +1384,7 @@ test(
         ),
         0,
       );
-      await page.clock.runFor(650);
+      await page.clock.runFor(3000);
       assert.equal(
         await page.evaluate(
           () => window.bottomControlsHarness.environment.rematchPreloads.length,
@@ -1316,7 +1399,7 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondRematchPreload(11),
       );
-      await page.clock.runFor(650);
+      await page.clock.runFor(3000);
       assert.equal(
         await page.evaluate(
           () => window.bottomControlsHarness.environment.rematchPreloads.length,
@@ -1381,7 +1464,7 @@ test(
         window.bottomControlsHarness.respondRematchSelection(0, false),
       );
       assert.equal(await previous.isDisabled(), true);
-      await page.clock.runFor(650);
+      await page.clock.runFor(3000);
       const requests = await page.evaluate(() => {
         const { rematchSelections, rematchPreloads } =
           window.bottomControlsHarness.environment;
@@ -1429,7 +1512,7 @@ test(
         ],
       );
       await page.evaluate(() =>
-        window.bottomControlsHarness.respondRematchPreload(0),
+        window.bottomControlsHarness.respondRematchPreload(0, [], false, false),
       );
       assert.deepEqual(
         await rematchButtons(page).evaluateAll(

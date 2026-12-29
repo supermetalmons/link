@@ -1,6 +1,7 @@
 import {
   isHistoricalMatchPair,
   isReadHistoricalMatchRequest,
+  MAX_MATCH_SCORE_BATCH,
   type HistoricalMatchPair,
 } from "@mons/shared/game-sessions";
 import {
@@ -111,6 +112,39 @@ export async function readHistoricalMatchSnapshot(
     matchId,
   ).first<HistoricalMatchRow>();
   return row ? parseRow(row) : null;
+}
+
+export async function readHistoricalPairsForScores(
+  db: D1Database,
+  inviteId: string,
+  matchIds: readonly string[],
+): Promise<HistoricalMatchPair[]> {
+  if (matchIds.length === 0 || matchIds.length > MAX_MATCH_SCORE_BATCH)
+    throw new TypeError("invalid-historical-match-batch");
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM historical_match_pairs_canonical
+       WHERE invite_id = ? AND match_id IN (${matchIds.map(() => "?").join(", ")})`,
+    )
+    .bind(inviteId, ...matchIds)
+    .all<HistoricalMatchRow>();
+  const pairs = new Map<string, HistoricalMatchPair>();
+  for (const row of results) {
+    try {
+      pairs.set(row.match_id, parseRow(row).pair);
+    } catch (error) {
+      if (!(error instanceof HistoricalMatchCorruption)) throw error;
+      console.error(
+        JSON.stringify({
+          event: "historical_match_score_skipped",
+          inviteId,
+          matchId: row.match_id,
+          code: error.message,
+        }),
+      );
+    }
+  }
+  return matchIds.flatMap((matchId) => pairs.get(matchId) ?? []);
 }
 
 export async function writeHistoricalMatchSnapshot(

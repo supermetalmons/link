@@ -51,13 +51,16 @@ test("a takeback that reaches a pinned move resumes following the same mutable g
   assert.equal(view.isLivePosition, true);
 });
 
-test("the archive choice survives a pair refresh and only applies to the selected round", () => {
+test("the archive choice survives confirmation and only applies to the selected round", () => {
   const session = createTestSession();
   const view = session.boardView;
   view.installLiveMatch("live");
   showTestArchive(session);
   view.showArchive(required(view.archive), "next");
-  view.refreshArchivePair(required(view.archive).pair);
+  const confirmed = { ...required(view.archive), game: opening() };
+  view.refreshArchive(confirmed);
+  assert.equal(view.archive?.game, confirmed.game);
+  assert.equal(view.historySelection, null);
   assert.equal(view.rematchChoiceFor("live"), null);
   assert.equal(view.rematchChoiceFor("next"), "archive");
   showTestArchive(session);
@@ -78,7 +81,7 @@ test("choosing which round to follow keeps the current archive, move and flip in
   assert.equal(view.rematchChoiceFor("next"), "archive");
   assert.equal(view.chooseRematchView("next", "live"), true);
   assert.equal(view.chooseRematchView("next", "live"), false);
-  view.refreshArchivePair(required(view.archive).pair);
+  view.refreshArchive({ ...required(view.archive), game: opening() });
   assert.equal(view.rematchChoiceFor("next"), "live");
   assert.equal(view.rematchChoiceFor("later"), null);
   assert.equal(view.displayedGame(game), selected);
@@ -88,6 +91,34 @@ test("choosing which round to follow keeps the current archive, move and flip in
   view.showLive();
   assert.equal(view.rematchChoiceFor("next"), null);
   assert.equal(view.chooseRematchView("next", "archive"), false);
+});
+
+test("a flipped archive reloads a corrected move and follows the end if the move disappears", () => {
+  const session = createTestSession();
+  const view = session.boardView;
+  const live = new Game();
+  view.installLiveMatch("live");
+  showTestArchive(session);
+  const archive = { ...required(view.archive), game: opening() };
+  view.showArchive(archive, "next");
+  view.flipOrigin = false;
+  assert.equal(view.selectMove(live, 1), true);
+  const pinned = view.displayedGame(live);
+  const corrected = opening(5);
+  view.refreshArchive({ ...archive, game: corrected });
+  assert.equal(view.historySelection, 1);
+  assert.notEqual(view.displayedGame(live), pinned);
+  assert.equal(
+    view.displayedGame(live)?.toFen(),
+    required(corrected.trackingEntries[1]).fen,
+  );
+  const shortened = new Game();
+  view.refreshArchive({ ...archive, game: shortened });
+  assert.equal(view.historySelection, "latest");
+  assert.equal(view.displayedGame(live), shortened);
+  assert.equal(view.flipOrigin, false);
+  assert.equal(view.rematchChoiceFor("next"), "archive");
+  assert.equal(view.liveMatchId, "live");
 });
 
 test("waiting drops both the archive and pinned position and ignores stale history input", () => {

@@ -5,6 +5,9 @@ const {
   canonicalEvent,
 }: typeof import("../test/fixtures/canonicalData.mjs") = require("../test/fixtures/canonicalData.mjs");
 const {
+  canonicalScoreMatchPair,
+}: typeof import("../test/fixtures/completedMatchPair.mjs") = require("../test/fixtures/completedMatchPair.mjs");
+const {
   createDefaultProfileAppearance,
 }: typeof import("@mons/shared/appearance") = require("@mons/shared/appearance");
 const assert: typeof import("node:assert/strict") = require("node:assert/strict");
@@ -230,28 +233,17 @@ const SMOKE_PROFILE_WITH_HISTORY = {
   ...SMOKE_PROFILE,
   historicalMatch: HISTORICAL_MATCH,
 };
-const HISTORICAL_MATCH_RECORD = {
-  schemaVersion: 1,
-  version: 2,
-  color: "white" as const,
-  emojiId: 1,
-  aura: "none",
-  gameVariant: "Classic",
-  fen: "fen",
-  status: "surrendered",
-  flatMovesString: "move",
-  timer: { state: "idle" as const },
-};
 const HISTORICAL_MATCH_PAIR = {
   matchId: HISTORICAL_MATCH.matchId,
   hostPlayerId: "history-host",
   guestPlayerId: "history-guest",
-  hostMatch: HISTORICAL_MATCH_RECORD,
-  guestMatch: {
-    ...HISTORICAL_MATCH_RECORD,
-    color: "black" as const,
-    emojiId: 2,
-  },
+  ...canonicalScoreMatchPair(),
+};
+const HISTORICAL_SCORE = {
+  matchId: HISTORICAL_MATCH.matchId,
+  white: 3,
+  black: 5,
+  hostColor: "white",
 };
 const AUTH_TOKEN = `header.${Buffer.from(
   JSON.stringify({ sub: LOGIN }),
@@ -684,6 +676,7 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
     ok: true,
     pair: HISTORICAL_MATCH_PAIR,
   };
+  let requiredScores: unknown[] = [HISTORICAL_SCORE];
   let requiredHistoricalStatus = 200;
   let requiredHistoryCacheControl = "no-store";
   const fetchStub: typeof fetch = async (input, init) => {
@@ -1001,6 +994,26 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
           : "S".repeat(28),
       );
       return json({ ...body, ok: true, state: "pending" }, 200);
+    }
+    if (url.includes("/matches/scores?")) {
+      assert.equal(method, "GET");
+      assert.equal(new Headers(init?.headers).has("Authorization"), false);
+      const query = new URL(url).searchParams;
+      const inviteId = query.get("inviteId");
+      assert.ok(
+        inviteId === HISTORICAL_MATCH.inviteId || inviteId === "smokehistory",
+      );
+      assert.equal(query.get("indices"), "0,1");
+      return json(
+        {
+          ok: true,
+          scores: inviteId === HISTORICAL_MATCH.inviteId ? requiredScores : [],
+        },
+        200,
+        {
+          "Access-Control-Allow-Origin": "*",
+        },
+      );
     }
     if (url.includes("/matches/history?")) {
       const historyUrl = new URL(url);
@@ -1455,6 +1468,37 @@ test("smokes public, unauthenticated, and internal routes", async (t) => {
       assert.equal(revocations, mode === "guest" ? 1 : 0);
     });
   }
+
+  for (const scores of [
+    [],
+    [{ ...HISTORICAL_SCORE, matchId: HISTORICAL_MATCH.inviteId }],
+    [{ ...HISTORICAL_SCORE, black: 4 }],
+    [{ ...HISTORICAL_SCORE, white: 2 }],
+    [{ ...HISTORICAL_SCORE, hostColor: "black" }],
+    [{ ...HISTORICAL_SCORE, hostColor: undefined }],
+  ]) {
+    nftPosts = 0;
+    requiredScores = scores;
+    await assert.rejects(
+      smokeApi(
+        {
+          baseUrl: "https://api.mons.link",
+          readOnlyAuthToken: AUTH_TOKEN,
+          readOnly: true,
+          requireHistory: true,
+          smokeProfile: SMOKE_PROFILE_WITH_HISTORY,
+          smokeSol: WALLET,
+        },
+        {
+          fetch: fetchStub,
+          randomState: () => "abcdefghijklmnopqrstuvwx",
+          log: () => undefined,
+        },
+      ),
+      /Required historical score/,
+    );
+  }
+  requiredScores = [HISTORICAL_SCORE];
 
   for (const payload of [
     { ok: true, pair: null },

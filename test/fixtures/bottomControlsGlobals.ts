@@ -62,7 +62,7 @@ type FixtureEnvironment = {
   navigationListeners: Set<unknown>;
   transientHandlers: Set<{ close: () => void; clear: () => void }>;
   rematchItems: RematchSeriesNavigatorItem[];
-  rematchPreloads: PromiseWithResolvers<boolean>[];
+  rematchPreloads: PromiseWithResolvers<number | null>[];
   rematchSelections: (PromiseWithResolvers<boolean> & { matchId: string })[];
   wagerEligible: boolean;
   wagerSendGate: PromiseWithResolvers<void> | null;
@@ -105,6 +105,7 @@ type BottomControlsHarness = {
     index: number,
     updates?: (Partial<RematchSeriesNavigatorItem> & { matchId: string })[],
     reject?: boolean,
+    needsRetry?: boolean,
   ) => Promise<void>;
   respondRematchSelection: (index: number, didSwitch: boolean) => Promise<void>;
   holdHomeTransition: () => void;

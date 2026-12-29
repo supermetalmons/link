@@ -1,3 +1,4 @@
+import { canonicalMatch } from "./fixtures/canonicalData.mjs";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -25,7 +26,7 @@ const { compareNavigationItems } =
   await import("../src/services/navigationItemOrdering.ts");
 const { shouldPreserveStorageKeyOnLogout } =
   await import("../src/utils/storage.ts");
-const { buildGameFromMoveStreams, getHistoricalPairGameVariant } =
+const { buildArchivedRound } =
   await import("../src/game/historicalMatchModels.ts");
 
 const GAME_VARIANTS = [
@@ -360,22 +361,33 @@ test("builds stable deterministic and random game seeds", () => {
   assert.equal(randomSeed.gameVariant, "OuterWedgeManaRows");
 });
 
-test("historical absence has an explicit default while unknown stored variants retain Classic rendering", () => {
+test("a missing archive stays absent and unknown historical variants use Classic", () => {
+  const pair = {
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+  };
   assert.equal(
-    getHistoricalPairGameVariant({
-      matchId: "invite",
-      hostPlayerId: "host",
-      guestPlayerId: "guest",
-      hostMatch: null,
-      guestMatch: null,
-    }),
-    "Classic",
+    buildArchivedRound({ ...pair, hostMatch: null, guestMatch: null }),
+    null,
   );
-  const unknown = buildGameFromMoveStreams("future-variant", "", "");
+  const gameVariant = "future-variant";
+  const move = "l10,5;l9,4";
+  const empty = buildArchivedRound({
+    ...pair,
+    hostMatch: { ...canonicalMatch({ gameVariant }), fen: "" },
+    guestMatch: { ...canonicalMatch({ gameVariant, color: "black" }), fen: "" },
+  });
+  assert.equal(empty?.game.toFen(), CLASSIC_FEN);
+  const unknown = buildArchivedRound({
+    ...pair,
+    hostMatch: canonicalMatch({ gameVariant, flatMovesString: move + "-" }),
+    guestMatch: canonicalMatch({ gameVariant, color: "black" }),
+  });
   assert.ok(unknown);
-  assert.equal(unknown.toFen(), CLASSIC_FEN);
-  for (const value of [undefined, null, "", 1, {}])
-    assert.equal(buildGameFromMoveStreams(value, "", ""), null);
+  assert.equal(unknown.game.variant, "Classic");
+  assert.equal(unknown.game.trackingEntries[0]?.fen, CLASSIC_FEN);
+  assert.equal(unknown.game.trackingEntries.length, 2);
 });
 
 test("orders navigation items by status, bucket, recency, then id", () => {

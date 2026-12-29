@@ -40,8 +40,12 @@ const {
   hasControlDeadlineElapsed,
   rewindOutsideTapDismissedAtForReset,
 } = await import("../src/ui/controls/controlTiming.ts");
-const { subscribeMoveHistoryPopupReload, triggerMoveHistoryPopupReload } =
-  await import("../src/ui/controls/moveHistoryPopupStore.ts");
+const {
+  subscribeMoveHistoryPopupReload,
+  subscribeRematchSeriesReload,
+  triggerMoveHistoryPopupReload,
+  triggerRematchSeriesReload,
+} = await import("../src/ui/controls/moveHistoryPopupStore.ts");
 const {
   clearNavigationGamesRuntimeCacheScope,
   readNavigationGamesCacheSnapshot,
@@ -188,20 +192,31 @@ test("control deadlines retain exact timer, cancellation, and outside-tap timing
   assert.equal(rewindOutsideTapDismissedAtForReset(1000, false), 0);
 });
 
-test("move-history reloads reach only subscribed listeners", () => {
+test("score updates refresh the navigator without resetting an open move history", () => {
   let reloads = 0;
+  let seriesReloads = 0;
   const unsubscribeReload = subscribeMoveHistoryPopupReload(() => {
     reloads += 1;
   });
+  const unsubscribeSeries = subscribeRematchSeriesReload(() => {
+    seriesReloads += 1;
+  });
   try {
+    triggerRematchSeriesReload();
+    assert.equal(seriesReloads, 1);
+    assert.equal(reloads, 0);
     triggerMoveHistoryPopupReload();
     assert.equal(reloads, 1);
+    assert.equal(seriesReloads, 2);
   } finally {
     unsubscribeReload();
+    unsubscribeSeries();
   }
 
   triggerMoveHistoryPopupReload();
+  triggerRematchSeriesReload();
   assert.equal(reloads, 1);
+  assert.equal(seriesReloads, 2);
 });
 
 test("navigation cache stays profile-scoped, sanitized, cloned, and bounded", () => {

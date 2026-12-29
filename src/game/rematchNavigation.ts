@@ -6,28 +6,58 @@ import type {
 } from "../connection/connectionModels";
 import type { RematchSelectionRequest, ViewedRematch } from "./rematchViewing";
 
-interface ArchiveRefreshDependencies {
+type ArchiveRefreshDependencies = Pick<
+  RematchNavigationDependencies,
+  | "session"
+  | "batchGameControlsUpdates"
+  | "bindDisplayedMatch"
+  | "getViewedMatchBoardFlipped"
+  | "refreshDisplayedMatchPresentation"
+  | "setNewBoard"
+  | "applyWagerState"
+  | "triggerMoveHistoryPopupReload"
+> & {
+  Board: Pick<BoardRenderer, "setBoardFlipped"> & {
+    playerSideMetadata: { uid: string };
+  };
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
     "refreshSelectedArchive"
   >;
-  session: GameSessionState;
-  refreshDisplayedMatchPresentation(): void;
-  triggerMoveHistoryPopupReload(): void;
-}
+};
 
 export function createArchiveRefresh(deps: ArchiveRefreshDependencies) {
-  const { rematchViewing, session } = deps;
+  const { Board, rematchViewing, session } = deps;
+  const view = session.boardView;
+
+  function refreshArchive(gameplayChanged: boolean) {
+    const archive = view.archive;
+    if (!archive) return;
+    if (gameplayChanged) {
+      const uid = Board.playerSideMetadata.uid;
+      const flipped = deps.getViewedMatchBoardFlipped(
+        archive.matchId,
+        archive.pair,
+        uid,
+      );
+      const override = view.flipOrigin !== null;
+      if (override) view.flipOrigin = flipped;
+      Board.setBoardFlipped(override ? !flipped : flipped);
+      deps.bindDisplayedMatch(uid);
+      session.refreshControls();
+      deps.setNewBoard();
+      deps.applyWagerState();
+    }
+    deps.refreshDisplayedMatchPresentation();
+    deps.triggerMoveHistoryPopupReload();
+  }
+
   function scheduleHistoricalMatchArchiveRefresh(): void {
     if (!session.isOnlineGame) return;
     rematchViewing.refreshSelectedArchive(
-      () => session.boardView.archive !== null,
-      () => {
-        deps.refreshDisplayedMatchPresentation();
-        deps.triggerMoveHistoryPopupReload();
-      },
-      (error) =>
-        console.error("Error refreshing historical match appearance:", error),
+      () => view.archive !== null,
+      (changed) => deps.batchGameControlsUpdates(() => refreshArchive(changed)),
+      (error) => console.error("Error refreshing historical match:", error),
     );
   }
   return { scheduleHistoricalMatchArchiveRefresh };
@@ -48,7 +78,10 @@ interface RematchNavigationDependencies {
   clearBoardViewInputs(): void;
   getActiveRematchSeriesDescriptor(): Pick<
     RematchSeriesDescriptor,
-    "activeMatchId" | "latestApprovedMatchId" | "matches"
+    | "activeMatchId"
+    | "activeWhitePlayerId"
+    | "latestApprovedMatchId"
+    | "matches"
   > | null;
   getArchivePlayerUid(): string;
   getViewedMatchBoardFlipped(
@@ -129,7 +162,12 @@ export function createRematchNavigation(deps: RematchNavigationDependencies) {
       return true;
     }
     const renderSessionId = session.boardRenderSessionId;
-    const playerUid = deps.getArchivePlayerUid();
+    const playerUid =
+      mode === "spectator" && !view.archive
+        ? (view.livePlayers?.player ??
+          series?.activeWhitePlayerId ??
+          deps.getArchivePlayerUid())
+        : deps.getArchivePlayerUid();
     const request = rematchViewing.beginSelection(() => {
       const sameRender = deps.isBoardRenderSessionActive(renderSessionId);
       if (!awaitingRematch) return sameRender;

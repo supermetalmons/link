@@ -6,7 +6,7 @@ import {
   type RematchSeriesNavigatorItem,
 } from "../../game/gameController";
 import { getSessionGuard } from "../../game/matchSession";
-import { subscribeMoveHistoryPopupReload } from "./moveHistoryPopupStore";
+import { subscribeRematchSeriesReload } from "./moveHistoryPopupStore";
 
 type RematchSeriesOptions = {
   sessionId: number;
@@ -22,34 +22,34 @@ const readRematchSeriesItems = (): RematchSeriesNavigatorItem[] => {
   }
 };
 
-const hasMissingHistoricalScores = (items: RematchSeriesNavigatorItem[]) =>
-  items.some(
-    (item) =>
-      !item.isActiveMatch &&
-      !item.isPendingResponse &&
-      (item.whiteScore === null || item.blackScore === null),
-  );
-
 export function useRematchSeries({
   sessionId,
   setMatchScopedTimeout,
   clearTrackedMatchScopedTimeout,
 }: RematchSeriesOptions) {
-  const [, setHistoryUiVersion] = useState(0);
+  const [, setSeriesVersion] = useState(0);
   const [selectingSession, setSelectingSession] = useState<number | null>(null);
   const selectionLockRef = useRef<number | null>(null);
 
   useEffect(() => {
-    return subscribeMoveHistoryPopupReload(() => {
-      setHistoryUiVersion((value) => value + 1);
+    return subscribeRematchSeriesReload(() => {
+      setSeriesVersion((value) => value + 1);
     });
   }, []);
 
   const items = readRematchSeriesItems();
-  const matchesKey = items.map((item) => item.matchId).join("|");
+  const scorePreloadKey = items.length
+    ? JSON.stringify(
+        items.map((item) => [
+          item.matchId,
+          item.isActiveMatch,
+          item.isPendingResponse,
+        ]),
+      )
+    : null;
 
   useEffect(() => {
-    if (matchesKey === "") return;
+    if (!scorePreloadKey) return;
 
     const isCurrent = getSessionGuard();
     let isDisposed = false;
@@ -57,21 +57,11 @@ export function useRematchSeries({
     let retryCount = 0;
 
     const runPreload = async () => {
-      let didChange = false;
-      try {
-        didChange = await preloadRematchSeriesScores();
-      } catch {
-        didChange = false;
-      }
-      if (isDisposed || !isCurrent()) return;
-      if (didChange) setHistoryUiVersion((value) => value + 1);
-      if (!hasMissingHistoricalScores(readRematchSeriesItems())) return;
-      if (retryCount >= 8) return;
-
-      retryCount += 1;
-      retryTimeoutId = setMatchScopedTimeout(() => {
-        void runPreload();
-      }, 650);
+      const delay = await preloadRematchSeriesScores()?.catch(() => 650);
+      if (isDisposed || !isCurrent() || delay == null || retryCount >= 8)
+        return;
+      retryCount++;
+      retryTimeoutId = setMatchScopedTimeout(runPreload, delay);
     };
 
     void runPreload();
@@ -84,7 +74,7 @@ export function useRematchSeries({
     };
   }, [
     clearTrackedMatchScopedTimeout,
-    matchesKey,
+    scorePreloadKey,
     sessionId,
     setMatchScopedTimeout,
   ]);

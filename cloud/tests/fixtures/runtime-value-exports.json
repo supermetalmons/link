@@ -551,6 +551,7 @@
     "MAX_GAME_SESSION_TIMER_BYTES",
     "MAX_MATCH_MOVE_PREVIOUS_STATES",
     "MAX_MATCH_MOVE_REQUEST_BYTES",
+    "MAX_MATCH_SCORE_BATCH",
     "MOVE_SOCKET_MAX_BYTES",
     "compactMove",
     "countMoveHistory",
@@ -572,6 +573,7 @@
     "isProposeRematchResponse",
     "isReadHistoricalMatchRequest",
     "isReadHistoricalMatchResponse",
+    "isReadMatchScoresResponse",
     "isReadMatchSnapshotRequest",
     "isReadMatchSnapshotResponse",
     "isResolveInviteRoleRequest",
@@ -684,6 +686,7 @@
     "resolveMatchOutcome",
     "selectLaterGame"
   ],
+  "shared/match-replay.js": ["reconstructMatch", "replayMoves"],
   "shared/match-sync.js": [
     "MATCH_SYNC_LEGACY_SOCKET_PROTOCOL",
     "MATCH_SYNC_MAX_MESSAGE_BYTES",

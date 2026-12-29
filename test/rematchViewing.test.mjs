@@ -1,5 +1,7 @@
 import { BoardView } from "../src/game/boardView.ts";
 import { required } from "./fixtures/canonicalData.mjs";
+import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
+import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -14,6 +16,8 @@ import { Color, Game } from "mons-rules";
 registerTypeScriptTestHooks();
 
 const { createRematchViewing } = await import("../src/game/rematchViewing.ts");
+const { buildArchivedRound, countRecordedMovesInHistoricalPair } =
+  await import("../src/game/historicalMatchModels.ts");
 
 const online = { online: true, localPlayerUid: null };
 /**
@@ -97,15 +101,18 @@ function harness({ load = async (matchId) => pair(matchId), wait } = {}) {
   const timers = new Map();
   const viewer = createRematchViewing({
     boardView: new BoardView(),
+    onArchiveScoreChanged: () => {},
+    loadScores: async (ids) =>
+      ids.map((matchId) => ({ matchId, white: 5, black: 1 })),
     loadMatchPair: (matchId) => {
       reads.push(matchId);
       return load(matchId);
     },
-    buildHistoricalGame: (_matchId, value) => {
+    buildArchivedRound: (value) => {
       assert.ok("model" in value && value.model instanceof Game);
-      return value.model;
+      return { matchId: value.matchId, pair: value, game: value.model };
     },
-    countRecordedMoves: (_matchId, value) => {
+    countRecordedMoves: (value) => {
       assert.ok(
         "recordedMoves" in value && typeof value.recordedMoves === "number",
       );
@@ -237,7 +244,7 @@ test("failed navigation preserves the displayed selection and its archive refres
     load: async (matchId) => (matchId === "a" ? archived : null),
   });
   const provisional = pair();
-  h.viewer.seedProvisional(provisional);
+  h.viewer.seedProvisional("a", provisional, provisional.model.scores);
   assert.equal(await h.select("a"), true);
   const displayedGame = required(h.viewer.getSelection()).game;
   let refreshed = 0;
@@ -271,7 +278,8 @@ test("successful replacement and returning to the same match invalidate old arch
               : null
             : pair(matchId),
       });
-      h.viewer.seedProvisional(pair());
+      const seed = pair();
+      h.viewer.seedProvisional("a", seed, seed.model.scores);
       await h.select("a");
       let refreshed = 0;
       h.viewer.refreshSelectedArchive(
@@ -341,6 +349,60 @@ test("equal short history refreshes actor cosmetics without replacing gameplay",
   assert.deepEqual(h.waits, [250]);
 });
 
+for (const correction of ["score", "host color"]) {
+  test(`a reread of equally truncated histories corrects the displayed ${correction}`, async () => {
+    const hostColor = correction === "score" ? Color.White : Color.Black;
+    const records = [
+      canonicalScoreMatchPair({ completed: correction !== "score" }),
+      canonicalScoreMatchPair({ hostColor }),
+    ].map(({ hostMatch, guestMatch }) => {
+      for (const match of [hostMatch, guestMatch])
+        match.flatMovesString =
+          match.color === "white"
+            ? match.flatMovesString.split("-").slice(0, 2).join("-")
+            : "";
+      return {
+        matchId: "a",
+        hostPlayerId: "host",
+        guestPlayerId: "guest",
+        hostMatch,
+        guestMatch,
+      };
+    });
+    const viewer = createRematchViewingHarness({
+      buildArchivedRound,
+      countRecordedMoves: countRecordedMovesInHistoricalPair,
+      loadMatchPair: async () => records.shift() ?? null,
+    });
+    const request = viewer.beginSelection(() => true);
+    const selected = required(await viewer.loadSelection(request, "a", online));
+    assert.equal(viewer.commitSelection(request, selected), true);
+    assert.equal(records.length, 0);
+    assert.deepEqual(viewer.getConfirmedScore("a"), {
+      white: 3,
+      black: 5,
+      hostColor,
+    });
+    assert.deepEqual(selected.game.scores, { white: 3, black: 5 });
+    assert.equal(selected.recoveredHostColor, hostColor);
+    assert.equal(selected.game.winner, Color.Black);
+    assert.equal(selected, viewer.getCachedSelection("a"));
+  });
+}
+
+test("a confirmed timer victory replaces an earlier resignation at equal progress", async () => {
+  const original = pair("a", game(1));
+  const refreshed = pair("a", game(1));
+  refreshed.hostMatch.status = "active";
+  refreshed.hostMatch.timer = { state: "finished" };
+  let reads = 0;
+  const h = harness({
+    load: async () => (++reads === 1 ? original : refreshed),
+  });
+  assert.equal(await h.select("a"), true);
+  assert.equal(h.viewer.getSelection()?.pair, refreshed);
+});
+
 test("short-history refresh prefers tracking length, then turn, then recorded moves", async (t) => {
   /** @type {Array<[Game, number]>} */
   const choices = [
@@ -393,10 +455,76 @@ test("missing history retries once and respects the existing miss cooldown", asy
   assert.deepEqual(h.reads, ["a", "a", "a", "a"]);
 });
 
+for (const provisional of [false, true]) {
+  test(`a conflicting score batch retries once and preserves the confirmed score ${provisional ? "with" : "without"} a provisional archive`, async () => {
+    const pending = deferred();
+    let reads = 0;
+    const h = harness({
+      load: async () => (++reads === 1 ? pending.promise : null),
+    });
+    const seed = provisional ? pair() : null;
+    if (seed) h.viewer.seedProvisional("a", seed, seed.model.scores);
+    const selecting = h.select("a");
+    await h.viewer.prefetchScores("live", ["a"], () => {});
+    pending.resolve(pair());
+    assert.equal(await selecting, null);
+    assert.equal(h.viewer.getSelection(), null);
+    assert.equal(h.viewer.getCachedSelection("a")?.pair ?? null, seed);
+    assert.deepEqual(h.viewer.getConfirmedScore("a"), { white: 5, black: 1 });
+    assert.equal(await h.select("a"), null);
+    assert.deepEqual(h.reads, ["a", "a"]);
+  });
+}
+
+test("confirming the live points publishes a correction when the selected provisional board differs", async () => {
+  const h = harness({ load: async () => null });
+  const live = { white: 5, black: 1 };
+  h.viewer.seedProvisional("a", pair(), live);
+  assert.equal(await h.select("a"), true);
+  const selected = required(h.viewer.getSelection());
+  assert.deepEqual(selected.game.scores, { white: 3, black: 4 });
+  assert.equal(h.viewer.getConfirmedScore("a"), undefined);
+  let changes = 0;
+  const preload = () => h.viewer.prefetchScores("live", ["a"], () => changes++);
+  assert.equal(await preload(), true);
+  assert.deepEqual(h.viewer.getConfirmedScore("a"), live);
+  assert.equal(await preload(), false);
+  assert.equal(changes, 1);
+  assert.equal(h.viewer.getSelection(), selected);
+});
+
+test("a confirmed score blocks a conflicting provisional board while the archive is unavailable", async () => {
+  const h = harness({ load: async (id) => (id === "a" ? null : pair(id)) });
+  await h.select("b");
+  const seed = pair();
+  h.viewer.seedProvisional("a", seed, seed.model.scores);
+  await h.viewer.prefetchScores("live", ["a"], () => {});
+  assert.equal(await h.select("a"), null);
+  assert.deepEqual(h.waits, [250]);
+  assert.equal(await h.select("a"), null);
+  assert.deepEqual(h.reads, ["b", "a", "a"]);
+  assert.equal(h.viewer.getSelection()?.matchId, "b");
+  assert.deepEqual(h.viewer.getScore("a"), { white: 5, black: 1 });
+});
+
+test("a short provisional history adopts the confirmed result even at equal length", async () => {
+  const seed = pair("a", game(1));
+  const confirmed = pair("a", game(1));
+  confirmed.hostMatch.status = "active";
+  confirmed.guestMatch.timer = { state: "finished" };
+  let reads = 0;
+  const h = harness({ load: async () => (++reads === 1 ? null : confirmed) });
+  h.viewer.seedProvisional("a", seed, seed.model.scores);
+  assert.equal(await h.select("a"), true);
+  assert.deepEqual(h.waits, [250]);
+  assert.equal(h.viewer.getSelection()?.pair, confirmed);
+  assert.equal(h.viewer.getSelection()?.game, confirmed.model);
+});
+
 test("reset rejects pending data and cancels archive timers without retaining selection or scores", async () => {
   const pending = deferred();
   const h = harness({ load: () => pending.promise });
-  h.viewer.seedProvisional(pair());
+  h.viewer.seedProvisional("a", pair(), { white: 7, black: 2 });
   const request = h.begin();
   const cached = h.viewer.getCachedSelection("a");
   h.viewer.commitSelection(request, required(cached));
@@ -405,7 +533,6 @@ test("reset rejects pending data and cancels archive timers without retaining se
     () => assert.fail("unexpected archive update"),
     (error) => assert.fail(error instanceof Error ? error : String(error)),
   );
-  h.viewer.setScore("a", { white: 7, black: 2 });
   const loading = h.viewer.loadSelection(request, "a", online);
   h.viewer.reset();
   pending.resolve(pair());
@@ -495,15 +622,19 @@ test("local reset preserves the monotonic series seed and clears old snapshots",
   );
 });
 
-test("score prefetch uses the shared history cache and publishes actual score changes", async () => {
+test("score prefetch leaves archives unloaded until selected", async () => {
   const h = harness();
   let changes = 0;
   assert.equal(
     await h.viewer.prefetchScores("live", ["a", "b"], () => changes++),
     true,
   );
-  assert.equal(changes, 2);
-  assert.deepEqual(h.viewer.getScore("b"), { white: 3, black: 4 });
+  assert.equal(changes, 1);
+  assert.deepEqual(h.viewer.getScore("b"), { white: 5, black: 1 });
+  assert.equal(h.viewer.getCachedSelection("a"), null);
+  assert.deepEqual(h.reads, []);
   await h.select("a");
-  assert.deepEqual(h.reads, ["a", "b"]);
+  assert.deepEqual(h.reads, ["a"]);
+  assert.deepEqual(h.viewer.getScore("a"), { white: 3, black: 4 });
+  assert.deepEqual(h.viewer.getScore("b"), { white: 5, black: 1 });
 });

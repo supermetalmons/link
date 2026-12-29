@@ -18,7 +18,9 @@ export function createRematchViewingHarness({
   const viewer = createRematchViewing({
     boardView: new BoardView(),
     loadMatchPair: async () => null,
-    buildHistoricalGame: () => null,
+    loadScores: async () => [],
+    onArchiveScoreChanged: () => {},
+    buildArchivedRound: () => null,
     countRecordedMoves: () => 0,
     createSessionGuard: () => () => true,
     setTimeout: () => 0,

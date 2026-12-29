@@ -26,6 +26,7 @@ const {
   removeNavigationGameViaApi,
   readNavigationGamesViaApi,
   readHistoricalMatchPairViaApi,
+  readMatchScoresViaApi,
   readMatchSnapshotViaApi,
   readMatchRatingsViaApi,
   readInviteRoleViaApi,
@@ -47,6 +48,7 @@ const { createPollingAuthTokenProvider } =
   await import("../src/connection/pollingAuthTokenProvider.ts");
 const {
   MAX_GAME_SESSION_RESPONSE_BYTES,
+  MAX_MATCH_SCORE_BATCH,
   MAX_GAME_SESSION_STATUS_BYTES,
   compactMove,
   isCreateInviteRequest,
@@ -628,6 +630,64 @@ test("reads public historical matches without an auth token", async () => {
     new Headers(required(required(calls[0]).init).headers).has("Authorization"),
     false,
   );
+});
+
+test("series scores use one public request with compact round indices", async () => {
+  const inviteId = "series7";
+  const scores = [{ matchId: inviteId + "12", white: 3, black: 5 }];
+  let reads = 0;
+  globalThis.fetch = async (input, init) => {
+    reads++;
+    const url = new URL(String(input));
+    assert.equal(url.pathname, "/matches/scores");
+    assert.deepEqual(
+      [...url.searchParams],
+      [
+        ["inviteId", inviteId],
+        ["indices", "0,2,12"],
+      ],
+    );
+    assert.equal(init?.method, "GET");
+    assert.equal(new Headers(init?.headers).has("Authorization"), false);
+    return jsonResponse({ ok: true, scores });
+  };
+  const result = await readMatchScoresViaApi(inviteId, [
+    inviteId,
+    inviteId + "2",
+    inviteId + "12",
+  ]);
+  assert.deepEqual(result.scores, scores);
+  assert.equal(reads, 1);
+});
+
+test("series scores reject invalid batches and out-of-scope responses", async () => {
+  const inviteId = "series";
+  let reads = 0;
+  globalThis.fetch = async () => {
+    reads++;
+    return jsonResponse({
+      ok: true,
+      scores: [{ matchId: "series1", white: 1, black: 2 }],
+    });
+  };
+  for (const ids of [
+    [],
+    ["other"],
+    [inviteId, inviteId],
+    ["series01"],
+    Array.from(
+      { length: MAX_MATCH_SCORE_BATCH + 1 },
+      (_, i) => inviteId + (i + 1),
+    ),
+  ]) {
+    await assert.rejects(readMatchScoresViaApi(inviteId, ids), {
+      code: "invalid-argument",
+    });
+  }
+  assert.equal(reads, 0);
+  await assert.rejects(readMatchScoresViaApi(inviteId, [inviteId]), {
+    code: "unavailable",
+  });
 });
 
 test("sends exact authenticated event-control mutations", async () => {

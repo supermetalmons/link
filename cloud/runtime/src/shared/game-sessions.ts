@@ -74,6 +74,23 @@ export type ReadHistoricalMatchResponse = {
   pair: HistoricalMatchPair | null;
 };
 
+export const MAX_MATCH_SCORE_BATCH = 16;
+
+export type ReadMatchScoresRequest = {
+  inviteId: string;
+  indices: string;
+};
+
+export type ReadMatchScoresResponse = {
+  ok: true;
+  scores: {
+    matchId: string;
+    white: number;
+    black: number;
+    hostColor?: GameSessionMatch["color"];
+  }[];
+};
+
 export type CreateInviteRequest = GameSessionOperation &
   GameSessionPresentation;
 
@@ -697,6 +714,44 @@ const isReadHistoricalMatchResponse = (
   value.ok === true &&
   (value.pair === null || isHistoricalMatchPair(value.pair));
 
+const isReadMatchScoresResponse = (
+  value: unknown,
+): value is ReadMatchScoresResponse => {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["ok", "scores"]) ||
+    value.ok !== true ||
+    !Array.isArray(value.scores) ||
+    value.scores.length > MAX_MATCH_SCORE_BATCH
+  )
+    return false;
+  const seen = new Set<string>();
+  const scores: unknown[] = value.scores;
+  for (const score of scores) {
+    if (!isRecord(score)) return false;
+    const keys = ["matchId", "white", "black"];
+    if (Object.hasOwn(score, "hostColor")) {
+      if (score.hostColor !== "white" && score.hostColor !== "black")
+        return false;
+      keys.push("hostColor");
+    }
+    if (
+      !hasExactKeys(score, keys) ||
+      !isSafeRecordKey(score.matchId) ||
+      seen.has(score.matchId) ||
+      typeof score.white !== "number" ||
+      !Number.isSafeInteger(score.white) ||
+      score.white < 0 ||
+      typeof score.black !== "number" ||
+      !Number.isSafeInteger(score.black) ||
+      score.black < 0
+    )
+      return false;
+    seen.add(score.matchId);
+  }
+  return true;
+};
+
 const isCreateInviteResponse = (
   value: unknown,
 ): value is CreateInviteResponse =>
@@ -840,6 +895,7 @@ export {
   isReadMatchSnapshotResponse,
   isReadHistoricalMatchRequest,
   isReadHistoricalMatchResponse,
+  isReadMatchScoresResponse,
   isProposeRematchRequest,
   isProposeRematchResponse,
 };

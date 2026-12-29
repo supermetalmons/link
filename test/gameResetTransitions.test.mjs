@@ -240,11 +240,7 @@ function harness(
         if (session.boardView.archive) session.boardView.showLive();
         record("clear-selection");
       },
-      seedProvisional: effect("archive-pair"),
-      setScore: (/** @type {unknown[]} */ ...args) => {
-        record("archive-score", ...args);
-        return true;
-      },
+      seedProvisional: effect("seed-provisional"),
     },
     matchTimers: {
       captureCommandRecovery: () => effect("recover-timer"),
@@ -494,24 +490,21 @@ for (const historical of [false, true]) {
       ["live"],
     );
     assert.deepEqual(
+      required(h.events.find(({ name }) => name === "seed-provisional")).args,
+      ["previous", pair, { white: 3, black: 2 }],
+    );
+    assert.deepEqual(
       h.events
         .filter(({ name }) =>
           [
-            "archive-pair",
-            "archive-score",
+            "seed-provisional",
             "reset-progress",
             "reset-timer",
             "mark-waiting",
           ].includes(name),
         )
         .map(({ name }) => name),
-      [
-        "archive-pair",
-        "archive-score",
-        "reset-progress",
-        "reset-timer",
-        "mark-waiting",
-      ],
+      ["seed-provisional", "reset-progress", "reset-timer", "mark-waiting"],
     );
   });
 }

@@ -1,4 +1,5 @@
 import type { Aura } from "@mons/shared/appearance";
+import type { ReadMatchScoresResponse } from "@mons/shared/game-sessions";
 import type { PlayerColor } from "@mons/shared/ids";
 import type {
   StartAutomatchResponse,
@@ -32,6 +33,9 @@ export interface GameConnectionPort {
   getSameProfilePlayerUid(): string | null;
   getHostColorForMatch(matchId: string): PlayerColor | null;
   loadHistoricalMatchPair(matchId: string): Promise<HistoricalMatchPair | null>;
+  loadHistoricalMatchScores(
+    matchIds: readonly string[],
+  ): Promise<ReadMatchScoresResponse["scores"]>;
   hasPendingInviteCreationFor(inviteId: string): boolean;
   setupConnection(autojoin: boolean, routeStateOverride?: RouteState): void;
   tryNavigateWatchOnlyToLatestApprovedMatch(): boolean;
@@ -110,6 +114,10 @@ export const gameConnection: GameConnectionPort = {
   get loadHistoricalMatchPair() {
     const connection = requireGameConnection();
     return connection.loadHistoricalMatchPair.bind(connection);
+  },
+  get loadHistoricalMatchScores() {
+    const connection = requireGameConnection();
+    return connection.loadHistoricalMatchScores.bind(connection);
   },
   get hasPendingInviteCreationFor() {
     const connection = requireGameConnection();

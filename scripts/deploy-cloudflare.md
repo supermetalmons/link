@@ -320,7 +320,9 @@ Canonical profile incidents freeze affected writers and fix forward. Retained pr
 
 ## Historical match D1 operations
 
-`PROFILE_GAMES_DB` D1 is the sole source for the public historical-match endpoint. A missing snapshot returns `pair: null`; the endpoint never reconstructs or persists data on a read miss. There is no read-through recovery or backfill path. Releases affecting history or its projections must pass the authenticated `--require-history` smoke using a known non-null D1 snapshot. Prepare its fixture before promotion and include this check in the required live verification; for coordinated maintenance, run it before canonical writes resume. Unrelated catalog or frontend changes do not require this fixture.
+`PROFILE_GAMES_DB` D1 is the sole source for the public historical-match endpoint. A missing snapshot returns `pair: null`; the endpoint never reconstructs or persists data on a read miss. There is no read-through recovery or backfill path. Releases affecting history or its projections must pass the authenticated `--require-history` smoke using a known D1 snapshot with a recoverable score. This check compares both scores and the optional recovered `hostColor` in `GET /matches/scores` with a local reconstruction of the round returned by `GET /matches/history`. Prepare its fixture before promotion and include this check in the required live verification; for coordinated maintenance, run it before canonical writes resume. Unrelated catalog or frontend changes do not require this fixture.
+
+Keep both history endpoints available on rollback. Open tabs load series scores separately from full archives. A corrupt archive is omitted from its score batch and logs `historical_match_score_skipped`. A direct read of that archive still returns 503.
 
 During a relevant maintenance observation window or an investigation, tail historical reads and their rating- and transition-driven archival projections. Routine releases require no fixed observation window:
 

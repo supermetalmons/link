@@ -11,6 +11,7 @@ registerTypeScriptTestHooks();
 
 const { createBoardInput, createBoardOrientation } =
   await import("../src/game/boardOrientation.ts");
+const { playersForBoard } = await import("../src/game/matchAppearance.ts");
 const { createArchiveRefresh } =
   await import("../src/game/rematchNavigation.ts");
 const { createHistorySelection, createMoveHistoryViewing } =
@@ -24,11 +25,19 @@ function gameWithMoves() {
   return game;
 }
 
+/**
+ * @typedef {import("../src/game/gameConnectionPort.ts").GameConnectionPort} GameConnectionPort
+ * @param {{historical?: boolean, online?: boolean, flipped?: boolean, activeIndex?: number,
+ * series?: Pick<GameConnectionPort, "getHostColorForMatch" | "getPlayerColorForMatch" | "getRematchSeriesDescriptor">,
+ * loadScores?: GameConnectionPort["loadHistoricalMatchScores"]}} [options]
+ */
 function harness({
   historical = true,
   online = true,
   flipped = true,
   activeIndex = 2,
+  series,
+  loadScores = async () => [],
 } = {}) {
   const liveGame = gameWithMoves();
   const historicalGame = gameWithMoves();
@@ -64,7 +73,12 @@ function harness({
       ? { matchId: pair.matchId, pair, game: historicalGame }
       : null,
     loadMatchPair: async () => archivedPair,
-    buildHistoricalGame: () => historicalGame,
+    loadScores,
+    buildArchivedRound: (pair) => ({
+      matchId: pair.matchId,
+      pair,
+      game: historicalGame,
+    }),
     setTimeout: (callback) => {
       const id = ++nextTimeoutId;
       timeouts.set(id, callback);
@@ -80,6 +94,7 @@ function harness({
   const earlierGame = required(session.boardView.displayedGame(liveGame));
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
   const board = {
+    playerSideMetadata: { uid: "host" },
     isFlipped: flipped,
     metadataSwapped: false,
     /**
@@ -100,17 +115,23 @@ function harness({
     hideItemSelectionOrConfirmationOverlay: () =>
       events.push(["clearSelection"]),
   };
-  /** @typedef {{state(): Pick<typeof session, "boardViewMode" | "currentInputs"> & {flipOrigin: boolean | null; isMoveHistoryPopupOpen: boolean; isLivePosition: boolean; flipped: boolean; displayedGame: MonsRules.Game | null; selection: ReturnType<typeof viewer.getSelection>}; setPlayerSideColor(color: MonsRules.Color): void; flip: typeof import("../src/game/gameController.ts").didToggleMoveHistoryBoardFlip; dismiss: typeof import("../src/game/gameController.ts").didDismissMoveHistoryPopup; selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity; open: typeof import("../src/game/gameController.ts").didOpenMoveHistoryPopup; orientation(matchId: string, pair: import("@mons/shared/game-sessions").HistoricalMatchPair): boolean; navigator: typeof import("../src/game/gameController.ts").getRematchSeriesNavigatorItems; refreshArchive(): void; nextRender(): void}} HistoryApi */
+  /** @typedef {{state(): Pick<typeof session, "boardViewMode" | "currentInputs"> & {flipOrigin: boolean | null; isMoveHistoryPopupOpen: boolean; isLivePosition: boolean; flipped: boolean; displayedGame: MonsRules.Game | null; selection: ReturnType<typeof viewer.getSelection>}; setPlayerSideColor(color: MonsRules.Color): void; flip: typeof import("../src/game/gameController.ts").didToggleMoveHistoryBoardFlip; dismiss: typeof import("../src/game/gameController.ts").didDismissMoveHistoryPopup; selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity; open: typeof import("../src/game/gameController.ts").didOpenMoveHistoryPopup; orientation(matchId: string, pair: import("@mons/shared/game-sessions").HistoricalMatchPair, playerUid?: string): boolean; navigator: typeof import("../src/game/gameController.ts").getRematchSeriesNavigatorItems; refreshArchive(): void; nextRender(): void}} HistoryApi */
   /** @type {HistoryApi} */
   let api;
   const dependencies = {
     session,
+    /** @type {Parameters<typeof createArchiveRefresh>[0]["batchGameControlsUpdates"]} */
+    batchGameControlsUpdates: (work) => work(),
+    bindDisplayedMatch: (/** @type {string} */ uid) =>
+      events.push(["bind", uid]),
     playerSideColor: /** @type {MonsRules.Color} */ (MonsRules.Color.White),
     game: liveGame,
     Board: board,
     rematchViewing: viewer,
     connection: {
       isAwaitingMatchResult: () => false,
+      getHostColorForMatch: () => MonsRules.Color.Black,
+      getPlayerColorForMatch: () => null,
       getRematchSeriesDescriptor: () => ({
         inviteId: "match-",
         activeMatchId: `match-${activeIndex}`,
@@ -124,11 +145,13 @@ function harness({
           isPendingResponse: false,
         })),
       }),
+      ...series,
     },
     isCreateInviteRoute: () => true,
     isTransitionInProgress: () => false,
-    getViewedMatchPlayerColor: (/** @type {string} */ id) =>
-      id === "unlisted" ? /** @type {const} */ ("black") : null,
+    /** @type {Parameters<typeof createBoardOrientation>[0]["getViewedMatchPlayerColor"]} */
+    getViewedMatchPlayerColor: (id, _pair, playerUid) =>
+      id === "unlisted" || playerUid === "guest" ? "black" : null,
     setNewBoard: () => events.push(["board", api.state().displayedGame]),
     applyWagerState: () =>
       events.push(["wager", session.boardView.historySelection]),
@@ -139,12 +162,12 @@ function harness({
     refreshDisplayedMatchPresentation: () =>
       events.push(["appearance", required(viewer.getSelection()).pair]),
   };
-  const context = Object.assign(
+  const oriented = Object.assign(
     dependencies,
     createBoardInput(dependencies),
     createBoardOrientation(dependencies),
-    createArchiveRefresh(dependencies),
   );
+  const context = Object.assign(oriented, createArchiveRefresh(oriented));
   session.bindControls({
     getCurrentSessionId: () => 1,
     isAwaitingMatchResult: () => false,
@@ -162,7 +185,7 @@ function harness({
       flipped: session.boardView.flipOrigin !== null,
       flipOrigin: session.boardView.flipOrigin,
       isMoveHistoryPopupOpen: session.boardView.historyOpen,
-      displayedGame: session.boardView.displayedGame(liveGame),
+      displayedGame: session.boardView.displayedGame(context.game),
       selection: viewer.getSelection(),
     }),
     setPlayerSideColor: (color) => {
@@ -172,20 +195,25 @@ function harness({
     dismiss: history.didDismissMoveHistoryPopup,
     selectMove: createHistorySelection(context).didSelectVerboseTrackingEntity,
     open: history.didOpenMoveHistoryPopup,
-    orientation: (id, pair) =>
-      context.getViewedMatchBoardFlipped(id, pair, "host"),
+    orientation: (id, pair, playerUid = "host") =>
+      context.getViewedMatchBoardFlipped(id, pair, playerUid),
     navigator: context.getRematchSeriesNavigatorItems,
     refreshArchive: context.scheduleHistoricalMatchArchiveRefresh,
     nextRender: context.nextBoardRenderSession,
   };
   return {
     ...api,
+    setLiveGame: (/** @type {MonsRules.Game} */ game) => {
+      context.game = game;
+    },
     session,
     boardView: session.boardView,
     viewer,
     board,
     pair,
-    liveGame,
+    get liveGame() {
+      return context.game;
+    },
     historicalGame,
     earlierGame,
     events,
@@ -304,6 +332,172 @@ test("online rematch orientation and navigator side alternate by match index", (
   );
 });
 
+test("one recovered seat cannot reverse the rest of the navigator", () => {
+  const h = harness({ historical: false, flipped: false });
+  h.boardView.installLiveMatch("match-2");
+  const sides = () => h.navigator().map((item) => item.playerIsWhite);
+  assert.deepEqual(sides(), [true, false, true]);
+  h.viewer.setScore("match-0", { white: 3, black: 5, hostColor: "white" });
+  assert.deepEqual(sides(), [false, false, true]);
+  h.boardView.showArchive({
+    matchId: "match-0",
+    game: h.historicalGame,
+    pair: h.pair,
+    recoveredHostColor: "white",
+  });
+  h.board.setBoardFlipped(true);
+  assert.deepEqual(sides(), [false, false, true]);
+  h.flip();
+  assert.deepEqual(sides(), [false, false, true]);
+  h.boardView.showLive();
+  assert.deepEqual(sides(), [false, false, true]);
+});
+
+test("a spectator awaiting live player IDs opens the archive on the seat shown in the navigator", () => {
+  const h = harness({ historical: false, flipped: false });
+  h.session.transition({ mode: "spectator" });
+  const matchId = "match-1";
+  const pair = { ...h.pair, matchId };
+  const sides = () => h.navigator().map((item) => item.playerIsWhite);
+  assert.equal(h.boardView.livePlayers, null);
+  assert.deepEqual(sides(), [true, false, true]);
+  h.viewer.setScore(matchId, { white: 3, black: 5, hostColor: "white" });
+  const before = sides();
+  assert.deepEqual(before, [true, true, true]);
+  h.boardView.showArchive({
+    matchId,
+    pair,
+    game: h.historicalGame,
+    recoveredHostColor: "white",
+  });
+  h.nextRender();
+  h.board.setBoardFlipped(h.orientation(matchId, pair, ""));
+  assert.deepEqual(
+    playersForBoard(pair, h.board.isFlipped ? "black" : "white", ""),
+    { player: "host", opponent: "guest" },
+  );
+  assert.deepEqual(sides(), before);
+  assert.equal(h.orientation(matchId, pair, "guest"), true);
+  h.flip();
+  assert.equal(h.board.isFlipped, true);
+  assert.deepEqual(sides(), before);
+  h.boardView.showLive();
+  assert.deepEqual(sides(), before);
+});
+
+for (const hostColor of [MonsRules.Color.White, MonsRules.Color.Black]) {
+  for (const timing of ["cached", "delayed"]) {
+    for (const player of ["host", "guest"]) {
+      test(`ending a pending rematch retains the ${player}'s scores with a ${timing} summary and a ${hostColor} host in the restored round`, async () => {
+        const guest = player === "guest";
+        const playerIsWhite = (hostColor === "white") !== guest;
+        let pending = true;
+        /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").ReadMatchScoresResponse["scores"]>} */
+        const summary = Promise.withResolvers();
+        const h = harness({
+          historical: false,
+          flipped: guest,
+          loadScores: () => summary.promise,
+          series: {
+            getHostColorForMatch: (id) =>
+              id === "series1" ? "black" : "white",
+            getPlayerColorForMatch: (id, uid) =>
+              (id === "series1") !== (uid === "guest") ? "black" : "white",
+            getRematchSeriesDescriptor() {
+              const active = pending ? 2 : 1;
+              return {
+                inviteId: "series",
+                activeMatchId: `series${active}`,
+                activeMatchIndex: active,
+                latestApprovedMatchId: "series1",
+                hasSeries: true,
+                matches: (pending ? [0, 1, 2] : [0, 1]).map((index) => ({
+                  matchId: index ? `series${index}` : "series",
+                  index,
+                  isActiveMatch: index === active,
+                  isPendingResponse: index === 2,
+                })),
+              };
+            },
+          },
+        });
+        const scores = () =>
+          h
+            .navigator()
+            .slice(0, 2)
+            .map((round) =>
+              round.playerIsWhite ? round.whiteScore : round.blackScore,
+            );
+        h.boardView.installLiveMatch("series2");
+        h.boardView.showWaiting();
+        h.setPlayerSideColor(guest ? "black" : "white");
+        h.viewer.setScore("series", { white: 3, black: 5, hostColor: "white" });
+        const preload = h.viewer.prefetchScores(
+          "series2",
+          ["series1"],
+          () => {},
+        );
+        const row = { matchId: "series1", white: 3, black: 5, hostColor };
+        const expected = [guest ? 5 : 3, playerIsWhite ? 3 : 5];
+        if (timing === "cached") {
+          summary.resolve([row]);
+          await preload;
+          assert.deepEqual(scores(), expected);
+        }
+
+        pending = false;
+        const { hostMatch, guestMatch } = canonicalScoreMatchPair({
+          hostColor,
+        });
+        const winning = hostColor === "black" ? hostMatch : guestMatch;
+        h.setLiveGame(required(MonsRules.Game.fromFen(winning.fen)));
+        h.setPlayerSideColor(playerIsWhite ? "white" : "black");
+        h.board.setBoardFlipped(!playerIsWhite);
+        h.boardView.installLiveMatch("series1", {
+          player,
+          opponent: guest ? "host" : "guest",
+        });
+        h.boardView.showLive();
+        assert.deepEqual(scores(), expected);
+        if (timing === "delayed") {
+          summary.resolve([row]);
+          await preload;
+          assert.deepEqual(scores(), expected);
+        }
+        h.open();
+        h.flip();
+        assert.equal(h.board.isFlipped, playerIsWhite);
+        assert.deepEqual(scores(), expected);
+
+        if (playerIsWhite) {
+          h.session.transition({ mode: "spectator" });
+          const pair = {
+            ...h.pair,
+            ...canonicalScoreMatchPair(),
+            matchId: "series",
+          };
+          h.boardView.showArchive({
+            matchId: pair.matchId,
+            pair,
+            game: required(MonsRules.Game.fromFen(pair.guestMatch.fen)),
+            recoveredHostColor: "white",
+          });
+          h.nextRender();
+          h.board.setBoardFlipped(h.orientation(pair.matchId, pair, ""));
+          assert.equal(h.board.isFlipped, guest);
+          assert.equal(
+            playersForBoard(pair, guest ? "black" : "white", "")?.player,
+            player,
+          );
+          assert.deepEqual(scores(), expected);
+          h.flip();
+          assert.deepEqual(scores(), expected);
+        }
+      });
+    }
+  }
+}
+
 test("the series shows scores and sides relative to the installed board during rematch approval", () => {
   const h = harness({ historical: false });
   h.viewer.setScore("match-2", { white: 2, black: 3 });
@@ -392,9 +586,35 @@ test("local historical orientation uses its saved base side while the navigator 
   assert.equal(h.orientation("local-1", h.pair), true);
 });
 
+test("a late summary corrects the open provisional round without flipping the rest of the series", async () => {
+  const matchId = "match-1";
+  const h = harness({
+    flipped: false,
+    loadScores: async () => [
+      { matchId, white: 3, black: 5, hostColor: "black" },
+    ],
+  });
+  const pair = { ...h.pair, matchId };
+  h.viewer.seedProvisional(matchId, pair, h.historicalGame.scores);
+  h.boardView.showArchive({
+    matchId,
+    pair,
+    game: h.historicalGame,
+    recoveredHostColor: "white",
+  });
+  const [first, before, last] = h.navigator();
+  assert.equal(before?.playerIsWhite, true);
+  await h.viewer.prefetchScores("match-2", [matchId], () => {});
+  const [a, selected, b] = h.navigator();
+  assert.equal(selected?.whiteScore, 3);
+  assert.equal(selected?.blackScore, 5);
+  assert.equal(selected?.playerIsWhite, false);
+  assert.deepEqual([a, b], [first, last]);
+});
+
 test("archival appearance refresh preserves the selected and scrubbed gameplay models", async () => {
   const h = harness();
-  h.viewer.seedProvisional(h.pair);
+  h.viewer.seedProvisional(h.pair.matchId, h.pair, h.historicalGame.scores);
   h.refreshArchive();
   h.selectMove(0);
   const scrubbed = h.state().displayedGame;

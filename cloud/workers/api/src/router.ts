@@ -108,6 +108,7 @@ import { handleMatchSnapshotRoute } from "./matchSnapshotRoute.ts";
 import {
   handleHistoricalMatchRoute,
   HISTORICAL_MATCH_PATH,
+  MATCH_SCORES_PATH,
 } from "./historicalMatchRoute.ts";
 import {
   handleTelegramCommand,
@@ -144,6 +145,7 @@ const readOnlyEndpoints = new Set<string>([
   "GET /events/prizes",
   "GET /events/snapshot",
   "GET /matches/history",
+  "GET /matches/scores",
   "POST /invites/role/read",
   "POST /leaderboards/read",
   "POST /navigation/games/read",
@@ -193,7 +195,8 @@ const routes: readonly HttpRoute[] = [
     run: ({ request, env }) => handleMatchSnapshotRoute(request, env),
   },
   {
-    matches: (path) => path === HISTORICAL_MATCH_PATH,
+    matches: (path) =>
+      path === HISTORICAL_MATCH_PATH || path === MATCH_SCORES_PATH,
     fetchOnly: true,
     needsContext: false,
     run: ({ request, env }) => handleHistoricalMatchRoute(request, env),

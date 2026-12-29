@@ -3,12 +3,9 @@ import {
   normalizeHistoricalMatchRecord,
   type HistoricalMatchPair,
 } from "@mons/shared/game-sessions";
-import {
-  buildOrderedMoveHistory,
-  movesFromFlatString,
-  parseGameFromMatchData,
-} from "@mons/shared/match-protocol";
-import { Color, Game } from "mons-rules";
+import { createGameVariantHelpers } from "@mons/shared/game-variants";
+import { reconstructMatch } from "@mons/shared/match-replay";
+import { Game, GameVariant, resolveMatch } from "mons-rules";
 import { isSafeRecordKey } from "./recordKeys.ts";
 
 export type HistoricalMatchSource = "backfill" | "rating" | "transition";
@@ -62,6 +59,21 @@ export function buildHistoricalMatchPair(input: {
   return isHistoricalMatchPair(pair) ? pair : null;
 }
 
+const rules = {
+  Game,
+  resolveMatch,
+  create: createGameVariantHelpers({ Game, GameVariant })
+    .createGameModelForStoredVariant,
+};
+
+export function getHistoricalMatchScore(pair: HistoricalMatchPair) {
+  const replay = reconstructMatch(pair, rules, "archive");
+  if (!replay) return null;
+  const { hostColor, gameModel } = replay;
+  const { white, black } = gameModel.scores;
+  return { white, black, ...(hostColor && { hostColor }) };
+}
+
 export type TransitionHistoricalMatchClassification =
   | { status: "ready"; pair: HistoricalMatchPair }
   | { status: "unready" | "unavailable" };
@@ -76,64 +88,13 @@ export function classifyTransitionHistoricalMatchPair(input: {
   const pair = buildHistoricalMatchPair(input);
   const hostMatch = pair?.hostMatch;
   const guestMatch = pair?.guestMatch;
-  if (
-    !pair ||
-    !hostMatch ||
-    !guestMatch ||
-    hostMatch.color === guestMatch.color
-  ) {
-    return { status: "unavailable" };
-  }
-  let hostGame: Game | undefined;
-  let guestGame: Game | undefined;
-  try {
-    hostGame = parseGameFromMatchData({ Game }, hostMatch);
-    guestGame = parseGameFromMatchData({ Game }, guestMatch);
-  } catch {
-    return { status: "unavailable" };
-  }
-  if (!hostGame || !guestGame || hostGame.variant !== guestGame.variant) {
-    return { status: "unavailable" };
-  }
-  const history = buildOrderedMoveHistory(
-    hostMatch,
-    guestMatch,
-    movesFromFlatString,
-  );
-  const replay = new Game({ variant: hostGame.variant });
-  const initialFen = replay.toFen();
-  let hostFenSeen = hostMatch.fen === initialFen;
-  let guestFenSeen = guestMatch.fen === initialFen;
-  let whiteIndex = 0;
-  let blackIndex = 0;
-  while (
-    whiteIndex < history.white.length ||
-    blackIndex < history.black.length
-  ) {
-    let move: string;
-    if (replay.activeColor === Color.White) {
-      if (whiteIndex >= history.white.length) return { status: "unavailable" };
-      move = history.white[whiteIndex++]!;
-    } else if (replay.activeColor === Color.Black) {
-      if (blackIndex >= history.black.length) return { status: "unavailable" };
-      move = history.black[blackIndex++]!;
-    } else {
-      return { status: "unavailable" };
-    }
-    if (replay.playFen(move).kind === "invalid")
-      return { status: "unavailable" };
-    const replayFen = replay.toFen();
-    hostFenSeen ||= hostMatch.fen === replayFen;
-    guestFenSeen ||= guestMatch.fen === replayFen;
-  }
-  if (!hostFenSeen || !guestFenSeen) return { status: "unavailable" };
-  const finalFen = replay.toFen();
-  if (hostMatch.fen !== finalFen && guestMatch.fen !== finalFen)
-    return { status: "unavailable" };
+  if (!pair || !hostMatch || !guestMatch) return { status: "unavailable" };
+  const replay = reconstructMatch(pair, rules, "transition")?.gameModel;
+  if (!replay) return { status: "unavailable" };
   const stablePair = {
     ...pair,
-    hostMatch: { ...hostMatch, gameVariant: hostGame.variant },
-    guestMatch: { ...guestMatch, gameVariant: hostGame.variant },
+    hostMatch: { ...hostMatch, gameVariant: replay.variant },
+    guestMatch: { ...guestMatch, gameVariant: replay.variant },
   };
   const externallyFinal =
     hostMatch.status === "surrendered" ||

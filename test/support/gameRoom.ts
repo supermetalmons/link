@@ -9,9 +9,11 @@ import type {
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
 import {
   isSocketMoveCommand,
+  MAX_MATCH_SCORE_BATCH,
   type GameSessionMatch,
   type HistoricalMatchPair,
   type MoveCommand,
+  type ReadMatchScoresResponse,
   type SocketMoveReply,
 } from "@mons/shared/game-sessions";
 import type { InviteMetadataViewer } from "@mons/shared/invite-metadata";
@@ -51,6 +53,7 @@ export type GameRoomOptions = {
   stallLive?: boolean;
   sessionBootstrapResult?: unknown;
   holdSessionBootstrap?: boolean;
+  initialViewer?: InviteMetadataViewer;
   initialSessionUid?: string;
   initialSessionStatus?: number;
   initialSessionGame?: unknown;
@@ -64,6 +67,9 @@ export type GameRoomOptions = {
   conflictingHostMatch?: GameSessionMatch;
   onMove?: (command: MoveCommand) => void | SocketMoveReply["result"];
   historicalPairs?: HistoricalMatchPair[];
+  readScores?: () =>
+    | ReadMatchScoresResponse["scores"]
+    | Promise<ReadMatchScoresResponse["scores"]>;
   initialWagers?: WagersSnapshot["wagers"] | null;
 };
 
@@ -89,7 +95,10 @@ export function createGameRoom({
   stallLive = false,
   sessionBootstrapResult = "success",
   holdSessionBootstrap = false,
-  initialSessionUid = spectator ? "s".repeat(28) : hostId,
+  initialViewer = viewer,
+  initialSessionUid = spectator
+    ? "s".repeat(28)
+    : (initialViewer.actorUid ?? hostId),
   initialSessionStatus = 200,
   initialSessionGame,
   initialMetadata,
@@ -99,6 +108,7 @@ export function createGameRoom({
   conflictingHostMatch,
   onMove,
   historicalPairs = [],
+  readScores = () => [],
   initialWagers = null,
 }: GameRoomOptions = {}) {
   const currentMetadata: Metadata = {
@@ -117,7 +127,7 @@ export function createGameRoom({
   };
   const currentViewer: InviteMetadataViewer = spectator
     ? { role: "watch", actorUid: null, automatchOperationId: null }
-    : { ...viewer };
+    : { ...initialViewer };
   const currentMatch: MatchSnapshot = {
     ...match,
     inviteId,
@@ -390,6 +400,22 @@ export function createGameRoom({
         return { body: { ok: true, snapshot: currentWagers } };
       case "/rematches/end":
         return endRematch(request);
+      case "/matches/scores": {
+        assert.equal(request.method(), "GET");
+        assert.equal(url.searchParams.get("inviteId"), inviteId);
+        const indices = present(url.searchParams.get("indices")).split(",");
+        assert.ok(indices.every((index) => /^(0|[1-9]\d*)$/.test(index)));
+        const requested = new Set(
+          indices.map((index) => (index === "0" ? inviteId : inviteId + index)),
+        );
+        assert.equal(requested.size, indices.length);
+        assert.ok(requested.size <= MAX_MATCH_SCORE_BATCH);
+        await extrasGate.promise;
+        const scores = (await readScores()).filter(({ matchId }) =>
+          requested.has(matchId),
+        );
+        return { body: { ok: true, scores } };
+      }
       case "/matches/history":
         await extrasGate.promise;
         return {

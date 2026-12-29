@@ -5,6 +5,7 @@ export type ViewedRematch = {
   readonly matchId: string;
   readonly pair: HistoricalMatchPair;
   readonly game: Game;
+  readonly recoveredHostColor?: Color;
 };
 
 export type BoardResult = {
@@ -168,13 +169,16 @@ export class BoardView {
     };
   }
 
-  refreshArchivePair(pair: HistoricalMatchPair) {
+  refreshArchive(archive: ViewedRematch) {
     if (
       this.view.mode !== "historicalView" ||
-      this.view.archive.matchId !== pair.matchId
+      this.view.archive.matchId !== archive.matchId
     )
       return;
-    this.view.archive = { ...this.view.archive, pair };
+    const index = this.historySelection;
+    this.view.archive = archive;
+    if (typeof index === "number" && !this.selectMove(archive.game, index))
+      this.view.cursor = "latest";
   }
 
   openHistory() {

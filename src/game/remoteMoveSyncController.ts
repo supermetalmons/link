@@ -1,3 +1,4 @@
+import { replayMoves } from "@mons/shared/match-replay";
 import type * as MonsRules from "mons-rules";
 import type { CompletedMove } from "./moveEffects";
 import type { Match } from "../connection/connectionModels";
@@ -175,39 +176,31 @@ export const createRemoteMoveSyncController = (
   ): boolean => {
     const sessionGuard = deps.createSessionGuard();
     const activeGame = deps.getGame();
-    const remainingMoves = [...histories.entries()].reduce(
-      (total, [color, history]) =>
-        total + Math.max(0, history.moves.length - getProcessedCount(color)),
-      0,
-    );
     let didMutate = false;
-    for (let step = 0; step < remainingMoves; step++) {
-      if (
-        !isActive() ||
-        !sessionGuard() ||
-        deps.getActiveMatchId() !== matchId ||
-        deps.getGame() !== activeGame ||
-        deps.isGameOver() ||
-        activeGame.winner !== undefined
-      ) {
-        break;
-      }
-      const color = activeGame.activeColor;
-      const processedMovesCount = getProcessedCount(color);
-      const moveFen = histories.get(color)?.moves[processedMovesCount];
-      if (moveFen === undefined) {
-        break;
-      }
-      const output = activeGame.playFen(moveFen);
-      if (output.kind !== "complete") {
-        break;
-      }
-      recordProcessedMove(color);
-      didMutate = true;
-      if (shouldRenderLiveBoard) {
-        deps.onReplayOutput(output);
-      }
-    }
+    replayMoves<CompletedMove>(
+      activeGame,
+      {
+        white: histories.get("white")?.moves ?? [],
+        black: histories.get("black")?.moves ?? [],
+      },
+      {
+        start: {
+          white: whiteProcessedMovesCount,
+          black: blackProcessedMovesCount,
+        },
+        current: () =>
+          isActive() &&
+          sessionGuard() &&
+          deps.getActiveMatchId() === matchId &&
+          deps.getGame() === activeGame &&
+          !deps.isGameOver(),
+        onMove(color, output) {
+          recordProcessedMove(color);
+          didMutate = true;
+          if (shouldRenderLiveBoard) deps.onReplayOutput(output);
+        },
+      },
+    );
     return didMutate;
   };
 

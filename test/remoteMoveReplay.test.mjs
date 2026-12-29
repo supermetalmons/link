@@ -4,12 +4,20 @@ import { createTestSession, showTestArchive } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { Game, Color } from "mons-rules";
+import { isHistoricalMatchPair } from "@mons/shared/game-sessions";
+import { resolveMatchOutcome } from "@mons/shared/match-protocol";
+import { Game, Color, resolveMatch } from "mons-rules";
 
 registerTypeScriptTestHooks();
 
-const { getTrustedGameFromMatchPair } =
-  await import("../src/game/historicalMatchModels.ts");
+const {
+  getTrustedGameFromMatchPair,
+  buildArchivedRound,
+  getHistoricalResignedColor,
+  getHistoricalWinnerByTimerColor,
+} = await import("../src/game/historicalMatchModels.ts");
+const { classifyTransitionHistoricalMatchPair, getHistoricalMatchScore } =
+  await import("../cloud/workers/api/src/historicalMatches.ts");
 
 const { createGameModelController } =
   await import("../src/game/gameplaySession.ts");
@@ -739,19 +747,508 @@ test("trusted hydration seeds both move counts and never replays the verified sn
   assert.equal(h.initialized(), true);
 });
 
+for (const hostColor of [Color.White, Color.Black]) {
+  /** @param {Match} white @param {Match} black */
+  const archivePair = (white, black) => ({
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    hostMatch: hostColor === Color.White ? white : black,
+    guestMatch: hostColor === Color.Black ? white : black,
+  });
+
+  const opposite = hostColor === Color.White ? Color.Black : Color.White;
+
+  /** @param {ReturnType<typeof archivePair>} archive */
+  function checkedArchive(archive) {
+    const round = required(buildArchivedRound(archive, opposite));
+    assert.equal(round.recoveredHostColor, hostColor);
+    assert.equal(round.pair.hostMatch?.color, hostColor);
+    assert.equal(round.pair.guestMatch?.color, opposite);
+    assert.deepEqual(getHistoricalMatchScore(archive), {
+      ...round.game.scores,
+      hostColor,
+    });
+    return round;
+  }
+
+  test(`the verified ${hostColor} host seat overrides the series even before the first move`, () => {
+    const game = new Game();
+    const archive = archivePair(
+      record(game, Color.White, [], "surrendered"),
+      record(game, Color.Black, []),
+    );
+    const round = checkedArchive(archive);
+    assert.deepEqual(round.game.scores, { white: 0, black: 0 });
+    assert.equal(getHistoricalResignedColor(round.pair, opposite), Color.White);
+  });
+
+  test(`a partial archive cannot show the same ${hostColor} player surrendering and winning on time`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair({
+      completed: false,
+    });
+    const pair = archivePair(white, black);
+    const player = pair.hostMatch;
+    player.status = "surrendered";
+    player.timer = { state: "finished" };
+    for (const archive of [
+      { ...pair, guestMatch: null },
+      { ...pair, hostMatch: null, guestMatch: player },
+    ]) {
+      assert.ok(isHistoricalMatchPair(archive));
+      assert.equal(buildArchivedRound(archive, opposite), null);
+      assert.equal(getHistoricalMatchScore(archive), null);
+    }
+  });
+
+  test(`the ${hostColor} host seat and final score survive stale positions and truncated moves`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+    const pair = archivePair(white, black);
+    const final = required(getTrustedGameFromMatchPair(pair)).gameModel;
+    const start = new Game().toFen();
+    const stale = archivePair(
+      { ...white, fen: start },
+      { ...black, fen: start },
+    );
+    const movesOnly = archivePair({ ...white, fen: "" }, { ...black, fen: "" });
+    const truncated = archivePair(
+      { ...white, fen: black.fen },
+      {
+        ...black,
+        flatMovesString: black.flatMovesString
+          .split("-")
+          .slice(0, -1)
+          .join("-"),
+      },
+    );
+    assert.equal(classifyTransitionHistoricalMatchPair(pair).status, "ready");
+    for (const archive of [pair, stale, movesOnly, truncated]) {
+      const { game } = checkedArchive(archive);
+      assert.equal(game.toFen(), final.toFen());
+      assert.deepEqual(game.scores, { white: 3, black: 5 });
+      if (archive !== truncated)
+        assert.deepEqual(game.trackingEntries, final.trackingEntries);
+      if (archive !== pair) {
+        assert.equal(getTrustedGameFromMatchPair(archive), null);
+        assert.equal(
+          classifyTransitionHistoricalMatchPair(archive).status,
+          "unavailable",
+        );
+      }
+    }
+  });
+
+  test(`a truncated replay with a ${hostColor} host keeps the only playable variant`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+    const opening = white.flatMovesString.split("-").slice(0, 5);
+    const reply = black.flatMovesString.split("-").slice(0, 6);
+    const other = new Game({ variant: "SwappedManaRows" });
+    for (const move of [...opening, ...reply.slice(0, -1)])
+      assert.equal(other.playFen(move).kind, "complete");
+    assert.equal(other.playFen(required(reply.at(-1))).kind, "invalid");
+    const archive = archivePair(
+      record(other, Color.White, opening, "surrendered"),
+      { ...black, flatMovesString: reply.join("-") },
+    );
+    assert.equal(checkedArchive(archive).game.toFen(), black.fen);
+    assert.equal(getTrustedGameFromMatchPair(archive), null);
+    assert.equal(
+      classifyTransitionHistoricalMatchPair(archive).status,
+      "unavailable",
+    );
+  });
+
+  test(`opposing saved winners with no moves are omitted with a ${hostColor} host`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+    white.fen = black.fen.replace(/^3 5 /, "5 3 ");
+    white.flatMovesString = black.flatMovesString = "";
+    assert.equal(Game.fromFen(white.fen)?.winner, Color.White);
+    assert.equal(Game.fromFen(black.fen)?.winner, Color.Black);
+    const archive = archivePair(white, black);
+    assert.equal(buildArchivedRound(archive), null);
+    assert.equal(getHistoricalMatchScore(archive), null);
+  });
+
+  test(`a missing final turn cannot rewind a saved archive win with a ${hostColor} host`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+    const earlier = required(Game.fromFen(white.fen));
+    const blackMoves = black.flatMovesString.split("-").slice(0, -3);
+    assert.equal(
+      earlier.verifyHistory({
+        white: white.flatMovesString.split("-"),
+        black: blackMoves,
+      }),
+      true,
+    );
+    assert.deepEqual(earlier.scores, { white: 3, black: 4 });
+    const truncated = { ...black, flatMovesString: blackMoves.join("-") };
+    const archive = archivePair(white, truncated);
+    const { game: restored } = checkedArchive(archive);
+    assert.equal(restored.toFen(), black.fen);
+    assert.equal(restored.winner, Color.Black);
+    assert.equal(
+      getTrustedGameFromMatchPair(archive)?.gameModel.winner,
+      undefined,
+    );
+    assert.equal(
+      classifyTransitionHistoricalMatchPair(archive).status,
+      "unavailable",
+    );
+  });
+
+  for (const ending of ["surrender", "timer"]) {
+    const withoutBlack =
+      hostColor === Color.White ? { guestMatch: null } : { hostMatch: null };
+    const marker =
+      ending === "surrender"
+        ? getHistoricalResignedColor
+        : getHistoricalWinnerByTimerColor;
+
+    test(`${ending} markers follow the series when the stored ${hostColor} host seat is unverified`, () => {
+      const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair({
+        completed: false,
+      });
+      white.flatMovesString = black.flatMovesString = "";
+      if (ending === "surrender") white.status = "surrendered";
+      else white.timer = { state: "finished" };
+      for (const archive of [
+        archivePair({ ...white, fen: "" }, { ...black, fen: "" }),
+        archivePair({ ...white, flatMovesString: "invalid" }, black),
+        { ...archivePair(white, black), ...withoutBlack },
+      ]) {
+        assert.ok(isHistoricalMatchPair(archive));
+        const original = structuredClone(archive);
+        const round = required(buildArchivedRound(archive, opposite));
+        assert.equal(round.recoveredHostColor, undefined);
+        assert.equal(marker(round.pair, opposite), Color.Black);
+        assert.deepEqual(getHistoricalMatchScore(archive), round.game.scores);
+        assert.deepEqual(archive, original);
+      }
+    });
+
+    test(`a saved win cannot override a ${ending} when the ${hostColor} host seat is unverified`, () => {
+      const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+      if (ending === "surrender") white.status = "surrendered";
+      else black.timer = { state: "finished" };
+      for (const flatMovesString of ["", "invalid"]) {
+        const archive = archivePair(
+          { ...white, flatMovesString },
+          { ...black, flatMovesString },
+        );
+        const round = required(buildArchivedRound(archive, opposite));
+        assert.equal(round.recoveredHostColor, undefined);
+        assert.equal(round.game.toFen(), white.fen);
+        assert.equal(round.game.winner, undefined);
+        assert.equal(
+          marker(round.pair, opposite),
+          ending === "surrender" ? Color.Black : Color.White,
+        );
+        assert.deepEqual(getHistoricalMatchScore(archive), {
+          white: 3,
+          black: 4,
+        });
+      }
+    });
+
+    test(`full and partial ${hostColor} host archives omit a ${ending} with no safe board`, () => {
+      const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+      white.fen = black.fen;
+      white.flatMovesString = black.flatMovesString = "";
+      if (ending === "surrender") white.status = "surrendered";
+      else white.timer = { state: "finished" };
+      const pair = archivePair(white, black);
+      for (const archive of [pair, { ...pair, ...withoutBlack }]) {
+        assert.ok(isHistoricalMatchPair(archive));
+        assert.equal(buildArchivedRound(archive, opposite), null);
+        assert.equal(getHistoricalMatchScore(archive), null);
+      }
+    });
+
+    const result =
+      ending === "surrender" ? "Black's surrender" : "White's timer win";
+    test(`${result} conflicts with a verified black win after duplicate colors reveal a ${hostColor} host`, () => {
+      const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+      if (ending === "surrender") black.status = "surrendered";
+      else white.timer = { state: "finished" };
+      const archive = archivePair(
+        { ...white, color: hostColor },
+        { ...black, color: hostColor },
+      );
+      const original = structuredClone(archive);
+      assert.ok(isHistoricalMatchPair(archive));
+      assert.equal(buildArchivedRound(archive, opposite), null);
+      assert.equal(getHistoricalMatchScore(archive), null);
+      assert.deepEqual(archive, original);
+      const stale = archivePair(
+        { ...white, color: hostColor },
+        { ...black, color: hostColor, fen: white.fen },
+      );
+      const { game } = checkedArchive(stale);
+      assert.equal(game.toFen(), white.fen);
+      assert.equal(game.winner, undefined);
+    });
+
+    for (const lag of ["truncated moves", "a stale position"]) {
+      test(`${result} survives ${lag} in the archive with a ${hostColor} host`, () => {
+        const { hostMatch: white, guestMatch: black } =
+          canonicalScoreMatchPair();
+        if (lag === "truncated moves") {
+          black.flatMovesString = black.flatMovesString
+            .split("-")
+            .slice(0, -3)
+            .join("-");
+        } else {
+          black.fen = canonicalScoreMatchPair({
+            completed: false,
+          }).guestMatch.fen;
+        }
+        if (ending === "surrender") black.status = "surrendered";
+        else white.timer = { state: "finished" };
+        const archive = archivePair(white, black);
+        assert.deepEqual(
+          resolveMatchOutcome(archive.hostMatch, archive.guestMatch, {
+            Game,
+            resolveMatch,
+          }),
+          {
+            winner: hostColor === Color.White ? "player" : "opponent",
+            reason: "surrender-or-timer",
+          },
+        );
+        const live = getTrustedGameFromMatchPair(archive);
+        if (lag === "truncated moves")
+          assert.equal(required(live).gameModel.toFen(), white.fen);
+        else assert.equal(live, null);
+        assert.equal(
+          classifyTransitionHistoricalMatchPair(archive).status,
+          "unavailable",
+        );
+        const { game, pair } = checkedArchive(archive);
+        assert.equal(game.winner, undefined);
+        assert.ok(game.toFen() === white.fen || game.toFen() === black.fen);
+        assert.deepEqual(game.scores, { white: 3, black: 4 });
+        assert.equal(
+          marker(pair, opposite),
+          ending === "surrender" ? Color.Black : Color.White,
+        );
+      });
+    }
+
+    test(`a ${hostColor} host's ${ending} archive distinguishes a truncated score from a real takeback`, () => {
+      const game = new Game();
+      const { hostMatch, guestMatch } = canonicalScoreMatchPair();
+      const whiteMoves = hostMatch.flatMovesString.split("-").slice(0, 10);
+      const blackMoves = guestMatch.flatMovesString.split("-").slice(0, 6);
+      const opening = whiteMoves.slice(0, 5);
+      for (const move of [...opening, ...blackMoves])
+        assert.equal(game.playFen(move).kind, "complete");
+      const black = record(game, Color.Black, blackMoves);
+      for (const move of whiteMoves.slice(5))
+        assert.equal(game.playFen(move).kind, "complete");
+      const white = record(game, Color.White, opening);
+      assert.deepEqual(game.scores, { white: 2, black: 0 });
+      assert.equal(game.winner, undefined);
+      if (ending === "surrender") white.status = "surrendered";
+      else black.timer = { state: "finished" };
+      const archive = archivePair(white, black);
+      assert.equal(checkedArchive(archive).game.toFen(), white.fen);
+      assert.equal(
+        required(getTrustedGameFromMatchPair(archive)).gameModel.toFen(),
+        black.fen,
+      );
+      assert.equal(
+        classifyTransitionHistoricalMatchPair(archive).status,
+        "unavailable",
+      );
+
+      const history = [...whiteMoves];
+      for (let i = opening.length; i < whiteMoves.length; i++) {
+        const undo = game.takeback();
+        assert.equal(undo.kind, "complete");
+        history.push(undo.inputFen);
+      }
+      white.flatMovesString = history.join("-");
+      assert.equal(game.toFen(), black.fen);
+      assert.deepEqual(game.scores, { white: 0, black: 0 });
+      const restored = checkedArchive(archive).game;
+      assert.equal(restored.toFen(), black.fen);
+      assert.deepEqual(restored.trackingEntries, game.trackingEntries);
+      assert.equal(
+        classifyTransitionHistoricalMatchPair(archive).status,
+        "ready",
+      );
+    });
+  }
+
+  test(`a truncated replay keeps the recovered ${hostColor} host when the saved board supplies the win`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+    for (const missing of [1, 2]) {
+      const archive = archivePair(white, {
+        ...black,
+        color: white.color,
+        flatMovesString: black.flatMovesString
+          .split("-")
+          .slice(0, -missing)
+          .join("-"),
+      });
+      const round = checkedArchive(archive);
+      assert.equal(round.game.toFen(), black.fen);
+      assert.equal(round.game.winner, Color.Black);
+      assert.equal(getTrustedGameFromMatchPair(archive), null);
+      assert.equal(
+        classifyTransitionHistoricalMatchPair(archive).status,
+        "unavailable",
+      );
+    }
+  });
+
+  for (const positions of ["neither", "host", "guest", "both"]) {
+    test(`only archives recover duplicate colors (${hostColor} host, stale positions from ${positions})`, () => {
+      const pair = {
+        matchId: "invite",
+        hostPlayerId: "host",
+        guestPlayerId: "guest",
+        ...canonicalScoreMatchPair({ hostColor }),
+      };
+      const final = required(getTrustedGameFromMatchPair(pair)).gameModel;
+      const stale = canonicalScoreMatchPair({ hostColor, completed: false });
+      const hostFen =
+        positions === "host" || positions === "both" ? stale.hostMatch.fen : "";
+      const guestFen =
+        positions === "guest" || positions === "both"
+          ? stale.guestMatch.fen
+          : "";
+      for (const color of [Color.White, Color.Black]) {
+        const archive = {
+          ...pair,
+          hostMatch: { ...pair.hostMatch, color, fen: hostFen },
+          guestMatch: { ...pair.guestMatch, color, fen: guestFen },
+        };
+        assert.equal(isHistoricalMatchPair(archive), true);
+        const { game: restored } = checkedArchive(archive);
+        assert.equal(archive.hostMatch.color, color);
+        assert.equal(archive.guestMatch.color, color);
+        assert.equal(restored.toFen(), final.toFen());
+        assert.deepEqual(restored.trackingEntries, final.trackingEntries);
+        assert.equal(getTrustedGameFromMatchPair(archive), null);
+        assert.equal(
+          classifyTransitionHistoricalMatchPair(archive).status,
+          "unavailable",
+        );
+      }
+    });
+  }
+}
+
+test("an archive with contradictory confirmed winners cannot display a false result", () => {
+  const archive = {
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    ...canonicalScoreMatchPair(),
+  };
+  archive.guestMatch.status = "surrendered";
+  assert.equal(
+    resolveMatchOutcome(archive.hostMatch, archive.guestMatch, {
+      Game,
+      resolveMatch,
+    }).reason,
+    "conflicting-results",
+  );
+  assert.equal(buildArchivedRound(archive), null);
+  assert.equal(getHistoricalMatchScore(archive), null);
+});
+
+test("invalid histories and missing players retain the saved score without claiming a verified seat", () => {
+  const { hostMatch, guestMatch } = canonicalScoreMatchPair();
+  const pair = {
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    hostMatch,
+    guestMatch: { ...guestMatch, flatMovesString: "invalid" },
+  };
+  const duplicate = {
+    ...pair,
+    guestMatch: { ...pair.guestMatch, color: hostMatch.color },
+  };
+  for (const archive of [
+    pair,
+    duplicate,
+    {
+      ...pair,
+      hostMatch: { ...hostMatch, flatMovesString: "" },
+      guestMatch: { ...guestMatch, flatMovesString: "" },
+    },
+    { ...pair, hostMatch: null, guestMatch },
+    { ...pair, hostMatch: guestMatch, guestMatch: null },
+  ]) {
+    const round = required(buildArchivedRound(archive, Color.Black));
+    assert.equal(round.recoveredHostColor, undefined);
+    if (archive === duplicate)
+      assert.equal(round.pair.hostMatch?.color, Color.Black);
+    assert.deepEqual(getHistoricalMatchScore(archive), { white: 3, black: 5 });
+  }
+});
+
+test("empty histories without a verified seat leave the series colors in effect", () => {
+  const empty = { ...canonicalMatch(), color: Color.White, fen: "" };
+  const archive = {
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    hostMatch: empty,
+    guestMatch: empty,
+  };
+  const distinct = {
+    ...archive,
+    guestMatch: { ...empty, color: Color.Black },
+  };
+  const start = { ...empty, fen: new Game().toFen() };
+  const duplicate = { ...archive, hostMatch: start, guestMatch: start };
+  for (const pair of [archive, distinct, duplicate]) {
+    assert.deepEqual(getHistoricalMatchScore(pair), { white: 0, black: 0 });
+    assert.equal(
+      required(buildArchivedRound(pair, Color.Black)).recoveredHostColor,
+      undefined,
+    );
+  }
+  for (const hostColor of [Color.White, Color.Black]) {
+    const { pair } = required(buildArchivedRound(archive, hostColor));
+    assert.equal(pair.hostMatch?.color, hostColor);
+    assert.equal(
+      pair.guestMatch?.color,
+      hostColor === Color.White ? Color.Black : Color.White,
+    );
+  }
+});
+
+test("an external result cannot import a later board from another variant", () => {
+  const game = new Game({ variant: "SwappedManaRows" });
+  assert.equal(game.playFen("l10,5;l9,4").kind, "complete");
+  const archive = {
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    hostMatch: record(game, Color.White, [], "surrendered"),
+    guestMatch: record(new Game(), Color.Black, []),
+  };
+  assert.equal(
+    required(buildArchivedRound(archive)).game.toFen(),
+    archive.guestMatch.fen,
+  );
+});
+
 test("restoring a scored game sets its result without replaying the winning move", () => {
   for (const completed of [true, false]) {
     const pair = canonicalScoreMatchPair({ completed });
     const trustedGame = required(
-      getTrustedGameFromMatchPair(
-        {
-          matchId: "match",
-          hostPlayerId: "host",
-          guestPlayerId: "guest",
-          ...pair,
-        },
-        (fen) => (typeof fen === "string" ? (Game.fromFen(fen) ?? null) : null),
-      ),
+      getTrustedGameFromMatchPair({
+        matchId: "match",
+        hostPlayerId: "host",
+        guestPlayerId: "guest",
+        ...pair,
+      }),
     );
     for (const isWatchOnly of [true, false]) {
       const h = harness({ connected: false, trustedGame, isWatchOnly });

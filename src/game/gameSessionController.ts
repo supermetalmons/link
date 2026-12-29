@@ -76,7 +76,10 @@ import {
   type PrimaryAction,
   closeNavigationAndAppearancePopupIfAny,
 } from "../ui/controls/bottomControlsPort";
-import { triggerMoveHistoryPopupReload } from "../ui/controls/moveHistoryPopupStore";
+import {
+  triggerMoveHistoryPopupReload,
+  triggerRematchSeriesReload,
+} from "../ui/controls/moveHistoryPopupStore";
 import {
   Match,
   MatchWagerState,
@@ -137,15 +140,11 @@ import {
 } from "./botAutomoveMode";
 import { createManagedGameTimeouts } from "./managedGameTimeouts";
 import {
-  buildGameFromMoveStreams,
-  countRecordedMovesInHistoricalPair as resolveRecordedMoveCount,
-  getHistoricalPairGameVariant,
+  buildArchivedRound,
+  countRecordedMovesInHistoricalPair,
   getHistoricalResignedColor as resolveHistoricalResignedColor,
   getHistoricalWinnerByTimerColor as resolveHistoricalTimerWinnerColor,
-  getMatchMovesByColor as resolveMatchMovesByColor,
-  getTrustedGameFromMatchPair as resolveTrustedGameFromMatchPair,
-  normalizePersistedMoveHistory,
-  type TrustedMatchPairGame,
+  getTrustedGameFromMatchPair,
 } from "./historicalMatchModels";
 
 type PendingAutomove = {
@@ -275,7 +274,10 @@ export function createGameSessionController(session: GameSessionState) {
   const rematchViewing = createRematchViewing({
     boardView: view,
     loadMatchPair: (matchId) => connection.loadHistoricalMatchPair(matchId),
-    buildHistoricalGame: buildHistoricalGameModel,
+    loadScores: (matchIds) => connection.loadHistoricalMatchScores(matchIds),
+    onArchiveScoreChanged: triggerRematchSeriesReload,
+    buildArchivedRound: (pair) =>
+      buildArchivedRound(pair, connection.getHostColorForMatch(pair.matchId)),
     countRecordedMoves: countRecordedMovesInHistoricalPair,
     createSessionGuard: getSessionGuard,
     setTimeout: setManagedGameTimeout,
@@ -359,64 +361,11 @@ export function createGameSessionController(session: GameSessionState) {
     pair: HistoricalMatchPair,
     uid: string,
   ): "white" | "black" | null {
-    if (!uid) return null;
-    const seriesColor = connection.getPlayerColorForMatch(matchId, uid);
-    if (seriesColor) return seriesColor;
-    if (uid === pair.hostPlayerId) return pair.hostMatch?.color ?? null;
-    if (uid === pair.guestPlayerId) return pair.guestMatch?.color ?? null;
-    return null;
-  }
-
-  function getPreferredHistoricalGame(pair: HistoricalMatchPair) {
-    const { hostMatch, guestMatch } = pair;
-    const host = gameModelFromFen(hostMatch?.fen);
-    const guest = gameModelFromFen(guestMatch?.fen);
-    if (!host || !guest) return host ?? guest;
-    const uid = session.isWatchOnly ? null : getArchivePlayerUid();
-    if (uid && pair.hostPlayerId === uid) return host;
-    if (uid && pair.guestPlayerId === uid) return guest;
-    const hostLength = hostMatch?.flatMovesString?.length ?? 0;
-    const guestLength = guestMatch?.flatMovesString?.length ?? 0;
-    return guestLength > hostLength ? guest : host;
-  }
-
-  function getTrustedGameFromMatchPair(
-    pair: HistoricalMatchPair,
-  ): TrustedMatchPairGame | null {
-    return resolveTrustedGameFromMatchPair(pair, gameModelFromFen);
-  }
-
-  function buildHistoricalGameModel(
-    matchId: string,
-    pair: HistoricalMatchPair,
-  ): MonsRules.Game | null {
-    const saved =
-      getTrustedGameFromMatchPair(pair)?.gameModel ??
-      getPreferredHistoricalGame(pair);
-    if (saved || !pair.hostMatch || !pair.guestMatch) return saved;
-
-    const moves = resolveMatchMovesByColor(
-      pair,
-      connection.getHostColorForMatch(matchId),
-    );
-    const white = normalizePersistedMoveHistory(moves.whiteMoves);
-    const black = normalizePersistedMoveHistory(moves.blackMoves);
-    if (white === null || black === null) return null;
-    return buildGameFromMoveStreams(
-      getHistoricalPairGameVariant(pair),
-      white,
-      black,
-    );
-  }
-
-  function countRecordedMovesInHistoricalPair(
-    matchId: string,
-    pair: HistoricalMatchPair,
-  ): number {
-    return resolveRecordedMoveCount(
-      pair,
-      connection.getHostColorForMatch(matchId),
-    );
+    if (uid === pair.hostPlayerId && pair.hostMatch)
+      return pair.hostMatch.color;
+    if (uid === pair.guestPlayerId && pair.guestMatch)
+      return pair.guestMatch.color;
+    return connection.getPlayerColorForMatch(matchId, uid);
   }
 
   function getHistoricalResignedColor(
@@ -456,25 +405,22 @@ export function createGameSessionController(session: GameSessionState) {
   });
   const { setNewBoard, updateBoardMoveStatuses } = boardPosition;
 
-  async function preloadRematchSeriesScores(): Promise<boolean> {
-    if (!session.isOnlineGame) {
-      return false;
-    }
+  async function preloadRematchSeriesScores() {
+    if (!session.isOnlineGame) return;
     const descriptor = connection.getRematchSeriesDescriptor();
-    if (!descriptor || !descriptor.hasSeries) {
-      return false;
-    }
+    if (!descriptor?.hasSeries) return;
     const targetMatchId = session.rematchTargetId(descriptor);
     const archives = descriptor.matches
       .filter(
         (match) => !match.isPendingResponse && match.matchId !== targetMatchId,
       )
       .map((match) => match.matchId);
-    return rematchViewing.prefetchScores(
+    await rematchViewing.prefetchScores(
       targetMatchId,
       archives,
-      triggerMoveHistoryPopupReload,
+      triggerRematchSeriesReload,
     );
+    return rematchViewing.scoreRetryDelay(archives);
   }
 
   function getVerboseTrackingEntities(): MoveHistoryEntry[] {

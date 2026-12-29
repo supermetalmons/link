@@ -699,6 +699,7 @@ test("shared package preserves every direct export subpath", () => {
     "./invite-wagers": "./invite-wagers.js",
     "./match-protocol": "./match-protocol.js",
     "./match-presentation": "./match-presentation.js",
+    "./match-replay": "./match-replay.js",
     "./match-sync": "./match-sync.js",
     "./mining": "./mining.js",
     "./navigation": "./navigation.js",

@@ -14,8 +14,12 @@ const {
 const {
   isReadHistoricalMatchRequest,
   isReadHistoricalMatchResponse,
+  isReadMatchScoresResponse,
   isResolveInviteRoleResponse,
 }: typeof import("@mons/shared/game-sessions") = require("@mons/shared/game-sessions");
+const {
+  parseInviteMatchIndex,
+}: typeof import("@mons/shared/rematches") = require("@mons/shared/rematches");
 const {
   isSafeRecordKey,
 }: typeof import("@mons/shared/ids") = require("@mons/shared/ids");
@@ -1448,6 +1452,43 @@ async function smokeHistoricalMatch(
         ? "Required historical match smoke response was invalid."
         : "Historical match smoke response was invalid.",
     );
+  }
+  const index = parseInviteMatchIndex(fixture.inviteId, fixture.matchId);
+  if (index === null) throw new Error("Invalid historical match fixture.");
+  const scoreUrl = new URL("/matches/scores", baseUrl);
+  scoreUrl.searchParams.set("inviteId", fixture.inviteId);
+  scoreUrl.searchParams.set("indices", index === 0 ? "0" : `0,${index}`);
+  const batch = await request(
+    scoreUrl.href,
+    { method: "GET", headers: { Origin: ORIGIN } },
+    200,
+    dependencies,
+  );
+  const summary = parseJson(batch.body);
+  if (
+    batch.response.headers.get("Access-Control-Allow-Origin") !== "*" ||
+    !isReadMatchScoresResponse(summary) ||
+    summary.scores.some(
+      ({ matchId }) =>
+        matchId !== fixture.inviteId && matchId !== fixture.matchId,
+    )
+  )
+    throw new Error("Match score smoke response was invalid.");
+  if (requirePair && payload.pair) {
+    const { getHistoricalMatchScore } =
+      await import("../cloud/workers/api/src/historicalMatches.ts");
+    const expected = getHistoricalMatchScore(payload.pair);
+    const actual = summary.scores.find(
+      ({ matchId }) => matchId === fixture.matchId,
+    );
+    if (
+      !expected ||
+      !actual ||
+      actual.white !== expected.white ||
+      actual.black !== expected.black ||
+      actual.hostColor !== expected.hostColor
+    )
+      throw new Error("Required historical score did not match the archive.");
   }
 }
 

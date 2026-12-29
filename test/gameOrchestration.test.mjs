@@ -14,10 +14,10 @@ const { getAutomoveWorkerFailurePolicy, getWatchAutomoveWorkerRetryDelayMs } =
 const { bindGameConnection, gameConnection, isGameConnectionBound } =
   await import("../src/game/gameConnectionPort.ts");
 const {
+  buildArchivedRound,
   countRecordedMovesInHistoricalPair,
   getHistoricalResignedColor,
   getHistoricalWinnerByTimerColor,
-  getMatchMovesByColor,
   getTrustedGameFromMatchPair,
   movesArrayForHistoryVerification,
   movesArrayFromFlatString,
@@ -64,6 +64,8 @@ test("requires explicit game connection binding and forwards with receiver conte
     getHostColorForMatch: () => assert.fail("unexpected getHostColorForMatch"),
     loadHistoricalMatchPair: () =>
       assert.fail("unexpected loadHistoricalMatchPair"),
+    loadHistoricalMatchScores: () =>
+      assert.fail("unexpected loadHistoricalMatchScores"),
     hasPendingInviteCreationFor: () =>
       assert.fail("unexpected hasPendingInviteCreationFor"),
     setupConnection: () => assert.fail("unexpected setupConnection"),
@@ -133,96 +135,114 @@ test("normalizes persisted histories without accepting malformed values", () => 
   assert.deepEqual(movesArrayFromFlatString(null), []);
 });
 
-test("maps historical moves by stored colors and series fallback", () => {
-  const storedColors = pair(
-    match({ color: "black", flatMovesString: "b1-b2" }),
-    match({ color: "white", flatMovesString: "w1" }),
-  );
-  assert.deepEqual(getMatchMovesByColor(storedColors, null), {
-    whiteMoves: "w1",
-    blackMoves: "b1-b2",
-  });
-  assert.equal(countRecordedMovesInHistoricalPair(storedColors, null), 3);
-
-  const seriesColors = {
-    ...pair(match(), match()),
-    hostMatch: { ...match({ flatMovesString: "w1-w2" }), color: "legacy" },
-    guestMatch: { ...match({ flatMovesString: "b1" }), color: "legacy" },
-  };
-  assert.deepEqual(
-    Reflect.apply(getMatchMovesByColor, undefined, [seriesColors, "white"]),
-    {
-      whiteMoves: "w1-w2",
-      blackMoves: "b1",
-    },
-  );
-  assert.deepEqual(
-    Reflect.apply(getMatchMovesByColor, undefined, [seriesColors, "black"]),
-    {
-      whiteMoves: "b1",
-      blackMoves: "w1-w2",
-    },
+test("move counts include each available record once regardless of seat", () => {
+  const first = match({ color: "black", flatMovesString: "b1-b2" });
+  const second = match({ color: "white", flatMovesString: "w1" });
+  for (const records of [pair(first, second), pair(second, first)])
+    assert.equal(countRecordedMovesInHistoricalPair(records), 3);
+  assert.equal(
+    countRecordedMovesInHistoricalPair({
+      ...pair(first, second),
+      guestMatch: null,
+    }),
+    2,
   );
 });
 
-test("trusts only verified, agreeing historical game candidates", () => {
-  const historicalPair = pair(
-    match({
-      schemaVersion: 1,
-      color: "white",
-      fen: "host",
-      flatMovesString: "w1-w2",
-    }),
-    match({
-      schemaVersion: 1,
-      color: "black",
-      fen: "guest",
-      flatMovesString: "b1",
-    }),
-  );
-  /** @type {Array<Parameters<import("mons-rules").Game["verifyHistory"]>[0]>} */
-  const receivedHistories = [];
-  const candidateFor = (/** @type {unknown} */ fen) =>
-    Object.assign(new MonsRules.Game(), {
-      verifyHistory(
-        /** @type {Parameters<import("mons-rules").Game["verifyHistory"]>[0]} */ history,
-      ) {
-        receivedHistories.push(history);
-        return true;
-      },
-      toFen() {
-        return "agreed";
-      },
-      source: fen,
-    });
-
-  const trusted = getTrustedGameFromMatchPair(historicalPair, candidateFor);
-  const trustedModel = required(trusted).gameModel;
-  assert.ok("source" in trustedModel);
-  assert.equal(trustedModel.source, "host");
-  assert.equal(trusted?.whiteMovesCount, 2);
-  assert.equal(trusted?.blackMovesCount, 1);
-  assert.deepEqual(receivedHistories, [
-    { white: ["w1", "w2"], black: ["b1"] },
-    { white: ["w1", "w2"], black: ["b1"] },
-  ]);
-
-  assert.equal(
-    getTrustedGameFromMatchPair(historicalPair, (fen) =>
-      Object.assign(new MonsRules.Game(), {
-        verifyHistory: () => true,
-        toFen: () => fen,
-      }),
-    ),
-    null,
-  );
+test("live reconstruction requires an agreeing position and rejects conflicting variants", () => {
+  const game = new MonsRules.Game();
+  const initial = game.toFen();
+  const move = "l10,5;l9,4";
+  assert.equal(game.playFen(move).kind, "complete");
+  const white = match({ fen: game.toFen(), flatMovesString: move });
+  const black = match({ color: "black", fen: initial });
+  for (const value of [
+    pair(white, black),
+    pair(black, white),
+    pair(white, { ...black, fen: white.fen }),
+  ]) {
+    const trusted = required(getTrustedGameFromMatchPair(value));
+    assert.equal(trusted.gameModel.toFen(), game.toFen());
+    assert.deepEqual(trusted.gameModel.trackingEntries, game.trackingEntries);
+    assert.equal(trusted.gameModel.historyVerified, true);
+    assert.equal(trusted.whiteMovesCount, 1);
+    assert.equal(trusted.blackMovesCount, 0);
+  }
+  const other = new MonsRules.Game({ variant: "SwappedManaRows" });
+  const conflicting = pair(match({ fen: initial }), {
+    ...black,
+    fen: other.toFen(),
+  });
+  assert.equal(getTrustedGameFromMatchPair(conflicting), null);
+  assert.equal(getTrustedGameFromMatchPair(pair(white, white)), null);
   assert.equal(
     getTrustedGameFromMatchPair(
-      pair(match({ color: "white" }), match({ color: "white" })),
-      candidateFor,
+      pair({ ...white, flatMovesString: move + "-" }, black),
     ),
     null,
   );
+});
+
+test("archives replay both stale positions without making a writable match out of them", () => {
+  const game = new MonsRules.Game();
+  const initial = game.toFen();
+  const moves = ["l10,5;l9,4", "l9,4;l8,5"];
+  assert.equal(game.playFen(required(moves[0])).kind, "complete");
+  const stale = game.toFen();
+  assert.equal(game.playFen(required(moves[1])).kind, "complete");
+  const white = match({ fen: stale, flatMovesString: moves.join("-") });
+  const black = match({ fen: initial, color: "black" });
+  for (const value of [pair(white, black), pair(black, white)]) {
+    assert.equal(getTrustedGameFromMatchPair(value), null);
+    const restored = required(buildArchivedRound(value)).game;
+    assert.equal(restored.toFen(), game.toFen());
+    assert.deepEqual(restored.trackingEntries, game.trackingEntries);
+    assert.equal(
+      buildArchivedRound({ ...value, hostMatch: null })?.game.toFen(),
+      value.guestMatch?.fen,
+    );
+    assert.equal(
+      getTrustedGameFromMatchPair({ ...value, hostMatch: null }),
+      null,
+    );
+  }
+});
+
+test("truncated streams cannot rewind a saved archive", () => {
+  const game = new MonsRules.Game();
+  const first = "l10,5;l9,4";
+  game.playFen(first);
+  game.playFen("l9,4;l8,5");
+  const saved = game.toFen();
+  const archive = pair(
+    match({ fen: saved, flatMovesString: first }),
+    match({ fen: saved, color: "black" }),
+  );
+  assert.equal(getTrustedGameFromMatchPair(archive), null);
+  assert.equal(buildArchivedRound(archive)?.game.toFen(), saved);
+});
+
+test("archives reject duplicate colors when neither stream can supply a legal opening", () => {
+  const record = { ...match(), fen: "", flatMovesString: "l0,5;l1,6" };
+  const archive = pair(record, record);
+  assert.equal(buildArchivedRound(archive), null);
+  assert.equal(getTrustedGameFromMatchPair(archive), null);
+});
+
+test("duplicate stored colors use the series seats for move counts and result markers", () => {
+  for (const color of [MonsRules.Color.White, MonsRules.Color.Black]) {
+    const archive = pair(
+      match({ color, flatMovesString: "b", status: "surrendered" }),
+      match({ color, flatMovesString: "w1-w2" }),
+    );
+    assert.equal(countRecordedMovesInHistoricalPair(archive), 3);
+    assert.equal(getHistoricalResignedColor(archive, "black"), "black");
+    const timed = pair(
+      match({ color }),
+      match({ color, timer: MATCH_TIMER_TERMINAL }),
+    );
+    assert.equal(getHistoricalWinnerByTimerColor(timed, "black"), "white");
+  }
 });
 
 test("derives historical terminal colors from records and series fallback", () => {

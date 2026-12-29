@@ -69,7 +69,7 @@ export type MatchWinnerResolution =
         | "pending";
     };
 
-type MatchRules = {
+export type MatchRules = {
   Game: {
     fromFen(
       fen: string,

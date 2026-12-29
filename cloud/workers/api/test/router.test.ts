@@ -300,6 +300,7 @@ test("snapshot and Telegram routes retain their fetch-only methods and headers",
   for (const path of [
     "/matches/snapshot",
     "/matches/history",
+    "/matches/scores",
     "/internal/telegram/command",
   ]) {
     const snapshot = path.startsWith("/matches/");
@@ -353,6 +354,7 @@ test("nearby unknown and retired paths stay inert through both entrypoints", asy
     "/NFTS",
     "/auth/x/callback/",
     "/matches/snapshot/",
+    "/matches/scores/",
     "/invites/invite-1/metadata/",
     "/invites/invite-1/matches/match-1/unknown",
     "/internal/telegram/delivery",
@@ -405,6 +407,7 @@ test("strict games require an upgrade before reading a board, starting a match o
   for (const path of [
     "/matches/snapshot",
     "/matches/history",
+    "/matches/scores",
     "/invites/role/read",
     "/invites/game/matches/game/snapshot",
     "/invites/game/bootstrap",
@@ -417,7 +420,8 @@ test("strict games require an upgrade before reading a board, starting a match o
     const get =
       path.endsWith("snapshot") ||
       path.endsWith("bootstrap") ||
-      path === "/matches/history";
+      path === "/matches/history" ||
+      path === "/matches/scores";
     const incoming = request(path, get ? "GET" : "POST");
     const old = await handleFetch(incoming, strict, ctx);
     assert.equal(old.status, 426, path);

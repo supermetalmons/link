@@ -211,6 +211,8 @@ function harness({ bot = false, reconnecting = false } = {}) {
       resetForNewGame: () => (ui.reset = true),
     },
     connection: {
+      getHostColorForMatch: () => null,
+      getPlayerColorForMatch: () => null,
       getRematchSeriesDescriptor: () => null,
       isAwaitingMatchResult: () => false,
       sendRematchProposal: () => false,

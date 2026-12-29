@@ -1,10 +1,12 @@
 import { required, canonicalMatch } from "./fixtures/canonicalData.mjs";
+import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import { createTestSession } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { Game } from "mons-rules";
 import { createRematchViewingHarness } from "./fixtures/rematchViewingHarness.mjs";
+import { whiteOpening } from "./support/matchScenarios.ts";
 
 registerTypeScriptTestHooks();
 
@@ -59,6 +61,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   let nextTimerId = 0;
   let loads = 0;
   let paints = 0;
+  const display = { flipped: false, boards: 0, wagers: 0 };
   let sessionVersion = 1;
   const session = createTestSession();
   const series = {
@@ -76,9 +79,12 @@ function harness(load = async () => null, buildGame = () => new Game()) {
       loads++;
       return load(matchId);
     },
-    buildHistoricalGame: (_matchId, pair) => buildGame(pair),
-    countRecordedMoves: (_matchId, pair) =>
-      countRecordedMovesInHistoricalPair(pair, "white"),
+    buildArchivedRound: (pair) => ({
+      matchId: pair.matchId,
+      pair,
+      game: buildGame(pair),
+    }),
+    countRecordedMoves: countRecordedMovesInHistoricalPair,
     createSessionGuard: () => {
       const captured = sessionVersion;
       return () => captured === sessionVersion;
@@ -115,16 +121,22 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     },
     triggerMoveHistoryPopupReload: () => {},
     Board: {
-      setBoardFlipped: () => {},
+      playerSideMetadata: { uid: "host" },
+      setBoardFlipped: (/** @type {boolean} */ flipped) => {
+        display.flipped = flipped;
+      },
       setBoardMetadataDisplaySwapped: () => {},
       removeHighlights: () => {},
       hideItemSelectionOrConfirmationOverlay: () => {},
     },
     getArchivePlayerUid: () => "host",
-    getViewedMatchBoardFlipped: () => false,
+    /** @type {Parameters<typeof createRematchNavigation>[0]["getViewedMatchBoardFlipped"]} */
+    getViewedMatchBoardFlipped: (_, round, uid) =>
+      (uid === round.hostPlayerId ? round.hostMatch : round.guestMatch)
+        ?.color === "black",
     applyBoardUiForCurrentView: () => {},
-    applyWagerState: () => {},
-    setNewBoard: () => {},
+    applyWagerState: () => display.wagers++,
+    setNewBoard: () => display.boards++,
     boardViewDebugLogsEnabled: false,
     getActiveRematchSeriesDescriptor: () => ({
       ...series,
@@ -165,6 +177,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
   };
   return {
     ...api,
+    display,
     session,
     series,
     state: () => ({
@@ -175,7 +188,11 @@ function harness(load = async () => null, buildGame = () => new Game()) {
       flipOrigin: session.boardView.flipOrigin,
       context: controlsStore.getSnapshot().context,
     }),
-    provisional: rematchViewing.seedProvisional,
+    provisional: (/** @type {HistoricalPair} */ value) =>
+      rematchViewing.seedProvisional(value.matchId, value, {
+        white: 0,
+        black: 0,
+      }),
     cached: (/** @type {string} */ matchId) =>
       rematchViewing.getCachedSelection(matchId)?.pair ?? null,
     displayed: () => rematchViewing.getSelection()?.pair ?? null,
@@ -331,9 +348,7 @@ function takebackPair() {
 
 /** @param {HistoricalPair} value */
 function verifiedGame(value) {
-  const trusted = getTrustedGameFromMatchPair(value, (fen) =>
-    typeof fen === "string" ? (Game.fromFen(fen) ?? null) : null,
-  );
+  const trusted = getTrustedGameFromMatchPair(value);
   assert.ok(trusted);
   return trusted.gameModel;
 }
@@ -349,7 +364,7 @@ test("short takeback history adopts refreshed archive cosmetics without replacin
   const selectedGame = verifiedGame(seed);
   const refreshedGame = verifiedGame(archived);
   assert.equal(selectedGame.trackingEntries.length, 1);
-  assert.equal(countRecordedMovesInHistoricalPair(seed, "white"), 4);
+  assert.equal(countRecordedMovesInHistoricalPair(seed), 4);
   let reads = 0;
   const h = harness(
     async () => (++reads === 1 ? null : archived),
@@ -449,6 +464,71 @@ test("instant provisional history retries archival and refreshes frozen cosmetic
     aura: "rainbow",
   });
   assert.deepEqual(h.cached("invite"), archived);
+});
+
+test("confirming a spectator's flipped archive preserves the selected move and a pending switch", async () => {
+  const seed = { ...pair(), ...canonicalScoreMatchPair({ completed: false }) };
+  const confirmed = {
+    ...pair(),
+    ...canonicalScoreMatchPair({ hostColor: "black" }),
+  };
+  const next = deferred();
+  const h = harness(
+    async (id) => (id === seed.matchId ? confirmed : next.promise),
+    verifiedGame,
+  );
+  const view = h.session.boardView;
+  h.session.transition({ mode: "spectator" });
+  h.provisional(seed);
+  assert.equal(h.select(seed), true);
+  const live = new Game();
+  assert.equal(view.selectMove(live, 1), true);
+  const pinned = view.displayedGame(live);
+  view.flipOrigin = false;
+  h.display.flipped = true;
+  view.chooseRematchView("invite3", "archive");
+  const switching = h.navigate("invite1");
+  await h.runTimer();
+  assert.deepEqual(h.displayedGame()?.scores, { white: 3, black: 5 });
+  assert.equal(h.displayed()?.hostMatch?.color, "black");
+  assert.equal(view.historySelection, 1);
+  assert.equal(view.displayedGame(live), pinned);
+  assert.equal(view.rematchChoiceFor("invite3"), "archive");
+  assert.equal(view.flipOrigin, true);
+  assert.deepEqual(h.display, { flipped: false, boards: 2, wagers: 2 });
+  next.resolve({ ...seed, matchId: "invite1" });
+  assert.equal(await switching, true);
+  assert.equal(view.displayedMatchId, "invite1");
+});
+
+test("confirmation corrects a selected move even when both histories reach the same final position", async () => {
+  const opening = (column = 4) =>
+    whiteOpening([`l10,5;l9,${column}`, `l9,${column};l8,5`]);
+  const live = new Game();
+  const seed = {
+    ...pair(),
+    hostMatch: opening(),
+    guestMatch: canonicalMatch({
+      color: "black",
+      fen: live.toFen(),
+      status: "surrendered",
+    }),
+  };
+  const confirmed = { ...seed, hostMatch: opening(5) };
+  assert.equal(seed.hostMatch.fen, confirmed.hostMatch.fen);
+  const h = harness(async () => confirmed, verifiedGame);
+  h.provisional(seed);
+  assert.equal(h.select(seed), true);
+  const view = h.session.boardView;
+  assert.equal(view.selectMove(live, 1), true);
+  const original = view.displayedGame(live)?.toFen();
+  await h.runTimer();
+  assert.equal(view.historySelection, 1);
+  assert.notEqual(view.displayedGame(live)?.toFen(), original);
+  assert.equal(
+    view.displayedGame(live)?.toFen(),
+    required(verifiedGame(confirmed).trackingEntries[1]).fen,
+  );
 });
 
 test("archive completion cannot repaint a different board view", async () => {
