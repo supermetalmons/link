@@ -1058,8 +1058,9 @@ describe("D1 wager gameplay integration", () => {
     "unfinished",
     "missing opponent",
     "quarantined",
-    "wager review",
+    "review",
     "waiting",
+    "done",
     "room 404",
     "unavailable",
   ] as const)(
@@ -1146,18 +1147,18 @@ describe("D1 wager gameplay integration", () => {
           );
         const pair = {
           ...(await readPair(input)),
-          revision: scenario === "import" ? 0 : 2,
+          revision: scenario === "import" || scenario === "done" ? 0 : 2,
         };
         if (scenario === "quarantined")
           return { ...pair, outcomeUnderReview: true };
         if (scenario === "missing opponent")
           return { ...pair, opponentMatch: null };
-        if (scenario === "wager review" || scenario === "waiting")
-          return {
-            ...pair,
-            settlementDisposition:
-              scenario === "waiting" ? "waiting" : "review",
-          };
+        if (
+          scenario === "review" ||
+          scenario === "waiting" ||
+          scenario === "done"
+        )
+          return { ...pair, settlementDisposition: scenario };
         return pair;
       };
       const resume = () =>

@@ -725,8 +725,57 @@ test("fails closed for an unresolved legacy marker", async () => {
   );
 });
 
+test("participant wager requests respect room settlement and outcome review even at revision zero", async () => {
+  const unavailable = { status: 409, message: "match-result-unavailable" };
+  const pending = { status: 503, message: "wager-settlement-pending" };
+  const review = { ok: false, reason: "manual-review-required" };
+  const missing = { ok: false, reason: "match-not-found" };
+  for (const [pair, expected] of [
+    [{ revision: 0, settlementDisposition: "waiting" }, pending],
+    [{ revision: 0, settlementDisposition: "review" }, review],
+    [{ revision: 0, settlementDisposition: "done" }, review],
+    [{ revision: 0, outcomeUnderReview: true }, unavailable],
+    [{ revision: 1 }, unavailable],
+    [
+      {
+        revision: 1,
+        settlementDisposition: "review",
+        outcomeUnderReview: true,
+      },
+      unavailable,
+    ],
+    [
+      { revision: 1, settlementDisposition: "review", opponentMatch: null },
+      missing,
+    ],
+    [{ revision: 1, settlementDisposition: "review" }, review],
+    [{ revision: 1, settlementDisposition: "waiting" }, pending],
+    [{ revision: 1, settlementDisposition: "done" }, review],
+  ] as const) {
+    const state = createRepository({
+      opponentMatch: { status: "surrendered" },
+      wager: { agreed: { material: "dust", count: 2 } },
+    });
+    const read = state.repository.readMatchPair;
+    state.repository.readMatchPair = async (input, signal) => {
+      assert.equal(input.forSettlement, "wagers");
+      return { ...(await read(input, signal)), ...pair };
+    };
+    const result = resolveWagerOutcome(
+      identity,
+      { inviteId: "invite", matchId: "invite" },
+      state.repository,
+      { resolveResult: () => assert.fail("unexpected result calculation") },
+    );
+    if ("status" in expected) await assert.rejects(result, expected);
+    else assert.deepEqual(await result, expected);
+    assert.equal(state.wager?.settlement, null);
+    assert.equal(state.transferCalls, 0);
+  }
+});
+
 for (const result of ["win", "gg"] as const) {
-  test(`settles an agreed wager exactly once for ${result}`, async () => {
+  test(`settles a revision-zero wager without a room receipt exactly once for ${result}`, async () => {
     const state = createRepository({
       wager: { agreed: { material: "dust", count: 2 }, proposals: {} },
     });

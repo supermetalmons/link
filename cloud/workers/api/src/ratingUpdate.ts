@@ -15,6 +15,7 @@ import {
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { TELEGRAM_AUTOMATCH_VERSION } from "../../../runtime/telegram/automatchSource.js";
 import { AuthApiFailure } from "./authErrors.ts";
+import { readSettlementMatchPair } from "./gameplayMatchReads.ts";
 import { buildHistoricalMatchPair } from "./historicalMatches.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import {
@@ -264,24 +265,23 @@ export async function updateRatings(
   }
   if (!isRegisteredMatch(invite, request.inviteId, request.matchId))
     throw new AuthApiFailure(404, "not-found", "match-not-found");
-  const {
-    playerMatch: playerValue,
-    opponentMatch: opponentValue,
-    revision,
-    settlementDisposition,
-    outcomeUnderReview,
-  } = await repository.readMatchPair({
+  const pair = await readSettlementMatchPair(repository, {
     inviteId: request.inviteId,
     matchId: request.matchId,
     playerId: request.playerId,
     opponentId: request.opponentId,
     forSettlement: "ratings",
   });
-  if (outcomeUnderReview || settlementDisposition === "review")
+  if (pair.kind === "quarantined")
     throw failedPrecondition("rating-operation-blocked");
-  if (settlementDisposition === "waiting") return { ok: true, skipped: true };
-  if (settlementDisposition === "done") return { ok: true };
-  if (revision !== 0) throw failedPrecondition("Could not confirm victory.");
+  if (pair.kind === "room") {
+    if (pair.disposition === "waiting") return { ok: true, skipped: true };
+    if (pair.disposition === "done") return { ok: true };
+    if (pair.disposition === "review")
+      throw failedPrecondition("rating-operation-blocked");
+    throw failedPrecondition("Could not confirm victory.");
+  }
+  const { playerMatch: playerValue, opponentMatch: opponentValue } = pair;
   const playerMatch = readMatchRecord(playerValue);
   const opponentMatch = readMatchRecord(opponentValue);
   const { hostId: hostPlayerId, guestId: guestPlayerId } =

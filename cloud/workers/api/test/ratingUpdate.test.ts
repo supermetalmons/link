@@ -767,8 +767,8 @@ test("resolves a normally completed game through mons-rules", () => {
   );
 });
 
-test("updates once without writing Firebase rating markers", async () => {
-  const state = createRepository();
+test("updates revision zero once without writing Firebase rating markers", async () => {
+  const state = createRepository({ revision: 0 });
   const projectionTasks: unknown[] = [];
   assert.deepEqual(
     await updateRatings(identity, request, state.repository, {
@@ -1251,31 +1251,46 @@ test("rating replay checks the round and both participants before repairing side
   }
 });
 
-test("participant requests cannot acquire rating leases for revisioned games", async () => {
-  for (const disposition of ["waiting", "review", "done", undefined] as const) {
-    const state = createRepository({ revision: 1 });
+test("room settlement and review take precedence over participant rating writes", async () => {
+  const blocked = "rating-operation-blocked";
+  const waiting = { ok: true, skipped: true };
+  const done = { ok: true };
+  for (const [revision, disposition, underReview, expected] of [
+    [0, "waiting", false, waiting],
+    [0, "review", false, blocked],
+    [0, "done", false, done],
+    [0, undefined, true, blocked],
+    [1, "waiting", false, waiting],
+    [1, "review", false, blocked],
+    [1, "done", false, done],
+    [1, "waiting", true, blocked],
+    [1, "done", true, blocked],
+    [1, undefined, false, "Could not confirm victory."],
+  ] as const) {
+    const state = createRepository({
+      revision,
+      invite: inviteDocumentFixture({ eventOwned: true, eventId: "event-1" }),
+    });
     const read = state.repository.readMatchPair.bind(state.repository);
     state.repository.readMatchPair = async (input) => {
       assert.equal(input.forSettlement, "ratings");
       return {
         ...(await read(input)),
         ...(disposition && { settlementDisposition: disposition }),
+        ...(underReview && { outcomeUnderReview: true as const }),
       };
     };
     const result = updateRatings(identity, request, state.repository);
-    if (disposition === "waiting")
-      assert.deepEqual(await result, { ok: true, skipped: true });
-    else if (disposition === "done")
-      assert.deepEqual(await result, { ok: true });
-    else if (disposition === "review")
-      await assert.rejects(result, /rating-operation-blocked/);
-    else
+    if (typeof expected === "string")
       await assert.rejects(result, {
         status: 409,
-        message: "Could not confirm victory.",
+        code: "failed-precondition",
+        message: expected,
       });
+    else assert.deepEqual(await result, expected);
     assert.equal(state.getAttempts(), 0);
     assert.equal(state.getFinalized(), 0);
+    assert.deepEqual(state.patches, []);
   }
 });
 

@@ -41,6 +41,10 @@ import type { GameSessionMatch } from "@mons/shared/game-sessions";
 import { readMatchDocument } from "./matchRecordCodec.ts";
 import { Game, resolveMatch } from "mons-rules";
 import { AuthApiFailure } from "./authErrors.ts";
+import {
+  readSettlementMatchPair,
+  type RoomSettlementDisposition,
+} from "./gameplayMatchReads.ts";
 import { enforceRateLimit } from "./rateLimit.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import type {
@@ -109,7 +113,7 @@ export function resolveWagerMatchResult(
   return winner === "player" ? "win" : "gg";
 }
 
-async function readSettlementPair(
+async function readWagerMatchPair(
   { inviteId, matchId }: WagerKey,
   playerUid: string,
   opponentUid: string,
@@ -117,7 +121,8 @@ async function readSettlementPair(
   forSettlement: boolean,
   signal?: AbortSignal,
 ) {
-  const pair = await repository.readMatchPair(
+  const pair = await readSettlementMatchPair(
+    repository,
     {
       inviteId,
       matchId,
@@ -127,17 +132,16 @@ async function readSettlementPair(
     },
     signal,
   );
-  if (pair.outcomeUnderReview)
+  if (pair.kind === "quarantined")
     throw new AuthApiFailure(
       409,
       "failed-precondition",
       "match-result-unavailable",
     );
   return {
-    player: parseMatchRecord(pair.playerMatch),
-    opponent: parseMatchRecord(pair.opponentMatch),
-    disposition: pair.settlementDisposition,
-    imported: pair.revision === 0 && !pair.settlementDisposition,
+    ...pair,
+    playerMatch: parseMatchRecord(pair.playerMatch),
+    opponentMatch: parseMatchRecord(pair.opponentMatch),
   };
 }
 
@@ -469,11 +473,23 @@ async function matchesQueuedResult(
   )
     return false;
   try {
-    const { player, opponent, imported, disposition } =
-      await readSettlementPair(task, playerUid, opponentUid, repository, true);
-    if (disposition || (registered && !imported) || !player || !opponent)
+    const pair = await readWagerMatchPair(
+      task,
+      playerUid,
+      opponentUid,
+      repository,
+      true,
+    );
+    if (
+      pair.kind === "room" &&
+      (registered || pair.disposition !== "unconfirmed")
+    )
       return false;
-    const result = resolveWagerMatchResult(player, opponent);
+    if (!pair.playerMatch || !pair.opponentMatch) return false;
+    const result = resolveWagerMatchResult(
+      pair.playerMatch,
+      pair.opponentMatch,
+    );
     return resolution && !refund ? result === "win" : result !== "none";
   } catch (error) {
     if (
@@ -722,12 +738,14 @@ async function replayRoomWager(
     playerProfileId: string;
     registered: boolean;
   },
-  disposition: "waiting" | "done" | undefined,
+  disposition: RoomSettlementDisposition,
   repository: WagerWriteRepository,
   { signal, assertMutationAllowed, now = Date.now }: WagerOutcomeDependencies,
   requireResult: () => void,
 ): Promise<WagerOutcomeResolveResponse> {
-  if (participants.registered && !disposition)
+  if (disposition === "review")
+    return { ok: false, reason: "manual-review-required" };
+  if (participants.registered && disposition === "unconfirmed")
     throw new AuthApiFailure(
       409,
       "failed-precondition",
@@ -831,7 +849,7 @@ export async function resolveWagerOutcome(
   if ("ok" in participants) {
     return participants;
   }
-  const pair = await readSettlementPair(
+  const pair = await readWagerMatchPair(
     request,
     participants.playerUid,
     participants.opponentUid,
@@ -839,12 +857,10 @@ export async function resolveWagerOutcome(
     participants.registered,
     dependencies.signal,
   );
-  const { player: playerMatch, opponent: opponentMatch } = pair;
+  const { playerMatch, opponentMatch } = pair;
   if (!playerMatch || !opponentMatch) {
     return { ok: false, reason: "match-not-found" };
   }
-  if (pair.disposition === "review")
-    return { ok: false, reason: "manual-review-required" };
   const requireResult = () => {
     const result = (dependencies.resolveResult || resolveWagerMatchResult)(
       playerMatch,
@@ -858,7 +874,7 @@ export async function resolveWagerOutcome(
       );
     return result;
   };
-  if (!pair.imported)
+  if (pair.kind === "room")
     return replayRoomWager(
       request,
       participants,
