@@ -320,6 +320,15 @@ Canonical profile incidents freeze affected writers and fix forward. Retained pr
 
 ## Historical match D1 operations
 
+Before promoting the first API that reads stored scores, apply `0044_historical_match_scores.sql` to `PROFILE_GAMES_DB`. Check that it is the only pending gameplay migration before applying. This additive migration leaves existing archives unchanged and supports the previous Worker during rollout and rollback.
+
+```sh
+npm run cf:maintenance -- d1 migrations list aea8a323-ba3b-4f1e-9a34-32c5a5b85a39 --dir cloud/workers/api/migrations
+npm run cf:maintenance -- d1 migrations apply aea8a323-ba3b-4f1e-9a34-32c5a5b85a39 --dir cloud/workers/api/migrations
+```
+
+Keep the added columns and invalidation trigger on rollback. Older writers can replace a snapshot without updating its score. The trigger clears that summary so the next score read replays the stored history. Verify an existing archive and a newly archived round from the [gameplay lifecycle check](#gameplay-and-delivery-verification).
+
 `PROFILE_GAMES_DB` D1 is the sole source for the public historical-match endpoint. A missing snapshot returns `pair: null`; the endpoint never reconstructs or persists data on a read miss. There is no read-through recovery or backfill path. Releases affecting history or its projections must pass the authenticated `--require-history` smoke using a known D1 snapshot with a recoverable score. This check compares both scores and the optional recovered `hostColor` in `GET /matches/scores` with a local reconstruction of the round returned by `GET /matches/history`. Prepare its fixture before promotion and include this check in the required live verification; for coordinated maintenance, run it before canonical writes resume. Unrelated catalog or frontend changes do not require this fixture.
 
 Keep both history endpoints available on rollback. Open tabs load series scores separately from full archives. A corrupt archive is omitted from its score batch and logs `historical_match_score_skipped`. A direct read of that archive still returns 503.

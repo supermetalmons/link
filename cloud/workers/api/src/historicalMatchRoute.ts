@@ -8,11 +8,11 @@ import {
   isReadHistoricalMatchRequest,
   MAX_MATCH_SCORE_BATCH,
 } from "@mons/shared/game-sessions";
-import { getHistoricalMatchScore } from "./historicalMatches.ts";
 import {
-  readHistoricalPairsForScores,
+  readHistoricalMatchScores,
   readHistoricalMatchSnapshot,
 } from "./historicalMatchesD1.ts";
+
 type HistoricalEndpoint = "GET /matches/history" | "GET /matches/scores";
 type ReadHistoricalMatchResponse = ApiResponse<"GET /matches/history">;
 
@@ -84,19 +84,6 @@ function scoreMatchIds({
   return [...matchIds];
 }
 
-async function readMatchScores(
-  db: D1Database,
-  inviteId: string,
-  matchIds: string[],
-): Promise<ApiResponse<"GET /matches/scores">> {
-  const pairs = await readHistoricalPairsForScores(db, inviteId, matchIds);
-  const scores = pairs.flatMap((pair) => {
-    const score = getHistoricalMatchScore(pair);
-    return score ? [{ matchId: pair.matchId, ...score }] : [];
-  });
-  return { ok: true, scores };
-}
-
 export async function handleHistoricalMatchRoute(
   request: Request,
   env: Env,
@@ -127,14 +114,12 @@ export async function handleHistoricalMatchRoute(
       });
       if (!matchIds)
         return errorResponse(400, "invalid-argument", "invalid-request");
-      return json(
-        await readMatchScores(
-          dependencies.db || env.PROFILE_GAMES_DB,
-          inviteId,
-          matchIds,
-        ),
-        200,
+      const scores = await readHistoricalMatchScores(
+        dependencies.db || env.PROFILE_GAMES_DB,
+        inviteId,
+        matchIds,
       );
+      return json({ ok: true, scores }, 200);
     }
     const input: ApiQuery<"GET /matches/history"> = {
       inviteId,

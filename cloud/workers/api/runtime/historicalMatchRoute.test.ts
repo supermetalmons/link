@@ -97,41 +97,157 @@ describe("historical match public route", () => {
     expect(await response.json()).toEqual({ ok: true, pair: null });
   });
 
-  it("returns only the requested invite's available scores in one D1 read", async () => {
+  it("reads the requested invite's scores once and replays only missing or stale scores", async () => {
+    const db = env.PROFILE_GAMES_DB;
+    const missing = scoredPair("invite-16", 1, 3);
+    const oldVersion = scoredPair("invite-17", 3, 2);
+    const staleRevision = scoredPair("invite-18", 2, 1);
+    const invalid = scoredPair("invite-19", 4, 1);
     for (const [inviteId, archived] of [
       ["invite-1", scoredPair("invite-1", 0, 0)],
       ["invite-1", scoredPair("invite-13", 2, 3)],
       ["invite-1", scoredPair("invite-14", 1, 1)],
       ["invite-1", pair("invite-12")],
+      ["invite-1", missing],
+      ["invite-1", oldVersion],
+      ["invite-1", staleRevision],
+      ["invite-1", invalid],
       ["invite-11", scoredPair("invite-11", 3, 1)],
     ] as const)
-      await writeHistoricalMatchSnapshot(env.PROFILE_GAMES_DB, {
+      await writeHistoricalMatchSnapshot(db, {
         archivedAtMs: 1_000,
         finalizedAtMs: 1_000,
         inviteId,
         pair: archived,
         source: "rating",
       });
+    await db.batch([
+      db
+        .prepare(
+          `UPDATE historical_match_pairs_canonical
+           SET score_version = NULL, score_revision = NULL, score_white = NULL,
+               score_black = NULL, score_host_color = NULL
+           WHERE invite_id = 'invite-1' AND match_id = ?`,
+        )
+        .bind(missing.matchId),
+      db
+        .prepare(
+          `UPDATE historical_match_pairs_canonical
+           SET score_version = 0, score_white = 4
+           WHERE invite_id = 'invite-1' AND match_id = ?`,
+        )
+        .bind(oldVersion.matchId),
+      db
+        .prepare(
+          `UPDATE historical_match_pairs_canonical
+           SET revision = revision + 1, score_black = 4
+           WHERE invite_id = 'invite-1' AND match_id = ?`,
+        )
+        .bind(staleRevision.matchId),
+      db
+        .prepare(
+          `UPDATE historical_match_pairs_canonical
+           SET score_host_color = 'unknown'
+           WHERE invite_id = 'invite-1' AND match_id = ?`,
+        )
+        .bind(invalid.matchId),
+    ]);
     const metrics: D1TelemetrySummary[] = [];
-    const response = await collectD1Telemetry(
-      env,
-      (measured) =>
-        handleHistoricalMatchRoute(
-          scoresRequest("inviteId=invite-1&indices=3,1,2,0,5"),
-          measured,
-        ),
-      { onComplete: (summary) => metrics.push(summary) },
-    );
-    expect(metrics[0]?.d1).toMatchObject({ calls: 1, rowsWritten: 0 });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
-      ok: true,
-      scores: [
-        { matchId: "invite-13", white: 2, black: 3 },
-        { matchId: "invite-1", white: 0, black: 0, hostColor: "black" },
-      ],
-    });
+    const fromFen = vi.spyOn(Game, "fromFen");
+    try {
+      const response = await collectD1Telemetry(
+        env,
+        (measured) =>
+          handleHistoricalMatchRoute(
+            scoresRequest("inviteId=invite-1&indices=8,3,1,6,2,0,5,7,9"),
+            measured,
+          ),
+        { onComplete: (summary) => metrics.push(summary) },
+      );
+      expect(metrics[0]?.d1).toMatchObject({
+        calls: 1,
+        metadataResults: 1,
+        rowsWritten: 0,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        ok: true,
+        scores: [
+          { matchId: "invite-18", white: 2, black: 1 },
+          { matchId: "invite-13", white: 2, black: 3 },
+          { matchId: "invite-16", white: 1, black: 3 },
+          { matchId: "invite-1", white: 0, black: 0, hostColor: "black" },
+          { matchId: "invite-17", white: 3, black: 2 },
+          { matchId: "invite-19", white: 4, black: 1 },
+        ],
+      });
+      expect(new Set(fromFen.mock.calls.map(([fen]) => fen))).toEqual(
+        new Set([
+          missing.hostMatch.fen,
+          oldVersion.hostMatch.fen,
+          staleRevision.hostMatch.fen,
+          invalid.hostMatch.fen,
+        ]),
+      );
+    } finally {
+      fromFen.mockRestore();
+    }
   });
+
+  it.each(["current", "legacy"])(
+    "keeps scores in sync when a %s writer promotes an archive to rating",
+    async (writer) => {
+      const db = env.PROFILE_GAMES_DB;
+      const inviteId = "invite-1";
+      const input = {
+        inviteId,
+        archivedAtMs: 1_000,
+        finalizedAtMs: 1_000,
+        source: "transition" as const,
+        pair: scoredPair(inviteId, 0, 0),
+      };
+      const original = await writeHistoricalMatchSnapshot(db, input);
+      const rated = scoredPair(inviteId, 3, 5);
+      if (writer === "current") {
+        await writeHistoricalMatchSnapshot(db, {
+          ...input,
+          source: "rating",
+          expectedRevision: original.revision,
+          pair: rated,
+        });
+      } else {
+        await db
+          .prepare(
+            `UPDATE historical_match_pairs_canonical
+             SET snapshot_json = ?, source_kind = 'rating', revision = revision + 1
+             WHERE invite_id = ? AND match_id = ?`,
+          )
+          .bind(JSON.stringify(rated), inviteId, inviteId)
+          .run();
+      }
+      const preserved = await writeHistoricalMatchSnapshot(db, input);
+      expect(preserved).toMatchObject({
+        pair: rated,
+        revision: 2,
+        source: "rating",
+      });
+
+      const fromFen = vi.spyOn(Game, "fromFen");
+      try {
+        const result = await handleHistoricalMatchRoute(
+          scoresRequest("inviteId=invite-1&indices=0"),
+          env,
+        );
+        expect(await result.json()).toEqual({
+          ok: true,
+          scores: [{ matchId: inviteId, white: 3, black: 5 }],
+        });
+        expect(fromFen.mock.calls.length > 0).toBe(writer === "legacy");
+      } finally {
+        fromFen.mockRestore();
+      }
+    },
+  );
 
   it("uses a unique legal replay to recover seats and omits unverified colors", async () => {
     const inviteId = "invite-1";
