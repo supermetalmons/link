@@ -103,7 +103,7 @@ function harness(load = async () => null, buildGame = () => new Game()) {
     },
   });
   session.boardRenderSessionId = 1;
-  session.transition({ mode: "onlinePlayer" });
+  session.openInvite(false);
   session.bindControls({
     getCurrentSessionId: () => sessionVersion,
     isAwaitingMatchResult: () => false,
@@ -270,7 +270,7 @@ test("a delayed archive request survives only the approved round and role it was
       h.series.latestApprovedMatchId = "invite3";
     if (scenario === "pending proposal") {
       h.series.pending = true;
-      h.session.transition({ isWaitingForRematchResponse: true });
+      h.session.waitForRematch("requested");
     }
     const selection = h.navigate("invite");
     h.session.beginBoardRender(() => {});
@@ -279,9 +279,9 @@ test("a delayed archive request survives only the approved round and role it was
     if (scenario === "next proposal") {
       h.series.activeMatchId = "invite4";
       h.series.pending = true;
-      h.session.transition({ isWaitingForRematchResponse: true });
+      h.session.waitForRematch("requested");
     }
-    if (scenario === "role change") h.session.transition({ mode: "spectator" });
+    if (scenario === "role change") h.session.admitOnlineBoard("spectator");
     const result = pair();
     pending.resolve(result);
     assert.equal(await selection, scenario === "approved", scenario);
@@ -478,7 +478,7 @@ test("confirming a spectator's flipped archive preserves the selected move and a
     verifiedGame,
   );
   const view = h.session.boardView;
-  h.session.transition({ mode: "spectator" });
+  h.session.admitOnlineBoard("spectator");
   h.provisional(seed);
   assert.equal(h.select(seed), true);
   const live = new Game();

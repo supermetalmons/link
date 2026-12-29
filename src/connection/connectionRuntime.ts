@@ -7,7 +7,7 @@ import {
 import { MoveJournals, flushMoves } from "./moveJournals";
 import type { PendingSurrender } from "./liveMatchCommands";
 import { LiveMatchSession, type LiveMatchSeed } from "./liveMatchSession";
-import type { LiveMatchRound } from "./liveMatchRound";
+import { LiveMatchRound } from "./liveMatchRound";
 import type {
   CardBackgroundId,
   MonSelectionKind,
@@ -2710,6 +2710,9 @@ export class Connection {
     const previous = this.live;
     const previousMatchId = previous?.context.matchId ?? null;
     const transition = previous?.readmit(admitted);
+    const round =
+      transition?.round ??
+      new LiveMatchRound(this.services.sessionAuth.currentUser);
     let verifiedReconnect = false;
     let own: LiveMatchSeed["myMatch"] = null;
     if (actorUid && admitted.myMatch) {
@@ -2718,14 +2721,14 @@ export class Connection {
         null,
       );
       const readRevision = delivery ? moves.hold(delivery) : undefined;
-      const state = transition?.round.boardState;
+      const state = round.boardState;
       const latest = transition?.reconnect && previous?.board.snapshot;
       if (
         delivery &&
         readRevision !== delivery.confirmationVersion &&
         latest &&
         latest.revision > match.revision &&
-        latest.revision === state?.progress?.revision
+        latest.revision === state.progress?.revision
       ) {
         const actor =
           latest.hostPlayerId === actorUid
@@ -2741,7 +2744,7 @@ export class Connection {
         own = moves.reconcile(matchId, actorUid, admitted.myMatch);
       } else if (
         decision.kind === "stale" &&
-        !state?.progress?.final &&
+        !state.progress?.final &&
         delivery
       ) {
         if (
@@ -2775,7 +2778,7 @@ export class Connection {
       { metadata: admitted.metadata, viewer, myMatch: own },
       "connect-to-game",
       admitted.reuseInitialIdentity,
-      transition?.round,
+      round,
     );
     live.start(admitted, previousMatchId, active);
   }

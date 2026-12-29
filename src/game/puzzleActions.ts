@@ -46,8 +46,7 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
   ) {
     return deps.batchGameControlsUpdates(() => {
       deps.dismissNotificationBannerIfNeeded();
-      session.transition({ isGameOver: false });
-      session.currentInputs = [];
+      session.resetRound();
 
       if (!deps.loadCurrentGameFromFen(problem.fen)) return;
       deps.clearHistoryFlip();
@@ -57,11 +56,7 @@ export function createPuzzleActions(deps: PuzzleActionsDependencies) {
 
       deps.setNewBoard();
 
-      session.transition({
-        phase: "playing",
-        mode: "puzzle",
-        selectedProblem: problem,
-      });
+      session.selectPuzzle(problem);
 
       if (!skipInstructions) {
         deps.showPuzzleInstructions();

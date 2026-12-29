@@ -1,5 +1,5 @@
 import { required } from "./fixtures/canonicalData.mjs";
-import { createTestSession } from "./fixtures/gameSession.mjs";
+import { createTestSession, testProblem } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -36,7 +36,7 @@ const { createHistorySelection } =
  * @typedef {import("../src/game/gameControlsModel.ts").BoardViewMode} ViewMode
  * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} MatchPair
  * @typedef {import("../src/game/gameControlsModel.ts").GameControlsSnapshot} ControlsSnapshot
- * @typedef {Parameters<ReturnType<typeof createTestSession>["transition"]>[0] & Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "isReconnect" | "didStartLocalGame">} ViewOptions
+ * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "mode" | "isReconnect" | "isGameOver" | "isWaitingForRematchResponse"> & { phase: "playing" | "lobby" }} ViewOptions
  * @typedef {Pick<ReturnType<typeof createTestSession>, "boardViewMode" | "boardRenderSessionId" | "currentInputs"> & { isScrubbing: boolean, flipped: boolean, displayedGame: Game | null, selection: ReturnType<ReturnType<typeof createRematchViewingHarness>["getSelection"]> }} HarnessState
  * @typedef {{ state(): HarnessState, setWaiting(value: boolean): void, wait(): void, restore(): void, prepareLocal(): void, history(matchId: string, pair: MatchPair, game: Game, sessionId: number): boolean, applyUi(): void, selectMove: typeof import("../src/game/gameController.ts").didSelectVerboseTrackingEntity }} HarnessApi
  * @typedef {{ name: string, args: unknown[], state: HarnessState, snapshot: ControlsSnapshot, notifications: number }} RecordedEvent
@@ -65,14 +65,20 @@ function harness(
   /** @type {RecordedEvent[]} */
   const events = [];
   const session = createTestSession();
-  session.transition({
-    mode: overrides.mode ?? "onlinePlayer",
-    phase: overrides.phase ?? "playing",
-    isGameOver: overrides.isGameOver ?? true,
-    isWaitingForRematchResponse: overrides.isWaitingForRematchResponse ?? false,
-  });
-  session.isReconnect = overrides.isReconnect ?? false;
-  session.didStartLocalGame = overrides.didStartLocalGame ?? false;
+  const mode = overrides.mode ?? "onlinePlayer";
+  if (overrides.phase === "lobby") session.openLocalBoard({ kind: "lobby" });
+  else if (mode === "puzzle") session.selectPuzzle(testProblem);
+  else if (mode === "watch") session.openLocalBoard({ kind: "watch" });
+  else if (mode === "local" || mode === "bot") session.beginLocalMatch(mode);
+  else {
+    session.admitOnlineBoard(mode);
+    if (overrides.isReconnect) session.reportLoadFailure("retrying");
+    session.beginConnection(false);
+  }
+  if (overrides.isGameOver ?? true)
+    session.finishRound({ reason: "timer", winner: "white" });
+  if (overrides.isWaitingForRematchResponse)
+    session.waitForRematch("requested");
   session.boardRenderSessionId = 5;
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });
   session.boardView.flipOrigin = false;
@@ -255,7 +261,8 @@ function harness(
       selection: rematchViewing.getSelection(),
     }),
     setWaiting: (value) => {
-      session.transition({ isWaitingForRematchResponse: value });
+      if (value) session.waitForRematch("requested");
+      else session.clearRematch();
     },
     wait: live.enterWaitingLiveView,
     restore: live.restoreLiveBoardView,
@@ -432,7 +439,6 @@ test("spectator turns and inactive boards preserve existing controls", () => {
     {
       mode: "local",
       phase: "lobby",
-      didStartLocalGame: false,
       isGameOver: false,
     },
     { mode: "onlinePlayer", isGameOver: true },
@@ -649,7 +655,7 @@ test("local restoration hides Resign in puzzles and disables Automove during the
     { mode: "local", playerTurn: false, enabled: true },
     { mode: "puzzle", playerTurn: false, enabled: true },
   ])) {
-    const session = { mode, isGameOver: false, didStartLocalGame: true };
+    const session = { mode, isGameOver: false };
     const h = harness(session);
     h.timerHarness.context.isPlayerSideTurn = playerTurn;
     h.controlsStore.updatePresentation({

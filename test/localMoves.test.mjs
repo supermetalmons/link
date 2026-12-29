@@ -37,8 +37,11 @@ const context = {
 
 function harness(game = earlyTurn(), online = true) {
   const session = createTestSession();
-  session.transition({ mode: online ? "onlinePlayer" : "local" });
-  session.didConnect = online;
+  if (online) {
+    session.openInvite(false);
+    session.beginConnection(true);
+    session.completeConnection();
+  } else session.beginLocalMatch("local");
   /** @type {import("../src/game/localMoves.ts").TurnConfirmation[]} */
   const prompts = [];
   /** @type {import("../src/game/moveEffects.ts").CommittedMove[]} */
@@ -138,10 +141,11 @@ test("expired confirmation callbacks cannot commit, even after the same match is
     admission: (h) => (h.gate.canSend = false),
     history: (h) => (h.gate.live = false),
     render: (h) => h.session.boardRenderSessionId++,
-    disconnected: (h) => (h.session.didConnect = false),
-    watch: (h) => h.session.transition({ mode: "spectator" }),
+    disconnected: (h) => h.session.reportLoadFailure("retrying"),
+    watch: (h) => h.session.admitOnlineBoard("spectator"),
     side: (h) => (h.deps.playerSideColor = "white"),
-    terminal: (h) => h.session.transition({ isGameOver: true }),
+    terminal: (h) =>
+      h.session.finishRound({ reason: "timer", winner: "white" }),
     replacement: (h) => (h.deps.game = earlyTurn()),
     advance: (h) => assert.equal(h.game.playFen("l1,6;l2,5").kind, "complete"),
     superseded: (h) => h.play(mana, "automove", "m"),
@@ -222,7 +226,7 @@ test("only a player-requested automove prompts for a mana move with no remaining
   const manual = harness(earlyTurn(0), false);
   assert.equal(manual.play(mana, "manual", null).kind, "committed");
   const bots = harness(earlyTurn(), false);
-  bots.session.transition({ mode: "watch" });
+  bots.session.openLocalBoard({ kind: "watch" });
   assert.equal(bots.play(mana, "bot", null).kind, "committed");
   assert.deepEqual(bots.prompts, []);
 });
@@ -255,7 +259,7 @@ test("a winning mana move confirms on automove, scores once and preserves remote
   assert.deepEqual(replay.squares, []);
   assert.deepEqual(replay.traces, []);
   assert.deepEqual(replay.sounds, ["ScoreMana", "Defeat"]);
-  assert.equal(replay.victory, false);
+  assert.equal(replay.winner, "black");
 });
 
 test("invalid inputs, selection, undo, and puzzle turn changes have separate outcomes", () => {

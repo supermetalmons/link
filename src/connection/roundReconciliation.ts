@@ -1,7 +1,7 @@
 import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { TrustedMatchPairGame } from "./connectionModels";
-import { inspectMatchResult } from "./matchCompletion.ts";
+import { inspectMatchResult, type RoundReplay } from "./matchCompletion.ts";
 
 export type RoundRecovery = { verifyAfter: number } | "finish";
 
@@ -20,6 +20,7 @@ type Progress = Histories & {
 };
 
 export type RoundState = {
+  replay?: RoundReplay;
   observedRevision: number;
   progress: Progress | null;
   recovery: RoundRecovery | null;
@@ -84,7 +85,8 @@ export function reconcileRound(
   const { hostMatch, guestMatch, revision } = snapshot;
   const previous = state?.progress;
   const checkpoint = journal?.resultCheckpoint;
-  const result = inspectMatchResult(snapshot);
+  const result =
+    state?.replay?.inspect(snapshot) ?? inspectMatchResult(snapshot);
   const floor = Math.max(
     state?.observedRevision ?? -1,
     checkpoint?.revision ?? -1,

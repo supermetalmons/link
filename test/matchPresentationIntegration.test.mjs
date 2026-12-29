@@ -894,7 +894,7 @@ test("resign confirmation retains immediate UI handling only when submission was
     const h = surrenderHarness();
     if (!writable) h.live().board.own = null;
     const session = createTestSession();
-    session.transition({ mode: "onlinePlayer" });
+    session.openInvite(false);
     /** @type {Array<[boolean, string]>} */
     const resignations = [];
     const { didClickConfirmResignButton: click } = createResignAction({
@@ -1215,7 +1215,7 @@ test("actual presentation callback is appearance-only and respects hydration, ac
     ) => rendered.push(args),
   };
   const session = createTestSession();
-  session.transition({ mode: "onlinePlayer" });
+  session.openInvite(false);
   const {
     didReceiveMatchPresentationUpdate: notify,
     refreshDisplayedMatchPresentation: refresh,
@@ -1311,11 +1311,12 @@ function historyAppearanceHarness({
       order.push("waiting-animation"),
   };
   const session = createTestSession();
-  session.didConnect = true;
-  session.transition({
-    mode: online ? "onlinePlayer" : bot ? "bot" : "local",
-    isGameOver: true,
-  });
+  if (online) {
+    session.openInvite(false);
+    session.beginConnection(true);
+    session.completeConnection();
+  } else session.beginLocalMatch(bot ? "bot" : "local");
+  session.finishRound({ reason: "score", winner: "white" });
   const dependencies = {
     session,
     boardViewDebugLogsEnabled: false,

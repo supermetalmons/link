@@ -407,12 +407,12 @@ export function harness({
     MoveDelivery: RecordedDelivery,
     InviteReactionChannel,
     MatchSyncChannel,
-    didReceiveMatchUpdates: ({ snapshot, repair }) => {
+    didReceiveMatchUpdates: ({ snapshot, replay }) => {
       events.updates.push(snapshot.matchId);
       return !!(
         snapshot.hostMatch &&
         snapshot.guestMatch &&
-        (repair?.gameModel.winner ||
+        ((replay?.kind === "repair" && replay.game.gameModel.winner) ||
           snapshot.hostMatch.status === "surrendered" ||
           snapshot.guestMatch.status === "surrendered" ||
           snapshot.hostMatch.timer.state === "finished" ||

@@ -35,17 +35,15 @@ const { createLocalMatch, createRematchAction } =
 function harness({ bot = false, reconnecting = false } = {}) {
   const originalGame = variants.createGameModelForStoredVariant(randomVariant);
   const session = createTestSession();
-  session.transition({
-    mode: bot ? "bot" : "local",
-    phase: "playing",
-    isGameOver: true,
-    isWaitingForRematchResponse: true,
+  session.beginLocalMatch(bot ? "bot" : "local");
+  session.reportLoadFailure("retrying");
+  if (!reconnecting) session.completeConnection();
+  session.finishRound({
+    reason: bot ? "timer" : "resignation",
+    winner: MonsRules.Color.Black,
   });
-  session.isReconnect = true;
-  session.didConnect = !reconnecting;
+  session.waitForRematch("requested");
   session.isWaitingForInviteToGetAccepted = true;
-  session.resignedColor = MonsRules.Color.White;
-  session.winnerByTimerColor = MonsRules.Color.Black;
   session.isInviteBotIntoLocalGameUnavailable = !bot;
   session.didMakeFirstLocalPlayerMoveOnLocalBoard = true;
   session.currentInputs.push({ i: 1, j: 2, equals: () => false });

@@ -30,7 +30,7 @@ export function planMoveEffects(
   let selection: Position | undefined;
   let releaseSelection = source !== "manual";
   let nextTurn = false;
-  let victory: boolean | undefined;
+  let winner: Color | undefined;
   let outcome: "move" | "takeback" | "puzzle-failure" = "move";
 
   function update(at: Position) {
@@ -114,8 +114,10 @@ export function planMoveEffects(
         outcome = "takeback";
         break;
       case "game-over":
-        victory = playerColor === null || event.winner === playerColor;
-        sounds.push(victory ? "Victory" : "Defeat");
+        winner = event.winner;
+        sounds.push(
+          playerColor === null || winner === playerColor ? "Victory" : "Defeat",
+        );
         break;
     }
     if (outcome !== "move") break;
@@ -129,6 +131,6 @@ export function planMoveEffects(
     traces,
     selection: isLivePosition && !releaseSelection ? selection : undefined,
     nextTurn,
-    victory,
+    winner,
   };
 }

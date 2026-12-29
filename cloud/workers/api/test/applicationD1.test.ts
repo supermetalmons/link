@@ -65,7 +65,9 @@ test("writes add admission and cleanup to the same native batch, including RETUR
   const native: D1Database = {
     ...TELEGRAM_TEST_ENV.PROFILE_DB,
     prepare,
-    batch: async <T>(statements: D1PreparedStatement[]) => {
+    batch: async <T>(
+      statements: D1PreparedStatement[],
+    ): Promise<D1Result<T>[]> => {
       batches.push(
         statements.map((statement) => {
           const recorded = originals.get(statement);

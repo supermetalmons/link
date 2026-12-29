@@ -4,12 +4,11 @@ import type * as MonsRules from "mons-rules";
 import type { CompletedMove } from "./moveEffects";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
-import type { InitialGameHydration } from "./matchHydration";
 import type {
-  HistoricalMatchPair,
-  LiveMatchUpdate,
-  Match,
-} from "../connection/connectionModels";
+  createMatchHydration,
+  InitialGameHydration,
+} from "./matchHydration";
+import type { LiveMatchUpdate, Match } from "../connection/connectionModels";
 
 import { createRemoteMoveSyncController } from "./remoteMoveSyncController";
 
@@ -71,10 +70,9 @@ type MatchUpdatesDependencies = {
   markMainGameContentReady(canPlay: boolean): void;
   playConnectionSound(): void;
   finishOnlineMatch(): void;
-  prepareInitialGameHydration(
-    match: Match,
-    pair: HistoricalMatchPair,
-  ): InitialGameHydration | null;
+  prepareInitialGameHydration: ReturnType<
+    typeof createMatchHydration
+  >["prepareInitialGameHydration"];
   triggerMoveHistoryPopupReload(): void;
 };
 
@@ -94,19 +92,11 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
   }
 
   function beginConnection(matchId: string, hydration: InitialGameHydration) {
-    session.isWaitingForInviteToGetAccepted = false;
-    session.resetReconnectRequest();
     if (!session.boardView.archive) {
       Board.stopMonsBoardAsDisplayAnimations();
     }
     const wasWaitingForRematchResponse = session.isWaitingForRematchResponse;
-    session.transition({
-      phase: "playing",
-      loadStatus: "ready",
-      isWaitingForRematchResponse: false,
-      ending: false,
-      hasHistory: hydration.kind === "trusted",
-    });
+    session.beginConnection(hydration.kind === "trusted");
     const choice = session.boardView.rematchChoiceFor(matchId);
     if (
       choice === "live" ||
@@ -118,30 +108,24 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
 
   function updateTimers(onConnect: boolean, records: Match[], matchId: string) {
     const timerWon = matchTimers.update(onConnect, records, matchId);
-    if (
-      timerWon &&
-      !session.boardView.isLiveRound &&
-      session.resignedColor !== undefined
-    ) {
-      session.resignedColor = undefined;
-      session.transition({ isGameOver: false });
-    }
+    if (timerWon && !session.boardView.isLiveRound)
+      session.deferTimerUntilLive();
     return timerWon;
   }
 
   function installRound(
-    pair: HistoricalMatchPair,
+    { snapshot: pair, replay }: LiveMatchUpdate,
     observed: ObservedPlayer[],
     own: Match | null,
     current: () => boolean,
-    repair: LiveMatchUpdate["repair"],
   ): boolean {
     const first = observed[0];
     if (!first) return false;
     const { matchId } = pair;
+    const repair = replay?.kind === "repair";
     const hydration: InitialGameHydration | null = repair
-      ? { kind: "trusted", trustedGame: repair, pair }
-      : deps.prepareInitialGameHydration(first.match, pair);
+      ? { kind: "trusted", trustedGame: replay.game, pair }
+      : deps.prepareInitialGameHydration(first.match, pair, replay?.takeGame);
     if (!hydration) return false;
     const replacing = session.didConnect;
     const wasWaitingForRematchResponse =
@@ -166,13 +150,12 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     const terminalTimer = updateTimers(true, records, matchId);
     const finished = session.isGameOver || terminalTimer;
     if (replacing) {
-      session.transition({ hasHistory: true });
+      session.verifyHistory();
       return finished;
     }
-    session.didConnect = true;
+    session.completeConnection();
     const canPlay =
       !session.isWatchOnly && !finished && deps.game.winner === undefined;
-    session.refreshControls();
     deps.markMainGameContentReady(canPlay);
     if (
       current() &&
@@ -185,9 +168,10 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
   }
 
   function didReceiveMatchUpdates(
-    { snapshot, actorUid, ownChange, repair }: LiveMatchUpdate,
+    update: LiveMatchUpdate,
     isActive: () => boolean,
   ): boolean {
+    const { snapshot, actorUid, replay } = update;
     const { matchId, hostPlayerId, guestPlayerId, hostMatch, guestMatch } =
       snapshot;
     const sessionGuard = deps.getSessionGuard();
@@ -206,13 +190,26 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         : actorUid === hostPlayerId
           ? hostMatch
           : guestMatch;
-    const changedOwn = ownChange ? own : null;
-    if (!session.didConnect || repair) {
-      return deps.batchGameControlsUpdates(() =>
-        installRound(snapshot, observed, own, current, repair),
-      );
-    }
+    return deps.batchGameControlsUpdates(() => {
+      const finished =
+        !session.didConnect || replay?.kind === "repair"
+          ? installRound(update, observed, own, current)
+          : advanceRound(update, observed, own, current, isActive);
+      if (finished && update.confirmedResult && current())
+        session.confirmResult();
+      return finished;
+    });
+  }
 
+  function advanceRound(
+    { snapshot, ownChange }: LiveMatchUpdate,
+    observed: ObservedPlayer[],
+    own: Match | null,
+    current: () => boolean,
+    isActive: () => boolean,
+  ) {
+    const { matchId, guestPlayerId, hostMatch, guestMatch } = snapshot;
+    const changedOwn = ownChange ? own : null;
     const receivingGame = deps.game;
     const stillPlaying = () => current() && deps.game === receivingGame;
     const viewingLiveRound = session.boardView.isLiveRound;
@@ -252,7 +249,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     );
     if (!stillPlaying()) return false;
     if (!viewingLiveRound && didReplayMoves && deps.game.winner !== undefined) {
-      session.transition({ isGameOver: true });
+      session.finishRound({ reason: "score", winner: deps.game.winner });
       if (!session.isWatchOnly) deps.finishOnlineMatch();
     }
 

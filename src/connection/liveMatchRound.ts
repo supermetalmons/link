@@ -8,6 +8,7 @@ import type { PlayerProfile } from "./connectionModels";
 import type { LiveMatchBoard, RoundBoardState } from "./liveMatchBoard";
 import type { LiveMatchTransport } from "./liveMatchTransport";
 import type { AdmittedMatch } from "./matchAdmission";
+import { RoundReplay } from "./matchCompletion";
 import { refreshMatchProfiles } from "./matchProfileRefresh";
 
 type Attachment = {
@@ -30,6 +31,7 @@ type Ratings =
 export class LiveMatchRound {
   readonly user: SessionUser | null;
   readonly boardState: RoundBoardState = {
+    replay: new RoundReplay(),
     observedRevision: -1,
     progress: null,
     recovery: null,

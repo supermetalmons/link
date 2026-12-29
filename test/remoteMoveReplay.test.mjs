@@ -1,6 +1,7 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import { createTestSession, showTestArchive } from "./fixtures/gameSession.mjs";
+import { resignationOutcome } from "../src/game/roundResult.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -74,10 +75,11 @@ function harness({
   const noop = () => {};
   const session = createTestSession();
   if (historical) showTestArchive(session);
-  session.didConnect = connected;
-  session.transition({
-    mode: isWatchOnly ? "spectator" : "onlinePlayer",
-  });
+  session.admitOnlineBoard(isWatchOnly ? "spectator" : "onlinePlayer");
+  if (connected) {
+    session.beginConnection(true);
+    session.completeConnection();
+  }
   const dependencies = {
     /** @template T @param {() => T} work */
     batchGameControlsUpdates: (work) => work(),
@@ -129,8 +131,7 @@ function harness({
         timers.push({ matches, id });
         const winner = matches.find(({ timer }) => timer.state === "finished");
         if (winner && session.boardView.isLiveRound && !session.isGameOver) {
-          session.winnerByTimerColor = winner.color;
-          session.transition({ isGameOver: true });
+          session.finishRound({ reason: "timer", winner: winner.color });
         }
         return !!winner;
       },
@@ -140,9 +141,10 @@ function harness({
       /** @type {Match["color"] | "self"} */ color,
     ) => {
       assert.equal(onConnect, false);
-      session.transition({ isGameOver: true });
+      const loser = color === "self" ? dependencies.playerSideColor : color;
+      session.finishRound(resignationOutcome(loser));
       surrendered.push({
-        color: color === "self" ? dependencies.playerSideColor : color,
+        color: loser,
         fen: dependencies.game.toFen(),
       });
     },
@@ -231,7 +233,7 @@ function harness({
     install: (nextGame) => {
       model.installCurrentGameModel(nextGame);
       remoteMoveSync.setProcessedCounts(0, 0);
-      session.transition({ isGameOver: false });
+      session.resetRound();
     },
   };
   const control = Object.assign(api, {
@@ -243,7 +245,11 @@ function harness({
           snapshot: { ...pair, inviteId: pair.matchId, revision: ++revision },
           actorUid: isWatchOnly ? null : "guest",
           ownChange: null,
-          repair: required(getTrustedGameFromMatchPair(pair)),
+          confirmedResult: true,
+          replay: {
+            kind: "repair",
+            game: required(getTrustedGameFromMatchPair(pair)),
+          },
         },
         () => true,
       ),
@@ -784,6 +790,10 @@ for (const result of ["surrender", "timer", "score"]) {
     });
     h.receivePlayer(pair.hostMatch, pair.guestMatch, null);
     assert.equal(h.isGameOver(), result !== "score");
+    assert.equal(
+      h.session.roundResult.kind,
+      result === "score" ? "playing" : "provisional",
+    );
     if (result === "score") {
       assert.equal(h.game().playFen("l1,9;l0,8").kind, "complete");
       h.recordProcessedMove("black");
@@ -795,6 +805,14 @@ for (const result of ["surrender", "timer", "score"]) {
     if (result === "surrender") corrected.guestMatch.status = "surrendered";
     if (result === "timer") corrected.hostMatch.timer = { state: "finished" };
     assert.equal(h.repair(corrected), true);
+    assert.deepEqual(h.session.roundResult, {
+      kind: "finished",
+      outcome: {
+        reason: result === "surrender" ? "resignation" : result,
+        winner: result === "score" ? Color.Black : Color.White,
+      },
+      animateWager: false,
+    });
     assert.equal(h.game().toFen(), corrected.guestMatch.fen);
     assert.deepEqual(h.counts(), {
       white: corrected.hostMatch.flatMovesString.split("-").length,

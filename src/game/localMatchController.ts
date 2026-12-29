@@ -186,7 +186,7 @@ export function createRematchAction(deps: RematchActionDependencies) {
       if (session.isWaitingForRematchResponse || !deps.canEndOnlineMatch())
         return false;
       return connection.sendRematchProposal(() => {
-        session.transition({ isWaitingForRematchResponse: true });
+        session.waitForRematch("requested");
         deps.enterWaitingLiveView();
       });
     });

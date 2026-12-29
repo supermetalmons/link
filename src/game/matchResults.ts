@@ -2,6 +2,7 @@ import type { BoardRenderer } from "./board";
 import type * as MonsRules from "mons-rules";
 import type { GameConnectionPort } from "./gameConnectionPort";
 import type { GameSessionState } from "./gameSessionState";
+import { resignationOutcome } from "./roundResult.ts";
 import { resolveResignation } from "./resignation";
 
 type MatchResultsDependencies = {
@@ -58,10 +59,7 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     matchTimers.cancelVictoryClaim();
     deps.batchGameControlsUpdates(() => {
       const provisional = session.isGameOver;
-      if (provisional) {
-        session.currentInputs = [];
-        session.transition({ isGameOver: false });
-      } else session.refreshControls();
+      session.deferResult();
       if (!session.boardView.isLiveRound) return;
       deps.hideTimerButtons();
       Board.hideTimerCountdownDigits();
@@ -111,18 +109,17 @@ export function createMatchResults(deps: MatchResultsDependencies) {
         session.resignedColor !== winnerColor &&
         deps.game.winner === undefined
       ) {
-        session.resignedColor = undefined;
-        session.winnerByTimerColor = winnerColor;
+        session.finishRound(
+          { reason: "timer", winner: winnerColor },
+          session.wagerOutcomeAnimationAllowed,
+        );
         if (session.boardView.isLivePosition) deps.updateBoardScore();
       }
       return;
     }
 
     matchTimers.clearCooldown();
-    session.transition({ isGameOver: true });
-    session.wagerOutcomeAnimationAllowed = !onConnect;
-
-    session.winnerByTimerColor = winnerColor;
+    session.finishRound({ reason: "timer", winner: winnerColor }, !onConnect);
     renderMatchResult(true);
 
     if (!onConnect && !session.isWatchOnly) {
@@ -149,15 +146,23 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     if (!resignation) return;
 
     matchTimers.clearCooldown();
-    session.transition({ isGameOver: true });
-    deps.syncInviteBotIntoLocalGameButton();
     if (resignation.kind === "existing-winner") {
-      session.resignedColor = undefined;
+      if (deps.game.winner !== undefined)
+        session.finishRound({ reason: "score", winner: deps.game.winner });
+      else if (session.winnerByTimerColor !== undefined)
+        session.finishRound({
+          reason: "timer",
+          winner: session.winnerByTimerColor,
+        });
+      deps.syncInviteBotIntoLocalGameButton();
       return;
     }
 
-    session.wagerOutcomeAnimationAllowed = resignation.animateWager;
-    session.resignedColor = resignation.color;
+    session.finishRound(
+      resignationOutcome(resignation.color),
+      resignation.animateWager,
+    );
+    deps.syncInviteBotIntoLocalGameButton();
     if (resignation.result !== null) {
       const won = resignation.result === "victory";
       deps.playResultSound(won);

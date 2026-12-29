@@ -88,7 +88,6 @@ function harness(
     boardViewMode = "activeLive",
     isScrubbing = false,
     selectedProblem = null,
-    ...sessionOverrides
   } = overrides;
   const session = createTestSession();
   if (boardViewMode === "historicalView") showTestArchive(session);
@@ -98,24 +97,34 @@ function harness(
     session.boardView.selectMove(game, 0);
     assert.equal(session.boardView.isScrubbing, true);
   }
-  session.transition({
-    phase: overrides.didConnect === false ? "invite" : "playing",
-    hasHistory,
-    mode,
-    isGameOver,
-    selectedProblem,
-    isWaitingForRematchResponse,
-  });
-  Object.assign(session, {
-    isReconnect: true,
-    didConnect: true,
-    isWaitingForInviteToGetAccepted: true,
-    currentInputs: [{ i: 0, j: 0, equals: () => false }],
-    resignedColor: Color.White,
-    winnerByTimerColor: Color.Black,
-    lastReactionTime: 123,
-    ...sessionOverrides,
-  });
+  if (mode === "onlinePlayer" || mode === "spectator") {
+    if (overrides.isReconnect ?? true) session.recoverPlayer(true);
+    session.admitOnlineBoard(mode);
+    if (overrides.didConnect ?? true) {
+      session.beginConnection(hasHistory);
+      session.completeConnection();
+    }
+  } else if (mode === "puzzle") session.selectPuzzle(required(selectedProblem));
+  else if (mode === "watch") session.openLocalBoard({ kind: "watch" });
+  else session.beginLocalMatch(mode);
+  if (isWaitingForRematchResponse) session.waitForRematch("requested");
+  if (overrides.winnerByTimerColor !== undefined) {
+    session.finishRound({
+      reason: "timer",
+      winner: overrides.winnerByTimerColor,
+    });
+    if (!isGameOver) session.deferResult();
+  } else if (isGameOver || overrides.wagerOutcomeAnimationAllowed) {
+    session.finishRound(
+      { reason: "resignation", winner: Color.Black },
+      overrides.wagerOutcomeAnimationAllowed,
+    );
+    if (!isGameOver) session.deferResult();
+  }
+  session.isWaitingForInviteToGetAccepted =
+    overrides.isWaitingForInviteToGetAccepted ?? true;
+  session.currentInputs = [{ i: 0, j: 0, equals: () => false }];
+  session.lastReactionTime = 123;
   const store = createGameControlsStore({
     duration: 60,
     progress: 0,
@@ -294,9 +303,6 @@ function harness(
     ) => {
       assert.equal(prepared.kind, "provisional");
       setGame(/** @type {FixtureGame} */ (prepared.gameModel));
-      session.transition({
-        mode: session.isWatchOnly ? "spectator" : "onlinePlayer",
-      });
       record("hydrate");
     },
     markMainGameContentReady: (/** @type {unknown[]} */ ...args) => {
@@ -322,7 +328,13 @@ function harness(
     ...controls,
     ...proposals,
     state: () => ({
-      ...session,
+      isReconnect: session.isReconnect,
+      didConnect: session.didConnect,
+      isWaitingForInviteToGetAccepted: session.isWaitingForInviteToGetAccepted,
+      currentInputs: session.currentInputs,
+      resignedColor: session.resignedColor,
+      winnerByTimerColor: session.winnerByTimerColor,
+      wagerOutcomeAnimationAllowed: session.wagerOutcomeAnimationAllowed,
       isOnlineGame: session.isOnlineGame,
       isWatchOnly: session.isWatchOnly,
       isGameWithBot: session.isGameWithBot,
@@ -437,7 +449,10 @@ test("completed puzzle replay skips instructions and puzzle restart keeps its ex
     ["render", "sounds"],
   );
 
-  const invalid = harness({ selectedProblem: { ...problem, fen: "invalid" } });
+  const invalid = harness({
+    mode: "puzzle",
+    selectedProblem: { ...problem, fen: "invalid" },
+  });
   const before = invalid.store.getSnapshot();
   invalid.resetToTheStartOfThePuzzle();
   assert.equal(invalid.store.getSnapshot(), before);
@@ -682,7 +697,6 @@ test("recovered resignations update the live result without replaying feedback o
         {
           boardViewMode: historical ? "historicalView" : "activeLive",
           isGameOver: false,
-          winnerByTimerColor: undefined,
           wagerOutcomeAnimationAllowed: true,
         },
         { hydration },
@@ -716,7 +730,6 @@ test("local resignation uses the active side for pass-and-play and the player si
       mode: isGameWithBot ? "bot" : "local",
       isGameOver: false,
       playerSideColor: Color.Black,
-      winnerByTimerColor: undefined,
     });
     h.didClickConfirmResignButton();
     assert.equal(
@@ -747,8 +760,6 @@ test("live timer results follow the winner's color once and hydration stays sile
           playerSideColor,
           mode: mode === "watch" ? "spectator" : "onlinePlayer",
           isGameOver: false,
-          winnerByTimerColor: undefined,
-          resignedColor: undefined,
         });
         h.handleVictoryByTimer(mode === "reconnect", winner);
         h.handleVictoryByTimer(false, winner);
@@ -770,8 +781,6 @@ test("a matching timer victory updates only the resignation marker", () => {
   for (const winner of [Color.White, Color.Black]) {
     const h = harness({
       isGameOver: false,
-      resignedColor: undefined,
-      winnerByTimerColor: undefined,
     });
     const loser = winner === Color.White ? Color.Black : Color.White;
     h.handleResignStatus(false, loser);
@@ -794,8 +803,6 @@ test("live results finish the game without repainting the selected earlier move"
     const h = harness({
       isGameOver: false,
       isScrubbing: true,
-      resignedColor: undefined,
-      winnerByTimerColor: undefined,
     });
     h.connection.getRematchSeriesDescriptor = () => ({
       matches: [{ isActiveMatch: true, isPendingResponse: false }],
@@ -824,8 +831,6 @@ test("live results finish the game without repainting the selected earlier move"
 test("deferring a result hides live actions and clears input without announcing a winner", () => {
   const h = harness({
     isGameOver: false,
-    winnerByTimerColor: undefined,
-    resignedColor: undefined,
   });
   const dispatch = h.store.dispatchGameControls;
   dispatch({ type: "showVictoryClaim" });
@@ -935,8 +940,6 @@ test("a successful timer response alone cannot finish the current or replacement
   for (const rematch of [false, true]) {
     const h = harness({
       isGameOver: false,
-      winnerByTimerColor: undefined,
-      resignedColor: undefined,
     });
     assert.equal(h.didClickClaimVictoryByTimerButton(), true);
     if (rematch) h.connection.getActiveMatchId = () => "live1";
@@ -1091,7 +1094,7 @@ test("an approved rematch keeps play actions hidden until the opponent's board a
 });
 
 test("reconnecting to an incomplete rematch keeps the installed round's seat and result", () => {
-  const h = harness({ winnerByTimerColor: undefined });
+  const h = harness();
   h.boardView.installLiveMatch("previous");
   const host = match("own", "black");
   for (const previous of ["previous", "live"]) {

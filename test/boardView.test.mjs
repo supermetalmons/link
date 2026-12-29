@@ -149,7 +149,7 @@ test("repainting always reads the selected position and only shows the result of
   const view = session.boardView;
   const live = opening();
   const archived = opening(5);
-  session.winnerByTimerColor = Color.Black;
+  session.finishRound({ reason: "timer", winner: Color.Black });
   view.installLiveMatch("live");
   showTestArchive(session);
   view.showArchive({ ...required(view.archive), game: archived });
@@ -218,7 +218,7 @@ test("repainting always reads the selected position and only shows the result of
   assert.equal(view.isLivePosition, false);
   view.showLive();
   view.retainLiveResult(session);
-  session.clearInputsAndResult();
+  session.resetRound();
   position.setNewBoard();
   assert.deepEqual(events.slice(0, 3), [
     ["squares", live],

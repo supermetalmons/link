@@ -1,4 +1,7 @@
-import type { HistoricalMatchPair } from "./game-sessions.js";
+import {
+  isMoveHistoryPrefix,
+  type HistoricalMatchPair,
+} from "./game-sessions.js";
 import type { PlayerColor } from "./ids.js";
 import {
   type MatchRules,
@@ -23,6 +26,7 @@ export function replayMoves<Move extends { kind: "complete" }>(
     start?: Record<PlayerColor, number>;
     current?: () => boolean;
     onMove?: (color: PlayerColor, output: Move) => void;
+    onInvalid?: (inputFen: string) => void;
     acceptWinner?: (winner: PlayerColor) => boolean;
   } = {},
 ): boolean {
@@ -42,7 +46,10 @@ export function replayMoves<Move extends { kind: "complete" }>(
     const input = moves[color][cursor[color]];
     if (input === undefined || input === "") return false;
     const output = game.playFen(input);
-    if (output.kind !== "complete") return false;
+    if (output.kind !== "complete") {
+      options.onInvalid?.(input);
+      return false;
+    }
     cursor[color]++;
     options.onMove?.(color, output);
   }
@@ -63,15 +70,47 @@ type ReconstructedMatch<Game> = {
   blackMovesCount: number;
 };
 
+export type LiveReplayPrefix<Game> = {
+  snapshot: HistoricalMatchPair;
+  game: Omit<ReconstructedMatch<Game>, "hostColor">;
+  needsUndoHistory?: (game: Game, input: string) => boolean;
+};
+
+function continuesPair(
+  previous: HistoricalMatchPair,
+  pair: HistoricalMatchPair,
+) {
+  const { hostMatch, guestMatch } = pair;
+  return (
+    previous.matchId === pair.matchId &&
+    previous.hostPlayerId === pair.hostPlayerId &&
+    previous.guestPlayerId === pair.guestPlayerId &&
+    hostMatch &&
+    guestMatch &&
+    previous.hostMatch?.color === hostMatch.color &&
+    previous.guestMatch?.color === guestMatch.color &&
+    isMoveHistoryPrefix(
+      previous.hostMatch.flatMovesString,
+      hostMatch.flatMovesString,
+    ) &&
+    isMoveHistoryPrefix(
+      previous.guestMatch.flatMovesString,
+      guestMatch.flatMovesString,
+    )
+  );
+}
+
 export function reconstructMatch<Game extends Position<Game>>(
-  { hostMatch, guestMatch }: HistoricalMatchPair,
+  pair: HistoricalMatchPair,
   rules: Pick<MatchRules, "resolveMatch"> & {
     Game: { fromFen(fen: string): Game | undefined };
     create: (variant: string) => Game;
   },
   mode: "archive" | "live" | "transition",
   onScore?: () => void,
+  livePrefix?: LiveReplayPrefix<Game>,
 ): ReconstructedMatch<Game> | null {
+  const { hostMatch, guestMatch } = pair;
   function parse(fen: string | undefined) {
     try {
       return fen ? rules.Game.fromFen(fen) : undefined;
@@ -130,16 +169,35 @@ export function reconstructMatch<Game extends Position<Game>>(
       for (const seat of seats) {
         const white = seat === "black" ? guestMoves : hostMoves;
         const black = seat === "black" ? hostMoves : guestMoves;
-        const game = rules.create(variant);
+        const prefix =
+          mode === "live" &&
+          variants.size === 1 &&
+          livePrefix?.game.gameModel.variant === variant &&
+          livePrefix.game.gameModel.winner === undefined &&
+          continuesPair(livePrefix.snapshot, pair)
+            ? livePrefix
+            : undefined;
+        const game = prefix?.game.gameModel ?? rules.create(variant);
         const unseen = new Set(saved);
         const observe = () => {
           if (unseen.size) unseen.delete(game.toFen());
         };
         if (mode !== "live") observe();
+        let missingTakeback = false;
         const complete = replayMoves(
           game,
           { white, black },
           {
+            ...(prefix && {
+              start: {
+                white: prefix.game.whiteMovesCount,
+                black: prefix.game.blackMovesCount,
+              },
+              onInvalid: (inputFen) => {
+                missingTakeback =
+                  prefix.needsUndoHistory?.(game, inputFen) ?? false;
+              },
+            }),
             ...(mode !== "live" && { onMove: observe }),
             acceptWinner: (winner) =>
               host?.variant === variant &&
@@ -147,6 +205,9 @@ export function reconstructMatch<Game extends Position<Game>>(
               (seat === winner ? hostMatch : guestMatch).fen === game.toFen(),
           },
         );
+        // A position restored from FEN lacks takebacks before the cursor.
+        if (missingTakeback)
+          return reconstructMatch(pair, rules, mode, onScore);
         if (game.winner !== undefined) onScore?.();
         if (!complete) continue;
         const exact = saved.includes(game.toFen());

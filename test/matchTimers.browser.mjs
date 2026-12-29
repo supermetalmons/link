@@ -559,6 +559,52 @@ for (const claim of [false, true]) {
   );
 }
 
+test(
+  "a spectator can retry a timer result when the repaired clocks disagree",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    const { hostMatch, ended, guestMatch } = claimedTurn();
+    const disputed = { ...guestMatch, timer: ended.timer };
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        publishMatch({
+          revision: 2,
+          hostMatch: {
+            ...hostMatch,
+            timer: {
+              state: "running",
+              turnNumber: 1,
+              deadlineAtMs: Date.now() - 5000,
+            },
+          },
+          guestMatch: disputed,
+        });
+        const retry = page.getByRole("button", {
+          name: "Retry Loading Result",
+          exact: true,
+        });
+        await retry.waitFor({ timeout: 7000 });
+        await assertResultPending(page);
+        const victory = page.locator('image[href$="/victory.webp"]');
+        assert.equal(await victory.count(), 0);
+        const repair = await holdMatchRepair(page);
+        await retry.click();
+        await withinDeadline(repair.requested, 2500);
+        await retry.waitFor({ state: "hidden" });
+        await repair.respond({ revision: 3, hostMatch: ended, guestMatch });
+        await victory.waitFor({ state: "attached", timeout: 4000 });
+        assert.equal(await retry.count(), 0);
+      },
+      {
+        spectator: true,
+        healthyCoreSockets: true,
+        initialMatch: { hostMatch: null, guestMatch: disputed },
+      },
+    );
+  },
+);
+
 for (const scenario of ["player", "spectator", "reopen"]) {
   const reopen = scenario === "reopen";
   test(

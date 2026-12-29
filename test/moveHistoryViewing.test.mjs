@@ -88,7 +88,8 @@ function harness({
   });
   /** @type {Array<[string, ...unknown[]]>} */
   const events = [];
-  session.transition({ mode: online ? "onlinePlayer" : "local" });
+  if (online) session.openInvite(false);
+  else session.beginLocalMatch("local");
   session.boardRenderSessionId = 1;
   assert.ok(session.boardView.selectMove(liveGame, 0));
   const earlierGame = required(session.boardView.displayedGame(liveGame));
@@ -355,7 +356,7 @@ test("one recovered seat cannot reverse the rest of the navigator", () => {
 
 test("a spectator awaiting live player IDs opens the archive on the seat shown in the navigator", () => {
   const h = harness({ historical: false, flipped: false });
-  h.session.transition({ mode: "spectator" });
+  h.session.admitOnlineBoard("spectator");
   const matchId = "match-1";
   const pair = { ...h.pair, matchId };
   const sides = () => h.navigator().map((item) => item.playerIsWhite);
@@ -470,7 +471,7 @@ for (const hostColor of [MonsRules.Color.White, MonsRules.Color.Black]) {
         assert.deepEqual(scores(), expected);
 
         if (playerIsWhite) {
-          h.session.transition({ mode: "spectator" });
+          h.session.admitOnlineBoard("spectator");
           const pair = {
             ...h.pair,
             ...canonicalScoreMatchPair(),
@@ -542,7 +543,7 @@ test("the navigator uses the final score as soon as the next round is approved, 
 
 test("the navigator keeps a missed final score across archive switches while a rematch loads", () => {
   const h = harness({ historical: false });
-  h.session.transition({ mode: "spectator" });
+  h.session.admitOnlineBoard("spectator");
   const matchId = "match-1";
   h.boardView.installLiveMatch(matchId);
   const pair = { ...h.pair, ...canonicalScoreMatchPair(), matchId };

@@ -844,7 +844,7 @@ test("timer and surrender echoes preserve pending moves until the board accepts 
     );
     assert.deepEqual(h.board.own, timer);
     assert.equal(h.board.awaitingResult, true);
-    assert.ok(h.deliveries.at(-1)?.repair);
+    assert.equal(h.deliveries.at(-1)?.replay?.kind, "repair");
     assert.equal(h.journal.hasPendingMoves, true);
     assert.equal(h.journal.confirmationVersion, 0);
     assert.equal(h.journal.latest.flatMovesString, local.flatMovesString);

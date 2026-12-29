@@ -4,6 +4,7 @@ import {
 } from "./fixtures/completedMatchPair.mjs";
 import assert from "node:assert/strict";
 import { browserTest as test } from "./support/browserTest.ts";
+import { countMoveHistory } from "@mons/shared/game-sessions";
 import { Game } from "mons-rules";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import {
@@ -258,6 +259,165 @@ const liveRecovery = {
   skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
   timeout: 30_000,
 };
+
+function savedRound() {
+  const { hostMatch, guestMatch } = canonicalScoreMatchPair({
+    hostColor: "black",
+    completed: false,
+  });
+  const moves =
+    countMoveHistory(hostMatch.flatMovesString) +
+    countMoveHistory(guestMatch.flatMovesString);
+  return { hostMatch, guestMatch, moves };
+}
+
+/**
+ * @param {import("./support/gameFixture.ts").LoadingFixtureContext} room
+ * @param {number} moves
+ */
+async function observeReplay(
+  { page, bootstrapRequested, bootstrapGate, coreSocketsReady },
+  moves,
+) {
+  await withinDeadline(bootstrapRequested.promise);
+  const probe = await page.evaluateHandle(async () => {
+    const { createGameModelForStoredVariant } =
+      await import("/src/game/gameVariants.ts");
+    /** @type {Game} */
+    const prototype = Object.getPrototypeOf(
+      createGameModelForStoredVariant("Classic"),
+    );
+    const play = prototype.playFen;
+    let calls = 0;
+    prototype.playFen = function (input) {
+      calls++;
+      return play.call(this, input);
+    };
+    return () => calls;
+  });
+  bootstrapGate.resolve();
+  await withinDeadline(coreSocketsReady);
+  return {
+    replayed: () => probe.evaluate((read) => read()),
+    history: () =>
+      page.evaluate(async (index) => {
+        const { getFenForMoveHistoryIndex } =
+          await import("/src/game/gameController.ts");
+        return [
+          getFenForMoveHistoryIndex(index),
+          getFenForMoveHistoryIndex(index + 1),
+        ];
+      }, moves),
+  };
+}
+
+/** @param {import("playwright").Page} page */
+function reconnectSpectator(page) {
+  return page.evaluate(async (id) => {
+    const { connection } = await import("/src/connection/connection.ts");
+    connection.signInIfNeededAndConnectToGame(id, false);
+  }, inviteId);
+}
+
+test(
+  "a spectator reconnect advances the current board without rebuilding its history",
+  liveRecovery,
+  async () => {
+    const { hostMatch, guestMatch, moves } = savedRound();
+    await fixture(
+      async (room) => {
+        const { page, nextMatchSocket } = room;
+        const { replayed, history } = await observeReplay(room, moves);
+        assert.equal(await replayed(), 0);
+        let revision = 1;
+        await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+          route.fulfill({
+            json: {
+              ...bootstrap,
+              viewer: { ...bootstrap.viewer, role: "watch", actorUid: null },
+              metadata: { ...bootstrap.metadata, hostColor: "black" },
+              match: { ...bootstrap.match, hostMatch, guestMatch, revision },
+            },
+          }),
+        );
+        const reconnect = async () => {
+          revision++;
+          const ready = nextMatchSocket();
+          await reconnectSpectator(page);
+          await withinDeadline(ready, 4000);
+          await waitForRevision(page, revision);
+          assert.deepEqual(await history(), [hostMatch.fen, null]);
+          return replayed();
+        };
+        const advanced = await reconnect();
+        const unchanged = await reconnect();
+        assert.deepEqual(
+          { advanced, unchanged: unchanged - advanced },
+          { advanced: 2 * moves, unchanged: 0 },
+        );
+      },
+      {
+        spectator: true,
+        holdBootstrap: true,
+        healthyCoreSockets: true,
+        initialMetadata: { hostColor: "black" },
+        initialMatch: {
+          hostMatch: record("black"),
+          guestMatch: record("white"),
+        },
+      },
+    );
+  },
+);
+
+test(
+  "a saved round replays at most once per connection and keeps pending moves separate",
+  liveRecovery,
+  async () => {
+    const { hostMatch, guestMatch, moves } = savedRound();
+    /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
+    const sent = Promise.withResolvers();
+    await fixture(
+      async (room) => {
+        const { page, reconnectHost, publishMatch } = room;
+        const { replayed, history } = await observeReplay(room, moves);
+        await page
+          .getByRole("button", { name: "Resign", exact: true })
+          .waitFor();
+        assert.equal(await replayed(), moves);
+        await reconnectHost({ revision: 2 });
+        await waitForRevision(page, 2);
+        assert.ok((await replayed()) <= 2 * moves);
+
+        await page.locator('.board-rect[x="700"][y="800"]').click();
+        await page.locator('.board-rect[x="700"][y="700"]').click();
+        const command = await withinDeadline(sent.promise, 4000);
+        const [move, pendingFen] = present(command.actions[0]);
+        assert.equal(move, "l2,3;l3,3");
+        await reconnectHost({ revision: 3 });
+        await waitForRevision(page, 3);
+        assert.equal(await page.evaluate(hasPendingMoveJournal), true);
+        assert.deepEqual(await history(), [hostMatch.fen, pendingFen]);
+
+        publishMatch({
+          revision: 4,
+          guestMatch: { ...guestMatch, status: "surrendered" },
+        });
+        await page
+          .getByRole("button", { name: "Play Again", exact: true })
+          .waitFor({ timeout: 4000 });
+        assert.deepEqual(await history(), [hostMatch.fen, null]);
+      },
+      {
+        holdBootstrap: true,
+        healthyCoreSockets: true,
+        initialMetadata: { hostColor: "black" },
+        initialMatch: { hostMatch, guestMatch },
+        onMove: sent.resolve,
+      },
+    );
+  },
+);
 
 for (const correction of [
   "repair",
@@ -1507,13 +1667,7 @@ for (const { name, archive, partial, reconnectAgain } of [
               },
             }),
           );
-          const reconnect = () =>
-            page.evaluate(async (id) => {
-              const { connection } =
-                await import("/src/connection/connection.ts");
-              connection.signInIfNeededAndConnectToGame(id, false);
-            }, inviteId);
-          await reconnect();
+          await reconnectSpectator(page);
           if (repair) {
             await withinDeadline(repair.requested);
             const pending = await state();
@@ -1522,7 +1676,7 @@ for (const { name, archive, partial, reconnectAgain } of [
             await openArchive();
             if (reconnectAgain) {
               snapshot = { ...pair, revision: 2 };
-              await reconnect();
+              await reconnectSpectator(page);
             } else await repair.respond({ ...pair, revision: 2 });
           }
           await page.waitForFunction((id) => {

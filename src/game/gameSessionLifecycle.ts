@@ -1,3 +1,4 @@
+import type { Color } from "mons-rules";
 import type { BoardRenderer } from "./board";
 import type { RouteState } from "../navigation/routeState";
 import { INVALID_SNAPSHOT_ROUTE_ERROR } from "../session/sessionErrors";
@@ -35,7 +36,7 @@ interface SessionEffects {
   setCurrentWagerMatch(matchId: null): void;
   setupBotStrength(): void;
   installSeed(route: RouteState): void;
-  loadSnapshot(fen: string): { isGameOver: boolean } | null;
+  loadSnapshot(fen: string): { winner: Color | undefined } | null;
   initializeLocalSeries(): void;
   renderPieces(): void;
   updateSquareTypes(): void;
@@ -64,11 +65,7 @@ export function createGameSessionLifecycle(
     if (mode === "invite") {
       const waiting = automatch || board.hasMonsBoardDisplayAnimationRunning();
       if (waiting) session.boardView.showWaiting();
-      session.transition({
-        mode: "onlinePlayer",
-        phase: automatch ? "automatch" : "invite",
-      });
-      session.isWaitingForInviteToGetAccepted = automatch;
+      session.openInvite(automatch);
       if (automatch) board.runMonsBoardAsDisplayWaitingAnimation();
       else if (!waiting) effects.updateSquareTypes();
     } else {
@@ -83,15 +80,12 @@ export function createGameSessionLifecycle(
       if (lobby) effects.initializeLocalSeries();
       effects.renderPieces();
       effects.updateSquareTypes();
-      if (!lobby) session.didStartLocalGame = true;
-      session.transition({
-        phase: lobby ? "lobby" : snapshot ? "snapshot" : "playing",
-        isGameOver: snapshot?.isGameOver ?? false,
-      });
-      if (mode === "watch") {
-        session.transition({ mode: "watch" });
-        effects.scheduleWatchAutomove();
-      }
+      session.openLocalBoard(
+        snapshot
+          ? { kind: "snapshot", winner: snapshot.winner }
+          : { kind: lobby ? "lobby" : "watch" },
+      );
+      if (mode === "watch") effects.scheduleWatchAutomove();
     }
 
     board.setupGameInfoElements(mode === "invite");
@@ -167,8 +161,7 @@ export function createGameSessionLifecycle(
       effects.batch(() => {
         effects.initializeLocalSeries();
         effects.dismissNotificationBanner();
-        session.didStartLocalGame = true;
-        session.transition({ phase: "playing" });
+        session.startLocalPlay();
       });
     }
     session.currentInputs = [];

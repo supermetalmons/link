@@ -46,7 +46,10 @@ export type LiveMatchUpdate = {
   snapshot: MatchSyncSnapshot;
   actorUid: string | null;
   ownChange: "advanced" | "updated" | null;
-  repair?: TrustedMatchPairGame;
+  replay?:
+    | { kind: "initial"; takeGame: () => TrustedMatchPairGame | null }
+    | { kind: "repair"; game: TrustedMatchPairGame };
+  confirmedResult?: true;
 };
 
 export interface Invite extends Omit<

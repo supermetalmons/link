@@ -82,13 +82,14 @@ function clickEndMatch(
   const session = createTestSession();
   if (historical) showTestArchive(session);
   else if (waiting) session.boardView.showWaiting();
-  session.transition({
-    mode: "onlinePlayer",
-    isGameOver: !waiting,
-    isWaitingForRematchResponse: waiting,
-  });
-  session.isReconnect = reconnecting;
-  session.didConnect = !reconnecting;
+  session.openInvite(false);
+  if (reconnecting) session.recoverPlayer(true);
+  else {
+    session.beginConnection(true);
+    session.completeConnection();
+  }
+  if (waiting) session.waitForRematch("discovered");
+  else session.finishRound({ reason: "score", winner: "white" });
   const store = createGameControlsStore({
     duration: 60,
     progress: 0,

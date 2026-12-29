@@ -1,7 +1,9 @@
-import type * as MonsRules from "mons-rules";
+import * as MonsRules from "mons-rules";
+import { getTrustedGameFromMatchPair } from "./historicalMatchModels";
 import type { GameSessionState } from "./gameSessionState";
 import type {
   HistoricalMatchPair,
+  Match,
   TrustedMatchPairGame,
 } from "../connection/connectionModels";
 export type InitialGameHydration =
@@ -32,13 +34,42 @@ type MatchHydrationDependencies = {
   triggerMoveHistoryPopupReload(): void;
 };
 
+export const gameModelFromFen = (fen: unknown): MonsRules.Game | null => {
+  if (typeof fen !== "string") {
+    return null;
+  }
+  try {
+    return MonsRules.Game.fromFen(fen) ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export function createMatchHydration(deps: MatchHydrationDependencies) {
   const { remoteMoveSync, session } = deps;
   function showVerifiedMoveHistory(): void {
-    session.transition({ hasHistory: true });
+    session.verifyHistory();
     if (session.boardView.historyOpen && !session.boardView.archive) {
       deps.triggerMoveHistoryPopupReload();
     }
+  }
+
+  function prepareInitialGameHydration(
+    match: Match,
+    pair: HistoricalMatchPair,
+    takeGame?: () => TrustedMatchPairGame | null,
+  ): InitialGameHydration | null {
+    if (session.isReconnect || session.isWatchOnly) {
+      const trustedGame = takeGame
+        ? takeGame()
+        : getTrustedGameFromMatchPair(pair);
+      return trustedGame ? { kind: "trusted", trustedGame, pair } : null;
+    }
+
+    const provisionalGame = gameModelFromFen(match.fen);
+    return provisionalGame
+      ? { kind: "provisional", gameModel: provisionalGame }
+      : null;
   }
 
   function installInitialGameHydration(
@@ -46,27 +77,16 @@ export function createMatchHydration(deps: MatchHydrationDependencies) {
     hydration: InitialGameHydration,
   ): void {
     const previous = deps.game;
-    const resigned = session.resignedColor;
     if (hydration.kind === "provisional") {
       deps.installCurrentGameModel(hydration.gameModel);
     } else {
       installTrustedGameForMatch(matchId, hydration.trustedGame);
     }
-    session.clearInputsAndResult();
-    if (deps.game.winner === undefined && hydration.kind === "trusted")
-      session.resignedColor = deps.getHistoricalResignedColor(
-        matchId,
-        hydration.pair,
-      );
-    const isGameOver =
-      deps.game.winner !== undefined || session.resignedColor !== undefined;
-    session.wagerOutcomeAnimationAllowed &&=
-      session.didConnect &&
-      session.boardView.liveMatchId === matchId &&
-      isGameOver &&
-      resigned === session.resignedColor &&
-      previous.toFen() === deps.game.toFen();
-    session.transition({ isGameOver });
+    const resigned =
+      deps.game.winner === undefined && hydration.kind === "trusted"
+        ? deps.getHistoricalResignedColor(matchId, hydration.pair)
+        : undefined;
+    session.restoreRound(matchId, previous, deps.game, resigned);
   }
 
   function installTrustedGameForMatch(
@@ -80,5 +100,9 @@ export function createMatchHydration(deps: MatchHydrationDependencies) {
       trustedGame.blackMovesCount,
     );
   }
-  return { installInitialGameHydration, showVerifiedMoveHistory };
+  return {
+    prepareInitialGameHydration,
+    installInitialGameHydration,
+    showVerifiedMoveHistory,
+  };
 }

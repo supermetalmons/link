@@ -1,6 +1,9 @@
 import * as MonsRules from "mons-rules";
 import type { ViewedRematch } from "./boardView";
-import { reconstructMatch } from "@mons/shared/match-replay";
+import {
+  reconstructMatch,
+  type LiveReplayPrefix,
+} from "@mons/shared/match-replay";
 import { movesFromFlatString } from "@mons/shared/match-protocol";
 import type {
   HistoricalMatchPair,
@@ -29,8 +32,9 @@ export const movesArrayFromFlatString = (value: unknown): string[] =>
 export const getTrustedGameFromMatchPair = (
   pair: HistoricalMatchPair,
   onScore?: () => void,
+  livePrefix?: LiveReplayPrefix<MonsRules.Game>,
 ): TrustedMatchPairGame | null =>
-  reconstructMatch(pair, rules, "live", onScore);
+  reconstructMatch(pair, rules, "live", onScore, livePrefix);
 
 function withArchiveSeats(
   pair: HistoricalMatchPair,

@@ -56,9 +56,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
   const { Board, connection, matchTimers, rematchViewing, session } = deps;
   function setGameLoadStatus(status: "not-found" | "retrying" | "unavailable") {
     return deps.batchGameControlsUpdates(() => {
-      session.isWaitingForInviteToGetAccepted = false;
-      session.isReconnect = true;
-      session.didConnect = false;
+      session.reportLoadFailure(status);
       if (status !== "retrying") {
         rematchViewing.cancelPendingSelection();
         Board.stopMonsBoardAsDisplayAnimations();
@@ -67,7 +65,6 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
         Board.hideTimerCountdownDigits();
         deps.hideTimerButtons();
       }
-      session.transition({ loadStatus: status });
       deps.markMainGameError();
     });
   }
@@ -86,8 +83,6 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       deps.clearBoardViewInputs();
       const shouldRenderLiveBoard =
         !deps.shouldPreserveHistoricalViewForCurrentInvite(matchId);
-      session.isReconnect = true;
-      session.didConnect = false;
       const installed = session.boardView.liveMatchId;
       const previous = previousMatchId ?? installed;
       const changedRound = previous !== null && previous !== matchId;
@@ -98,9 +93,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
         paired && installed !== null && (installed !== matchId || changedSeat);
       const wasWatching = session.isWatchOnly;
       if (!awaitingReplacement) deps.playerSideColor = match.color;
-      if (paired)
-        session.admitOnlineBoard("onlinePlayer", changedRound, changedSeat);
-      else session.transition({ mode: "onlinePlayer", loadStatus: "ready" });
+      session.recoverPlayer(paired, changedRound, changedSeat);
       if (wasWatching || awaitingReplacement || session.boardView.archive)
         Board.recalculateDisplayNames();
       const recoveredGame = paired ? null : deps.gameModelFromFen(match.fen);
@@ -127,7 +120,7 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
         Board.setBoardFlipped(deps.activeBoardShouldBeFlipped());
       }
       if (deps.game.winner !== undefined) {
-        session.transition({ isGameOver: true });
+        session.finishRound({ reason: "score", winner: deps.game.winner });
         Board.hideTimerCountdownDigits();
       }
       deps.verifyMovesIfNeeded(matchId, match.flatMovesString, match.color);

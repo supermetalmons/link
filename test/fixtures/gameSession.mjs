@@ -2,6 +2,14 @@ import { Game } from "mons-rules";
 import { GameSessionState } from "../../src/game/gameSessionState.ts";
 import { canonicalMatch } from "./canonicalData.mjs";
 
+export const testProblem = {
+  id: "old-problem",
+  icon: "",
+  label: "Lesson",
+  fen: "old",
+  description: "",
+};
+
 export function createTestSession() {
   return new GameSessionState({
     mode: "home",

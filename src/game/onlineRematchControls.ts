@@ -36,7 +36,7 @@ export function createOnlineRematchControls(controls: RematchControls) {
         session.isWaitingForRematchResponse &&
         session.didConnect &&
         session.boardView.liveMatchId !== null;
-      session.transition({ isWaitingForRematchResponse: false, ending: false });
+      session.clearRematch();
       if (
         session.boardViewMode === "waitingLive" &&
         (session.isGameOver || queuedProposal)
@@ -52,8 +52,7 @@ export function createOnlineRematchControls(controls: RematchControls) {
       !connection.sendEndMatchIndicator(session.isWaitingForRematchResponse)
     )
       return false;
-    if (session.isWaitingForRematchResponse)
-      session.transition({ ending: true });
+    if (session.isWaitingForRematchResponse) session.endPendingRematch();
     else didReceiveRematchesSeriesEndIndicator();
     return true;
   }

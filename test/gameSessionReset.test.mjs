@@ -1,5 +1,5 @@
 import { required } from "./fixtures/canonicalData.mjs";
-import { showTestArchive } from "./fixtures/gameSession.mjs";
+import { showTestArchive, testProblem } from "./fixtures/gameSession.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -14,13 +14,6 @@ const { GameSessionState } = await import("../src/game/gameSessionState.ts");
 const { createGameSessionHost, createGameSessionLifecycle } =
   await import("../src/game/gameSessionLifecycle.ts");
 
-const oldProblem = {
-  id: "old-problem",
-  icon: "",
-  label: "Lesson",
-  fen: "old",
-  description: "",
-};
 const oldSelection = { i: 0, j: 1, equals: () => false };
 
 /** @typedef {import("../src/connection/connectionModels.ts").MatchWagerState} Wager */
@@ -165,7 +158,9 @@ function harness({
       installSeed: (route) => events.push(["apply-seed", route]),
       loadSnapshot(fen) {
         events.push(["load-snapshot", fen]);
-        return snapshotValid ? { isGameOver: snapshotFinished } : null;
+        return snapshotValid
+          ? { winner: snapshotFinished ? "white" : undefined }
+          : null;
       },
       initializeLocalSeries: () => events.push(["local-history"]),
       dismissNotificationBanner: () => events.push(["dismiss-banner"]),
@@ -212,11 +207,8 @@ for (const action of /** @type {const} */ (["go", "disposeGameSession"])) {
     for (const mode of /** @type {const} */ (["bot", "puzzle"])) {
       const h = harness();
       await h.go(home);
-      h.session.transition({
-        mode,
-        selectedProblem: oldProblem,
-        phase: "playing",
-      });
+      if (mode === "puzzle") h.session.selectPuzzle(testProblem);
+      else h.session.beginLocalMatch("bot");
       const before = h.controlsStore.getSnapshot().context;
       assert.equal(before.isOnlineGame, false);
       assert.equal(before.isWatchOnly, false);
@@ -224,7 +216,7 @@ for (const action of /** @type {const} */ (["go", "disposeGameSession"])) {
       assert.equal(before.puzzleMode, mode === "puzzle");
       assert.equal(
         before.selectedPuzzleId,
-        mode === "puzzle" ? oldProblem.id : null,
+        mode === "puzzle" ? testProblem.id : null,
       );
       await h[action](home);
       const after = h.controlsStore.getSnapshot().context;
@@ -248,12 +240,9 @@ test("restarting the same route replaces the controller and its session state", 
   const old = first.session;
   showTestArchive(old);
   old.boardView.openHistory();
-  old.transition({
-    mode: "spectator",
-    isWaitingForRematchResponse: true,
-    selectedProblem: oldProblem,
-    isGameOver: true,
-  });
+  old.admitOnlineBoard("spectator");
+  old.finishRound({ reason: "score", winner: "white" });
+  old.waitForRematch("discovered");
   old.beginReconnect("old", 123);
   old.currentInputs.push(oldSelection);
   old.botScoreReactionPlayedTurns.add(1);
@@ -312,7 +301,8 @@ test("reconnect attempts share a cooldown only within the same invite and sessio
 test("disposal releases subscriptions and resets controls once with the outgoing session ID", async () => {
   const h = harness();
   await h.go(invite("old"));
-  h.session.transition({ mode: "spectator", isGameOver: true });
+  h.session.admitOnlineBoard("spectator");
+  h.session.finishRound({ reason: "score", winner: "white" });
   h.publishWager({ state: "agreed" });
   const old = h.session;
   h.events.length = 0;
@@ -371,7 +361,8 @@ test("late wager and control notifications cannot affect the next route", async 
   const current = h.controlsStore.getSnapshot();
   h.events.length = 0;
   h.observedSnapshots.length = 0;
-  old.transition({ mode: "watch", isGameOver: true });
+  old.openLocalBoard({ kind: "watch" });
+  old.finishRound({ reason: "score", winner: "white" });
   old.refreshControls();
   stale({ state: "settled" });
   assert.deepEqual(h.events, []);
@@ -390,7 +381,7 @@ test("automatch handoff transfers only the waiting invite ID to one new session"
     cancellation: Promise.resolve(),
   };
   old.isWaitingForInviteToGetAccepted = true;
-  old.transition({ phase: "automatch" });
+  old.showInvitePhase("automatch");
   assertRouteControls(h.presentation(), "automatch");
   h.events.length = 0;
   const waitingInviteId = h.disposeGameSession(automatchTarget);
@@ -432,7 +423,7 @@ test("automatch handoff transfers only the waiting invite ID to one new session"
 test("an immediate match keeps the loading animation and clears queue controls", async () => {
   const h = harness({ waiting: true });
   await h.go(home);
-  h.session.transition({ phase: "automatch" });
+  h.session.showInvitePhase("automatch");
   h.session.pendingAutomatch = resolvedAutomatch;
   const waitingInviteId = h.disposeGameSession(automatchTarget);
   assert.equal(waitingInviteId, undefined);
@@ -446,7 +437,7 @@ test("direct route replacement carries waiting only when joining the queued invi
   for (const skipAutojoin of [false, true]) {
     const h = harness({ waiting: true });
     await h.go(home);
-    h.session.transition({ phase: "automatch" });
+    h.session.showInvitePhase("automatch");
     h.session.pendingAutomatch = resolvedAutomatch;
     h.session.isWaitingForInviteToGetAccepted = true;
     await h.go(automatchTarget, skipAutojoin);
@@ -470,7 +461,7 @@ test("unrelated routes drop automatch waiting even when the request has resolved
   ]) {
     const h = harness({ waiting: true });
     await h.go(home);
-    h.session.transition({ phase: "automatch" });
+    h.session.showInvitePhase("automatch");
     h.session.pendingAutomatch = resolvedAutomatch;
     h.session.isWaitingForInviteToGetAccepted = true;
     assert.equal(h.disposeGameSession(target), undefined);
@@ -797,7 +788,8 @@ for (const preserve of [false, true]) {
     await h.go(home);
     h.session.pendingAutomatch = preserve ? resolvedAutomatch : null;
     h.session.isWaitingForInviteToGetAccepted = preserve;
-    h.session.transition({ mode: "watch", phase: "automatch" });
+    h.session.openLocalBoard({ kind: "watch" });
+    h.session.showInvitePhase("automatch");
     const { timer } = h.presentation().gameControls;
     h.controlsStore.updatePresentation({
       gameControls: {
@@ -866,6 +858,11 @@ test("a winning snapshot is finished on its first controls publication", async (
   const snapshot = h.controlsStore.getSnapshot();
   assert.deepEqual(h.observedSnapshots, [snapshot]);
   assert.equal(snapshot.context.isGameOver, true);
+  assert.deepEqual(h.session.roundResult, {
+    kind: "finished",
+    outcome: { reason: "score", winner: "white" },
+    animateWager: false,
+  });
   assert.equal(snapshot.presentation.moveHistoryVisible, true);
   const { gameControls } = snapshot.presentation;
   assert.equal(gameControls.primaryAction, "rematch");

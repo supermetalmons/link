@@ -22,6 +22,7 @@ import type {
 import { coversMovePosition, sameState } from "./moveJournal";
 import type { MoveDelivery } from "./moveDelivery";
 import type { MatchSyncChannel } from "./matchSyncChannel";
+import { sameReplayPair, type RoundReplay } from "./matchCompletion";
 import {
   reconcileRound,
   type AcceptedRound,
@@ -47,6 +48,7 @@ type BoardDependencies = {
 };
 
 export type RoundBoardState = RoundState & {
+  replay: RoundReplay;
   timer: RunningMatchTimer | null;
 };
 
@@ -564,8 +566,9 @@ export class LiveMatchBoard {
       if (this.deps.hasPendingEnd()) this.delivery?.requirePairForEnd();
       if (this.applied || !round.progress?.final) return;
       source = round.progress.final;
-      decision = reconcileRound(source);
-      if (decision.kind !== "finish") return;
+      const final = round.replay.inspect(source);
+      if (final.phase !== "completed") return;
+      decision = { kind: "finish", progress: round.progress, game: final.game };
     }
     const actor = actorUid ? playerMatch(source, actorUid) : null;
     const terminal = decision.kind === "finish";
@@ -633,18 +636,27 @@ export class LiveMatchBoard {
       !(snapshot.guestMatch && snapshot.guestPlayerId !== actorUid)
     )
       return;
-    const repair =
-      restorePlay && this.delivery?.hasPendingMoves
-        ? getTrustedGameFromMatchPair(snapshot)
-        : transition === "replace" || restorePlay
-          ? decision.game
-          : null;
+    let replay: LiveMatchUpdate["replay"];
+    if (transition === "replace" || restorePlay) {
+      const game =
+        restorePlay && this.delivery?.hasPendingMoves
+          ? getTrustedGameFromMatchPair(snapshot)
+          : round.replay.take(source);
+      if (game) replay = { kind: "repair", game };
+    } else if (
+      decision.game &&
+      (!last?.hostMatch || !last.guestMatch) &&
+      sameReplayPair(snapshot, source)
+    ) {
+      replay = { kind: "initial", takeGame: () => round.replay.take(snapshot) };
+    }
     const finished = services.didReceiveMatchUpdates(
       {
         snapshot,
         actorUid,
         ownChange,
-        ...(repair && { repair }),
+        ...(replay && { replay }),
+        ...(terminal && { confirmedResult: true }),
       },
       current,
     );
