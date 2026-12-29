@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@mons/shared": "file:shared",
-    "mons-rules": "0.4.13"
+    "mons-rules": "0.4.14"
   },
   "private": true
 }
