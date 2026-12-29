@@ -25,6 +25,27 @@ function runNode(options: string, ...args: string[]) {
   return { status: result.status, output: result.stdout + result.stderr };
 }
 
+test("the local multiplayer check rejects filters that skip the scenario", () => {
+  for (const filter of [
+    "--test-name-pattern=nonexistent",
+    '--test-"name-pattern"=nonexistent',
+  ]) {
+    const result = runNode(filter, "scripts/check-multiplayer.ts");
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Remove --test-name-pattern and retry/);
+  }
+});
+
+test("the local multiplayer check fails if a preload hides a test filter", () => {
+  const result = runNode(
+    "--test-name-pattern=nonexistent",
+    "--import=data:text/javascript,delete%20process.env.NODE_OPTIONS",
+    "scripts/check-multiplayer.ts",
+  );
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /The local multiplayer check did not run/);
+});
+
 test("browser reruns keep failures distinct across files", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "mons-rerun-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -92,6 +113,8 @@ test("the browser gate requires all selected cases from every suite", async (t) 
   assert.match(full.output, /ran-reconnect/);
   for (const filter of [
     "--test-name-pattern=^menu",
+    '--test-"name-pattern"=^menu',
+    '--test-"name\\-pattern"=^menu',
     "--test-skip-pattern=^reconnect",
     "--test-shard=2/2",
     `--test-rerun-failures="${join(dir, "reruns.json")}"`,

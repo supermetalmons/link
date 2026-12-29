@@ -19,7 +19,7 @@ type MatchRecoveryDependencies = {
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
     >,
-    "clearCooldown" | "setStash" | "update"
+    "clearCooldown" | "update"
   >;
   rematchViewing: Pick<
     ReturnType<typeof import("./rematchViewing").createRematchViewing>,
@@ -109,8 +109,6 @@ export function createMatchRecovery(deps: MatchRecoveryDependencies) {
       if (changedRound) deps.resetForOnlineRematch();
 
       if (!recoveredGame) {
-        if (match.timer.state !== "finished")
-          matchTimers.setStash(matchId, match.color, match.timer);
         if (shouldRenderLiveBoard && !awaitingReplacement)
           Board.updateEmojiAndAuraIfNeeded(match.emojiId, match.aura, false);
         return;

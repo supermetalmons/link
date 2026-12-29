@@ -684,6 +684,7 @@
     "movesFromFlatString",
     "parseGameFromMatchData",
     "resolveMatchOutcome",
+    "resolveSurrenderOrTimer",
     "selectLaterGame"
   ],
   "shared/match-replay.js": ["reconstructMatch", "replayMoves"],

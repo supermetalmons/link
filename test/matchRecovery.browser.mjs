@@ -5,6 +5,7 @@ import {
 import assert from "node:assert/strict";
 import { browserTest as test } from "./support/browserTest.ts";
 import { Game } from "mons-rules";
+import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import {
   bootstrap,
   deferred,
@@ -43,6 +44,29 @@ function hasPendingMoveJournal() {
     key.includes(":pending-moves:"),
   );
 }
+
+/** @param {import("playwright").Page} page @param {"resign_1" | "victory"} icon @param {string} score */
+async function assertResultByScore(page, icon, score, spectator = false) {
+  if (!spectator)
+    await page
+      .getByRole("button", { name: "Play Again", exact: true })
+      .waitFor({ timeout: 4000 });
+  const marker = page.locator(`image[href$="/${icon}.webp"]`);
+  await marker.waitFor({ timeout: 4000 });
+  const points = present(
+    await page.getByText(score, { exact: true }).boundingBox(),
+  );
+  assert.ok(
+    Math.abs(present(await marker.boundingBox()).y - points.y) < points.height,
+    `Expected the ${icon} marker beside the score of ${score}`,
+  );
+}
+
+const guestViewer = /** @type {const} */ ({
+  role: "guest",
+  actorUid: guestId,
+  automatchOperationId: null,
+});
 
 for (const spectator of [true, false]) {
   test(
@@ -88,6 +112,689 @@ for (const spectator of [true, false]) {
     },
   );
 }
+
+test(
+  "a scoring win with a trailing move from the loser shows Play Again without repair",
+  { smoke: true, skip: benchmark, timeout: 30_000 },
+  async () => {
+    const final = canonicalScoreMatchPair();
+    final.hostMatch.flatMovesString += "-l3,4;l2,3";
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("button", { name: "Resign", exact: true })
+          .waitFor();
+        publishMatch({ ...final, revision: 2 });
+        await assertResultByScore(page, "victory", "5");
+        await assertCanProposeRematch(page);
+      },
+      {
+        healthyCoreSockets: true,
+        holdMatchSnapshots: true,
+        initialMatch: canonicalScoreMatchPair({ completed: false }),
+      },
+    );
+  },
+);
+
+for (const extraMove of [false, true]) {
+  test(
+    extraMove
+      ? "an extra move after victory cannot block a corrected score"
+      : "a scoring win conflicting with a timer claim waits for a corrected pair before showing a winner",
+    { smoke: true, skip: benchmark, timeout: 30_000 },
+    async () => {
+      const final = canonicalScoreMatchPair();
+      const disputed = structuredClone(final);
+      if (extraMove) disputed.guestMatch.flatMovesString += "-l3,4;l2,3";
+      else disputed.hostMatch.timer = { state: "finished" };
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          const repair = await holdMatchRepair(page);
+          const marker = page.locator('image[href$="/victory.webp"]');
+          publishMatch({ ...disputed, revision: 2 });
+          await withinDeadline(repair.requested, 4000);
+          await assertResultPending(page);
+          assert.equal(await marker.count(), 0);
+          await repair.respond({ ...final, revision: 3 });
+          await assertResultByScore(page, "victory", "5");
+        },
+        {
+          healthyCoreSockets: true,
+          initialMatch: canonicalScoreMatchPair({ completed: false }),
+        },
+      );
+    },
+  );
+}
+
+for (const guest of [false, true]) {
+  test(
+    guest
+      ? "a guest recovers a surrender when the bootstrap's disputed scoring move is removed"
+      : "a stale saved position cannot hide a live scoring move that conflicts with surrender",
+    { smoke: true, skip: benchmark, timeout: 30_000 },
+    async () => {
+      const playing = canonicalScoreMatchPair({ completed: false });
+      const disputed = canonicalScoreMatchPair();
+      disputed.guestMatch.status = "surrendered";
+      if (!guest) disputed.guestMatch.fen = playing.guestMatch.fen;
+      await fixture(
+        async ({ page, bootstrapGate, coreSocketsReady, publishMatch }) => {
+          const repair = await holdMatchRepair(page);
+          bootstrapGate.resolve();
+          await withinDeadline(coreSocketsReady);
+          if (!guest) {
+            await page
+              .getByRole("button", { name: "Resign", exact: true })
+              .waitFor();
+            publishMatch({ ...disputed, revision: 2 });
+          }
+          await withinDeadline(repair.requested, 4000);
+          await assertResultPending(page);
+          assert.equal(await page.locator("#playerInfoLayer image").count(), 0);
+          await repair.respond({
+            revision: 3,
+            hostMatch: playing.hostMatch,
+            guestMatch: { ...playing.guestMatch, status: "surrendered" },
+          });
+          await assertResultByScore(page, "resign_1", "4");
+        },
+        {
+          healthyCoreSockets: true,
+          holdBootstrap: true,
+          initialMatch: guest ? disputed : playing,
+          ...(guest && { initialViewer: guestViewer }),
+        },
+      );
+    },
+  );
+}
+
+/**
+ * @param {import("./support/gameFixture.ts").LoadingFixtureContext} room
+ * @param {Partial<MatchSnapshot>} update
+ */
+async function reconnectGuest({ page, nextMatchSocket }, update) {
+  const ready = nextMatchSocket();
+  await page.route(`**/invites/${inviteId}/bootstrap*`, (route) =>
+    route.fulfill({
+      json: {
+        ...bootstrap,
+        viewer: guestViewer,
+        match: { ...bootstrap.match, ...update },
+      },
+    }),
+  );
+  await page.evaluate(
+    async ({ guestId, inviteId }) => {
+      const { connection } = await import("/src/connection/connection.ts");
+      connection.connectToGame(guestId, inviteId, false);
+    },
+    { guestId, inviteId },
+  );
+  await withinDeadline(ready, 4000);
+}
+
+/** @param {import("playwright").Page} page @param {number} revision */
+async function waitForRevision(page, revision) {
+  await page.waitForFunction(
+    async (expected) => {
+      const { connection } = await import("/src/connection/connection.ts");
+      return connection["live"]?.board.snapshot?.revision === expected;
+    },
+    revision,
+    { timeout: 4000 },
+  );
+}
+
+const liveRecovery = {
+  smoke: true,
+  skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+  timeout: 30_000,
+};
+
+for (const correction of [
+  "repair",
+  "reconnect",
+  "a split repair",
+  "stale score",
+]) {
+  const stale = correction === "stale score";
+  test(
+    stale
+      ? "a stale score on reconnect cannot block the next move on the active branch"
+      : `a false winning position permits verified ongoing play after ${correction}`,
+    liveRecovery,
+    async () => {
+      const playing = canonicalScoreMatchPair({ completed: false });
+      const { guestMatch } = playing;
+      const game = present(Game.fromFen(guestMatch.fen));
+      const move = "l1,9;l1,8";
+      assert.equal(game.playFen(move).kind, "complete");
+      assert.equal(game.activeColor, "white");
+      const sent = deferred();
+      const fresh = {
+        revision: 3,
+        hostMatch: playing.hostMatch,
+        guestMatch: {
+          ...guestMatch,
+          flatMovesString: `${guestMatch.flatMovesString}-${move}`,
+          fen: game.toFen(),
+        },
+      };
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch, reconnectHost }) => {
+          await withinDeadline(coreSocketsReady);
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          const win = canonicalScoreMatchPair();
+          if (stale) {
+            await reconnectHost({ ...win, revision: 5 });
+            publishMatch({ ...fresh, revision: 11 });
+            await waitForRevision(page, 11);
+          } else {
+            let repair = await holdMatchRepair(page);
+            publishMatch({
+              revision: 2,
+              guestMatch: { ...guestMatch, fen: win.guestMatch.fen },
+            });
+            await withinDeadline(repair.requested, 4000);
+            if (correction === "a split repair") {
+              const next = await holdMatchRepair(page);
+              await repair.respond({ ...fresh, hostMatch: null });
+              await withinDeadline(next.requested, 4000);
+              await assertResultPending(page);
+              repair = next;
+            }
+            if (correction === "reconnect") await reconnectHost(fresh);
+            else await repair.respond(fresh);
+          }
+          await page
+            .getByRole("button", { name: "Undo", exact: true })
+            .waitFor({ timeout: 4000 });
+          await page.locator('.board-rect[x="700"][y="300"]').click();
+          await page.locator('.board-rect[x="700"][y="200"]').click();
+          await withinDeadline(sent.promise, 4000);
+        },
+        {
+          healthyCoreSockets: true,
+          initialMatch: stale ? { ...fresh, revision: 10 } : playing,
+          holdMatchSnapshots: stale,
+          onMove: () => sent.resolve(),
+        },
+      );
+    },
+  );
+}
+
+for (const acknowledged of [false, true]) {
+  test(
+    acknowledged
+      ? "correcting a false win waits for the acknowledged move before restoring controls"
+      : "correcting a false win restores controls and keeps the unacknowledged move",
+    liveRecovery,
+    async () => {
+      const sent = deferred();
+      let submissions = 0;
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          await assertBoardAcceptsInput(page);
+          await page.locator('.board-rect[x="500"][y="900"]').click();
+          await withinDeadline(sent.promise, 4000);
+          if (acknowledged)
+            await page.waitForFunction(
+              (key) => sessionStorage.getItem(key) === null,
+              moveDeliveryStorageKey({
+                loginUid: hostId,
+                inviteId,
+                matchId: inviteId,
+                playerId: hostId,
+              }),
+              { timeout: 4000 },
+            );
+          const repair = await holdMatchRepair(page);
+          publishMatch({
+            revision: 2,
+            guestMatch: {
+              ...record("black"),
+              fen: canonicalScoreMatchPair().guestMatch.fen,
+            },
+          });
+          await withinDeadline(repair.requested, 4000);
+          await assertResultPending(page);
+          const next = acknowledged && (await holdMatchRepair(page));
+          await repair.respond({
+            revision: 3,
+            hostMatch: record("white"),
+            guestMatch: record("black"),
+          });
+          if (next) {
+            await waitForRevision(page, 3);
+            await assertResultPending(page);
+            await withinDeadline(next.requested, 4000);
+            await next.respond({
+              revision: 4,
+              hostMatch: whiteOpening(["l10,5;l9,5"]),
+            });
+          }
+          const undo = page.getByRole("button", { name: "Undo", exact: true });
+          await undo.waitFor({ timeout: 4000 });
+          assert.equal(await undo.isEnabled(), true);
+          assert.equal(
+            await page
+              .locator(
+                '#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]',
+              )
+              .isVisible(),
+            true,
+          );
+          assert.equal(
+            await page.evaluate(hasPendingMoveJournal),
+            !acknowledged,
+          );
+          if (acknowledged) assert.equal(submissions, 1);
+        },
+        {
+          healthyCoreSockets: true,
+          onMove({ inviteId, matchId, playerId }) {
+            submissions++;
+            sent.resolve();
+            if (acknowledged)
+              return {
+                ok: true,
+                inviteId,
+                matchId,
+                actorUid: playerId,
+                outcome: "applied",
+              };
+          },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "a conflicting partial host result cannot replace the guest's verified surrender",
+  liveRecovery,
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        await installGameStateProbe(page);
+        const repair = await holdMatchRepair(page);
+        publishMatch({
+          revision: 2,
+          hostMatch: {
+            ...record("white"),
+            status: "surrendered",
+            timer: { state: "finished" },
+          },
+          guestMatch: null,
+        });
+        await withinDeadline(repair.requested, 4000);
+        await repair.respond({
+          revision: 3,
+          guestMatch: { ...record("black"), status: "surrendered" },
+        });
+        await page
+          .getByRole("button", { name: "Play Again", exact: true })
+          .waitFor({ timeout: 4000 });
+        const { player, opponent } = await page.evaluate(
+          () => window.gameStateProbe().playerInfo,
+        );
+        assert.equal(player.endOfGameMarker, "none");
+        assert.equal(opponent.endOfGameMarker, "resign");
+      },
+      { healthyCoreSockets: true },
+    );
+  },
+);
+
+test(
+  "a shorter terminal reconnect keeps the verified victory visible during repair",
+  liveRecovery,
+  async () => {
+    const playing = canonicalScoreMatchPair({ completed: false });
+    const final = canonicalScoreMatchPair();
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch, reconnectHost }) => {
+        await withinDeadline(coreSocketsReady);
+        publishMatch({ ...final, revision: 2 });
+        await assertResultByScore(page, "victory", "5");
+        const repair = await holdMatchRepair(page);
+        await reconnectHost({
+          ...playing,
+          guestMatch: { ...playing.guestMatch, status: "surrendered" },
+          revision: 3,
+        });
+        await withinDeadline(repair.requested, 4000);
+        await assertResultByScore(page, "victory", "5");
+        await repair.respond({ ...final, revision: 4 });
+        await waitForRevision(page, 4);
+        await assertResultByScore(page, "victory", "5");
+      },
+      { healthyCoreSockets: true, initialMatch: playing },
+    );
+  },
+);
+
+for (const { title, reload, scored, echo } of [
+  {
+    title:
+      "a pending guest win is withdrawn when repair confirms an earlier surrender",
+  },
+  {
+    title:
+      "a pending guest win survives reload until repair confirms an earlier surrender",
+    reload: true,
+  },
+  {
+    title:
+      "a pending guest win survives reload until repair confirms the score",
+    reload: true,
+    scored: true,
+  },
+  {
+    title:
+      "a partial live echo of a pending guest win still permits an earlier surrender",
+    echo: "live",
+  },
+  {
+    title:
+      "a partial reconnect echo of a pending guest win still permits an earlier surrender",
+    echo: "reconnect",
+  },
+]) {
+  test(
+    title,
+    {
+      smoke: true,
+      skip: benchmark || Boolean(echo && process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const playing = canonicalScoreMatchPair({ completed: false });
+      const final = canonicalScoreMatchPair();
+      const sent = deferred();
+      const key = moveDeliveryStorageKey({
+        loginUid: guestId,
+        inviteId,
+        matchId: inviteId,
+        playerId: guestId,
+      });
+      await fixture(
+        async (room) => {
+          const { page, coreSocketsReady, publishMatch } = room;
+          await withinDeadline(coreSocketsReady);
+          const journal = (suffix = "") =>
+            page.evaluate((key) => sessionStorage.getItem(key), key + suffix);
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          await page.locator('.board-rect[x="100"][y="900"]').click();
+          await page.locator('.board-rect[x="0"][y="1000"]').click();
+          await withinDeadline(sent.promise, 4000);
+          await assertResultByScore(page, "victory", "5");
+          const pending = present(await journal());
+          const assertPending = async () => {
+            await assertResultPending(page);
+            assert.equal(
+              await page.locator("#playerInfoLayer image").count(),
+              0,
+            );
+            assert.equal(await journal(), pending);
+          };
+          let repair = await holdMatchRepair(page);
+          if (echo) {
+            const partial = {
+              revision: 2,
+              hostMatch: null,
+              guestMatch: final.guestMatch,
+            };
+            if (echo === "reconnect") await reconnectGuest(room, partial);
+            else publishMatch(partial);
+            await withinDeadline(repair.requested, 4000);
+            assert.equal(await journal(), pending);
+          }
+          publishMatch({
+            revision: 3,
+            hostMatch: final.hostMatch,
+            guestMatch: { ...final.guestMatch, status: "surrendered" },
+          });
+          if (echo) await waitForRevision(page, 3);
+          else await withinDeadline(repair.requested, 4000);
+          await assertPending();
+          if (reload) {
+            repair = await holdMatchRepair(page);
+            await page.reload({ waitUntil: "commit" });
+            await withinDeadline(repair.requested, 4000);
+            await assertPending();
+          }
+          await repair.respond({
+            revision: 4,
+            hostMatch: playing.hostMatch,
+            guestMatch: scored
+              ? final.guestMatch
+              : { ...playing.guestMatch, status: "surrendered" },
+          });
+          if (scored) {
+            await assertResultByScore(page, "victory", "5");
+            assert.equal(await journal(), null);
+          } else {
+            await assertResultByScore(page, "resign_1", "4");
+            assert.equal(
+              await page.locator('image[href$="/victory.webp"]').count(),
+              0,
+            );
+            assert.equal(await journal(":finished"), pending);
+          }
+          assert.equal(await journal(":result"), null);
+        },
+        {
+          initialMatch: playing,
+          initialViewer: guestViewer,
+          healthyCoreSockets: true,
+          onMove: () => sent.resolve(),
+        },
+      );
+    },
+  );
+}
+
+test(
+  "repairing a partial surrender refreshes the event and navigation exactly once",
+  {
+    smoke: true,
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const eventId = "NN3eRzoZo80";
+    const guestMatch = record("black");
+    guestMatch.status = "surrendered";
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("button", { name: "Resign", exact: true })
+          .waitFor();
+        const refreshes = await page.evaluateHandle(async () => {
+          const { connection } = await import("/src/connection/connection.ts");
+          const calls = { events: /** @type {string[]} */ ([]), navigation: 0 };
+          connection["eventClient"].refreshAfterMatch = (id) =>
+            calls.events.push(id);
+          connection["navigationGamesRefreshListeners"].add(
+            () => calls.navigation++,
+          );
+          return calls;
+        });
+        const repair = await holdMatchRepair(page);
+        publishMatch({ revision: 2, hostMatch: null, guestMatch });
+        await withinDeadline(repair.requested, 4000);
+        await assertResultPending(page);
+        assert.deepEqual(await refreshes.jsonValue(), {
+          events: [],
+          navigation: 0,
+        });
+        await repair.respond({ revision: 3, guestMatch });
+        await page
+          .getByRole("button", { name: "Finished", exact: true })
+          .waitFor({ timeout: 4000 });
+        const expected = { events: [eventId], navigation: 1 };
+        assert.deepEqual(await refreshes.jsonValue(), expected);
+        publishMatch({ revision: 4, hostMatch: record("white"), guestMatch });
+        await waitForRevision(page, 4);
+        assert.deepEqual(await refreshes.jsonValue(), expected);
+      },
+      {
+        healthyCoreSockets: true,
+        initialMetadata: { eventId, eventOwned: true },
+      },
+    );
+  },
+);
+
+test(
+  "a partial surrender rolls back an unacknowledged drainer move and its history on the connected board",
+  {
+    smoke: true,
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const sent = deferred();
+    const hostMatch = record("white");
+    const guestMatch = record("black");
+    guestMatch.status = "surrendered";
+    const key = moveDeliveryStorageKey({
+      loginUid: hostId,
+      inviteId,
+      matchId: inviteId,
+      playerId: hostId,
+    });
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        const drainer = '#itemsLayer [data-asset-type="drainer"][x="500"]';
+        const history = () =>
+          page.evaluate(async () => {
+            const { getFenForMoveHistoryIndex } =
+              await import("/src/game/gameController.ts");
+            return [getFenForMoveHistoryIndex(0), getFenForMoveHistoryIndex(1)];
+          });
+        const journal = (suffix = "") =>
+          page.evaluate((key) => sessionStorage.getItem(key), key + suffix);
+        await assertBoardAcceptsInput(page);
+        await page.locator('.board-rect[x="500"][y="900"]').click();
+        await withinDeadline(sent.promise, 4000);
+        await page.locator(`${drainer}[y="900"]`).waitFor();
+        const pending = present(await journal());
+        assert.deepEqual(await history(), [
+          hostMatch.fen,
+          whiteOpening(["l10,5;l9,5"]).fen,
+        ]);
+        const repair = await holdMatchRepair(page);
+        publishMatch({ revision: 2, hostMatch: null, guestMatch });
+        await withinDeadline(repair.requested, 4000);
+        await assertResultPending(page);
+        assert.equal(await journal(), pending);
+        await repair.respond({ revision: 3, hostMatch, guestMatch });
+        await page
+          .getByRole("button", { name: "Play Again", exact: true })
+          .waitFor({ timeout: 4000 });
+        await page
+          .locator('image[href$="/resign_1.webp"]')
+          .waitFor({ timeout: 4000 });
+        await page.locator(`${drainer}[y="1000"]`).waitFor({ timeout: 4000 });
+        assert.equal(await page.locator(`${drainer}[y="900"]`).count(), 0);
+        assert.deepEqual(await history(), [hostMatch.fen, null]);
+        assert.equal(await journal(":finished"), pending);
+        assert.equal(await journal(":result"), null);
+      },
+      { healthyCoreSockets: true, onMove: () => sent.resolve() },
+    );
+  },
+);
+
+test(
+  "a spectator can accept a corrected surrender after an unreplayable repair with both players",
+  { smoke: true, skip: benchmark, timeout: 30_000 },
+  async () => {
+    const playing = canonicalScoreMatchPair({ completed: false });
+    const disputed = canonicalScoreMatchPair();
+    disputed.hostMatch.timer = { state: "finished" };
+    await fixture(
+      async ({ page, coreSocketsReady, publishMatch }) => {
+        await withinDeadline(coreSocketsReady);
+        await page.getByText("4", { exact: true }).waitFor();
+        const invalid = await holdMatchRepair(page);
+        publishMatch({ ...disputed, revision: 2 });
+        await withinDeadline(invalid.requested, 4000);
+        const repair = await holdMatchRepair(page);
+        await invalid.respond({
+          revision: 3,
+          hostMatch: {
+            ...disputed.hostMatch,
+            flatMovesString: `${disputed.hostMatch.flatMovesString}-l3,4;l2,3`,
+          },
+          guestMatch: playing.guestMatch,
+        });
+        await withinDeadline(repair.requested, 4000);
+        assert.equal(await page.locator("#playerInfoLayer image").count(), 0);
+        await repair.respond({
+          revision: 4,
+          hostMatch: playing.hostMatch,
+          guestMatch: { ...playing.guestMatch, status: "surrendered" },
+        });
+        await assertResultByScore(page, "resign_1", "4", true);
+      },
+      { spectator: true, healthyCoreSockets: true, initialMatch: playing },
+    );
+  },
+);
+
+test(
+  "an incomplete repair carrying the disputed scoring move still allows an earlier timer win",
+  { smoke: true, skip: benchmark, timeout: 30_000 },
+  async () => {
+    const playing = canonicalScoreMatchPair({ completed: false });
+    const disputed = canonicalScoreMatchPair();
+    disputed.hostMatch.timer = { state: "finished" };
+    await fixture(
+      async ({ page, bootstrapGate, coreSocketsReady }) => {
+        const partial = await holdMatchRepair(page);
+        bootstrapGate.resolve();
+        await withinDeadline(coreSocketsReady);
+        await withinDeadline(partial.requested, 4000);
+        const repair = await holdMatchRepair(page);
+        await partial.respond({
+          revision: 2,
+          hostMatch: null,
+          guestMatch: disputed.guestMatch,
+        });
+        await withinDeadline(repair.requested, 4000);
+        await assertResultPending(page);
+        assert.equal(await page.locator("#playerInfoLayer image").count(), 0);
+        await repair.respond({
+          revision: 3,
+          hostMatch: disputed.hostMatch,
+          guestMatch: playing.guestMatch,
+        });
+        await assertResultByScore(page, "victory", "3");
+      },
+      { healthyCoreSockets: true, holdBootstrap: true, initialMatch: disputed },
+    );
+  },
+);
 
 test(
   "a surrender from another tab includes the player's last move before Play Again",
@@ -461,7 +1168,10 @@ test(
             },
           },
         });
-        assert.equal((await readReplacementState(page)).fen, game.toFen());
+        assert.equal(
+          (await readReplacementState(page)).fen,
+          record("black").fen,
+        );
         assert.deepEqual(await board(), {
           fen: opening.fen,
           ready: false,
@@ -475,6 +1185,7 @@ test(
         await page
           .locator('#itemsLayer [data-asset-type="drainerB"][x="400"][y="500"]')
           .waitFor();
+        assert.equal((await readReplacementState(page)).fen, game.toFen());
         assert.deepEqual(await board(), {
           fen: game.toFen(),
           ready: true,

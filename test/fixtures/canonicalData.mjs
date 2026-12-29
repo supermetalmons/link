@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Game } from "mons-rules";
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
 import { isEventRecord } from "@mons/shared/events";
 import { isGameSessionMatch } from "@mons/shared/game-sessions";
@@ -242,6 +243,8 @@ export function canonicalEvent(overrides = {}) {
   return value;
 }
 
+const initialFen = new Game().toFen();
+
 /** @param {Partial<import("@mons/shared/game-sessions").GameSessionMatch>} [overrides] */
 export function canonicalMatch(overrides = {}) {
   const value = {
@@ -251,7 +254,7 @@ export function canonicalMatch(overrides = {}) {
     emojiId: 1,
     aura: "none",
     gameVariant: "Classic",
-    fen: "fen",
+    fen: initialFen,
     status: "active",
     flatMovesString: "",
     timer: { state: "idle" },

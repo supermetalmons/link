@@ -1,34 +1,50 @@
 import { Game, resolveMatch } from "mons-rules";
-import { resolveMatchOutcome } from "@mons/shared/match-protocol";
+import {
+  resolveMatchOutcome,
+  resolveSurrenderOrTimer,
+} from "@mons/shared/match-protocol";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
+import { getTrustedGameFromMatchPair } from "../game/historicalMatchModels.ts";
+import type { TrustedMatchPairGame } from "./connectionModels";
 
 type MatchPair = Pick<MatchSyncSnapshot, "hostMatch" | "guestMatch">;
 
-export function hasSurrenderOrTimerResult({
+export function isCompletedMatchPair({
   hostMatch,
   guestMatch,
 }: MatchPair): boolean {
-  return (
-    hostMatch?.status === "surrendered" ||
-    guestMatch?.status === "surrendered" ||
-    hostMatch?.timer.state === "finished" ||
-    guestMatch?.timer.state === "finished"
-  );
-}
-
-export function matchPairState({ hostMatch, guestMatch }: MatchPair) {
   try {
-    const outcome = resolveMatchOutcome(hostMatch, guestMatch, {
-      Game,
-      resolveMatch,
-    });
-    if (outcome.winner) return "completed";
-    return outcome.reason === "pending" ? "ongoing" : "unknown";
+    return !!resolveMatchOutcome(hostMatch, guestMatch, { Game, resolveMatch })
+      .winner;
   } catch {
-    return "unknown";
+    return false;
   }
 }
 
-export function isCompletedMatchPair(pair: MatchPair): boolean {
-  return matchPairState(pair) === "completed";
+type LiveResult =
+  | { phase: "completed"; game: TrustedMatchPairGame; scoreOnly: boolean }
+  | { phase: "ongoing"; game: TrustedMatchPairGame }
+  | { phase: "pending" | "unverified" | "unknown" };
+
+export function inspectMatchResult(snapshot: MatchSyncSnapshot): LiveResult {
+  const { hostMatch, guestMatch, guestPlayerId } = snapshot;
+  if (!guestPlayerId) return { phase: "unknown" };
+  const ending = resolveSurrenderOrTimer(hostMatch, guestMatch);
+  let scored = false;
+  const game = getTrustedGameFromMatchPair(snapshot, () => {
+    scored = true;
+  });
+  if (!hostMatch || !guestMatch) {
+    if (ending?.winner) return { phase: "pending" };
+    return { phase: ending || scored ? "unverified" : "unknown" };
+  }
+  if (!ending && !scored)
+    return game ? { phase: "ongoing", game } : { phase: "unknown" };
+  if (
+    game &&
+    (ending?.winner ||
+      (game.gameModel.winner && isCompletedMatchPair(snapshot)))
+  )
+    return { phase: "completed", game, scoreOnly: !ending };
+  return { phase: ending ? "pending" : "unverified" };
 }

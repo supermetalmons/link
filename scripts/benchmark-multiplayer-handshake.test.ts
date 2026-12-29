@@ -462,11 +462,12 @@ function viewers(dropUpdate = false, spectatorFetch?: typeof fetch) {
         }),
       );
     },
-    bytes(action: number) {
+    bytes(action: number, expectedUpdate?: "snapshot" | "delta") {
       return matchUpdateBytes(
         action,
         [sender.page.delivery, opponent.page.delivery, spectator.page.delivery],
         dropUpdate ? spectator.page.delivery : undefined,
+        expectedUpdate,
       );
     },
   };
@@ -571,6 +572,23 @@ test("benchmark rejects sender snapshots, missing updates and mismatched spectat
       /differs between viewers/,
     );
   }
+});
+
+test("the local rollback protocol requires a full snapshot at the next revision on every board", () => {
+  const run = viewers();
+  run.move(8, matchSnapshot(8));
+  assert.throws(() => run.bytes(1), /move delta/);
+  assert.equal(run.bytes(1, "snapshot"), Buffer.byteLength(matchSnapshot(8)));
+  run.move(9);
+  assert.throws(() => run.bytes(2, "snapshot"), /move snapshot/);
+  run.move(10, matchSnapshot(9));
+  assert.throws(() => run.bytes(3, "snapshot"), /next match revision/);
+  run.move(11, matchSnapshot(11));
+  run.spectator.page.delivery.update = matchSnapshot(11).replace(
+    '"guest"',
+    '"other"',
+  );
+  assert.throws(() => run.bytes(4, "snapshot"), /differs between viewers/);
 });
 
 test("benchmark rejects duplicates even if a late frame arrives between observations", () => {

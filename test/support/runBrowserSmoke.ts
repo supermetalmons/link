@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { run } from "node:test";
 import { spec } from "node:test/reporters";
+import { requireUnfilteredTests } from "./requireUnfilteredTests.ts";
 
 const suites = process.argv.slice(2);
 if (
@@ -10,16 +11,7 @@ if (
 )
   throw new Error("Pass the browser smoke suite files without test filters.");
 
-const filter = [process.env.NODE_OPTIONS, ...process.execArgv]
-  .join(" ")
-  .replaceAll("_", "-")
-  .match(
-    /--(?:experimental-)?test-(?:name-pattern|skip-pattern|tag-filter|only|rerun-failures|shard)\b/,
-  );
-if (filter)
-  throw new Error(
-    `Browser smoke tests require every case. Remove ${filter[0]} and retry.`,
-  );
+requireUnfilteredTests("The browser smoke suite");
 
 const files = suites.map((file) => resolve(file));
 for (const file of files) {

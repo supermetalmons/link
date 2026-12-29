@@ -20,7 +20,7 @@ type MatchResultsDependencies = {
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
     >,
-    "clearCooldown" | "captureCommandRecovery"
+    "cancelVictoryClaim" | "clearCooldown" | "captureCommandRecovery"
   >;
   remoteMoveSync: Pick<
     ReturnType<
@@ -50,16 +50,25 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     if (
       session.disposed ||
       !session.isOnlineGame ||
-      session.isGameOver ||
-      connection.getActiveMatchId() !== matchId
+      connection.getActiveMatchId() !== matchId ||
+      !connection.isAwaitingMatchResult() ||
+      (session.isGameOver && session.boardView.liveMatchId !== matchId)
     )
       return;
-    matchTimers.clearCooldown();
+    matchTimers.cancelVictoryClaim();
     deps.batchGameControlsUpdates(() => {
-      session.refreshControls();
+      const provisional = session.isGameOver;
+      if (provisional) {
+        session.currentInputs = [];
+        session.transition({ isGameOver: false });
+      } else session.refreshControls();
       if (!session.boardView.isLiveRound) return;
       deps.hideTimerButtons();
       Board.hideTimerCountdownDigits();
+      if (provisional && session.boardView.isLivePosition) {
+        deps.updateBoardScore();
+        deps.syncWagerOutcome();
+      }
       if (!session.isWatchOnly && session.boardView.isLivePosition)
         deps.clearBoardViewInputs();
     });
@@ -97,6 +106,15 @@ export function createMatchResults(deps: MatchResultsDependencies) {
     winnerColor: MonsRules.Color,
   ) {
     if (session.isGameOver) {
+      if (
+        session.resignedColor !== undefined &&
+        session.resignedColor !== winnerColor &&
+        deps.game.winner === undefined
+      ) {
+        session.resignedColor = undefined;
+        session.winnerByTimerColor = winnerColor;
+        if (session.boardView.isLivePosition) deps.updateBoardScore();
+      }
       return;
     }
 

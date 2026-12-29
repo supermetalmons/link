@@ -30,6 +30,7 @@ const { createMatchReplay, createMatchUpdates } =
 
 /**
  * @typedef {import("@mons/shared/game-sessions").GameSessionMatch} Match
+ * @typedef {import("@mons/shared/game-sessions").HistoricalMatchPair} Pair
  * @typedef {import("../src/connection/connectionModels.ts").LiveMatchUpdate["ownChange"]} OwnChange
  * @typedef {Extract<import("mons-rules").InputResolution, {kind: "complete"}>} CompleteOutput
  * @typedef {{gameModel: Game; whiteMovesCount: number; blackMovesCount: number}} TrustedGame
@@ -49,6 +50,7 @@ function harness({
   let popupReloads = 0;
   let completions = 0;
   let wagerUpdates = 0;
+  let cancelledClaims = 0;
   /** @type {Array<string>} */
   const played = [];
   /** @type {string[]} */
@@ -98,8 +100,10 @@ function harness({
       const captured = sessionVersion;
       return () => captured === sessionVersion;
     },
-    getHistoricalWinnerByTimerColor: () => undefined,
-    getHistoricalResignedColor: () => undefined,
+    getHistoricalResignedColor: (
+      /** @type {string} */ _id,
+      /** @type {Pair} */ pair,
+    ) => getHistoricalResignedColor(pair, null),
     Board: {
       setBoardMetadataDisplaySwapped: noop,
       removeHighlights: noop,
@@ -112,6 +116,7 @@ function harness({
     applyWagerState: () => wagerUpdates++,
     triggerMoveHistoryPopupReload: () => popupReloads++,
     matchTimers: {
+      cancelVictoryClaim: () => cancelledClaims++,
       /** @type {ReturnType<typeof import("../src/game/matchTimerController.ts").createMatchTimerController>["setStash"]} */
       setStash: (_id, _color, timer) => {
         stashedTimers.push(timer);
@@ -122,7 +127,12 @@ function harness({
         /** @type {string} */ id,
       ) => {
         timers.push({ matches, id });
-        return matches.some(({ timer }) => timer.state === "finished");
+        const winner = matches.find(({ timer }) => timer.state === "finished");
+        if (winner && session.boardView.isLiveRound && !session.isGameOver) {
+          session.winnerByTimerColor = winner.color;
+          session.transition({ isGameOver: true });
+        }
+        return !!winner;
       },
     },
     handleResignStatus: (
@@ -225,6 +235,18 @@ function harness({
     },
   };
   const control = Object.assign(api, {
+    session,
+    cancelledClaims: () => cancelledClaims,
+    repair: (/** @type {Pair} */ pair) =>
+      updates.didReceiveMatchUpdates(
+        {
+          snapshot: { ...pair, inviteId: pair.matchId, revision: ++revision },
+          actorUid: isWatchOnly ? null : "guest",
+          ownChange: null,
+          repair: required(getTrustedGameFromMatchPair(pair)),
+        },
+        () => true,
+      ),
     played,
     rendered,
     surrendered,
@@ -747,6 +769,75 @@ test("trusted hydration seeds both move counts and never replays the verified sn
   assert.equal(h.initialized(), true);
 });
 
+for (const result of ["surrender", "timer", "score"]) {
+  test(`a connected player replaces a provisional move with a verified ${result} without replay effects`, () => {
+    const pair = {
+      matchId: "match",
+      hostPlayerId: "host",
+      guestPlayerId: "guest",
+      ...canonicalScoreMatchPair({ completed: result !== "score" }),
+    };
+    const h = harness({
+      connected: false,
+      isWatchOnly: false,
+      trustedGame: required(getTrustedGameFromMatchPair(pair)),
+    });
+    h.receivePlayer(pair.hostMatch, pair.guestMatch, null);
+    assert.equal(h.isGameOver(), result !== "score");
+    if (result === "score") {
+      assert.equal(h.game().playFen("l1,9;l0,8").kind, "complete");
+      h.recordProcessedMove("black");
+    }
+    const corrected = {
+      ...pair,
+      ...canonicalScoreMatchPair({ completed: result === "score" }),
+    };
+    if (result === "surrender") corrected.guestMatch.status = "surrendered";
+    if (result === "timer") corrected.hostMatch.timer = { state: "finished" };
+    assert.equal(h.repair(corrected), true);
+    assert.equal(h.game().toFen(), corrected.guestMatch.fen);
+    assert.deepEqual(h.counts(), {
+      white: corrected.hostMatch.flatMovesString.split("-").length,
+      black: corrected.guestMatch.flatMovesString.split("-").length,
+    });
+    assert.equal(h.game().winner, result === "score" ? Color.Black : undefined);
+    assert.equal(
+      h.session.resignedColor,
+      result === "surrender" ? Color.Black : undefined,
+    );
+    assert.equal(
+      h.session.winnerByTimerColor,
+      result === "timer" ? Color.White : undefined,
+    );
+    assert.equal(h.cancelledClaims(), 1);
+    assert.equal(h.contentReady.length, 1);
+    assert.equal(h.completions(), 0);
+    assert.deepEqual(h.rendered, []);
+    assert.deepEqual(h.surrendered, []);
+  });
+}
+
+test("repairing a spectator's live round preserves the selected archive and its move", () => {
+  const h = harness({ historical: true });
+  const view = h.session.boardView;
+  view.showArchive({ ...required(view.archive), game: threeTurns().game });
+  assert.equal(view.selectMove(h.game(), 1), true);
+  const selected = view.displayedGame(h.game());
+  const pair = {
+    matchId: "match",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    ...canonicalScoreMatchPair(),
+  };
+  assert.equal(h.repair(pair), true);
+  assert.equal(h.game().winner, Color.Black);
+  assert.equal(view.historySelection, 1);
+  assert.equal(view.displayedGame(h.game()), selected);
+  assert.deepEqual(h.rendered, []);
+  assert.equal(h.wagerUpdates(), 0);
+  assert.equal(h.completions(), 0);
+});
+
 for (const hostColor of [Color.White, Color.Black]) {
   /** @param {Match} white @param {Match} black */
   const archivePair = (white, black) => ({
@@ -835,6 +926,55 @@ for (const hostColor of [Color.White, Color.Black]) {
           "unavailable",
         );
       }
+    }
+  });
+
+  test(`only the loser's surplus moves can follow a verified win with a ${hostColor} host`, () => {
+    const { hostMatch: white, guestMatch: black } = canonicalScoreMatchPair();
+    const final = required(
+      getTrustedGameFromMatchPair(archivePair(white, black)),
+    );
+    const loser = {
+      ...white,
+      flatMovesString: white.flatMovesString + "-l3,4;l2,3-unused",
+    };
+    const pair = archivePair(loser, black);
+    const settled = resolveMatchOutcome(pair.hostMatch, pair.guestMatch, {
+      Game,
+      resolveMatch,
+    });
+    assert.equal(
+      settled.winner,
+      hostColor === Color.Black ? "player" : "opponent",
+    );
+    const live = required(getTrustedGameFromMatchPair(pair));
+    assert.equal(live.gameModel.toFen(), black.fen);
+    assert.equal(live.gameModel.historyVerified, true);
+    assert.deepEqual(
+      live.gameModel.trackingEntries,
+      final.gameModel.trackingEntries,
+    );
+    assert.equal(live.whiteMovesCount, final.whiteMovesCount + 2);
+    assert.equal(live.blackMovesCount, final.blackMovesCount);
+    assert.deepEqual(
+      checkedArchive(pair).game.trackingEntries,
+      final.gameModel.trackingEntries,
+    );
+    assert.equal(classifyTransitionHistoricalMatchPair(pair).status, "ready");
+
+    for (const invalid of [
+      archivePair(loser, {
+        ...black,
+        flatMovesString: black.flatMovesString + "-unused",
+      }),
+      archivePair({ ...loser, fen: black.fen }, { ...black, fen: white.fen }),
+      archivePair(loser, { ...black, status: "surrendered" }),
+    ]) {
+      assert.equal(getTrustedGameFromMatchPair(invalid), null);
+      assert.equal(
+        classifyTransitionHistoricalMatchPair(invalid).status,
+        "unavailable",
+      );
     }
   });
 
@@ -1140,23 +1280,51 @@ for (const hostColor of [Color.White, Color.Black]) {
   }
 }
 
-test("an archive with contradictory confirmed winners cannot display a false result", () => {
-  const archive = {
-    matchId: "invite",
-    hostPlayerId: "host",
-    guestPlayerId: "guest",
-    ...canonicalScoreMatchPair(),
-  };
-  archive.guestMatch.status = "surrendered";
-  assert.equal(
-    resolveMatchOutcome(archive.hostMatch, archive.guestMatch, {
-      Game,
-      resolveMatch,
-    }).reason,
-    "conflicting-results",
-  );
-  assert.equal(buildArchivedRound(archive), null);
-  assert.equal(getHistoricalMatchScore(archive), null);
+test("live hydration, transition, archive and settlement reject the same conflicting winners", () => {
+  const scored = canonicalScoreMatchPair();
+  const playing = canonicalScoreMatchPair({ completed: false });
+  const finished = /** @type {const} */ ({ state: "finished" });
+  const surrendered = /** @type {const} */ ({ status: "surrendered" });
+  for (const [white, black] of /** @type {const} */ ([
+    [scored.hostMatch, { ...scored.guestMatch, ...surrendered }],
+    [{ ...scored.hostMatch, timer: finished }, scored.guestMatch],
+    [
+      { ...playing.hostMatch, timer: finished },
+      { ...playing.guestMatch, timer: finished },
+    ],
+    [
+      { ...playing.hostMatch, ...surrendered },
+      { ...playing.guestMatch, ...surrendered },
+    ],
+    [
+      { ...playing.hostMatch, ...surrendered, timer: finished },
+      playing.guestMatch,
+    ],
+  ])) {
+    for (const reverse of [false, true]) {
+      const pair = {
+        matchId: "invite",
+        hostPlayerId: "host",
+        guestPlayerId: "guest",
+        hostMatch: reverse ? black : white,
+        guestMatch: reverse ? white : black,
+      };
+      assert.equal(
+        resolveMatchOutcome(pair.hostMatch, pair.guestMatch, {
+          Game,
+          resolveMatch,
+        }).reason,
+        "conflicting-results",
+      );
+      assert.equal(getTrustedGameFromMatchPair(pair), null);
+      assert.equal(
+        classifyTransitionHistoricalMatchPair(pair).status,
+        "unavailable",
+      );
+      assert.equal(buildArchivedRound(pair), null);
+      assert.equal(getHistoricalMatchScore(pair), null);
+    }
+  }
 });
 
 test("invalid histories and missing players retain the saved score without claiming a verified seat", () => {

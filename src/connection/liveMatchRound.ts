@@ -30,10 +30,19 @@ type Ratings =
 export class LiveMatchRound {
   readonly user: SessionUser | null;
   readonly boardState: RoundBoardState = {
+    observedRevision: -1,
     progress: null,
-    awaitingResult: false,
+    recovery: null,
     timer: null,
   };
+  private refreshed = false;
+
+  refreshAfterMatch(refresh: () => void) {
+    if (this.refreshed || !this.currentBoard()) return;
+    this.refreshed = true;
+    refresh();
+  }
+
   nextRecoveryAt = 0;
   rematchAttempt: string | undefined;
   private claim: TimerClaim | undefined;

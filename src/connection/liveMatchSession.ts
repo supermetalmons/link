@@ -10,7 +10,7 @@ import {
 } from "@mons/shared/rematches";
 import { createInviteMetadataSocketProtocols } from "../services/inviteMetadataApi";
 import { LiveMatchRound } from "./liveMatchRound";
-import type { PlayerProfile } from "./connectionModels";
+import type { Match, PlayerProfile } from "./connectionModels";
 import type { InviteMetadataChannel } from "./inviteMetadataChannel";
 import { rematchSeriesEqual } from "./inviteMetadataState";
 import { LiveMatchBoard } from "./liveMatchBoard";
@@ -51,7 +51,8 @@ type Dependencies = LiveMatchAccess &
     >;
     cache: Map<string, MatchPresentation>;
     profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
-    delivery: MoveDelivery | null;
+    openDelivery(match: Match | null): MoveDelivery | null;
+    withConfirmedSurrender(match: Match): Match;
     rematchEnd(): Pick<RematchEndDelivery, "pending" | "refresh">;
     reconcile(
       invite: InviteMetadataSnapshot,
@@ -103,9 +104,11 @@ export class LiveMatchSession {
       round: () => this.round().boardState,
       invite: () => this.invite,
       profile: deps.profile,
-      observeCompletion: (snapshot) =>
-        this.commands?.observeCompletion(snapshot),
-      delivery: deps.delivery,
+      observeCompletion: (snapshot, phase) =>
+        this.commands?.observeCompletion(snapshot, phase),
+      openDelivery: deps.openDelivery,
+      hasPendingEnd: () => this.hasPendingEnd,
+      withConfirmedSurrender: deps.withConfirmedSurrender,
       recover: () => this.recover(),
       onAdvance: (local) => {
         if (
@@ -150,13 +153,22 @@ export class LiveMatchSession {
       : this.invite.hostId;
   }
 
-  dispose() {
+  get hasPendingEnd() {
+    if (!this.context.canWrite) return false;
+    const pending = this.deps.rematchEnd().pending;
+    return (
+      pending?.matchId === this.context.matchId &&
+      pending.actorUid === this.context.actorUid
+    );
+  }
+
+  dispose(verifiedReconnect = false) {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelRecovery();
     this.owner.detach();
     this.transport.dispose();
-    this.board.stop();
+    this.board.stop(verifiedReconnect);
     this.metadata = null;
     this.reactions = null;
     this.deps.wagers.cleanupWagerObserver(this.context.contextId);
@@ -474,7 +486,7 @@ export class LiveMatchSession {
     } else {
       const paired = !hasPendingProposal && guestId !== null;
       services.didRecoverMyMatch(
-        myMatch,
+        this.board.own ?? myMatch,
         match.matchId,
         previousMatchId,
         paired,

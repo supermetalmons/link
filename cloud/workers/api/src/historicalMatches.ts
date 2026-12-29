@@ -4,6 +4,7 @@ import {
   type HistoricalMatchPair,
 } from "@mons/shared/game-sessions";
 import { createGameVariantHelpers } from "@mons/shared/game-variants";
+import { resolveSurrenderOrTimer } from "@mons/shared/match-protocol";
 import { reconstructMatch } from "@mons/shared/match-replay";
 import { Game, GameVariant, resolveMatch } from "mons-rules";
 import { isSafeRecordKey } from "./recordKeys.ts";
@@ -96,12 +97,8 @@ export function classifyTransitionHistoricalMatchPair(input: {
     hostMatch: { ...hostMatch, gameVariant: replay.variant },
     guestMatch: { ...guestMatch, gameVariant: replay.variant },
   };
-  const externallyFinal =
-    hostMatch.status === "surrendered" ||
-    guestMatch.status === "surrendered" ||
-    hostMatch.timer.state === "finished" ||
-    guestMatch.timer.state === "finished";
-  return externallyFinal || replay.winner !== undefined
+  const external = resolveSurrenderOrTimer(hostMatch, guestMatch);
+  return external?.winner || replay.winner !== undefined
     ? { status: "ready", pair: stablePair }
     : { status: "unready" };
 }

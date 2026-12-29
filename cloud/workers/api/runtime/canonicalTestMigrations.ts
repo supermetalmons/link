@@ -1,4 +1,8 @@
-import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import {
+  applyWorkerMigrations,
+  type D1Migration,
+  type MigrationRunner,
+} from "./fixtureMigrations.ts";
 
 const CLEANUP_SUFFIX = "_retire_canonical_source_tables.sql";
 export const TIMER_RETIREMENT_MIGRATION =
@@ -58,6 +62,7 @@ export function preCleanupTestMigrations(
 export async function applyPreCleanupTestMigrations(
   db: D1Database,
   migrations: D1Migration[],
+  applyD1Migrations: MigrationRunner = applyWorkerMigrations,
 ): Promise<void> {
   await applyD1Migrations(db, preCleanupTestMigrations(migrations));
 }
@@ -92,6 +97,7 @@ export async function activateCanonicalTestControl(
 export async function applyCanonicalCleanupTestMigrations(
   db: D1Database,
   migrations: D1Migration[],
+  applyD1Migrations: MigrationRunner = applyWorkerMigrations,
 ): Promise<void> {
   const index = migrations.findIndex(({ name }) =>
     name.endsWith(CLEANUP_SUFFIX),
@@ -111,7 +117,8 @@ export async function applyCanonicalCleanupTestMigrations(
 export async function applyCanonicalTestMigrations(
   db: D1Database,
   migrations: D1Migration[],
+  applyD1Migrations: MigrationRunner = applyWorkerMigrations,
 ): Promise<void> {
-  await applyPreCleanupTestMigrations(db, migrations);
-  await applyCanonicalCleanupTestMigrations(db, migrations);
+  await applyPreCleanupTestMigrations(db, migrations, applyD1Migrations);
+  await applyCanonicalCleanupTestMigrations(db, migrations, applyD1Migrations);
 }

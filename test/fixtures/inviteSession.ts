@@ -141,7 +141,6 @@ export const match = canonicalMatch({
   version: 1,
   color: "white",
   emojiId: 1,
-  fen: "fen",
   gameVariant: "Classic",
 });
 export const settle = () =>
@@ -408,12 +407,15 @@ export function harness({
     MoveDelivery: RecordedDelivery,
     InviteReactionChannel,
     MatchSyncChannel,
-    didReceiveMatchUpdates: ({ snapshot }) => {
+    didReceiveMatchUpdates: ({ snapshot, repair }) => {
       events.updates.push(snapshot.matchId);
       return !!(
         snapshot.hostMatch &&
         snapshot.guestMatch &&
-        (snapshot.hostMatch.timer.state === "finished" ||
+        (repair?.gameModel.winner ||
+          snapshot.hostMatch.status === "surrendered" ||
+          snapshot.guestMatch.status === "surrendered" ||
+          snapshot.hostMatch.timer.state === "finished" ||
           snapshot.guestMatch.timer.state === "finished")
       );
     },

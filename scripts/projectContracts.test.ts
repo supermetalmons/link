@@ -464,6 +464,7 @@ test("package manifests preserve public scripts and deployment command vectors",
     "test:client",
     "test:browser",
     "test:browser:smoke",
+    "test:multiplayer",
     "check",
     "build",
     "preview",
@@ -539,6 +540,13 @@ test("package manifests preserve public scripts and deployment command vectors",
       ?.split(" && ")
       .includes("npm run check:runtime"),
     false,
+  );
+  const steps = rootPackage.scripts?.["check:all"]?.split(" && ") ?? [];
+  const api = steps.indexOf("npm run check:api:core");
+  assert.ok(api >= 0 && steps.indexOf("npm run test:multiplayer:core") > api);
+  assert.equal(
+    rootPackage.scripts?.["test:multiplayer"],
+    "npm run build:api && npm run test:multiplayer:core",
   );
   assert.ok(
     checkedProjects(repositoryRoot).includes(

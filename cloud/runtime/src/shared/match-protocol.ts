@@ -152,25 +152,38 @@ function submission(fen: string, record: MatchHistoryRecord) {
   };
 }
 
+export function resolveSurrenderOrTimer(
+  player: MatchOutcomeRecord | null | undefined,
+  opponent: MatchOutcomeRecord | null | undefined,
+) {
+  const lost =
+    player?.status === "surrendered" ||
+    (isMatchTimer(opponent?.timer) && opponent.timer.state === "finished");
+  const won =
+    opponent?.status === "surrendered" ||
+    (isMatchTimer(player?.timer) && player.timer.state === "finished");
+  if (won && lost)
+    return { winner: null, reason: "conflicting-results" } as const;
+  if (!won && !lost) return null;
+  return {
+    winner: won ? "player" : "opponent",
+    reason: "surrender-or-timer",
+  } as const;
+}
+
 export function resolveMatchOutcome(
   player: MatchOutcomeRecord | null | undefined,
   opponent: MatchOutcomeRecord | null | undefined,
   rules: MatchRules,
 ): MatchWinnerResolution {
+  const external = resolveSurrenderOrTimer(player, opponent);
+  if (external?.reason === "conflicting-results") return external;
   if (!player || !opponent) return { winner: null, reason: "missing-match" };
-  const lost =
-    player.status === "surrendered" ||
-    (isMatchTimer(opponent.timer) && opponent.timer.state === "finished");
-  const won =
-    opponent.status === "surrendered" ||
-    (isMatchTimer(player.timer) && player.timer.state === "finished");
-  if (won && lost) return { winner: null, reason: "conflicting-results" };
   const score = resolveScore(player, opponent, rules);
-  if (!won && !lost) return score;
-  const winner = won ? "player" : "opponent";
-  if (score.winner && score.winner !== winner)
+  if (!external) return score;
+  if (score.winner && score.winner !== external.winner)
     return { winner: null, reason: "conflicting-results" };
-  return { winner, reason: "surrender-or-timer" };
+  return external;
 }
 
 function resolveScore(

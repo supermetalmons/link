@@ -2358,8 +2358,11 @@ async function reconnectHarness(t, ending = "live", verified = true) {
       }),
     ),
     wagers: {},
-    readMatch: () =>
-      canonicalMatch({ status: finished ? "surrendered" : "active" }),
+    readMatch: (_, { playerId }) =>
+      canonicalMatch({
+        color: playerId === "host" ? "white" : "black",
+        status: finished ? "surrendered" : "active",
+      }),
   });
   t.after(() => {
     h.instance.detachFromMatchSession();

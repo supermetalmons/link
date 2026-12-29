@@ -1,4 +1,8 @@
-import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import {
+  applyWorkerMigrations,
+  type D1Migration,
+  type MigrationRunner,
+} from "./fixtureMigrations.ts";
 import {
   applyCanonicalCleanupTestMigrations,
   preCleanupTestMigrations,
@@ -18,6 +22,7 @@ export async function applyRetiredProfileMigrations(
   allMigrations: D1Migration[],
   importDigest: string,
   options: ProfileMigrationOptions = {},
+  applyD1Migrations: MigrationRunner = applyWorkerMigrations,
 ): Promise<void> {
   const migrations = preCleanupTestMigrations(allMigrations);
   const retirementIndex = migrations.findIndex(
@@ -167,5 +172,9 @@ export async function applyRetiredProfileMigrations(
        WHERE singleton = 1 AND state = 'frozen'`,
     )
     .run();
-  await applyCanonicalCleanupTestMigrations(db, allMigrations);
+  await applyCanonicalCleanupTestMigrations(
+    db,
+    allMigrations,
+    applyD1Migrations,
+  );
 }

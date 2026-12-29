@@ -381,8 +381,12 @@ test("a missing archive stays absent and unknown historical variants use Classic
   assert.equal(empty?.game.toFen(), CLASSIC_FEN);
   const unknown = buildArchivedRound({
     ...pair,
-    hostMatch: canonicalMatch({ gameVariant, flatMovesString: move + "-" }),
-    guestMatch: canonicalMatch({ gameVariant, color: "black" }),
+    hostMatch: canonicalMatch({
+      gameVariant,
+      fen: "invalid",
+      flatMovesString: move + "-",
+    }),
+    guestMatch: canonicalMatch({ gameVariant, color: "black", fen: "invalid" }),
   });
   assert.ok(unknown);
   assert.equal(unknown.game.variant, "Classic");

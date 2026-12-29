@@ -1,10 +1,11 @@
 import { withLatestRatings } from "../utils/playerRatings";
+import { getTrustedGameFromMatchPair } from "../game/historicalMatchModels";
 import {
   isHistoricalMatchPair,
-  isMoveHistoryPrefix,
   normalizeHistoricalMatchRecord,
 } from "@mons/shared/game-sessions";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
+import { resolveSurrenderOrTimer } from "@mons/shared/match-protocol";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import {
   matchTimersEqual,
@@ -18,13 +19,15 @@ import type {
   Match,
   PlayerProfile,
 } from "./connectionModels";
+import { coversMovePosition, sameState } from "./moveJournal";
 import type { MoveDelivery } from "./moveDelivery";
 import type { MatchSyncChannel } from "./matchSyncChannel";
 import {
-  hasSurrenderOrTimerResult,
-  isCompletedMatchPair,
-} from "./matchCompletion";
-
+  reconcileRound,
+  type AcceptedRound,
+  type RoundRecovery,
+  type RoundState,
+} from "./roundReconciliation";
 import type { LiveMatchTransport } from "./liveMatchTransport";
 
 type BoardDependencies = {
@@ -32,22 +35,18 @@ type BoardDependencies = {
   round(): RoundBoardState;
   invite(): InviteMetadataSnapshot;
   profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
-  observeCompletion(snapshot: MatchSyncSnapshot): void;
-  delivery: MoveDelivery | null;
+  observeCompletion(
+    snapshot: MatchSyncSnapshot,
+    phase: "ongoing" | "unknown" | "completed",
+  ): void;
+  openDelivery(match: Match | null): MoveDelivery | null;
+  hasPendingEnd(): boolean;
+  withConfirmedSurrender(match: Match): Match;
   recover(): void;
   onAdvance(local: Match): void;
 };
 
-type MatchProgress = {
-  revision: number;
-  hostMoves: string;
-  guestMoves: string;
-  final: MatchSyncSnapshot | null;
-};
-
-export type RoundBoardState = {
-  progress: MatchProgress | null;
-  awaitingResult: boolean;
+export type RoundBoardState = RoundState & {
   timer: RunningMatchTimer | null;
 };
 
@@ -59,23 +58,31 @@ function playerMatch(snapshot: MatchSyncSnapshot, uid: string) {
       : null;
 }
 
-function preservesProgress(previous: MatchProgress, next: MatchSyncSnapshot) {
+function matchesDisplayedPlayer(
+  local: Match | null,
+  remote: Match | null,
+  liveEnding: boolean,
+  opponent: boolean,
+) {
+  if (!local || !remote || local.color !== remote.color) return false;
+  if (liveEnding)
+    return (
+      local.status === "active" &&
+      local.timer.state !== "finished" &&
+      (opponent ? coversMovePosition(remote, local) : sameState(local, remote))
+    );
   return (
-    next.revision >= previous.revision &&
-    (!next.hostMatch ||
-      isMoveHistoryPrefix(
-        previous.hostMoves,
-        next.hostMatch.flatMovesString,
-      )) &&
-    (!next.guestMatch ||
-      isMoveHistoryPrefix(previous.guestMoves, next.guestMatch.flatMovesString))
+    sameState(local, remote) &&
+    local.status === remote.status &&
+    (local.timer.state === "finished") === (remote.timer.state === "finished")
   );
 }
 
 export class LiveMatchBoard {
   private readonly deps: BoardDependencies;
+  private delivery: MoveDelivery | null;
   private applied: MatchSyncSnapshot | null = null;
-  private result: "playing" | "pending" | "finished";
+  private resultRound?: RoundBoardState;
   private stalled = false;
   private historyBehind = false;
   private readonly loadingProfiles = new Set<string>();
@@ -93,9 +100,13 @@ export class LiveMatchBoard {
   own: Match | null;
 
   constructor(own: Match | null, deps: BoardDependencies) {
-    this.own = own;
+    this.own = own && deps.withConfirmedSurrender(own);
     this.deps = deps;
-    this.result = deps.round().awaitingResult ? "pending" : "playing";
+    this.delivery = deps.openDelivery(own);
+    this.delivery?.attach();
+    const round = deps.round();
+    round.recovery ??= this.delivery?.resultCheckpoint?.recovery ?? null;
+    if (round.recovery || round.progress?.final) this.resultRound = round;
   }
 
   get observing() {
@@ -107,7 +118,7 @@ export class LiveMatchBoard {
   }
 
   get awaitingResult() {
-    return this.result === "pending";
+    return !!this.resultRound?.recovery;
   }
 
   get progress() {
@@ -115,7 +126,7 @@ export class LiveMatchBoard {
   }
 
   get resultPendingOrApplied() {
-    return this.result !== "playing";
+    return !!this.resultRound;
   }
 
   private get needsRepair() {
@@ -136,17 +147,28 @@ export class LiveMatchBoard {
     };
   }
 
-  private setResult(result: "pending" | "finished") {
-    this.result = result;
-    this.deps.round().awaitingResult = result === "pending";
-  }
-
-  private deferResult() {
+  private deferResult(
+    source?: MatchSyncSnapshot,
+    recovery: RoundRecovery = "finish",
+  ) {
     const { transport } = this.deps;
-    const user = transport.services.sessionAuth.currentUser;
-    if (!user || !transport.isActive() || this.resultPendingOrApplied)
-      return false;
-    this.setResult("pending");
+    const round = this.resultRound ?? this.deps.round();
+    if (!transport.isActive() || round.progress?.final) return false;
+    if (round.recovery === "finish") recovery = "finish";
+    if (source) {
+      round.observedRevision = Math.max(
+        round.observedRevision,
+        source.revision,
+      );
+      this.delivery?.waitForResult(
+        { ...source, revision: round.observedRevision },
+        recovery,
+      );
+    }
+    const waiting = this.awaitingResult;
+    this.resultRound = round;
+    round.recovery = recovery;
+    if (waiting) return false;
     transport.services.didDeferMatchResult(transport.context.matchId);
     return true;
   }
@@ -162,14 +184,36 @@ export class LiveMatchBoard {
       this.subscription?.channel.retryRepair();
   }
 
-  markFinished() {
-    if (!this.deps.transport.isActive()) return;
-    this.setResult("finished");
-    this.setRepairStalled(false);
+  markLocalFinish() {
+    if (this.deps.transport.isActive() && !this.resultPendingOrApplied)
+      this.resultRound = this.deps.round();
   }
 
-  confirmTimerClaim() {
-    if (!this.deferResult() || !this.subscription) return;
+  repairStaleReconnect(snapshot: MatchSyncSnapshot) {
+    const round = this.resultRound ?? this.deps.round();
+    round.observedRevision = Math.max(
+      round.observedRevision,
+      snapshot.revision,
+    );
+    this.historyBehind = true;
+    this.delivery?.recordProgress(snapshot);
+    this.subscription?.channel.requestRefresh();
+  }
+
+  prepareEnd() {
+    if (!this.delivery?.hasPendingMoves) return;
+    const snapshot = this.snapshot;
+    if (
+      snapshot?.guestPlayerId &&
+      (!snapshot.hostMatch || !snapshot.guestMatch)
+    )
+      this.historyBehind = true;
+    if (this.historyBehind || this.delivery.needsPair)
+      this.delivery.requirePairForEnd();
+  }
+
+  confirmTimerClaim(evidence?: MatchSyncSnapshot) {
+    if (!this.deferResult(evidence) || !this.subscription) return;
     const { snapshot, channel } = this.subscription;
     // Missing records already trigger a repair through the channel.
     if (!snapshot || (snapshot.hostMatch && snapshot.guestMatch))
@@ -177,7 +221,8 @@ export class LiveMatchBoard {
   }
 
   canSend(matchId: string) {
-    const { transport, delivery } = this.deps;
+    const { transport } = this.deps;
+    const { delivery } = this;
     const { context } = transport;
     const local = this.own;
     if (
@@ -205,7 +250,8 @@ export class LiveMatchBoard {
   }
 
   send(moveFen: string, fen: string, matchId: string) {
-    const { delivery, transport } = this.deps;
+    const { transport } = this.deps;
+    const { delivery } = this;
     const local = this.own;
     if (!local || !delivery || !this.canSend(matchId)) return;
     try {
@@ -239,15 +285,20 @@ export class LiveMatchBoard {
     return isHistoricalMatchPair(pair) ? pair : null;
   }
 
-  stop() {
+  stop(verifiedReconnect = false) {
     const previous = this.subscription;
+    if (previous && !verifiedReconnect && this.deps.hasPendingEnd())
+      this.delivery?.requirePairForEnd();
     this.subscription = null;
     this.setRepairStalled(false);
     this.applied = null;
-    if (this.result === "finished") this.result = "playing";
+    if (!this.awaitingResult) delete this.resultRound;
     this.historyBehind = false;
     this.loadingProfiles.clear();
     if (previous) this.deps.transport.stop(previous.channel);
+    const delivery = this.delivery;
+    if (delivery?.needsPair)
+      queueMicrotask(() => delivery.resumeDetachedRecovery());
   }
 
   observe(
@@ -425,15 +476,17 @@ export class LiveMatchBoard {
     return timer;
   }
 
-  private reconcileOwn(
-    snapshot: MatchSyncSnapshot,
-    uid: string,
-  ): LiveMatchUpdate["ownChange"] {
-    const actor = playerMatch(snapshot, uid);
+  private reconcileOwn(actor: Match): LiveMatchUpdate["ownChange"] {
+    if (!this.own) {
+      this.delivery ??= this.deps.openDelivery(actor);
+      this.own = this.deps.withConfirmedSurrender({
+        ...actor,
+        ...this.delivery?.latest,
+      });
+    }
     const local = this.own;
-    if (!actor || !local || actor.color !== local.color) return null;
-    const advanced =
-      this.deps.delivery?.acceptLiveAdvance(local, actor) ?? false;
+    if (actor.color !== local.color) return null;
+    const advanced = this.delivery?.acceptLiveAdvance(local, actor) ?? false;
     if (advanced) this.deps.onAdvance(local);
     const status = local.status === "surrendered" ? local.status : actor.status;
     const timer = this.ownTimer(actor.timer);
@@ -447,22 +500,45 @@ export class LiveMatchBoard {
     return advanced ? "advanced" : "updated";
   }
 
-  private acceptProgress(source: MatchSyncSnapshot) {
-    const state = this.deps.round();
-    const previous = state.progress;
-    this.historyBehind =
-      !!previous &&
-      (!preservesProgress(previous, source) ||
-        (!!previous.final && !isCompletedMatchPair(source)));
-    if (this.historyBehind) return false;
-    const { hostMatch, guestMatch } = source;
-    state.progress = {
-      revision: source.revision,
-      hostMoves: hostMatch?.flatMovesString ?? previous?.hostMoves ?? "",
-      guestMoves: guestMatch?.flatMovesString ?? previous?.guestMoves ?? "",
-      final: previous?.final ?? null,
-    };
-    return true;
+  private boardTransition(decision: AcceptedRound, actor: Match | null) {
+    if (decision.kind === "play")
+      return decision.game && this.needsRepair ? "resume" : "update";
+
+    if (
+      (this.resultRound && !this.resultRound.progress?.final) ||
+      this.delivery?.hasPendingMoves
+    ) {
+      const pair = decision.progress.final;
+      if (!this.applied || !pair?.guestPlayerId) return "replace";
+      const liveEnding = !this.resultRound || this.awaitingResult;
+      if (
+        liveEnding &&
+        (actor?.status !== "active" ||
+          decision.game.gameModel.winner !== undefined ||
+          resolveSurrenderOrTimer(
+            this.applied.hostMatch,
+            this.applied.guestMatch,
+          ))
+      )
+        return "replace";
+      const matches = (uid: string, match: Match | null) =>
+        matchesDisplayedPlayer(
+          this.player(uid),
+          match,
+          liveEnding,
+          uid !== this.deps.transport.context.actorUid,
+        );
+      return matches(pair.hostPlayerId, pair.hostMatch) &&
+        matches(pair.guestPlayerId, pair.guestMatch)
+        ? "confirm"
+        : "replace";
+    }
+    if (
+      actor &&
+      (actor.color !== this.own?.color || !coversMovePosition(actor, this.own))
+    )
+      return "replace";
+    return "update";
   }
 
   private apply(
@@ -474,22 +550,58 @@ export class LiveMatchBoard {
     if (!current() || !this.matchesInvite(source)) return;
     const { context, services } = this.deps.transport;
     const actorUid = context.canWrite ? context.actorUid : null;
-    if (!this.acceptProgress(source)) {
-      if (
-        players.size &&
-        (hasSurrenderOrTimerResult(source) || this.progress?.final)
-      )
-        this.deferResult();
+    const round = this.resultRound ?? this.deps.round();
+    const incoming = reconcileRound(source, round, this.delivery);
+    let decision = incoming;
+    round.observedRevision = Math.max(round.observedRevision, source.revision);
+    if (decision.kind === "wait") {
+      this.deferResult(source, decision.recovery);
       return;
     }
-    if (this.awaitingResult && !isCompletedMatchPair(source)) return;
-    if (actorUid) this.deps.observeCompletion(source);
-    const ownChange = actorUid ? this.reconcileOwn(source, actorUid) : null;
+    if (decision.kind === "stale") {
+      this.historyBehind = true;
+      this.delivery?.waitForHistory(source);
+      if (this.deps.hasPendingEnd()) this.delivery?.requirePairForEnd();
+      if (this.applied || !round.progress?.final) return;
+      source = round.progress.final;
+      decision = reconcileRound(source);
+      if (decision.kind !== "finish") return;
+    }
+    const actor = actorUid ? playerMatch(source, actorUid) : null;
+    const terminal = decision.kind === "finish";
+    const transition = this.boardTransition(decision, actor);
+    if (incoming.kind !== "stale" && decision.game) this.historyBehind = false;
+    const adoptResult = transition === "replace" || transition === "confirm";
+    const restorePlay = transition === "resume" && this.awaitingResult;
+    if (restorePlay) {
+      round.recovery = null;
+      delete this.resultRound;
+      this.setRepairStalled(false);
+    }
+    if (!terminal) {
+      round.progress = decision.progress;
+      if (!decision.game) {
+        this.delivery?.recordProgress(source);
+        if (this.deps.hasPendingEnd()) this.prepareEnd();
+      } else if (actor) {
+        this.delivery ??= this.deps.openDelivery(actor);
+        this.delivery?.recordProgress(source, decision.progress);
+        if (transition === "resume" && this.delivery?.hasPendingMoves) {
+          try {
+            this.delivery.resumeVerifiedMoves(actor);
+          } catch {
+            this.deps.recover();
+            return;
+          }
+        }
+      }
+    }
+    const ownChange = actor && !adoptResult ? this.reconcileOwn(actor) : null;
     if (!current()) return;
-
     const visible = (uid: string | null, match: Match | null) => {
       if (!uid || !match) return null;
-      if (uid === actorUid) return this.own && { ...this.own };
+      if (uid === actorUid)
+        return adoptResult ? { ...match } : this.own && { ...this.own };
       return players.has(uid) ? match : null;
     };
     const snapshot = {
@@ -497,34 +609,65 @@ export class LiveMatchBoard {
       hostMatch: visible(source.hostPlayerId, source.hostMatch),
       guestMatch: visible(source.guestPlayerId, source.guestMatch),
     };
-    const previous = this.applied;
+    const last = this.applied;
+    if (terminal && (!snapshot.hostMatch || !snapshot.guestMatch)) return;
+    if (actorUid && !terminal)
+      this.deps.observeCompletion(
+        source,
+        decision.game ? "ongoing" : "unknown",
+      );
+    if (!current()) return;
+    if (
+      !ownChange &&
+      !retry &&
+      last?.revision === snapshot.revision &&
+      !!last.hostMatch === !!snapshot.hostMatch &&
+      !!last.guestMatch === !!snapshot.guestMatch
+    )
+      return;
+
     this.applied = snapshot;
-    const resolvingResult =
-      this.awaitingResult ||
-      (players.size > 0 && hasSurrenderOrTimerResult(source));
-    if (!ownChange) {
-      const hasObservedPlayer =
-        (snapshot.hostMatch && snapshot.hostPlayerId !== actorUid) ||
-        (snapshot.guestMatch && snapshot.guestPlayerId !== actorUid);
-      if (!hasObservedPlayer && !resolvingResult) return;
-      // Expanding a subscription can reveal another player at the same revision.
-      if (
-        !retry &&
-        previous?.revision === snapshot.revision &&
-        !!previous.hostMatch === !!snapshot.hostMatch &&
-        !!previous.guestMatch === !!snapshot.guestMatch
-      )
-        return;
-    }
+    if (
+      !ownChange &&
+      !(snapshot.hostMatch && snapshot.hostPlayerId !== actorUid) &&
+      !(snapshot.guestMatch && snapshot.guestPlayerId !== actorUid)
+    )
+      return;
+    const repair =
+      restorePlay && this.delivery?.hasPendingMoves
+        ? getTrustedGameFromMatchPair(snapshot)
+        : transition === "replace" || restorePlay
+          ? decision.game
+          : null;
     const finished = services.didReceiveMatchUpdates(
-      { snapshot, actorUid, ownChange },
+      {
+        snapshot,
+        actorUid,
+        ownChange,
+        ...(repair && { repair }),
+      },
       current,
     );
     if (!current() || this.applied !== snapshot) return;
-    if (finished) {
-      const progress = this.progress;
-      if (progress && isCompletedMatchPair(source)) progress.final = source;
-      this.markFinished();
-    } else if (resolvingResult) this.deferResult();
+    if (!terminal) {
+      if (finished) this.markLocalFinish();
+      return;
+    }
+    if (!finished) {
+      this.deferResult(source);
+      return;
+    }
+    if (actor && adoptResult) {
+      this.delivery ??= this.deps.openDelivery(actor);
+      this.delivery?.acceptResult(actor);
+      this.own = { ...actor };
+    }
+    const firstResult = !round.progress?.final;
+    round.progress = decision.progress;
+    round.recovery = null;
+    this.resultRound = round;
+    this.setRepairStalled(false);
+    if (firstResult && actorUid && current())
+      this.deps.observeCompletion(source, "completed");
   }
 }

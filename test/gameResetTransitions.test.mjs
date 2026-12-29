@@ -244,6 +244,7 @@ function harness(
     },
     matchTimers: {
       captureCommandRecovery: () => effect("recover-timer"),
+      cancelVictoryClaim: effect("cancel-claim"),
       setStash: effect("stash"),
       clearCooldown: effect("clear-cooldown"),
       reset: effect("reset-timer"),
@@ -765,6 +766,29 @@ test("live timer results follow the winner's color once and hydration stays sile
   }
 });
 
+test("a matching timer victory updates only the resignation marker", () => {
+  for (const winner of [Color.White, Color.Black]) {
+    const h = harness({
+      isGameOver: false,
+      resignedColor: undefined,
+      winnerByTimerColor: undefined,
+    });
+    const loser = winner === Color.White ? Color.Black : Color.White;
+    h.handleResignStatus(false, loser);
+    const before = h.events.length;
+    h.handleVictoryByTimer(false, loser);
+    assert.equal(h.state().resignedColor, loser);
+    h.handleVictoryByTimer(false, winner);
+    h.handleVictoryByTimer(true, winner);
+    assert.equal(h.state().resignedColor, undefined);
+    assert.equal(h.state().winnerByTimerColor, winner);
+    assert.deepEqual(
+      h.events.slice(before).map(({ name }) => name),
+      ["updateScore"],
+    );
+  }
+});
+
 test("live results finish the game without repainting the selected earlier move", () => {
   for (const ending of ["timer", "surrender"]) {
     const h = harness({
@@ -820,7 +844,7 @@ test("deferring a result hides live actions and clears input without announcing 
   assert.deepEqual(
     h.events.map(({ name }) => name),
     [
-      "clear-cooldown",
+      "cancel-claim",
       "hideTimerCountdownDigits",
       "removeHighlights",
       "hideItemSelectionOrConfirmationOverlay",
@@ -888,8 +912,8 @@ test("deferring a result leaves an archive, a selected move and spectator input 
     assert.deepEqual(
       h.events.map(({ name }) => name),
       mode === "archive"
-        ? ["clear-cooldown"]
-        : ["clear-cooldown", "hideTimerCountdownDigits"],
+        ? ["cancel-claim"]
+        : ["cancel-claim", "hideTimerCountdownDigits"],
     );
   }
 });

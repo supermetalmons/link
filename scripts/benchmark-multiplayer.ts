@@ -17,8 +17,8 @@ import type { MatchSyncDelta } from "@mons/shared/match-sync";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import { createReleaseRuntime } from "./cloudflare/release.ts";
 import {
-  benchmarkApi as api,
-  benchmarkSite as site,
+  benchmarkApi,
+  benchmarkSite,
   readBenchmarkMatch,
   withBenchmarkSeries,
   type BenchmarkParticipant,
@@ -74,6 +74,7 @@ declare global {
     moveConfirmed: () => boolean;
     gameProtocols: string[];
     gameWelcome: string[] | null;
+    disconnectGameSocket: () => void;
   }
 }
 
@@ -96,7 +97,7 @@ export function instrument({
 }) {
   const time = () => performance.timeOrigin + performance.now();
   const bytes = (data: string) => new TextEncoder().encode(data).length;
-  const gameUrl = matchUrl.replace("https:", "wss:") + "/live";
+  const gameUrl = matchUrl.replace(/^http/, "ws") + "/live";
   const moveUrl = new URL(movePath, matchUrl).href;
   const snapshotUrl = matchUrl + "/snapshot";
   let measuring = false;
@@ -265,6 +266,7 @@ export function instrument({
           }
           if (channels.size === 4) {
             window.gameWelcome = this.#welcome;
+            window.disconnectGameSocket = () => this.close();
             measuring = true;
           }
           return;
@@ -405,9 +407,19 @@ export class ExpectedUploads {
 }
 
 type Viewer = { page: Page; flipped: boolean; uploads: ExpectedUploads };
+type MoveUpdate = "delta" | "snapshot";
+type Target = {
+  site: string;
+  api: string;
+  fetcher: typeof fetch;
+  expectedUpdate?: MoveUpdate;
+  assets?: string | null;
+  configurePage?(page: Page): Promise<void>;
+};
+
 async function startPage(
   browser: Browser,
-  assets: string | null,
+  { site, api, assets, configurePage }: Target,
   inviteId: string,
   viewer: BenchmarkParticipant,
   color: Color | null,
@@ -418,6 +430,7 @@ async function startPage(
     serviceWorkers: "block",
   });
   page.setDefaultTimeout(15_000);
+  await configurePage?.(page);
   const scope = {
     loginUid: viewer.session.uid,
     inviteId,
@@ -611,6 +624,7 @@ export function matchUpdateBytes(
   action: number,
   viewers: [MatchDelivery, MatchDelivery, ...MatchDelivery[]],
   recoveringSpectator?: MatchDelivery,
+  expectedUpdate: MoveUpdate = "delta",
 ) {
   for (const viewer of viewers) {
     verifySnapshots(viewer.snapshots, viewer === recoveringSpectator);
@@ -623,11 +637,17 @@ export function matchUpdateBytes(
     assert(
       isGameSocketMessage(frame, Buffer.byteLength(update)) &&
         frame.channel === "matches" &&
-        frame.message.type === "delta" &&
-        frame.message.revision === initialRevision + action,
-      "Expected a move delta for the next match revision",
+        frame.message.type === expectedUpdate &&
+        (frame.message.type === "snapshot"
+          ? frame.message.snapshot.revision
+          : frame.message.revision) ===
+          initialRevision + action,
+      `Expected a move ${expectedUpdate} for the next match revision`,
     );
-    assert(update === viewers[0].update, "Match delta differs between viewers");
+    assert(
+      update === viewers[0].update,
+      "Match update differs between viewers",
+    );
   }
   return Buffer.byteLength(viewers[0].update);
 }
@@ -676,6 +696,7 @@ async function measure(
   spectator: Viewer,
   count: number,
   fault: Fault,
+  expectedUpdate: MoveUpdate = "delta",
 ) {
   const viewers = [players.white, players.black, spectator];
   const rows: (Pick<
@@ -734,7 +755,12 @@ async function measure(
         "Restored command changed",
       );
       actor.uploads.add(restored, fault);
-      matchUpdateBytes(1, await Promise.all([read(opponent), read(spectator)]));
+      matchUpdateBytes(
+        1,
+        await Promise.all([read(opponent), read(spectator)]),
+        undefined,
+        expectedUpdate,
+      );
       await verifyViewers([opponent, spectator], 1);
       const final = await actor.page.evaluate(() => window.delivery);
       actor.uploads.verify(final.totals);
@@ -761,6 +787,7 @@ async function measure(
       rows.length + 1,
       [local, remote, watch],
       fault === "update" ? watch : undefined,
+      expectedUpdate,
     );
     const dropped = rows.length === 0 ? fault : null;
     actor.uploads.add(local, dropped);
@@ -822,25 +849,55 @@ async function measure(
   };
 }
 
-async function run(assets: string | null, count: number, fault: Fault) {
-  const browser = await chromium.launch({ headless: true });
+export type MultiplayerRound = {
+  inviteId: string;
+  white: Page;
+  black: Page;
+  spectator: Page;
+  whiteUid: string;
+  blackUid: string;
+};
+
+export async function runMultiplayer(
+  browser: Browser,
+  target: Target,
+  count: number,
+  fault: Fault,
+  afterMoves?: (round: MultiplayerRound) => Promise<void>,
+) {
   try {
     return await withBenchmarkSeries(
-      fetch,
+      target.fetcher,
       async (host, guest, spectator, inviteId) => {
-        const match = await readBenchmarkMatch(fetch, host, inviteId);
+        const match = await readBenchmarkMatch(target.fetcher, host, inviteId);
         const game = Game.fromFen(match.fen);
         assert(game);
         const hostWhite = match.color === "white";
         const open = (viewer: BenchmarkParticipant, color: Color | null) =>
-          startPage(browser, assets, inviteId, viewer, color, fault);
+          startPage(browser, target, inviteId, viewer, color, fault);
         try {
           const [white, black, watch] = await Promise.all([
             open(hostWhite ? host : guest, "white"),
             open(hostWhite ? guest : host, "black"),
             open(spectator, null),
           ]);
-          return await measure(game, { white, black }, watch, count, fault);
+          const result = await measure(
+            game,
+            { white, black },
+            watch,
+            count,
+            fault,
+            target.expectedUpdate,
+          );
+          await afterMoves?.({
+            inviteId,
+            white: white.page,
+            black: black.page,
+            spectator: watch.page,
+            whiteUid: (hostWhite ? host : guest).session.uid,
+            blackUid: (hostWhite ? guest : host).session.uid,
+          });
+          return result;
         } finally {
           await browser.close();
         }
@@ -891,7 +948,12 @@ if (import.meta.main) {
     "Choose --production or --candidate, optionally --actions 1..105 and one of --drop-send, --drop-ack, --drop-update or --reload",
   );
   const assets = values.candidate ? await candidateAssets() : null;
-  const result = await run(assets, count, fault);
+  const result = await runMultiplayer(
+    await chromium.launch({ headless: true }),
+    { site: benchmarkSite, api: benchmarkApi, fetcher: fetch, assets },
+    count,
+    fault,
+  );
   console.log(
     JSON.stringify(
       { frontend: assets ? "candidate" : "production", fault, ...result },

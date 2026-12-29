@@ -5,6 +5,7 @@ import {
   resolveMatchOutcome,
   movesFromFlatString,
   selectLaterGame,
+  resolveSurrenderOrTimer,
 } from "./match-protocol.js";
 
 type MoveStreams = Record<PlayerColor, readonly string[]>;
@@ -22,6 +23,7 @@ export function replayMoves<Move extends { kind: "complete" }>(
     start?: Record<PlayerColor, number>;
     current?: () => boolean;
     onMove?: (color: PlayerColor, output: Move) => void;
+    acceptWinner?: (winner: PlayerColor) => boolean;
   } = {},
 ): boolean {
   const cursor = { white: 0, black: 0, ...options.start };
@@ -29,8 +31,13 @@ export function replayMoves<Move extends { kind: "complete" }>(
     cursor.white < moves.white.length ||
     cursor.black < moves.black.length
   ) {
-    if (options.current?.() === false || game.winner !== undefined)
-      return false;
+    if (options.current?.() === false) return false;
+    const winner = game.winner;
+    if (winner !== undefined)
+      return (
+        cursor[winner] === moves[winner].length &&
+        options.acceptWinner?.(winner) === true
+      );
     const color = game.activeColor;
     const input = moves[color][cursor[color]];
     if (input === undefined || input === "") return false;
@@ -63,6 +70,7 @@ export function reconstructMatch<Game extends Position<Game>>(
     create: (variant: string) => Game;
   },
   mode: "archive" | "live" | "transition",
+  onScore?: () => void,
 ): ReconstructedMatch<Game> | null {
   function parse(fen: string | undefined) {
     try {
@@ -74,6 +82,7 @@ export function reconstructMatch<Game extends Position<Game>>(
 
   const host = parse(hostMatch?.fen);
   const guest = parse(guestMatch?.fen);
+  if (host?.winner || guest?.winner) onScore?.();
   const storedColor =
     (hostMatch?.color === "white" && guestMatch?.color === "black") ||
     (hostMatch?.color === "black" && guestMatch?.color === "white")
@@ -127,14 +136,19 @@ export function reconstructMatch<Game extends Position<Game>>(
           if (unseen.size) unseen.delete(game.toFen());
         };
         if (mode !== "live") observe();
-        if (
-          !replayMoves(
-            game,
-            { white, black },
-            mode === "live" ? {} : { onMove: observe },
-          )
-        )
-          continue;
+        const complete = replayMoves(
+          game,
+          { white, black },
+          {
+            ...(mode !== "live" && { onMove: observe }),
+            acceptWinner: (winner) =>
+              host?.variant === variant &&
+              guest?.variant === variant &&
+              (seat === winner ? hostMatch : guestMatch).fen === game.toFen(),
+          },
+        );
+        if (game.winner !== undefined) onScore?.();
+        if (!complete) continue;
         const exact = saved.includes(game.toFen());
         replays.push({
           exact,
@@ -153,25 +167,9 @@ export function reconstructMatch<Game extends Position<Game>>(
   const candidates =
     replays.length === 1 ? replays : replays.filter((r) => r.exact);
   const replay = candidates.length === 1 ? candidates[0] : undefined;
-  if (mode !== "archive")
-    return replay?.exact && (mode === "live" || replay.allSeen)
-      ? replay.round
-      : null;
-
   if (!replay && variants.size > 1) return null;
   const hostColor = replay?.round.hostColor ?? null;
-  const records = [hostMatch, guestMatch];
-  if (
-    records.some(
-      (record) =>
-        record?.status === "surrendered" && record.timer.state === "finished",
-    )
-  )
-    return null;
-  const external = records.some(
-    (record) =>
-      record?.status === "surrendered" || record?.timer.state === "finished",
-  )
+  const external = resolveSurrenderOrTimer(hostMatch, guestMatch)
     ? resolveMatchOutcome(
         hostMatch && hostColor ? { ...hostMatch, color: hostColor } : hostMatch,
         guestMatch && hostColor
@@ -187,6 +185,13 @@ export function reconstructMatch<Game extends Position<Game>>(
     (external.winner !== null &&
       hostColor !== null &&
       (game.winner === hostColor) === (external.winner === "player"));
+  if (mode !== "archive")
+    return replay?.exact &&
+      (mode === "live" || replay.allSeen) &&
+      consistent(replay.round.gameModel)
+      ? replay.round
+      : null;
+
   const saved = positions.filter(
     (position) =>
       (!replay || position.variant === replay.round.gameModel.variant) &&

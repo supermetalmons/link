@@ -24,7 +24,7 @@ The per-invite `InviteReactions` Durable Object owns active matches, timer claim
 
 The browser saves pending actions in the tab and sends them over the authenticated `mons-game-v2` socket. HTTP retries use the same command. The room checks the acting player's confirmed history and position before appending new actions. A separate match revision orders updates for both players and spectators. Joining or missing a revision triggers a full snapshot. The [gameplay checks](scripts/deploy-cloudflare.md#gameplay-and-delivery-verification) cover retries, reconnection, timer claims and delivery performance.
 
-The browser reconciles both players together and replays new moves in turn order. Reconnecting preserves pending moves and both players’ confirmed histories. A missing player or stale history triggers a fresh snapshot. The room only accepts a changed position when the player’s move history advances.
+The browser uses one [round reconciler](src/connection/roundReconciliation.ts) for live updates, reconnects, reloads and background recovery. A partial snapshot advances the latest observed revision without confirming either player’s moves. A refresh can supply the missing player at that same revision. The room only accepts a changed position when the player’s move history advances.
 
 Timer starts and claims follow the submitting session across reconnects to the same round. The browser checks the server deadline again when the tab wakes. While a surrender or timer win awaits the final moves, the browser blocks moves and wager changes and keeps both stakes visible. If repeated snapshots fail to resolve the result, automatic retries slow to one every 30 seconds and **Retry Loading Result** becomes available.
 
@@ -38,7 +38,13 @@ The series navigator reads scores through `GET /matches/scores?inviteId=…&indi
 
 The [round cache](src/game/rematchHistory.ts) orders overlapping reads by when the browser sent them. A history request waits for a later score batch covering that round. A mismatch in points or player colors triggers a fresh read. A selection makes at most three requests, including retries for a miss and a conflicting score. Local history can stand in while a rematch is pending. When the archive arrives, the board keeps the selected move and orientation or shows the final position if the move no longer exists.
 
-The browser and Worker [replay moves in turn order](cloud/runtime/src/shared/match-replay.ts), including takebacks. Live recovery requires a saved position matching the final replay. The Worker also checks that both saved positions occurred during replay before archiving a transition.
+The browser and Worker [replay moves in turn order](cloud/runtime/src/shared/match-replay.ts), including takebacks. Live recovery requires a saved position matching the final replay. If replay reaches a scoring win with moves left over, it accepts the result only when all remaining moves belong to the loser and the winner’s saved position matches the replay. Those extra moves stay in the original record. The Worker also checks that both saved positions occurred during replay before archiving a transition.
+
+Live play, recovery, archives and settlement share [outcome checks](cloud/runtime/src/shared/match-protocol.ts). When a win is disputed, the browser hides the provisional result. Play can resume once a newer verified position includes all acknowledged moves. If the turn is unchanged, the timer keeps its elapsed cooldown and observed deadline. An acknowledged timer claim or a surrender still requires a verified ending. If a reconnect drops confirmed moves from a finished round, the browser keeps the verified result visible while requesting a fresh snapshot.
+
+When a move is queued, the [journal](src/connection/moveJournal.ts) saves both players’ identities, confirmed histories and the latest revision. Reconnecting preserves acknowledgements that arrive during the read. If a stale or partial snapshot requires verification, that requirement survives a reload. When a current snapshot shows an empty local move history, the browser can retry the first move before the opponent’s record arrives unless verification or End Match is pending.
+
+A matching result keeps the pending wager animation, even when the two player records arrive separately. A corrected result replaces the provisional position and archives undelivered moves locally. If the series ends while Play Again waits for verification, the browser returns to the current board unless the player has selected an archive. The live round refreshes event and navigation data once.
 
 The archive and its score summary follow settlement rules for resignations and timer victories. Replay can advance past stale positions or retain a later saved score when the move history ends early. A saved position must belong to the variant selected by replay. If the variant is ambiguous or replay cannot resolve conflicting winners, the browser and Worker omit the round and preserve the original records.
 
@@ -53,6 +59,10 @@ A live round keeps both players’ confirmed histories, the final snapshot, outs
 The browser derives the board controls from the session phase, player role, turn, result and current view. When a spectator becomes a player or an approved rematch loads, move history stays available while play and wager controls wait for both players’ records. A filled invitation no longer offers Join Game. The Timer cooldown uses elapsed time as well as the device clock so a backward clock correction cannot extend the wait, even across remounts and history views. The match timer controller checks the server deadline for claiming victory.
 
 Each writable live match owns its commands. Timer starts, victory claims and rematch proposals capture their match before waiting for authentication or queued moves. Switching matches cancels unsent commands. The connection retains move journals, pending surrenders and rematch endings so accepted writes can finish for the original match after navigation.
+
+If the player queues End Match while a move is unconfirmed, the browser checks both players’ records whenever the player leaves the board or the snapshot is stale or incomplete. This applies even if the player clicks offline or the incomplete snapshot arrived before the click. A late move acknowledgement alone cannot release End Match. A verified reconnect keeps the original submission in flight.
+
+After three inconclusive background reads, the browser stops polling and keeps the queued moves. Pending resignations stay in memory. If the player returns to the round without reloading the page or signing out, the browser verifies both records and confirms the moves before sending the resignation.
 
 Timer starts use verified local storage in the invite object. Fresh rooms initialize atomically; existing rooms require verified layout metadata and permanent writer guards. See [canonical timer storage](scripts/deploy-cloudflare.md#canonical-timer-storage) for its invariants and release checks.
 
@@ -94,6 +104,7 @@ Before running browser tests or `npm run check:all`, install the Chromium headle
 | `npm run check`                            | Run client lint, typecheck, and tests.                                                   |
 | `npm run test:browser:smoke`               | Run the browser checks included in `check:all` against local Vite servers.               |
 | `npm run test:browser`                     | Run every browser suite, one file at a time.                                             |
+| `npm run test:multiplayer`                 | Build the API and run two players and a spectator against a local Worker.                |
 | `npm run build`                            | Validate and build the frontend into Cloudflare Build Output.                            |
 | `npm run check:api`                        | Validate Worker formatting, lint, types, tests, generated bindings, and upload dry-run.  |
 | `npm run check:tooling`                    | Validate deployment, maintenance, admin, and architecture tooling.                       |
@@ -126,6 +137,8 @@ Game tests live in feature suites under `test/`. To run only the profile reconne
 The startup benchmark stays in `test/gameLoading.browser.mjs`. Set `MONS_LOADING_BENCHMARK=1` and point `MONS_LOADING_BUILD` at the built frontend directory containing `index.html` to run it. Each sample starts its own server and browser.
 
 The browser smoke tests exercise session restoration, spectator recovery, reconnects, match teardown, navigation, automatch, menu bindings and prize layout. They use local fixtures and run against the working tree even when benchmark or build overrides are set. The smoke command rejects Node test filters and sharding.
+
+The [local multiplayer check](scripts/check-multiplayer.ts) runs the working tree in three isolated Chromium contexts against the built API in Miniflare. Each run uses fresh local D1 databases, a SQLite invite room, a local projection queue and temporary anonymous sessions. The test drops a move acknowledgement, verifies the HTTP retry recognizes the committed move, disconnects and reconnects the player, then checks resignation and the first move of a rematch on all three boards. The spectator reopens the original round to verify the resignation still appears. `check:all` reuses the API bundle from its dry run. The standalone command rejects Node test filters and sharding. No Cloudflare credentials or live services are needed for this test.
 
 To include a case, mark it with `smoke: true` using `browserTest` from `test/support/browserTest.ts` and include its suite in `test:browser:smoke:core`. The runner checks that every listed file exists before starting any suite. Each suite must report at least one passing smoke test. The gate rejects missing results, failed tests, and any test or suite marked `skip`, `todo`, or `expectFailure`.
 

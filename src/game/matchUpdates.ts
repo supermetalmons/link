@@ -41,7 +41,7 @@ type MatchUpdatesDependencies = {
     ReturnType<
       typeof import("./matchTimerController").createMatchTimerController
     >,
-    "setStash" | "update"
+    "cancelVictoryClaim" | "setStash" | "update"
   >;
   remoteMoveSync: Pick<
     ReturnType<typeof createRemoteMoveSyncController>,
@@ -93,17 +93,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     if (current()) deps.applyWagerState();
   }
 
-  function connect(
-    pair: HistoricalMatchPair,
-    observed: ObservedPlayer[],
-    own: Match | null,
-    current: () => boolean,
-  ): boolean {
-    const first = observed[0];
-    if (!first) return false;
-    const { matchId } = pair;
-    const hydration = deps.prepareInitialGameHydration(first.match, pair);
-    if (!hydration) return false;
+  function beginConnection(matchId: string, hydration: InitialGameHydration) {
     session.isWaitingForInviteToGetAccepted = false;
     session.resetReconnectRequest();
     if (!session.boardView.archive) {
@@ -123,7 +113,40 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
       (wasWaitingForRematchResponse && choice !== "archive")
     )
       session.boardView.showLive();
+    return wasWaitingForRematchResponse;
+  }
 
+  function updateTimers(onConnect: boolean, records: Match[], matchId: string) {
+    const timerWon = matchTimers.update(onConnect, records, matchId);
+    if (
+      timerWon &&
+      !session.boardView.isLiveRound &&
+      session.resignedColor !== undefined
+    ) {
+      session.resignedColor = undefined;
+      session.transition({ isGameOver: false });
+    }
+    return timerWon;
+  }
+
+  function installRound(
+    pair: HistoricalMatchPair,
+    observed: ObservedPlayer[],
+    own: Match | null,
+    current: () => boolean,
+    repair: LiveMatchUpdate["repair"],
+  ): boolean {
+    const first = observed[0];
+    if (!first) return false;
+    const { matchId } = pair;
+    const hydration: InitialGameHydration | null = repair
+      ? { kind: "trusted", trustedGame: repair, pair }
+      : deps.prepareInitialGameHydration(first.match, pair);
+    if (!hydration) return false;
+    const replacing = session.didConnect;
+    const wasWaitingForRematchResponse =
+      !replacing && beginConnection(matchId, hydration);
+    if (repair) matchTimers.cancelVictoryClaim();
     deps.didConnectTo(first.match, matchId, hydration, () => {
       if (own && hydration.kind === "trusted" && current())
         Board.updateEmojiAndAuraIfNeeded(own.emojiId, own.aura, false);
@@ -136,33 +159,33 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         countMoveHistory(first.match.flatMovesString),
       );
     }
-    for (const match of [pair.hostMatch, pair.guestMatch]) {
-      if (match) remoteMoveSync.remember(match, matchId);
-    }
-    const terminalTimer = matchTimers.update(
-      true,
-      observed.map(({ match }) => match),
-      matchId,
+    const records = [pair.hostMatch, pair.guestMatch].filter(
+      (match) => match !== null,
     );
+    for (const match of records) remoteMoveSync.remember(match, matchId);
+    const terminalTimer = updateTimers(true, records, matchId);
+    const finished = session.isGameOver || terminalTimer;
+    if (replacing) {
+      session.transition({ hasHistory: true });
+      return finished;
+    }
     session.didConnect = true;
     const canPlay =
-      !session.isWatchOnly &&
-      !session.isGameOver &&
-      deps.game.winner === undefined;
+      !session.isWatchOnly && !finished && deps.game.winner === undefined;
     session.refreshControls();
     deps.markMainGameContentReady(canPlay);
     if (
       current() &&
       (!session.isReconnect || wasWaitingForRematchResponse) &&
-      !session.isGameOver &&
+      !finished &&
       !session.isWatchOnly
     )
       deps.playConnectionSound();
-    return session.isGameOver || terminalTimer;
+    return finished;
   }
 
   function didReceiveMatchUpdates(
-    { snapshot, actorUid, ownChange }: LiveMatchUpdate,
+    { snapshot, actorUid, ownChange, repair }: LiveMatchUpdate,
     isActive: () => boolean,
   ): boolean {
     const { matchId, hostPlayerId, guestPlayerId, hostMatch, guestMatch } =
@@ -184,11 +207,9 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
           ? hostMatch
           : guestMatch;
     const changedOwn = ownChange ? own : null;
-    if (!session.didConnect) {
-      if (changedOwn && changedOwn.timer.state !== "finished")
-        matchTimers.setStash(matchId, changedOwn.color, changedOwn.timer);
+    if (!session.didConnect || repair) {
       return deps.batchGameControlsUpdates(() =>
-        connect(snapshot, observed, own, current),
+        installRound(snapshot, observed, own, current, repair),
       );
     }
 
@@ -211,8 +232,18 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     if (viewingLiveRound && accepted.length)
       presentPlayers(accepted, stillPlaying);
     if (!stillPlaying()) return false;
-    if (session.isGameOver || (!accepted.length && !changedOwn))
-      return session.isGameOver;
+    if (!accepted.length && !changedOwn) return session.isGameOver;
+    const applyFinishedTimer = () =>
+      hostMatch &&
+      guestMatch &&
+      (hostMatch.timer.state === "finished" ||
+        guestMatch.timer.state === "finished") &&
+      updateTimers(session.isGameOver, [hostMatch, guestMatch], matchId);
+    if (session.isGameOver) {
+      if (session.resignedColor && !remoteMoveSync.hasPendingMoves())
+        applyFinishedTimer();
+      return true;
+    }
 
     const didReplayMoves = remoteMoveSync.drain(
       matchId,
@@ -234,7 +265,8 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         remoteMoveSync.hasPendingMoves());
     const surrenderedMatch =
       !awaitingPair && remoteMoveSync.getSurrenderedMatchWhenDrained();
-    if (surrenderedMatch) {
+    const timerWon = surrenderedMatch && applyFinishedTimer();
+    if (surrenderedMatch && !timerWon) {
       const sender =
         !session.isWatchOnly && surrenderedMatch.color === deps.playerSideColor
           ? "self"
@@ -245,7 +277,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     if (didReplayMoves || (!viewingLiveRound && surrenderedMatch))
       deps.triggerMoveHistoryPopupReload();
     if (!stillPlaying()) return false;
-    if (session.isGameOver) return true;
+    if (session.isGameOver || timerWon) return true;
     if (awaitingPair) {
       if (
         changedOwn?.status === "active" &&
@@ -256,7 +288,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     }
     const timers = accepted.map(({ match }) => match);
     if (own && (ownChange || own.timer.state === "finished")) timers.push(own);
-    return matchTimers.update(false, timers, matchId);
+    return updateTimers(false, timers, matchId);
   }
 
   return { didReceiveMatchUpdates };

@@ -54,7 +54,7 @@ unknownCachedItems[0].inviteId;
 const wrongCacheVersion: PersistedTopGamesPayload = { ...storedCachePayload, version: 2 };
 void wrongCacheVersion;
 `,
-  "src/connection/moveDelivery.ts": `
+  "src/connection/moveJournal.ts": `
 declare const rawStoredMoves: StoredMoveFields;
 // expect-diagnostic TS18046: Stored pending entries remain unknown until their guard.
 rawStoredMoves.pending[0].moveFen;

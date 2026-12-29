@@ -32,13 +32,21 @@ import type {
 } from "@mons/shared/invite-wagers";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
+import type { Game } from "mons-rules";
 export type { Reaction, InviteReaction } from "@mons/shared/reactions";
 
 export type Match = GameSessionMatch;
+export type TrustedMatchPairGame = {
+  gameModel: Game;
+  whiteMovesCount: number;
+  blackMovesCount: number;
+};
+
 export type LiveMatchUpdate = {
   snapshot: MatchSyncSnapshot;
   actorUid: string | null;
   ownChange: "advanced" | "updated" | null;
+  repair?: TrustedMatchPairGame;
 };
 
 export interface Invite extends Omit<

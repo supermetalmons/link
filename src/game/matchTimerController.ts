@@ -230,13 +230,15 @@ export const createMatchTimerController = (deps: MatchTimerDependencies) => {
     ) {
       return null;
     }
-    if (context.activeColor === "black") {
-      return { timer: whiteStash, color: "white" as const };
-    }
-    if (context.activeColor === "white") {
-      return { timer: blackStash, color: "black" as const };
-    }
-    return null;
+    if (!context.activeColor) return null;
+    const white = { timer: whiteStash, color: "white" as const };
+    const black = { timer: blackStash, color: "black" as const };
+    const active = context.activeColor === "white" ? white : black;
+    const inactive = context.activeColor === "white" ? black : white;
+    return active.timer?.state === "finished" &&
+      inactive.timer?.state === "idle"
+      ? active
+      : inactive;
   };
 
   const isLiveOpponentTurn = (id: string, turn: number) => {

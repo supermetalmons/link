@@ -636,7 +636,6 @@ export function createGameSessionController(session: GameSessionState) {
       withGameState({
         ...common,
         getHistoricalResignedColor,
-        getHistoricalWinnerByTimerColor,
         installCurrentGameModel,
       }),
     );
@@ -1719,6 +1718,17 @@ export function createGameSessionController(session: GameSessionState) {
         trustedPair.hostMatch,
         trustedPair.guestMatch,
       ]);
+    }
+    if (session.didConnect) {
+      view.reconcileLiveHistory(game);
+      if (view.isLiveRound) {
+        boardInput.clearBoardViewInputs();
+        Board.hideTimerCountdownDigits();
+        presentPlayers();
+        setNewBoard();
+        triggerMoveHistoryPopupReload();
+      } else triggerRematchSeriesReload();
+      return;
     }
     const shouldRenderLiveBoard =
       !shouldPreserveHistoricalViewForCurrentInvite(matchId);

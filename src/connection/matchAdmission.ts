@@ -306,12 +306,7 @@ export function createMatchAdmission(deps: Dependencies) {
     }
     const player =
       participant && current.actorMatch
-        ? {
-            actorUid,
-            myMatch: moves.reconcile(matchId, actorUid, {
-              ...current.actorMatch,
-            }),
-          }
+        ? { actorUid, myMatch: current.actorMatch }
         : { actorUid: null, myMatch: null };
     return complete({
       kind: "ready",

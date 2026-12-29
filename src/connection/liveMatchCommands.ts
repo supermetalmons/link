@@ -1,3 +1,4 @@
+import { resolveSurrenderOrTimer } from "@mons/shared/match-protocol";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type {
   ClaimMatchVictoryByTimerResponse,
@@ -10,7 +11,7 @@ import {
 import type { PlayerProfile } from "./connectionModels";
 import type { LiveMatchBoard } from "./liveMatchBoard";
 import type { LiveMatchRound } from "./liveMatchRound";
-import { hasSurrenderOrTimerResult, matchPairState } from "./matchCompletion";
+import { inspectMatchResult } from "./matchCompletion";
 import type {
   MatchRuntimeContext,
   WritableMatchRuntimeContext,
@@ -28,14 +29,6 @@ export type PendingSurrender = {
   promise: Promise<boolean>;
   cancelEnd?: () => void;
 };
-
-function hasPartialResult(snapshot: MatchSyncSnapshot) {
-  const { hostMatch, guestMatch } = snapshot;
-  if ((hostMatch && guestMatch) || !hasSurrenderOrTimerResult(snapshot))
-    return false;
-  const record = hostMatch ?? guestMatch;
-  return record?.timer.state !== "finished" || record.status !== "surrendered";
-}
 
 function captureClaimRecovery(round: LiveMatchRound) {
   const original = round.currentBoard();
@@ -58,7 +51,7 @@ function captureClaimRecovery(round: LiveMatchRound) {
       snapshot.guestPlayerId !== latest.guestPlayerId
     )
       return;
-    board.confirmTimerClaim();
+    board.confirmTimerClaim(snapshot);
   };
 }
 
@@ -113,7 +106,15 @@ export function createLiveMatchCommands(
         .refreshRatings(session.opponentId(actorUid), deps.ratingProfile);
   }
 
-  function observeCompletion(snapshot: MatchSyncSnapshot) {
+  function refreshAfterMatch() {
+    refreshProfiles();
+    session.round().refreshAfterMatch(deps.refreshAfterMatch);
+  }
+
+  function observeCompletion(
+    snapshot: MatchSyncSnapshot,
+    phase = inspectMatchResult(snapshot).phase,
+  ) {
     if (
       !deps.isProfileActor() ||
       snapshot.revision <= checkedCompletionRevision
@@ -123,10 +124,9 @@ export function createLiveMatchCommands(
     const initial = checkedCompletionRevision < 0;
     if (snapshot.hostMatch && snapshot.guestMatch)
       checkedCompletionRevision = snapshot.revision;
-    const phase = matchPairState(snapshot);
     if (phase === "completed") {
       wagers.trackMatchEnd(context);
-      if (!initial || round.ratingStatus === "playing") refreshProfiles();
+      if (!initial || round.ratingStatus === "playing") refreshAfterMatch();
       return;
     }
     round.startPlaying();
@@ -173,7 +173,7 @@ export function createLiveMatchCommands(
       snapshot.hostPlayerId === actorUid
         ? snapshot.hostMatch
         : snapshot.guestMatch;
-    return { actor, snapshot, phase: matchPairState(snapshot) };
+    return { actor, snapshot, phase: inspectMatchResult(snapshot).phase };
   }
 
   async function afterMoves<T>(
@@ -283,9 +283,14 @@ export function createLiveMatchCommands(
               if (result?.phase === "ongoing") cancelEnd?.();
               if (result && reconcile) {
                 const { snapshot, phase } = result;
-                const terminal =
-                  phase === "completed" || hasPartialResult(snapshot);
-                if (terminal || phase === "ongoing") {
+                const terminal = phase === "completed" || phase === "pending";
+                const disputedScore =
+                  phase === "unverified" &&
+                  !resolveSurrenderOrTimer(
+                    snapshot.hostMatch,
+                    snapshot.guestMatch,
+                  );
+                if (terminal || phase === "ongoing" || disputedScore) {
                   token.assertCurrentUser();
                   reconcile(snapshot, terminal);
                 }
@@ -342,7 +347,7 @@ export function createLiveMatchCommands(
     board.own.status = "surrendered";
 
     async function submit(): Promise<boolean> {
-      await flushMoves(journals.find(scope));
+      await flushMoves(journals.find(scope), { waitForReadmission: true });
       token.assertCurrentUser();
       try {
         await services.surrenderMatchViaApi(
@@ -394,10 +399,7 @@ export function createLiveMatchCommands(
     const token = tokenProvider();
     if ((await write) === false) return;
     token.assertCurrentUser();
-    if (isActive()) {
-      refreshProfiles();
-      deps.refreshAfterMatch();
-    }
+    if (isActive()) refreshAfterMatch();
   }
 
   return {

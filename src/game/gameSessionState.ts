@@ -112,6 +112,14 @@ export class GameSessionState {
     return this.view.isGameOver;
   }
 
+  get isAwaitingMatchResult() {
+    return (
+      this.isOnlineGame &&
+      !this.isGameOver &&
+      this.controls?.isAwaitingMatchResult() === true
+    );
+  }
+
   get boardViewMode() {
     return this.boardView.mode;
   }
@@ -207,10 +215,7 @@ export class GameSessionState {
         isWatchOnly: this.isWatchOnly,
         isGameWithBot: this.isGameWithBot,
         isWaitingForRematchResponse: this.isWaitingForRematchResponse,
-        isAwaitingMatchResult:
-          this.isOnlineGame &&
-          !this.isGameOver &&
-          controls.isAwaitingMatchResult(),
+        isAwaitingMatchResult: this.isAwaitingMatchResult,
         puzzleMode: this.puzzleMode,
         isGameOver: this.isGameOver,
         boardViewMode: this.boardViewMode,

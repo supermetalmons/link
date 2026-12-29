@@ -32,8 +32,15 @@ export function createOnlineRematchControls(controls: RematchControls) {
 
   function didReceiveRematchesSeriesEndIndicator() {
     controls.batchGameControlsUpdates(() => {
+      const queuedProposal =
+        session.isWaitingForRematchResponse &&
+        session.didConnect &&
+        session.boardView.liveMatchId !== null;
       session.transition({ isWaitingForRematchResponse: false, ending: false });
-      if (session.boardViewMode === "waitingLive" && session.isGameOver)
+      if (
+        session.boardViewMode === "waitingLive" &&
+        (session.isGameOver || queuedProposal)
+      )
         controls.restoreLiveBoardView();
       controls.triggerMoveHistoryPopupReload();
     });

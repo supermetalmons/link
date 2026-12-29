@@ -87,15 +87,20 @@ export function createBoardPosition({
   function updateBoardScore() {
     const game = displayed();
     if (!game) return;
-    const result = view.isScrubbing
-      ? null
-      : view.archive
-        ? archiveResult(view.archive)
-        : (view.retainedLiveResult ?? session);
+    const pending =
+      view.isLivePosition &&
+      !view.retainedLiveResult &&
+      session.isAwaitingMatchResult;
+    const result =
+      view.isScrubbing || pending
+        ? null
+        : view.archive
+          ? archiveResult(view.archive)
+          : (view.retainedLiveResult ?? session);
     Board.updateScore(
       game.scores[Color.White],
       game.scores[Color.Black],
-      game.winner,
+      pending ? undefined : game.winner,
       result?.resignedColor,
       result?.winnerByTimerColor,
     );

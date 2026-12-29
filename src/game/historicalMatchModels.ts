@@ -5,19 +5,14 @@ import { movesFromFlatString } from "@mons/shared/match-protocol";
 import type {
   HistoricalMatchPair,
   Match,
+  TrustedMatchPairGame,
 } from "../connection/connectionModels";
-import { createGameModelForStoredVariant } from "./gameVariants";
+import { createGameModelForStoredVariant } from "./gameVariants.ts";
 
 const rules = {
   Game: MonsRules.Game,
   resolveMatch: MonsRules.resolveMatch,
   create: createGameModelForStoredVariant,
-};
-
-export type TrustedMatchPairGame = {
-  gameModel: MonsRules.Game;
-  whiteMovesCount: number;
-  blackMovesCount: number;
 };
 
 export const normalizePersistedMoveHistory = (
@@ -33,7 +28,9 @@ export const movesArrayFromFlatString = (value: unknown): string[] =>
 
 export const getTrustedGameFromMatchPair = (
   pair: HistoricalMatchPair,
-): TrustedMatchPairGame | null => reconstructMatch(pair, rules, "live");
+  onScore?: () => void,
+): TrustedMatchPairGame | null =>
+  reconstructMatch(pair, rules, "live", onScore);
 
 function withArchiveSeats(
   pair: HistoricalMatchPair,

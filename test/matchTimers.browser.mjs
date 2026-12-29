@@ -1,10 +1,18 @@
-import { manaTurn } from "./fixtures/completedMatchPair.mjs";
+import {
+  canonicalScoreMatchPair,
+  manaTurn,
+} from "./fixtures/completedMatchPair.mjs";
 import assert from "node:assert/strict";
 import { browserTest as test } from "./support/browserTest.ts";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
+import { Game } from "mons-rules";
 import { inviteId, record, withinDeadline } from "./support/gameData.ts";
 import { benchmark, fixture } from "./support/gameFixture.ts";
-import { navigateWithinApp, openHistoryAt } from "./support/gameActions.ts";
+import {
+  installGameStateProbe,
+  navigateWithinApp,
+  openHistoryAt,
+} from "./support/gameActions.ts";
 import {
   acknowledgeTimerClaim,
   assertCanProposeRematch,
@@ -15,6 +23,210 @@ import {
   timerMatch,
   whiteOpening,
 } from "./support/matchScenarios.ts";
+
+for (const expired of [true, false]) {
+  test(
+    `the first verified pair replaces the partial bootstrap timer with ${expired ? "an expired timer" : "an idle timer"}`,
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      const deadline = Date.now() - 5_000;
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          publishMatch({
+            revision: 2,
+            ...timerMatch(expired ? deadline : undefined),
+            guestMatch: record("black"),
+          });
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+          const claim = page.getByRole("button", {
+            name: "Claim Victory",
+            exact: true,
+          });
+          const timer = page.getByRole("button", {
+            name: "Timer",
+            exact: true,
+          });
+          if (expired) {
+            await claim.waitFor({ timeout: 3000 });
+            assert.equal(await claim.isEnabled(), true);
+          } else {
+            await timer.waitFor({ timeout: 3000 });
+            assert.equal(await timer.isDisabled(), true);
+            assert.equal(await claim.count(), 0);
+          }
+        },
+        {
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          initialMatch: {
+            ...timerMatch(expired ? undefined : deadline),
+            guestMatch: null,
+          },
+        },
+      );
+    },
+  );
+}
+
+/** @param {import("playwright").Page} page @param {string} matchId */
+async function waitForTimerAndSurrender(page, matchId) {
+  await page.waitForFunction(
+    async (id) => {
+      const { connection } = await import("/src/connection/connection.ts");
+      const pair = connection.getCachedHistoricalMatchPair(id);
+      return (
+        pair?.guestMatch?.status === "surrendered" &&
+        pair.hostMatch?.timer.state === "finished"
+      );
+    },
+    matchId,
+    { timeout: 4000 },
+  );
+}
+
+/** @param {import("playwright").Page} page */
+async function assertTimerMarkers(page, victory = true) {
+  await page
+    .getByRole("button", { name: "Play Again", exact: true })
+    .waitFor({ timeout: 4000 });
+  const { player, opponent } = await page.evaluate(
+    () => window.gameStateProbe().playerInfo,
+  );
+  assert.equal(player.endOfGameMarker, victory ? "victory" : "none");
+  assert.equal(opponent.endOfGameMarker, victory ? "none" : "resign");
+}
+
+test(
+  "an untimed event result can retain a timer win for the player to move",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    const hostMatch = record("white");
+    hostMatch.timer = { state: "finished" };
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("button", { name: "Finished", exact: true })
+          .waitFor({ timeout: 4000 });
+        await page.locator('image[href$="/victory.webp"]').waitFor();
+      },
+      {
+        healthyCoreSockets: true,
+        initialMetadata: { eventId: "NN3eRzoZo80", eventOwned: true },
+        initialMatch: { hostMatch },
+      },
+    );
+  },
+);
+
+for (const order of ["before", "with", "after"]) {
+  test(
+    `a timer victory survives reconnect when the opponent surrenders ${order} the timer update`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const { hostMatch, ended, guestMatch } = claimedTurn();
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch, reconnectHost }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const resigned = {
+            ...guestMatch,
+            status: /** @type {const} */ ("surrendered"),
+          };
+          if (order !== "with") {
+            publishMatch({
+              revision: 2,
+              ...(order === "before"
+                ? { guestMatch: resigned }
+                : { hostMatch: ended }),
+            });
+            await assertTimerMarkers(page, order === "after");
+          }
+          publishMatch({
+            revision: 3,
+            hostMatch: ended,
+            guestMatch: resigned,
+          });
+          await waitForTimerAndSurrender(page, inviteId);
+          await assertTimerMarkers(page);
+          await reconnectHost();
+          await assertTimerMarkers(page);
+        },
+        { healthyCoreSockets: true, initialMatch: { hostMatch, guestMatch } },
+      );
+    },
+  );
+}
+
+for (const surrenderFirst of [false, true]) {
+  test(
+    `reconnecting with a timer victory and ${surrenderFirst ? "earlier" : "simultaneous"} surrender keeps Play Again hidden over an archive`,
+    {
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const matchId = inviteId + "1";
+      const { hostMatch } = timerMatch(Date.now() - 5000);
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch, reconnectHost }) => {
+          await withinDeadline(coreSocketsReady);
+          await installGameStateProbe(page);
+          const rounds = page
+            .getByRole("group", { name: "Rematch series" })
+            .getByRole("button");
+          await rounds.first().click();
+          await page.waitForFunction(
+            (id) => window.gameStateProbe().selectedMatchId === id,
+            inviteId,
+          );
+          const guestMatch = record("black");
+          guestMatch.status = "surrendered";
+          if (surrenderFirst) {
+            publishMatch({ revision: 2, guestMatch });
+            await page.waitForFunction(
+              () => window.gameStateProbe().context.isGameOver,
+            );
+          }
+          publishMatch({
+            revision: 3,
+            hostMatch: { ...hostMatch, timer: { state: "finished" } },
+            guestMatch,
+          });
+          const assertArchive = async () => {
+            await waitForTimerAndSurrender(page, matchId);
+            assert.equal(
+              await page.evaluate(
+                () => window.gameStateProbe().selectedMatchId,
+              ),
+              inviteId,
+            );
+            await assertResultPending(page);
+            assert.equal(
+              await page.evaluate(
+                () => window.gameStateProbe().context.isGameOver,
+              ),
+              false,
+            );
+          };
+          await assertArchive();
+          await reconnectHost();
+          await assertArchive();
+          await rounds.nth(1).click();
+          await assertTimerMarkers(page);
+        },
+        { ...rematchWithArchive, initialMatch: { matchId, hostMatch } },
+      );
+    },
+  );
+}
 
 test(
   "a wake unlocks an expired victory claim without a snapshot or a timeout callback",
@@ -90,6 +302,55 @@ for (const resync of [false, true]) {
         {
           healthyCoreSockets: true,
           initialMatch: timerMatch(),
+          beforeNavigate: (page) => page.clock.install(),
+        },
+      );
+    },
+  );
+}
+
+for (const running of [false, true]) {
+  test(
+    `a false win on the same turn preserves the ${running ? "observed timer deadline" : "activation cooldown"}`,
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      const deadline = Date.now() + MATCH_TIMER_DURATION_MS + 500;
+      const current = timerMatch(running ? deadline : undefined);
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          const timer = page.getByRole("button", {
+            name: "Timer",
+            exact: true,
+          });
+          await timer.waitFor();
+          await page.clock.fastForward(65_000);
+          await page.clock.setSystemTime(
+            await page.evaluate(() => Date.now() - 300_000),
+          );
+          const repair = await holdMatchRepair(page);
+          publishMatch({
+            revision: 2,
+            guestMatch: {
+              ...record("black"),
+              fen: canonicalScoreMatchPair().guestMatch.fen,
+            },
+          });
+          await withinDeadline(repair.requested, 4000);
+          await assertResultPending(page);
+          await repair.respond({ revision: 3, ...current });
+          await timer.waitFor({ timeout: 3000 });
+          assert.equal(await timer.isDisabled(), true);
+          await page.clock.fastForward(MATCH_TIMER_DURATION_MS - 65_000 + 1000);
+          const action = running
+            ? page.getByRole("button", { name: "Claim Victory", exact: true })
+            : timer;
+          await action.waitFor({ timeout: 3000 });
+          assert.equal(await action.isEnabled(), true);
+        },
+        {
+          healthyCoreSockets: true,
+          initialMatch: current,
           beforeNavigate: (page) => page.clock.install(),
         },
       );
@@ -354,6 +615,63 @@ for (const scenario of ["player", "spectator", "reopen"]) {
   );
 }
 
+/** @param {import("playwright").Page} page */
+async function holdTimerClaim(page) {
+  /** @type {PromiseWithResolvers<import("playwright").Route>} */
+  const submitted = Promise.withResolvers();
+  await page.route("**/matches/timer/claim", (route) =>
+    submitted.resolve(route),
+  );
+  await page
+    .getByRole("button", { name: "Claim Victory", exact: true })
+    .click();
+  await page.getByText("Claim Victory", { exact: true }).click();
+  return withinDeadline(submitted.promise, 4000);
+}
+
+test(
+  "a failed timer claim waits for verification of a disputed score before allowing another claim",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    const playing = canonicalScoreMatchPair({ completed: false });
+    const game = Game.fromFen(playing.guestMatch.fen);
+    assert.ok(game);
+    playing.hostMatch.timer = {
+      state: "running",
+      turnNumber: game.turnNumber,
+      deadlineAtMs: Date.now() - 5000,
+    };
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        const post = await holdTimerClaim(page);
+        const readback = await holdMatchRepair(page);
+        await post.abort();
+        await withinDeadline(readback.requested, 4000);
+        const repair = await holdMatchRepair(page);
+        await readback.respond({
+          revision: 2,
+          hostMatch: playing.hostMatch,
+          guestMatch: {
+            ...canonicalScoreMatchPair().guestMatch,
+            fen: playing.guestMatch.fen,
+          },
+        });
+        await withinDeadline(repair.requested, 4000);
+        await assertResultPending(page);
+        await repair.respond({ revision: 3, ...playing });
+        const claim = page.getByRole("button", {
+          name: "Claim Victory",
+          exact: true,
+        });
+        await claim.waitFor({ timeout: 4000 });
+        assert.equal(await claim.isEnabled(), true);
+      },
+      { healthyCoreSockets: true, initialMatch: playing },
+    );
+  },
+);
+
 for (const { name, lost, reconnect, duringRead } of [
   {
     name: "a lost timer claim repairs a partial HTTP result without a socket update",
@@ -387,16 +705,7 @@ for (const { name, lost, reconnect, duringRead } of [
       await fixture(
         async ({ page, coreSocketsReady, reconnectHost }) => {
           await withinDeadline(coreSocketsReady);
-          /** @type {PromiseWithResolvers<import("playwright").Route>} */
-          const submitted = Promise.withResolvers();
-          await page.route("**/matches/timer/claim", (route) =>
-            submitted.resolve(route),
-          );
-          await page
-            .getByRole("button", { name: "Claim Victory", exact: true })
-            .click();
-          await page.getByText("Claim Victory", { exact: true }).click();
-          const post = await withinDeadline(submitted.promise, 4000);
+          const post = await holdTimerClaim(page);
           if (reconnect && !duringRead) await reconnectHost();
           let repair = await holdMatchRepair(page);
           if (lost) {
@@ -496,17 +805,37 @@ for (const scenario of ["lost", "successful", "reconnect"]) {
   );
 }
 
-for (const whileArchived of [false, true])
+for (const { whileArchived, partial } of [
+  { whileArchived: false },
+  { whileArchived: true },
+  { whileArchived: true, partial: true },
+])
   test(
-    `returning from an archive keeps controls hidden when the final timer claim arrives ${whileArchived ? "before" : "after"} returning`,
+    partial
+      ? "a partial timer victory before the claim response keeps Play Again hidden over an archive"
+      : `returning from an archive keeps controls hidden when the final timer claim arrives ${whileArchived ? "before" : "after"} returning`,
     { skip: benchmark, timeout: 30_000 },
     async () => {
       const matchId = `${inviteId}1`;
       const { hostMatch } = timerMatch(Date.now() - 5000);
       await fixture(
-        async ({ page, coreSocketsReady }) => {
+        async ({ page, coreSocketsReady, publishMatch }) => {
           await withinDeadline(coreSocketsReady);
-          const repair = await acknowledgeTimerClaim(page, matchId);
+          const ended = {
+            ...hostMatch,
+            timer: /** @type {const} */ ({ state: "finished" }),
+          };
+          const post = await holdTimerClaim(page);
+          const repair = await holdMatchRepair(page, matchId);
+          const acknowledge = async () => {
+            const [response] = await Promise.all([
+              page.waitForResponse("**/matches/timer/claim"),
+              post.fulfill({ json: { ok: true } }),
+            ]);
+            await response.finished();
+            await withinDeadline(repair.requested, 4000);
+          };
+          if (!partial) await acknowledge();
           const rounds = page
             .getByRole("group", { name: "Rematch series" })
             .getByRole("button");
@@ -516,14 +845,19 @@ for (const whileArchived of [false, true])
           await live.waitFor();
           await rounds.first().click();
           await live.waitFor({ state: "detached", timeout: 4000 });
+          if (partial) {
+            publishMatch({ revision: 2, hostMatch: ended, guestMatch: null });
+            await withinDeadline(repair.requested, 4000);
+            await acknowledge();
+          }
           const confirm = async () => {
             const [result] = await Promise.all([
               page.waitForResponse(
                 `**/invites/${inviteId}/matches/${matchId}/snapshot`,
               ),
               repair.respond({
-                revision: 2,
-                hostMatch: { ...hostMatch, timer: { state: "finished" } },
+                revision: partial ? 3 : 2,
+                hostMatch: ended,
               }),
             ]);
             await result.finished();
@@ -541,6 +875,10 @@ for (const whileArchived of [false, true])
           await page
             .getByRole("button", { name: "Play Again", exact: true })
             .waitFor({ timeout: 4000 });
+          await page.locator('image[href$="/victory.webp"]').waitFor({
+            state: "attached",
+            timeout: 4000,
+          });
         },
         { ...rematchWithArchive, initialMatch: { matchId, hostMatch } },
       );

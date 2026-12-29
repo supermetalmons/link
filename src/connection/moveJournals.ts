@@ -12,6 +12,8 @@ import {
 import { beginMoveRecovery } from "./moveRecovery";
 import type { AuthTokenProvider } from "../services/authApi";
 
+type JournalSeed = Pick<Match, "fen" | "flatMovesString" | "gameVariant">;
+
 export type MoveJournalSession = {
   readonly context: MatchRuntimeContext;
   readonly transport: LiveMatchTransport;
@@ -42,9 +44,12 @@ export function moveScope(
   return { loginUid, inviteId, matchId, playerId: actorUid };
 }
 
-export async function flushMoves(delivery: MoveDelivery | undefined) {
+export async function flushMoves(
+  delivery: MoveDelivery | undefined,
+  options?: { waitForReadmission: boolean },
+) {
   try {
-    await delivery?.flush();
+    await delivery?.flush(options);
   } catch (error) {
     if (!(error instanceof Error) || error.message !== "match-move-finished")
       throw error;
@@ -89,10 +94,15 @@ export class MoveJournals {
     if (own && this.isCurrent(scope)) own.status = "surrendered";
   }
 
+  withConfirmedSurrender(scope: MoveDeliveryScope, match: Match): Match {
+    return this.confirmedSurrenders.has(moveDeliveryStorageKey(scope))
+      ? { ...match, status: "surrendered" }
+      : match;
+  }
+
   beginRecovery(loginUid: string, inviteId: string) {
     return beginMoveRecovery(loginUid, inviteId, {
       deliveries: this.deliveries,
-      confirmedSurrenders: this.confirmedSurrenders,
       getDelivery: (scope, match) => this.open(scope, match),
     });
   }
@@ -120,10 +130,12 @@ export class MoveJournals {
     return this.deliveries.get(moveDeliveryStorageKey(scope));
   }
 
+  open(scope: MoveDeliveryScope, match: JournalSeed): MoveDelivery;
   open(
     scope: MoveDeliveryScope,
-    match: Pick<Match, "fen" | "flatMovesString" | "gameVariant">,
-  ) {
+    match: JournalSeed | null,
+  ): MoveDelivery | null;
+  open(scope: MoveDeliveryScope, match: JournalSeed | null) {
     const key = moveDeliveryStorageKey(scope);
     const existing = this.deliveries.get(key);
     if (existing) return existing;
@@ -134,7 +146,7 @@ export class MoveJournals {
         persistence = services.window.sessionStorage;
     } catch {}
     const recoverBoard = () => this.recover(scope);
-    const delivery = new services.MoveDelivery(scope, match, {
+    const options: ConstructorParameters<typeof MoveDelivery>[2] = {
       storage: persistence,
       isAuthorized: () =>
         services.sessionAuth.currentUser?.uid === scope.loginUid,
@@ -167,13 +179,7 @@ export class MoveJournals {
             { signal },
           );
           provider.assertCurrentUser();
-          const match =
-            scope.playerId === snapshot.hostPlayerId
-              ? snapshot.hostMatch
-              : scope.playerId === snapshot.guestPlayerId
-                ? snapshot.guestMatch
-                : null;
-          return { kind: "snapshot", match };
+          return { kind: "snapshot", snapshot };
         } catch (error) {
           provider.assertCurrentUser();
           return classifyGameReadFailure(error);
@@ -184,8 +190,11 @@ export class MoveJournals {
         if (kind === "conflict") recoverBoard();
       },
       onRemoteAdvance: recoverBoard,
-    });
-    this.deliveries.set(key, delivery);
+    };
+    const delivery = match
+      ? new services.MoveDelivery(scope, match, options)
+      : services.MoveDelivery.restore(scope, options);
+    if (delivery) this.deliveries.set(key, delivery);
     return delivery;
   }
 }

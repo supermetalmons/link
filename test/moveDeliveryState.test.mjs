@@ -1,4 +1,8 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
+import {
+  canonicalScoreMatchPair,
+  manaTurn,
+} from "./fixtures/completedMatchPair.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -14,6 +18,7 @@ import {
   MoveDeliveryError,
   moveDeliveryStorageKey,
 } from "../src/connection/moveDelivery.ts";
+import { matchesResultScope } from "../src/connection/roundReconciliation.ts";
 import { beginMoveRecovery } from "../src/connection/moveRecovery.ts";
 
 /**
@@ -220,7 +225,6 @@ function harness({
 function recover(delivery) {
   return beginMoveRecovery(scope.loginUid, scope.inviteId, {
     deliveries: new Map([[moveDeliveryStorageKey(scope), delivery]]),
-    confirmedSurrenders: new Set(),
     getDelivery: () => delivery,
   });
 }
@@ -1136,6 +1140,594 @@ test("partial verification progress resumes the unacknowledged suffix without en
   h.acknowledge(2);
   await completed.done;
   assert.equal(completed.state, "fulfilled");
+});
+
+function terminalSnapshots() {
+  const players = {
+    inviteId: scope.inviteId,
+    matchId: scope.matchId,
+    hostPlayerId: "opponent",
+    guestPlayerId: scope.playerId,
+  };
+  const playing = {
+    ...players,
+    ...canonicalScoreMatchPair({ completed: false }),
+    revision: 1,
+  };
+  const scored = { ...players, ...canonicalScoreMatchPair(), revision: 3 };
+  const disputed = {
+    ...scored,
+    guestMatch: canonicalMatch({ ...scored.guestMatch, status: "surrendered" }),
+    revision: 2,
+  };
+  const surrendered = {
+    ...playing,
+    guestMatch: canonicalMatch({
+      ...playing.guestMatch,
+      status: "surrendered",
+    }),
+    revision: 3,
+  };
+  const last = required(scored.guestMatch.flatMovesString.split("-").at(-1));
+  return { playing, scored, disputed, surrendered, last };
+}
+
+test("a partial pair retires a pending single-player read without confirming its move", async (t) => {
+  const { playing, scored, last } = terminalSnapshots();
+  const h = harness({ start: playing.guestMatch, ignoreAbort: true });
+  t.after(() => h.outbox.pause());
+  const target = h.outbox.enqueue(last, scored.guestMatch.fen);
+  const flush = observe(h.outbox.flush());
+  const refresh = h.outbox.refresh();
+  const read = required(h.reads[0]);
+  h.outbox.waitForHistory({ ...playing, guestMatch: null });
+  read.resolve(target);
+  await refresh;
+  assert.equal(read.signal.aborted, true);
+  assert.equal(flush.state, "pending");
+  assert.equal(h.outbox.hasPendingMoves, true);
+  h.outbox.acceptResult(scored.guestMatch);
+  await flush.done;
+  assert.equal(flush.state, "fulfilled");
+});
+
+for (const reason of ["network unavailable", "authentication-changed"]) {
+  test(`a late submit failure (${reason}) preserves the detached pair's Retry-After`, async (t) => {
+    const { playing, scored, last } = terminalSnapshots();
+    let reads = 0;
+    const h = harness({
+      start: playing.guestMatch,
+      readDetachedMatch: async () =>
+        ++reads === 1
+          ? { kind: "retry", retryAfterMs: 60_000 }
+          : { kind: "snapshot", snapshot: scored },
+    });
+    t.after(() => h.outbox.pause());
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    const flush = observe(h.outbox.flush());
+    h.outbox.waitForHistory({ ...playing, guestMatch: null });
+    h.setCurrentBoard(false);
+    await h.outbox.refresh();
+    await h.clock.advance(1_000);
+    required(h.requests[0]).reject(new Error(reason));
+    await settle();
+    await h.clock.advance(2_000);
+    await h.outbox.refresh();
+    await h.clock.advance(56_999);
+    assert.equal(reads, 1);
+    assert.equal(flush.state, "pending");
+    await h.clock.advance(1);
+    assert.equal(reads, 2);
+    assert.equal(flush.state, "fulfilled");
+    assert.equal(h.requests.length, 1);
+  });
+}
+
+test("a late acknowledgement leaves the detached pair retry scheduled for the remaining move", async (t) => {
+  const { hostMatch, guestMatch } = manaTurn(4);
+  const next = manaTurn(3).hostMatch;
+  const snapshot = {
+    inviteId: scope.inviteId,
+    matchId: scope.matchId,
+    hostPlayerId: scope.playerId,
+    guestPlayerId: "opponent",
+    revision: 2,
+    hostMatch,
+    guestMatch,
+  };
+  const pair = Promise.withResolvers();
+  let reads = 0;
+  const h = harness({
+    start: manaTurn(5).hostMatch,
+    readDetachedMatch: async () => {
+      reads++;
+      await pair.promise;
+      return { kind: "snapshot", snapshot };
+    },
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.enqueue(hostMatch.flatMovesString, hostMatch.fen);
+  h.outbox.enqueue(required(next.flatMovesString.split("-").at(-1)), next.fen);
+  const flush = observe(h.outbox.flush());
+  required(h.requests[1]).reject(new Error("network unavailable"));
+  await settle();
+  assert.equal(h.clock.timers.size, 1);
+  h.outbox.waitForHistory({ ...snapshot, guestMatch: null });
+  h.setCurrentBoard(false);
+  h.outbox.resumeDetachedRecovery();
+  h.acknowledge(0);
+  await settle();
+  await h.clock.advance(30_000);
+  assert.equal(reads, 1);
+  assert.equal(h.requests.length, 2);
+  assert.equal(flush.state, "pending");
+  pair.resolve(undefined);
+  await settle();
+  assert.equal(h.requests.length, 3);
+  assert.equal(
+    h.requests[2]?.request.previousFlatMovesString,
+    hostMatch.flatMovesString,
+  );
+  h.acknowledge(2);
+  await flush.done;
+  assert.equal(flush.state, "fulfilled");
+});
+
+test("a terminal repair settles only covered moves and ignores late replies and reads", async (t) => {
+  const h = harness({ ignoreAbort: true });
+  t.after(() => h.outbox.pause());
+  const first = h.outbox.enqueue("a", "a-fen");
+  const accepted = observe(h.outbox.flush());
+  const last = h.outbox.enqueue("b", "b-fen");
+  const rejected = observe(h.outbox.flush());
+  const pending = h.records.get(h.key);
+  const refresh = h.outbox.refresh();
+  h.outbox.waitForResult(terminalSnapshots().disputed);
+  h.outbox.resume();
+  await h.outbox.refresh();
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.outbox.canEnqueue, false);
+  h.setLogin("other");
+  h.outbox.acceptResult(first);
+  assert.equal(h.records.get(h.key), pending);
+  h.setLogin(scope.loginUid);
+  h.outbox.acceptResult(first);
+  await Promise.all([accepted.done, rejected.done]);
+  assert.equal(accepted.state, "fulfilled");
+  assert.equal(required(rejected.error).message, "match-move-finished");
+  assert.equal(h.records.get(`${h.key}:finished`), pending);
+  h.acknowledge(1);
+  required(h.reads[0]).resolve(last);
+  await refresh;
+  await settle();
+  assert.deepEqual(h.outbox.latest, first);
+  assert.equal(h.outbox.canEnqueue, false);
+  assert.equal(h.outbox.hasPendingMoves, false);
+  assert.deepEqual(h.errors, []);
+});
+
+test("detaching a pending result reads one verified pair for all outstanding flushes", async () => {
+  const { playing, scored, disputed, last } = terminalSnapshots();
+  const reply = Promise.withResolvers();
+  let checks = 0;
+  const h = harness({
+    start: playing.guestMatch,
+    ignoreAbort: true,
+    readDetachedMatch: async () => {
+      checks++;
+      await reply.promise;
+      return { kind: "snapshot", snapshot: scored };
+    },
+  });
+  const target = h.outbox.enqueue(last, scored.guestMatch.fen);
+  const first = observe(h.outbox.flush());
+  h.outbox.waitForResult(disputed);
+  const pending = h.records.get(h.key);
+  h.setCurrentBoard(false);
+  h.outbox.resumeDetachedRecovery();
+  const second = observe(h.outbox.flush());
+  const wake = h.outbox.refresh();
+  h.acknowledge(0);
+  await settle();
+  assert.equal(first.state, "pending");
+  assert.equal(h.records.get(h.key), pending);
+  assert.equal(checks, 1);
+  reply.resolve(undefined);
+  await Promise.all([first.done, second.done, wake]);
+  assert.equal(first.state, "fulfilled");
+  assert.equal(second.state, "fulfilled");
+  assert.equal(h.outbox.resultRevision, null);
+  assert.deepEqual(h.outbox.latest, target);
+  assert.equal(h.records.size, 0);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.reads.length, 0);
+  assert.equal(h.clock.timers.size, 0);
+});
+
+test("an active checkpoint follows verified progress without holding delivery", async () => {
+  const { playing, scored, last } = terminalSnapshots();
+  const h = harness({ start: playing.guestMatch });
+  const moves = {
+    hostMoves: playing.hostMatch.flatMovesString,
+    guestMoves: playing.guestMatch.flatMovesString,
+  };
+  h.outbox.recordProgress(playing, moves);
+  assert.equal(h.records.size, 0);
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  assert.equal(h.requests.length, 1);
+  h.outbox.recordProgress({ ...playing, revision: 5 }, moves);
+  h.outbox.recordProgress(
+    { ...playing, revision: 6 },
+    { ...moves, hostMoves: "" },
+  );
+  h.outbox.recordProgress(
+    { ...playing, revision: 7 },
+    { ...moves, guestMoves: "" },
+  );
+  const restored = harness({ records: new Map(h.records) });
+  assert.equal(restored.outbox.resultRevision, 7);
+  assert.equal(restored.outbox.resultCheckpoint?.hostMoves, moves.hostMoves);
+  assert.equal(restored.outbox.resultCheckpoint?.guestMoves, moves.guestMoves);
+  assert.equal(restored.outbox.waitingForResult, false);
+  assert.equal(restored.outbox.canEnqueue, true);
+  h.acknowledge(0);
+  await h.outbox.flush();
+  assert.equal(h.records.size, 0);
+});
+
+test("restored result waits retain the ordered players and revision without rewriting queued moves", async () => {
+  const { playing, scored, disputed, surrendered, last } = terminalSnapshots();
+  const original = harness({ start: playing.guestMatch, online: false });
+  original.outbox.enqueue(last, scored.guestMatch.fen);
+  const pending = required(original.records.get(original.key));
+  original.outbox.waitForResult(disputed);
+  original.outbox.waitForResult({ ...disputed, revision: 4 });
+  original.outbox.waitForResult(disputed);
+  original.outbox.waitForResult({
+    ...disputed,
+    hostPlayerId: "other",
+    revision: 99,
+  });
+  const h = harness({
+    records: new Map(original.records),
+    readDetachedMatch: async () => ({
+      kind: "snapshot",
+      snapshot: { ...surrendered, revision: 4 },
+    }),
+  });
+  assert.equal(h.outbox.resultRevision, 4);
+  assert.equal(h.outbox.canEnqueue, false);
+  assert.equal(matchesResultScope(scored, h.outbox), false);
+  assert.equal(matchesResultScope({ ...scored, revision: 4 }, h.outbox), true);
+  h.outbox.reconcile(scored.guestMatch);
+  h.outbox.resume();
+  await h.outbox.refresh();
+  assert.equal(h.records.get(h.key), pending);
+  assert.equal(h.outbox.hasPendingMoves, true);
+  h.setCurrentBoard(false);
+  await assert.rejects(h.outbox.flush(), /match-move-finished/);
+  assert.equal(h.outbox.resultRevision, null);
+  assert.equal(h.records.has(`${h.key}:result`), false);
+  assert.equal(h.records.get(`${h.key}:finished`), pending);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.reads.length, 0);
+});
+
+test("invalid and unrelated result markers cannot replace or disable a valid move journal", () => {
+  const h = harness({ online: false });
+  const target = h.outbox.enqueue("a", "a-fen");
+  const pending = required(h.records.get(h.key));
+  const marker = {
+    version: 1,
+    scope,
+    hostPlayerId: "opponent",
+    guestPlayerId: scope.playerId,
+    revision: 3,
+  };
+  for (const invalid of [
+    null,
+    { ...marker, version: 2 },
+    { ...marker, scope: { ...scope, loginUid: "other" } },
+    { ...marker, guestPlayerId: "other" },
+    { ...marker, hostPlayerId: scope.playerId },
+    { ...marker, hostPlayerId: "" },
+    { ...marker, revision: -1 },
+    { ...marker, revision: 1.5 },
+    { ...marker, recovery: "invalid" },
+    { ...marker, awaitingHistory: "yes" },
+    { ...marker, recovery: { verifyAfter: -1 } },
+    { ...marker, recovery: { verifyAfter: 4 } },
+    { ...marker, recovery: { verifyAfter: "1" } },
+    { ...marker, hostMoves: 123 },
+    { ...marker, extra: true },
+  ]) {
+    const records = new Map(h.records);
+    records.set(`${h.key}:result`, JSON.stringify(invalid));
+    const restored = harness({ online: false, records });
+    assert.equal(required(restored.errors[0]).kind, "storage");
+    assert.equal(restored.outbox.waitingForResult, false);
+    assert.deepEqual(restored.outbox.latest, target);
+    assert.equal(records.get(h.key), pending);
+  }
+});
+
+test("a failed journal cleanup leaves the result wait in place on reload", () => {
+  const { playing, scored, disputed, last } = terminalSnapshots();
+  const h = harness({ start: playing.guestMatch, online: false });
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  h.outbox.waitForResult(disputed);
+  const failed = harness({ records: new Map(h.records), storageFailure: true });
+  failed.outbox.acceptResult(scored.guestMatch);
+  assert.equal(required(failed.errors[0]).kind, "storage");
+  assert.deepEqual(failed.records, h.records);
+  const restored = harness({ records: failed.records });
+  assert.equal(restored.outbox.resultRevision, disputed.revision);
+  assert.equal(restored.outbox.hasPendingMoves, true);
+});
+
+for (const { gaps, resolves } of [
+  { gaps: 0, resolves: true },
+  { gaps: 0, resolves: false },
+  { gaps: 1, resolves: true },
+  { gaps: 2, resolves: false },
+]) {
+  test(`a dispute first seen after detaching ${resolves ? "retries until confirmed" : "stops after three reads"} without a wake (${gaps} incomplete reads first)`, async () => {
+    const { playing, scored, disputed, last } = terminalSnapshots();
+    const replies = [
+      ...Array.from({ length: gaps }, () => ({ ...playing, guestMatch: null })),
+      disputed,
+    ];
+    let checks = 0;
+    const h = harness({
+      start: playing.guestMatch,
+      readDetachedMatch: async () => ({
+        kind: "snapshot",
+        snapshot: replies[checks++] ?? (resolves ? scored : disputed),
+      }),
+    });
+    h.outbox.suspend();
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    const flush = observe(h.outbox.flush());
+    assert.throws(
+      () => h.outbox.reconcile({ ...playing.guestMatch, fen: "other" }),
+      /baseline-conflict/,
+    );
+    h.setCurrentBoard(false);
+    h.outbox.resume();
+    await h.clock.advance(15_000);
+    required(h.reads[0]).resolve(null);
+    await settle();
+    assert.equal(flush.state, "pending");
+    assert.equal(checks, 1);
+    await h.clock.advance(60_000);
+    assert.equal(checks, resolves ? gaps + 2 : 3);
+    assert.equal(h.reads.length, 1);
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(h.outbox.hasPendingMoves, !resolves);
+    if (resolves) assert.equal(flush.state, "fulfilled");
+    else
+      assert.equal(required(flush.error).message, "move-snapshot-unavailable");
+  });
+}
+
+test("a detached flush retires a single-player wake read before verifying the pair", async (t) => {
+  const { playing, scored, last } = terminalSnapshots();
+  const gate = Promise.withResolvers();
+  const h = harness({
+    start: playing.guestMatch,
+    ignoreAbort: true,
+    readDetachedMatch: async () => {
+      await gate.promise;
+      return { kind: "snapshot", snapshot: scored };
+    },
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(playing, {
+    hostMoves: playing.hostMatch.flatMovesString,
+    guestMoves: playing.guestMatch.flatMovesString,
+  });
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  h.setCurrentBoard(false);
+  const wake = h.outbox.refresh();
+  const read = required(h.reads[0]);
+  const flush = observe(h.outbox.flush());
+  read.resolve(scored.guestMatch);
+  await wake;
+  assert.equal(read.signal.aborted, true);
+  assert.equal(flush.state, "pending");
+  gate.resolve(undefined);
+  await settle();
+  assert.equal(flush.state, "fulfilled");
+});
+
+test("an incomplete detached read requires the pair on the next wake", async (t) => {
+  const { playing, scored, last } = terminalSnapshots();
+  let checks = 0;
+  const h = harness({
+    start: playing.guestMatch,
+    readDetachedMatch: async () => ({
+      kind: "snapshot",
+      snapshot: ++checks === 1 ? { ...playing, hostMatch: null } : scored,
+    }),
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.suspend();
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  const flush = observe(h.outbox.flush());
+  assert.throws(() => h.outbox.reconcile(initial), /snapshot-behind/);
+  h.setCurrentBoard(false);
+  h.outbox.resume();
+  await h.clock.advance(15_000);
+  required(h.reads[0]).resolve(null);
+  await settle();
+  assert.equal(checks, 1);
+  assert.equal(flush.state, "pending");
+  assert.equal(h.outbox.needsPair, true);
+  await h.outbox.refresh();
+  assert.equal(h.reads.length, 1);
+  assert.equal(checks, 2);
+  assert.equal(flush.state, "fulfilled");
+  assert.equal(h.requests.length, 0);
+});
+
+test("a detached result honors retry deadlines and the latest incomplete revision across wakes", async () => {
+  const { playing, scored, disputed, last } = terminalSnapshots();
+  let checks = 0;
+  const h = harness({
+    start: playing.guestMatch,
+    readDetachedMatch: async () => {
+      if (++checks === 1) return { kind: "retry", retryAfterMs: 45_000 };
+      const snapshot =
+        checks === 2
+          ? { ...scored, revision: 5, hostMatch: null }
+          : { ...scored, revision: 5 };
+      return { kind: "snapshot", snapshot };
+    },
+  });
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  h.outbox.waitForResult(disputed);
+  h.setCurrentBoard(false);
+  h.setOnline(false);
+  const flushed = observe(h.outbox.flush());
+  assert.equal(checks, 0);
+  h.setOnline(true);
+  await h.outbox.refresh();
+  await h.outbox.refresh();
+  await h.clock.advance(44_999);
+  assert.equal(checks, 1);
+  await h.clock.advance(1);
+  assert.equal(h.outbox.resultRevision, 5);
+  assert.equal(matchesResultScope(scored, h.outbox), false);
+  assert.equal(flushed.state, "pending");
+  await h.clock.advance(15_000);
+  assert.equal(flushed.state, "fulfilled");
+  assert.equal(h.clock.timers.size, 0);
+  assert.equal(h.records.size, 0);
+});
+
+test("detached repair ignores stale, incomplete, conflicting, or unrelated pairs and bounds retries", async () => {
+  const { playing, scored, disputed, last } = terminalSnapshots();
+  for (const snapshot of [
+    { ...scored, revision: 1 },
+    { ...scored, inviteId: "other" },
+    { ...scored, matchId: scope.matchId + "1" },
+    { ...scored, hostPlayerId: "other" },
+    { ...scored, hostPlayerId: scope.playerId, guestPlayerId: "opponent" },
+    { ...scored, hostMatch: null },
+    { ...playing, revision: 3 },
+    disputed,
+  ]) {
+    let checks = 0;
+    const h = harness({
+      start: playing.guestMatch,
+      readDetachedMatch: async () => {
+        checks++;
+        return { kind: "snapshot", snapshot };
+      },
+    });
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    const pending = required(h.records.get(h.key));
+    h.outbox.waitForResult(disputed);
+    h.setCurrentBoard(false);
+    const flushed = observe(h.outbox.flush());
+    await settle();
+    await h.clock.advance(60_000);
+    assert.equal(checks, 3);
+    assert.equal(required(flushed.error).message, "move-snapshot-unavailable");
+    assert.equal(h.clock.timers.size, 0);
+    assert.equal(h.records.get(h.key), pending);
+    assert.equal(h.outbox.waitingForResult, true);
+    assert.equal(h.reads.length, 0);
+    assert.equal(h.requests.length, 1);
+    h.setCurrentBoard(true);
+    h.outbox.acceptResult(scored.guestMatch);
+    await h.outbox.flush();
+    assert.equal(h.records.size, 0);
+  }
+});
+
+test("changing accounts cancels a resignation waiting for readmission", async () => {
+  const h = harness({
+    readDetachedMatch: async () => ({ kind: "retry", retryAfterMs: undefined }),
+  });
+  h.outbox.enqueue("a", "a-fen");
+  const resignation = observe(h.outbox.flush({ waitForReadmission: true }));
+  h.setCurrentBoard(false);
+  h.outbox.requirePairForEnd();
+  await h.outbox.refresh();
+  await h.clock.advance(60_000);
+  assert.equal(resignation.state, "pending");
+  assert.equal(h.clock.timers.size, 0);
+  h.setLogin("other");
+  await h.outbox.refresh();
+  await settle();
+  assert.equal(
+    required(resignation.error).message,
+    "move-authentication-changed",
+  );
+  assert.equal(h.outbox.hasPendingMoves, true);
+});
+
+test("readmission and authentication changes retire late detached results", async () => {
+  const { playing, scored, disputed, last } = terminalSnapshots();
+  for (const changingUser of [true, false]) {
+    const reply = Promise.withResolvers();
+    /** @type {AbortSignal[]} */
+    const reads = [];
+    const h = harness({
+      start: playing.guestMatch,
+      readDetachedMatch: async (signal) => {
+        reads.push(signal);
+        await reply.promise;
+        return { kind: "snapshot", snapshot: scored };
+      },
+    });
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    h.outbox.waitForResult(disputed);
+    h.setCurrentBoard(false);
+    const wake = h.outbox.refresh();
+    if (changingUser) {
+      h.setLogin("other");
+      await h.outbox.refresh();
+      h.setLogin(scope.loginUid);
+    } else {
+      h.outbox.suspend();
+      h.setCurrentBoard(true);
+      h.outbox.resume();
+    }
+    assert.equal(required(reads[0]).aborted, true);
+    reply.resolve(undefined);
+    await wake;
+    assert.equal(h.outbox.waitingForResult, true);
+    assert.equal(h.outbox.hasPendingMoves, true);
+    assert.equal(h.clock.timers.size, 0);
+  }
+});
+
+test("a verified result can correct a confirmed position without acknowledging an incorrect pending position", async () => {
+  const { playing, scored, disputed, surrendered, last } = terminalSnapshots();
+  for (const correctBaseline of [true, false]) {
+    const snapshot = correctBaseline ? surrendered : scored;
+    const h = harness({
+      start: {
+        ...playing.guestMatch,
+        fen: correctBaseline ? "stale-position" : playing.guestMatch.fen,
+      },
+      readDetachedMatch: async () => ({ kind: "snapshot", snapshot }),
+    });
+    h.outbox.enqueue(
+      last,
+      correctBaseline ? scored.guestMatch.fen : "incorrect",
+    );
+    const pending = required(h.records.get(h.key));
+    h.outbox.waitForResult(disputed);
+    assert.equal(h.outbox.canAcceptResult(initial), false);
+    h.setCurrentBoard(false);
+    await assert.rejects(h.outbox.flush(), /match-move-finished/);
+    assert.equal(h.records.get(`${h.key}:finished`), pending);
+    assert.equal(h.outbox.latest.fen, snapshot.guestMatch.fen);
+  }
 });
 
 test("a confirmed finished match archives undelivered actions and survives reload without reporting delivery", async (t) => {

@@ -1,13 +1,12 @@
 import type { Match } from "./connectionModels";
-import {
-  moveDeliveryStorageKey,
-  type MoveDelivery,
-  type MoveDeliveryScope,
+import type {
+  MoveDelivery,
+  MoveDeliveryScope,
+  MoveDeliveryState,
 } from "./moveDelivery.ts";
 
 type Journals = {
   deliveries: ReadonlyMap<string, MoveDelivery>;
-  confirmedSurrenders: ReadonlySet<string>;
   getDelivery(scope: MoveDeliveryScope, match: Match): MoveDelivery;
 };
 
@@ -22,7 +21,9 @@ export function beginMoveRecovery(
 
   function suspend(delivery: MoveDelivery) {
     delivery.suspend();
-    suspended.set(delivery, delivery.confirmationVersion);
+    const revision = delivery.confirmationVersion;
+    suspended.set(delivery, revision);
+    return revision;
   }
 
   function beforeRead() {
@@ -30,24 +31,23 @@ export function beginMoveRecovery(
       if (belongsToInvite(delivery)) suspend(delivery);
   }
 
+  function hold(delivery: MoveDelivery) {
+    return suspended.get(delivery) ?? suspend(delivery);
+  }
+
   function reconcile(matchId: string, playerId: string, match: Match): Match {
     const scope = { loginUid, inviteId, matchId, playerId };
-    const key = moveDeliveryStorageKey(scope);
     const delivery = journals.getDelivery(scope, match);
-    if (!suspended.has(delivery)) suspend(delivery);
+    const readRevision = hold(delivery);
+    let position: MoveDeliveryState | undefined;
     try {
       if (delivery.isConflicted) delivery.resetAfterConflict(match);
-      else
-        match = {
-          ...match,
-          ...delivery.reconcile(match, suspended.get(delivery)),
-        };
+      else position = delivery.reconcile(match, readRevision);
     } catch (error) {
       if (!delivery.isConflicted) throw error;
       delivery.resetAfterConflict(match);
     }
-    if (journals.confirmedSurrenders.has(key)) match.status = "surrendered";
-    return match;
+    return { ...match, ...position };
   }
 
   function release() {
@@ -59,6 +59,7 @@ export function beginMoveRecovery(
 
   return {
     beforeRead,
+    hold,
     reconcile,
     release,
     hasJournal: () => {

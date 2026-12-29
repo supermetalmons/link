@@ -639,6 +639,13 @@ test("transition archives require complete terminal consistent pairs", () => {
     guestMatch,
   };
   assert.equal(classifyTransitionHistoricalMatchPair(input).status, "ready");
+  assert.equal(
+    classifyTransitionHistoricalMatchPair({
+      ...input,
+      guestMatch: { ...guestMatch, status: "surrendered" },
+    }).status,
+    "unavailable",
+  );
   assert.notEqual(
     classifyTransitionHistoricalMatchPair({ ...input, guestMatch: null })
       .status,
@@ -1166,7 +1173,7 @@ test("automatch projection settles historical descriptors in bounded batches", a
       [`players/host/matches/${matchId}`, matchValue] as const,
       [
         `players/guest/matches/${matchId}`,
-        { ...matchValue, color: "black" },
+        { ...matchValue, color: "black", status: "active" },
       ] as const,
     ]),
   ]);
