@@ -230,7 +230,7 @@ export function acquirePendingDeleteRecord(
     observeDecision,
   } = input;
   const apply = (record: TelegramMessageDocument) => {
-    let decision: CleanupAcquireDecision = "missing";
+    let decision: CleanupAcquireDecision;
 
     const delivery = readDelivery(record.delivery);
     const pendingDelete = readPendingDelete(delivery.pendingDelete);

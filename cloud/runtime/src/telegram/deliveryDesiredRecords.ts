@@ -47,7 +47,7 @@ export function acquireDesiredRecord(
 ): TransactionDecision<TelegramMessageDocument> {
   const { leaseTtlMs, nowMs, ownerToken, observeDecision } = input;
   const apply = (record: TelegramMessageDocument) => {
-    let acquireDecision: DesiredAcquireDecision = "missing";
+    let acquireDecision: DesiredAcquireDecision;
 
     const desired = documentFields(record.desired);
     const delivery = readDelivery(record.delivery);

@@ -40,7 +40,7 @@ function readRoute(
 } {
   const url = new URL(request.url);
   const match = GAME_BOOTSTRAP_ROUTE_PATTERN.exec(url.pathname);
-  let inviteId = "";
+  let inviteId: string;
   try {
     inviteId = match ? decodeURIComponent(match[1]!) : "";
   } catch {

@@ -101,7 +101,10 @@ async function sessionRequest(
   } catch (error) {
     void reader.cancel().catch(() => undefined);
     if (error instanceof SessionRequestError) throw error;
-    throw new Error("Cloudflare session response was invalid.");
+    throw new SessionRequestError(
+      "Cloudflare session response was invalid.",
+      false,
+    );
   } finally {
     reader.releaseLock();
   }

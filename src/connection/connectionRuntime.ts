@@ -889,7 +889,7 @@ export class Connection {
     this.services.document.body.appendChild(textArea);
     textArea.focus();
     textArea.select();
-    let didCopy = false;
+    let didCopy: boolean;
     try {
       didCopy = this.services.document.execCommand("copy");
     } catch {

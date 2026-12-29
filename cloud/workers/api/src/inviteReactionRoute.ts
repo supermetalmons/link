@@ -132,7 +132,7 @@ function readRoute(
 } {
   const url = new URL(request.url);
   const match = url.pathname.match(REACTION_ROUTE_PATTERN);
-  let inviteId = "";
+  let inviteId: string;
   try {
     inviteId = match ? decodeURIComponent(match[1]!) : "";
   } catch {

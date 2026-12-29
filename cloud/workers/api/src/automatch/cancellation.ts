@@ -145,7 +145,7 @@ export async function cancelQueuedAutomatch(
       )
     : null;
   let patchAttempted = false;
-  let canceled = false;
+  let canceled: boolean;
   try {
     canceled = await withGameSessionMutationLease(
       queued.inviteId,

@@ -437,7 +437,7 @@ const createEventRuntime: Signature_createEventRuntime = (dependencies) => {
       );
     }
     const telegramAnnouncements = options.telegramAnnouncements;
-    let startAtMs = 0;
+    let startAtMs: number;
 
     if (hasDateTimeScheduleRequest(request.data)) {
       startAtMs = resolveScheduledDateTimeStartAtMs(request.data, createdAtMs);

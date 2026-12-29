@@ -153,7 +153,7 @@ export async function handleWagerSettlementQueueMessage(
     });
     return;
   }
-  let mutationsEnabled = false;
+  let mutationsEnabled: boolean;
   try {
     mutationsEnabled = await profileMutationsEnabled(env);
   } catch {

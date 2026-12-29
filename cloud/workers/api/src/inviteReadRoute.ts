@@ -126,7 +126,7 @@ export function readInviteRoute(
 } {
   const url = new URL(request.url);
   const match = channels[channel].pattern.exec(url.pathname);
-  let inviteId = "";
+  let inviteId: string;
   try {
     inviteId = match ? decodeURIComponent(match[1]!) : "";
   } catch {

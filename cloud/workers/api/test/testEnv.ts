@@ -76,7 +76,7 @@ const d1Statement: D1PreparedStatement = {
   run: async () => ({ success: true, results: [], meta: d1Meta }),
 };
 const profileGamesDb = {
-  batch: async <T>(statements: D1PreparedStatement[]) =>
+  batch: async <T>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> =>
     Promise.all(
       statements.map((statement) =>
         statement === applicationControlStatement ||

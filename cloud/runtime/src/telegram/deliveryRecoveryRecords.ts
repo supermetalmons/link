@@ -211,7 +211,7 @@ export function applyManualRecoveryRecord(
       ...deliveryDocument(delivery),
       lastRecoveryRequestId: requestId,
     };
-    let nextRecord: unknown = record;
+    let nextRecord: unknown;
     if (action === "confirm-send-absent" && recoverable) {
       nextRecord = {
         ...record,

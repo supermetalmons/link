@@ -173,7 +173,7 @@ async function executeAuthMutation(
       opId,
     );
     const target = `Sign in mons.link with Solana nonce ${intent.nonce}`;
-    let valid = false;
+    let valid: boolean;
     try {
       const publicKey = bs58.decode(payload.address);
       const signature = Uint8Array.from(

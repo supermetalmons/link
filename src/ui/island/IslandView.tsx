@@ -1371,8 +1371,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       const now = performance.now();
       isPointerDownRef.current = true;
       if (walkingDragActiveRef.current) return;
-      let clientX = 0;
-      let clientY = 0;
+      let clientX: number;
+      let clientY: number;
       if ("touches" in ev) {
         const touch = ev.touches[0];
         if (!touch) return;
@@ -3841,8 +3841,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       const width = Math.max(1, rect.width);
       const height = Math.max(1, rect.height);
       const skipDueToCircleGesture = circlesGestureActiveRef.current;
-      let clientX = 0;
-      let clientY = 0;
+      let clientX: number;
+      let clientY: number;
       const touch = "touches" in event ? event.touches[0] : undefined;
       if (touch) {
         clientX = touch.clientX;

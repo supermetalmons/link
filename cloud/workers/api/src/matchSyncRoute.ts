@@ -43,8 +43,8 @@ function readRoute(
 } {
   const url = new URL(request.url);
   const match = MATCH_SYNC_ROUTE_PATTERN.exec(url.pathname);
-  let inviteId = "";
-  let matchId = "";
+  let inviteId: string;
+  let matchId: string;
   try {
     inviteId = match ? decodeURIComponent(match[1]!) : "";
     matchId = match ? decodeURIComponent(match[2]!) : "";

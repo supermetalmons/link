@@ -404,10 +404,8 @@ export function tokensForSingleMoveEvents(
       }
       case "mystic-action": {
         const monToken = monIconForKind(ev.mystic.kind, ev.mystic.color);
-        let actorToken: MoveHistoryToken | null = null;
         if (monToken) {
-          actorToken = { type: "icon", ...monToken };
-          tokens.push(actorToken);
+          tokens.push({ type: "icon", ...monToken });
         }
         arrowIsRight = addActionArrowTokens(tokens, ev);
         segmentRole = "arrow";
@@ -417,10 +415,8 @@ export function tokensForSingleMoveEvents(
       }
       case "demon-action": {
         const monToken = monIconForKind(ev.demon.kind, ev.demon.color);
-        let actorToken: MoveHistoryToken | null = null;
         if (monToken) {
-          actorToken = { type: "icon", ...monToken };
-          tokens.push(actorToken);
+          tokens.push({ type: "icon", ...monToken });
         }
         arrowIsRight = addActionArrowTokens(tokens, ev);
         segmentRole = "arrow";

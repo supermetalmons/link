@@ -98,12 +98,16 @@ async function boundedText(response: Response): Promise<string> {
   }
 }
 
+function invalidD1Response(): Error {
+  return new Error("Invalid Cloudflare D1 response.");
+}
+
 export function parseD1Rows(value: unknown): D1Row[] {
   if (!Array.isArray(value)) {
-    throw new Error("Invalid Cloudflare D1 response.");
+    throw invalidD1Response();
   }
   return value.map((entry: unknown) => {
-    if (!isRecord(entry)) throw new Error("Invalid Cloudflare D1 response.");
+    if (!isRecord(entry)) throw invalidD1Response();
     const row: D1Row = {};
     for (const [key, column] of Object.entries(entry)) {
       if (
@@ -111,7 +115,7 @@ export function parseD1Rows(value: unknown): D1Row[] {
         typeof column !== "string" &&
         (typeof column !== "number" || !Number.isFinite(column))
       ) {
-        throw new Error("Invalid Cloudflare D1 response.");
+        throw invalidD1Response();
       }
       Object.defineProperty(row, key, {
         value: column,
@@ -160,7 +164,7 @@ export function createD1Query({
       if (error instanceof Error && error.message.includes("Cloudflare D1")) {
         throw error;
       }
-      throw new Error("Invalid Cloudflare D1 response.");
+      throw invalidD1Response();
     }
     const root = isRecord(payload) ? payload : null;
     const results: unknown[] | null = Array.isArray(root?.result)

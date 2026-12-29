@@ -65,7 +65,7 @@ async function ensureWorkflow(
   workflow: Workflow<EventPrizeWithdrawalWorkflowInput>,
   params: EventPrizeWithdrawalWorkflowParams,
 ): Promise<void> {
-  let instance: WorkflowInstance | null = null;
+  let instance: WorkflowInstance | null;
   try {
     const instances = await workflow.createBatch([
       workflowCreateOptions(params),
@@ -547,7 +547,7 @@ export async function getEventPrizeWithdrawalStatus(
     if ("status" in recovery) {
       return recovery;
     }
-    let created = false;
+    let created: boolean;
     try {
       created =
         (await workflow.createBatch([workflowCreateOptions(recovery)])).length >

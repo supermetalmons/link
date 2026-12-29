@@ -312,6 +312,13 @@ function harness({
   };
   /** @type {AuthState} */
   let authState = { authStatus: "authenticated", ...storage.getAuthIdentity() };
+  /** @type {typeof import("../src/services/initialIdentityBootstrap.ts").repairInitialIdentity} */
+  const repairInitialIdentity = async (initial, repair) => {
+    initial.read();
+    await repair();
+    dependencies.invalidateInitialIdentity();
+    return dependencies.readInitialIdentity();
+  };
   const dependencies = {
     connection,
     storage,
@@ -361,13 +368,7 @@ function harness({
     invalidateInitialIdentity: () => {
       events.invalidatedIdentities++;
     },
-    /** @type {typeof import("../src/services/initialIdentityBootstrap.ts").repairInitialIdentity} */
-    repairInitialIdentity: async (initial, repair) => {
-      initial.read();
-      await repair();
-      dependencies.invalidateInitialIdentity();
-      return dependencies.readInitialIdentity();
-    },
+    repairInitialIdentity,
     /** @type {typeof import("../src/content/problems.ts").syncTutorialProgress} */
     syncTutorialProgress: (...args) => {
       checkApplicationError("syncTutorialProgress");

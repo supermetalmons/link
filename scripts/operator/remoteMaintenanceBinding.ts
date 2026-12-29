@@ -39,7 +39,7 @@ const BINDINGS: readonly MaintenanceBinding[] = [
 const DEADLINE_MS = 60_000;
 const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 const PINNED_VERSIONS = {
-  wrangler: "4.176.2",
+  wrangler: "4.177.0",
   miniflare: "5.20261217.1",
 } as const;
 

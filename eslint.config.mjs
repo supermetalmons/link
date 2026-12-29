@@ -1,3 +1,4 @@
+import { fixupPluginRules } from "@eslint/compat";
 import js from "@eslint/js";
 import tsPlugin from "@typescript-eslint/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
@@ -36,9 +37,9 @@ const configuration = [
     },
     plugins: {
       "@typescript-eslint": tsPlugin,
-      import: importPlugin,
-      "jsx-a11y": jsxA11y,
-      react,
+      import: fixupPluginRules(importPlugin),
+      "jsx-a11y": fixupPluginRules(jsxA11y),
+      react: fixupPluginRules(react),
       "react-hooks": reactHooks,
     },
     settings: {

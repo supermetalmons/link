@@ -209,7 +209,7 @@ async function applyFrozenOperation(
     ) {
       return state.operation;
     }
-    throw new Error("wager-operation-unavailable");
+    throw new Error("wager-operation-unavailable", { cause: error });
   }
   if (result.decision === "operation-conflict") {
     throw new Error("wager-operation-conflict");

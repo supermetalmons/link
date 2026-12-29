@@ -172,15 +172,14 @@ export function createTelegramDeliveryRecovery({
         retryState: proofRetryState,
       }),
     );
-    let barrierProof = { applied: false };
     try {
-      barrierProof = await applyRateLimitBarrierProof(
+      const barrierProof = await applyRateLimitBarrierProof(
         rateLimitBarrierInput(proof),
       );
-    } catch (_error) {
-      barrierProof = { applied: false };
+      if (!barrierProof.applied) return;
+    } catch {
+      return;
     }
-    if (!barrierProof.applied) return;
     if (target.kind === "desired") {
       await applySafeRetryProof(
         messageKey,

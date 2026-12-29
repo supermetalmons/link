@@ -51,7 +51,7 @@ const validateDecisionOutput = (input) => {
  * @param {LegacyReference<unknown>} reference
  * @param {(current: unknown) => unknown} decide
  */
-const runStateDecisionTransaction = async (reference, decide) => {
+async function runStateDecisionTransaction(reference, decide) {
   if (!reference || typeof reference.transaction !== "function") {
     throw new TypeError("reference.transaction is required");
   }
@@ -74,5 +74,5 @@ const runStateDecisionTransaction = async (reference, decide) => {
     decision: state.finalOutput?.decision,
     value: result?.value ?? null,
   };
-};
+}
 module.exports = { runStateDecisionTransaction, EVENT_LOCK_ROOT: "eventLocks" };

@@ -96,6 +96,8 @@ Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/runtime/s
 
 Root `npm ci` builds the local CommonJS modules and declarations used by Node. Git ignores these outputs. The root test and validation commands refresh them automatically. After editing runtime sources or switching branches, run `npm run generate:runtime` before invoking a Node script, admin tool, or browser suite directly.
 
+The `tsc` command uses TypeScript 7 through `@typescript/native`. Vite uses the TypeScript 6 compiler API in its checker thread so restarting or closing the dev server also stops the watcher. Runtime generation, linting and tests use the same API through the `typescript` import. Update both aliases together. ESLint 10 uses `@eslint/compat` for the import, React and accessibility plugins until they support its rule API directly.
+
 Before running browser tests or `npm run check:all`, install the Chromium headless shell for the pinned Playwright version with `npx playwright install chromium --only-shell`. Repeat after a Playwright upgrade. Set `MONS_BROWSER_EXECUTABLE` to use an existing Chromium or Chrome executable instead.
 
 ## Commands

@@ -714,7 +714,7 @@ export const waitForApplePopupResult = (
         detail && typeof detail === "object" && "error" in detail
           ? detail.error
           : detail;
-      let message = "";
+      let message: string;
       if (typeof err === "string") {
         message = err;
       } else {

@@ -661,6 +661,24 @@ test("package manifests preserve public scripts and deployment command vectors",
   }
 });
 
+test("ESLint checks imports, React and accessibility with the compatibility adapter", async () => {
+  const { ESLint } = await import("eslint");
+  const [result] = await new ESLint({ cwd: repositoryRoot }).lintText(
+    `const photo = <img />;
+     import React from "react";
+     export const items = [photo].map(item => <span class="item">{item}</span>);`,
+    { filePath: "src/lint-check.tsx" },
+  );
+  const rules = new Set(result?.messages.map((message) => message.ruleId));
+  for (const rule of [
+    "import/first",
+    "jsx-a11y/alt-text",
+    "react/jsx-key",
+    "react/no-unknown-property",
+  ])
+    assert.ok(rules.has(rule), rule);
+});
+
 test("local runtime outputs stay outside Git", (t) => {
   if (!existsSync(resolve(repositoryRoot, ".git")))
     return t.skip("source archive");

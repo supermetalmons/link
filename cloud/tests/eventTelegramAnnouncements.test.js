@@ -452,95 +452,101 @@ const createRuntimeDatabase = (initial = {}) => {
       lock.expiresAtMs > serverNowMs
     );
   };
-  return {
-    onceCalls: /** @type {string[]} */ ([]),
-    transactionCalls:
-      /** @type {{path: string, argumentCount: number}[]} */ ([]),
-    updateCalls: /** @type {RawRecord[]} */ ([]),
-    /** @overload @param {""} [path] @returns {RootReference} */
-    /** @overload @param {string} path @returns {ValueReference} */
-    /** @param {string} [path] @returns {RootReference | ValueReference} */
-    ref(path = "") {
-      if (path === "") {
-        return {
-          update: async (/** @type {RawRecord} */ updates) => {
-            const firstGuard = rawRecord(
-              rawRecord(Object.values(updates)[0])?.[
-                EVENT_TELEGRAM_PROJECTION_GUARD_FIELD
-              ],
-            );
-            const updateHook =
-              typeof firstGuard?.lockId === "string"
-                ? updateHooks.get(firstGuard.lockId)
-                : undefined;
-            if (updateHook) {
-              await updateHook(clone(updates));
-            }
-            if (updateError) {
-              const error = updateError;
-              updateError = null;
-              throw error;
-            }
-            if (
-              !Object.entries(updates).every(([updatePath, value]) =>
-                validateGuardedUpdate(updatePath, value),
-              )
-            ) {
-              const error = Object.assign(
-                new Error("PERMISSION_DENIED: Permission denied"),
-                { code: "PERMISSION_DENIED" },
-              );
-              throw error;
-            }
-            this.updateCalls.push(clone(updates));
-            for (const [updatePath, value] of Object.entries(updates)) {
-              if (value === null || value === undefined) {
-                values.delete(updatePath);
-              } else {
-                values.set(updatePath, clone(value));
-              }
-            }
-          },
-        };
-      }
+  /** @type {string[]} */
+  const onceCalls = [];
+  /** @type {{path: string, argumentCount: number}[]} */
+  const transactionCalls = [];
+  /** @type {RawRecord[]} */
+  const updateCalls = [];
+  /** @overload @param {""} [path] @returns {RootReference} */
+  /** @overload @param {string} path @returns {ValueReference} */
+  /** @param {string} [path] @returns {RootReference | ValueReference} */
+  function ref(path = "") {
+    if (path === "") {
       return {
-        path,
-        once: async () => {
-          this.onceCalls.push(path);
-          const hook = readHooks.get(path);
-          if (hook) {
-            await hook();
+        update: async (/** @type {RawRecord} */ updates) => {
+          const firstGuard = rawRecord(
+            rawRecord(Object.values(updates)[0])?.[
+              EVENT_TELEGRAM_PROJECTION_GUARD_FIELD
+            ],
+          );
+          const updateHook =
+            typeof firstGuard?.lockId === "string"
+              ? updateHooks.get(firstGuard.lockId)
+              : undefined;
+          if (updateHook) {
+            await updateHook(clone(updates));
           }
-          return createSnapshot(values.get(path) ?? null);
-        },
-        transaction: async (
-          /** @type {(value: unknown) => unknown} */ update,
-          .../** @type {unknown[]} */ extra
-        ) => {
-          this.transactionCalls.push({ path, argumentCount: 1 + extra.length });
-          let output = update(undefined);
-          const authoritative = clone(values.get(path) ?? null);
-          if (authoritative !== null) {
-            output = update(authoritative);
+          if (updateError) {
+            const error = updateError;
+            updateError = null;
+            throw error;
           }
-          if (output === undefined) {
-            return {
-              committed: false,
-              value: clone(authoritative),
-            };
+          if (
+            !Object.entries(updates).every(([updatePath, value]) =>
+              validateGuardedUpdate(updatePath, value),
+            )
+          ) {
+            const error = Object.assign(
+              new Error("PERMISSION_DENIED: Permission denied"),
+              { code: "PERMISSION_DENIED" },
+            );
+            throw error;
           }
-          if (output === null) {
-            values.delete(path);
-          } else {
-            values.set(path, clone(output));
+          updateCalls.push(clone(updates));
+          for (const [updatePath, value] of Object.entries(updates)) {
+            if (value === null || value === undefined) {
+              values.delete(updatePath);
+            } else {
+              values.set(updatePath, clone(value));
+            }
           }
-          return {
-            committed: true,
-            value: clone(output),
-          };
         },
       };
-    },
+    }
+    return {
+      path,
+      once: async () => {
+        onceCalls.push(path);
+        const hook = readHooks.get(path);
+        if (hook) {
+          await hook();
+        }
+        return createSnapshot(values.get(path) ?? null);
+      },
+      transaction: async (
+        /** @type {(value: unknown) => unknown} */ update,
+        .../** @type {unknown[]} */ extra
+      ) => {
+        transactionCalls.push({ path, argumentCount: 1 + extra.length });
+        let output = update(undefined);
+        const authoritative = clone(values.get(path) ?? null);
+        if (authoritative !== null) {
+          output = update(authoritative);
+        }
+        if (output === undefined) {
+          return {
+            committed: false,
+            value: clone(authoritative),
+          };
+        }
+        if (output === null) {
+          values.delete(path);
+        } else {
+          values.set(path, clone(output));
+        }
+        return {
+          committed: true,
+          value: clone(output),
+        };
+      },
+    };
+  }
+  return {
+    onceCalls,
+    transactionCalls,
+    updateCalls,
+    ref,
     /** @param {string} path */
     read(path) {
       return clone(values.get(path) ?? null);

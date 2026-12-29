@@ -305,7 +305,7 @@ export function useEventModalActions({
       return;
     }
     if (typeof navigator.canShare === "function") {
-      let canShareData = false;
+      let canShareData: boolean;
       try {
         canShareData = navigator.canShare(shareData);
       } catch {
