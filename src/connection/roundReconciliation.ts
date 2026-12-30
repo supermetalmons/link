@@ -30,7 +30,7 @@ export type RoundState = {
   recovery: RoundRecovery | null;
 };
 
-type Journal = {
+export type Journal = {
   readonly resultCheckpoint: ResultCheckpoint | null;
   readonly lastProgress?: ResultCheckpoint | null;
   readonly scope: { playerId: string; inviteId: string; matchId: string };

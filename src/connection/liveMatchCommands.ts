@@ -10,8 +10,10 @@ import {
   type MatchCommandOptions,
 } from "../services/gameplayApi";
 import type { PlayerProfile } from "./connectionModels";
-import type { RematchEndDelivery } from "./rematchEndDelivery";
-import type { LiveMatchBoard } from "./liveMatchBoard";
+import type {
+  RematchEndDelivery,
+  SurrenderOutcome,
+} from "./rematchEndDelivery";
 import type { LiveMatchRound } from "./liveMatchRound";
 import { inspectMatchResult } from "./matchCompletion";
 import { reconcileRound } from "./roundReconciliation";
@@ -28,8 +30,6 @@ import {
   type MoveJournalSession,
 } from "./moveJournals";
 import type { WagerClient } from "./wagerClient";
-
-export type SurrenderOutcome = "ended" | "cancelled" | { unverified: unknown };
 
 export type PendingSurrender = {
   promise: Promise<boolean>;
@@ -105,7 +105,6 @@ function writable(
 export function createLiveMatchCommands(
   session: MoveJournalSession & {
     readonly invite: InviteMetadataSnapshot;
-    board: LiveMatchBoard;
     opponentId(actorUid: string): string;
   },
   deps: LiveMatchCommandDependencies,

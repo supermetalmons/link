@@ -3,19 +3,38 @@ import { sameReplayPair } from "./matchCompletion.ts";
 import {
   reconcileRound,
   sameRoundPlayers,
+  type Journal,
   type RoundState,
 } from "./roundReconciliation.ts";
 import type { Match } from "./connectionModels";
-import type {
-  MoveDelivery,
-  MoveDeliveryScope,
-  MoveDeliveryState,
-} from "./moveDelivery.ts";
+import type { MoveDeliveryScope, MoveDeliveryState } from "./moveJournal.ts";
+
+type AdmissionDelivery = {
+  readonly scope: MoveDeliveryScope;
+  readonly confirmationVersion: number;
+  readonly isConflicted: boolean;
+  suspend(): void;
+  resume(): void;
+  reconcile(match: Match, revision: number): MoveDeliveryState;
+  resetAfterConflict(match: Match, correctedVariant?: string): void;
+};
+
+type RoundDelivery = Journal & {
+  readonly resultRevision: number | null;
+  readonly isConflicted: boolean;
+  readonly needsResultCheck: boolean;
+  preparePair(
+    snapshot: MatchSyncSnapshot,
+    revision: number,
+    recovering: boolean,
+  ): boolean;
+  clearLegacyFinish(snapshot: MatchSyncSnapshot): boolean;
+};
 
 type Journals = {
-  deliveries: ReadonlyMap<string, MoveDelivery>;
+  deliveries: ReadonlyMap<string, AdmissionDelivery>;
   prefetchStale?: boolean | undefined;
-  getDelivery(scope: MoveDeliveryScope, match: Match): MoveDelivery;
+  getDelivery(scope: MoveDeliveryScope, match: Match): AdmissionDelivery;
 };
 
 export function beginMoveRecovery(
@@ -23,11 +42,11 @@ export function beginMoveRecovery(
   inviteId: string,
   journals: Journals,
 ) {
-  const suspended = new Map<MoveDelivery, number>();
-  const belongsToInvite = ({ scope }: MoveDelivery) =>
+  const suspended = new Map<AdmissionDelivery, number>();
+  const belongsToInvite = ({ scope }: AdmissionDelivery) =>
     scope.loginUid === loginUid && scope.inviteId === inviteId;
 
-  function suspend(delivery: MoveDelivery) {
+  function suspend(delivery: AdmissionDelivery) {
     delivery.suspend();
     const revision = delivery.confirmationVersion;
     suspended.set(delivery, revision);
@@ -39,7 +58,7 @@ export function beginMoveRecovery(
       if (belongsToInvite(delivery)) suspend(delivery);
   }
 
-  function hold(delivery: MoveDelivery) {
+  function hold(delivery: AdmissionDelivery) {
     return suspended.get(delivery) ?? suspend(delivery);
   }
 
@@ -103,7 +122,7 @@ function observedPair(
 export function resolveRound(
   incoming: MatchSyncSnapshot,
   state: RoundState | undefined,
-  delivery: MoveDelivery | null,
+  delivery: RoundDelivery | null,
   source: "live" | "admission" | "detached" | "final",
   unsealed?: MatchSyncSnapshot,
 ) {

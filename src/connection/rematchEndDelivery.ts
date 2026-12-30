@@ -2,7 +2,6 @@ import type { MoveDelivery } from "./moveDelivery.ts";
 import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
-import type { SurrenderOutcome } from "./liveMatchCommands.ts";
 import {
   includeConfirmed,
   type ResultCheckpoint,
@@ -44,6 +43,7 @@ export {
 } from "./rematchEndRecord.ts";
 
 type Timer = ReturnType<typeof setTimeout> | number;
+export type SurrenderOutcome = "ended" | "cancelled" | { unverified: unknown };
 export type RematchEndResult = void | { unverified: unknown };
 type Dependencies = {
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;

@@ -15,7 +15,7 @@ import {
   type MoveDeliveryStorage,
 } from "./moveDelivery";
 import type { AdmittedMatch } from "./matchAdmission";
-import type { LiveMatchSession } from "./liveMatchSession";
+import type { LiveMatchBoard } from "./liveMatchBoard";
 import { resolveRound, beginMoveRecovery } from "./moveRecovery";
 import type { AuthTokenProvider } from "../services/authApi";
 
@@ -38,7 +38,8 @@ export type MoveJournalSession = {
   readonly context: MatchRuntimeContext;
   readonly invite: Players;
   readonly transport: LiveMatchTransport;
-  readonly board: { own: Match | null };
+  readonly board: LiveMatchBoard;
+  readonly hasPendingEnd: boolean;
   round(): LiveMatchRound;
   recover(): void;
 };
@@ -183,7 +184,7 @@ export class MoveJournals {
     loginUid: string,
     state: RoundState,
     moves: ReturnType<typeof beginMoveRecovery>,
-    reconnect: LiveMatchSession | null,
+    reconnect: MoveJournalSession | null,
   ) {
     const { match, actorUid } = admitted;
     let own: Match | null = null;
