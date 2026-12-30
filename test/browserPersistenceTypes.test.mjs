@@ -72,7 +72,7 @@ const wrongMoveVersion: StoredMoves = { ...freshStoredMoves, version: 2 };
 const wrongFinishedMarker: StoredMoves = { ...freshStoredMoves, finished: false };
 void wrongMoveVersion; void wrongFinishedMarker;
 `,
-  "src/connection/rematchEndDelivery.ts": `
+  "src/connection/rematchEndRecord.ts": `
 declare const rawStoredEnd: unknown;
 if (isPendingRematchEnd(rawStoredEnd)) rematchEndDeliveryStorageKey(rawStoredEnd) satisfies string;
 // expect-diagnostic TS2531: A stored ownership observation is not a validated operation identifier.

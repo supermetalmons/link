@@ -21,6 +21,7 @@ export type MatchStatePort = {
   readMatchRecords(
     inputs: readonly { playerId: string; matchId: string }[],
     signal?: AbortSignal,
+    rematchInviteId?: string,
   ): Promise<RetainedMatchValue[]>;
   readMatchPair(
     input: Omit<MatchStatePairRequest, "epoch"> & {

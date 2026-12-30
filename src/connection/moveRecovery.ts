@@ -1,3 +1,10 @@
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
+import { sameReplayPair } from "./matchCompletion.ts";
+import {
+  reconcileRound,
+  sameRoundPlayers,
+  type RoundState,
+} from "./roundReconciliation.ts";
 import type { Match } from "./connectionModels";
 import type {
   MoveDelivery,
@@ -75,5 +82,69 @@ export function beginMoveRecovery(
         if (belongsToInvite(delivery)) return true;
       return false;
     },
+  };
+}
+
+// An incomplete copy of an accepted final does not establish a newer position.
+function observedPair(
+  snapshot: MatchSyncSnapshot,
+  final?: MatchSyncSnapshot | null,
+) {
+  if (!final || (snapshot.hostMatch && snapshot.guestMatch)) return snapshot;
+  return sameReplayPair(snapshot, {
+    ...final,
+    hostMatch: snapshot.hostMatch && final.hostMatch,
+    guestMatch: snapshot.guestMatch && final.guestMatch,
+  })
+    ? final
+    : snapshot;
+}
+
+export function resolveRound(
+  incoming: MatchSyncSnapshot,
+  state: RoundState | undefined,
+  delivery: MoveDelivery | null,
+  source: "live" | "admission" | "detached" | "final",
+  unsealed?: MatchSyncSnapshot,
+) {
+  const pair = observedPair(incoming, state?.progress?.final);
+  const retained = state?.retained;
+  const revision = Math.max(
+    state?.observedRevision ?? 0,
+    delivery?.resultRevision ?? 0,
+    retained && sameRoundPlayers(pair, retained) ? retained.revision : 0,
+  );
+  const conflicted = delivery?.isConflicted;
+  const ready =
+    delivery?.preparePair(
+      pair,
+      revision,
+      source === "admission" || source === "detached",
+    ) !== false;
+  const observedRevision = Math.max(revision, pair.revision);
+  if (source === "live" && state) state.observedRevision = observedRevision;
+  const restored =
+    ready &&
+    unsealed &&
+    state?.replay &&
+    !state.progress?.final &&
+    delivery?.needsResultCheck &&
+    pair.revision >= revision &&
+    pair.revision === unsealed.revision &&
+    sameReplayPair(pair, unsealed) &&
+    state.replay.inspect(pair).phase === "ongoing" &&
+    delivery.clearLegacyFinish(pair);
+  if (restored) delete state.retained;
+  return {
+    pair,
+    observedRevision,
+    restoredConflict: !conflicted && !!delivery?.isConflicted,
+    decision: ready
+      ? reconcileRound(
+          pair,
+          restored ? { ...state, recovery: null } : state,
+          delivery,
+        )
+      : null,
   };
 }

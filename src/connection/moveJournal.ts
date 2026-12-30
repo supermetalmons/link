@@ -1,5 +1,9 @@
 import { applicationStorageKey } from "../session/applicationDataStorage.ts";
-import { isMoveFen, isMoveHistoryPrefix } from "@mons/shared/game-sessions";
+import {
+  countMoveHistory,
+  isMoveFen,
+  isMoveHistoryPrefix,
+} from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import { isMatchHistoryWithinLimits } from "@mons/shared/match-protocol";
 import { isCanonicalLoginUid } from "@mons/shared/ids";
@@ -14,6 +18,17 @@ export type RoundCheckpoint = Pick<
   recovery: RoundRecovery | null;
 };
 export type ResultCheckpoint = RoundCheckpoint & { guestPlayerId: string };
+
+export function includeConfirmed<T extends RoundCheckpoint>(
+  point: T,
+  actor: string,
+  moves: string,
+): T {
+  const side = actor === point.hostPlayerId ? "hostMoves" : "guestMoves";
+  return moves !== point[side] && isMoveHistoryPrefix(point[side], moves)
+    ? { ...point, [side]: moves }
+    : point;
+}
 
 export type MoveDeliveryScope = {
   loginUid: string;
@@ -54,8 +69,18 @@ export class MoveDeliveryError extends Error {
   }
 }
 
-type MoveScopeFields = { [Key in keyof MoveDeliveryScope]?: unknown };
-type StoredMoveFields = Partial<Record<keyof StoredMoves, unknown>>;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function onlyFields(
+  value: unknown,
+  keys: string[],
+): value is Record<string, unknown> {
+  return (
+    isRecord(value) && Object.keys(value).every((key) => keys.includes(key))
+  );
+}
 
 export function moveDeliveryStorageKey(scope: MoveDeliveryScope): string {
   return `${applicationStorageKey("pending-moves:")}${JSON.stringify([
@@ -67,34 +92,20 @@ export function moveDeliveryStorageKey(scope: MoveDeliveryScope): string {
 }
 
 export function validState(value: unknown): value is MoveDeliveryState {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const state = value as { fen?: unknown; flatMovesString?: unknown };
   return (
-    isMoveFen(state.fen) && isMatchHistoryWithinLimits(state.flatMovesString)
+    isRecord(value) &&
+    isMoveFen(value.fen) &&
+    isMatchHistoryWithinLimits(value.flatMovesString)
   );
 }
 
-function validStoredState(value: unknown): value is MoveDeliveryState {
-  return validState(value) && Object.keys(value).length === 2;
-}
-
 function validStoredScope(value: unknown): value is MoveDeliveryScope {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    Object.keys(value).length !== 4
-  )
-    return false;
-  const fields = value as MoveScopeFields;
-  return [
-    fields.loginUid,
-    fields.inviteId,
-    fields.matchId,
-    fields.playerId,
-  ].every(
-    (field) =>
-      typeof field === "string" && field !== "" && field === field.trim(),
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 4 &&
+    [value.loginUid, value.inviteId, value.matchId, value.playerId].every(
+      (field) => typeof field === "string" && !!field && field === field.trim(),
+    )
   );
 }
 
@@ -105,10 +116,8 @@ function readRecovery(
   if (value === null || value === "finish") return value;
   if (value === "verify") return { verifyAfter: revision };
   if (
-    value &&
-    typeof value === "object" &&
+    isRecord(value) &&
     Object.keys(value).length === 1 &&
-    "verifyAfter" in value &&
     typeof value.verifyAfter === "number" &&
     Number.isSafeInteger(value.verifyAfter) &&
     value.verifyAfter >= 0 &&
@@ -125,37 +134,210 @@ export function readRoundCheckpoint(
   return parseRoundCheckpoint(JSON.parse(text), key);
 }
 
+export function inlineCheckpoint(value: unknown, scope: MoveDeliveryScope) {
+  if (!isRecord(value) || "scope" in value || "version" in value)
+    throw new MoveDeliveryError("invalid-stored-moves");
+  return parseRoundCheckpoint(
+    { ...value, version: 1, scope },
+    moveDeliveryStorageKey(scope),
+  );
+}
+
+export type JournalRead = {
+  storage: MoveDeliveryStorage | null;
+  stored?: StoredMoves;
+  checkpoint?: StoredMoves["checkpoint"];
+};
+
+export function readMoveJournal(
+  source: { storage: MoveDeliveryStorage | null },
+  key: string,
+  report: (error: unknown) => void,
+): JournalRead | null {
+  let stored: StoredMoves | undefined;
+  try {
+    const storage = source.storage;
+    if (!storage) return null;
+    const data = storage.getItem(key);
+    if (!data) return { storage };
+    try {
+      stored = parseStoredMoves(data, key);
+    } catch (error) {
+      report(error);
+      return { storage };
+    }
+    const text = stored.checkpoint ? null : storage.getItem(`${key}:result`);
+    try {
+      const checkpoint = text
+        ? readRoundCheckpoint(text, key)
+        : stored.checkpoint;
+      return { storage, stored, checkpoint };
+    } catch (error) {
+      report(error);
+      return { storage, stored };
+    }
+  } catch (error) {
+    report(error);
+    // A failed second read leaves a known journal whose outcome is still unknown.
+    return stored ? { storage: null, stored } : null;
+  }
+}
+
+type SavedCheckpoint = StoredMoves["checkpoint"] | null;
+
+function persistedJournal(record: StoredMoves, checkpoint: SavedCheckpoint) {
+  return {
+    inline: !!record.checkpoint,
+    replayable: record.pending.length > 0 && checkpoint?.recovery !== "finish",
+  };
+}
+
+export class MoveJournalStore {
+  private readonly key: string;
+  private readonly report: (error: unknown) => void;
+  private storage: MoveDeliveryStorage | null = null;
+  private persisted: ReturnType<typeof persistedJournal> | null = null;
+  private unsaved = false;
+
+  constructor(key: string, report: (error: unknown) => void) {
+    this.key = key;
+    this.report = report;
+  }
+
+  get bound() {
+    return !!this.storage;
+  }
+
+  get hasRecord() {
+    return !!this.persisted;
+  }
+
+  get inline() {
+    return !!this.persisted?.inline;
+  }
+
+  get dirty() {
+    return this.unsaved;
+  }
+
+  read(source: { storage: MoveDeliveryStorage | null }) {
+    return readMoveJournal(source, this.key, this.report);
+  }
+
+  bind({ storage, stored, checkpoint }: JournalRead) {
+    this.storage = storage;
+    this.persisted =
+      storage && stored ? persistedJournal(stored, checkpoint) : null;
+  }
+
+  archive(
+    reason: "finished" | "conflict",
+    record: StoredMoves | StoredMoves[],
+  ) {
+    try {
+      this.storage?.setItem(`${this.key}:${reason}`, JSON.stringify(record));
+    } catch (error) {
+      this.report(error);
+    }
+  }
+
+  private writeCheckpoint(
+    storage: MoveDeliveryStorage,
+    scope: MoveDeliveryScope,
+    checkpoint: NonNullable<SavedCheckpoint>,
+  ) {
+    if (this.inline) return false;
+    try {
+      storage.setItem(
+        `${this.key}:result`,
+        JSON.stringify({ version: 1, scope, ...checkpoint }),
+      );
+      if (this.persisted && checkpoint.recovery === "finish")
+        this.persisted.replayable = false;
+      return true;
+    } catch (error) {
+      this.report(error);
+      return false;
+    }
+  }
+
+  save(
+    record: StoredMoves,
+    checkpoint: SavedCheckpoint,
+    mode: "checkpoint" | "full",
+    held?: StoredMoves,
+  ) {
+    const storage = this.storage;
+    if (mode === "checkpoint" && (!storage || !checkpoint)) return;
+    if (mode === "full" && held) return;
+    const outcome = !!(record.finished || record.rejected);
+    try {
+      if (!storage) throw new Error("move-storage-unavailable");
+      if (!record.pending.length && !outcome) {
+        if (!this.persisted && !checkpoint) return;
+        storage.removeItem(this.key);
+        this.persisted = null;
+        this.unsaved = false;
+        storage.removeItem(`${this.key}:result`);
+        return;
+      }
+      const split =
+        checkpoint && this.writeCheckpoint(storage, record.scope, checkpoint);
+      if (split && mode === "checkpoint" && this.persisted) return;
+      // Until verification only the checkpoint may change on the original record.
+      const primary = held ?? record;
+      const value = checkpoint && !split ? { ...primary, checkpoint } : primary;
+      storage.setItem(this.key, JSON.stringify(value));
+      this.persisted = persistedJournal(value, checkpoint);
+      if (!held) this.unsaved = false;
+    } catch (error) {
+      if (mode === "checkpoint") {
+        if (outcome) this.unsaved = true;
+      } else if (storage && !record.pending.length) {
+        this.unsaved = outcome || this.hasRecord;
+        try {
+          if (outcome && this.persisted?.replayable) {
+            storage.removeItem(this.key);
+            this.persisted = null;
+          } else if (!outcome && this.hasRecord) {
+            // If deletion fails, an empty queue still prevents stale replay.
+            const value =
+              this.inline && checkpoint ? { ...record, checkpoint } : record;
+            storage.setItem(this.key, JSON.stringify(value));
+          }
+        } catch {}
+      }
+      this.report(error);
+    }
+  }
+}
+
 function parseRoundCheckpoint(
   value: unknown,
   key: string,
 ): ResultCheckpoint & { awaitingHistory?: true } {
   if (
-    !value ||
-    typeof value !== "object" ||
-    Object.keys(value).some(
-      (k) =>
-        ![
-          "version",
-          "scope",
-          "hostPlayerId",
-          "guestPlayerId",
-          "revision",
-          "recovery",
-          "awaitingHistory",
-          "hostMoves",
-          "guestMoves",
-        ].includes(k),
-    ) ||
-    !("version" in value && value.version === 1) ||
+    !onlyFields(value, [
+      "version",
+      "scope",
+      "hostPlayerId",
+      "guestPlayerId",
+      "revision",
+      "recovery",
+      "awaitingHistory",
+      "hostMoves",
+      "guestMoves",
+    ]) ||
+    value.version !== 1 ||
     ("awaitingHistory" in value && value.awaitingHistory !== true) ||
-    !("scope" in value && validStoredScope(value.scope)) ||
+    !validStoredScope(value.scope) ||
     moveDeliveryStorageKey(value.scope) !== key ||
-    !("hostPlayerId" in value && isCanonicalLoginUid(value.hostPlayerId)) ||
-    !("guestPlayerId" in value && isCanonicalLoginUid(value.guestPlayerId)) ||
+    !isCanonicalLoginUid(value.hostPlayerId) ||
+    !isCanonicalLoginUid(value.guestPlayerId) ||
     value.hostPlayerId === value.guestPlayerId ||
     (value.hostPlayerId !== value.scope.playerId &&
       value.guestPlayerId !== value.scope.playerId) ||
-    !("revision" in value && typeof value.revision === "number") ||
+    typeof value.revision !== "number" ||
     !Number.isSafeInteger(value.revision) ||
     value.revision < 0
   )
@@ -183,25 +365,22 @@ function parseRoundCheckpoint(
   };
 }
 
+type StoredMoveFields = Partial<Record<keyof StoredMoves, unknown>>;
+
 function hasPendingMoveRecords(
   value: StoredMoveFields,
 ): value is StoredMoveFields & { pending: PendingMove[] } {
+  return Array.isArray(value.pending) && value.pending.every(isPendingMove);
+}
+
+function isPendingMove(move: unknown): move is PendingMove {
   return (
-    Array.isArray(value.pending) &&
-    !value.pending.some((entry: unknown) => {
-      const move = entry as
-        { moveFen?: unknown; fen?: unknown } | null | undefined;
-      return (
-        !move ||
-        typeof move !== "object" ||
-        Array.isArray(move) ||
-        Object.keys(move).length !== 2 ||
-        typeof move.moveFen !== "string" ||
-        !move.moveFen ||
-        move.moveFen.includes("-") ||
-        !isMoveFen(move.fen)
-      );
-    })
+    isRecord(move) &&
+    Object.keys(move).length === 2 &&
+    typeof move.moveFen === "string" &&
+    !!move.moveFen &&
+    !move.moveFen.includes("-") &&
+    isMoveFen(move.fen)
   );
 }
 
@@ -257,35 +436,61 @@ export function coversMovePosition(
   return sameState(state, base) || extendsHistory(state, base);
 }
 
-export function readStoredMoves(
-  storage: MoveDeliveryStorage | null,
-  key: string,
-): StoredMoves | undefined {
-  const text = storage?.getItem(key);
-  if (!text) return;
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new MoveDeliveryError("invalid-stored-moves");
+type MoveQueue = Pick<StoredMoves, "confirmed" | "pending">;
+
+function movesAfter(queue: MoveQueue, confirmed: MoveDeliveryState) {
+  if (sameState(queue.confirmed, confirmed)) return queue.pending;
+  if (!extendsHistory(confirmed, queue.confirmed)) return null;
+  const count =
+    countMoveHistory(confirmed.flatMovesString) -
+    countMoveHistory(queue.confirmed.flatMovesString);
+  const prefix = positionAfter(queue.confirmed, queue.pending.slice(0, count));
+  return coversMovePosition(confirmed, prefix)
+    ? queue.pending.slice(count)
+    : null;
+}
+
+export function mergeMoveQueues(
+  live: MoveQueue,
+  saved: MoveQueue,
+): MoveQueue | null {
+  const [newer, older] = extendsHistory(saved.confirmed, live.confirmed)
+    ? [saved, live]
+    : [live, saved];
+  const suffix = movesAfter(older, newer.confirmed);
+  if (!suffix) return null;
+  const shared = Math.min(suffix.length, newer.pending.length);
+  for (let i = 0; i < shared; i++) {
+    if (
+      suffix[i]!.moveFen !== newer.pending[i]!.moveFen ||
+      suffix[i]!.fen !== newer.pending[i]!.fen
+    )
+      return null;
   }
-  const value = parsed as StoredMoveFields;
+  return {
+    confirmed: newer.confirmed,
+    pending: newer.pending.length >= suffix.length ? newer.pending : suffix,
+  };
+}
+
+function parseStoredMoves(text: string, key: string): StoredMoves {
+  const value: unknown = JSON.parse(text);
   if (
-    Object.keys(value).some(
-      (key) =>
-        ![
-          "version",
-          "scope",
-          "confirmed",
-          "pending",
-          "gameVariant",
-          "finished",
-          "rejected",
-          "checkpoint",
-        ].includes(key),
-    ) ||
+    !onlyFields(value, [
+      "version",
+      "scope",
+      "confirmed",
+      "pending",
+      "gameVariant",
+      "finished",
+      "rejected",
+      "checkpoint",
+    ]) ||
     value.version !== 1 ||
     !validStoredScope(value.scope) ||
     moveDeliveryStorageKey(value.scope) !== key ||
-    !validStoredState(value.confirmed) ||
+    !validState(value.confirmed) ||
+    Object.keys(value.confirmed).length !== 2 ||
     !hasPendingMoveRecords(value) ||
     (Object.hasOwn(value, "gameVariant") &&
       typeof value.gameVariant !== "string") ||
@@ -301,18 +506,7 @@ export function readStoredMoves(
   }
   if (!validState(positionAfter(value.confirmed, value.pending)))
     throw new MoveDeliveryError("invalid-stored-moves");
-  if (Object.hasOwn(value, "checkpoint")) {
-    if (
-      !value.checkpoint ||
-      typeof value.checkpoint !== "object" ||
-      "scope" in value.checkpoint ||
-      "version" in value.checkpoint
-    )
-      throw new MoveDeliveryError("invalid-stored-moves");
-    value.checkpoint = parseRoundCheckpoint(
-      { ...value.checkpoint, version: 1, scope: value.scope },
-      key,
-    );
-  }
+  if (Object.hasOwn(value, "checkpoint"))
+    value.checkpoint = inlineCheckpoint(value.checkpoint, value.scope);
   return value as StoredMoves;
 }

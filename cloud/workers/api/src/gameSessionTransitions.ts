@@ -2,7 +2,11 @@ import { rematchApproval } from "./gameSessionIntentRecords.ts";
 import { matchCreationWireValue } from "./matchRecordCodec.ts";
 import { normalizeHistoricalMatchRecord } from "@mons/shared/game-sessions";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
-import { buildDurableMatchRouteStatements } from "./matchStateD1.ts";
+import {
+  buildDurableMatchRouteStatements,
+  conflictsWithMatchRoom,
+  readMatchStateRoutes,
+} from "./matchStateD1.ts";
 import { measureAutomatchPhase } from "./automatchTelemetry.ts";
 import {
   createAutomatchD1Store,
@@ -305,7 +309,7 @@ export function createGameSessionTransitions({
   const assertResourceAvailable = (resourceKey: string): Promise<void> =>
     assertGameSessionResourceAvailable(db, resourceKey);
 
-  async function reconcileLegacyApprovalReceipt(
+  async function reconcileExistingApprovalReceipt(
     payload: GameSessionIntentWrite,
     { inviteId, matchId, hostId, guestId, epoch }: ExistingRematchApproval,
     signal?: AbortSignal,
@@ -317,8 +321,7 @@ export function createGameSessionTransitions({
       if (
         value.inviteId !== inviteId ||
         value.response.matchId !== matchId ||
-        (actorUid !== hostId && actorUid !== guestId) ||
-        match.timer.state !== "running"
+        (actorUid !== hostId && actorUid !== guestId)
       )
         continue;
       const pair = await state.readMatchPair(
@@ -333,20 +336,83 @@ export function createGameSessionTransitions({
       if (pair.epoch !== epoch || !pair.playerMatch)
         fail("rematch-clock-unavailable");
       match.timer = pair.playerMatch.timer;
+      match.status = pair.playerMatch.status;
     }
+  }
+
+  async function cancelConflictingApproval(
+    row: TransitionRow,
+    payload: GameSessionIntentWrite,
+    operation: InviteOperation,
+    { inviteId, matchId, hostId, guestId, epoch }: ExistingRematchApproval,
+    signal?: AbortSignal,
+  ) {
+    const routes = await readMatchStateRoutes(db, [
+      { playerId: hostId, matchId },
+      { playerId: guestId, matchId },
+    ]);
+    signal?.throwIfAborted();
+    if (routes.some((route) => route && route.epoch !== epoch))
+      fail("rematch-route-epoch-conflict");
+    const conflict = routes.find((route) =>
+      conflictsWithMatchRoom(route, inviteId),
+    );
+    if (!conflict) return false;
+
+    const retiredAtMs = now();
+    const retirement = {
+      state: "retired",
+      retiredAtMs,
+      sourceDigest: await digest(payload),
+    };
+    await db.batch([
+      ...(await writeGuards()),
+      ...inviteGuards(operation),
+      ...gameSessionIntentResourceGuards(db, payload),
+      ...inviteStore.buildRevisionGuardStatements(payload.inviteMutations),
+      ...store.buildRevisionGuardStatements(payload.mutations),
+      db
+        .prepare(
+          `INSERT INTO game_session_transition_guards (singleton)
+        SELECT 0 WHERE NOT EXISTS (
+          SELECT 1 FROM game_session_transitions_canonical t, match_state_control m,
+            match_state_routes_canonical r
+          WHERE t.transition_id = ? AND t.status = 'pending' AND t.payload_json = ?
+            AND m.singleton = 1 AND m.backend = 'durable' AND m.state = 'active' AND m.epoch = ?
+            AND r.epoch = m.epoch AND r.actor_uid = ? AND r.match_id = ? AND r.invite_id IS ?
+        )`,
+        )
+        .bind(
+          payload.transitionId,
+          row.payload_json,
+          epoch,
+          conflict.actorUid,
+          matchId,
+          conflict.inviteId,
+        ),
+      db
+        .prepare(
+          `UPDATE game_session_transitions_canonical
+        SET status = 'cancelled', updated_at_ms = ?, retirement_json = ?, last_error = 'rematch-route-conflict'
+        WHERE transition_id = ?`,
+        )
+        .bind(retiredAtMs, JSON.stringify(retirement), payload.transitionId),
+      db
+        .prepare(
+          "DELETE FROM game_session_transition_resources_canonical WHERE transition_id = ?",
+        )
+        .bind(payload.transitionId),
+    ]);
+    return true;
   }
 
   async function materialize(
     payload: GameSessionIntentWrite,
-    operation: InviteOperation,
+    approval: ExistingRematchApproval | null,
     sessionCommitEpoch: number,
     signal?: AbortSignal,
   ) {
-    await assertInviteOperation(operation);
-    if (payload.inviteSourceEpoch !== operation.control.epoch)
-      fail("invite-source-backend-conflict");
     const records = payload.creations.map(decodeSessionMatchCreation);
-    const approval = existingRematchApproval(payload, sessionCommitEpoch);
     if (records.length) {
       await measureAutomatchPhase("creation", () =>
         state.createMatchRecords(
@@ -364,8 +430,8 @@ export function createGameSessionTransitions({
       await state.prepareExistingRematch(approval);
     }
     signal?.throwIfAborted();
-    if (approval && !payload.inviteMutations[0]!.rematchClockVersion)
-      await reconcileLegacyApprovalReceipt(payload, approval, signal);
+    if (approval && !records.length)
+      await reconcileExistingApprovalReceipt(payload, approval, signal);
     const presentations = prepareMatchPresentations
       ? await prepareMatchPresentations(
           records.map((creation) => {
@@ -391,16 +457,35 @@ export function createGameSessionTransitions({
   async function applyState(
     row: TransitionRow,
     operation: InviteOperation,
+    mode: "commit" | "recovery",
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<void | "cancelled"> {
     if (row.status === "completed") return;
     if (row.status !== "pending") fail("manual-review-required");
     const { epoch } = await requireActiveDurableMatchState(db);
     const payload = readGameSessionIntent(row);
     try {
+      await assertInviteOperation(operation);
+      if (payload.inviteSourceEpoch !== operation.control.epoch)
+        fail("invite-source-backend-conflict");
+      const approval = existingRematchApproval(payload, epoch);
+      // Older approvals could reserve an archived seat. A creation may already have written to the room.
+      if (
+        mode === "recovery" &&
+        approval &&
+        !payload.creations.length &&
+        (await cancelConflictingApproval(
+          row,
+          payload,
+          operation,
+          approval,
+          signal,
+        ))
+      )
+        return "cancelled";
       const { records, presentations } = await materialize(
         payload,
-        operation,
+        approval,
         epoch,
         signal,
       );
@@ -464,6 +549,8 @@ export function createGameSessionTransitions({
     } catch (error) {
       const latest = await read(payload.transitionId);
       if (latest?.status === "completed") return;
+      if (mode === "recovery" && latest?.status === "cancelled")
+        return "cancelled";
       try {
         await db
           .prepare(
@@ -485,9 +572,11 @@ export function createGameSessionTransitions({
   async function apply(
     row: TransitionRow,
     operation: InviteOperation,
+    mode: "commit" | "recovery",
     signal?: AbortSignal,
   ): Promise<void> {
-    await applyState(row, operation, signal);
+    if ((await applyState(row, operation, mode, signal)) === "cancelled")
+      return;
     try {
       await onCommitted?.(row.invite_id);
     } catch {}
@@ -502,7 +591,7 @@ export function createGameSessionTransitions({
       async (operation) => {
         const row = await pendingResource(resourceKey);
         if (!row) return false;
-        await apply(row, operation, signal);
+        await apply(row, operation, "recovery", signal);
         return true;
       },
     );
@@ -568,10 +657,15 @@ export function createGameSessionTransitions({
       )
         fail("invalid-invite-source-mutation");
       const mutation = prepared[0]!;
-      // D1 requires a v3 envelope. Older recovery rejects the extra nested field before publishing.
+      // Version 1 recovery publishes the staged receipt without rereading an existing seat.
       const inviteMutations: GameSessionIntentWrite["inviteMutations"] =
         rematchApproval(mutation)
-          ? [{ ...mutation, rematchClockVersion: 1 }]
+          ? [
+              {
+                ...mutation,
+                rematchClockVersion: split.matchUpdates.length ? 1 : 2,
+              },
+            ]
           : prepared;
       const currentInvite = mutation.current.value;
       if (
@@ -701,7 +795,7 @@ export function createGameSessionTransitions({
       }
       const row = await read(transitionId);
       if (!row) fail("intent-missing");
-      await apply(row, operation, signal);
+      await apply(row, operation, "commit", signal);
       return;
     }
   }
@@ -722,7 +816,7 @@ export function createGameSessionTransitions({
     let failed = 0;
     for (const row of rows.results) {
       try {
-        await apply(row, operation);
+        await apply(row, operation, "recovery");
         recovered++;
       } catch {
         failed++;

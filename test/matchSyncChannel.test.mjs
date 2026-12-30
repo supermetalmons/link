@@ -677,6 +677,84 @@ test("a higher socket revision restores fast missing-player repair and clears a 
   h.channel.stop();
 });
 
+for (const ending of [false, true]) {
+  test(`unchanged partial ${ending ? "results" : "positions"} slow down until the missing seat arrives`, async () => {
+    const partial = snapshot(2, {
+      hostMatch: null,
+      guestMatch: ending ? ended.guestMatch : match("black"),
+    });
+    /** @type {boolean[]} */
+    const stalls = [];
+    const h = harness({
+      initialSnapshot: partial,
+      readMatches: async () => response(2, partial),
+      awaitingCorrection: () => ending,
+      onRepairStalled: (value) => stalls.push(value),
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(frame(2, partial));
+    await h.tick(3_000);
+    assert.deepEqual(
+      h.reads.map(({ now }) => now),
+      [0, 1_000, 2_000, 3_000],
+    );
+    for (const delay of [5_000, 10_000, 20_000, 30_000, 30_000]) {
+      const count = h.reads.length;
+      socket.receive("pong");
+      socket.receive(frame(2, partial));
+      h.wake();
+      await h.tick(delay - 1);
+      assert.equal(h.reads.length, count);
+      await h.tick(1);
+      assert.equal(h.reads.length, count + 1);
+    }
+    assert.deepEqual(stalls, ending ? [true] : []);
+    socket.receive(frame(2, { hostMatch: match("white") }));
+    assert.equal(h.channel.retryDelayMs, 0);
+    assert.deepEqual(h.snapshots.at(-1), {
+      ...partial,
+      hostMatch: match("white"),
+    });
+    assert.deepEqual(stalls, ending ? [true, false] : []);
+    const completed = h.reads.length;
+    await h.tick(5_000);
+    assert.equal(h.reads.length, completed);
+    h.channel.stop();
+  });
+}
+
+test("a manual partial result retry and newer revision respect the server cooldown", async () => {
+  let revision = 1;
+  const partial = { hostMatch: null, guestMatch: ended.guestMatch };
+  let fail = false;
+  const h = harness({
+    initialSnapshot: snapshot(revision, partial),
+    awaitingCorrection: () => true,
+    readMatches: async () => {
+      if (fail) throw new MatchSyncApiError("http-429", 429, 15_000);
+      return response(revision, partial);
+    },
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame(revision, partial));
+  await h.tick(3_000);
+  assert.equal(h.channel.retryDelayMs, 5_000);
+  fail = true;
+  h.channel.retryRepair();
+  await h.tick();
+  assert.equal(h.errors.length, 1);
+  fail = false;
+  socket.receive(frame(++revision, partial));
+  h.wake();
+  await h.tick(14_999);
+  assert.equal(h.reads.length, 5);
+  await h.tick(1_001);
+  assert.equal(h.reads.length, 7);
+  h.channel.stop();
+});
+
 test("manual repair redelivers the exact pair once and can surface a second failed replay", async () => {
   const h = await stalledHarness();
   h.channel.retryRepair();
@@ -858,6 +936,19 @@ for (const first of ["claim", "ordinary"]) {
     h.channel.stop();
   });
 }
+
+test("recovery at the same revision only fills a missing seat for the original players", () => {
+  const known = match("white", { status: "surrendered" });
+  const partial = snapshot(2, { hostMatch: known, guestMatch: null });
+  const h = harness({ initialSnapshot: partial, visible: false });
+  h.channel.acceptRecovery(snapshot(2, { guestPlayerId: "other" }), 1);
+  h.channel.acceptRecovery(partial, 1);
+  assert.deepEqual(h.snapshots, []);
+  h.channel.acceptRecovery(snapshot(2), 1);
+  h.channel.acceptRecovery(snapshot(2), 1);
+  assert.deepEqual(h.snapshots, [snapshot(2, { hostMatch: known })]);
+  h.channel.stop();
+});
 
 test("refresh and late claim reads cannot rewrite an existing match revision", async () => {
   const original = snapshot(2);

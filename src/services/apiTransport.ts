@@ -291,6 +291,7 @@ export function requestChannelJson<T>(
     fetchResponse: (
       token: string | null,
       signal: AbortSignal,
+      assertCurrent: () => void,
     ) => Promise<Response>;
     conflict?: (payload: unknown) => Error;
     snapshot?: boolean;
@@ -311,7 +312,7 @@ export function requestChannelJson<T>(
         assertCurrent();
         const token = tokenProvider ? await tokenProvider(refresh) : null;
         assertCurrent();
-        const result = await fetchResponse(token, signal);
+        const result = await fetchResponse(token, signal, assertCurrent);
         try {
           assertCurrent();
         } catch (error) {

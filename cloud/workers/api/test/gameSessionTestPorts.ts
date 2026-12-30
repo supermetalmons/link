@@ -161,6 +161,7 @@ export function legacySessionChanges(
 
 export function matchTestPort(
   state: Pick<StateRepository, "getPath" | "transactPath">,
+  epoch = 1,
 ): MatchStatePort {
   return {
     readMatchRecord: async ({ playerId, matchId }, signal) =>
@@ -177,7 +178,7 @@ export function matchTestPort(
     async readMatchPair(input, signal) {
       return {
         ...input,
-        epoch: 1,
+        epoch,
         revision: 1,
         playerMatch: (await this.readMatchRecord(input, signal)) as
           import("../src/matchStateTypes.ts").MatchStateRecord | null,

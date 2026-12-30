@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   harness as game,
+  match,
   response,
   settle as settleGame,
   snapshot,
@@ -12,6 +13,11 @@ import {
   RematchEndDelivery,
   rematchEndDeliveryStorageKey,
 } from "../src/connection/rematchEndDelivery.ts";
+
+const { MatchSyncApiError } = await import("../src/services/matchSyncApi.ts");
+const { InviteMetadataApiError } =
+  await import("../src/services/inviteMetadataApi.ts");
+const { GameplayApiError } = await import("../src/services/gameplayApi.ts");
 
 const record = {
   loginUid: "login",
@@ -165,9 +171,196 @@ test("transient contention backs off without expiring or replacing intent", asyn
   h.delivery.pause();
 });
 
+test("intermittent verification failures and wakes preserve write backoff", async () => {
+  let attempt = 0;
+  const h = harness({
+    submit: async () => {
+      if (++attempt % 2 === 0) return { unverified: new TypeError("offline") };
+      throw new TypeError("lost reply");
+    },
+  });
+  h.delivery.accept(record);
+  for (const delay of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
+    await settle();
+    h.delivery.refresh();
+    assert.equal(h.fireTimer(), delay);
+    await settle();
+    if (delay === 4000) h.delivery.refresh();
+    else assert.equal(h.fireTimer(), 1000);
+  }
+  await settle();
+  h.delivery.confirm();
+  attempt = 0;
+  h.delivery.accept(nextRecord);
+  await settle();
+  assert.equal(required(h.timers.values().next().value).delayMs, 1000);
+  h.delivery.pause();
+});
+
 const pairedRecord = { ...record, opponentUid: "guest", inviteRevision: 3 };
 const current = { hostId: "host", guestId: "guest", revision: 3 };
 const incomplete = { ...current, guestId: null };
+
+for (const { legacy, next, send } of [
+  { legacy: false, next: "approval", send: false },
+  { legacy: false, next: "opponent proposal", send: true },
+  { legacy: false, next: "own proposal", send: true },
+  { legacy: true, next: "opponent proposal", send: true },
+  { legacy: true, next: "own proposal", send: false },
+]) {
+  test(`a ${legacy ? "legacy" : "saved"} End Match ${send ? "survives" : "retires on"} the next round's ${next}`, async (t) => {
+    const pending = legacy ? record : { ...pairedRecord, cancelPending: false };
+    const h = game({
+      records: new Map([
+        [key, JSON.stringify({ version: 1, record: pending })],
+      ]),
+      initial: response(
+        snapshot({
+          revision: 4,
+          hostRematches: {
+            state: "open",
+            indices: next === "opponent proposal" ? [1] : [1, 2],
+          },
+          guestRematches: {
+            state: "open",
+            indices: next === "own proposal" ? [1] : [1, 2],
+          },
+        }),
+      ),
+      readMatch: () => ({ ...match, status: "surrendered" }),
+    });
+    t.after(() => h.pauseEnds());
+    const end = t.mock.method(h.instance["services"], "endRematchViaApi");
+    h.wake();
+    await settleGame();
+    assert.equal(h.pendingEnd(), null);
+    assert.deepEqual(
+      end.mock.calls.map(({ arguments: [request] }) => request),
+      send
+        ? [{ inviteId: record.inviteId, operationId: record.operationId }]
+        : [],
+    );
+  });
+}
+
+for (const reload of [false, true]) {
+  test(`proposal cancellation checks only metadata ${reload ? "after reload" : "on click"}`, async (t) => {
+    const receipt = deferred();
+    const pending = { ...pairedRecord, cancelPending: true };
+    const h = game({
+      initial: response(
+        snapshot({
+          revision: 3,
+          hostRematches: { state: "open", indices: [1] },
+        }),
+      ),
+      records: reload
+        ? new Map([[key, JSON.stringify({ version: 1, record: pending })]])
+        : new Map(),
+    });
+    t.after(() => {
+      receipt.resolve();
+      h.pauseEnds();
+      h.instance.detachFromMatchSession();
+    });
+    if (!reload) await h.connect();
+    const api = h.instance["services"];
+    const open = t.mock.method(h.instance["journals"], "open");
+    const single = t.mock.method(api, "readMatchSnapshotViaApi");
+    const pair = t.mock.method(api, "readMatchSyncViaApi");
+    const metadata = t.mock.method(api, "readInviteMetadataViaApi");
+    const send = api.endRematchViaApi;
+    api.endRematchViaApi = async (...args) => {
+      await receipt.promise;
+      return send(...args);
+    };
+    const end = t.mock.method(api, "endRematchViaApi");
+    if (reload) h.wake();
+    else assert.equal(h.instance.sendEndMatchIndicator(true), true);
+    const operationId = reload
+      ? record.operationId
+      : required(h.pendingEnd()).operationId;
+    await settleGame();
+    assert.equal(end.mock.callCount(), 1);
+    assert.deepEqual(end.mock.calls[0]?.arguments[0], {
+      operationId,
+      inviteId: record.inviteId,
+      pendingMatchId: record.matchId,
+    });
+    assert.equal(metadata.mock.callCount(), 1);
+    assert.equal(single.mock.callCount(), 0);
+    assert.equal(pair.mock.callCount(), 0);
+    assert.equal(open.mock.callCount(), 0);
+    receipt.resolve();
+    await settleGame();
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+/** @param {import("node:test").TestContext} t @param {number[]} delays @param {() => number} count @param {() => void} [wake] */
+async function checkRetryDelays(t, delays, count, wake) {
+  for (const [index, delay] of delays.entries()) {
+    wake?.();
+    t.mock.timers.tick(delay - 1);
+    await settleGame();
+    assert.equal(count(), index + 1);
+    t.mock.timers.tick(1);
+    await settleGame();
+    assert.equal(count(), index + 2);
+  }
+}
+
+for (const cancelPending of [false, true]) {
+  test(`${cancelPending ? "proposal cancellation" : "End Match"} shares one retry budget across incomplete metadata and HTTP failures`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const pending = {
+      ...pairedRecord,
+      matchId: cancelPending ? record.matchId : record.inviteId,
+      cancelPending,
+    };
+    const h = game({
+      records: new Map([
+        [key, JSON.stringify({ version: 1, record: pending })],
+      ]),
+      read(attempt) {
+        if (attempt === 1) return response(snapshot(incomplete));
+        if (attempt === 3) return response(snapshot({ revision: 2 }));
+        if (attempt <= 4)
+          throw new InviteMetadataApiError("http-503", 503, 10_000);
+        return response(
+          snapshot({
+            ...current,
+            hostRematches: { state: "open", indices: cancelPending ? [1] : [] },
+          }),
+        );
+      },
+    });
+    t.after(() => h.pauseEnds());
+    const end = t.mock.method(h.instance["services"], "endRematchViaApi");
+    h.wake();
+    await settleGame();
+    await checkRetryDelays(
+      t,
+      [1_000, 10_000, 4_000],
+      () => h.events.reads.length,
+    );
+    t.mock.timers.tick(60_000);
+    await settleGame();
+    assert.equal(h.events.reads.length, 4);
+    assert.equal(end.mock.callCount(), 0);
+    assert.deepEqual(h.pendingEnd(), pending);
+    h.wake();
+    await settleGame();
+    assert.equal(h.events.reads.length, 5);
+    assert.equal(end.mock.callCount(), 1);
+    assert.deepEqual(end.mock.calls[0]?.arguments[0], {
+      inviteId: record.inviteId,
+      operationId: record.operationId,
+      ...(cancelPending && { pendingMatchId: record.matchId }),
+    });
+    assert.equal(h.pendingEnd(), null);
+  });
+}
 
 test("only a guest replacement newer than the last observed pair retires End Match", () => {
   const h = harness({ online: false });
@@ -298,7 +491,7 @@ test("saving a newer paired revision preserves the previous intent on quota fail
 test("an incomplete pair retries the same End Match intent with a bounded backoff", async () => {
   const h = harness({
     submit: async () => {
-      if (!h.delivery.reconcilePlayers(incomplete)) return "unpaired";
+      if (!h.delivery.reconcilePlayers(incomplete)) return { unverified: null };
     },
   });
   h.delivery.accept(pairedRecord);
@@ -332,7 +525,7 @@ for (const event of ["timer", "wake", "verified pair", "new opponent"]) {
       submit: async () => {
         const metadata = first ? { ...current, revision: 2 } : current;
         first = false;
-        if (!h.delivery.reconcilePlayers(metadata)) return "unpaired";
+        if (!h.delivery.reconcilePlayers(metadata)) return { unverified: null };
       },
     });
     h.delivery.accept(pairedRecord);
@@ -353,11 +546,178 @@ for (const event of ["timer", "wake", "verified pair", "new opponent"]) {
   });
 }
 
+/** @param {import("node:test").TestContext} t */
+function restorePendingEnd(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const pending = {
+    ...pairedRecord,
+    matchId: record.inviteId,
+    cancelPending: false,
+    afterSurrender: true,
+  };
+  const saved = JSON.stringify({ version: 1, record: pending });
+  const h = game({
+    initial: response(snapshot(current)),
+    records: new Map([[key, saved]]),
+  });
+  t.after(() => h.pauseEnds());
+  const api = h.instance["services"];
+  const read = api.readMatchSyncViaApi;
+  api.readMatchSyncViaApi = async (...args) => {
+    const result = await read(...args);
+    result.snapshot.hostMatch = {
+      ...required(result.snapshot.hostMatch),
+      status: "surrendered",
+    };
+    return result;
+  };
+  return { h, pending, api };
+}
+
+test("a verified End Match retries the same write without repeating verification", async (t) => {
+  const { h, pending, api } = restorePendingEnd(t);
+  const verify = t.mock.method(api, "readMatchSyncViaApi");
+  const send = api.endRematchViaApi;
+  const ids = /** @type {string[]} */ ([]);
+  api.endRematchViaApi = async (...args) => {
+    ids.push(args[0].operationId);
+    if (ids.length <= 4) throw new TypeError("lost reply");
+    return send(...args);
+  };
+  h.wake();
+  await settleGame();
+  for (const delay of [1_000, 2_000, 4_000, 8_000]) {
+    t.mock.timers.tick(delay);
+    await settleGame();
+  }
+  assert.deepEqual(ids, Array(5).fill(pending.operationId));
+  assert.equal(verify.mock.callCount(), 1);
+  assert.equal(h.pendingEnd(), null);
+});
+
+test("a reload after a lost End Match reply keeps the ready request and its operation ID", async (t) => {
+  const { h, api, pending } = restorePendingEnd(t);
+  const first = t.mock.method(api, "endRematchViaApi", async () => {
+    throw new TypeError("lost reply");
+  });
+  h.wake();
+  await settleGame();
+  assert.equal(first.mock.callCount(), 1);
+  const ready = required(h.pendingEnd());
+  assert.equal(ready.operationId, pending.operationId);
+  assert.equal(ready.afterSurrender, undefined);
+  assert.equal(ready.checkpoint, undefined);
+  h.pauseEnds();
+  const restored = game({
+    records: new Map(h.records),
+    initial: response(snapshot(current)),
+  });
+  t.after(() => restored.pauseEnds());
+  const services = restored.instance["services"];
+  const read = t.mock.method(services, "readMatchSyncViaApi");
+  const send = t.mock.method(services, "endRematchViaApi");
+  restored.wake();
+  await settleGame();
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(
+    send.mock.calls[0]?.arguments[0],
+    first.mock.calls[0]?.arguments[0],
+  );
+  assert.equal(restored.pendingEnd(), null);
+});
+
+for (const [method, status, earlyWake] of /** @type {const} */ ([
+  ["readMatchSnapshotViaApi", 503, false],
+  ["readInviteMetadataViaApi", 409, false],
+  ["readMatchSyncViaApi", 409, false],
+  ["readMatchSyncViaApi", 503, false],
+  ["readMatchSyncViaApi", 503, true],
+])) {
+  test(`restored End Match bounds HTTP ${status} from ${method} and resumes on ${earlyWake ? "early " : ""}wake`, async (t) => {
+    const { h, pending, api } = restorePendingEnd(t);
+    const end = t.mock.method(api, "endRematchViaApi");
+    const retryAfterMs =
+      status === 503 && method === "readMatchSyncViaApi" ? 10_000 : undefined;
+    const failed = t.mock.method(api, method, async () => {
+      if (method === "readMatchSnapshotViaApi")
+        throw new GameplayApiError("unavailable", "match-snapshot-unavailable");
+      if (method === "readInviteMetadataViaApi")
+        throw new InviteMetadataApiError("http-409", 409);
+      throw new MatchSyncApiError(`http-${status}`, status, retryAfterMs);
+    });
+    h.wake();
+    await settleGame();
+    await checkRetryDelays(
+      t,
+      [1_000, 2_000, 4_000].map((delay) => retryAfterMs ?? delay),
+      () => failed.mock.callCount(),
+      retryAfterMs ? h.wake : undefined,
+    );
+    if (earlyWake) h.wake();
+    t.mock.timers.tick(earlyWake ? required(retryAfterMs) - 1 : 60_000);
+    await settleGame();
+    assert.equal(failed.mock.callCount(), 4);
+    assert.equal(
+      h.events.reads.length,
+      method === "readMatchSyncViaApi" ? 4 : 0,
+    );
+    assert.equal(end.mock.callCount(), 0);
+    assert.deepEqual(h.pendingEnd(), pending);
+    failed.mock.restore();
+    if (earlyWake) t.mock.timers.tick(1);
+    else h.wake();
+    await settleGame();
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(
+      end.mock.calls[0]?.arguments[0].operationId,
+      pending.operationId,
+    );
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+test("only the queued round can resolve a lost resignation and its cooldown still applies", async () => {
+  const h = harness();
+  const unverified = { code: "http-429", retryAfterMs: 75_000 };
+  const request = { ...pairedRecord, cancelPending: false };
+  h.delivery.accept(request, Promise.resolve({ unverified }));
+  await settle();
+  const { instance } = game();
+  const { snapshot: final } = await instance["services"].readMatchSyncViaApi(
+    request.inviteId,
+    request.matchId,
+  );
+  const host = required(final.hostMatch);
+  const guest = required(final.guestMatch);
+  const scope = { ...h.delivery.scope, matchId: request.matchId };
+  const journals = instance["journals"];
+  const moves = journals.open({ ...scope, playerId: "host" }, host);
+  const other = journals.open({ ...scope, playerId: "guest" }, guest);
+  final.hostMatch = { ...host, status: "surrendered" };
+  h.delivery.observeRound({ ...final, matchId: "invite" }, undefined, moves);
+  h.delivery.observeRound(
+    { ...final, guestPlayerId: "other" },
+    undefined,
+    moves,
+  );
+  h.delivery.observeRound(final, undefined, other);
+  assert.equal(h.delivery.needsResult, true);
+  h.delivery.observeRound(final, undefined, moves);
+  assert.equal(h.delivery.needsResult, false);
+  h.delivery.refresh();
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.fireTimer(), 75_000);
+  await settle();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.delivery.pending, null);
+});
+
 test("a missing and then verified guest cannot shorten a rate-limit delay", async () => {
   let reads = 0;
   const h = harness({
     submit: async () => {
-      if (++reads === 1) return "unpaired";
+      if (++reads === 1) return { unverified: null };
       if (reads === 2)
         throw Object.assign(new Error("rate limit"), {
           code: "http-429",
@@ -638,7 +998,32 @@ test("unavailable persistence keeps the end in memory through retries", async ()
 });
 
 test("invalid or mismatched stored records never submit", () => {
+  const checkpoint = {
+    hostPlayerId: record.actorUid,
+    guestPlayerId: "guest",
+    revision: 7,
+    hostMoves: "a-z",
+    guestMoves: "",
+    recovery: null,
+  };
   for (const value of [
+    ...[
+      { checkpoint },
+      { afterSurrender: true, queuedThrough: "a" },
+      { afterSurrender: true, checkpoint, queuedThrough: "a" },
+      { afterSurrender: true, checkpoint, queuedThrough: "a-b-c" },
+      { afterSurrender: true, checkpoint, queuedThrough: 3 },
+      { afterSurrender: true, checkpoint: { ...checkpoint, revision: -1 } },
+      {
+        afterSurrender: true,
+        checkpoint: { ...checkpoint, guestPlayerId: "other" },
+      },
+    ].map((fields) =>
+      JSON.stringify({
+        version: 1,
+        record: { ...pairedRecord, cancelPending: false, ...fields },
+      }),
+    ),
     "malformed JSON",
     JSON.stringify({ version: 2, record }),
     JSON.stringify({

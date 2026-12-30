@@ -1,5 +1,7 @@
 import { assertDurableMatchState } from "./matchStateAuthority.ts";
+import { AuthApiFailure } from "./authErrors.ts";
 import {
+  conflictsWithMatchRoom,
   readArchivedMatchStates,
   readMatchStateControl,
   readMatchStateRouteSnapshot,
@@ -145,7 +147,10 @@ async function withReadCancellation<T>(
 export async function readMatchStateRecords(
   env: Env,
   inputs: readonly ReadMatchSnapshotRequest[],
-  { signal }: { signal?: AbortSignal } = {},
+  {
+    signal,
+    rematchInviteId,
+  }: { signal?: AbortSignal; rematchInviteId?: string | undefined } = {},
 ): Promise<RetainedMatchValue[]> {
   signal?.throwIfAborted();
   if (!Array.isArray(inputs) || inputs.length > MAX_MATCH_STATE_RECORD_READS)
@@ -161,7 +166,12 @@ export async function readMatchStateRecords(
   if (inputs.length === 0) return [];
   return readCurrentMatchStateSnapshot(
     env,
-    () => readMatchStateRouteSnapshot(env.PROFILE_GAMES_DB, inputs),
+    () =>
+      readMatchStateRouteSnapshot(
+        env.PROFILE_GAMES_DB,
+        inputs,
+        rematchInviteId === undefined ? "published" : { rematchInviteId },
+      ),
     async ({ control, routes }) => {
       const results: RetainedMatchValue[] = Array(inputs.length).fill(null);
       const rooms = new Map<
@@ -177,6 +187,15 @@ export async function readMatchStateRecords(
         if (!route) continue;
         if (route.epoch !== control.epoch)
           throw new Error("match-state-route-epoch-conflict");
+        if (
+          rematchInviteId !== undefined &&
+          conflictsWithMatchRoom(route, rematchInviteId)
+        )
+          throw new AuthApiFailure(
+            409,
+            "failed-precondition",
+            "rematch-match-invalid",
+          );
         const input = inputs[index];
         if (route.kind === "archive") {
           archived.push({ input, index });

@@ -3,7 +3,7 @@ import { parseStartAutomatchApiResponse } from "@mons/shared/navigation";
 import {
   isUnconditionalRematchEnd,
   readPendingRematchEnd,
-} from "../connection/rematchEndDelivery";
+} from "../connection/rematchEndRecord";
 import { subscribeToNavigationState } from "../navigation/appNavigation";
 import {
   getCurrentRouteState,

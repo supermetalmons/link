@@ -48,6 +48,8 @@ import { decodeEventUpdates } from "../test/eventLegacyFixtureCodec.ts";
 import { readEventSnapshot } from "../src/eventD1.ts";
 import { createEventGameplayRepository } from "../src/eventRepository.ts";
 import { createGameplayRepository } from "../src/gameplayRepository.ts";
+import { createGameSessionMutationLockStore } from "../src/gameplayCoordinationD1.ts";
+import { proposeRematch } from "../src/gameSessionMutations.ts";
 import {
   parseGameSessionIntent,
   serializeGameSessionIntent,
@@ -184,6 +186,18 @@ function runtime(useClassic = false) {
   return { workerEnv, post, network, credentialReads };
 }
 
+function interceptRoom(
+  workerEnv: Env,
+  handler: ProxyHandler<DurableObjectStub<InviteReactions>>,
+) {
+  workerEnv.INVITE_REACTIONS = new Proxy(workerEnv.INVITE_REACTIONS, {
+    get(target, property) {
+      if (property !== "getByName") return Reflect.get(target, property);
+      return (name: string) => new Proxy(target.getByName(name), handler);
+    },
+  });
+}
+
 type PublishStake = InviteReactions["publishWagerStake"];
 
 function interceptStake(
@@ -193,18 +207,11 @@ function interceptStake(
     publish: () => ReturnType<PublishStake>,
   ) => ReturnType<PublishStake>,
 ) {
-  workerEnv.INVITE_REACTIONS = new Proxy(workerEnv.INVITE_REACTIONS, {
-    get(target, property) {
-      if (property !== "getByName") return Reflect.get(target, property);
-      return (name: string) =>
-        new Proxy(target.getByName(name), {
-          get(stub, method) {
-            if (method !== "publishWagerStake")
-              return Reflect.get(stub, method);
-            return (...args: Parameters<typeof stub.publishWagerStake>) =>
-              invoke(args[0], async () => stub.publishWagerStake(...args));
-          },
-        });
+  interceptRoom(workerEnv, {
+    get(stub, method) {
+      if (method !== "publishWagerStake") return Reflect.get(stub, method);
+      return (...args: Parameters<typeof stub.publishWagerStake>) =>
+        invoke(args[0], async () => stub.publishWagerStake(...args));
     },
   });
 }
@@ -236,6 +243,7 @@ async function interruptApproval(
 async function restoreLegacyApproval(
   inviteId: string,
   timer: RunningMatchTimer,
+  marker?: 1,
 ) {
   const json = await db
     .prepare(
@@ -244,7 +252,8 @@ async function restoreLegacyApproval(
     .bind(inviteId)
     .first<string>("payload_json");
   const pending = parseGameSessionIntent(JSON.parse(json!));
-  delete pending.inviteMutations[0]!.rematchClockVersion;
+  if (marker) pending.inviteMutations[0]!.rematchClockVersion = marker;
+  else delete pending.inviteMutations[0]!.rematchClockVersion;
   const receipt = pending.mutations.find(
     ({ current }) => current.root === "gameplayMutationReceipts",
   )?.value;
@@ -1985,6 +1994,17 @@ describe("gameplay with canonical Durable Object storage", () => {
             ),
           );
           expect(await snapshot(workerEnv, guest, matchId)).toBeNull();
+          const records = createGameplayRepository(workerEnv);
+          const seats = [{ playerId: guest, matchId }];
+          expect(
+            await records.readMatchRecords(seats, undefined, inviteId),
+          ).toEqual([null]);
+          await expect(
+            records.readMatchRecords(seats, undefined, "other-invite"),
+          ).rejects.toMatchObject({
+            status: 409,
+            message: "rematch-match-invalid",
+          });
         }
         expect(await snapshot(workerEnv, host, matchId)).toEqual(hostSnapshot);
       } finally {
@@ -2049,12 +2069,14 @@ describe("gameplay with canonical Durable Object storage", () => {
   });
 
   it.each([
-    { approver: "host", legacy: false },
-    { approver: "guest", legacy: false },
-    { approver: "host", legacy: true },
+    { approver: "host", recovery: "direct" },
+    { approver: "guest", recovery: "direct" },
+    { approver: "host", recovery: "marked" },
+    { approver: "host", recovery: "v1" },
+    { approver: "host", recovery: "unmarked" },
   ])(
-    "drops a legacy proposal clock on approval by the $approver and preserves the replacement across retries (unmarked=$legacy)",
-    async ({ approver, legacy }) => {
+    "drops a legacy proposal clock on approval by the $approver and preserves the replacement across retries ($recovery)",
+    async ({ approver, recovery }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const { workerEnv, post } = runtime(true);
@@ -2080,7 +2102,7 @@ describe("gameplay with canonical Durable Object storage", () => {
           rematch: "approved",
         }),
       );
-      if (approver === "host") {
+      if (recovery !== "direct") {
         const pending = timerClaimFixture({
           inviteId,
           playerId: host,
@@ -2098,13 +2120,17 @@ describe("gameplay with canonical Durable Object storage", () => {
         });
       }
       const approval = mutation(inviteId);
-      if (legacy) {
+      if (recovery === "unmarked" || recovery === "v1") {
         await post(accepting, "/rematches/propose", approval, 503);
-        await restoreLegacyApproval(inviteId, started.timer);
+        await restoreLegacyApproval(
+          inviteId,
+          started.timer,
+          recovery === "v1" ? 1 : undefined,
+        );
       }
       clock.mockReturnValue(started.timer.deadlineAtMs + 1);
       await evictCanonicalMatchRoom(room);
-      if (approver === "host") {
+      if (recovery !== "direct") {
         await interruptApproval(post, accepting, approval);
         expect(
           unwrapMatchStateWireFixture(
@@ -2163,6 +2189,7 @@ describe("gameplay with canonical Durable Object storage", () => {
     async (ending) => {
       const { workerEnv, post } = runtime(true);
       const { inviteId, host, guest } = await series(post);
+      const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
       const matchId = inviteId + "1";
       await post(guest, "/rematches/propose", mutation(inviteId));
       await post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
@@ -2216,16 +2243,24 @@ describe("gameplay with canonical Durable Object storage", () => {
           timer: started.timer,
           claimedAtMs: started.timer.deadlineAtMs,
         });
-        await withWriter(
-          workerEnv.INVITE_REACTIONS.getByName(inviteId),
-          (_, { storage }) => {
-            storage.sql.exec(
-              "INSERT INTO match_state_claims_canonical (match_id,value_json) VALUES (?,?)",
-              matchId,
-              JSON.stringify(claim),
-            );
-          },
-        );
+        await withWriter(room, (_, { storage }) => {
+          storage.sql.exec(
+            "UPDATE match_state_records_canonical SET value_json = json_set(value_json, '$.fen', ?) WHERE match_id = ? AND player_id = ?",
+            classic.first.fen,
+            matchId,
+            guest,
+          );
+        });
+        expect(
+          await post(host, "/rematches/propose", mutation(inviteId), 409),
+        ).toMatchObject({ message: "rematch-match-invalid" });
+        await withWriter(room, (_, { storage }) => {
+          storage.sql.exec(
+            "INSERT INTO match_state_claims_canonical (match_id,value_json) VALUES (?,?)",
+            matchId,
+            JSON.stringify(claim),
+          );
+        });
       }
       const approval = mutation(inviteId);
       if (ending === "unmarked claim") {
@@ -2237,6 +2272,83 @@ describe("gameplay with canonical Durable Object storage", () => {
         started.timer,
       );
       expect(receipt).toMatchObject({ match: { timer: started.timer } });
+      await evictCanonicalMatchRoom(room);
+      expect(await post(host, "/rematches/propose", approval)).toEqual(receipt);
+    },
+  );
+
+  it.each([
+    { actor: "guest", running: true },
+    { actor: "host", running: true },
+    { actor: "host", running: false },
+  ])(
+    "the approval receipt reflects a concurrent $actor surrender (running=$running)",
+    async ({ actor, running }) => {
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+      const matchId = inviteId + "1";
+      await post(guest, "/rematches/propose", mutation(inviteId));
+      await post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
+      const rpc = getMatchStateRpc(env, inviteId);
+      const timer = running
+        ? unwrapMatchStateWireFixture(
+            await rpc.startCanonicalMatchTimer({
+              inviteId,
+              matchId,
+              playerId: host,
+              opponentId: guest,
+              epoch: 2,
+              rematch: "approved",
+            }),
+          ).timer
+        : { state: "idle" };
+
+      const playerId = actor === "host" ? host : guest;
+      const admitted = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      interceptRoom(workerEnv, {
+        get(stub, method) {
+          if (method === "surrenderCanonicalMatch")
+            return async (
+              ...args: Parameters<typeof stub.surrenderCanonicalMatch>
+            ) => {
+              admitted.resolve();
+              await release.promise;
+              return stub.surrenderCanonicalMatch(...args);
+            };
+          if (method === "prepareExistingRematch")
+            return async (
+              ...args: Parameters<typeof stub.prepareExistingRematch>
+            ) => {
+              release.resolve();
+              await surrender;
+              return stub.prepareExistingRematch(...args);
+            };
+          return Reflect.get(stub, method);
+        },
+      });
+      const surrender = post(playerId, "/matches/surrender", {
+        inviteId,
+        matchId,
+        playerId,
+      });
+      await Promise.race([
+        admitted.promise,
+        surrender.then(() => {
+          throw new Error("missing surrender admission");
+        }),
+      ]);
+
+      const approval = mutation(inviteId);
+      const receipt = await post(host, "/rematches/propose", approval);
+      const expected = {
+        timer,
+        status: actor === "host" ? "surrendered" : "active",
+      };
+      expect(await snapshot(workerEnv, host, matchId)).toMatchObject(expected);
+      expect(receipt).toMatchObject({ match: expected });
+      await evictCanonicalMatchRoom(room);
       expect(await post(host, "/rematches/propose", approval)).toEqual(receipt);
     },
   );
@@ -2320,6 +2432,146 @@ describe("gameplay with canonical Durable Object storage", () => {
       await room.readMatches(inviteId, matchId, { checkResult: true }),
     ).not.toHaveProperty("unsealed");
   });
+
+  it.each(["archive", "other room"])(
+    "rejects a proposal with a seat in the %s before reserving the invite",
+    async (route) => {
+      const { post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      await db
+        .prepare(
+          "INSERT INTO match_state_routes_canonical(actor_uid, match_id, kind, invite_id, epoch) VALUES (?, ?, ?, ?, 2)",
+        )
+        .bind(
+          guest,
+          inviteId + "1",
+          route === "archive" ? "archive" : "durable",
+          route === "archive" ? null : inviteId + "1",
+        )
+        .run();
+      for (const actor of [host, guest]) {
+        expect(
+          await post(actor, "/rematches/propose", mutation(inviteId), 409),
+        ).toMatchObject({ message: "rematch-match-invalid" });
+      }
+      expect(
+        await db
+          .prepare(
+            "SELECT status FROM game_session_transitions_canonical WHERE invite_id = ? AND status = 'pending'",
+          )
+          .bind(inviteId)
+          .first(),
+      ).toBeNull();
+      await post(host, "/rematches/end", {
+        inviteId,
+        operationId: crypto.randomUUID(),
+      });
+    },
+  );
+
+  it.each(["new", "marked", "unmarked"])(
+    "an archived approving seat cannot lock an invite or publish a receipt (%s)",
+    async (mode) => {
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const matchId = inviteId + "1";
+      await post(host, "/rematches/propose", mutation(inviteId));
+      const proposer = (await snapshot(workerEnv, host, matchId))!;
+      const archived = {
+        ...proposer,
+        color: proposer.color === "white" ? "black" : "white",
+      };
+      await db.batch([
+        db
+          .prepare(
+            "INSERT INTO match_state_routes_canonical(actor_uid, match_id, kind, invite_id, epoch) VALUES (?, ?, 'archive', NULL, 2)",
+          )
+          .bind(guest, matchId),
+        db
+          .prepare(
+            "INSERT INTO match_state_records_canonical(actor_uid, match_id, record_json, source_digest, import_id, disposition) VALUES (?, ?, ?, ?, 'import', 'nonparticipant')",
+          )
+          .bind(
+            guest,
+            matchId,
+            JSON.stringify({
+              ...archived,
+              sessionCreation: null,
+              reaction: null,
+            }),
+            "a".repeat(64),
+          ),
+      ]);
+      const approval = mutation(inviteId);
+      const repo = createGameplayRepository(workerEnv);
+      if (mode !== "new") {
+        // Model a legacy planner that included archived records in the approval.
+        const { readMatchRecords } = repo;
+        repo.readMatchRecords = (inputs) => readMatchRecords(inputs);
+        await expect(
+          proposeRematch({ uid: guest }, approval, repo, {
+            mutationLocks: repo.automatchPersistence.decorateLocks(
+              createGameSessionMutationLockStore(db),
+            ),
+          }),
+        ).rejects.toThrow("rematch-clock-unavailable");
+        if (mode === "unmarked") {
+          await db
+            .prepare(
+              "UPDATE game_session_transitions_canonical SET payload_json = json_remove(payload_json, '$.inviteMutations[0].rematchClockVersion') WHERE invite_id = ? AND status = 'pending'",
+            )
+            .bind(inviteId)
+            .run();
+          expect(await repo.automatchPersistence.sweep()).toEqual({
+            recovered: 1,
+            failed: 0,
+          });
+        } else {
+          await db.exec(
+            "CREATE TRIGGER fail_release BEFORE DELETE ON game_session_transition_resources_canonical BEGIN SELECT RAISE(ABORT, 'test-release-retry'); END;",
+          );
+          try {
+            await post(guest, "/rematches/propose", approval, 503);
+            expect(
+              await db
+                .prepare(
+                  "SELECT status FROM game_session_transitions_canonical WHERE invite_id = ? AND status = 'pending'",
+                )
+                .bind(inviteId)
+                .first("status"),
+            ).toBe("pending");
+          } finally {
+            await db.exec("DROP TRIGGER fail_release");
+          }
+        }
+      }
+      for (let i = 0; i < 2; i++)
+        expect(
+          await post(guest, "/rematches/propose", approval, 409),
+        ).toMatchObject({ message: "rematch-match-invalid" });
+      expect(
+        await db
+          .prepare(
+            "SELECT status FROM game_session_transitions_canonical WHERE invite_id = ? AND status != 'completed'",
+          )
+          .bind(inviteId)
+          .first("status"),
+      ).toBe(mode === "new" ? null : "cancelled");
+      expect(
+        await repo.readGameSessionMutationReceipt(approval.operationId),
+      ).toEqual({ kind: "missing" });
+      expect(
+        (await repo.readInviteMetadata(inviteId))?.guestRematches.indices,
+      ).toEqual([]);
+      expect(await snapshot(workerEnv, guest, matchId)).toEqual(archived);
+      expect(await snapshot(workerEnv, host, matchId)).toEqual(proposer);
+      await post(host, "/rematches/end", {
+        inviteId,
+        operationId: crypto.randomUUID(),
+        pendingMatchId: matchId,
+      });
+    },
+  );
 
   it("an incompatible saved seat leaves approval pending until both boards replay", async () => {
     const { workerEnv, post } = runtime(true);

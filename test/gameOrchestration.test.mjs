@@ -40,6 +40,7 @@ const pair = (hostMatch, guestMatch) => ({
 });
 
 test("requires explicit game connection binding and forwards with receiver context", () => {
+  let preparedMatchId = "";
   assert.equal(isGameConnectionBound(), false);
   assert.throws(
     () => gameConnection.getActiveMatchId(),
@@ -79,6 +80,10 @@ test("requires explicit game connection binding and forwards with receiver conte
     canSendMove(matchId) {
       return matchId === this.activeMatchId;
     },
+    prepareMove(matchId) {
+      preparedMatchId = matchId;
+      return matchId === this.activeMatchId;
+    },
     sendMove: () => assert.fail("unexpected sendMove"),
     finishMatch: () => assert.fail("unexpected finishMatch"),
     isCurrentInviteEventOwned: () =>
@@ -105,6 +110,10 @@ test("requires explicit game connection binding and forwards with receiver conte
   assert.equal(gameConnection.isAwaitingMatchResult(), false);
   assert.equal(gameConnection.canSendMove("match-7"), true);
   assert.equal(gameConnection.canSendMove("match-8"), false);
+  assert.equal(preparedMatchId, "");
+  assert.equal(gameConnection.prepareMove("match-7"), true);
+  assert.equal(preparedMatchId, "match-7");
+  assert.equal(gameConnection.prepareMove("match-8"), false);
 });
 
 test("normalizes legacy bot modes and cycles in display order", () => {

@@ -1,3 +1,4 @@
+import { resolveRound } from "./moveRecovery.ts";
 import { withLatestRatings } from "../utils/playerRatings";
 import { getTrustedGameFromMatchPair } from "../game/historicalMatchModels";
 import {
@@ -24,14 +25,11 @@ import {
   sameState,
   type RoundRecovery,
 } from "./moveJournal";
+import type { RematchEndDelivery } from "./rematchEndDelivery";
 import type { MoveDelivery } from "./moveDelivery";
 import type { MatchSyncChannel } from "./matchSyncChannel";
 import { sameReplayPair, type RoundReplay } from "./matchCompletion";
-import {
-  reconcileRound,
-  type AcceptedRound,
-  type RoundState,
-} from "./roundReconciliation";
+import { type AcceptedRound, type RoundState } from "./roundReconciliation";
 import type { LiveMatchTransport } from "./liveMatchTransport";
 
 type BoardDependencies = {
@@ -43,8 +41,10 @@ type BoardDependencies = {
     snapshot: MatchSyncSnapshot,
     phase: "ongoing" | "unknown" | "completed",
   ): void;
+  end: RematchEndDelivery;
   openDelivery(match: Match | null): MoveDelivery | null;
   hasPendingEnd(): boolean;
+  hasPendingSurrender(): boolean;
   withConfirmedSurrender(match: Match): Match;
   recover(): void;
   onAdvance(local: Match): void;
@@ -212,16 +212,29 @@ export class LiveMatchBoard {
   }
 
   prepareEnd() {
-    if (this.delivery?.isConflicted) return false;
-    if (!this.delivery?.hasPendingMoves) return true;
+    const delivery = this.delivery;
+    if (!delivery) return true;
+    const round = this.deps.round();
+    const final = round.progress?.final;
+    if (final) {
+      if (delivery.prepareFinal(final, round)) return true;
+      this.deps.recover();
+      return false;
+    }
+    if (
+      !delivery.prepareAction() ||
+      delivery.isConflicted ||
+      delivery.needsResultCheck
+    )
+      return false;
+    if (!delivery.hasPendingMoves) return true;
     const snapshot = this.snapshot;
     if (
       snapshot?.guestPlayerId &&
       (!snapshot.hostMatch || !snapshot.guestMatch)
     )
       this.historyBehind = true;
-    if (this.historyBehind || this.delivery.needsPair)
-      this.delivery.requirePairForEnd();
+    if (this.historyBehind || delivery.needsPair) delivery.requirePairForEnd();
     return true;
   }
 
@@ -233,7 +246,7 @@ export class LiveMatchBoard {
       channel.requestRefresh();
   }
 
-  canSend(matchId: string) {
+  private moveTarget(matchId: string) {
     const { transport } = this.deps;
     const { delivery } = this;
     const { context } = transport;
@@ -247,26 +260,43 @@ export class LiveMatchBoard {
       this.resultPendingOrApplied ||
       this.historyBehind ||
       local.timer.state === "finished" ||
-      local.status === "surrendered"
+      local.status === "surrendered" ||
+      this.deps.hasPendingSurrender()
     )
-      return false;
-    const latest = delivery.latest;
-    if (
-      delivery.isConflicted ||
-      latest.flatMovesString !== local.flatMovesString ||
-      latest.fen !== local.fen
-    ) {
-      this.deps.recover();
-      return false;
-    }
-    return delivery.canEnqueue;
+      return null;
+    return delivery;
+  }
+
+  private moveReadiness(matchId: string) {
+    const target = this.moveTarget(matchId);
+    if (!target || !this.own) return "blocked";
+    if (target.isConflicted || !sameState(target.latest, this.own))
+      return "recover";
+    return target.canEnqueue ? "ready" : "blocked";
+  }
+
+  canSend(matchId: string) {
+    return this.moveReadiness(matchId) === "ready";
+  }
+
+  prepareSurrender(matchId: string) {
+    const moves = this.moveTarget(matchId);
+    return moves?.prepareAction() && moves.canEnqueue;
+  }
+
+  prepareMove(matchId: string) {
+    if (!this.moveTarget(matchId)?.prepareAction()) return false;
+    const readiness = this.moveReadiness(matchId);
+    if (readiness === "recover") this.deps.recover();
+    return readiness === "ready";
   }
 
   send(moveFen: string, fen: string, matchId: string) {
+    if (!this.prepareMove(matchId)) return;
     const { transport } = this.deps;
     const { delivery } = this;
     const local = this.own;
-    if (!local || !delivery || !this.canSend(matchId)) return;
+    if (!local || !delivery) return;
     try {
       const next = delivery.enqueue(moveFen, fen);
       local.fen = next.fen;
@@ -357,7 +387,7 @@ export class LiveMatchBoard {
         needsBoardRepair: () => this.needsRepair,
         awaitingCorrection: () =>
           this.awaitingResult ||
-          (this.historyBehind && !!this.delivery?.rejectedBaseline?.invalid),
+          (this.historyBehind && !!this.delivery?.awaitingCorrection),
         onRepairStalled: (stalled) => {
           if (current()) this.setRepairStalled(stalled);
         },
@@ -573,34 +603,29 @@ export class LiveMatchBoard {
     const { context, services } = this.deps.transport;
     const actorUid = context.canWrite ? context.actorUid : null;
     const round = this.resultRound ?? this.deps.round();
-    round.observedRevision = Math.max(round.observedRevision, source.revision);
-    if (this.delivery?.preparePair(source, round.observedRevision) === false) {
+    const {
+      pair,
+      decision: incoming,
+      restoredConflict,
+    } = resolveRound(source, round, this.delivery, "live", unsealed);
+    const partialEcho = pair !== source;
+    source = pair;
+    if (!incoming || (partialEcho && this.applied)) {
+      if (incoming) this.delivery?.confirmFinal(pair, incoming);
       this.historyBehind = true;
       return;
     }
-    const restored =
-      unsealed &&
-      this.delivery?.needsResultCheck &&
-      !round.progress?.final &&
-      source.revision >= round.observedRevision &&
-      source.revision === unsealed.revision &&
-      sameReplayPair(source, unsealed) &&
-      round.replay.inspect(source).phase === "ongoing" &&
-      this.delivery.clearLegacyFinish(source);
-    if (restored) delete round.retained;
-    const incoming = reconcileRound(
-      source,
-      restored ? { ...round, recovery: null } : round,
-      this.delivery,
-    );
+    if (restoredConflict) this.historyBehind = true;
     let decision = incoming;
     if (decision.kind === "wait") {
       this.deferResult(source, decision.recovery);
+      if (this.delivery) this.deps.end.checkpoint(this.delivery, round);
       return;
     }
     if (decision.kind === "stale") {
       this.historyBehind = true;
       this.delivery?.waitForHistory(source);
+      if (this.delivery) this.deps.end.checkpoint(this.delivery, round);
       if (this.deps.hasPendingEnd()) this.delivery?.requirePairForEnd();
       if (this.applied || !round.progress?.final) return;
       source = round.progress.final;
@@ -611,7 +636,8 @@ export class LiveMatchBoard {
     const actor = actorUid ? playerMatch(source, actorUid) : null;
     const terminal = decision.kind === "finish";
     const transition = this.boardTransition(decision, actor);
-    if (incoming.kind !== "stale" && decision.game) this.historyBehind = false;
+    if (incoming.kind !== "stale" && decision.game)
+      this.historyBehind = !!partialEcho;
     const adoptResult = transition === "replace" || transition === "confirm";
     const restorePlay = transition === "resume" && this.awaitingResult;
     if (restorePlay) {
@@ -628,7 +654,10 @@ export class LiveMatchBoard {
         this.delivery ??= this.deps.openDelivery(actor);
         this.delivery?.recordProgress(source, decision.progress);
         if (transition === "resume" && this.delivery?.rejectedBaseline) {
-          this.delivery.resetAfterConflict(actor, decision.correctedVariant);
+          this.delivery.resetAfterConflict(
+            actor,
+            decision.progress.correctedVariant,
+          );
         } else if (transition === "resume" && this.delivery?.hasPendingMoves) {
           try {
             this.delivery.resumeVerifiedMoves(actor);
@@ -639,7 +668,16 @@ export class LiveMatchBoard {
         }
       }
     }
-    const ownChange = actor && !adoptResult ? this.reconcileOwn(actor) : null;
+    let ownChange = actor && !adoptResult ? this.reconcileOwn(actor) : null;
+    let restoredMoves = false;
+    if (transition === "resume" && this.own && this.delivery && actor) {
+      const queued = this.delivery.latest;
+      if (!sameState(queued, this.own) && coversMovePosition(queued, actor)) {
+        this.own = { ...this.own, ...queued, gameVariant: actor.gameVariant };
+        ownChange = "advanced";
+        restoredMoves = true;
+      }
+    }
     if (!current()) return;
     const visible = (uid: string | null, match: Match | null) => {
       if (!uid || !match) return null;
@@ -654,11 +692,14 @@ export class LiveMatchBoard {
     };
     const last = this.applied;
     if (terminal && (!snapshot.hostMatch || !snapshot.guestMatch)) return;
-    if (actorUid && !terminal)
+    if (actorUid && !terminal) {
+      if (this.delivery && this.deps.end.needsResult)
+        this.deps.end.observeRound(source, round, this.delivery);
       this.deps.observeCompletion(
         source,
         decision.game ? "ongoing" : "unknown",
       );
+    }
     if (!current()) return;
     if (
       !ownChange &&
@@ -666,8 +707,11 @@ export class LiveMatchBoard {
       last?.revision === snapshot.revision &&
       !!last.hostMatch === !!snapshot.hostMatch &&
       !!last.guestMatch === !!snapshot.guestMatch
-    )
+    ) {
+      if (terminal && round.progress?.final)
+        this.delivery?.confirmFinal(source, decision);
       return;
+    }
 
     this.applied = snapshot;
     if (
@@ -677,9 +721,9 @@ export class LiveMatchBoard {
     )
       return;
     let replay: LiveMatchUpdate["replay"];
-    if (transition === "replace" || restorePlay) {
+    if (transition === "replace" || restorePlay || restoredMoves) {
       const game =
-        restorePlay && this.delivery?.hasPendingMoves
+        (restorePlay || restoredMoves) && this.delivery?.hasPendingMoves
           ? getTrustedGameFromMatchPair(snapshot)
           : round.replay.take(source);
       if (game) replay = { kind: "repair", game };
@@ -720,7 +764,10 @@ export class LiveMatchBoard {
     round.recovery = null;
     this.resultRound = round;
     this.setRepairStalled(false);
-    if (firstResult && actorUid && current())
+    if (firstResult && actorUid && current()) {
       this.deps.observeCompletion(source, "completed");
+      if (this.delivery && this.deps.end.needsResult)
+        this.deps.end.observeRound(source, round, this.delivery);
+    }
   }
 }

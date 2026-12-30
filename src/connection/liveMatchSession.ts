@@ -24,10 +24,7 @@ import {
   type LiveMatchAccess,
 } from "./liveMatchTransport";
 import type { AdmittedMatch } from "./matchAdmission";
-import {
-  isUnconditionalRematchEnd,
-  type RematchEndDelivery,
-} from "./rematchEndDelivery";
+import { isUnconditionalRematchEnd } from "./rematchEndDelivery";
 import type { MoveDelivery } from "./moveDelivery";
 import type { WagerClient } from "./wagerClient";
 
@@ -53,7 +50,6 @@ type Dependencies = LiveMatchAccess &
     profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
     openDelivery(match: Match | null): MoveDelivery | null;
     withConfirmedSurrender(match: Match): Match;
-    rematchEnd(): Pick<RematchEndDelivery, "pending" | "refresh">;
     reconcile(
       invite: InviteMetadataSnapshot,
       viewer: InviteMetadataViewer,
@@ -104,10 +100,12 @@ export class LiveMatchSession {
       round: () => this.round().boardState,
       invite: () => this.invite,
       profile: deps.profile,
+      end: deps.end,
       observeCompletion: (snapshot, phase) =>
         this.commands?.observeCompletion(snapshot, phase),
       openDelivery: deps.openDelivery,
       hasPendingEnd: () => this.hasPendingEnd,
+      hasPendingSurrender: () => this.commands?.hasPendingSurrender ?? false,
       withConfirmedSurrender: deps.withConfirmedSurrender,
       recover: () => this.recover(),
       onAdvance: (local) => {
@@ -155,7 +153,9 @@ export class LiveMatchSession {
 
   get hasPendingEnd() {
     if (!this.context.canWrite) return false;
-    const pending = this.deps.rematchEnd().pending;
+    if (this.pendingRematchProposal || this.commands?.hasPendingSurrender)
+      return true;
+    const pending = this.deps.end.pending;
     return (
       pending?.matchId === this.context.matchId &&
       pending.actorUid === this.context.actorUid
@@ -494,7 +494,7 @@ export class LiveMatchSession {
         paired,
       );
       if (!active()) return;
-      const end = this.deps.rematchEnd();
+      const end = this.deps.end;
       if (end.pending) {
         if (isUnconditionalRematchEnd(end.pending))
           services.didReceiveRematchesSeriesEndIndicator();

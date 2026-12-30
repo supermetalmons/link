@@ -67,15 +67,17 @@ class MatchSyncState {
     if (previous && revision < previous.revision) return null;
     if (previous && revision === previous.revision) {
       if (
-        read !== "refresh" ||
         "type" in update ||
         this.needsRepair ||
         previous.hostPlayerId !== update.hostPlayerId ||
         previous.guestPlayerId !== update.guestPlayerId
       )
         return null;
-      // A refresh may supply a missing player, never replace a known record.
-      if (!previous.hostMatch || !previous.guestMatch)
+      const fillsGap =
+        (!previous.hostMatch && update.hostMatch) ||
+        (!previous.guestMatch && update.guestMatch);
+      if (read !== "refresh" && !fillsGap) return null;
+      if (fillsGap)
         this.latest = {
           ...previous,
           hostMatch: previous.hostMatch ?? update.hostMatch,
@@ -138,10 +140,22 @@ export class MatchSyncChannel extends SnapshotChannel<
     let retryAt = 0;
     let stalled = false;
     let retrying = false;
+    const missingPlayer = () => {
+      const snapshot = state.latest;
+      if (!snapshot) return false;
+      for (const id of dependencies.requiredPlayerIds()) {
+        if (
+          id === snapshot.hostPlayerId
+            ? !snapshot.hostMatch
+            : id !== snapshot.guestPlayerId || !snapshot.guestMatch
+        )
+          return true;
+      }
+      return false;
+    };
     const waitingForCorrection = () =>
       !state.needsRepair &&
-      !!state.latest?.hostMatch &&
-      !!state.latest.guestMatch &&
+      !!state.latest?.guestPlayerId &&
       dependencies.awaitingCorrection?.() === true;
     const setStalled = (next: boolean) => {
       if (stalled === next) return;
@@ -154,11 +168,18 @@ export class MatchSyncChannel extends SnapshotChannel<
       retrying = false;
       setStalled(false);
     };
-    const backOff = () => {
-      if (++repeats < 2) return;
-      const index = Math.min(repeats - 2, REPAIR_RETRY_DELAYS_MS.length - 1);
+    const backOff = (threshold: number, retry: boolean) => {
+      if (retry) {
+        retrying = false;
+        repeats = threshold - 1;
+      }
+      if (++repeats < threshold) return;
+      const index = Math.min(
+        repeats - threshold,
+        REPAIR_RETRY_DELAYS_MS.length - 1,
+      );
       retryAt = now() + REPAIR_RETRY_DELAYS_MS[index]!;
-      setStalled(true);
+      setStalled(waitingForCorrection());
     };
     const matches = (value: Pick<MatchSyncSnapshot, "inviteId" | "matchId">) =>
       value.inviteId === dependencies.inviteId &&
@@ -184,17 +205,13 @@ export class MatchSyncChannel extends SnapshotChannel<
           state.needsRepair ? undefined : unsealed,
         );
       if (!this.isActive()) return;
-      if (!waitingForCorrection() || (snapshot && !unchanged)) {
+      const missing = !state.needsRepair && missingPlayer();
+      if ((!missing && !waitingForCorrection()) || (snapshot && !unchanged)) {
         const delayed = retryAt > 0;
         reset();
         if (!read && delayed) this.scheduleRefresh();
-      } else if (read === "refresh" && (retry || unchanged)) {
-        if (retry) {
-          retrying = false;
-          repeats = 1;
-        }
-        backOff();
-      }
+      } else if (read === "refresh" && (retry || unchanged || missing))
+        backOff(missing ? 4 : 2, retry);
     };
     super({
       ...dependencies,
@@ -217,18 +234,11 @@ export class MatchSyncChannel extends SnapshotChannel<
       },
       needsHttpRefresh: (reading) => {
         if (reading || !dependencies.isVisible()) return false;
-        if (state.needsRepair || dependencies.needsBoardRepair?.()) return true;
-        const snapshot = state.latest;
-        if (!snapshot) return false;
-        return Array.from(dependencies.requiredPlayerIds()).some((playerId) => {
-          const match =
-            playerId === snapshot.hostPlayerId
-              ? snapshot.hostMatch
-              : playerId === snapshot.guestPlayerId
-                ? snapshot.guestMatch
-                : null;
-          return match === null;
-        });
+        return (
+          state.needsRepair ||
+          dependencies.needsBoardRepair?.() ||
+          missingPlayer()
+        );
       },
       retryAfterMs: (error) =>
         error instanceof MatchSyncApiError ? (error.retryAfterMs ?? 0) : 0,

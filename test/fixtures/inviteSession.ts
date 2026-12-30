@@ -240,6 +240,7 @@ export function harness({
     }
   }
   class MatchSyncChannel extends TestChannel {
+    scheduledRefreshes = 0;
     readonly options: ConstructorParameters<
       ConnectionServices["MatchSyncChannel"]
     >[0];
@@ -255,6 +256,10 @@ export function harness({
     }
     acceptRecovery(snapshot: MatchSyncSnapshot) {
       this.options.onSnapshot(snapshot);
+      if (this.options.needsBoardRepair?.()) this.scheduleRefresh();
+    }
+    scheduleRefresh() {
+      this.scheduledRefreshes++;
     }
     refresh() {
       this.recordPlayers();

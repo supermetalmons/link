@@ -1,4 +1,5 @@
 import type { ApiParameters, ApiResponse } from "@mons/shared/api-contracts";
+import { selectInviteMatch } from "@mons/shared/rematches";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   isReadMatchSyncResponse,
@@ -92,9 +93,14 @@ export async function handleMatchSyncRoute(
     },
     getRoom: (inviteId) =>
       dependencies.room || env.INVITE_REACTIONS.getByName(inviteId),
-    async prepare(room, access) {
+    async prepare(room, access, invite) {
       const { inviteId, matchId } = access;
-      const read = access.checkResult
+      const checkResult =
+        access.checkResult &&
+        access.identity !== null &&
+        invite.guestId !== null &&
+        selectInviteMatch(inviteId, invite, null).matchId === matchId;
+      const read = checkResult
         ? await room.readMatches(inviteId, matchId, { checkResult: true })
         : await room.readMatches(inviteId, matchId);
       if (read.status === "missing") {
@@ -110,7 +116,13 @@ export async function handleMatchSyncRoute(
         metadata.passwordProtected,
       );
       const body: ReadMatchSyncResponse = { ok: true, snapshot: read.snapshot };
-      if (access.checkResult && read.unsealed && role.role !== "watch")
+      if (
+        checkResult &&
+        read.unsealed &&
+        role.role !== "watch" &&
+        read.snapshot.hostPlayerId === invite.hostId &&
+        read.snapshot.guestPlayerId === invite.guestId
+      )
         body.unsealed = true;
       if (
         !isReadMatchSyncResponse(body) ||

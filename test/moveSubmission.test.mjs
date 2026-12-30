@@ -335,6 +335,9 @@ test("move readiness follows the active board and preserves input during a norma
   required(h.live().board.own).fen = "stale";
   assert.equal(ready(), false);
   await settle();
+  assert.equal(h.reconnects.length, 0);
+  assert.equal(h.instance.prepareMove(scope.matchId), false);
+  await settle();
   assert.deepEqual(h.reconnects, [[scope.loginUid, scope.inviteId, false]]);
   required(h.live().board.own).fen = "second-fen";
   assert.equal(ready(), true);
@@ -1416,17 +1419,27 @@ for (const action of ["surrender", "timer claim"]) {
   for (const answer of [
     "ongoing",
     "ongoing as guest",
+    ...(action === "surrender" ? ["before confirmed moves"] : []),
     "missing",
     "different opponent",
     "finished",
   ]) {
     test(`a detached ${action} cancels only a verified rejection (${answer})`, async (t) => {
       const gate = deferred();
-      const pair = canonicalScoreMatchPair({ completed: false });
+      const behind = answer === "before confirmed moves";
+      const pair = behind
+        ? manaTurn(3)
+        : canonicalScoreMatchPair({ completed: false });
       const guest = answer === "ongoing as guest";
       const opponent = answer === "different opponent" ? "another" : "opponent";
+      const actor = behind
+        ? manaTurn(1).hostMatch
+        : guest
+          ? pair.guestMatch
+          : pair.hostMatch;
       if (answer === "finished") pair.hostMatch.status = "surrendered";
       const h = harness({
+        seed: { ...actor, status: "active" },
         onTerminal: async () => {
           await gate.promise;
           throw new Error("unconfirmed-ending");
@@ -2843,6 +2856,9 @@ test("blocked input retries a move conflict once after cooldown and respects nav
     assert.equal(h.reconnects.length, 1);
     assert.equal(h.instance.canSendMove(scope.matchId), false);
     assert.equal(h.instance.canSendMove(scope.matchId), false);
+    assert.equal(h.live().recovering, false);
+    assert.equal(h.instance.prepareMove(scope.matchId), false);
+    assert.equal(h.instance.prepareMove(scope.matchId), false);
     assert.ok(h.live().recovering);
     assert.equal(required(h.live().board.own).flatMovesString, "first-second");
     if (navigate) h.instance.detachFromMatchSession();

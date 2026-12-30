@@ -108,6 +108,7 @@ type InviteReadRouteOptions<
   prepare: (
     room: Room,
     access: InviteReadAccess & Target,
+    invite: InviteDocument,
   ) => Promise<PreparedInviteRead<NoInfer<Channel>>>;
 };
 
@@ -268,7 +269,11 @@ export async function handleInviteReadRoute<
     validateInvite?.(invite, target);
     const room = getRoom(inviteId);
     for (let attempt = 0; attempt < 2; attempt++) {
-      const prepared = await prepare(room, { ...target, identity, repository });
+      const prepared = await prepare(
+        room,
+        { ...target, identity, repository },
+        invite,
+      );
       if (!socket)
         return authJsonResponse<InviteReadEndpoint<InviteReadChannel>, 200>(
           prepared.body,

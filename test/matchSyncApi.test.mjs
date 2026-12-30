@@ -115,6 +115,79 @@ test("only an explicit result check accepts confirmation, with a safe fallback o
   );
 });
 
+test("a blocked result preflight falls back once within the same request and refresh budget", async () => {
+  const queries = /** @type {string[]} */ ([]);
+  const refreshes = /** @type {boolean[]} */ ([]);
+  const signals = new Set();
+  globalThis.fetch = async (input, init) => {
+    queries.push(new URL(String(input)).search);
+    signals.add(init?.signal);
+    if (queries.length === 1) throw new TypeError("Failed to fetch");
+    return queries.length === 2 ? response({}, 401) : response();
+  };
+  const result = await readMatchSyncViaApi(
+    "invite",
+    "invite",
+    async (refresh) => {
+      refreshes.push(refresh);
+      return "token";
+    },
+    { checkResult: true },
+  );
+  assert.deepEqual(result, value());
+  assert.deepEqual(queries, ["?checkResult=1", "", ""]);
+  assert.deepEqual(refreshes, [false, true]);
+  assert.equal(signals.size, 1);
+});
+
+test("a plain fallback cannot confirm an unsealed result or retry unrelated failures", async () => {
+  let calls = 0;
+  const read = () =>
+    readMatchSyncViaApi("invite", "invite", undefined, { checkResult: true });
+  globalThis.fetch = async () => {
+    if (++calls === 1) throw new TypeError("Failed to fetch");
+    return response({ ...value(), unsealed: true });
+  };
+  await assert.rejects(read(), { code: "invalid-response" });
+  assert.equal(calls, 2);
+  globalThis.fetch = async () => {
+    calls++;
+    return response({}, 429);
+  };
+  await assert.rejects(read(), { status: 429 });
+  assert.equal(calls, 3);
+  let lookups = 0;
+  await assert.rejects(
+    readMatchSyncViaApi(
+      "invite",
+      "invite",
+      async () => {
+        lookups++;
+        throw new TypeError("lookup failed");
+      },
+      { checkResult: true },
+    ),
+    /lookup failed/,
+  );
+  assert.equal(lookups, 1);
+});
+
+test("an expired result check never starts a fallback even before the timeout callback runs", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    now += MATCH_SYNC_REQUEST_TIMEOUT_MS;
+    throw new TypeError("Failed to fetch");
+  };
+  await assert.rejects(
+    readMatchSyncViaApi("invite", "invite", undefined, { checkResult: true }),
+    { code: "timeout" },
+  );
+  assert.equal(calls, 1);
+});
+
 test("reads a bounded authenticated snapshot and permits public spectator reads", async () => {
   /**
    * @type {Array<{ url: RequestInfo | URL; options: RequestInit | undefined }>}

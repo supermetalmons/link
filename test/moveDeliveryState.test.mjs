@@ -572,6 +572,161 @@ test("large escaped FEN checkpoints split below the complete 1 MiB envelope", as
   assert.deepEqual(h.errors, []);
 });
 
+test("an unreadable primary journal leaves live delivery available without claiming the slot", async () => {
+  const h = harness();
+  const dependencies = h.outbox["dependencies"];
+  const storage = required(dependencies.storage);
+  storage.getItem = () => {
+    throw new Error("storage-unavailable");
+  };
+  const delivery = new MoveDelivery(scope, initial, dependencies);
+  assert.equal(delivery.preparePair(terminalSnapshots().playing, 0), true);
+  delivery.enqueue("a", "next-fen");
+  assert.equal(h.requests.length, 1);
+  h.acknowledge(0);
+  await delivery.flush();
+  assert.equal(h.records.size, 0);
+  assert.equal(h.errors.length, 1);
+});
+
+test("a fresh offline move replaces a malformed primary journal and survives reload", () => {
+  const key = moveDeliveryStorageKey(scope);
+  for (const raw of [
+    "{",
+    JSON.stringify({ version: 1, scope, pending: "invalid" }),
+  ]) {
+    const records = new Map([[key, raw]]);
+    const h = harness({ online: false, records });
+    assert.equal(h.errors.length, 1);
+    assert.equal(records.get(key), raw);
+    const target = h.outbox.enqueue("a", "next-fen");
+    const reload = harness({ online: false, records });
+    assert.deepEqual(reload.outbox.latest, target);
+    assert.equal(reload.outbox.hasPendingMoves, true);
+    assert.deepEqual(reload.errors, []);
+  }
+});
+
+test("recovering storage preserves unresolved work until the pair is verified", () => {
+  const h = harness({ online: false });
+  const dependencies = h.outbox["dependencies"];
+  const storage = required(dependencies.storage);
+  let available = false;
+  const create = () =>
+    new MoveDelivery(scope, initial, {
+      ...dependencies,
+      get storage() {
+        return available ? storage : null;
+      },
+    });
+  const retained = create();
+  retained.enqueue("a", "next-fen");
+  available = true;
+  const read = storage.getItem;
+  storage.getItem = () => {
+    throw new Error("storage-unavailable");
+  };
+  retained.attach();
+  assert.equal(h.records.size, 0);
+  storage.getItem = read;
+  const saved = { version: 1, scope, confirmed: initial, pending: [] };
+  for (const previous of [
+    { pending: [{ moveFen: "b", fen: "other" }] },
+    { finished: true },
+  ]) {
+    const raw = JSON.stringify({ ...saved, ...previous });
+    h.records.set(h.key, raw);
+    retained.attach();
+    assert.equal(h.records.get(h.key), raw);
+  }
+  assert.equal(retained.isFinished, true);
+  assert.equal(retained.canEnqueue, false);
+  available = false;
+  const pending = create();
+  pending.enqueue("a", "next-fen");
+  const rejected = JSON.stringify({ ...saved, rejected: "invalid" });
+  h.records.set(h.key, rejected);
+  available = true;
+  pending.attach();
+  assert.equal(h.records.get(h.key), rejected);
+  assert.equal(pending.needsPair, true);
+  assert.equal(pending.hasPendingMoves, true);
+  assert.equal(pending.rejectedBaseline?.invalid, true);
+});
+
+test("storage recovery requires the full pending history, final position and matching players", () => {
+  const first = { moveFen: "a", fen: "first" };
+  const second = { moveFen: "b", fen: "second" };
+  const end = { flatMovesString: "a-b", fen: second.fen };
+  const { playing } = terminalSnapshots();
+  const checkpoint = {
+    hostPlayerId: playing.hostPlayerId,
+    guestPlayerId: playing.guestPlayerId,
+    hostMoves: "x",
+    guestMoves: "",
+    revision: 1,
+    recovery: null,
+  };
+  const saved = {
+    version: 1,
+    scope,
+    confirmed: initial,
+    pending: [first, second],
+    checkpoint,
+  };
+  for (const [journal, reusable] of /** @type {const} */ ([
+    [saved, true],
+    [{ ...saved, pending: [first] }, true],
+    [{ ...saved, pending: [first, { ...second, fen: "other" }] }, false],
+    [{ ...saved, pending: [first, { ...second, moveFen: "z" }] }, false],
+    [
+      { ...saved, pending: [first, second, { moveFen: "z", fen: "first" }] },
+      false,
+    ],
+    [
+      { ...saved, checkpoint: { ...checkpoint, hostPlayerId: "different" } },
+      false,
+    ],
+    [{ ...saved, checkpoint: { ...checkpoint, hostMoves: "y" } }, false],
+  ])) {
+    const h = harness({ online: false });
+    const dependencies = h.outbox["dependencies"];
+    let available = false;
+    const retained = new MoveDelivery(scope, end, {
+      ...dependencies,
+      get storage() {
+        return available ? dependencies.storage : null;
+      },
+    });
+    retained.recordProgress(
+      { ...playing, revision: 3 },
+      {
+        hostMoves: "x",
+        guestMoves: end.flatMovesString,
+      },
+    );
+    const original = JSON.stringify(journal);
+    h.records.set(h.key, original);
+    available = true;
+    if (journal.pending.length > 2) {
+      assert.throws(() => retained.enqueue("c", "third"), /match-move-blocked/);
+      assert.equal(retained.latest.flatMovesString, "a-b-z");
+      assert.equal(retained.needsPair, true);
+      assert.equal(h.records.get(h.key), original);
+      continue;
+    }
+    if (!reusable) {
+      assert.throws(() => retained.enqueue("c", "third"), /match-move-blocked/);
+      assert.deepEqual(retained.latest, end);
+      assert.equal(h.records.get(h.key), original);
+      continue;
+    }
+    retained.enqueue("c", "third");
+    assert.deepEqual(h.stored().confirmed, end);
+    assert.deepEqual(h.stored().pending, [{ moveFen: "c", fen: "third" }]);
+  }
+});
+
 test("storage failures report once while the in-memory journal remains deliverable", async (t) => {
   const h = harness({ storageFailure: true });
   t.after(() => h.outbox.pause());
@@ -1039,9 +1194,13 @@ test("transient exhaustion retains journal and barriers and recovers after coold
   );
   await settle();
   assert.equal(h.reads.length, 1);
+  const wake = h.outbox.refresh();
+  await settle();
+  assert.equal(h.reads.length, 1);
   required(h.reads[0]).resolve(initial);
   await settle();
   await h.clock.advance(10);
+  await wake;
   assert.equal(h.outbox.hasPendingMoves, true);
   assert.equal(h.stored().pending.length, 1);
   assert.equal(completed.state, "pending");
@@ -1599,42 +1758,50 @@ test("detached verification at the retry limit submits only the unconfirmed suff
   assert.equal(flush.state, "fulfilled");
 });
 
-test("an unchanged detached pair respects the retry window and cooldown", async (t) => {
-  const { playing, scored, last } = terminalSnapshots();
-  let checks = 0;
-  const h = harness({
-    start: playing.guestMatch,
-    retryWindowMs: 1_050,
-    readDetachedMatch: async () => {
-      checks++;
-      return { kind: "snapshot", snapshot: playing };
-    },
+for (const lateDetach of [false, true])
+  test(`an unchanged detached pair respects the retry window and cooldown (detach ${lateDetach ? "during" : "before"} verification)`, async (t) => {
+    const { playing, scored, last } = terminalSnapshots();
+    let checks = 0;
+    const h = harness({
+      start: playing.guestMatch,
+      retryWindowMs: 1_050,
+      readDetachedMatch: async () => {
+        checks++;
+        return { kind: "snapshot", snapshot: playing };
+      },
+    });
+    t.after(() => h.outbox.pause());
+    h.outbox.recordProgress(playing, {
+      hostMoves: playing.hostMatch.flatMovesString,
+      guestMoves: playing.guestMatch.flatMovesString,
+    });
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    const flush = observe(h.outbox.flush());
+    if (!lateDetach) h.setCurrentBoard(false);
+    required(h.requests[0]).reject(new Error("network unavailable"));
+    await settle();
+    await h.clock.advance(1_050);
+    if (lateDetach) {
+      const [read] = h.reads;
+      assert.ok(read);
+      h.setCurrentBoard(false);
+      read.resolve(playing.guestMatch);
+      await settle();
+    }
+    assert.equal(checks, 1);
+    assert.equal(h.requests.length, 1);
+    assert.equal(flush.state, "pending");
+    await h.clock.advance(14_999);
+    assert.equal(checks, 1);
+    assert.equal(h.requests.length, 1);
+    await h.clock.advance(1);
+    assert.equal(checks, 2);
+    assert.equal(h.requests.length, 2);
+    h.acknowledge(1);
+    await flush.done;
+    assert.equal(flush.state, "fulfilled");
+    assert.equal(h.clock.timers.size, 0);
   });
-  t.after(() => h.outbox.pause());
-  h.outbox.recordProgress(playing, {
-    hostMoves: playing.hostMatch.flatMovesString,
-    guestMoves: playing.guestMatch.flatMovesString,
-  });
-  h.outbox.enqueue(last, scored.guestMatch.fen);
-  const flush = observe(h.outbox.flush());
-  h.setCurrentBoard(false);
-  required(h.requests[0]).reject(new Error("network unavailable"));
-  await settle();
-  await h.clock.advance(1_050);
-  assert.equal(checks, 1);
-  assert.equal(h.requests.length, 1);
-  assert.equal(flush.state, "pending");
-  await h.clock.advance(14_999);
-  assert.equal(checks, 1);
-  assert.equal(h.requests.length, 1);
-  await h.clock.advance(1);
-  assert.equal(checks, 2);
-  assert.equal(h.requests.length, 2);
-  h.acknowledge(1);
-  await flush.done;
-  assert.equal(flush.state, "fulfilled");
-  assert.equal(h.clock.timers.size, 0);
-});
 
 for (const replaced of [false, true]) {
   test(`a detached wake during submission cannot pre-approve a retry with the ${replaced ? "replacement" : "original"} opponent`, async (t) => {
@@ -2150,4 +2317,95 @@ test("a late rejection of a delivered prefix cannot roll back the accepted batch
   assert.equal(h.outbox.canEnqueue, true);
   assert.equal(h.records.size, 0);
   assert.deepEqual(h.errors, []);
+});
+
+test("seeded overlapping replies and retries preserve the exact takeback suffix", async () => {
+  const actions = [
+    { moveFen: "a", fen: "after-a" },
+    { moveFen: "b", fen: "after-b" },
+    { moveFen: "z", fen: "after-a" },
+    { moveFen: "z", fen: initial.fen },
+    { moveFen: "a", fen: "after-a" },
+    { moveFen: "z", fen: initial.fen },
+  ];
+  const positions = [initial];
+  for (const { moveFen, fen } of actions) {
+    const previous = required(positions.at(-1)).flatMovesString;
+    positions.push({
+      fen,
+      flatMovesString: previous ? previous + "-" + moveFen : moveFen,
+    });
+  }
+
+  for (let seed = 1; seed <= 32; seed++) {
+    let state = seed;
+    const random = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
+    const h = harness({ ignoreAbort: true });
+    const trace = `seed ${seed}`;
+    let queued = 0;
+    let confirmed = 0;
+    let failures = 0;
+    while (confirmed < actions.length || h.requests.some((r) => r.active)) {
+      const before = h.requests.length;
+      const replies = h.requests.filter((r) => r.active);
+      if (
+        queued < actions.length &&
+        (queued < 2 || queued === confirmed || random() < 0.5)
+      ) {
+        const action = required(actions[queued++]);
+        h.outbox.enqueue(action.moveFen, action.fen);
+      } else if (!replies.length) {
+        assert.equal(h.clock.timers.size, 1, trace);
+        await h.clock.advance(3000);
+        assert.equal(h.requests.length, before + 1, trace);
+      } else {
+        const reply = required(replies[Math.floor(random() * replies.length)]);
+        const index = h.requests.indexOf(reply);
+        if (reply.signal.aborted) {
+          if (random() < 0.5) h.acknowledge(index);
+          else reply.reject(new MoveDeliveryError("match-move-finished"));
+        } else if (failures < 2 && random() < 0.4) {
+          failures++;
+          reply.reject(new Error("unavailable"));
+        } else {
+          const target = countMoveHistory(reply.request.flatMovesString);
+          assert.ok(target > confirmed, trace);
+          confirmed = target;
+          h.acknowledge(index, random() < 0.5 ? "applied" : "already-applied");
+        }
+        await settle();
+      }
+      const base = required(positions[confirmed]);
+      const latest = required(positions[queued]);
+      const pending = actions.slice(confirmed, queued);
+      for (const { request } of h.requests.slice(before)) {
+        assert.equal(
+          request.previousFlatMovesString,
+          base.flatMovesString,
+          trace,
+        );
+        assert.equal(request.flatMovesString, latest.flatMovesString, trace);
+      }
+      assert.ok(h.requests.length <= queued + failures, trace);
+      assert.ok(
+        h.requests.filter((r) => r.active && !r.signal.aborted).length <= 2,
+        trace,
+      );
+      assert.deepEqual(h.outbox.latest, latest, trace);
+      assert.equal(h.outbox.confirmedMoves, base.flatMovesString, trace);
+      if (pending.length) {
+        assert.deepEqual(h.stored().confirmed, base, trace);
+        assert.deepEqual(h.stored().pending, pending, trace);
+      } else assert.equal(h.records.size, 0, trace);
+    }
+    const sent = h.requests.length;
+    assert.equal(h.clock.timers.size, 0, trace);
+    await h.clock.advance(60_000);
+    assert.equal(h.requests.length, sent, trace);
+    assert.deepEqual(h.reads, [], trace);
+    assert.deepEqual(h.errors, [], trace);
+  }
 });

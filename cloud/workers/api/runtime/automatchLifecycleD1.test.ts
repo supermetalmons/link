@@ -26,6 +26,7 @@ import {
 } from "../src/gameSessionMutations.ts";
 import { createAutomatchPersistence } from "../src/automatchPersistence.ts";
 import { createGameSessionMutationLockStore } from "../src/gameplayCoordinationD1.ts";
+import { requireActiveDurableMatchState } from "../src/matchStateAuthority.ts";
 import type { StateRepository } from "../test/stateRepositoryTestTypes.ts";
 import type { GameplayRepository } from "../src/gameplayRepository.ts";
 import {
@@ -44,6 +45,7 @@ import type {
 const env = eventApplicationEnvironment(baseEnv);
 const testEnv = env as Env & { TEST_D1_MIGRATIONS: D1Migration[] };
 const db = env.PROFILE_GAMES_DB;
+let matchEpoch: number;
 let fixtureId = 0;
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -186,16 +188,13 @@ function client(
   prepareMatchPresentations: PrepareMatchPresentations = (creations) =>
     prepareCreatedMatchPresentations(env, creations),
 ) {
-  const persistence = createAutomatchPersistence(
-    database,
-    matchTestPort(memoryState),
-    {
-      prepareMatchPresentations,
-    },
-  );
+  const state = matchTestPort(memoryState, matchEpoch);
+  const persistence = createAutomatchPersistence(database, state, {
+    prepareMatchPresentations,
+  });
   const repository: GameplayRepository = {
     automatchPersistence: persistence,
-    ...matchTestPort(memoryState),
+    ...state,
     ...persistence.client,
     wagers: {
       readAgreementFunding: async () => ({
@@ -309,6 +308,7 @@ describe("automatch lifecycle through D1 persistence", () => {
   beforeAll(async () => {
     await activateCanonicalApplicationFixture();
     await applyStrictMatchStateTestMigrations(db, testEnv.TEST_D1_MIGRATIONS);
+    matchEpoch = (await requireActiveDurableMatchState(db)).epoch;
   });
 
   beforeEach(async () => {

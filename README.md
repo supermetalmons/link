@@ -26,7 +26,11 @@ The browser plays a move immediately, saves it in the tab and sends it over the 
 
 The room derives the two player records from accepted actions so existing clients and archives keep their formats. A match revision orders updates for both players and spectators. Joining or missing a revision triggers a full snapshot. The [gameplay checks](scripts/deploy-cloudflare.md#gameplay-and-delivery-verification) cover retries, reconnection, timer claims and delivery performance.
 
-The browser uses one [round reconciler](src/connection/roundReconciliation.ts) for live updates, reconnects, reloads and background recovery. A partial snapshot advances the latest observed revision without confirming either player’s moves. A refresh can supply the missing player at that same revision. The room only accepts a changed position when the player’s move history advances.
+The browser sends live updates, reconnects, restored journals and background reads through [round recovery](src/connection/moveRecovery.ts). The [round reconciler](src/connection/roundReconciliation.ts) checks both players, histories and revisions. A partial snapshot can raise the observed revision without confirming either player’s moves. HTTP or a socket update can supply the missing player at that same revision. If the partial snapshot only repeats part of a verified ending, the browser retains that ending at its original revision and checks any newly readable journal against it.
+
+When a required player record stays missing for four consecutive live board checks, the [match channel](src/connection/matchSyncChannel.ts) waits 5, 10, 20 and then 30 seconds between checks. A newer revision or the missing record restores fast recovery. Longer server cooldowns still apply.
+
+The [move reducer](src/connection/moveState.ts) keeps the acknowledged position, pending actions and projected position together. A takeback advances the action history even when the position repeats. Checking input eligibility is read-only. Starting an action gives the [delivery controller](src/connection/moveDelivery.ts) a chance to reconcile newly available tab storage. After a missing invite or failed background recovery requires readmission, only activation of the matching writable session can release delivery. Wakes, retry timers and storage reads cannot do so.
 
 Each live round [reuses its last inspection](src/connection/matchCompletion.ts) across admission, reconciliation and board setup, including retries of a disputed pair. Every update still checks the revision and both confirmed histories. Only an ongoing, verified game can supply a starting position for later moves.
 
@@ -76,11 +80,24 @@ The browser derives the board controls from the session phase, player role, turn
 
 Each writable live match owns its commands. Timer starts, victory claims and rematch proposals capture their match before waiting for authentication or queued moves. Switching matches cancels unsent commands. The connection retains move journals, pending surrenders and rematch endings so accepted writes can finish for the original match after navigation.
 
-If the player queues End Match while a move is unconfirmed, the browser checks both players’ records whenever the player leaves the board or the snapshot is stale or incomplete. This applies even if the player clicks offline or the incomplete snapshot arrived before the click. A late move acknowledgement alone cannot release End Match. A verified reconnect keeps the original submission in flight.
+### End Match
 
-While End Match is pending, the browser saves the latest invite revision that confirms both players. If the first save or a revision update fails, it keeps the request in memory and retries the save on wake. If the guest is missing or the metadata is older, the browser rechecks after 1, 2 and 4 seconds, then waits for a current update or a wake event. If clearing a canceled request from tab storage fails, the browser keeps the cancellation in memory, attempts to replace the saved request with an empty entry, and retries cleanup on wake or navigation. It checks the operation ID to preserve any newer request. Older saved requests without player information retain their original recovery behavior. The server assumes an occupied guest seat cannot be reassigned. Supporting reassignment would require checking the expected opponent when processing End Match and surrender.
+[RematchEndDelivery](src/connection/rematchEndDelivery.ts) owns one request per login and invite. The browser updates the controls immediately. It keeps the original players, round, invite revision and operation ID in [tab storage](src/connection/rematchEndRecord.ts).
 
-After three inconclusive background reads, the browser stops polling and keeps the queued moves. Pending resignations stay in memory. If the player returns to the round without reloading the page or signing out, the browser verifies both records and confirms the moves before sending the resignation.
+- **Close the series** targets the latest approved round. A proposal from the other player leaves that target unchanged. A newer approval supersedes the old request. If a legacy request lacks the action type, a newer proposal from the same player also supersedes it.
+- **Cancel my proposal** sends the exact pending match ID without opening a move journal. If approval wins the race, cancellation expires and the approved game remains playable.
+
+**Waiting.** Moves must settle first. After navigation or an incomplete snapshot, the browser checks both seats before releasing dependent actions. After three inconclusive background reads, move delivery sleeps until readmission. End Match and Play Again also wait for a pending resignation or another verified ending. The browser never resends an uncertain resignation.
+
+While a resignation is unresolved, the saved request carries `afterSurrender` and a checkpoint with the observed match revision and both confirmed histories. Socket updates and HTTP reads both advance this checkpoint. Resignation and End Match checks apply their results to the current board only when the login, round, actor and both players still match. A missing guest identity leaves the request pending. On reload or background wake, the browser checks both the move journal and End Match checkpoint before replaying moves. A stale board stays read-only. If the session changes, the original login can verify the result before delivery resumes.
+
+If moves are still in flight at End Match, the request also saves the player's queued history in `queuedThrough`. This lets a reload distinguish earlier moves from resumed play. Acknowledgements and verified socket echoes advance the confirmed checkpoint before the move journal clears. Once the checkpoint catches up, the browser discards `queuedThrough`. Confirmed play beyond that history cancels the old request, even if the socket misses the update. A duplicate opening or a partial result cannot establish resumed play.
+
+**Ready.** A verified ending releases the request and removes the resignation checkpoint. Failed reads and incomplete snapshots before either action share three retries after 1, 2 and 4 seconds, then wait for a relevant update or wake. An uncertain write retries with the same operation ID and doubles its delay up to 60 seconds. Intervening read failures and wakes preserve that backoff. Longer server cooldowns still apply.
+
+The browser reads older records and keeps a failed save in memory. Reload recovery requires a successful save. Cleanup checks the operation ID before removing a record. The server checks proposal cancellation atomically. Ordinary series closure still has a race if another device advances the series between the metadata check and the write.
+
+### Gameplay storage
 
 Timer starts use verified local storage in the invite object. Fresh rooms initialize atomically; existing rooms require verified layout metadata and permanent writer guards. See [canonical timer storage](scripts/deploy-cloudflare.md#canonical-timer-storage) for its invariants and release checks.
 

@@ -222,6 +222,26 @@ test("only participants requesting a result check receive the room confirmation"
     assert.equal((await state.handle(request({ path: invalid }))).status, 400);
 });
 
+test("result checks require the current approved round and players even when the room is behind", async () => {
+  const path = "/invites/invite-one/matches/invite-one1/snapshot?checkResult=1";
+  const state = setup();
+  const read = async () => {
+    const response = await state.handle(request({ path, authenticated: true }));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const plain = { ok: true, snapshot: state.snapshot };
+  state.source.hostRematches = { state: "open", indices: [1, 2] };
+  assert.deepEqual(await read(), { ...plain, unsealed: true });
+  state.source.guestRematches = { state: "open", indices: [1, 2] };
+  assert.deepEqual(await read(), plain);
+  state.source.guestRematches = metadata.guestRematches;
+  state.source.guestId = "new-guest";
+  assert.deepEqual(await read(), plain);
+  assert.equal(state.calls.existence, 3);
+  assert.equal(state.calls.reads, 3);
+});
+
 test("pending invitations preserve participant and spectator access rules", async () => {
   for (const passwordProtected of [false, true]) {
     const state = setup({ guestId: null, passwordProtected });

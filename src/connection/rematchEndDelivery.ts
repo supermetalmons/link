@@ -1,31 +1,55 @@
-import { applicationStorageKey } from "../session/applicationDataStorage.ts";
-import { GAME_SESSION_OPERATION_ID_PATTERN } from "@mons/shared/game-sessions";
-import { isCanonicalLoginUid, isSafeRecordKey } from "@mons/shared/ids";
+import type { MoveDelivery } from "./moveDelivery.ts";
+import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
+import type { SurrenderOutcome } from "./liveMatchCommands.ts";
 import {
+  includeConfirmed,
+  type ResultCheckpoint,
+  type RoundRecovery,
+} from "./moveJournal.ts";
+import { isCompletedMatchPair } from "./matchCompletion.ts";
+import {
+  reconcileRound,
+  preservesHistories,
+  sameRoundPlayers,
+  strongestRecovery,
+  type RoundState,
+} from "./roundReconciliation.ts";
+import {
+  setEndCheckpoint,
+  isPendingRematchEnd,
+  isUnconditionalRematchEnd,
+  readScopedRematchEnd,
+  rematchEndDeliveryStorageKey,
+  storedRematchEndOperationId,
+  type PendingRematchEnd,
+  type RematchEndScope,
+  type StoredRematchEnd,
+} from "./rematchEndRecord.ts";
+import {
+  getLatestApprovedRematchIndex,
   inviteMatchesPlayers,
+  isPendingRematchForActor,
+  rematchSeriesEnded,
   parseInviteMatchIndex,
+  selectInviteMatch,
 } from "@mons/shared/rematches";
-
-export type RematchEndScope = { loginUid: string; inviteId: string };
-export type PendingRematchEnd = RematchEndScope & {
-  matchId: string;
-  actorUid: string;
-  opponentUid?: string;
-  inviteRevision?: number;
-  operationId: string;
-  cancelPending?: boolean;
-};
-
-type StoredRematchEnd = { version: 1; record: PendingRematchEnd };
-type RematchEndFields = { [Key in keyof PendingRematchEnd]?: unknown };
+export {
+  rematchEndDeliveryStorageKey,
+  readPendingRematchEnd,
+  isUnconditionalRematchEnd,
+  REMATCH_END_STORAGE_PREFIX,
+  type PendingRematchEnd,
+} from "./rematchEndRecord.ts";
 
 type Timer = ReturnType<typeof setTimeout> | number;
+export type RematchEndResult = void | { unverified: unknown };
 type Dependencies = {
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
   isAuthorized: () => boolean;
   isOnline: () => boolean;
-  submit: (record: PendingRematchEnd) => Promise<void | "unpaired">;
+  submit: (record: PendingRematchEnd) => Promise<RematchEndResult>;
   onError: (error: Error) => void;
   onSettled: (record: PendingRematchEnd) => void;
   onIdle?: () => void;
@@ -33,157 +57,143 @@ type Dependencies = {
   clearTimer?: (timer: Timer) => void;
 };
 
-export const REMATCH_END_STORAGE_PREFIX = applicationStorageKey(
-  "pending-rematch-ends:",
-);
+const PAUSE = new Set([
+  "http-401",
+  "http-403",
+  "http-404",
+  "invite-not-found",
+  "unauthenticated",
+  "permission-denied",
+  "invalid-argument",
+  "not-found",
+  "failed-precondition",
+  "move-authentication-changed",
+  "move-snapshot-unavailable",
+  "move-delivery-conflict",
+  "move-delivery-baseline-conflict",
+]);
+const MAX_CHECKS = 4;
 
-export function isUnconditionalRematchEnd(
-  record: PendingRematchEnd | null,
-): boolean {
+function cooldown(error: unknown) {
+  if (!error || typeof error !== "object") return 0;
+  const code = "code" in error ? error.code : undefined;
+  if (PAUSE.has(String(code))) return null;
+  const minimum =
+    code === "http-429" || code === "resource-exhausted" ? 60_000 : 0;
+  const delay = "retryAfterMs" in error ? error.retryAfterMs : undefined;
+  return typeof delay === "number" && Number.isFinite(delay)
+    ? Math.min(2_147_483_647, Math.max(minimum, delay))
+    : minimum;
+}
+
+type Progress = Pick<ResultCheckpoint, "revision" | "hostMoves" | "guestMoves">;
+function covers(next: Progress, prior: Progress) {
+  return next.revision >= prior.revision && preservesHistories(prior, next);
+}
+
+function resumedPlay(
+  record: PendingRematchEnd,
+  prior: ResultCheckpoint,
+  next: Progress,
+  finished = false,
+) {
+  const host = record.actorUid === prior.hostPlayerId;
+  const own = host ? "hostMoves" : "guestMoves";
+  const other = host ? "guestMoves" : "hostMoves";
   return (
-    record !== null &&
-    (record.cancelPending === false || record.matchId === record.inviteId)
+    !isMoveHistoryPrefix(next[own], record.queuedThrough ?? prior[own]) ||
+    (!finished && next[other] !== prior[other])
   );
 }
 
-export function rematchEndDeliveryStorageKey(scope: RematchEndScope): string {
-  return `${REMATCH_END_STORAGE_PREFIX}${JSON.stringify([
-    scope.loginUid,
-    scope.inviteId,
-  ])}`;
+function endCheckpoint(record: PendingRematchEnd, moves?: MoveDelivery) {
+  const point = moves?.lastProgress;
+  if (
+    !point ||
+    !record.opponentUid ||
+    record.matchId !== moves.scope.matchId ||
+    record.actorUid !== moves.scope.playerId
+  )
+    return;
+  const { hostPlayerId: hostId, guestPlayerId: guestId } = point;
+  if (
+    inviteMatchesPlayers(
+      { hostId, guestId },
+      record.actorUid,
+      record.opponentUid,
+    )
+  )
+    return includeConfirmed(point, record.actorUid, moves.confirmedMoves);
 }
 
-function hasRematchEndIdentifiers(
-  record: RematchEndFields,
-): record is RematchEndFields &
-  Pick<PendingRematchEnd, "loginUid" | "inviteId" | "matchId" | "actorUid"> {
-  return [
-    record.loginUid,
-    record.inviteId,
-    record.matchId,
-    record.actorUid,
-  ].every(
-    (id) => typeof id === "string" && id === id.trim() && isSafeRecordKey(id),
-  );
+function evaluateRound(
+  record: PendingRematchEnd,
+  snapshot: MatchSyncSnapshot,
+  state: RoundState | undefined,
+  moves: MoveDelivery,
+  read: boolean,
+) {
+  const { hostPlayerId: hostId, guestPlayerId: guestId } = snapshot;
+  if (
+    record.matchId !== snapshot.matchId ||
+    record.actorUid !== moves.scope.playerId ||
+    (record.opponentUid &&
+      !inviteMatchesPlayers(
+        { hostId, guestId },
+        record.actorUid,
+        record.opponentUid,
+      ))
+  )
+    return "wait";
+  if (!record.afterSurrender)
+    return isCompletedMatchPair(snapshot) ? "ready" : "superseded";
+  const prior = record.checkpoint;
+  if (
+    prior &&
+    (!sameRoundPlayers(snapshot, prior) || snapshot.revision < prior.revision)
+  )
+    return "wait";
+  const result = reconcileRound(snapshot, state, moves, "result");
+  if (result.kind === "wait" || result.kind === "stale" || !result.game)
+    return read
+      ? { recovery: result.kind === "wait" ? result.recovery : null }
+      : "wait";
+  if (prior && !preservesHistories(prior, result.progress)) return "wait";
+  const finished = result.kind === "finish";
+  if (
+    !finished &&
+    (prior?.recovery === "finish" ||
+      (prior?.recovery && snapshot.revision <= prior.recovery.verifyAfter))
+  )
+    return "wait";
+  if (prior && resumedPlay(record, prior, result.progress, finished))
+    return "superseded";
+  return finished ? "ready" : read ? "superseded" : "wait";
 }
 
-function isPendingRematchEnd(value: unknown): value is PendingRematchEnd {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as RematchEndFields;
-  const hasIntent = Object.hasOwn(record, "cancelPending");
-  const hasOpponent = Object.hasOwn(record, "opponentUid");
-  return (
-    Object.keys(record).length ===
-      5 + Number(hasIntent) + (hasOpponent ? 2 : 0) &&
-    hasOpponent === Object.hasOwn(record, "inviteRevision") &&
-    (!hasOpponent ||
-      (isCanonicalLoginUid(record.opponentUid) &&
-        record.opponentUid !== record.actorUid &&
-        typeof record.inviteRevision === "number" &&
-        Number.isSafeInteger(record.inviteRevision) &&
-        record.inviteRevision >= 0)) &&
-    (!hasIntent || typeof record.cancelPending === "boolean") &&
-    hasRematchEndIdentifiers(record) &&
-    parseInviteMatchIndex(record.inviteId, record.matchId) !== null &&
-    (!record.cancelPending || record.matchId !== record.inviteId) &&
-    typeof record.operationId === "string" &&
-    GAME_SESSION_OPERATION_ID_PATTERN.test(record.operationId)
-  );
-}
+type EndStep =
+  "wait" | "verify" | "send" | "withdraw" | "settled" | "superseded";
 
-function parseStoredRematchEnd(text: string): PendingRematchEnd | null {
-  const parsed: unknown = JSON.parse(text);
-  return parsed &&
-    typeof parsed === "object" &&
-    !Array.isArray(parsed) &&
-    Object.keys(parsed).length === 2 &&
-    "version" in parsed &&
-    parsed.version === 1 &&
-    "record" in parsed &&
-    isPendingRematchEnd(parsed.record)
-    ? parsed.record
-    : null;
-}
-
-function storedRematchEndOperationId(text: string | null): string | null {
-  if (!text) return text;
-  try {
-    return parseStoredRematchEnd(text)?.operationId ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function readScopedRematchEnd(
-  key: string,
-  text: string | null | undefined,
-): PendingRematchEnd | null {
-  if (!text) return null;
-  const record = parseStoredRematchEnd(text);
-  if (!record || rematchEndDeliveryStorageKey(record) !== key) {
-    throw new Error("invalid-stored-rematch-end");
-  }
-  return record;
-}
-
-export function readPendingRematchEnd(
-  scope: RematchEndScope,
-  persistence: Pick<Storage, "getItem"> | null,
-): PendingRematchEnd | null {
-  const key = rematchEndDeliveryStorageKey(scope);
-  return readScopedRematchEnd(key, persistence?.getItem(key));
-}
-
-function codeOf(error: unknown): string {
-  const code =
-    error && typeof error === "object" && "code" in error
-      ? String(error.code)
-      : "unavailable";
-  switch (code) {
-    case "http-401":
-      return "unauthenticated";
-    case "http-403":
-      return "permission-denied";
-    case "http-404":
-    case "invite-not-found":
-      return "not-found";
-    case "http-429":
-      return "resource-exhausted";
-    default:
-      return code;
-  }
-}
-
-const MAX_UNPAIRED_RETRIES = 3;
-
-function backoff(attempt: number): number {
-  return Math.min(60_000, 1_000 * 2 ** Math.min(attempt, 6));
-}
-
-function retryDelay(error: unknown, fallbackMs: number): number {
-  const requested =
-    error && typeof error === "object" && "retryAfterMs" in error
-      ? error.retryAfterMs
-      : undefined;
-  return typeof requested === "number" &&
-    Number.isFinite(requested) &&
-    requested >= 0
-    ? Math.min(2_147_483_647, Math.max(fallbackMs, requested))
-    : fallbackMs;
-}
-
-function shouldPause(error: unknown): boolean {
-  return [
-    "unauthenticated",
-    "permission-denied",
-    "invalid-argument",
-    "not-found",
-    "failed-precondition",
-    "move-authentication-changed",
-    "move-snapshot-unavailable",
-    "move-delivery-conflict",
-    "move-delivery-baseline-conflict",
-  ].includes(codeOf(error));
+function decideEnd(
+  record: PendingRematchEnd,
+  invite: InviteMetadataSnapshot,
+): EndStep {
+  if (rematchSeriesEnded(invite)) return "settled";
+  const { inviteId, matchId, actorUid, cancelPending } = record;
+  if (
+    cancelPending !== false &&
+    isPendingRematchForActor(invite, actorUid, inviteId, matchId)
+  )
+    return "withdraw";
+  const target = parseInviteMatchIndex(inviteId, matchId)!;
+  const approved = getLatestApprovedRematchIndex(invite);
+  if (approved < target) return "wait";
+  if (approved > target || cancelPending) return "superseded";
+  if (!isUnconditionalRematchEnd(record))
+    return selectInviteMatch(inviteId, invite, actorUid).matchId === matchId
+      ? "verify"
+      : "superseded";
+  return record.afterSurrender ? "verify" : "send";
 }
 
 export class RematchEndDelivery {
@@ -193,11 +203,12 @@ export class RematchEndDelivery {
   private record: PendingRematchEnd | null = null;
   private inFlight: PendingRematchEnd | null = null;
   private pendingRemoval: string | null = null;
-  private pendingSave: "initial" | "revision" | null = null;
+  private pendingSave: "initial" | "progress" | null = null;
   private timer: { id: Timer; reason: "error" | "unpaired" } | null = null;
-  private failures = 0;
+  private failedChecks = 0;
+  private failedWrites = 0;
   private paused = false;
-  private unpairedReads = 0;
+  private waiting = false;
 
   constructor(scope: RematchEndScope, dependencies: Dependencies) {
     this.scope = { ...scope };
@@ -220,8 +231,150 @@ export class RematchEndDelivery {
     return this.record ?? this.inFlight;
   }
 
+  get needsResult() {
+    return this.record?.afterSurrender === true;
+  }
+
+  rejectMoves(matchId: string, actorUid: string) {
+    const record = this.record;
+    if (
+      record?.matchId === matchId &&
+      record.actorUid === actorUid &&
+      isUnconditionalRematchEnd(record)
+    )
+      this.confirm();
+  }
+
+  confirmMoves(moves: MoveDelivery) {
+    const record = this.record;
+    const prior = record?.checkpoint;
+    if (
+      !record ||
+      !prior ||
+      record.matchId !== moves.scope.matchId ||
+      record.actorUid !== moves.scope.playerId ||
+      (moves.lastProgress && !sameRoundPlayers(prior, moves.lastProgress))
+    )
+      return;
+    const next = includeConfirmed(prior, record.actorUid, moves.confirmedMoves);
+    if (next === prior) return;
+    if (!this.waiting && resumedPlay(record, prior, next))
+      return this.confirm();
+    setEndCheckpoint(record, next);
+    this.persist(record, "progress");
+  }
+
+  recordIncompleteRead(
+    snapshot: MatchSyncSnapshot,
+    actorUid: string,
+    recovery: RoundRecovery | null,
+  ) {
+    const record = this.record;
+    const prior = record?.checkpoint;
+    if (
+      !record ||
+      !prior ||
+      record.actorUid !== actorUid ||
+      snapshot.inviteId !== record.inviteId ||
+      snapshot.matchId !== record.matchId ||
+      !sameRoundPlayers(snapshot, prior) ||
+      snapshot.revision < prior.revision
+    )
+      return;
+    const strongest = strongestRecovery(prior.recovery, recovery);
+    if (snapshot.revision === prior.revision && strongest === prior.recovery)
+      return;
+    record.checkpoint = {
+      ...prior,
+      revision: snapshot.revision,
+      recovery: strongest,
+    };
+    this.persist(record, "progress");
+  }
+
+  checkpoint(moves: MoveDelivery, state: RoundState) {
+    const record = this.record;
+    if (!record?.afterSurrender) return;
+    const old = record.checkpoint;
+    const next = endCheckpoint(record, moves);
+    if (!next || (old && !sameRoundPlayers(old, next))) return;
+    const point =
+      old &&
+      (!covers(next, old) || (!this.waiting && resumedPlay(record, old, next)))
+        ? old
+        : next;
+    const revision = Math.max(point.revision, state.observedRevision);
+    const recovery = strongestRecovery(
+      old?.recovery,
+      state.recovery ?? point.recovery,
+    );
+    if (
+      old &&
+      old.revision === revision &&
+      preservesHistories(point, old) &&
+      old.recovery === recovery
+    )
+      return;
+    setEndCheckpoint(record, { ...point, revision, recovery });
+    this.persist(record, "progress");
+  }
+
+  observeRound(
+    snapshot: MatchSyncSnapshot,
+    state: RoundState | undefined,
+    moves: MoveDelivery,
+    read = false,
+  ) {
+    const record = this.record;
+    if (!record || record.cancelPending) return "wait";
+    if (isUnconditionalRematchEnd(record) && !record.afterSurrender)
+      return "ready";
+    const step = this.waiting
+      ? "wait"
+      : evaluateRound(record, snapshot, state, moves, read);
+    if (typeof step === "object") {
+      this.recordIncompleteRead(snapshot, record.actorUid, step.recovery);
+      return "wait";
+    }
+    if (step === "superseded") this.confirm();
+    else if (step === "ready") this.ready(record);
+    else if (!read && state) this.checkpoint(moves, state);
+    return step;
+  }
+
+  private ready(record: PendingRematchEnd) {
+    this.waiting = false;
+    delete record.afterSurrender;
+    delete record.checkpoint;
+    delete record.queuedThrough;
+    record.cancelPending = false;
+    this.persist(record, "progress");
+    this.resetPairWait();
+    this.pump();
+  }
+
+  observeInvite(
+    invite: InviteMetadataSnapshot,
+    source: "update" | "attempt",
+    drained = false,
+  ): EndStep {
+    const record = this.record;
+    if (!record || !this.reconcilePlayers(invite, "attempt")) return "wait";
+    const step = decideEnd(record, invite);
+    if (step === "withdraw") this.rememberCancellation(record.operationId);
+    if (
+      step === "superseded" ||
+      (step === "settled" && (drained || record.cancelPending))
+    )
+      this.confirm();
+    else if (source === "update" && (step === "settled" || this.failedChecks))
+      this.refresh();
+    return step;
+  }
+
   reconcilePlayers(
     invite: Pick<InviteMetadataSnapshot, "hostId" | "guestId" | "revision">,
+    source: "update" | "attempt" = "update",
   ) {
     const record = this.record;
     if (!record?.opponentUid) return true;
@@ -235,17 +388,28 @@ export class RematchEndDelivery {
       record.inviteRevision = invite.revision;
       this.persist(record, "revision");
     }
-    if (this.unpairedReads) {
+    if (source === "update" && this.failedChecks) {
       this.resetPairWait();
       this.pump();
     }
     return true;
   }
 
-  accept(record: PendingRematchEnd): boolean {
+  accept(
+    record: PendingRematchEnd,
+    outcome?: Promise<SurrenderOutcome>,
+    moves?: MoveDelivery,
+  ): boolean {
+    const pending = { ...record };
+    if (outcome) {
+      pending.afterSurrender = true;
+      const point = endCheckpoint(record, moves);
+      if (point)
+        setEndCheckpoint(pending, point, moves?.latest.flatMovesString);
+    }
     if (
-      !isPendingRematchEnd(record) ||
-      rematchEndDeliveryStorageKey(record) !== this.key ||
+      !isPendingRematchEnd(pending) ||
+      rematchEndDeliveryStorageKey(pending) !== this.key ||
       !this.dependencies.isAuthorized()
     ) {
       return false;
@@ -254,11 +418,21 @@ export class RematchEndDelivery {
       this.refresh();
       return true;
     }
-    this.persist(record);
-    this.record = { ...record };
-    this.failures = 0;
+    this.persist(pending);
+    this.record = pending;
     this.paused = false;
-    this.pump();
+    this.failedChecks = 0;
+    this.failedWrites = 0;
+    if (outcome) {
+      this.waiting = true;
+      void outcome.then((result) => {
+        if (this.record !== pending || !this.waiting) return;
+        if (result === "cancelled") return this.confirm();
+        if (result === "ended") return this.ready(pending);
+        this.waiting = false;
+        this.defer("verify", result.unverified);
+      });
+    } else this.pump();
     return true;
   }
 
@@ -276,7 +450,7 @@ export class RematchEndDelivery {
 
   private persist(
     record: PendingRematchEnd,
-    update?: "initial" | "revision" | "cancellation",
+    update?: "initial" | "revision" | "progress" | "cancellation",
   ): void {
     const initial = !update || this.pendingSave === "initial";
     this.pendingSave = null;
@@ -305,14 +479,14 @@ export class RematchEndDelivery {
     } catch (error) {
       if (update === "cancellation") this.removeStored(record.operationId);
       else if (this.dependencies.storage) {
-        this.pendingSave = initial ? "initial" : "revision";
+        this.pendingSave = initial ? "initial" : "progress";
         if (initial) this.clearSettledStorage();
       }
       this.report(error);
     }
   }
 
-  refresh(): void {
+  refresh() {
     this.paused = false;
     if (this.record && this.pendingSave)
       this.persist(this.record, this.pendingSave);
@@ -321,26 +495,27 @@ export class RematchEndDelivery {
   }
 
   private resetPairWait() {
-    this.unpairedReads = 0;
+    if (this.timer?.reason !== "error" || this.failedChecks >= MAX_CHECKS)
+      this.failedChecks = 0;
     if (this.timer?.reason === "unpaired") this.clearRetryTimer();
   }
 
-  pause(): void {
+  pause() {
     this.paused = true;
+    this.failedChecks = 0;
     this.clearRetryTimer();
   }
 
-  confirm(): void {
+  confirm() {
     const record = this.record;
     if (!record) return;
     this.record = null;
+    this.waiting = false;
     this.pendingSave = null;
-    this.unpairedReads = 0;
     this.clearRetryTimer();
-    this.failures = 0;
     this.removeStored(record.operationId);
     this.dependencies.onSettled({ ...record });
-    if (!this.retained) this.dependencies.onIdle?.();
+    if (!this.inFlight) this.dependencies.onIdle?.();
   }
 
   clearSettledStorage(): boolean {
@@ -377,51 +552,35 @@ export class RematchEndDelivery {
     }
   }
 
-  private pump(): void {
+  private pump() {
     const record = this.record;
     if (
       !record ||
+      this.waiting ||
       this.inFlight ||
-      this.timer !== null ||
-      this.unpairedReads > MAX_UNPAIRED_RETRIES ||
+      this.timer ||
       this.paused ||
+      this.failedChecks >= MAX_CHECKS ||
       !this.dependencies.isAuthorized() ||
       !this.dependencies.isOnline()
-    ) {
+    )
       return;
-    }
     this.inFlight = record;
     void this.send(record);
   }
 
-  private async send(record: PendingRematchEnd): Promise<void> {
+  private async send(record: PendingRematchEnd) {
+    const current = () =>
+      this.record === record &&
+      !this.paused &&
+      this.dependencies.isAuthorized();
     try {
       const outcome = await this.dependencies.submit({ ...record });
-      if (
-        this.record !== record ||
-        this.paused ||
-        !this.dependencies.isAuthorized()
-      )
-        return;
-      if (outcome !== "unpaired") return this.confirm();
-      const attempt = this.unpairedReads++;
-      if (attempt < MAX_UNPAIRED_RETRIES)
-        this.scheduleRetry(backoff(attempt), "unpaired");
+      if (!current()) return;
+      if (outcome) this.defer("verify", outcome.unverified);
+      else this.confirm();
     } catch (error) {
-      if (this.record !== record || this.paused) return;
-      this.report(error);
-      if (!this.dependencies.isAuthorized() || shouldPause(error)) {
-        this.paused = true;
-        return;
-      }
-      const delayMs = retryDelay(
-        error,
-        codeOf(error) === "resource-exhausted"
-          ? 60_000
-          : backoff(this.failures),
-      );
-      this.failures += 1;
-      this.scheduleRetry(delayMs, "error");
+      if (current()) this.defer("write", error);
     } finally {
       this.inFlight = null;
       if (this.record) this.pump();
@@ -429,12 +588,28 @@ export class RematchEndDelivery {
     }
   }
 
-  private scheduleRetry(delayMs: number, reason: "error" | "unpaired") {
-    const id = (this.dependencies.setTimer || setTimeout)(() => {
-      this.timer = null;
-      this.pump();
-    }, delayMs);
-    this.timer = { id, reason };
+  private defer(kind: "verify" | "write", error: unknown) {
+    const verify = kind === "verify";
+    if (!verify) {
+      this.failedChecks = 0;
+      this.report(error);
+    }
+    const delay = cooldown(error);
+    if (delay === null || this.paused) return this.pause();
+    const count = verify ? ++this.failedChecks : ++this.failedWrites;
+    const retry =
+      verify && count >= MAX_CHECKS
+        ? 0
+        : Math.min(60_000, 1_000 * 2 ** (count - 1));
+    if (!delay && !retry) return;
+    const id = (this.dependencies.setTimer || setTimeout)(
+      () => {
+        this.timer = null;
+        this.pump();
+      },
+      Math.max(delay, retry),
+    );
+    this.timer = { id, reason: verify && !delay ? "unpaired" : "error" };
   }
 
   private clearRetryTimer(): void {

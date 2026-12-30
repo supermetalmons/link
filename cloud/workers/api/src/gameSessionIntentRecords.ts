@@ -30,7 +30,7 @@ type IntentAutomatchMutation = {
 type IntentInviteMutation = {
   current: { inviteId: string; revision: number; value: InviteDocument | null };
   value: InviteDocument;
-  rematchClockVersion?: 1;
+  rematchClockVersion?: 1 | 2;
 };
 export type StoredSessionMatchCreation = {
   path: string;
@@ -192,6 +192,7 @@ export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
       .size !== mutations.length
   )
     fail("duplicate-intent-mutation");
+  const createsMatch = value.creations.length > 0;
   const inviteMutations: IntentInviteMutation[] = value.inviteMutations.map(
     (entry: unknown): IntentInviteMutation => {
       const clocked =
@@ -203,7 +204,6 @@ export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
             ? ["current", "value", "rematchClockVersion"]
             : ["current", "value"],
         ) ||
-        (clocked && entry.rematchClockVersion !== 1) ||
         !exact(entry.current, ["inviteId", "value", "revision"]) ||
         entry.current.inviteId !== value.inviteId ||
         !integer(entry.current.revision)
@@ -230,8 +230,13 @@ export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
         value: next,
       };
       if (!clocked) return mutation;
-      if (!rematchApproval(mutation)) fail("invalid-invite-source-intent");
-      return { ...mutation, rematchClockVersion: 1 };
+      const version = entry.rematchClockVersion;
+      if (
+        (version !== 1 && (version !== 2 || createsMatch)) ||
+        !rematchApproval(mutation)
+      )
+        fail("invalid-invite-source-intent");
+      return { ...mutation, rematchClockVersion: version };
     },
   );
   const paths = new Set<string>();

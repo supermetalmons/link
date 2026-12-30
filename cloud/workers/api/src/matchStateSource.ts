@@ -89,9 +89,10 @@ export function createMatchStateSource(env: Env): MatchStatePort {
       });
       return value;
     },
-    async readMatchRecords(inputs, signal) {
+    async readMatchRecords(inputs, signal, rematchInviteId) {
       return await readMatchStateRecords(env, inputs, {
         ...(signal ? { signal } : {}),
+        rematchInviteId,
       });
     },
     async readMatchPair(input, signal) {

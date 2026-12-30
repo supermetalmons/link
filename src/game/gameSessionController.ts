@@ -1570,7 +1570,7 @@ export function createGameSessionController(session: GameSessionState) {
     const activeMatchId = connection.getActiveMatchId();
     if (activeMatchId) {
       session.resetReconnectRequest();
-      if (!connection.canSendMove(activeMatchId)) {
+      if (!connection.prepareMove(activeMatchId)) {
         boardInput.clearBoardViewInputs();
         return null;
       }
@@ -1602,7 +1602,7 @@ export function createGameSessionController(session: GameSessionState) {
     const activeMatchId = connection.getActiveMatchId();
     if (
       activeMatchId === expectedMatchId &&
-      connection.canSendMove(expectedMatchId)
+      connection.prepareMove(expectedMatchId)
     ) {
       return false;
     }

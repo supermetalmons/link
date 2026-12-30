@@ -1,6 +1,10 @@
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
 import { GAME_SOCKET_PROTOCOL } from "@mons/shared/game-socket";
-import type { ApiSocketUrl, ApiResponse } from "@mons/shared/api-contracts";
+import type {
+  ApiHttpUrl,
+  ApiSocketUrl,
+  ApiResponse,
+} from "@mons/shared/api-contracts";
 import { normalizeRecordKey } from "@mons/shared/ids";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import {
@@ -15,12 +19,13 @@ import {
 import {
   API_ROOT,
   SnapshotApiError,
-  readSnapshotJson,
+  fetchJsonResponse,
+  requestChannelJson,
   type AuthTokenProvider,
-  type EndpointSnapshotJsonRead,
 } from "./apiTransport";
-type ReadMatchSyncResponse =
-  ApiResponse<"GET /invites/:inviteId/matches/:matchId/snapshot">;
+import { cancelBody } from "./applicationTransport";
+type SnapshotEndpoint = "GET /invites/:inviteId/matches/:matchId/snapshot";
+type ReadMatchSyncResponse = ApiResponse<SnapshotEndpoint>;
 
 export const MATCH_SYNC_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -82,10 +87,11 @@ export async function readMatchSyncViaApi(
   tokenProvider?: AuthTokenProvider,
   options: { signal?: AbortSignal; checkResult?: boolean } = {},
 ): Promise<ReadMatchSyncResponse> {
-  const path = matchSyncPath(inviteId, matchId);
-  const read = (checkResult: boolean) =>
-    readSnapshotJson({
-      url: `${API_ROOT}${path}/snapshot${checkResult ? "?checkResult=1" : ""}`,
+  const url =
+    `${API_ROOT}${matchSyncPath(inviteId, matchId)}/snapshot` as const;
+  let checkResult = options.checkResult === true;
+  return requestChannelJson(
+    {
       tokenProvider,
       signal: options.signal,
       timeoutMs: MATCH_SYNC_REQUEST_TIMEOUT_MS,
@@ -97,14 +103,30 @@ export async function readMatchSyncViaApi(
         payload.snapshot.matchId === matchId,
       createError: (code, status, retryAfterMs) =>
         new MatchSyncApiError(code, status, retryAfterMs),
-    } satisfies EndpointSnapshotJsonRead<"GET /invites/:inviteId/matches/:matchId/snapshot">);
-  if (!options.checkResult) return read(false);
-  try {
-    return await read(true);
-  } catch (error) {
-    // An older API rejects the optional query. Its regular snapshot may still supply the ending.
-    if (!(error instanceof MatchSyncApiError) || error.status !== 400)
-      throw error;
-    return read(false);
-  }
+    },
+    {
+      snapshot: true,
+      async fetchResponse(token, signal, assertCurrent) {
+        const read = (target: ApiHttpUrl<SnapshotEndpoint>) =>
+          fetchJsonResponse(
+            target,
+            { method: "GET", redirect: "error", signal },
+            token || null,
+          );
+        if (checkResult) {
+          // Older APIs reject the query with 400, exposed as TypeError on a failed preflight.
+          try {
+            const response = await read(`${url}?checkResult=1`);
+            if (response.status !== 400) return response;
+            cancelBody(response);
+          } catch (error) {
+            if (!(error instanceof TypeError)) throw error;
+          }
+          assertCurrent();
+          checkResult = false;
+        }
+        return read(url);
+      },
+    },
+  );
 }

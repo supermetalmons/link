@@ -209,10 +209,7 @@ export function finalizeRematchProposal(
       actorUid: actor.actorUid,
       matchId,
       rematches,
-      match:
-        !firstProposal && !retainedResult && match.timer.state === "running"
-          ? { ...match, timer: { state: "idle" } }
-          : match,
+      match,
     },
     projectReason: `manual-${field}-updated`,
     ...(firstProposal

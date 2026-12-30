@@ -475,46 +475,62 @@ export async function proposeRematch(
       if (request.matchId !== undefined && request.matchId !== matchId) {
         throw failedPrecondition("rematch-target-changed");
       }
-      const [storedMatch, storedOpponent] = await repository.readMatchRecords([
-        { playerId: participant.actorUid, matchId },
-        { playerId: participant.opponentUid, matchId },
-      ]);
-      // Only legacy approvals can carry an existing clock and a separately committed result.
-      const clockState =
-        !inspection.firstProposal && storedMatch?.timer?.state === "running"
-          ? await repository.readMatchPair({
-              inviteId: request.inviteId,
-              matchId,
-              playerId: participant.actorUid,
-              opponentId: participant.opponentUid,
-            })
-          : null;
-      const plan = finalizeRematchProposal(
-        {
-          invite,
-          request,
-          actor: participant,
-          inspection,
-          retainedResult:
-            clockState !== null &&
-            (clockState.claim?.status === "claimed" ||
-              clockState.outcomeUnderReview === true ||
-              preserveRematchClock(
-                clockState.playerMatch,
-                clockState.opponentMatch,
-              )),
-          storedMatch,
-          storedOpponent,
-        },
-        {
-          normalizeMatch,
-          buildDeterministicGameSeed: (seedValue) =>
-            gameVariantHelpers.buildDeterministicGameSeed(seedValue),
-        },
+      const [storedMatch, storedOpponent] = await repository.readMatchRecords(
+        [
+          { playerId: participant.actorUid, matchId },
+          { playerId: participant.opponentUid, matchId },
+        ],
+        undefined,
+        request.inviteId,
       );
-      return completeRematchOutcome(plan, () =>
-        (dependencies.now || Date.now)(),
-      );
+      const existingApproval = !inspection.firstProposal && !!storedMatch;
+      const finalize = (retainedResult: boolean) =>
+        finalizeRematchProposal(
+          {
+            invite,
+            request,
+            actor: participant,
+            inspection,
+            retainedResult,
+            storedMatch,
+            storedOpponent,
+          },
+          {
+            normalizeMatch,
+            buildDeterministicGameSeed: (seedValue) =>
+              gameVariantHelpers.buildDeterministicGameSeed(seedValue),
+          },
+        );
+      let plan;
+      try {
+        plan = finalize(false);
+      } catch (error) {
+        if (
+          !existingApproval ||
+          storedMatch.timer?.state !== "running" ||
+          !(error instanceof AuthApiFailure) ||
+          error.message !== "rematch-match-invalid"
+        )
+          throw error;
+        // A legacy result can survive separately from boards that no longer replay.
+        const pair = await repository.readMatchPair({
+          inviteId: request.inviteId,
+          matchId,
+          playerId: participant.actorUid,
+          opponentId: participant.opponentUid,
+        });
+        if (
+          pair.claim?.status !== "claimed" &&
+          !pair.outcomeUnderReview &&
+          !preserveRematchClock(pair.playerMatch, pair.opponentMatch)
+        )
+          throw error;
+        plan = finalize(true);
+      }
+      return {
+        ...completeRematchOutcome(plan, () => (dependencies.now || Date.now)()),
+        readCommittedReceipt: existingApproval,
+      };
     },
     dependencies,
   );

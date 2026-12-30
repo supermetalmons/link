@@ -32,6 +32,15 @@ export type MatchStateRoute = {
   epoch: number;
 };
 
+export function conflictsWithMatchRoom(
+  route: MatchStateRoute | null,
+  inviteId: string,
+) {
+  return (
+    route !== null && (route.kind !== "durable" || route.inviteId !== inviteId)
+  );
+}
+
 type ControlRow = {
   backend: string;
   state: string;
@@ -220,8 +229,7 @@ type MatchStateRouteRow = {
 };
 
 // Older workers could publish a route before the session committed its creation.
-const EXCLUDE_STAGED_CREATIONS = `
-  AND NOT EXISTS (
+const PUBLISHED_CREATION = `NOT EXISTS (
     SELECT 1
     FROM game_session_transition_resources_canonical r
     JOIN game_session_transitions_canonical t ON t.transition_id = r.transition_id
@@ -235,15 +243,21 @@ function prepareMatchStateRouteRead(
   db: D1DatabaseSession,
   actorUid: string,
   matchId: string,
-  scope: "all" | "published",
+  scope: "all" | "published" | { rematchInviteId: string },
 ): D1PreparedStatement {
   safeKey(actorUid);
   safeKey(matchId);
+  const query = `SELECT actor_uid, match_id, kind, invite_id, epoch
+       FROM match_state_routes_canonical route WHERE actor_uid = ? AND match_id = ?`;
+  if (typeof scope === "object")
+    return db
+      .prepare(
+        `${query} AND (route.invite_id IS NOT ? OR ${PUBLISHED_CREATION})`,
+      )
+      .bind(actorUid, matchId, scope.rematchInviteId);
   return db
     .prepare(
-      `SELECT actor_uid, match_id, kind, invite_id, epoch
-       FROM match_state_routes_canonical route WHERE actor_uid = ? AND match_id = ?
-       ${scope === "published" ? EXCLUDE_STAGED_CREATIONS : ""}`,
+      scope === "published" ? `${query} AND ${PUBLISHED_CREATION}` : query,
     )
     .bind(actorUid, matchId);
 }
@@ -281,6 +295,7 @@ export async function readMatchStateRoutes(
 export async function readMatchStateRouteSnapshot(
   db: D1Database,
   inputs: readonly { playerId: string; matchId: string }[],
+  scope: "published" | { rematchInviteId: string } = "published",
 ): Promise<{
   control: MatchStateControl;
   routes: Array<MatchStateRoute | null>;
@@ -289,12 +304,7 @@ export async function readMatchStateRouteSnapshot(
   const statements = [
     prepareMatchStateControlRead(session),
     ...inputs.map((input) =>
-      prepareMatchStateRouteRead(
-        session,
-        input.playerId,
-        input.matchId,
-        "published",
-      ),
+      prepareMatchStateRouteRead(session, input.playerId, input.matchId, scope),
     ),
   ];
   let results: D1Result<ControlRow | MatchStateRouteRow>[];

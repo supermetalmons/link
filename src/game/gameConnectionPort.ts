@@ -44,6 +44,7 @@ export interface GameConnectionPort {
   surrender(): boolean;
   updateEmoji(newId: number, matchOnly: boolean, aura: Aura | undefined): void;
   canSendMove(expectedMatchId: string): boolean;
+  prepareMove(expectedMatchId: string): boolean;
   sendMove(moveFen: string, newBoardFen: string, expectedMatchId: string): void;
   finishMatch(): Promise<void>;
   isCurrentInviteEventOwned(): boolean;
@@ -152,6 +153,10 @@ export const gameConnection: GameConnectionPort = {
   get canSendMove() {
     const connection = requireGameConnection();
     return connection.canSendMove.bind(connection);
+  },
+  get prepareMove() {
+    const connection = requireGameConnection();
+    return connection.prepareMove.bind(connection);
   },
   get sendMove() {
     const connection = requireGameConnection();

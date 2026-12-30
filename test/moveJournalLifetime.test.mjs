@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Game } from "mons-rules";
+import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import {
   harness,
   match,
@@ -450,7 +451,7 @@ for (const replacement of [false, true]) {
   });
 }
 
-test("an incomplete ending after a rejected undo survives a reload of the last playable position", async () => {
+async function rejectedUndoWithIncompleteEnding(inline = false) {
   const opening = whiteOpening(["l10,5;l9,4"]);
   const original = harness({
     readMatch: () => opening,
@@ -467,27 +468,41 @@ test("an incomplete ending after a rejected undo survives a reload of the last p
     ...required(current.guestMatch),
     status: /** @type {const} */ ("surrendered"),
   };
+  if (inline) {
+    const storage = original.instance["services"].window.sessionStorage;
+    const { setItem } = storage;
+    storage.setItem = (key, text) => {
+      if (key.endsWith(":result")) throw new Error("storage full");
+      setItem(key, text);
+    };
+  }
   original.instance.sendMove("z", opening.fen, "invite");
   channel.onSnapshot({ ...current, revision: 2, hostMatch: null });
   await settle();
   required(original.events.matches.at(-1)).options.onSnapshot({
     ...current,
-    revision: 3,
+    revision: 7,
     hostMatch: null,
     guestMatch,
   });
   assert.equal(original.instance.isAwaitingMatchResult(), true);
+  original.instance.detachFromMatchSession();
+  return { opening, current, guestMatch, records: new Map(original.records) };
+}
+
+test("an incomplete ending after a rejected undo survives a reload of the last playable position", async () => {
+  const { opening, current, guestMatch, records } =
+    await rejectedUndoWithIncompleteEnding();
   const reload = harness({
-    records: new Map(original.records),
+    records,
     initial: response(snapshot({ revision: 2 })),
     readMatch: () => opening,
   });
-  original.instance.detachFromMatchSession();
   await reload.connect();
   assert.equal(reload.instance.isAwaitingMatchResult(), true);
   assert.equal(reload.instance.canSendMove("invite"), false);
   const repaired = required(reload.events.matches.at(-1)).options;
-  repaired.onSnapshot({ ...current, revision: 3, guestMatch });
+  repaired.onSnapshot({ ...current, revision: 7, guestMatch });
   assert.equal(reload.instance.isAwaitingMatchResult(), false);
   assert.equal(reload.instance.canSendMove("invite"), false);
   assert.equal(reload.records.size, 1);
@@ -496,6 +511,75 @@ test("an incomplete ending after a rejected undo survives a reload of the last p
   );
   reload.instance.detachFromMatchSession();
 });
+
+for (const inline of [false, true]) {
+  const modes = ["before takeback", "on reattach", "read-only"];
+  if (!inline) modes.push("failed read on startup", "failed read on return");
+  for (const mode of modes) {
+    test(`storage recovery preserves the ${inline ? "inline" : "split"} surrender checkpoint (${mode})`, async (t) => {
+      const { opening, current, guestMatch, records } =
+        await rejectedUndoWithIncompleteEnding(inline);
+      const stale = harness({ records, readMatch: () => opening });
+      t.after(() => stale.instance.detachFromMatchSession());
+      const services = stale.instance["services"];
+      const storage = services.window.sessionStorage;
+      if (mode === "read-only")
+        storage.setItem = () => {
+          throw new Error("storage-quota-exceeded");
+        };
+      const failRead = mode.startsWith("failed read");
+      const { getItem } = storage;
+      if (failRead)
+        storage.getItem = (key) => {
+          if (!key.endsWith(":result")) return getItem(key);
+          storage.getItem = getItem;
+          throw new Error("storage-unavailable");
+        };
+      let available = mode === "failed read on startup";
+      Object.defineProperty(services.window, "sessionStorage", {
+        get() {
+          if (!available) throw new Error("storage-unavailable");
+          return storage;
+        },
+      });
+      stale.instance.connectToGame("login", "invite", false);
+      await settle();
+      if (!available) {
+        assert.equal(stale.instance.canSendMove("invite"), true);
+        Object.assign(services.navigator, { onLine: false });
+        available = mode !== "on reattach";
+        stale.instance.sendMove("z", whiteOpening([]).fen, "invite");
+        await settle();
+      }
+      if (failRead) {
+        assert.equal(storage.getItem, getItem);
+        const channel = required(stale.events.matches.at(-1)).options;
+        channel.onSnapshot({ ...current, revision: 2 });
+      } else if (!available) {
+        stale.instance.detachFromMatchSession();
+        available = true;
+        await stale.connect();
+      }
+      assert.equal(stale.instance.isAwaitingMatchResult(), true);
+      assert.equal(stale.instance.canSendMove("invite"), false);
+      const reload = harness({
+        records: new Map(records),
+        readMatch: () => opening,
+      });
+      t.after(() => reload.instance.detachFromMatchSession());
+      Object.assign(reload.instance["services"].navigator, { onLine: false });
+      await reload.connect();
+      const channel = required(reload.events.matches.at(-1)).options;
+      assert.equal(reload.instance.isAwaitingMatchResult(), true);
+      assert.equal(reload.instance.canSendMove("invite"), false);
+      channel.onSnapshot({ ...current, revision: 6, guestMatch });
+      assert.equal(reload.instance.isAwaitingMatchResult(), true);
+      channel.onSnapshot({ ...current, revision: 7, guestMatch });
+      assert.equal(reload.instance.isAwaitingMatchResult(), false);
+      assert.equal(reload.instance.canSendMove("invite"), false);
+    });
+  }
+}
 
 for (const stage of ["readmission", "live repair", "reload"]) {
   test(`a variant rejection requires a verified opening on ${stage}`, async () => {
@@ -568,6 +652,98 @@ for (const stage of ["readmission", "live repair", "reload"]) {
     assert.deepEqual(variants, ["Classic", "SwappedManaRows"]);
     assert.equal(h.events.bootstrapReads.length, stage === "reload" ? 1 : 2);
     h.instance.detachFromMatchSession();
+  });
+}
+
+for (const [correction, queued] of /** @type {const} */ ([
+  ["variant", true],
+  ["variant and FEN", true],
+  ["variant and FEN", false],
+])) {
+  test(`late storage after correcting the ${correction} allows a ${queued ? "queued" : "new"} opening`, async (t) => {
+    const input = "l10,5;l9,4";
+    const game = new Game({ variant: "SwappedManaRows" });
+    const opening = { ...match, gameVariant: game.variant, fen: game.toFen() };
+    const first = harness({
+      submitMove: async () => {
+        throw Object.assign(new Error("match-state-game-variant-conflict"), {
+          code: "failed-precondition",
+        });
+      },
+    });
+    await first.connect();
+    first.instance.sendMove(input, whiteOpening([input]).fen, "invite");
+    await settle();
+    const records = new Map(first.records);
+    first.instance.detachFromMatchSession();
+    const key = moveDeliveryStorageKey(
+      required(first.events.deliveries[0]).scope,
+    );
+    const saved = JSON.parse(required(records.get(key)));
+    assert.equal(saved.rejected, "variant");
+    assert.equal(saved.confirmed.fen, match.fen);
+    assert.notEqual(saved.confirmed.fen, opening.fen);
+    if (correction === "variant") {
+      saved.confirmed.fen = opening.fen;
+      records.clear();
+      records.set(key, JSON.stringify(saved));
+    }
+    const variants = /** @type {(string | undefined)[]} */ ([]);
+    const h = harness({
+      records,
+      async submitMove({ inviteId, matchId, playerId, gameVariant }) {
+        variants.push(gameVariant);
+        return {
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        };
+      },
+    });
+    t.after(() => {
+      h.authChange(null);
+      h.instance.detachFromMatchSession();
+    });
+    const api = h.instance["services"];
+    const storage = api.window.sessionStorage;
+    const bootstrap = api.readGameBootstrapViaApi;
+    api.readGameBootstrapViaApi = async (...args) => {
+      const result = await bootstrap(...args);
+      return {
+        ...result,
+        match: {
+          ...result.match,
+          hostMatch: opening,
+          guestMatch: { ...opening, color: "black" },
+        },
+      };
+    };
+    let available = false;
+    Object.defineProperty(api.window, "sessionStorage", {
+      get: () => (available ? storage : undefined),
+    });
+    Object.assign(api.navigator, { onLine: false });
+    h.instance.connectToGame("login", "invite", false);
+    await settle();
+    const channel = required(h.events.matches.at(-1)).options;
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.equal(h.currentMatch()?.fen, opening.fen);
+    assert.equal(game.playFen(input).kind, "complete");
+    if (queued) h.instance.sendMove(input, game.toFen(), "invite");
+    available = true;
+    Object.assign(api.navigator, { onLine: true });
+    channel.onSnapshot({ ...required(channel.initialSnapshot), revision: 3 });
+    await settle();
+    if (!queued) {
+      assert.equal(h.instance.canSendMove("invite"), true);
+      h.instance.sendMove(input, game.toFen(), "invite");
+      await settle();
+    }
+    h.wake();
+    await settle();
+    assert.deepEqual(variants, [game.variant]);
   });
 }
 
@@ -1266,6 +1442,55 @@ for (const same of [true, false]) {
     });
   }
 }
+
+test("a finished journal with a corrupt checkpoint requires room confirmation before reopening", async (t) => {
+  const scope = {
+    loginUid: "login",
+    inviteId: "invite",
+    matchId: "invite",
+    playerId: "host",
+  };
+  const key = moveDeliveryStorageKey(scope);
+  const saved = JSON.stringify({
+    version: 1,
+    scope,
+    pending: [],
+    finished: true,
+    confirmed: { fen: match.fen, flatMovesString: "" },
+  });
+  const records = new Map([
+    [key, saved],
+    [key + ":result", "{}"],
+  ]);
+  const h = harness({ records });
+  t.after(() => h.instance.detachFromMatchSession());
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  const channel = required(h.events.matches.at(-1)).options;
+  const current = required(channel.initialSnapshot);
+  channel.onSnapshot(current);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(records.get(key), saved);
+  h.instance["services"].readMatchSyncViaApi = async (
+    _id,
+    _round,
+    _provider,
+    options,
+  ) => {
+    assert.equal(options?.checkResult, true);
+    return { ok: true, snapshot: current, unsealed: true };
+  };
+  const result = await channel.readMatches(new AbortController().signal);
+  channel.onSnapshot(
+    result.snapshot,
+    false,
+    result.unsealed ? result.snapshot : undefined,
+  );
+  assert.equal(h.instance.isAwaitingMatchResult(), false);
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.equal(records.has(key), false);
+  assert.equal(records.has(key + ":result"), false);
+});
 
 for (const reload of [false, true]) {
   test(`a finished move reply requests a missing result after ${reload ? "reload without a checkpoint" : "active reconnect"}`, async () => {

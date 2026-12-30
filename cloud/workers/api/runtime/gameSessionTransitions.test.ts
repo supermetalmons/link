@@ -803,14 +803,16 @@ describe("recoverable D1 game-session transitions", () => {
         const raw = JSON.parse(json);
         const mutation = raw.inviteMutations[0];
         expect(raw.version).toBe(3);
-        expect(mutation.rematchClockVersion).toBe(1);
+        expect(mutation.rematchClockVersion).toBe(creation ? 1 : 2);
         expect(serializeGameSessionIntent(parseGameSessionIntent(raw))).toBe(
           json,
         );
         expect(() =>
           parseGameSessionIntent({
             ...raw,
-            inviteMutations: [{ ...mutation, rematchClockVersion: 2 }],
+            inviteMutations: [
+              { ...mutation, rematchClockVersion: creation ? 2 : 3 },
+            ],
           }),
         ).toThrow("invalid-invite-source-intent");
         expect(() =>

@@ -42,6 +42,7 @@ type GameSessionRequest =
 type GameSessionMutationOutcome<T extends GameSessionResponse> = {
   historicalMatches?: HistoricalMatchDescriptor[];
   projectReason?: string;
+  readCommittedReceipt?: boolean;
   response: T;
   changes?: GameSessionChange[];
 };
@@ -317,13 +318,13 @@ export async function runGameSessionMutation<
     request.operationId,
     dependencies.mutationLocks,
     async (refresh) => {
-      const receipt = await repository.readGameSessionMutationReceipt(
-        request.operationId,
-      );
-      if (receipt.kind === "invalid") {
-        throw failedPrecondition("operation-conflict");
-      }
-      if (receipt.kind === "valid") {
+      const readReceipt = async () => {
+        const receipt = await repository.readGameSessionMutationReceipt(
+          request.operationId,
+        );
+        if (receipt.kind === "missing") return null;
+        if (receipt.kind === "invalid")
+          throw failedPrecondition("operation-conflict");
         const existing = receipt.value;
         if (
           existing.kind !== kind ||
@@ -341,7 +342,9 @@ export async function runGameSessionMutation<
               ? null
               : existing.projectionRequestId,
         };
-      }
+      };
+      const existing = await readReceipt();
+      if (existing) return existing;
       const outcome = await build();
       const projectionRequestId = outcome.projectReason
         ? request.operationId
@@ -386,6 +389,16 @@ export async function runGameSessionMutation<
       await dependencies.assertMutationAllowed?.();
       await refresh();
       await repository.commitSessionChanges(changes);
+      if (outcome.readCommittedReceipt) {
+        const committed = await readReceipt();
+        if (!committed)
+          throw new AuthApiFailure(
+            503,
+            "unavailable",
+            "operation-receipt-unavailable",
+          );
+        return committed;
+      }
       return { response: outcome.response, projectionRequestId };
     },
     {
