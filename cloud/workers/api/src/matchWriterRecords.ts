@@ -1,5 +1,6 @@
-import { canonicalReceiptJson, sha256Hex } from "./canonicalJson.ts";
+import { canonicalReceiptJson } from "./canonicalJson.ts";
 import type {
+  ExistingRematchApproval,
   MatchStateClaimTimerRequest,
   MatchStateMoveRequest,
   MatchStatePairRequest,
@@ -13,6 +14,7 @@ import type {
 
 export type MatchWriterMutation =
   | { kind: "create"; request: MatchStateCreateWireRequest }
+  | { kind: "prepare-rematch"; request: ExistingRematchApproval }
   | { kind: "move"; request: MatchStateMoveRequest }
   | { kind: "surrender"; request: MatchStateSurrenderRequest }
   | { kind: "recover-completion"; request: MatchStatePairRequest }
@@ -27,8 +29,4 @@ function invalid(): never {
 
 export function matchWriterJson(value: unknown): string {
   return canonicalReceiptJson(value, invalid);
-}
-
-export function hashMatchWriter(value: unknown): Promise<string> {
-  return sha256Hex(matchWriterJson(value));
 }

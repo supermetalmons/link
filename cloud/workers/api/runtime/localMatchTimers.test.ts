@@ -1,3 +1,5 @@
+import { timerClaimFixture } from "../test/matchClaimFixture.ts";
+import { classic } from "./roundFixture.ts";
 import { evictCanonicalMatchRoom as evictDurableObject } from "./canonicalMatchTestFixture.ts";
 import { matchEventEffectsFixture } from "./canonicalMatchTestFixture.ts";
 import { runInCanonicalMatchWriterFixture as runInDurableObject } from "./canonicalMatchTestFixture.ts";
@@ -37,7 +39,7 @@ function fixture() {
     marker: `${playerId}-created`,
     value: matchDocumentFixture({
       color: index === 0 ? "white" : "black",
-      fen: "initial",
+      fen: classic.initial,
       flatMovesString: "",
       status: "",
       timer: "",
@@ -158,6 +160,148 @@ describe("local timer cohorts", () => {
     });
   });
 
+  it.each(["pending", "claimed", "mismatched"] as const)(
+    "preserves a %s claim and its clock during rematch preparation",
+    async (kind) => {
+      const { room, input, records } = fixture();
+      await runInDurableObject(room, async (_, ctx) => {
+        let clock = now;
+        const store = new MatchStateStore(
+          ctx.storage,
+          options({ now: () => clock }),
+        );
+        const target = {
+          ...input,
+          matchId: input.inviteId + "1",
+          rematch: "approved" as const,
+        };
+        await store.createRecords({
+          ...input,
+          records: records.map((record) => ({
+            ...record,
+            matchId: target.matchId,
+          })),
+        });
+        const { timer } = await store.startTimer(target);
+        clock = timer.deadlineAtMs;
+        const claim = timerClaimFixture({
+          inviteId: input.inviteId,
+          playerId: input.playerId,
+          opponentId: kind === "mismatched" ? "former-guest" : input.opponentId,
+          timer,
+          turnNumber: timer.turnNumber,
+          ...(kind === "claimed"
+            ? { status: "claimed", claimedAtMs: clock }
+            : {
+                status: "pending",
+                expiresAtMs: kind === "pending" ? clock + 1 : clock,
+              }),
+        });
+        ctx.storage.sql.exec(
+          "INSERT INTO match_state_claims_canonical (match_id,value_json) VALUES (?,?)",
+          target.matchId,
+          JSON.stringify(claim),
+        );
+        const before = store.readPair(target);
+        const saved = markers(ctx.storage);
+        const prepare = () =>
+          store.prepareExistingRematch({
+            inviteId: input.inviteId,
+            matchId: target.matchId,
+            hostId: input.opponentId,
+            guestId: input.playerId,
+            epoch: input.epoch,
+            transitionId: "test",
+          });
+        if (kind === "claimed") expect(prepare()).toBe(false);
+        else
+          expect(prepare).toThrow(
+            kind === "pending"
+              ? "match-timer-claim-pending"
+              : "match-state-event-claim-conflict",
+          );
+        expect(store.readPair(target)).toEqual(before);
+        expect(markers(ctx.storage)).toEqual(saved);
+        if (kind === "pending") {
+          clock++;
+          expect(prepare()).toBe(true);
+          expect(prepare()).toBe(false);
+          expect(store.readPair(target)).toMatchObject({
+            claim: null,
+            revision: before.revision + 1,
+            playerMatch: { timer: { state: "idle" } },
+          });
+          expect(markers(ctx.storage)).toEqual([]);
+          await expect(store.claimTimer(target)).rejects.toThrow(
+            "could not find an existing timer",
+          );
+        }
+      });
+    },
+  );
+
+  it("recovers only a matching retained clock and rolls back a failed proposal reset", async () => {
+    const { room, input, records } = fixture();
+    await runInDurableObject(room, async (_, ctx) => {
+      const store = new MatchStateStore(ctx.storage, options());
+      const matchId = input.inviteId + "1";
+      const target = { ...input, matchId };
+      const recover = { ...target, rematch: "recovery" as const };
+      await store.createRecords({
+        ...input,
+        records: records.map((record) => ({ ...record, matchId })),
+      });
+      await expect(store.startTimer(recover)).rejects.toThrow(
+        "match-timer-unregistered",
+      );
+      const started = await store.startTimer({
+        ...target,
+        rematch: "approved",
+      });
+      const saved = markers(ctx.storage);
+      ctx.storage.sql.exec(
+        `UPDATE match_state_records_canonical SET value_json=json_set(value_json, '$.timer', json('{"state":"idle"}')) WHERE match_id=? AND player_id=?`,
+        matchId,
+        input.playerId,
+      );
+      expect(await store.startTimer(recover)).toEqual(started);
+      expect(markers(ctx.storage)).toEqual(saved);
+      ctx.storage.sql.exec(
+        "INSERT INTO match_state_claims_canonical (match_id,value_json) VALUES (?,?)",
+        matchId,
+        JSON.stringify(
+          timerClaimFixture({
+            inviteId: input.inviteId,
+            playerId: input.playerId,
+            opponentId: input.opponentId,
+            timer: started.timer,
+            turnNumber: started.timer.turnNumber,
+            status: "pending",
+            expiresAtMs: now,
+          }),
+        ),
+      );
+      ctx.storage.sql.exec(
+        "UPDATE match_state_revisions_canonical SET revision = ? WHERE match_id = ?",
+        Number.MAX_SAFE_INTEGER,
+        matchId,
+      );
+      const before = store.readPair(target);
+      expect(() =>
+        store.prepareExistingRematch({
+          inviteId: input.inviteId,
+          matchId,
+          hostId: input.playerId,
+          guestId: input.opponentId,
+          epoch: input.epoch,
+          transitionId: "test",
+        }),
+      ).toThrow("match-state-revision-exhausted");
+      expect(store.readPair(target)).toEqual(before);
+      expect(markers(ctx.storage)).toEqual(saved);
+    });
+  });
+
   it("keeps local cohorts through partial pairs, retries and new rematches", async () => {
     const { room, input, records } = fixture();
     await runInDurableObject(room, async (_instance, ctx) => {
@@ -174,7 +318,15 @@ describe("local timer cohorts", () => {
         { match_id: input.matchId, mode: "local", schema_version: 1 },
         { match_id: next, mode: "local", schema_version: 1 },
       ]);
-      await store.startTimer({ ...input, matchId: next });
+      const rematch = { ...input, matchId: next };
+      await expect(store.startTimer(rematch)).rejects.toMatchObject({
+        status: 503,
+      });
+      await expect(store.claimTimer(rematch)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(markers(ctx.storage)).toEqual([]);
+      await store.startTimer({ ...rematch, rematch: "approved" });
       expect(markers(ctx.storage)).toHaveLength(1);
     });
   });
@@ -216,7 +368,7 @@ describe("local timer cohorts", () => {
         now: () => clock,
         resolveGame: (player) => ({
           ...game,
-          turnNumber: player.flatMovesString === "a" ? 9 : 7,
+          turnNumber: player.flatMovesString === classic.first.input ? 9 : 7,
         }),
       });
       const store = new MatchStateStore(ctx.storage, settings);
@@ -226,13 +378,14 @@ describe("local timer cohorts", () => {
         inviteId: input.inviteId,
         matchId: input.matchId,
         playerId: input.playerId,
+        opponentId: input.opponentId,
         epoch: input.epoch,
       };
       await store.move({
         ...moveInput,
         previousFlatMovesString: "",
-        flatMovesString: "a",
-        fen: "later",
+        flatMovesString: classic.first.input,
+        fen: classic.first.fen,
       });
       clock += 10_000;
       const advanced = await store.startTimer(input);
@@ -240,9 +393,9 @@ describe("local timer cohorts", () => {
       const saved = markers(ctx.storage);
       await store.move({
         ...moveInput,
-        previousFlatMovesString: "a",
-        flatMovesString: "a-takeback",
-        fen: "initial",
+        previousFlatMovesString: classic.first.input,
+        flatMovesString: classic.first.input + "-z",
+        fen: classic.initial,
       });
       const before = store.readPair(input);
       await expect(store.startTimer(input)).rejects.toThrow(

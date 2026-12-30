@@ -1,8 +1,20 @@
 import { applicationStorageKey } from "../session/applicationDataStorage.ts";
 import { isMoveFen, isMoveHistoryPrefix } from "@mons/shared/game-sessions";
-import type { ResultCheckpoint } from "./roundReconciliation.ts";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import { isMatchHistoryWithinLimits } from "@mons/shared/match-protocol";
 import { isCanonicalLoginUid } from "@mons/shared/ids";
+
+export type RoundRecovery = { verifyAfter: number } | "finish";
+export type RoundCheckpoint = Pick<
+  MatchSyncSnapshot,
+  "hostPlayerId" | "guestPlayerId" | "revision"
+> & {
+  hostMoves: string;
+  guestMoves: string;
+  recovery: RoundRecovery | null;
+};
+export type ResultCheckpoint = RoundCheckpoint & { guestPlayerId: string };
+
 export type MoveDeliveryScope = {
   loginUid: string;
   inviteId: string;
@@ -23,6 +35,8 @@ export type StoredMoves = {
   pending: PendingMove[];
   gameVariant?: string;
   finished?: true;
+  rejected?: "move" | "variant" | "invalid";
+  checkpoint?: ResultCheckpoint & { awaitingHistory?: true };
 };
 
 export type MoveDeliveryStorage = Pick<
@@ -108,7 +122,13 @@ export function readRoundCheckpoint(
   text: string,
   key: string,
 ): ResultCheckpoint & { awaitingHistory?: true } {
-  const value: unknown = JSON.parse(text);
+  return parseRoundCheckpoint(JSON.parse(text), key);
+}
+
+function parseRoundCheckpoint(
+  value: unknown,
+  key: string,
+): ResultCheckpoint & { awaitingHistory?: true } {
   if (
     !value ||
     typeof value !== "object" ||
@@ -258,6 +278,8 @@ export function readStoredMoves(
           "pending",
           "gameVariant",
           "finished",
+          "rejected",
+          "checkpoint",
         ].includes(key),
     ) ||
     value.version !== 1 ||
@@ -267,11 +289,30 @@ export function readStoredMoves(
     !hasPendingMoveRecords(value) ||
     (Object.hasOwn(value, "gameVariant") &&
       typeof value.gameVariant !== "string") ||
-    (Object.hasOwn(value, "finished") && value.finished !== true)
+    (Object.hasOwn(value, "finished") && value.finished !== true) ||
+    (Object.hasOwn(value, "rejected") &&
+      ((value.rejected !== "move" &&
+        value.rejected !== "variant" &&
+        value.rejected !== "invalid") ||
+        value.finished ||
+        value.pending.length !== 0))
   ) {
     throw new MoveDeliveryError("invalid-stored-moves");
   }
   if (!validState(positionAfter(value.confirmed, value.pending)))
     throw new MoveDeliveryError("invalid-stored-moves");
+  if (Object.hasOwn(value, "checkpoint")) {
+    if (
+      !value.checkpoint ||
+      typeof value.checkpoint !== "object" ||
+      "scope" in value.checkpoint ||
+      "version" in value.checkpoint
+    )
+      throw new MoveDeliveryError("invalid-stored-moves");
+    value.checkpoint = parseRoundCheckpoint(
+      { ...value.checkpoint, version: 1, scope: value.scope },
+      key,
+    );
+  }
   return value as StoredMoves;
 }

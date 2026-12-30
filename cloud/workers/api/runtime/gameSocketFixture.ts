@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import {
   GAME_SOCKET_PROTOCOL,
   type GameSocketMessage,
@@ -30,7 +31,7 @@ const sockets: WebSocket[] = [];
 
 export async function gameSocketFixture({
   guestId = "guest-login",
-  fen = "initial",
+  fen = classic.initial,
 } = {}) {
   const inviteId = `game-${crypto.randomUUID()}`;
   const matchId = inviteId;
@@ -78,7 +79,7 @@ export async function gameSocketFixture({
           color,
           emojiId,
           aura: "none",
-          gameVariant: "standard",
+          gameVariant: "Classic",
           fen,
           status: "",
           flatMovesString: "",

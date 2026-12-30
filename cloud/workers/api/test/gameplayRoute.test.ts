@@ -2809,7 +2809,7 @@ function moveFixture({
           inviteId: input.inviteId,
           matchId: input.matchId,
           actorUid: input.playerId,
-          outcome: "applied",
+          outcome: input.opponentId === null ? "already-applied" : "applied",
         };
       },
     },
@@ -2854,7 +2854,7 @@ test("moves dispatch the full request and use the dedicated rate limiter", async
     outcome: "applied",
   });
   assert.equal(key, `match-move:${identity.uid}`);
-  assert.deepEqual(h.calls, [h.body]);
+  assert.deepEqual(h.calls, [{ ...h.body, opponentId: "guest" }]);
 });
 
 test("moves preserve canonical replay and superseded response payloads", async () => {
@@ -2882,7 +2882,7 @@ test("moves preserve canonical replay and superseded response payloads", async (
     const response = await h.call();
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), expected);
-    assert.deepEqual(h.calls, [h.body]);
+    assert.deepEqual(h.calls, [{ ...h.body, opponentId: "guest" }]);
   }
 });
 
@@ -2902,7 +2902,12 @@ test("moves only read profile ownership for linked logins and never read the pro
       );
       assert.equal((await h.call(frozen)).status, 200);
       assert.equal(ownership.mock.callCount(), loginUid === playerId ? 0 : 1);
-      assert.deepEqual(h.calls, [h.body]);
+      assert.deepEqual(h.calls, [
+        {
+          ...h.body,
+          opponentId: playerId === "guest" ? identity.uid : "guest",
+        },
+      ]);
     }
   }
   assert.equal(prepare.mock.callCount(), 0);
@@ -2945,8 +2950,13 @@ test("moves reject unauthorized players and invalid invites or rematches before 
     },
   });
   known.body.matchId = "invite2";
-  assert.equal((await known.call()).status, 200);
-  assert.deepEqual(known.calls, [known.body]);
+  const receipt = await known.call();
+  assert.equal(receipt.status, 200);
+  assert.equal(
+    (await receipt.json<{ outcome: string }>()).outcome,
+    "already-applied",
+  );
+  assert.deepEqual(known.calls, [{ ...known.body, opponentId: null }]);
 });
 
 test("moves accept long bounded histories and reject oversized or malformed requests", async () => {
@@ -2959,13 +2969,15 @@ test("moves accept long bounded histories and reject oversized or malformed requ
     { ...h.body, status: "surrendered" },
     { ...h.body, timer: "" },
     { ...h.body, flatMovesString: "rewrite" },
+    { ...h.body, opponentId: "guest" },
+    { ...h.body, opponentId: null },
     { ...h.body, fen: "f".repeat(16 * 1024 + 1) },
     { ...h.body, flatMovesString: "m".repeat(64 * 1024 + 1) },
     { ...h.body, fen: "f".repeat(MAX_MATCH_MOVE_REQUEST_BYTES) },
   ]) {
     assert.equal((await h.call(env, input)).status, 400);
   }
-  assert.deepEqual(h.calls, [h.body]);
+  assert.deepEqual(h.calls, [{ ...h.body, opponentId: "guest" }]);
 });
 
 test("moves reject blank positions before rate limiting or dispatch", async (t) => {
@@ -3092,7 +3104,7 @@ test("cumulative move requests retain checkpoints and enforce the whole body lim
     ],
   };
   assert.equal((await h.call(env, body)).status, 200);
-  assert.deepEqual(h.calls, [body]);
+  assert.deepEqual(h.calls, [{ ...body, opponentId: "guest" }]);
   for (const previousStates of [
     [],
     [{ moveCount: 1, fen: "fen" }],
@@ -3117,7 +3129,7 @@ test("cumulative move requests retain checkpoints and enforce the whole body lim
     Buffer.byteLength(JSON.stringify(oversized)) > MAX_MATCH_MOVE_REQUEST_BYTES,
   );
   assert.equal((await h.call(env, oversized)).status, 400);
-  assert.deepEqual(h.calls, [body]);
+  assert.deepEqual(h.calls, [{ ...body, opponentId: "guest" }]);
 });
 
 test("match mutation routes observe request cancellation before canonical dispatch", async () => {
@@ -3222,5 +3234,5 @@ test("strict move cutover requests a reload without writing and admits compact f
   const command = await compactMove(h.body, "fen");
   const response = await h.call(strict, command);
   assert.equal(response.status, 200);
-  assert.deepEqual(h.calls, [command]);
+  assert.deepEqual(h.calls, [{ ...command, opponentId: "guest" }]);
 });

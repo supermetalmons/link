@@ -235,6 +235,12 @@ test("shared selection preserves actor proposals, approved prefixes and end over
     ["1;2;3", "1;2", "host-login", true, `${inviteId}2`, false],
     ["1;2;3x", "1;2", "host-login", false, `${inviteId}2`, false],
     ["1;2", "1;3", "host-login", false, `${inviteId}1`, false],
+    ["1;3", "1", "host-login", false, `${inviteId}1`, false],
+    ["1", "1;3", "guest-login", false, `${inviteId}1`, false],
+    ["1;2;3", "1", "host-login", false, `${inviteId}1`, false],
+    ["1;3;4", "1;2", "host-login", false, `${inviteId}1`, false],
+    ["1;3;4", "1;3", "host-login", false, `${inviteId}4`, true],
+    ["1;3;4", "1;3", "guest-login", false, `${inviteId}3`, false],
     ["1", "", "host-login", false, `${inviteId}1`, true],
   ];
   for (const [

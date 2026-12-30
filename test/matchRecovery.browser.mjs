@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { browserTest as test } from "./support/browserTest.ts";
 import { countMoveHistory } from "@mons/shared/game-sessions";
 import { Game } from "mons-rules";
+import { readRoundCheckpoint } from "../src/connection/moveJournal.ts";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import {
   bootstrap,
@@ -749,6 +750,7 @@ for (const { title, reload, scored, echo } of [
           if (scored) {
             await assertResultByScore(page, "victory", "5");
             assert.equal(await journal(), null);
+            assert.equal(await journal(":result"), null);
           } else {
             await assertResultByScore(page, "resign_1", "4");
             assert.equal(
@@ -756,8 +758,18 @@ for (const { title, reload, scored, echo } of [
               0,
             );
             assert.equal(await journal(":finished"), pending);
+            assert.deepEqual(
+              readRoundCheckpoint(present(await journal(":result")), key),
+              {
+                hostPlayerId: hostId,
+                guestPlayerId: guestId,
+                hostMoves: playing.hostMatch.flatMovesString,
+                guestMoves: playing.guestMatch.flatMovesString,
+                revision: 4,
+                recovery: "finish",
+              },
+            );
           }
-          assert.equal(await journal(":result"), null);
         },
         {
           initialMatch: playing,
@@ -878,7 +890,17 @@ test(
         assert.equal(await page.locator(`${drainer}[y="900"]`).count(), 0);
         assert.deepEqual(await history(), [hostMatch.fen, null]);
         assert.equal(await journal(":finished"), pending);
-        assert.equal(await journal(":result"), null);
+        assert.deepEqual(
+          readRoundCheckpoint(present(await journal(":result")), key),
+          {
+            hostPlayerId: hostId,
+            guestPlayerId: guestId,
+            hostMoves: hostMatch.flatMovesString,
+            guestMoves: guestMatch.flatMovesString,
+            revision: 3,
+            recovery: "finish",
+          },
+        );
       },
       { healthyCoreSockets: true, onMove: () => sent.resolve() },
     );
@@ -2199,6 +2221,161 @@ test(
               flatMovesString: remote.flatMovesString,
             };
           next.resolve(command);
+        },
+      },
+    );
+  },
+);
+
+test(
+  "an old finished marker without a guest waits for room confirmation before restoring a playable board",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const scope = {
+      loginUid: hostId,
+      playerId: hostId,
+      inviteId,
+      matchId: inviteId,
+    };
+    const key = moveDeliveryStorageKey(scope);
+    const previous = whiteOpening(["l10,5;l9,4"]);
+    const saved = JSON.stringify({
+      version: 1,
+      scope,
+      pending: [],
+      finished: true,
+      confirmed: {
+        fen: previous.fen,
+        flatMovesString: previous.flatMovesString,
+      },
+    });
+    const checked = deferred();
+    const allow = deferred();
+    await fixture(
+      async ({ page }) => {
+        await withinDeadline(checked.promise, 5000);
+        try {
+          assert.equal(
+            await page.evaluate(async (id) => {
+              const { connection } =
+                await import("/src/connection/connection.ts");
+              return connection.canSendMove(id);
+            }, inviteId),
+            false,
+          );
+        } finally {
+          allow.resolve();
+        }
+        await page.waitForFunction(
+          async (id) => {
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            return connection.canSendMove(id);
+          },
+          inviteId,
+          { timeout: 5000 },
+        );
+        assert.equal(
+          await page.evaluate((key) => sessionStorage.getItem(key), key),
+          null,
+        );
+        await assertBoardAcceptsInput(page);
+      },
+      {
+        healthyCoreSockets: true,
+        sessionMode: "restored",
+        beforeNavigate: async (page) => {
+          await page.addInitScript(
+            ({ key, saved }) => sessionStorage.setItem(key, saved),
+            { key, saved },
+          );
+          await page.route(
+            `**/invites/${inviteId}/matches/${inviteId}/snapshot?checkResult=1`,
+            async (route) => {
+              checked.resolve();
+              await allow.promise;
+              await route.fulfill({
+                json: { ok: true, snapshot: bootstrap.match, unsealed: true },
+              });
+            },
+          );
+        },
+      },
+    );
+  },
+);
+
+test(
+  "a rejected undo stays blocked across a stale reload and recovers only the acknowledged opening",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    const input = "l10,5;l9,5";
+    const opening = whiteOpening([input]);
+    const key = moveDeliveryStorageKey({
+      loginUid: hostId,
+      inviteId,
+      matchId: inviteId,
+      playerId: hostId,
+    });
+    const actions = /** @type {string[]} */ ([]);
+    const sent = deferred();
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        await assertBoardAcceptsInput(page);
+        await page.locator('.board-rect[x="500"][y="900"]').click();
+        await withinDeadline(sent.promise);
+        await page.waitForFunction((key) => !sessionStorage.getItem(key), key);
+        await Promise.all([
+          page.waitForResponse(`**/invites/${inviteId}/bootstrap*`),
+          page.getByRole("button", { name: "Undo", exact: true }).click(),
+        ]);
+        const repair = await holdMatchRepair(page);
+        await page.reload({ waitUntil: "commit" });
+        await withinDeadline(repair.requested, 5000);
+        const playable = () =>
+          page.evaluate(async (id) => {
+            const { connection } =
+              await import("/src/connection/connection.ts");
+            return connection.canSendMove(id);
+          }, inviteId);
+        assert.equal(await playable(), false);
+        assert.deepEqual(actions, [input, "z"]);
+        await repair.respond({ revision: 2, hostMatch: opening });
+        await page
+          .locator('#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]')
+          .waitFor({ timeout: 4000 });
+        assert.equal(await playable(), true);
+        assert.deepEqual(actions, [input, "z"]);
+        assert.equal(
+          await page.evaluate((key) => sessionStorage.getItem(key), key),
+          null,
+        );
+      },
+      {
+        healthyCoreSockets: true,
+        onMove(command) {
+          actions.push(...command.actions.map(([move]) => move));
+          if (actions.length > 1)
+            return {
+              ok: false,
+              error: "failed-precondition",
+              message: "match-move-illegal",
+            };
+          sent.resolve();
+          return {
+            ok: true,
+            inviteId,
+            matchId: inviteId,
+            actorUid: hostId,
+            outcome: "applied",
+          };
         },
       },
     );

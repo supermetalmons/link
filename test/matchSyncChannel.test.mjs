@@ -64,12 +64,12 @@ const deferred = () => {
  *   receive(value: unknown): void; fail(): void;
  * }} HarnessSocket
  */
-/** @param {Partial<Pick<ConstructorParameters<typeof MatchSyncChannel>[0], "initialSnapshot" | "getProtocols" | "requiredPlayerIds" | "readMatches" | "onSnapshot" | "needsBoardRepair" | "awaitingResult" | "onRepairStalled">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
+/** @param {Partial<Pick<ConstructorParameters<typeof MatchSyncChannel>[0], "initialSnapshot" | "getProtocols" | "requiredPlayerIds" | "readMatches" | "onSnapshot" | "needsBoardRepair" | "awaitingCorrection" | "onRepairStalled">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
 function harness({
   initialSnapshot,
   getProtocols,
   needsBoardRepair,
-  awaitingResult,
+  awaitingCorrection,
   onRepairStalled,
   requiredPlayerIds = () => ["host", "guest"],
   readMatches = async () => response(),
@@ -104,7 +104,7 @@ function harness({
     matchId: "invite",
     requiredPlayerIds,
     ...(needsBoardRepair && { needsBoardRepair }),
-    ...(awaitingResult && { awaitingResult }),
+    ...(awaitingCorrection && { awaitingCorrection }),
     ...(onRepairStalled && { onRepairStalled }),
     createSocket(url, protocols) {
       if (createError) throw new Error("secret-token-in-error");
@@ -154,9 +154,9 @@ function harness({
         wake = null;
       };
     },
-    onSnapshot(value, retry) {
+    onSnapshot(value, retry, unsealed) {
       snapshots.push(value);
-      onSnapshot?.(value, retry);
+      onSnapshot?.(value, retry, unsealed);
     },
     onError: (error) => {
       assert.ok(error instanceof MatchSyncApiError);
@@ -545,7 +545,7 @@ async function stalledHarness(options = {}) {
     initialSnapshot: ended,
     readMatches: async () => response(1, ended),
     needsBoardRepair: () => awaiting,
-    awaitingResult: () => awaiting,
+    awaitingCorrection: () => awaiting,
     onRepairStalled: (value) => stalls.push(value),
     ...options,
     onSnapshot(pair, retry) {
@@ -601,7 +601,7 @@ test("a complete ongoing pair backs off only while awaiting a confirmed result",
   const ordinary = harness({
     initialSnapshot: ended,
     needsBoardRepair: () => true,
-    awaitingResult: () => false,
+    awaitingCorrection: () => false,
     onRepairStalled: () => assert.fail("ordinary repair must stay fast"),
     readMatches: async () => response(1, ended),
   });
@@ -619,7 +619,7 @@ test("a rejected bootstrap still backs off when the socket welcomes the same rev
   const h = harness({
     initialSnapshot: ended,
     needsBoardRepair: () => pending,
-    awaitingResult: () => pending,
+    awaitingCorrection: () => pending,
     onRepairStalled: (value) => stalled.push(value),
     readMatches: async () => response(1, ended),
   });
@@ -950,6 +950,39 @@ test("coalesces gaps, ignores stale repairs and retries until the highest revisi
   assert.deepEqual(h.snapshots, [snapshot(6)]);
   assert.equal(calls, 2);
   assert.equal(socket.closes, 0);
+  h.channel.stop();
+});
+
+test("an unsealed read behind a newer revision hint cannot reopen a finished journal", async () => {
+  const repair = deferred();
+  let reads = 0;
+  /** @type {number[]} */
+  const verified = [];
+  const h = harness({
+    initialSnapshot: snapshot(),
+    readMatches: async () => {
+      reads++;
+      if (reads === 1) return response(2);
+      if (reads === 2) return repair.promise;
+      return { ...response(4), unsealed: true };
+    },
+    onSnapshot(_pair, _retry, unsealed) {
+      if (unsealed) verified.push(unsealed.revision);
+    },
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame());
+  socket.receive(hint(3));
+  await h.tick(1_000);
+  assert.equal(reads, 2);
+  socket.receive(hint(4));
+  repair.resolve({ ...response(3), unsealed: true });
+  await h.tick();
+  assert.deepEqual(h.snapshots, [snapshot(3)]);
+  assert.deepEqual(verified, []);
+  await h.tick(1_000);
+  assert.deepEqual(verified, [4]);
   h.channel.stop();
 });
 

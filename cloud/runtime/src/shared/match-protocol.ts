@@ -86,26 +86,25 @@ const MAX_MATCH_FEN_BYTES: 16384 = (16 * 1024) as 16384;
 const MAX_MATCH_HISTORY_BYTES: 65536 = (64 * 1024) as 65536;
 const MAX_MATCH_HISTORY_ENTRIES = 2_048;
 
-function isMatchFenWithinLimit(value: unknown): value is string {
+function fitsBytes(value: unknown, limit: number): value is string {
   return (
     typeof value === "string" &&
-    new TextEncoder().encode(value).byteLength <= MAX_MATCH_FEN_BYTES
+    value.length <= limit &&
+    (value.length * 3 <= limit ||
+      new TextEncoder().encode(value).byteLength <= limit)
   );
 }
 
+function isMatchFenWithinLimit(value: unknown): value is string {
+  return fitsBytes(value, MAX_MATCH_FEN_BYTES);
+}
+
 function isMatchHistoryWithinLimits(value: unknown): value is string {
-  if (
-    typeof value !== "string" ||
-    new TextEncoder().encode(value).byteLength > MAX_MATCH_HISTORY_BYTES
-  ) {
-    return false;
-  }
-  let entries = value === "" ? 0 : 1;
-  for (const character of value) {
-    if (character === "-" && ++entries > MAX_MATCH_HISTORY_ENTRIES) {
-      return false;
-    }
-  }
+  if (!fitsBytes(value, MAX_MATCH_HISTORY_BYTES)) return false;
+  if (value.length < MAX_MATCH_HISTORY_ENTRIES) return true;
+  let remaining = MAX_MATCH_HISTORY_ENTRIES;
+  for (let i = value.indexOf("-"); i !== -1; i = value.indexOf("-", i + 1))
+    if (--remaining === 0) return false;
   return true;
 }
 

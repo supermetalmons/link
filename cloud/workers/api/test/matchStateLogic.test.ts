@@ -1,26 +1,27 @@
+import { readMatchDocument } from "../src/matchRecordCodec.ts";
 import { readRetainedTimerClaim } from "../src/matchClaimCodec.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import { timerClaimFixture } from "./matchClaimFixture.ts";
-import {
-  matchDocumentFixture,
-  matchRecordFixture,
-} from "./matchRecordFixture.ts";
+import { matchDocumentFixture } from "./matchRecordFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Game } from "mons-rules";
 import {
   compactMove,
   isMoveCommand,
+  isMoveInput,
   isSocketMoveCommand,
   type SubmitMoveRequest,
 } from "@mons/shared/game-sessions";
 import {
   MAX_MATCH_FEN_BYTES,
   MAX_MATCH_HISTORY_BYTES,
+  MAX_MATCH_HISTORY_ENTRIES,
 } from "@mons/shared/match-protocol";
+import { advanceRound, restoreRound } from "../src/matchRound.ts";
 import {
   canonicalMatchStateJson,
-  decideMatchStateMove,
+  planMatchMove,
   isCommittedMatchStateClaim,
   normalizeCreatedMatchState,
 } from "../src/matchStateLogic.ts";
@@ -42,20 +43,16 @@ const request = {
   fen: "first",
 };
 
-test("move decisions preserve every canonical non-move field and reject variant changes", () => {
+test("move plans isolate unverified actions and reject variant changes", () => {
   const source = matchDocumentFixture({
     timer: formatMatchTimer(7, 123),
     sessionCreation: "creation",
   });
-  const next = decideMatchStateMove(source, request);
-  assert.equal(next.outcome, "applied");
-  assert.deepEqual(next.value, {
-    ...source,
-    fen: request.fen,
-    flatMovesString: request.flatMovesString,
-  });
+  const next = planMatchMove(source, request);
+  assert.deepEqual(next, { outcome: "append", actions: [["a", "first"]] });
+  assert.equal(source.flatMovesString, "");
   assert.throws(
-    () => decideMatchStateMove(source, { ...request, gameVariant: "Other" }),
+    () => planMatchMove(source, { ...request, gameVariant: "Other" }),
     /variant/,
   );
 });
@@ -63,7 +60,7 @@ test("move decisions preserve every canonical non-move field and reject variant 
 test("cumulative decisions reject an intermediate FEN mismatch", () => {
   assert.throws(
     () =>
-      decideMatchStateMove(
+      planMatchMove(
         matchDocumentFixture({ fen: "different", flatMovesString: "a" }),
         {
           ...request,
@@ -174,7 +171,7 @@ test("move and surrender authorize once before their canonical operations", asyn
     await submitMove(identity, request, repository, {
       ...deps,
       submitCanonical: async (input) => {
-        assert.deepEqual(input, request);
+        assert.deepEqual(input, { ...request, opponentId: "guest-login" });
         return { ...base, outcome: "applied" };
       },
     }),
@@ -267,8 +264,62 @@ function cumulativeMove(): SubmitMoveRequest {
 
 test("move decisions retain a stored variant when the request omits it", () => {
   const source = matchDocumentFixture({ gameVariant: "Custom" });
-  const next = decideMatchStateMove(source, request);
-  assert.equal(next.value.gameVariant, "Custom");
+  const next = planMatchMove(source, request);
+  assert.equal(next.outcome, "append");
+  assert.equal(source.gameVariant, "Custom");
+});
+
+test("a stale opening reports the board variant conflict even when both labels agree", async () => {
+  const actual = new Game({ variant: "SwappedManaRows" });
+  const actor = matchDocumentFixture({
+    version: 1,
+    gameVariant: "Classic",
+    fen: actual.toFen(),
+  });
+  for (const game of [new Game(), actual]) {
+    const before = game.toFen();
+    const move = game.playFen("l10,5;l9,4");
+    assert.equal(move.kind, "complete");
+    const raw = {
+      ...request,
+      gameVariant: actor.gameVariant,
+      flatMovesString: move.inputFen,
+      fen: game.toFen(),
+    };
+    const batch = { ...raw, previousStates: [{ moveCount: 0, fen: before }] };
+    for (const input of [await compactMove(batch, before), batch, raw]) {
+      if (game === actual) {
+        assert.equal(planMatchMove(actor, input).outcome, "append");
+      } else {
+        assert.throws(() => planMatchMove(actor, input), {
+          code: "failed-precondition",
+          message: "match-state-game-variant-conflict",
+        });
+      }
+    }
+  }
+});
+
+test("a different position in the same legacy variant stays a history conflict", async () => {
+  const game = new Game({ variant: "SwappedManaRows" });
+  const actor = matchDocumentFixture({
+    gameVariant: "Classic",
+    fen: game.toFen(),
+  });
+  assert.equal(game.playFen("l10,3;l9,2").kind, "complete");
+  const before = game.toFen();
+  const move = game.playFen("l10,5;l9,4");
+  assert.equal(move.kind, "complete");
+  const batch = {
+    ...request,
+    gameVariant: actor.gameVariant,
+    previousStates: [{ moveCount: 0, fen: before }],
+    flatMovesString: move.inputFen,
+    fen: game.toFen(),
+  };
+  for (const input of [batch, await compactMove(batch, before)]) {
+    assert.throws(() => planMatchMove(actor, input), /move-chain-conflict/);
+  }
 });
 
 test("cumulative moves apply from the base or any matching checkpoint", () => {
@@ -277,21 +328,24 @@ test("cumulative moves apply from the base or any matching checkpoint", () => {
     ["moves", "fen"],
     ["moves-a", "after-a"],
     ["moves-a-z", "fen"],
-  ]) {
+  ] as const) {
     const source = matchDocumentFixture({
       flatMovesString,
       fen,
       timer: formatMatchTimer(7, 123),
       status: "surrendered",
     });
-    const next = decideMatchStateMove(source, input);
-    assert.equal(next.outcome, "applied");
-    assert.deepEqual(next.value, {
-      ...source,
-      gameVariant: "Classic",
-      fen: input.fen,
-      flatMovesString: input.flatMovesString,
-    });
+    const next = planMatchMove(source, input);
+    assert.equal(next.outcome, "append");
+    const actions = [
+      ["a", "after-a"],
+      ["z", "fen"],
+      ["next", "after-next"],
+    ];
+    assert.deepEqual(
+      next.actions,
+      actions.slice(flatMovesString.split("-").length - 1),
+    );
     assert.equal(source.flatMovesString, flatMovesString);
   }
 });
@@ -309,16 +363,16 @@ test("newer cumulative state supersedes late prefixes and preserves exact replay
     flatMovesString: "moves-a",
     previousStates: latest.previousStates!.slice(0, 1),
   };
-  const late = decideMatchStateMove(source, older);
+  const late = planMatchMove(source, older);
   assert.equal(late.outcome, "superseded");
   assert.deepEqual(late.value, source);
-  const replay = decideMatchStateMove(source, latest);
+  const replay = planMatchMove(source, latest);
   assert.equal(replay.outcome, "already-applied");
   assert.deepEqual(replay.value, source);
   const legacyOlder: SubmitMoveRequest = { ...older };
   delete legacyOlder.previousStates;
   assert.throws(
-    () => decideMatchStateMove(source, legacyOlder),
+    () => planMatchMove(source, legacyOlder),
     /move-chain-conflict/,
   );
   const legacyNext = {
@@ -328,13 +382,11 @@ test("newer cumulative state supersedes late prefixes and preserves exact replay
     fen: "last-fen",
   };
   delete legacyNext.previousStates;
-  const next = decideMatchStateMove(source, legacyNext);
-  assert.equal(next.outcome, "applied");
-  assert.equal(
-    matchRecordFixture(next.value)!.flatMovesString,
-    legacyNext.flatMovesString,
-  );
-  assert.deepEqual(matchRecordFixture(next.value)!.timer, source.timer);
+  const next = planMatchMove(source, legacyNext);
+  assert.deepEqual(next, {
+    outcome: "append",
+    actions: [["last", "last-fen"]],
+  });
 });
 
 test("cumulative moves reject divergent histories, partial-entry prefixes and mismatching FEN", () => {
@@ -353,10 +405,7 @@ test("cumulative moves reject divergent histories, partial-entry prefixes and mi
       flatMovesString,
       timer: formatMatchTimer(7, 123),
     });
-    assert.throws(
-      () => decideMatchStateMove(source, input),
-      /move-chain-conflict/,
-    );
+    assert.throws(() => planMatchMove(source, input), /move-chain-conflict/);
     assert.equal(source.fen, fen);
     assert.equal(source.flatMovesString, flatMovesString);
   }
@@ -364,12 +413,54 @@ test("cumulative moves reject divergent histories, partial-entry prefixes and mi
   delete legacy.previousStates;
   assert.throws(
     () =>
-      decideMatchStateMove(
+      planMatchMove(
         matchDocumentFixture({ fen: "after-a", flatMovesString: "moves-a" }),
         legacy,
       ),
     /move-chain-conflict/,
   );
+});
+
+test("legacy moves without checkpoints can submit 65 legal actions in one turn", () => {
+  const game = new Game();
+  const fen = game.toFen();
+  const actor = matchDocumentFixture({ color: "white", fen });
+  const { round } = restoreRound([
+    { uid: request.playerId, match: actor },
+    {
+      uid: "guest-login",
+      match: matchDocumentFixture({ color: "black", fen }),
+    },
+  ]);
+  const moves = Array.from({ length: 65 }, (_, i) =>
+    i % 2 ? "z" : "l10,5;l9,4",
+  );
+  const previousStates = moves.map((move, moveCount) => {
+    const state = { moveCount, fen: game.toFen() };
+    assert.equal(game.playFen(move).kind, "complete");
+    return state;
+  });
+  const input = {
+    ...request,
+    flatMovesString: moves.join("-"),
+    fen: game.toFen(),
+  };
+  assert.ok(isMoveInput(input));
+  assert.equal(isMoveInput({ ...input, previousStates }), false);
+  const plan = planMatchMove(actor, input);
+  assert.equal(plan.outcome, "append");
+  const { value } = advanceRound(round, request.playerId, plan.actions);
+  assert.equal(value.flatMovesString, input.flatMovesString);
+  assert.equal(value.fen, input.fen);
+  assert.equal(round.counts.white, 65);
+});
+
+test("legacy moves without checkpoints still enforce both history limits", () => {
+  for (const flatMovesString of [
+    "z-".repeat(MAX_MATCH_HISTORY_ENTRIES) + "z",
+    "x".repeat(MAX_MATCH_HISTORY_BYTES + 1),
+  ])
+    assert.equal(isMoveInput({ ...request, flatMovesString }), false);
 });
 
 test("real moves and takebacks retain distinct history when the board repeats", () => {
@@ -405,7 +496,7 @@ test("real moves and takebacks retain distinct history when the board repeats", 
     fen: baseFen,
     previousStates: final.previousStates!.slice(0, 2),
   };
-  const undoneState = decideMatchStateMove(
+  const undoneState = planMatchMove(
     matchDocumentFixture({
       fen: baseFen,
       flatMovesString: "",
@@ -413,25 +504,32 @@ test("real moves and takebacks retain distinct history when the board repeats", 
     }),
     undoOnly,
   );
-  assert.equal(undoneState.outcome, "applied");
-  assert.equal(matchRecordFixture(undoneState.value)!.fen, baseFen);
-  assert.equal(
-    matchRecordFixture(undoneState.value)!.flatMovesString,
-    undoOnly.flatMovesString,
-  );
-  const finalState = decideMatchStateMove(undoneState.value, final);
-  assert.equal(finalState.outcome, "applied");
-  assert.equal(
-    matchRecordFixture(finalState.value)!.flatMovesString,
-    final.flatMovesString,
-  );
-  assert.equal(finalState.value.sessionCreation, "original-marker");
-  const late = decideMatchStateMove(finalState.value, undoOnly);
-  assert.equal(late.outcome, "superseded");
-  assert.deepEqual(late.value, finalState.value);
+  assert.deepEqual(undoneState, {
+    outcome: "append",
+    actions: [
+      [first.inputFen, firstFen],
+      ["z", baseFen],
+    ],
+  });
+  const afterUndo = matchDocumentFixture({
+    fen: baseFen,
+    flatMovesString: undoOnly.flatMovesString,
+  });
+  assert.deepEqual(planMatchMove(afterUndo, final), {
+    outcome: "append",
+    actions: [[next.inputFen, firstFen]],
+  });
+  const stored = matchDocumentFixture({
+    fen: firstFen,
+    flatMovesString: final.flatMovesString,
+  });
+  assert.deepEqual(planMatchMove(stored, undoOnly), {
+    outcome: "superseded",
+    value: stored,
+  });
 });
 
-test("cumulative moves reject oversized stored fields before returning superseded", () => {
+test("the storage boundary rejects oversized fields before move planning", () => {
   for (const source of [
     {
       fen: "f".repeat(MAX_MATCH_FEN_BYTES + 1),
@@ -442,18 +540,15 @@ test("cumulative moves reject oversized stored fields before returning supersede
       flatMovesString: `moves-a-z-next-${"a".repeat(MAX_MATCH_HISTORY_BYTES)}`,
     },
   ])
-    assert.throws(
-      () => decideMatchStateMove(source, cumulativeMove()),
-      /match-invalid/,
+    assert.equal(
+      readMatchDocument({ ...matchDocumentFixture({}), ...source }),
+      null,
     );
 });
 
 test("move decisions reject missing and malformed stored records", () => {
   for (const value of [null, undefined])
-    assert.throws(
-      () => decideMatchStateMove(value, request),
-      /match-not-found/,
-    );
+    assert.throws(() => planMatchMove(value, request), /match-not-found/);
   for (const value of [
     [],
     false,
@@ -461,7 +556,7 @@ test("move decisions reject missing and malformed stored records", () => {
     { fen: "" },
     { fen: "fen", flatMovesString: 1 },
   ])
-    assert.throws(() => decideMatchStateMove(value, request), /match-invalid/);
+    assert.equal(readMatchDocument(value), null);
 });
 
 test("compact commands match cumulative semantics through overlapping sends, takebacks and late replies", async () => {
@@ -481,10 +576,7 @@ test("compact commands match cumulative semantics through overlapping sends, tak
     ["moves-a-z-next-next", "later"],
   ] as const) {
     const value = matchDocumentFixture({ flatMovesString, fen });
-    assert.deepEqual(
-      decideMatchStateMove(value, command),
-      decideMatchStateMove(value, full),
-    );
+    assert.deepEqual(planMatchMove(value, command), planMatchMove(value, full));
   }
   for (const [flatMovesString, fen] of [
     ["moves", "wrong"],
@@ -495,10 +587,7 @@ test("compact commands match cumulative semantics through overlapping sends, tak
   ] as const) {
     assert.throws(
       () =>
-        decideMatchStateMove(
-          matchDocumentFixture({ flatMovesString, fen }),
-          command,
-        ),
+        planMatchMove(matchDocumentFixture({ flatMovesString, fen }), command),
       /move-chain-conflict/,
     );
   }
@@ -531,10 +620,9 @@ test("compact commands bind long prefixes without transmitting them or exceeding
     flatMovesString: history,
     fen: "initial",
   });
-  assert.equal(decideMatchStateMove(state, command).outcome, "applied");
+  assert.equal(planMatchMove(state, command).outcome, "append");
   assert.throws(
-    () =>
-      decideMatchStateMove(state, { ...command, actions: [["ab", "next"]] }),
+    () => planMatchMove(state, { ...command, actions: [["ab", "next"]] }),
     /invalid-request/,
   );
 });

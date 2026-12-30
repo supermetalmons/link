@@ -588,6 +588,7 @@ test("storage failures report once while the in-memory journal remains deliverab
   assert.equal(completed.state, "fulfilled");
   assert.equal(h.outbox.hasPendingMoves, false);
   assert.equal(h.errors.length, 1);
+  assert.equal(h.outbox.retireIfIdle(), true);
 });
 
 test("authentication pause retains pending actions and dispatch resumes only for the original login", async (t) => {
@@ -1408,7 +1409,16 @@ test("restored result waits retain the ordered players and revision without rewr
   h.setCurrentBoard(false);
   await assert.rejects(h.outbox.flush(), /match-move-finished/);
   assert.equal(h.outbox.resultRevision, null);
-  assert.equal(h.records.has(`${h.key}:result`), false);
+  const restored = harness({ records: new Map(h.records) });
+  assert.equal(restored.outbox.resultCheckpoint, null);
+  assert.deepEqual(restored.outbox.lastProgress, {
+    hostPlayerId: surrendered.hostPlayerId,
+    guestPlayerId: surrendered.guestPlayerId,
+    hostMoves: surrendered.hostMatch.flatMovesString,
+    guestMoves: surrendered.guestMatch.flatMovesString,
+    revision: 4,
+    recovery: "finish",
+  });
   assert.equal(h.records.get(`${h.key}:finished`), pending);
   assert.equal(h.requests.length, 0);
   assert.equal(h.reads.length, 0);
@@ -1511,6 +1521,194 @@ for (const { gaps, resolves } of [
   });
 }
 
+test("a missing solo wake response after navigation cannot cancel a committed move", async (t) => {
+  const { playing, scored, last } = terminalSnapshots();
+  const h = harness({
+    start: playing.guestMatch,
+    readDetachedMatch: async () => ({ kind: "snapshot", snapshot: scored }),
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(playing, {
+    hostMoves: playing.hostMatch.flatMovesString,
+    guestMoves: playing.guestMatch.flatMovesString,
+  });
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  const flush = observe(h.outbox.flush());
+  const wake = h.outbox.refresh();
+  h.setCurrentBoard(false);
+  required(h.reads[0]).resolve(null);
+  await wake;
+  await settle();
+  assert.equal(flush.state, "fulfilled");
+  assert.equal(h.outbox.hasPendingMoves, false);
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.requests.length, 1);
+});
+
+test("detached verification at the retry limit submits only the unconfirmed suffix after partial progress", async (t) => {
+  const start = manaTurn(5);
+  const { hostMatch, guestMatch } = manaTurn(4);
+  const next = manaTurn(3).hostMatch;
+  const snapshot = {
+    inviteId: scope.inviteId,
+    matchId: scope.matchId,
+    hostPlayerId: scope.playerId,
+    guestPlayerId: "opponent",
+    revision: 2,
+    hostMatch,
+    guestMatch,
+  };
+  let checks = 0;
+  const h = harness({
+    start: start.hostMatch,
+    retryWindowMs: 1_400,
+    readDetachedMatch: async () => {
+      checks++;
+      return { kind: "snapshot", snapshot };
+    },
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(
+    { ...snapshot, revision: 1, hostMatch: start.hostMatch },
+    {
+      hostMoves: "",
+      guestMoves: guestMatch.flatMovesString,
+    },
+  );
+  h.outbox.enqueue(hostMatch.flatMovesString, hostMatch.fen);
+  h.outbox.enqueue(required(next.flatMovesString.split("-").at(-1)), next.fen);
+  const flush = observe(h.outbox.flush());
+  h.setCurrentBoard(false);
+  for (const request of h.requests)
+    request.reject(new Error("network unavailable"));
+  await settle();
+  await h.clock.advance(1_400);
+  assert.equal(checks, 1);
+  assert.equal(h.requests.length, 3);
+  assert.equal(
+    required(h.requests[2]).request.previousFlatMovesString,
+    hostMatch.flatMovesString,
+  );
+  assert.equal(
+    required(h.requests[2]).request.flatMovesString,
+    next.flatMovesString,
+  );
+  assert.deepEqual(h.errors, []);
+  h.acknowledge(2);
+  await flush.done;
+  assert.equal(flush.state, "fulfilled");
+});
+
+test("an unchanged detached pair respects the retry window and cooldown", async (t) => {
+  const { playing, scored, last } = terminalSnapshots();
+  let checks = 0;
+  const h = harness({
+    start: playing.guestMatch,
+    retryWindowMs: 1_050,
+    readDetachedMatch: async () => {
+      checks++;
+      return { kind: "snapshot", snapshot: playing };
+    },
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(playing, {
+    hostMoves: playing.hostMatch.flatMovesString,
+    guestMoves: playing.guestMatch.flatMovesString,
+  });
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  const flush = observe(h.outbox.flush());
+  h.setCurrentBoard(false);
+  required(h.requests[0]).reject(new Error("network unavailable"));
+  await settle();
+  await h.clock.advance(1_050);
+  assert.equal(checks, 1);
+  assert.equal(h.requests.length, 1);
+  assert.equal(flush.state, "pending");
+  await h.clock.advance(14_999);
+  assert.equal(checks, 1);
+  assert.equal(h.requests.length, 1);
+  await h.clock.advance(1);
+  assert.equal(checks, 2);
+  assert.equal(h.requests.length, 2);
+  h.acknowledge(1);
+  await flush.done;
+  assert.equal(flush.state, "fulfilled");
+  assert.equal(h.clock.timers.size, 0);
+});
+
+for (const replaced of [false, true]) {
+  test(`a detached wake during submission cannot pre-approve a retry with the ${replaced ? "replacement" : "original"} opponent`, async (t) => {
+    const { playing, scored, last } = terminalSnapshots();
+    let checks = 0;
+    const h = harness({
+      start: playing.guestMatch,
+      readDetachedMatch: async () => ({
+        kind: "snapshot",
+        snapshot:
+          ++checks > 1 && replaced
+            ? { ...playing, hostPlayerId: "another-player" }
+            : playing,
+      }),
+    });
+    t.after(() => h.outbox.pause());
+    h.outbox.recordProgress(playing, {
+      hostMoves: playing.hostMatch.flatMovesString,
+      guestMoves: playing.guestMatch.flatMovesString,
+    });
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    h.setCurrentBoard(false);
+    await h.outbox.refresh();
+    assert.equal(checks, 1);
+    assert.equal(h.requests.length, 1);
+    required(h.requests[0]).reject(new Error("network unavailable"));
+    await settle();
+    await h.clock.advance(1_050);
+    assert.equal(checks, 2);
+    assert.equal(h.requests.length, replaced ? 1 : 2);
+    assert.equal(h.outbox.needsPair, replaced);
+  });
+}
+
+for (const timing of ["before", "during"]) {
+  test(`leaving ${timing} final verification requires the original pair to confirm a move`, async (t) => {
+    const { playing, scored, last } = terminalSnapshots();
+    let checks = 0;
+    const h = harness({
+      start: playing.guestMatch,
+      retryWindowMs: 20,
+      readDetachedMatch: async () => ({
+        kind: "snapshot",
+        snapshot:
+          ++checks === 1 ? { ...scored, hostPlayerId: "replacement" } : scored,
+      }),
+    });
+    t.after(() => h.outbox.pause());
+    h.outbox.recordProgress(playing, {
+      hostMoves: playing.hostMatch.flatMovesString,
+      guestMoves: playing.guestMatch.flatMovesString,
+    });
+    h.outbox.enqueue(last, scored.guestMatch.fen);
+    const flush = observe(h.outbox.flush());
+    if (timing === "before") h.setCurrentBoard(false);
+    await h.clock.advance(20);
+    required(h.requests[0]).reject(new Error("upstream-unavailable"));
+    await settle();
+    if (timing === "during") {
+      h.setCurrentBoard(false);
+      required(h.reads[0]).resolve(scored.guestMatch);
+      await settle();
+    }
+    assert.equal(h.reads.length, timing === "before" ? 0 : 1);
+    assert.equal(flush.state, "pending");
+    assert.equal(h.outbox.hasPendingMoves, true);
+    await h.clock.advance(30_000);
+    assert.equal(checks, 2);
+    assert.equal(flush.state, "fulfilled");
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.clock.timers.size, 0);
+  });
+}
+
 test("a detached flush retires a single-player wake read before verifying the pair", async (t) => {
   const { playing, scored, last } = terminalSnapshots();
   const gate = Promise.withResolvers();
@@ -1528,9 +1726,9 @@ test("a detached flush retires a single-player wake read before verifying the pa
     guestMoves: playing.guestMatch.flatMovesString,
   });
   h.outbox.enqueue(last, scored.guestMatch.fen);
-  h.setCurrentBoard(false);
   const wake = h.outbox.refresh();
   const read = required(h.reads[0]);
+  h.setCurrentBoard(false);
   const flush = observe(h.outbox.flush());
   read.resolve(scored.guestMatch);
   await wake;
@@ -1838,6 +2036,18 @@ test("restoration accepts canonical journals and rejects malformed data without 
     { ...stored, confirmed: { ...initial, retained: true } },
     { ...stored, pending: [{ moveFen: "a", fen: "next-fen", retained: true }] },
     { ...stored, finished: false },
+    { ...stored, rejected: "move" },
+    { ...stored, checkpoint: null },
+    {
+      ...stored,
+      checkpoint: {
+        hostPlayerId: "other",
+        guestPlayerId: "unrelated",
+        revision: 3,
+      },
+    },
+    { ...stored, pending: [], rejected: "other" },
+    { ...stored, pending: [], rejected: "move", finished: true },
     { ...stored, gameVariant: 1 },
     { ...stored, extra: true },
   ]) {
@@ -1849,4 +2059,95 @@ test("restoration accepts canonical journals and rejects malformed data without 
     assert.equal(required(failed.errors[0]).kind, "storage");
     assert.equal(failed.records.get(key), bytes);
   }
+});
+
+for (const reason of [
+  "match-move-illegal",
+  "match-state-game-variant-conflict",
+  "match-move-unapproved",
+  "match-invalid",
+]) {
+  test(`a definitive ${reason} rejection quarantines the optimistic branch and ignores late replies`, async (t) => {
+    const h = harness({ ignoreAbort: true });
+    t.after(() => h.outbox.pause());
+    h.outbox.enqueue("a", "a-fen");
+    h.acknowledge(0);
+    await settle();
+    h.outbox.enqueue("b", "bad-fen");
+    h.outbox.enqueue("c", "next-fen");
+    const stored = h.stored();
+    const done = observe(h.outbox.flush());
+    required(h.requests[2]).reject(
+      Object.assign(new Error(reason), { code: "failed-precondition" }),
+    );
+    await done.done;
+    assert.equal(done.error?.message, reason);
+    assert.equal(h.outbox.confirmedMoves, "a");
+    assert.equal(h.outbox.canEnqueue, false);
+    assert.deepEqual(h.stored(), {
+      ...stored,
+      pending: [],
+      rejected:
+        reason === "match-invalid"
+          ? "invalid"
+          : reason === "match-state-game-variant-conflict"
+            ? "variant"
+            : "move",
+    });
+    assert.deepEqual(
+      JSON.parse(required(h.records.get(`${h.key}:conflict`))),
+      stored,
+    );
+    const reload = harness({ records: h.records });
+    assert.equal(reload.outbox.hasPendingMoves, false);
+    assert.equal(reload.outbox.canEnqueue, false);
+    assert.equal(reload.outbox.confirmedMoves, "a");
+    assert.equal(
+      !!reload.outbox.rejectedBaseline?.invalid,
+      reason === "match-invalid",
+    );
+    assert.deepEqual(reload.outbox.rejectedBaseline, h.outbox.rejectedBaseline);
+    h.acknowledge(1);
+    await settle();
+    assert.equal(h.outbox.confirmedMoves, "a");
+    h.outbox.resetAfterConflict({
+      fen: "a-fen",
+      flatMovesString: "a",
+      gameVariant: "SwappedManaRows",
+    });
+    assert.equal(h.records.has(h.key), false);
+    assert.deepEqual(
+      JSON.parse(required(h.records.get(`${h.key}:conflict`))),
+      stored,
+    );
+    h.outbox.enqueue("replacement", "replacement-fen");
+    assert.equal(
+      required(h.requests[3]).request.flatMovesString,
+      "a-replacement",
+    );
+    assert.equal(
+      required(h.requests[3]).request.gameVariant,
+      "SwappedManaRows",
+    );
+    h.acknowledge(3);
+    await h.outbox.flush();
+  });
+}
+
+test("a late rejection of a delivered prefix cannot roll back the accepted batch", async () => {
+  const h = harness({ ignoreAbort: true });
+  h.outbox.enqueue("a", "a-fen");
+  h.outbox.enqueue("b", "b-fen");
+  h.acknowledge(1);
+  await h.outbox.flush();
+  required(h.requests[0]).reject(
+    Object.assign(new Error("match-move-illegal"), {
+      code: "failed-precondition",
+    }),
+  );
+  await settle();
+  assert.equal(h.outbox.confirmedMoves, "a-b");
+  assert.equal(h.outbox.canEnqueue, true);
+  assert.equal(h.records.size, 0);
+  assert.deepEqual(h.errors, []);
 });

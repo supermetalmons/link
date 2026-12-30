@@ -80,20 +80,31 @@ export async function readMatchSyncViaApi(
   inviteId: string,
   matchId: string,
   tokenProvider?: AuthTokenProvider,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; checkResult?: boolean } = {},
 ): Promise<ReadMatchSyncResponse> {
   const path = matchSyncPath(inviteId, matchId);
-  return readSnapshotJson({
-    url: `${API_ROOT}${path}/snapshot`,
-    tokenProvider,
-    signal: options.signal,
-    timeoutMs: MATCH_SYNC_REQUEST_TIMEOUT_MS,
-    maxResponseBytes: MATCH_SYNC_MAX_MESSAGE_BYTES,
-    validate: (payload): payload is ReadMatchSyncResponse =>
-      isReadMatchSyncResponse(payload) &&
-      payload.snapshot.inviteId === inviteId &&
-      payload.snapshot.matchId === matchId,
-    createError: (code, status, retryAfterMs) =>
-      new MatchSyncApiError(code, status, retryAfterMs),
-  } satisfies EndpointSnapshotJsonRead<"GET /invites/:inviteId/matches/:matchId/snapshot">);
+  const read = (checkResult: boolean) =>
+    readSnapshotJson({
+      url: `${API_ROOT}${path}/snapshot${checkResult ? "?checkResult=1" : ""}`,
+      tokenProvider,
+      signal: options.signal,
+      timeoutMs: MATCH_SYNC_REQUEST_TIMEOUT_MS,
+      maxResponseBytes: MATCH_SYNC_MAX_MESSAGE_BYTES,
+      validate: (payload): payload is ReadMatchSyncResponse =>
+        isReadMatchSyncResponse(payload) &&
+        (checkResult || !payload.unsealed) &&
+        payload.snapshot.inviteId === inviteId &&
+        payload.snapshot.matchId === matchId,
+      createError: (code, status, retryAfterMs) =>
+        new MatchSyncApiError(code, status, retryAfterMs),
+    } satisfies EndpointSnapshotJsonRead<"GET /invites/:inviteId/matches/:matchId/snapshot">);
+  if (!options.checkResult) return read(false);
+  try {
+    return await read(true);
+  } catch (error) {
+    // An older API rejects the optional query. Its regular snapshot may still supply the ending.
+    if (!(error instanceof MatchSyncApiError) || error.status !== 400)
+      throw error;
+    return read(false);
+  }
 }

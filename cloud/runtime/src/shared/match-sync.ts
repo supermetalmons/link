@@ -23,6 +23,7 @@ export type MatchSyncSnapshot = {
 export type ReadMatchSyncResponse = {
   ok: true;
   snapshot: MatchSyncSnapshot;
+  unsealed?: true;
 };
 
 export type MatchSyncMessage = {
@@ -103,7 +104,9 @@ function isReadMatchSyncResponse(
 ): value is ReadMatchSyncResponse {
   return (
     isRecord(value) &&
-    hasExactKeys(value, ["ok", "snapshot"]) &&
+    (hasExactKeys(value, ["ok", "snapshot"]) ||
+      (value.unsealed === true &&
+        hasExactKeys(value, ["ok", "snapshot", "unsealed"]))) &&
     value.ok === true &&
     isMatchSyncSnapshot(value.snapshot)
   );

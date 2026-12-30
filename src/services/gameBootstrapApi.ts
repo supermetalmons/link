@@ -2,6 +2,7 @@ import type { ApiUrlPath, ApiResponse } from "@mons/shared/api-contracts";
 import { normalizeRecordKey } from "@mons/shared/ids";
 import {
   GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
+  isLegacyPendingBootstrap,
   isReadGameBootstrapResponse,
 } from "@mons/shared/game-bootstrap";
 import {
@@ -20,6 +21,8 @@ export class GameBootstrapApiError extends SnapshotApiError {
   override name = "GameBootstrapApiError";
 }
 
+class LegacyPendingRound extends Error {}
+
 function bootstrapPath(
   inviteId: string,
   selection: "current" | "approved",
@@ -35,17 +38,39 @@ export async function readGameBootstrapViaApi(
   tokenProvider?: AuthTokenProvider,
   options: { signal?: AbortSignal; selection?: "current" | "approved" } = {},
 ): Promise<ReadGameBootstrapResponse> {
-  const path = bootstrapPath(inviteId, options.selection ?? "current");
-  return readSnapshotJson({
-    url: `${API_ROOT}${path}`,
-    tokenProvider,
-    signal: options.signal,
-    timeoutMs: GAME_BOOTSTRAP_REQUEST_TIMEOUT_MS,
-    maxResponseBytes: GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
-    validate: (payload): payload is ReadGameBootstrapResponse =>
-      isReadGameBootstrapResponse(payload) &&
-      payload.metadata.inviteId === inviteId,
-    createError: (code, status, retryAfterMs) =>
-      new GameBootstrapApiError(code, status, retryAfterMs),
-  } satisfies EndpointSnapshotJsonRead<"GET /invites/:inviteId/bootstrap">);
+  const read = (selection: "current" | "approved", timeoutMs: number) =>
+    readSnapshotJson({
+      url: `${API_ROOT}${bootstrapPath(inviteId, selection)}`,
+      tokenProvider,
+      signal: options.signal,
+      timeoutMs,
+      maxResponseBytes: GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
+      validate(payload): payload is ReadGameBootstrapResponse {
+        if (isReadGameBootstrapResponse(payload))
+          return (
+            payload.metadata.inviteId === inviteId &&
+            (selection === "current" || !payload.hasPendingProposal)
+          );
+        if (
+          selection === "current" &&
+          isLegacyPendingBootstrap(payload, inviteId)
+        )
+          throw new LegacyPendingRound();
+        return false;
+      },
+      createError: (code, status, retryAfterMs) =>
+        new GameBootstrapApiError(code, status, retryAfterMs),
+    } satisfies EndpointSnapshotJsonRead<"GET /invites/:inviteId/bootstrap">);
+  const deadline = Date.now() + GAME_BOOTSTRAP_REQUEST_TIMEOUT_MS;
+  try {
+    return await read(
+      options.selection ?? "current",
+      GAME_BOOTSTRAP_REQUEST_TIMEOUT_MS,
+    );
+  } catch (error) {
+    if (!(error instanceof LegacyPendingRound)) throw error;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new GameBootstrapApiError("timeout");
+    return read("approved", remaining);
+  }
 }

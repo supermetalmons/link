@@ -98,6 +98,9 @@ function setup(invite: unknown = paired, uid = "host-login") {
       readMatchPairs: async () => {
         throw new Error("unexpected-source-read");
       },
+      prepareExistingRematch: async () => {
+        throw new Error("unexpected-write");
+      },
       createMatchRecords: async () => {
         throw new Error("unexpected-write");
       },

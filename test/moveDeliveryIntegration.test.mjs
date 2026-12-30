@@ -1,3 +1,7 @@
+import {
+  advanceRound,
+  restoreRound,
+} from "../cloud/workers/api/src/matchRound.ts";
 import { compactMove } from "@mons/shared/game-sessions";
 import { inviteDocumentFixture } from "../cloud/workers/api/test/inviteDocumentFixture.ts";
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
@@ -8,7 +12,7 @@ import { setImmediate } from "node:timers/promises";
 import { Game } from "mons-rules";
 import { MoveDelivery } from "../src/connection/moveDelivery.ts";
 import { submitMove } from "../cloud/workers/api/src/matchMove.ts";
-import { decideMatchStateMove } from "../cloud/workers/api/src/matchStateLogic.ts";
+import { planMatchMove } from "../cloud/workers/api/src/matchStateLogic.ts";
 
 registerTypeScriptTestHooks();
 
@@ -62,6 +66,10 @@ function harness() {
     sessionCreation: null,
     reaction: null,
   };
+  const { round } = restoreRound([
+    { uid: scope.playerId, match: stored },
+    { uid: "opponent", match: { ...stored, color: "black" } },
+  ]);
   let revision = 0;
   /** @type {Map<string, string>} */
   const records = new Map();
@@ -95,9 +103,13 @@ function harness() {
       repository,
       {
         submitCanonical: async (input) => {
-          const decision = decideMatchStateMove(structuredClone(stored), input);
-          if (decision.outcome === "applied") {
-            stored = structuredClone(decision.value);
+          const decision = planMatchMove(stored, input);
+          if (decision.outcome === "append") {
+            stored = advanceRound(
+              round,
+              input.playerId,
+              decision.actions,
+            ).value;
             revision++;
           }
           return {
@@ -111,7 +123,12 @@ function harness() {
                   fen: stored.fen,
                   flatMovesString: stored.flatMovesString,
                 }
-              : { outcome: decision.outcome }),
+              : {
+                  outcome:
+                    decision.outcome === "append"
+                      ? "applied"
+                      : decision.outcome,
+                }),
           };
         },
       },

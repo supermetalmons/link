@@ -424,7 +424,7 @@ function fixture(route: RouteCase) {
     },
     move: {
       submitCanonical: async (body) => {
-        assert.deepEqual(body, route.body);
+        assert.deepEqual(body, { ...route.body, opponentId: "opponent-uid" });
         return failAt("canonical-move");
       },
     },
@@ -1212,6 +1212,9 @@ for (const changeEpoch of [false, true]) {
                   {
                     ...route.body,
                     epoch: 2,
+                    ...(entry.path === "/matches/move" && {
+                      opponentId: "opponent-uid",
+                    }),
                     ...(entry.path === "/matches/timer/claim"
                       ? { eventId: null }
                       : {}),
@@ -1539,5 +1542,50 @@ test("gameplay request normalization preserves domain payloads and rejects nonca
       );
       assert.deepEqual(f.effects, []);
     });
+  }
+});
+
+test("an older room rejecting the admitted move envelope is retryable without resubmitting a move", async () => {
+  const route = routes.find(({ path }) => path === "/matches/move")!;
+  for (const current of [false, true]) {
+    const f = fixture(route);
+    const control = withMatchControl("active", () => 2);
+    let calls = 0;
+    const env: Env = {
+      ...control.env,
+      INVITE_REACTIONS: new Proxy(control.env.INVITE_REACTIONS, {
+        get(target, property, receiver) {
+          if (property !== "getByName")
+            return Reflect.get(target, property, receiver);
+          return () => ({
+            async submitCanonicalMove(input: { opponentId: string }) {
+              calls++;
+              assert.equal(input.opponentId, "opponent-uid");
+              return {
+                ok: false,
+                status: 400,
+                code: "invalid-argument",
+                message: "invalid-request",
+                ...(current && { admissionVersion: 1 }),
+              };
+            },
+          });
+        },
+      }),
+    };
+    const gameplay = { ...f.dependencies };
+    delete gameplay.move;
+    const response = await handleRequest(
+      request(route.path, route.body),
+      env,
+      { gameplay },
+      f.context,
+    );
+    assert.equal(response.status, current ? 400 : 503);
+    assert.equal(
+      (await response.json<{ error: string }>()).error,
+      current ? "invalid-argument" : "unavailable",
+    );
+    assert.equal(calls, 1);
   }
 });

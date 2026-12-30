@@ -479,6 +479,45 @@ test("selects and verifies the later mons-rules state", () => {
   );
 });
 
+test("legacy timer verification follows a takeback past the joining player's saved board", () => {
+  const game = new Game();
+  const move = "l10,5;l9,4";
+  assert.equal(game.playFen(move).kind, "complete");
+  const joined = match("black", { fen: game.toFen() });
+  assert.equal(game.takeback().kind, "complete");
+  const actor = match("white", {
+    fen: game.toFen(),
+    flatMovesString: move + "-z",
+  });
+  for (const [a, b] of [
+    [actor, joined],
+    [joined, actor],
+  ] as const)
+    assert.deepEqual(resolveMatchTimerGame(a, b), {
+      activeColor: "white",
+      historyValid: true,
+      turnNumber: 1,
+      winner: undefined,
+    });
+  assert.equal(
+    resolveMatchTimerGame({ ...actor, flatMovesString: move + "-z-z" }, joined)
+      .historyValid,
+    false,
+  );
+  assert.equal(game.playFen("l10,3;l9,2").kind, "complete");
+  const unrelated = { ...joined, fen: game.toFen() };
+  assert.equal(resolveMatchTimerGame(unrelated, actor).historyValid, false);
+  assert.equal(resolveMatchTimerGame(actor, unrelated).historyValid, false);
+  assert.throws(
+    () =>
+      resolveMatchTimerGame(actor, {
+        ...joined,
+        fen: new Game({ variant: "SwappedManaRows" }).toFen(),
+      }),
+    /game state/,
+  );
+});
+
 test("rejects excessive move-history entries before splitting", () => {
   assert.throws(
     () =>

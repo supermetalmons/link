@@ -1,15 +1,20 @@
+import {
+  writeAcceptedMove,
+  type AcceptedMoveWrite,
+} from "./matchRoundStorage.ts";
+import { sha256Hex } from "./canonicalJson.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AuthApiFailure } from "./authErrors.ts";
 import { isApplicationReadSql } from "./applicationD1.ts";
 import { assertLocalInviteRoomLayout } from "./inviteRoomSchema.ts";
 import {
-  hashMatchWriter,
   matchWriterJson,
   type MatchWriterMutation,
 } from "./matchWriterRecords.ts";
 import {
   MATCH_COMPLETION_SCHEMA,
   completionLayout,
+  ensureRoundLayout,
   MATCH_WRITER_SCHEMA,
   matchWriterGuardDrops,
   matchWriterWriteGuards,
@@ -163,6 +168,7 @@ export class MatchWriterStore {
           unavailable("invite-writer-layout-unavailable");
       }
       this.storage.sql.exec(MATCH_WRITER_SCHEMA);
+      ensureRoundLayout(this.storage);
       const completionVersion = this.storage.kv.get(
         "invite-room:completion-version",
       );
@@ -382,7 +388,7 @@ export class MatchWriterStore {
     this.initialize();
     const normalized: unknown = JSON.parse(JSON.stringify(mutation));
     const inputJson = matchWriterJson(normalized);
-    const inputDigest = await hashMatchWriter(normalized);
+    const inputDigest = await sha256Hex(inputJson);
     const writer = this.storage.transactionSync(() => {
       const { revision } = this.assertOpen(expected);
       const writer: Writer = {
@@ -434,6 +440,32 @@ export class MatchWriterStore {
     }
   }
 
+  private withWriteContext<T>(execute: () => T): T {
+    return this.storage.transactionSync(() => {
+      this.assertWriter();
+      const writer = writers.getStore()!;
+      this.storage.sql.exec(
+        "INSERT INTO timer_handoff_write_context(singleton, writer_id, revision, incarnation, mode) VALUES (1, ?, ?, ?, 'writer')",
+        writer.writerId,
+        writer.revision,
+        writer.incarnation,
+      );
+      const result = execute();
+      this.storage.sql.exec(
+        "DELETE FROM timer_handoff_write_context WHERE singleton = 1",
+      );
+      return result;
+    });
+  }
+
+  writeMove(write: AcceptedMoveWrite): void {
+    this.withWriteContext(() =>
+      writeAcceptedMove(this.businessStorage.sql, write, () =>
+        this.assertWriter(),
+      ),
+    );
+  }
+
   guardStorage(storage = this.businessStorage): DurableObjectStorage {
     const guard = this;
     const sql = new Proxy(storage.sql, {
@@ -442,21 +474,9 @@ export class MatchWriterStore {
           return (query: string, ...bindings: SqlStorageValue[]) => {
             if (isApplicationReadSql(query))
               return target.exec(query, ...bindings);
-            return guard.storage.transactionSync(() => {
-              guard.assertWriter();
-              const writer = writers.getStore()!;
-              guard.storage.sql.exec(
-                "INSERT INTO timer_handoff_write_context(singleton, writer_id, revision, incarnation, mode) VALUES (1, ?, ?, ?, 'writer')",
-                writer.writerId,
-                writer.revision,
-                writer.incarnation,
-              );
-              const result = bufferCursor(target.exec(query, ...bindings));
-              guard.storage.sql.exec(
-                "DELETE FROM timer_handoff_write_context WHERE singleton = 1",
-              );
-              return result;
-            });
+            return guard.withWriteContext(() =>
+              bufferCursor(target.exec(query, ...bindings)),
+            );
           };
         return Reflect.get(target, property, target);
       },

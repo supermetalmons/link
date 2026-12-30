@@ -12,8 +12,10 @@ import {
 } from "./matchMutationAdmission.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 
+export type AdmittedMove = MoveInput & { opponentId: string | null };
+
 export type SubmitMoveDependencies = MatchMutationAdmissionDependencies & {
-  submitCanonical: (request: MoveInput) => Promise<SubmitMoveResponse>;
+  submitCanonical: (request: AdmittedMove) => Promise<SubmitMoveResponse>;
 };
 
 export async function enforceMatchMoveRateLimit(
@@ -36,6 +38,11 @@ export async function submitMove(
   if (!isMoveInput(request)) {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
   }
-  await authorizeMatchMutation(identity, request, repository, dependencies);
-  return dependencies.submitCanonical(request);
+  const { opponentId } = await authorizeMatchMutation(
+    identity,
+    request,
+    repository,
+    dependencies,
+  );
+  return dependencies.submitCanonical({ ...request, opponentId });
 }

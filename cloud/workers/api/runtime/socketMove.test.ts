@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import { GAME_SOCKET_LEGACY_PROTOCOL } from "@mons/shared/game-socket";
 import {
   compactMove,
@@ -47,7 +48,7 @@ afterEach(async () => {
 
 async function connect(
   headers: Record<string, string | null> = {},
-  initialFen = "initial",
+  initialFen = classic.initial,
 ) {
   const game = await gameSocketFixture({ fen: initialFen });
   const { inviteId, matchId, invite, room } = game;
@@ -60,8 +61,8 @@ async function connect(
       matchId,
       playerId,
       previousFlatMovesString: "",
-      flatMovesString: "l0,0;l0,1",
-      fen: "moved",
+      flatMovesString: classic.first.input,
+      fen: classic.first.fen,
     },
     initialFen,
   );
@@ -149,8 +150,8 @@ it("binds the target to the admitted actor, invite and match and rereads partici
 it("accepts pipelined cumulative commands once even when a short prefix arrives late", async () => {
   const { socket, send, result, submit } = await connect();
   const actions: MoveCommand["actions"] = [
-    ["l0,0;l0,1", "moved"],
-    ["z", "initial"],
+    [classic.first.input, classic.first.fen],
+    ["z", classic.initial],
   ];
   socket.send(send("one"));
   socket.send(send("two", { actions }));
@@ -163,12 +164,70 @@ it("accepts pipelined cumulative commands once even when a short prefix arrives 
   expect(await submit("late")).toMatchObject({
     ok: true,
     outcome: "superseded",
-    flatMovesString: "l0,0;l0,1-z",
-    fen: "initial",
+    flatMovesString: classic.first.input + "-z",
+    fen: classic.initial,
   });
   expect(await submit("repeat", { actions })).toMatchObject({
     ok: true,
     outcome: "already-applied",
+  });
+});
+
+it("serializes competing takebacks that lead to the same board and keeps the winning history after eviction", async () => {
+  const { room, submit, rpc, inviteId, matchId, playerId } = await connect();
+  function branch(input: string): Pick<MoveCommand, "actions"> {
+    const game = new Game();
+    expect(game.playFen(input).kind).toBe("complete");
+    return {
+      actions: [
+        [input, game.toFen()],
+        ["z", classic.initial],
+      ],
+    };
+  }
+  const left = branch(classic.first.input);
+  const right = branch("l10,3;l9,2");
+  const [a, b] = await Promise.all([
+    submit("left", left),
+    submit("right", right),
+  ]);
+  const conflict = {
+    ok: false,
+    error: "aborted",
+    message: "move-chain-conflict",
+  };
+  expect(a.ok ? a : b).toMatchObject({ ok: true, outcome: "applied" });
+  expect(a.ok ? b : a).toMatchObject(conflict);
+  const accepted = a.ok ? left : right;
+  const refused = a.ok ? right : left;
+  await evictCanonicalMatchRoom(room);
+  expect(await submit("late", refused)).toMatchObject(conflict);
+  expect(await submit("retry", accepted)).toMatchObject({
+    ok: true,
+    outcome: "already-applied",
+  });
+  const previousFlatMovesString = accepted.actions[0]![0] + "-z";
+  const key = { inviteId, matchId, playerId };
+  expect(
+    unwrapMatchStateWireFixture(
+      await rpc.readCanonicalMatchRecord({ ...key, epoch: 2 }),
+    ),
+  ).toMatchObject({
+    fen: classic.initial,
+    flatMovesString: previousFlatMovesString,
+  });
+  const command = await compactMove(
+    {
+      ...key,
+      previousFlatMovesString,
+      flatMovesString: previousFlatMovesString + "-" + classic.first.input,
+      fen: classic.first.fen,
+    },
+    classic.initial,
+  );
+  expect(await submit("continue", command)).toMatchObject({
+    ok: true,
+    outcome: "applied",
   });
 });
 
@@ -378,7 +437,7 @@ it("closes a session expiring during rate admission without committing", async (
         epoch: 2,
       }),
     ),
-  ).toMatchObject({ fen: "initial" });
+  ).toMatchObject({ fen: classic.initial });
 });
 
 const legacy = {
@@ -472,8 +531,8 @@ it("closes on a blank intermediate position before rate limiting or dispatch", a
       state.getWebSockets()[0]!,
       send("invalid", {
         actions: [
-          ["l0,0;l0,1", " \t\n"],
-          ["z", "initial"],
+          [classic.first.input, " \t\n"],
+          ["z", classic.initial],
         ],
       }),
     );

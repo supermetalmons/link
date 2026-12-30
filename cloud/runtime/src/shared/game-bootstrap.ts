@@ -11,7 +11,11 @@ import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   isMatchSyncSnapshot,
 } from "./match-sync.js";
-import { selectInviteMatch } from "./rematches.js";
+import {
+  getLatestApprovedRematchIndex,
+  rematchSeriesEnded,
+  selectInviteMatch,
+} from "./rematches.js";
 
 export type ReadGameBootstrapResponse = {
   ok: true;
@@ -25,7 +29,7 @@ export type ReadGameBootstrapResponse = {
 const GAME_BOOTSTRAP_MAX_RESPONSE_BYTES: number =
   INVITE_METADATA_MAX_MESSAGE_BYTES + MATCH_SYNC_MAX_MESSAGE_BYTES + 4096;
 
-function isReadGameBootstrapResponse(
+function isGameBootstrapEnvelope(
   value: unknown,
 ): value is ReadGameBootstrapResponse {
   if (value === null || typeof value !== "object" || Array.isArray(value))
@@ -61,7 +65,13 @@ function isReadGameBootstrapResponse(
   ) {
     return false;
   }
-  const response = record as ReadGameBootstrapResponse;
+  return true;
+}
+
+function isReadGameBootstrapResponse(
+  response: unknown,
+): response is ReadGameBootstrapResponse {
+  if (!isGameBootstrapEnvelope(response)) return false;
   const selection = selectInviteMatch(
     response.metadata.inviteId,
     response.metadata,
@@ -71,6 +81,31 @@ function isReadGameBootstrapResponse(
   return (
     selection.matchId === response.match.matchId &&
     selection.hasPendingProposal === response.hasPendingProposal
+  );
+}
+
+export function isLegacyPendingBootstrap(
+  value: unknown,
+  inviteId: string,
+): boolean {
+  if (!isGameBootstrapEnvelope(value) || !value.hasPendingProposal)
+    return false;
+  const { metadata, viewer, match } = value;
+  if (
+    metadata.inviteId !== inviteId ||
+    !metadata.guestId ||
+    !viewer.actorUid ||
+    rematchSeriesEnded(metadata)
+  )
+    return false;
+  // Older Workers guessed the next index whenever the viewer had more entries.
+  const host = metadata.hostRematches.indices.length;
+  const guest = metadata.guestRematches.indices.length;
+  if (viewer.role === "host" ? host <= guest : guest <= host) return false;
+  return (
+    !selectInviteMatch(inviteId, metadata, viewer.actorUid)
+      .hasPendingProposal &&
+    match.matchId === inviteId + (getLatestApprovedRematchIndex(metadata) + 1)
   );
 }
 

@@ -13,7 +13,10 @@ export type GameSessionRepository = InviteAccessRepository &
     | "readGameSessionMutationReceipt"
     | "commitSessionChanges"
   > &
-  Pick<MatchStatePort, "readMatchRecord" | "readMatchRecords">;
+  Pick<
+    MatchStatePort,
+    "readMatchRecord" | "readMatchRecords" | "readMatchPair"
+  >;
 
 export type AutomatchRepository = ProfileOwnershipReader &
   Pick<

@@ -36,6 +36,7 @@ type MatchStateRpcMethod =
   | "readCanonicalMatchRecords"
   | "readCanonicalMatchPair"
   | "createCanonicalMatch"
+  | "prepareExistingRematch"
   | "submitCanonicalMove"
   | "surrenderCanonicalMatch"
   | "startCanonicalMatchTimer"
@@ -57,6 +58,7 @@ export function getMatchStateRpc(
     readCanonicalMatchRecords: (input) => stub.readCanonicalMatchRecords(input),
     readCanonicalMatchPair: (input) => stub.readCanonicalMatchPair(input),
     createCanonicalMatch: (input) => stub.createCanonicalMatch(input),
+    prepareExistingRematch: (input) => stub.prepareExistingRematch(input),
     submitCanonicalMove: (input) => stub.submitCanonicalMove(input),
     surrenderCanonicalMatch: (input) => stub.surrenderCanonicalMatch(input),
     startCanonicalMatchTimer: (input) => stub.startCanonicalMatchTimer(input),
@@ -218,6 +220,23 @@ export function decodeRoutedMatchRecords(
       throw new Error("match-state-record-unavailable");
     return readRetainedMatchValue(entry);
   });
+}
+
+export function unwrapAdmittedMutation<T>(
+  result: unknown,
+  decode: (value: unknown) => T,
+): T {
+  // Older rooms reject extra admission fields before inspecting the move or timer.
+  if (
+    record(result) &&
+    result.ok === false &&
+    result.admissionVersion === undefined &&
+    result.status === 400 &&
+    result.code === "invalid-argument" &&
+    result.message === "invalid-request"
+  )
+    unavailable();
+  return unwrapMatchStateRpc(result, decode);
 }
 
 export function decodeMatchMoveResponse(value: unknown): SubmitMoveResponse {

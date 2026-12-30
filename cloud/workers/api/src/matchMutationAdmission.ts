@@ -1,11 +1,10 @@
-import { inviteRematchState } from "@mons/shared/invite-records";
-import { registeredInviteMatchIndex } from "./inviteMatchPolicy.ts";
+import { matchRegistration } from "./inviteMatchPolicy.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 import { decodeCanonicalInviteParticipants } from "./canonicalInviteParticipants.ts";
 import type { InviteAccessRepository } from "./gameplayContracts.ts";
 import {
   authorizeMatchPlayer,
-  createMatchAdmissionSignal,
+  withMatchAdmission,
   type MatchAdmissionDependencies,
 } from "./matchAdmission.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
@@ -20,37 +19,38 @@ type MatchMutationTarget = {
   playerId: string;
 };
 
-export async function authorizeMatchMutation(
+export function authorizeMatchMutation(
   identity: RequestIdentity,
   request: MatchMutationTarget,
   repository: MatchMutationRepository,
   dependencies: MatchMutationAdmissionDependencies,
-): Promise<void> {
-  const signal = createMatchAdmissionSignal(dependencies.signal);
-  signal.throwIfAborted();
-  const inviteValue = await repository.readInviteMetadata(
-    request.inviteId,
-    signal,
-  );
-  const participants = decodeCanonicalInviteParticipants(inviteValue);
-  if (participants.status === "missing") {
-    throw new AuthApiFailure(404, "not-found", "invite-not-found");
-  }
-  if (participants.status === "invalid") {
-    throw new AuthApiFailure(409, "failed-precondition", "invite-invalid");
-  }
-  const { source, hostId, guestId } = participants;
-  const invite = inviteRematchState(source);
-  if (request.playerId !== hostId && request.playerId !== guestId) {
-    throw new AuthApiFailure(403, "permission-denied", "permission-denied");
-  }
-  await authorizeMatchPlayer(identity, request.playerId, repository);
-  if (
-    registeredInviteMatchIndex(request.inviteId, request.matchId, invite) ===
-    null
-  ) {
-    throw new AuthApiFailure(404, "not-found", "match-not-found");
-  }
-  signal.throwIfAborted();
-  await dependencies.assertMutationAllowed?.();
+) {
+  return withMatchAdmission(dependencies, async (signal) => {
+    const inviteValue = await repository.readInviteMetadata(
+      request.inviteId,
+      signal,
+    );
+    const participants = decodeCanonicalInviteParticipants(inviteValue);
+    if (participants.status === "missing") {
+      throw new AuthApiFailure(404, "not-found", "invite-not-found");
+    }
+    if (participants.status === "invalid") {
+      throw new AuthApiFailure(409, "failed-precondition", "invite-invalid");
+    }
+    const { source, hostId, guestId } = participants;
+    if (request.playerId !== hostId && request.playerId !== guestId) {
+      throw new AuthApiFailure(403, "permission-denied", "permission-denied");
+    }
+    await authorizeMatchPlayer(identity, request.playerId, repository);
+    const registration = matchRegistration(
+      request.inviteId,
+      request.matchId,
+      source,
+    );
+    if (registration === null) {
+      throw new AuthApiFailure(404, "not-found", "match-not-found");
+    }
+    const opponentId = request.playerId === hostId ? guestId : hostId;
+    return { opponentId: registration === "approved" ? opponentId : null };
+  });
 }

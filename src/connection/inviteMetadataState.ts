@@ -31,11 +31,26 @@ export class InviteMetadataState {
     return structuredClone(this.value);
   }
 
+  replacesGuest(snapshot: InviteMetadataSnapshot): boolean {
+    const previous = this.value;
+    return (
+      snapshot.inviteId === previous.inviteId &&
+      snapshot.hostId === previous.hostId &&
+      snapshot.revision > previous.revision &&
+      previous.guestId !== null &&
+      snapshot.guestId !== null &&
+      snapshot.guestId !== previous.guestId
+    );
+  }
+
   accept(snapshot: InviteMetadataSnapshot): boolean {
     const previous = this.value;
     if (
       snapshot.inviteId !== previous.inviteId ||
       snapshot.hostId !== previous.hostId ||
+      (previous.guestId &&
+        snapshot.guestId &&
+        previous.guestId !== snapshot.guestId) ||
       snapshot.revision < previous.revision
     ) {
       return false;

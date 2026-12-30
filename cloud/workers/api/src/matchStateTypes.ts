@@ -1,7 +1,5 @@
-import type {
-  MoveInput,
-  SurrenderMatchRequest,
-} from "@mons/shared/game-sessions";
+import type { AdmittedMove } from "./matchMove.ts";
+import type { SurrenderMatchRequest } from "@mons/shared/game-sessions";
 import type {
   ClaimMatchVictoryByTimerRequest,
   StartMatchTimerRequest,
@@ -85,10 +83,12 @@ export type MatchStateCreation = {
 };
 
 export type MatchStateCreateRequest = MatchStateAuthority & {
+  checkRematchClock?: string;
   records: MatchStateCreation[];
 };
 
 export type MatchStateCreateResult = {
+  clockFreeMatchId?: string;
   records: Array<{
     matchId: string;
     playerId: string;
@@ -98,16 +98,26 @@ export type MatchStateCreateResult = {
   changedMatchIds: string[];
 };
 
-export type MatchStateMoveRequest = MoveInput & { epoch: number };
+export type MatchStateMoveRequest = AdmittedMove & { epoch: number };
 export type MatchStateSurrenderRequest = SurrenderMatchRequest & {
   epoch: number;
 };
+export type RematchTimerAdmission = "approved" | "recovery";
 export type MatchStateStartTimerRequest = StartMatchTimerRequest & {
   epoch: number;
+  rematch?: RematchTimerAdmission;
 };
 export type MatchStateClaimTimerRequest = ClaimMatchVictoryByTimerRequest & {
   epoch: number;
+  rematch?: RematchTimerAdmission;
   eventId?: string | null;
+};
+
+export type ExistingRematchApproval = MatchStateAuthority & {
+  matchId: string;
+  transitionId: string;
+  hostId: string;
+  guestId: string;
 };
 
 export type MatchStateEffect = import("./matchEffectCodec.ts").DueMatchEffect;

@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { inviteDocumentFixture } from "./inviteDocumentFixture.ts";
 import {
   isRematchSeries,
   type RematchInviteData,
   type RematchSeries,
 } from "@mons/shared/rematches";
-import { registeredInviteMatchIndex } from "../src/inviteMatchPolicy.ts";
+import {
+  matchRegistration,
+  registeredInviteMatchIndex,
+} from "../src/inviteMatchPolicy.ts";
 
 const series = (
   indices: number[] = [],
@@ -59,6 +63,45 @@ test("registration includes the base match and either player's historical or end
       JSON.stringify({ rematches, matchId }),
     );
     assert.deepEqual(rematches, before);
+  }
+});
+
+test("new gameplay requires the common approved prefix, even across gaps or later matching indices", () => {
+  const sparse = inviteDocumentFixture(
+    rematches(series([1, 3]), series([1, 3])),
+  );
+  assert.equal(matchRegistration("a", "a", sparse), "approved");
+  assert.equal(matchRegistration("a", "a2", sparse), null);
+  assert.equal(matchRegistration("a", "a3", sparse), "approved");
+  const divergent = inviteDocumentFixture(
+    rematches(series([1, 2, 5]), series([1, 4, 5])),
+  );
+  assert.equal(matchRegistration("a", "a1", divergent), "approved");
+  for (const index of [2, 4, 5])
+    assert.equal(matchRegistration("a", "a" + index, divergent), "unapproved");
+});
+
+test("rematch admission agrees with the common prefix across all pairs of short histories", () => {
+  const histories = Array.from({ length: 32 }, (_, mask) =>
+    [1, 2, 3, 4, 5].filter((index) => mask & (1 << (index - 1))),
+  );
+  for (const host of histories) {
+    for (const guest of histories) {
+      const invite = inviteDocumentFixture(
+        rematches(series(host), series(guest, "ended")),
+      );
+      let agreed = true;
+      for (let index = 1; index <= 6; index++) {
+        const proposed = host.includes(index);
+        const answered = guest.includes(index);
+        if (proposed !== answered) agreed = false;
+        assert.equal(
+          matchRegistration("invite", "invite" + index, invite),
+          !proposed && !answered ? null : agreed ? "approved" : "unapproved",
+          JSON.stringify({ host, guest, index }),
+        );
+      }
+    }
   }
 });
 

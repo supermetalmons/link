@@ -7,6 +7,7 @@ import type {
   TransactionResult,
 } from "../src/repositoryContracts.ts";
 import { publicMatchFixture } from "./matchRecordFixture.ts";
+import { preserveRematchClock } from "../src/matchCompletion.ts";
 import {
   canonicalAutomatchFixture,
   automatchCommandFixture,
@@ -19,7 +20,11 @@ import {
   inviteDocumentFixture,
   rematchSeriesFixture,
 } from "./inviteDocumentFixture.ts";
-import { matchCreationWireValue } from "../src/matchRecordCodec.ts";
+import {
+  matchCreationWireValue,
+  readMatchDocument,
+  writeMatchTimer,
+} from "../src/matchRecordCodec.ts";
 import type {
   GameSessionPort,
   GameSessionChange,
@@ -190,6 +195,30 @@ export function matchTestPort(
         inputs.map((input) => this.readMatchPair(input, signal)),
       );
     },
+    async prepareExistingRematch({ hostId, guestId, matchId }) {
+      const seats = await Promise.all(
+        [hostId, guestId].map(async (playerId) => {
+          const path = `players/${playerId}/matches/${matchId}`;
+          return { path, match: readMatchDocument(await state.getPath(path)) };
+        }),
+      );
+      if (!seats.some(({ match }) => match))
+        throw new Error("missing-rematch-record");
+      if (preserveRematchClock(seats[0]!.match, seats[1]!.match)) return;
+      for (const { path, match } of seats) {
+        if (match?.timer.state !== "running") continue;
+        await state.transactPath(path, (current) => {
+          const match = readMatchDocument(current);
+          if (!match) throw new Error("missing-rematch-record");
+          if (match.timer.state !== "running")
+            return { commit: false, decision: "unchanged" };
+          return {
+            value: writeMatchTimer(match, { state: "idle" }),
+            decision: "cleared",
+          };
+        });
+      }
+    },
     async createMatchRecords(input, signal) {
       for (const record of input.records)
         await state.transactPath(
@@ -216,6 +245,7 @@ export function matchTestPort(
           },
           signal,
         );
+      if (input.approval) await this.prepareExistingRematch(input.approval);
     },
     async applyMatchEventEffects() {
       throw new Error("unexpected-test-match-effects");

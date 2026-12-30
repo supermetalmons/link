@@ -2,7 +2,8 @@ import {
   inviteTimerEventId,
   type InviteDocument,
 } from "@mons/shared/invite-records";
-import type { SubmitMoveDependencies } from "./matchMove.ts";
+import type { RematchTimerAdmission } from "./matchStateTypes.ts";
+import type { AdmittedMove, SubmitMoveDependencies } from "./matchMove.ts";
 import {
   assertMoveWritesAllowed,
   requireActiveDurableMatchState,
@@ -10,15 +11,13 @@ import {
 import {
   getMatchStateRpc,
   unwrapMatchStateRpc,
+  unwrapAdmittedMutation,
   decodeMatchMoveResponse,
   decodeMatchSurrenderResponse,
   decodeMatchTimerStartResponse,
   decodeMatchTimerClaimResponse,
 } from "./matchStateRpc.ts";
-import type {
-  MoveInput,
-  SurrenderMatchRequest,
-} from "@mons/shared/game-sessions";
+import type { SurrenderMatchRequest } from "@mons/shared/game-sessions";
 import type {
   StartMatchTimerRequest,
   ClaimMatchVictoryByTimerRequest,
@@ -40,7 +39,7 @@ export async function canonicalMatchOperations(
   };
   return {
     submitCanonical: async (
-      request: MoveInput,
+      request: AdmittedMove,
       override?: SubmitMoveDependencies["submitCanonical"],
     ) => {
       const control = await requireActiveDurableMatchState(
@@ -50,13 +49,14 @@ export async function canonicalMatchOperations(
       );
       assertMoveWritesAllowed(control, admittedMoveRevision);
       if (override) return override(request);
-      return unwrapMatchStateRpc(
-        await getMatchStateRpc(env, request.inviteId).submitCanonicalMove({
-          ...request,
-          epoch,
-        }),
-        decodeMatchMoveResponse,
-      );
+      const result = await getMatchStateRpc(
+        env,
+        request.inviteId,
+      ).submitCanonicalMove({
+        ...request,
+        epoch,
+      });
+      return unwrapAdmittedMutation(result, decodeMatchMoveResponse);
     },
     surrenderCanonical: (request: SurrenderMatchRequest) =>
       execute(async (epoch) =>
@@ -67,22 +67,30 @@ export async function canonicalMatchOperations(
           decodeMatchSurrenderResponse,
         ),
       ),
-    startCanonical: (request: StartMatchTimerRequest) =>
+    startCanonical: (
+      request: StartMatchTimerRequest,
+      rematch?: RematchTimerAdmission,
+    ) =>
       execute(async (epoch) =>
-        unwrapMatchStateRpc(
+        (rematch ? unwrapAdmittedMutation : unwrapMatchStateRpc)(
           await getMatchStateRpc(
             env,
             request.inviteId,
-          ).startCanonicalMatchTimer({ ...request, epoch }),
+          ).startCanonicalMatchTimer({
+            ...request,
+            epoch,
+            ...(rematch && { rematch }),
+          }),
           decodeMatchTimerStartResponse,
         ),
       ),
     claimCanonical: (
       request: ClaimMatchVictoryByTimerRequest,
       inviteValue: InviteDocument,
+      rematch?: RematchTimerAdmission,
     ) =>
       execute(async (epoch) => {
-        return unwrapMatchStateRpc(
+        return (rematch ? unwrapAdmittedMutation : unwrapMatchStateRpc)(
           await getMatchStateRpc(
             env,
             request.inviteId,
@@ -90,6 +98,7 @@ export async function canonicalMatchOperations(
             ...request,
             epoch,
             eventId: inviteTimerEventId(inviteValue),
+            ...(rematch && { rematch }),
           }),
           decodeMatchTimerClaimResponse,
         );

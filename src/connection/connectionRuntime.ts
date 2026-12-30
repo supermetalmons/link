@@ -4,10 +4,11 @@ import {
   createMatchAdmission,
   type AdmittedMatch,
 } from "./matchAdmission";
-import { MoveJournals, flushMoves } from "./moveJournals";
+import { MoveJournals, flushMoves, samePlayers } from "./moveJournals";
 import type { PendingSurrender } from "./liveMatchCommands";
 import { LiveMatchSession, type LiveMatchSeed } from "./liveMatchSession";
 import { LiveMatchRound } from "./liveMatchRound";
+import { InviteMetadataState } from "./inviteMetadataState";
 import type {
   CardBackgroundId,
   MonSelectionKind,
@@ -38,7 +39,10 @@ import type {
   RemoveWaitingNavigationGameResult,
 } from "./connectionModels";
 import { withAutomatchOperationLock } from "./automatchOperationLock";
-import type { MoveDeliveryStorage } from "./moveDelivery";
+import {
+  moveDeliveryStorageKey,
+  type MoveDeliveryStorage,
+} from "./moveDelivery";
 import {
   isUnconditionalRematchEnd,
   RematchEndDelivery,
@@ -239,6 +243,40 @@ export class Connection {
   private readonly rematchEndDeliveries = new Map<string, RematchEndDelivery>();
   private readonly journals: MoveJournals;
   private readonly pendingSurrenders = new Map<string, PendingSurrender>();
+  private pruningScheduled = false;
+
+  private schedulePruning = () => {
+    if (this.pruningScheduled) return;
+    this.pruningScheduled = true;
+    queueMicrotask(this.flushPruning);
+  };
+
+  private flushPruning = () => {
+    if (!this.pruningScheduled) return;
+    this.pruningScheduled = false;
+    if (this.admission) return;
+    const active = this.activeContext;
+    const retained = new Set(this.pendingSurrenders.keys());
+    if (active?.actorUid)
+      retained.add(
+        moveDeliveryStorageKey({ ...active, playerId: active.actorUid }),
+      );
+    for (const [key, delivery] of this.rematchEndDeliveries) {
+      const { retained: pending, scope } = delivery;
+      const storageSettled = delivery.clearSettledStorage();
+      if (pending)
+        retained.add(
+          moveDeliveryStorageKey({ ...pending, playerId: pending.actorUid }),
+        );
+      else if (
+        storageSettled &&
+        (active?.loginUid !== scope.loginUid ||
+          active.inviteId !== scope.inviteId)
+      )
+        this.rematchEndDeliveries.delete(key);
+    }
+    this.journals.prune(retained);
+  };
 
   private logContextEvent(
     event: string,
@@ -255,6 +293,7 @@ export class Connection {
     const previous = this.admission;
     this.admission = null;
     previous?.cancel();
+    if (previous) this.schedulePruning();
   }
 
   private isContextActive(contextId: number, epoch: number): boolean {
@@ -342,6 +381,7 @@ export class Connection {
         profile: (uid, active) => this.getPlayerProfileWithRetry(uid, active),
         journals: this.journals,
         pendingSurrenders: this.pendingSurrenders,
+        onSurrenderSettled: this.schedulePruning,
         ensureAuthenticated: () => this.ensureAuthenticated(),
         isProfileActor: () => actorUid === this.sameProfilePlayerUid,
         ratingProfile: () =>
@@ -372,7 +412,22 @@ export class Connection {
         admission: () => (this.admission?.active() ? this.admission : null),
         cancelAdmission: () => this.cancelAdmission(),
         signIn: () => this.signIn(),
-        reconnect: () => this.connectToGame(loginUid, inviteId, false),
+        reconnect: (replacement) => {
+          if (!replacement)
+            return this.connectToGame(loginUid, inviteId, false);
+          this.reconcileSurrenders(loginUid, replacement);
+          this.disposeLiveMatch("guest-changed");
+          this.rematchEndDeliveries
+            .get(rematchEndDeliveryStorageKey({ loginUid, inviteId }))
+            ?.reconcilePlayers(replacement);
+          this.wagerClient.resetMatch();
+          this.startAdmission(
+            loginUid,
+            inviteId,
+            false,
+            new InviteMetadataState(replacement),
+          );
+        },
         onReadError: (error) => {
           const failure = classifyGameReadFailure(error);
           if (failure.kind === "missing")
@@ -408,6 +463,7 @@ export class Connection {
     this.live = null;
     this.sameProfileHydrationRequest = null;
     previous.dispose(verifiedReconnect);
+    this.schedulePruning();
     this.logContextEvent("ctx.dispose", {
       reason,
       contextId: previous.context.contextId,
@@ -646,6 +702,20 @@ export class Connection {
     this.journals = new MoveJournals({
       services,
       live: () => this.live,
+      onDetachedDrain: this.schedulePruning,
+      onRejected: (scope) => {
+        const delivery = this.getRematchEndDelivery(
+          scope.loginUid,
+          scope.inviteId,
+        );
+        const record = delivery.pending;
+        if (
+          record?.matchId === scope.matchId &&
+          record.actorUid === scope.playerId &&
+          isUnconditionalRematchEnd(record)
+        )
+          delivery.confirm();
+      },
       tokenProvider: (uid) => this.getUserBoundAuthTokenProvider(uid),
     });
     this.automatchClient = new AutomatchClient({
@@ -1537,6 +1607,7 @@ export class Connection {
         typeof this.services.navigator === "undefined" ||
         this.services.navigator.onLine,
       submit: (record) => this.submitRematchEnd(record),
+      onIdle: this.schedulePruning,
       onError: (error) =>
         this.services.console.error("Error ending rematch series:", error),
       onSettled: () => {
@@ -1551,6 +1622,7 @@ export class Connection {
       },
     });
     this.rematchEndDeliveries.set(key, delivery);
+    if (!this.admission && !delivery.pending) this.schedulePruning();
     return delivery;
   }
 
@@ -1593,6 +1665,30 @@ export class Connection {
         delivery.refresh();
       else delivery.pause();
     }
+    this.schedulePruning();
+  }
+
+  private reconcileSurrenders(
+    loginUid: string,
+    invite: InviteMetadataSnapshot,
+  ) {
+    if (!invite.guestId || !this.pendingSurrenders.size) return;
+    for (const [key, pending] of this.pendingSurrenders) {
+      if (
+        pending.scope.loginUid !== loginUid ||
+        pending.scope.inviteId !== invite.inviteId ||
+        !pending.invite.guestId ||
+        invite.revision <= pending.invite.revision
+      )
+        continue;
+      if (samePlayers(pending.invite, invite)) {
+        pending.invite = invite;
+        continue;
+      }
+      this.pendingSurrenders.delete(key);
+      pending.cancelEnd?.();
+      this.schedulePruning();
+    }
   }
 
   private reconcileRematchEnd(
@@ -1600,9 +1696,10 @@ export class Connection {
     invite: InviteMetadataSnapshot,
   ): void {
     const { inviteId } = invite;
+    this.reconcileSurrenders(loginUid, invite);
     const delivery = this.getRematchEndDelivery(loginUid, inviteId);
     const record = delivery.pending;
-    if (!record) return;
+    if (!record || !delivery.reconcilePlayers(invite)) return;
     if (!rematchSeriesEnded(invite)) {
       if (isUnconditionalRematchEnd(record)) return;
       if (
@@ -1632,7 +1729,9 @@ export class Connection {
     else delivery.refresh();
   }
 
-  private async submitRematchEnd(record: PendingRematchEnd): Promise<void> {
+  private async submitRematchEnd(
+    record: PendingRematchEnd,
+  ): Promise<void | "unpaired"> {
     const tokenProvider = this.getUserBoundAuthTokenProvider(record.loginUid);
     const currentContext = () => {
       const context = this.activeContext;
@@ -1672,6 +1771,9 @@ export class Connection {
     );
     tokenProvider.assertCurrentUser();
     const { inviteId, matchId, actorUid, operationId } = record;
+    const delivery = this.getRematchEndDelivery(record.loginUid, inviteId);
+    if (delivery.pending?.operationId !== operationId) return;
+    if (!delivery.reconcilePlayers(metadata.snapshot)) return "unpaired";
     const pending =
       record.cancelPending !== false &&
       isPendingRematchForActor(metadata.snapshot, actorUid, inviteId, matchId);
@@ -1685,7 +1787,6 @@ export class Connection {
     }
     // Older journals did not distinguish cancellation from ending a completed rematch.
     if (record.cancelPending === undefined && matchId !== inviteId) {
-      const delivery = this.getRematchEndDelivery(record.loginUid, inviteId);
       if (pending) {
         delivery.rememberCancellation(operationId);
       } else {
@@ -1706,6 +1807,7 @@ export class Connection {
           return;
       }
     }
+    if (delivery.pending?.operationId !== operationId) return;
     let response;
     try {
       response = await this.services.endRematchViaApi(
@@ -1715,6 +1817,12 @@ export class Connection {
           ...(pending && { pendingMatchId: matchId }),
         },
         tokenProvider,
+        {
+          assertCanSend() {
+            if (delivery.pending?.operationId !== operationId)
+              throw new GameplayApiError("aborted", "rematch-end-canceled");
+          },
+        },
       );
     } catch (error) {
       tokenProvider.assertCurrentUser();
@@ -1729,7 +1837,12 @@ export class Connection {
     }
     tokenProvider.assertCurrentUser();
     const context = currentContext();
-    if (context && this.live) {
+    if (
+      context &&
+      this.live &&
+      delivery.pending?.operationId === operationId &&
+      (!record.opponentUid || samePlayers(metadata.snapshot, this.live.invite))
+    ) {
       this.live.metadataState.confirmRematches(
         response.actorUid,
         response.rematches,
@@ -1750,7 +1863,8 @@ export class Connection {
     )
       return false;
     if (this.rematchSeriesEndIsIndicated()) return true;
-    if (!cancelPending) this.live?.board.prepareEnd();
+    if (!cancelPending && !this.live?.board.prepareEnd()) return false;
+    const opponentUid = this.live?.opponentId(context.actorUid);
     return this.getRematchEndDelivery(
       context.loginUid,
       context.inviteId,
@@ -1759,6 +1873,10 @@ export class Connection {
       inviteId: context.inviteId,
       matchId: context.matchId,
       actorUid: context.actorUid,
+      ...(opponentUid && {
+        opponentUid,
+        inviteRevision: this.latestInvite.revision,
+      }),
       cancelPending,
       operationId: crypto.randomUUID(),
     });
@@ -1912,32 +2030,28 @@ export class Connection {
     );
   }
 
-  private pendingRematchIndexForCurrentPlayer(
-    approvedLength: number,
-  ): number | null {
-    const actorUid = this.getSameProfilePlayerUid();
-    if (!this.latestInvite || !actorUid || this.rematchSeriesEndIsIndicated()) {
-      return null;
-    }
-    if (this.latestInvite.hostId === actorUid) {
-      return this.latestInvite.hostRematches.indices[approvedLength] ?? null;
-    }
-    if (this.latestInvite.guestId === actorUid) {
-      return this.latestInvite.guestRematches.indices[approvedLength] ?? null;
-    }
-    return null;
-  }
-
   public getRematchSeriesDescriptor(): RematchSeriesDescriptor | null {
     if (!this.live) return null;
     const { inviteId, matchId: activeMatchId } = this.live.context;
-    const approvedIndices = getApprovedRematchIndices(this.live.invite);
+    const { invite } = this.live;
+    const approvedIndices = getApprovedRematchIndices(invite);
     const latestApproved = approvedIndices.at(-1);
-    const pendingIndex = this.pendingRematchIndexForCurrentPlayer(
-      approvedIndices.length,
-    );
     const activeMatchIndex = parseInviteMatchIndex(inviteId, activeMatchId);
     const isEnded = !!this.rematchSeriesEndIsIndicated();
+    let pendingIndex: number | null = null;
+    if (
+      !isEnded &&
+      invite.hostRematches.indices.length !==
+        invite.guestRematches.indices.length
+    ) {
+      const selected = selectInviteMatch(
+        inviteId,
+        invite,
+        this.getSameProfilePlayerUid(),
+      );
+      if (selected.hasPendingProposal)
+        pendingIndex = parseInviteMatchIndex(inviteId, selected.matchId);
+    }
     const allIndices = [0, ...approvedIndices];
     if (pendingIndex !== null && pendingIndex > 0) {
       allIndices.push(pendingIndex);
@@ -2606,6 +2720,49 @@ export class Connection {
   }
 
   public connectToGame(uid: string, inviteId: string, autojoin: boolean): void {
+    this.startAdmission(uid, inviteId, autojoin);
+  }
+
+  private waitForAdmissionRetry = (delayMs: number, signal: AbortSignal) => {
+    const { services } = this;
+    services.setGameLoadStatus("retrying");
+    return new Promise<void>((resolve) => {
+      const due = Date.now() + delayMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const check = () => {
+        if (timer !== undefined) services.clearTimer(timer);
+        timer = undefined;
+        if (!signal.aborted) {
+          if (
+            services.navigator?.onLine === false ||
+            services.document?.visibilityState === "hidden"
+          )
+            return;
+          const remaining = due - Date.now();
+          if (remaining > 0) {
+            timer = services.setTimer(
+              check,
+              Math.min(remaining, 2_147_483_647),
+            );
+            return;
+          }
+        }
+        removeWake();
+        signal.removeEventListener("abort", check);
+        resolve();
+      };
+      const removeWake = this.addSocketWakeListener(check);
+      signal.addEventListener("abort", check, { once: true });
+      check();
+    });
+  };
+
+  private startAdmission(
+    uid: string,
+    inviteId: string,
+    autojoin: boolean,
+    replacement?: InviteMetadataState,
+  ): void {
     const existing =
       this.live?.context.loginUid === uid &&
       this.live.context.inviteId === inviteId
@@ -2613,7 +2770,7 @@ export class Connection {
         : null;
     if (existing?.deferAdmission()) return;
     const pendingCreation = this.pendingInviteCreation?.inviteId === inviteId;
-    const cachedMetadata = existing?.metadataState ?? null;
+    const cachedMetadata = replacement ?? existing?.metadataState ?? null;
     const epoch = this.sessionEpoch;
     this.cancelAdmission();
     const user = this.auth.currentUser;
@@ -2624,6 +2781,7 @@ export class Connection {
     } catch {
       return;
     }
+    if (!this.live) this.flushPruning();
     const moves = this.journals.beginRecovery(uid, inviteId);
     const admission = createMatchAdmission({
       user,
@@ -2631,6 +2789,24 @@ export class Connection {
       autojoin,
       tokenProvider,
       cachedMetadata,
+      resolveInvitePlayers: (incoming) => {
+        let known = incoming;
+        for (const pending of this.pendingSurrenders.values()) {
+          const { invite, scope } = pending;
+          if (
+            scope.loginUid === uid &&
+            scope.inviteId === incoming.inviteId &&
+            incoming.guestId &&
+            invite.guestId &&
+            !samePlayers(incoming, invite) &&
+            invite.revision >= known.revision
+          )
+            known = invite;
+        }
+        return known;
+      },
+      replacingGuest: !!replacement,
+      waitForRetry: this.waitForAdmissionRetry,
       presentation: () => this.getPlayerPresentation(),
       services: this.services,
       automatch: this.automatchClient,
@@ -2670,6 +2846,13 @@ export class Connection {
                 replace: true,
               });
             case "retry":
+              if (result.replacement)
+                return this.startAdmission(
+                  uid,
+                  inviteId,
+                  false,
+                  result.replacement,
+                );
               return this.connectToGame(uid, inviteId, false);
             case "unavailable":
               this.showAdmissionFailure(inviteId);
@@ -2694,6 +2877,12 @@ export class Connection {
       .finally(() => {
         if (this.admission !== admission) return;
         this.admission = null;
+        if (replacement && !this.live) {
+          if (this.auth.currentUser !== user && this.isCurrentAuthUser(uid))
+            return this.startAdmission(uid, inviteId, false, replacement);
+          this.detachMatchSession();
+        }
+        this.schedulePruning();
         if (existing?.manualJoinPending && !existing.needsRefresh)
           existing.manualJoinPending = false;
       });
@@ -2716,12 +2905,13 @@ export class Connection {
     let verifiedReconnect = false;
     let own: LiveMatchSeed["myMatch"] = null;
     if (actorUid && admitted.myMatch) {
-      const delivery = this.journals.open(
-        { inviteId, matchId, loginUid, playerId: actorUid },
-        null,
-      );
-      const readRevision = delivery ? moves.hold(delivery) : undefined;
+      const scope = { inviteId, matchId, loginUid, playerId: actorUid };
+      const delivery = this.journals.open(scope, null);
       const state = round.boardState;
+      const ready =
+        delivery?.preparePair(match, state.observedRevision) !== false;
+      const readRevision = delivery ? moves.hold(delivery) : undefined;
+      this.journals.restoreProgress(scope, match, state);
       const latest = transition?.reconnect && previous?.board.snapshot;
       if (
         delivery &&
@@ -2736,16 +2926,25 @@ export class Connection {
             : latest.guestMatch;
         if (actor) admitted = { ...admitted, match: latest, myMatch: actor };
       }
-      const decision = reconcileRound(admitted.match, state, delivery);
-      if (decision.kind === "play") {
+      const decision = ready
+        ? reconcileRound(admitted.match, state, delivery)
+        : null;
+      if (decision?.kind === "play") {
         verifiedReconnect = !!decision.game;
         if (decision.game && delivery?.needsPair)
           delivery.recordProgress(admitted.match, decision.progress);
-        own = moves.reconcile(matchId, actorUid, admitted.myMatch);
+        own = moves.reconcile(
+          matchId,
+          actorUid,
+          admitted.myMatch,
+          decision.correctedVariant,
+        );
       } else if (
-        decision.kind === "stale" &&
+        decision?.kind === "stale" &&
         !state.progress?.final &&
-        delivery
+        delivery &&
+        !delivery.rejectedBaseline &&
+        (transition?.reconnect || delivery.hasPendingMoves)
       ) {
         if (
           !delivery.hasPendingMoves ||
@@ -2764,6 +2963,8 @@ export class Connection {
     }
     if (transition?.reconnect)
       this.disposeLiveMatch("reconnect", verifiedReconnect);
+    else if (previous?.metadataState.replacesGuest(admitted.invite))
+      this.detachMatchSession();
     else this.detachMatchSession({ inviteId, loginUid });
     if (!active()) return;
     const context = this.buildRuntimeContext({

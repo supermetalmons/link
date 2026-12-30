@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import {
   canonicalMatchRpc,
   evictCanonicalMatchRoom as evictDurableObject,
@@ -54,7 +55,7 @@ const match = (
     emojiId: 1,
     aura: "none" as const,
     gameVariant: "Classic",
-    fen: "initial",
+    fen: classic.initial,
     flatMovesString: "",
     status: "",
     timer: "",
@@ -108,9 +109,10 @@ function move(
     matchId: input.matchId,
     epoch: input.epoch,
     playerId: input.playerId,
+    opponentId: input.opponentId,
     previousFlatMovesString: "",
-    flatMovesString: "a",
-    fen: "first",
+    flatMovesString: classic.first.input,
+    fen: classic.first.fen,
     ...values,
   };
 }
@@ -163,7 +165,7 @@ describe("canonical match state storage", () => {
       const replay = await store.createRecords({ ...input, records });
       expect(replay.changedMatchIds).toEqual([]);
       expect(replay.records[0]!.value).toMatchObject({
-        fen: "first",
+        fen: classic.first.fen,
       });
       const revision = store.readPair(input).revision;
       expect((await store.move(move(input))).outcome).toBe("already-applied");
@@ -186,7 +188,7 @@ describe("canonical match state storage", () => {
       ).toBeNull();
       expect(
         store.readRecord({ ...input, playerId: input.opponentId }),
-      ).toMatchObject({ fen: "initial" });
+      ).toMatchObject({ fen: classic.initial });
     });
   });
 
@@ -231,22 +233,24 @@ describe("canonical match state storage", () => {
       await store.createRecords({ ...input, records });
       await store.move(move(input));
       const cumulative = move(input, {
-        fen: "second",
-        flatMovesString: "a-b",
+        fen: classic.second.fen,
+        flatMovesString: classic.both,
         previousStates: [
-          { moveCount: 0, fen: "initial" },
-          { moveCount: 1, fen: "first" },
+          { moveCount: 0, fen: classic.initial },
+          { moveCount: 1, fen: classic.first.fen },
         ],
       });
       expect((await store.move(cumulative)).outcome).toBe("applied");
       expect(
         await store.move(
-          move(input, { previousStates: [{ moveCount: 0, fen: "initial" }] }),
+          move(input, {
+            previousStates: [{ moveCount: 0, fen: classic.initial }],
+          }),
         ),
       ).toMatchObject({
         outcome: "superseded",
-        fen: "second",
-        flatMovesString: "a-b",
+        fen: classic.second.fen,
+        flatMovesString: classic.both,
       });
       await expect(
         store.move(move(input, { flatMovesString: "other" })),
@@ -254,8 +258,8 @@ describe("canonical match state storage", () => {
       expect(store.readPair(input).playerMatch).toMatchObject({
         sessionCreation: "host-created",
         color: "white",
-        fen: "second",
-        flatMovesString: "a-b",
+        fen: classic.second.fen,
+        flatMovesString: classic.both,
       });
     });
   });
@@ -792,6 +796,7 @@ describe("canonical match state storage", () => {
         matchId,
         epoch,
         playerId: opponentId,
+        opponentId: playerId,
         previousFlatMovesString: "",
         flatMovesString: guestMatch.flatMovesString,
         fen: guestMatch.fen,
@@ -801,6 +806,7 @@ describe("canonical match state storage", () => {
         matchId,
         epoch,
         playerId,
+        opponentId,
         previousFlatMovesString: "",
         flatMovesString: hostMatch.flatMovesString + "-l4,7;l3,8",
         fen: game.toFen(),
@@ -978,7 +984,7 @@ describe("canonical match state storage", () => {
           claims: claim ? [{ matchId, value: claim }] : [],
         });
         storage.sql.exec(
-          "INSERT INTO match_state_revisions_canonical VALUES (?, 2)",
+          "INSERT INTO match_state_revisions_canonical(match_id,revision) VALUES (?, 2)",
           matchId,
         );
       });
@@ -1287,7 +1293,7 @@ describe("canonical match state storage", () => {
         claims: [{ matchId, value: pending }],
       });
       storage.sql.exec(
-        "INSERT INTO match_state_revisions_canonical VALUES (?, 2)",
+        "INSERT INTO match_state_revisions_canonical(match_id,revision) VALUES (?, 2)",
         matchId,
       );
     });
@@ -2029,7 +2035,7 @@ describe("canonical match state storage", () => {
         claims: [{ matchId, value: claim }],
       });
       storage.sql.exec(
-        "INSERT INTO match_state_revisions_canonical VALUES (?, 2)",
+        "INSERT INTO match_state_revisions_canonical(match_id,revision) VALUES (?, 2)",
         matchId,
       );
     });
@@ -2074,8 +2080,8 @@ describe("canonical match state storage", () => {
             playerId === input.playerId
               ? {
                   ...value,
-                  fen: "first",
-                  flatMovesString: "a",
+                  fen: classic.first.fen,
+                  flatMovesString: classic.first.input,
                   timer: MATCH_TIMER_TERMINAL,
                 }
               : value,
@@ -2101,9 +2107,9 @@ describe("canonical match state storage", () => {
       await expect(
         store.move(
           move(input, {
-            previousFlatMovesString: "a",
-            flatMovesString: "a-b",
-            fen: "second",
+            previousFlatMovesString: classic.first.input,
+            flatMovesString: classic.both,
+            fen: classic.second.fen,
           }),
         ),
       ).rejects.toThrow("match-move-finished");

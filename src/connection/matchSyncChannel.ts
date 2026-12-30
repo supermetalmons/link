@@ -20,7 +20,7 @@ import {
 } from "./snapshotChannel";
 
 const MAX_BUFFERED_DELTAS = 64;
-const RESULT_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
+const REPAIR_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
 
 type MatchRead = "refresh" | "recovery";
 
@@ -29,11 +29,15 @@ type MatchSyncChannelDependencies = SnapshotChannelContext<MatchSyncUpdate> & {
   matchId: string;
   requiredPlayerIds: () => Iterable<string>;
   needsBoardRepair?: () => boolean;
-  awaitingResult?: () => boolean;
+  awaitingCorrection?: () => boolean;
   onRepairStalled?: (stalled: boolean) => void;
   initialSnapshot?: MatchSyncSnapshot;
   readMatches: (signal: AbortSignal) => Promise<ReadMatchSyncResponse>;
-  onSnapshot: (snapshot: MatchSyncSnapshot, retry?: boolean) => void;
+  onSnapshot: (
+    snapshot: MatchSyncSnapshot,
+    retry?: boolean,
+    unsealed?: MatchSyncSnapshot,
+  ) => void;
 };
 
 class MatchSyncState {
@@ -134,11 +138,11 @@ export class MatchSyncChannel extends SnapshotChannel<
     let retryAt = 0;
     let stalled = false;
     let retrying = false;
-    const waitingForResult = () =>
+    const waitingForCorrection = () =>
       !state.needsRepair &&
       !!state.latest?.hostMatch &&
       !!state.latest.guestMatch &&
-      dependencies.awaitingResult?.() === true;
+      dependencies.awaitingCorrection?.() === true;
     const setStalled = (next: boolean) => {
       if (stalled === next) return;
       stalled = next;
@@ -152,8 +156,8 @@ export class MatchSyncChannel extends SnapshotChannel<
     };
     const backOff = () => {
       if (++repeats < 2) return;
-      const index = Math.min(repeats - 2, RESULT_RETRY_DELAYS_MS.length - 1);
-      retryAt = now() + RESULT_RETRY_DELAYS_MS[index]!;
+      const index = Math.min(repeats - 2, REPAIR_RETRY_DELAYS_MS.length - 1);
+      retryAt = now() + REPAIR_RETRY_DELAYS_MS[index]!;
       setStalled(true);
     };
     const matches = (value: Pick<MatchSyncSnapshot, "inviteId" | "matchId">) =>
@@ -162,6 +166,7 @@ export class MatchSyncChannel extends SnapshotChannel<
     const deliver = (
       update: MatchSyncSnapshot | MatchSyncUpdate,
       read?: MatchRead,
+      unsealed?: MatchSyncSnapshot,
     ) => {
       const value =
         "type" in update && update.type === "snapshot"
@@ -172,9 +177,14 @@ export class MatchSyncChannel extends SnapshotChannel<
       const snapshot = state.accept(value, read);
       const unchanged = snapshot !== null && snapshot === previous;
       const retry = read === "refresh" && retrying;
-      if (snapshot) dependencies.onSnapshot(snapshot, retry && unchanged);
+      if (snapshot)
+        dependencies.onSnapshot(
+          snapshot,
+          retry && unchanged,
+          state.needsRepair ? undefined : unsealed,
+        );
       if (!this.isActive()) return;
-      if (!waitingForResult() || (snapshot && !unchanged)) {
+      if (!waitingForCorrection() || (snapshot && !unchanged)) {
         const delayed = retryAt > 0;
         reset();
         if (!read && delayed) this.scheduleRefresh();
@@ -225,7 +235,7 @@ export class MatchSyncChannel extends SnapshotChannel<
       readError: (error) => {
         if (retrying) {
           retrying = false;
-          if (waitingForResult()) setStalled(true);
+          if (waitingForCorrection()) setStalled(true);
         }
         return error instanceof MatchSyncApiError
           ? error
@@ -237,7 +247,11 @@ export class MatchSyncChannel extends SnapshotChannel<
         if (!response) return deliver(update);
         const current =
           delivery.requestGeneration === (state.latest?.revision ?? -1);
-        deliver(update, current ? "refresh" : "recovery");
+        deliver(
+          update,
+          current ? "refresh" : "recovery",
+          current && response.unsealed ? response.snapshot : undefined,
+        );
       },
     });
     this.acceptRecovery = (snapshot, readRevision) => {
@@ -251,7 +265,7 @@ export class MatchSyncChannel extends SnapshotChannel<
         !this.isActive() ||
         !dependencies.isOnline() ||
         !stalled ||
-        !waitingForResult()
+        !waitingForCorrection()
       )
         return;
       reset();

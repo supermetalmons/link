@@ -40,6 +40,8 @@ const {
   joinInviteViaApi,
   ensureMatchViaApi,
   proposeRematchViaApi,
+  endRematchViaApi,
+  surrenderMatchViaApi,
 } = await import("../src/services/gameplayApi.ts");
 
 /**
@@ -527,6 +529,648 @@ test("a loaded game remains available while wagers are unknown and rejects wager
   assert.equal(h.wager(), null);
   h.instance.detachFromMatchSession();
 });
+
+for (const scenario of [
+  "timeout",
+  "offline",
+  "rate limit",
+  "session renewal",
+  "account switch",
+  "navigate",
+  "forbidden",
+  "exhausted",
+]) {
+  test(`replacement admission handles ${scenario} after the old channel closes`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+    const next = response(snapshot({ revision: 4, guestId: "next-guest" }));
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 1) return response(snapshot());
+        if (scenario === "exhausted")
+          throw new TypeError("network unavailable");
+        if (attempt !== 2) return next;
+        if (scenario === "rate limit")
+          throw new GameBootstrapApiError("http-429", 429, 60_000);
+        if (scenario === "forbidden")
+          throw new GameBootstrapApiError("http-403", 403);
+        throw new GameBootstrapApiError("timeout");
+      },
+    });
+    t.after(h.instance.subscribeToAuthChanges(() => {}));
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const channel = required(h.channel());
+    channel.emit(next.snapshot);
+    await settle();
+    assert.equal(channel.stops, 1);
+    assert.equal(h.instance.canSendMove("invite"), false);
+    assert.equal(h.context(), null);
+    assert.equal(h.events.bootstrapReads.length, 2);
+    if (scenario === "forbidden") {
+      t.mock.timers.tick(60_000);
+      await settle();
+      assert.equal(h.events.ui.at(-1), "load-failed");
+      assert.equal(h.events.bootstrapReads.length, 2);
+      return;
+    }
+    assert.equal(h.events.ui.at(-1), "retrying");
+    if (scenario === "navigate" || scenario === "account switch") {
+      if (scenario === "navigate") h.instance.detachFromMatchSession();
+      else h.authChange({ uid: "other" });
+      h.wake();
+      t.mock.timers.tick(60_000);
+      await settle();
+      assert.equal(h.events.bootstrapReads.length, 2);
+      assert.equal(h.events.bootstrapReads[1]?.signal?.aborted, true);
+      assert.equal(h.context(), null);
+      return;
+    }
+    if (scenario === "exhausted") {
+      for (let index = 0; index < 6; index++) {
+        t.mock.timers.tick(60_000);
+        await settle();
+      }
+      assert.equal(h.events.bootstrapReads.length, 5);
+      assert.equal(h.events.ui.at(-1), "load-failed");
+      return;
+    }
+    if (scenario === "session renewal") {
+      h.authChange({ uid: "login", generation: "refreshed" });
+      t.mock.timers.tick(1_000);
+    } else if (scenario === "offline") {
+      const { navigator } = h.instance["services"];
+      Object.assign(navigator, { onLine: false });
+      t.mock.timers.tick(30_000);
+      await settle();
+      assert.equal(h.events.bootstrapReads.length, 2);
+      Object.assign(navigator, { onLine: true });
+      h.wake();
+    } else if (scenario === "rate limit") {
+      h.wake();
+      t.mock.timers.tick(59_999);
+      await settle();
+      assert.equal(h.events.bootstrapReads.length, 2);
+      t.mock.timers.tick(1);
+    } else t.mock.timers.tick(1_000);
+    await settle();
+    assert.equal(h.instance.getOpponentId(), "next-guest");
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.equal(h.events.bootstrapReads.length, 3);
+    assert.ok(!h.events.ui.includes("load-failed"));
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+test("a finished journal without player IDs requires a matching unsealed room read and two verified positions", async (t) => {
+  const scope = {
+    loginUid: "login",
+    inviteId: "invite",
+    matchId: "invite",
+    playerId: "host",
+  };
+  const key = moveDeliveryStorageKey(scope);
+  const saved = JSON.stringify({
+    version: 1,
+    scope,
+    pending: [],
+    finished: true,
+    confirmed: { fen: confirmed.fen, flatMovesString: firstMove },
+  });
+  const records = new Map([[key, saved]]);
+  const h = harness({
+    records,
+    initial: response(snapshot({ revision: 3, guestId: "new-guest" })),
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const channel = required(h.events.matches.at(-1)).options;
+  const current = required(channel.initialSnapshot);
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  channel.onSnapshot(current);
+  channel.onSnapshot(current, false, { ...current, revision: 2 });
+  channel.onSnapshot(current, false, { ...current, guestPlayerId: "other" });
+  const inconsistent = {
+    ...current,
+    revision: 4,
+    guestMatch: { ...required(current.guestMatch), fen: alternative.fen },
+  };
+  channel.onSnapshot(inconsistent, false, inconsistent);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(records.get(key), saved);
+  const corrected = { ...current, revision: 5 };
+  channel.onSnapshot(corrected, false, corrected);
+  assert.equal(h.instance.isAwaitingMatchResult(), false);
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.equal(h.currentMatch()?.flatMovesString, "");
+  assert.equal(records.has(key), false);
+});
+
+for (const guestId of ["guest", null]) {
+  test(`guest replacement backs off during repeated reads of ${guestId ? "the previous guest" : "a vacant seat"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+    const current = response(snapshot({ revision: 4, guestId: "replacement" }));
+    const stale = response(snapshot({ revision: 2, guestId }));
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 1) return response();
+        return Date.now() < 10_500 ? stale : current;
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    required(h.channel()).emit(current.snapshot);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 3);
+    assert.equal(h.events.ui.at(-1), "retrying");
+    assert.equal(h.context(), null);
+    t.mock.timers.tick(999);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 3);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 4);
+    assert.equal(h.instance.getOpponentId(), "replacement");
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+test("guest replacement keeps the verified guest through stale snapshots after restoring a missing seat", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const original = response(snapshot());
+  const current = response(snapshot({ revision: 4, guestId: "replacement" }));
+  const h = harness({
+    read: async (attempt) =>
+      attempt === 2 || attempt >= 5 ? current : original,
+    readMatch: (attempt) => (attempt === 2 ? null : match),
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  required(h.channel()).emit(current.snapshot);
+  await settle();
+  assert.equal(h.events.ensuredMatches.length, 1);
+  assert.equal(h.context(), null);
+  assert.equal(h.events.ui.at(-1), "retrying");
+  t.mock.timers.tick(1_000);
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 5);
+  assert.equal(h.events.ensuredMatches.length, 1);
+  assert.equal(h.instance.getOpponentId(), "replacement");
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.deepEqual(h.events.errors, []);
+});
+
+test("guest replacement waits for a current board and ignores late updates from the old guest", async (t) => {
+  const gate = deferred();
+  const old = response(snapshot({ revision: 2 }));
+  const next = response(snapshot({ revision: 4, guestId: "new-guest" }));
+  const h = harness({
+    wagers: {},
+    read: async (attempt) => {
+      if (attempt === 2) await gate.promise;
+      return attempt > 2 ? next : old;
+    },
+  });
+  t.after(() => h.instance.detachFromProfileSession());
+  await h.connect();
+  const original = required(h.channel());
+  required(h.wagerChannel()).emit(
+    wagerSnapshot(3, { invite: proposalState(4) }),
+  );
+  original.emit({ ...next.snapshot, revision: 1 });
+  original.emit({ ...next.snapshot, revision: 2 });
+  assert.equal(h.events.bootstrapReads.length, 1);
+  assert.equal(h.instance.getOpponentId(), "guest");
+  original.emit(next.snapshot);
+  await settle();
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(h.wager(), null);
+  gate.resolve();
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 3);
+  assert.equal(h.events.matches.length, 2);
+  original.emit({ ...old.snapshot, revision: 6 });
+  assert.equal(h.instance.getOpponentId(), "new-guest");
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.deepEqual(h.events.errors, []);
+  h.instance.detachFromMatchSession();
+});
+
+for (const source of ["reconnect", "metadata"]) {
+  test(`a newer guest on ${source} replaces the live pairing without inheriting its board, wagers or series`, async (t) => {
+    const h = harness({
+      initial: response(
+        snapshot({ hostRematches: { state: "ended", indices: [] } }),
+      ),
+      wagers: {},
+      readMatch: (attempt) => (attempt === 1 ? confirmed : match),
+    });
+    t.after(() => h.instance.detachFromProfileSession());
+    await h.connect();
+    const original = required(h.channel());
+    required(h.wagerChannel()).emit(
+      wagerSnapshot(3, { invite: proposalState(4) }),
+    );
+    assert.deepEqual(h.wager(), proposalState(4));
+    const next = response(snapshot({ revision: 4, guestId: "another-guest" }));
+    h.setResponse(next);
+    if (source === "reconnect") await h.connect();
+    else original.emit(next.snapshot);
+    await settle();
+    const latest = required(h.events.matches.at(-1)).options;
+    assert.equal(latest.initialSnapshot?.guestPlayerId, "another-guest");
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.equal(original.stops, 1);
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    assert.equal(h.wager(), null);
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(h.events.errors, []);
+    h.instance.detachFromMatchSession();
+  });
+}
+
+for (const prior of ["move", "surrender"]) {
+  test(`immediate readmission with a new guest drops the previous guest's confirmed ${prior}`, async () => {
+    const h = harness({
+      surrender: async () => ({ ok: true }),
+    });
+    await h.connect();
+    if (prior === "move") {
+      const { options } = required(h.events.matches.at(-1));
+      options.onSnapshot({
+        ...required(options.initialSnapshot),
+        hostMatch: whiteOpening(["l10,5;l9,4"]),
+        revision: 3,
+      });
+      await settle();
+      assert.equal(h.currentMatch()?.flatMovesString, "l10,5;l9,4");
+    } else {
+      assert.equal(h.instance.surrender(), true);
+      await settle();
+      assert.equal(h.currentMatch()?.status, "surrendered");
+    }
+    h.instance.detachFromMatchSession();
+    h.setResponse(
+      response(snapshot({ revision: 4, guestId: "another-guest" })),
+    );
+    await h.connect();
+    assert.equal(h.currentMatch()?.status, "active");
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(h.events.errors, []);
+    h.instance.detachFromMatchSession();
+  });
+}
+
+test("fresh replacement metadata cancels End Match while its older read and the replacement bootstrap are in flight", async (t) => {
+  const endRead = deferred();
+  const admission = deferred();
+  const old = response(snapshot({ revision: 3 }));
+  const replacement = response(
+    snapshot({ revision: 4, guestId: "replacement" }),
+  );
+  let posts = 0;
+  const h = harness({
+    read: async (attempt) => {
+      if (attempt === 2) await endRead.promise;
+      if (attempt >= 3) {
+        await admission.promise;
+        return replacement;
+      }
+      return old;
+    },
+    end: async ({ inviteId }) => {
+      posts++;
+      return {
+        ok: true,
+        inviteId,
+        actorUid: "host",
+        rematches: { state: "ended", indices: [] },
+      };
+    },
+  });
+  t.after(() => {
+    endRead.resolve();
+    admission.resolve();
+    h.instance.detachFromMatchSession();
+  });
+  await h.connect();
+  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  await settle();
+  assert.equal(h.events.reads.length, 2);
+  required(h.channel()).emit(replacement.snapshot);
+  await settle();
+  assert.equal(h.context(), null);
+  endRead.resolve();
+  await settle();
+  assert.equal(posts, 0);
+  assert.equal(h.pendingEnd(), null);
+  admission.resolve();
+  await settle();
+  assert.equal(h.instance.getOpponentId(), "replacement");
+  assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
+});
+
+for (const command of ["end", "surrender"]) {
+  test(`a replacement guest cancels ${command} while the HTTP token is loading`, async (t) => {
+    const token = deferred();
+    const next = response(snapshot({ revision: 2, guestId: "replacement" }));
+    const h = harness({});
+    const fetch = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({
+        ok: true,
+        inviteId: "invite",
+        matchId: "invite",
+        actorUid: "host",
+        rematches: { state: "ended", indices: [] },
+      }),
+    );
+    t.after(() => {
+      token.resolve();
+      h.instance.detachFromMatchSession();
+    });
+    const getToken = t.mock.fn(async () => {
+      await token.promise;
+      return "fixture-token";
+    });
+    const services = h.instance["services"];
+    services.surrenderMatchViaApi = (request, _provider, options) =>
+      surrenderMatchViaApi(request, getToken, options);
+    services.endRematchViaApi = (request, _provider, options) =>
+      endRematchViaApi(request, getToken, options);
+    await h.connect();
+    assert.equal(
+      command === "end"
+        ? h.instance.sendEndMatchIndicator()
+        : h.instance.surrender(),
+      true,
+    );
+    await settle();
+    assert.equal(getToken.mock.callCount(), 1);
+    h.setResponse(next);
+    required(h.channel()).emit(next.snapshot);
+    token.resolve();
+    await settle();
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(h.instance.getOpponentId(), "replacement");
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const staleRevision of [1, 3, 4]) {
+  test(`queued surrender survives conflicting revision ${staleRevision} until the original guest is readmitted`, async (t) => {
+    const ack = deferred(),
+      fresh = deferred();
+    const current = response(snapshot({ revision: 4 }));
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 1) return response(snapshot({ revision: 3 }));
+        if (attempt === 2)
+          return response(
+            snapshot({ revision: staleRevision, guestId: "stale-guest" }),
+          );
+        if (attempt === 3) await fresh.promise;
+        return current;
+      },
+      readMatch: (attempt) => (attempt >= 3 ? confirmed : match),
+      submitMove: async ({ inviteId, matchId, playerId }) => {
+        await ack.promise;
+        return {
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        };
+      },
+      surrender: async () => ({ ok: true }),
+    });
+    t.after(() => {
+      fresh.resolve();
+      ack.resolve();
+      h.instance.detachFromMatchSession();
+    });
+    await h.connect();
+    h.instance.sendMove(firstMove, confirmed.fen, "invite");
+    assert.equal(h.instance.surrender(), true);
+    await settle();
+    required(h.channel()).emit(current.snapshot);
+    h.instance.detachFromMatchSession();
+    await h.connect();
+    assert.equal(h.instance["pendingSurrenders"].size, 1);
+    assert.equal(h.context(), null);
+    fresh.resolve();
+    ack.resolve();
+    await settle();
+    assert.equal(h.instance.getOpponentId(), "guest");
+    assert.equal(h.events.surrenders.length, 1);
+    const board = required(h.events.matches.at(-1)).options;
+    board.onSnapshot({
+      ...required(board.initialSnapshot),
+      revision: 5,
+      hostMatch: { ...confirmed, status: "surrendered" },
+    });
+    assert.equal(h.currentMatch()?.status, "surrendered");
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+test("readmission backs off when successive bootstraps show an older guest than a queued surrender", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const ack = deferred();
+  const current = response(snapshot({ revision: 4 }));
+  let reads = 0;
+  let moved = false;
+  const h = harness({
+    read: async () => {
+      reads++;
+      if (reads === 4) throw new GameBootstrapApiError("http-429", 429, 2_000);
+      return reads === 1 || reads >= 5
+        ? current
+        : response(snapshot({ revision: 1, guestId: "old-guest" }));
+    },
+    readMatch: () => (moved ? confirmed : match),
+    submitMove: async ({ inviteId, matchId, playerId }) => {
+      await ack.promise;
+      return {
+        ok: true,
+        inviteId,
+        matchId,
+        actorUid: playerId,
+        outcome: "applied",
+      };
+    },
+  });
+  t.after(() => {
+    ack.resolve();
+    h.instance.detachFromMatchSession();
+  });
+  await h.connect();
+  h.instance.sendMove(firstMove, confirmed.fen, "invite");
+  assert.equal(h.instance.surrender(), true);
+  h.instance.detachFromMatchSession();
+  await h.connect();
+  assert.equal(reads, 3);
+  assert.equal(h.events.ui.at(-1), "retrying");
+  h.wake();
+  t.mock.timers.tick(999);
+  await settle();
+  assert.equal(reads, 3);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(reads, 4);
+  assert.equal(h.context(), null);
+  h.wake();
+  t.mock.timers.tick(1_999);
+  await settle();
+  assert.equal(reads, 4);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(reads, 5);
+  assert.equal(h.events.surrenders.length, 0);
+  moved = true;
+  ack.resolve();
+  await settle();
+  assert.equal(h.events.surrenders.length, 1);
+  assert.equal(h.instance.getOpponentId(), "guest");
+  assert.deepEqual(h.events.errors, []);
+});
+
+for (const sent of [false, true]) {
+  test(`replacement metadata retires a ${sent ? "dispatched" : "queued"} surrender before the new board arrives`, async (t) => {
+    const gate = deferred();
+    const ack = deferred();
+    const next = response(snapshot({ revision: 2, guestId: "another-guest" }));
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 1) return response();
+        await gate.promise;
+        return next;
+      },
+      submitMove: async ({ inviteId, matchId, playerId }) => {
+        if (!sent) await ack.promise;
+        return {
+          ok: true,
+          outcome: "applied",
+          inviteId,
+          matchId,
+          actorUid: playerId,
+        };
+      },
+      surrender: async () => {
+        await ack.promise;
+        return { ok: true };
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    h.instance.sendMove(firstMove, confirmed.fen, "invite");
+    assert.equal(h.instance.surrender(), true);
+    await settle();
+    assert.equal(h.events.surrenders.length, Number(sent));
+    required(h.channel()).emit(next.snapshot);
+    await settle();
+    assert.equal(h.context(), null);
+    ack.resolve();
+    await settle();
+    assert.equal(h.events.surrenders.length, Number(sent));
+    assert.equal(h.instance["journals"]["confirmedSurrenders"].size, 0);
+    gate.resolve();
+    await settle();
+    assert.equal(h.currentMatch()?.status, "active");
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const timing of ["during admission", "after admission", "after detach"]) {
+  test(`a host surrender acknowledged ${timing} cannot finish a game with a replacement guest`, async () => {
+    const ack = deferred();
+    const read = deferred();
+    const h = harness({
+      readMatch: async (attempt) => {
+        if (attempt === 1) return confirmed;
+        if (timing === "during admission") await read.promise;
+        return match;
+      },
+      surrender: async () => {
+        await ack.promise;
+        return { ok: true };
+      },
+    });
+    await h.connect();
+    assert.equal(h.instance.surrender(), true);
+    await settle();
+    assert.equal(h.events.surrenders.length, 1);
+    h.instance.detachFromMatchSession();
+    h.setResponse(
+      response(snapshot({ revision: 4, guestId: "another-guest" })),
+    );
+    await h.connect();
+    assert.equal(h.context() === null, timing === "during admission");
+    if (timing === "after detach") h.instance.detachFromMatchSession();
+    ack.resolve();
+    await settle();
+    read.resolve();
+    await settle();
+    assert.equal(h.instance["pendingSurrenders"].size, 0);
+    assert.equal(h.instance["journals"]["confirmedSurrenders"].size, 0);
+    assert.equal(h.events.bootstrapReads.length, 2);
+    if (timing === "after detach") await h.connect();
+    assert.equal(h.currentMatch()?.status, "active");
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(h.events.errors, []);
+    h.instance.detachFromMatchSession();
+  });
+}
+
+for (const same of [false, true]) {
+  test(`a surrender acknowledged while unpaired is scoped to the original guest when ${same ? "that guest returns" : "a replacement joins"}`, async () => {
+    const ack = deferred();
+    const h = harness({
+      readMatch: (attempt) => (attempt === 1 && !same ? confirmed : match),
+      surrender: async () => {
+        await ack.promise;
+        return { ok: true };
+      },
+    });
+    await h.connect();
+    const initial = required(
+      required(h.events.matches[0]).options.initialSnapshot,
+    );
+    assert.equal(h.instance.surrender(), true);
+    await settle();
+    h.instance.detachFromMatchSession();
+    h.setResponse(response(snapshot({ guestId: null })));
+    await h.connect();
+    ack.resolve();
+    await settle();
+    const guestId = same ? "guest" : "another-guest";
+    const paired = snapshot({ revision: 4, guestId });
+    h.setResponse(response(paired));
+    required(h.channel()).emit(paired);
+    await settle();
+    required(h.events.matches.at(-1)).options.onSnapshot({
+      ...initial,
+      revision: 4,
+      guestPlayerId: guestId,
+      hostMatch: match,
+    });
+    assert.equal(h.currentMatch()?.status, same ? "surrendered" : "active");
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    assert.equal(h.instance.canSendMove("invite"), !same);
+    assert.equal(
+      h.instance["journals"]["confirmedSurrenders"].size,
+      same ? 1 : 0,
+    );
+    assert.deepEqual(h.events.errors, []);
+    h.instance.detachFromMatchSession();
+  });
+}
 
 for (const echo of [false, true]) {
   test(`bootstrap reconciliation retains an in-flight acknowledgment${echo ? " followed by a newer live update" : ""}`, async () => {
@@ -3562,7 +4206,8 @@ test("approval retires a delayed cancellation before a later end of the complete
   h.instance.detachFromMatchSession();
 });
 
-test("end intent is durable before optimistic Finished and survives busy rejection and reload", async () => {
+test("end intent is durable before optimistic Finished and survives busy rejection and reload", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").EndRematchResponse>} */
   const pending = deferred();
   const records = new Map();
@@ -3607,6 +4252,9 @@ test("end intent is durable before optimistic Finished and survives busy rejecti
   await reloaded.connect();
   assert.ok(reloaded.events.ui.includes("ended"));
   assert.equal(reloaded.instance.rematchSeriesEndIsIndicated(), true);
+  assert.equal(resumedRequest, undefined);
+  reloaded.setResponse(response(snapshot({ revision: 2 })));
+  t.mock.timers.tick(1_000);
   await settle();
   assert.deepEqual(resumedRequest, originalRequest);
   required(resumed.resolve)({
@@ -3723,6 +4371,138 @@ test("accepted end survives navigation without finishing the replacement invite"
   assert.equal(required(h.channel()).refreshes, 0);
   h.instance.detachFromMatchSession();
 });
+
+for (const [gap, guestId] of /** @type {const} */ ([
+  ["guest", "guest"],
+  [null, "guest"],
+  ["guest", "another-guest"],
+])) {
+  test(`detached End Match retries a ${gap ? "stale" : "missing"} guest without a wake (${guestId})`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+    const posts = /** @type {string[]} */ ([]);
+    const h = harness({
+      read: async (attempt) =>
+        response(
+          snapshot({
+            revision: attempt === 1 ? 2 : attempt === 2 ? 1 : 3,
+            guestId: attempt === 1 ? "guest" : attempt === 2 ? gap : guestId,
+          }),
+        ),
+      end: async ({ operationId, inviteId }) => {
+        posts.push(operationId);
+        return {
+          ok: true,
+          inviteId,
+          actorUid: "host",
+          rematches: { state: "ended", indices: [] },
+        };
+      },
+    });
+    await h.connect();
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    const { operationId } = required(h.pendingEnd());
+    h.instance.detachFromMatchSession();
+    await settle();
+    assert.equal(h.events.reads.length, 2);
+    t.mock.timers.tick(1000);
+    await settle();
+    t.mock.timers.tick(60_000);
+    await settle();
+    assert.equal(h.events.reads.length, 3);
+    assert.deepEqual(posts, guestId === "guest" ? [operationId] : []);
+    assert.equal(h.pendingEnd(), null);
+    assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const [gap, guestId] of /** @type {const} */ ([
+  [null, "guest"],
+  [null, "another-guest"],
+  ["previous-guest", "guest"],
+])) {
+  test(`End Match rechecks a ${gap ? "stale" : "missing"} guest on wake with ${guestId}`, async () => {
+    let requests = 0;
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 1) return response(snapshot({ revision: 2 }));
+        return response(
+          snapshot({
+            revision: attempt === 2 ? 1 : attempt,
+            guestId: attempt === 2 ? gap : guestId,
+          }),
+        );
+      },
+      end: async () => {
+        requests++;
+        return {
+          ok: true,
+          inviteId: "invite",
+          actorUid: "host",
+          rematches: { state: "ended", indices: [] },
+        };
+      },
+    });
+    await h.connect();
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    await settle();
+    assert.equal(requests, 0);
+    assert.equal(h.pendingEnd()?.opponentUid, "guest");
+    h.instance.detachFromMatchSession();
+    h.wake();
+    await settle();
+    assert.equal(requests, guestId === "guest" ? 1 : 0);
+    assert.equal(h.pendingEnd(), null);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+for (const phase of ["metadata", "response", "reload"]) {
+  test(`End Match cannot carry over to a replacement guest during ${phase}`, async () => {
+    const wait = deferred();
+    const initial = response(snapshot());
+    const replacement = response(
+      snapshot({ guestId: "new-guest", revision: 3 }),
+    );
+    let requests = 0;
+    const end = async () => {
+      requests++;
+      if (phase === "response") await wait.promise;
+      return {
+        ok: /** @type {const} */ (true),
+        inviteId: "invite",
+        actorUid: "host",
+        rematches: { state: /** @type {const} */ ("ended"), indices: [] },
+      };
+    };
+    const h = harness({
+      read: async (attempt) => {
+        if (attempt === 2 && phase !== "response") await wait.promise;
+        return attempt <= 2 ? initial : replacement;
+      },
+      end,
+    });
+    await h.connect();
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    await settle();
+    assert.equal(requests, phase === "response" ? 1 : 0);
+    h.instance.detachFromMatchSession();
+    const next =
+      phase === "reload"
+        ? harness({ initial: replacement, records: new Map(h.records), end })
+        : h;
+    await next.connect();
+    if (phase !== "reload") wait.resolve();
+    next.wake();
+    await settle();
+    assert.equal(requests, phase === "response" ? 1 : 0);
+    assert.equal(next.pendingEnd(), null);
+    assert.equal(next.instance.rematchSeriesEndIsIndicated(), false);
+    assert.equal(next.instance.canSendMove("invite"), true);
+    assert.deepEqual(next.events.errors, []);
+    next.instance.detachFromMatchSession();
+  });
+}
 
 test("auth replacement retains the original pending end without changing the new account's invite", async () => {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").EndRematchResponse>} */

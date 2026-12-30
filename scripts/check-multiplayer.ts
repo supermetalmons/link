@@ -7,9 +7,11 @@ import {
 } from "@mons/shared/game-socket";
 import {
   isProposeRematchResponse,
+  isSocketMoveReply,
   isSurrenderMatchResponse,
 } from "@mons/shared/game-sessions";
 import { requireUnfilteredTests } from "../test/support/requireUnfilteredTests.ts";
+import { withinDeadline } from "../test/support/gameData.ts";
 import {
   runMultiplayer,
   type MultiplayerRound,
@@ -63,6 +65,37 @@ async function reconnect(page: Page, inviteId: string) {
     }),
     "Reconnected player did not recover the committed revision",
   );
+}
+
+async function holdIncorrectPosition(page: Page, initialFen: string) {
+  return page.evaluateHandle((fen) => {
+    const send = WebSocket.prototype.send;
+    const held = Promise.withResolvers<() => Promise<unknown>>();
+    WebSocket.prototype.send = function (data) {
+      if (typeof data !== "string" || !data.startsWith("{"))
+        return send.call(this, data);
+      const frame = JSON.parse(data);
+      if (frame.type !== "move") return send.call(this, data);
+      WebSocket.prototype.send = send;
+      frame.command.actions[0][1] = fen;
+      held.resolve(
+        () =>
+          new Promise((resolve) => {
+            const receive = (event: MessageEvent) => {
+              if (typeof event.data !== "string" || !event.data.startsWith("{"))
+                return;
+              const reply = JSON.parse(event.data);
+              if (reply.type !== "move-result" || reply.id !== frame.id) return;
+              this.removeEventListener("message", receive);
+              resolve(reply);
+            };
+            this.addEventListener("message", receive);
+            send.call(this, JSON.stringify(frame));
+          }),
+      );
+    };
+    return async () => (await held.promise)();
+  }, initialFen);
 }
 
 async function playRematch({
@@ -125,10 +158,33 @@ async function playRematch({
     ]);
   const start = '[x="500"][y="1000"]';
   const destination = '[x="400"][y="900"]';
+  const play = async () => {
+    await nextWhite.locator(".board-rect" + start).click();
+    await nextWhite.locator(".board-rect" + destination).click();
+  };
   await waitForDrainer(start, '[x="500"][y="0"]');
-  await nextWhite.locator(".board-rect" + start).click();
-  await nextWhite.locator(".board-rect" + destination).click();
-  await waitForDrainer(destination, '[x="600"][y="100"]');
+  const release = await holdIncorrectPosition(nextWhite, first.fen);
+  await play();
+  await nextWhite.locator(drainer + destination).waitFor();
+  assert.equal(await spectator.locator(drainer + start).count(), 1);
+  const reply = await withinDeadline(
+    release.evaluate((send) => send()),
+    5000,
+  );
+  await release.dispose();
+  assert(isSocketMoveReply(reply) && !reply.result.ok);
+  assert.equal(reply.result.message, "match-move-illegal");
+  await waitForDrainer(start, '[x="500"][y="0"]');
+  for (const reload of [false, true]) {
+    await play();
+    await waitForDrainer(destination, '[x="600"][y="100"]');
+    if (reload) {
+      await nextWhite.reload({ waitUntil: "domcontentloaded" });
+      await waitForDrainer(destination, '[x="600"][y="100"]');
+    }
+    await button(nextWhite, "Undo").click();
+    await waitForDrainer(start, '[x="500"][y="0"]');
+  }
   await rounds(spectator).first().click();
   await resignation(spectator).waitFor();
 }
@@ -206,7 +262,7 @@ async function main() {
 if (import.meta.main) {
   requireUnfilteredTests("The local multiplayer check");
   let started = false;
-  await test("local multiplayer recovers a dropped acknowledgement, reconnects and plays a rematch", () => {
+  await test("local multiplayer verifies retry, rejection, rematch and takebacks across reload", () => {
     started = true;
     return main();
   });

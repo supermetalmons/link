@@ -6,6 +6,7 @@ import {
   readInviteDocument,
   type InviteDocument,
 } from "@mons/shared/invite-records";
+import { getLatestApprovedRematchIndex } from "@mons/shared/rematches";
 import {
   parseAutomatchRecord,
   type AutomatchRecordMap,
@@ -29,6 +30,7 @@ type IntentAutomatchMutation = {
 type IntentInviteMutation = {
   current: { inviteId: string; revision: number; value: InviteDocument | null };
   value: InviteDocument;
+  rematchClockVersion?: 1;
 };
 export type StoredSessionMatchCreation = {
   path: string;
@@ -109,6 +111,29 @@ function integer(value: unknown, minimum = 0): value is number {
 function sha(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
+
+export function rematchApproval({ current, value }: IntentInviteMutation) {
+  const before = current.value;
+  if (
+    !before?.guestId ||
+    before.hostId !== value.hostId ||
+    before.guestId !== value.guestId ||
+    (before.hostRematches.indices.length ===
+      value.hostRematches.indices.length &&
+      before.guestRematches.indices.length ===
+        value.guestRematches.indices.length)
+  )
+    return null;
+  const index = getLatestApprovedRematchIndex(value);
+  if (index <= getLatestApprovedRematchIndex(before)) return null;
+  return {
+    inviteId: current.inviteId,
+    matchId: current.inviteId + index,
+    hostId: before.hostId,
+    guestId: before.guestId,
+  };
+}
+
 export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
   if (
     !exact(value, [
@@ -168,9 +193,17 @@ export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
   )
     fail("duplicate-intent-mutation");
   const inviteMutations: IntentInviteMutation[] = value.inviteMutations.map(
-    (entry: unknown) => {
+    (entry: unknown): IntentInviteMutation => {
+      const clocked =
+        record(entry) && Object.hasOwn(entry, "rematchClockVersion");
       if (
-        !exact(entry, ["current", "value"]) ||
+        !exact(
+          entry,
+          clocked
+            ? ["current", "value", "rematchClockVersion"]
+            : ["current", "value"],
+        ) ||
+        (clocked && entry.rematchClockVersion !== 1) ||
         !exact(entry.current, ["inviteId", "value", "revision"]) ||
         entry.current.inviteId !== value.inviteId ||
         !integer(entry.current.revision)
@@ -188,7 +221,7 @@ export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
         next.eventOwned === true
       )
         fail("invalid-invite-source-intent");
-      return {
+      const mutation = {
         current: {
           inviteId: value.inviteId as string,
           value: current,
@@ -196,6 +229,9 @@ export function parseGameSessionIntent(value: unknown): GameSessionIntentWrite {
         },
         value: next,
       };
+      if (!clocked) return mutation;
+      if (!rematchApproval(mutation)) fail("invalid-invite-source-intent");
+      return { ...mutation, rematchClockVersion: 1 };
     },
   );
   const paths = new Set<string>();

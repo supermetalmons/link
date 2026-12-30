@@ -20,14 +20,17 @@ import {
   selectLaterGame,
 } from "@mons/shared/match-protocol";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
-import { Game } from "mons-rules";
+import { Game } from "mons-rules/rules";
+import type { RematchTimerAdmission } from "./matchStateTypes.ts";
+import { matchRegistration } from "./inviteMatchPolicy.ts";
+import { replayStoredRound } from "./matchRound.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 import { enforceRateLimit } from "./rateLimit.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import type { InviteAccessRepository } from "./gameplayContracts.ts";
 import {
   authorizeMatchPlayer,
-  createMatchAdmissionSignal,
+  withMatchAdmission,
   type MatchAdmissionDependencies,
 } from "./matchAdmission.ts";
 
@@ -46,6 +49,7 @@ export type MatchTimerGameState = {
 export type StartMatchTimerDependencies = MatchAdmissionDependencies & {
   startCanonical: (
     request: StartMatchTimerRequest,
+    rematch?: RematchTimerAdmission,
   ) => Promise<StartMatchTimerResponse>;
 };
 
@@ -54,6 +58,7 @@ export type ClaimMatchVictoryByTimerDependencies =
     claimCanonical: (
       request: ClaimMatchVictoryByTimerRequest,
       inviteValue: InviteDocument,
+      rematch?: RematchTimerAdmission,
     ) => Promise<ClaimMatchVictoryByTimerResponse>;
   };
 
@@ -115,18 +120,28 @@ export function resolveMatchTimerGame(
   } catch {
     throw failedPrecondition("something is wrong with the game state.");
   }
-  if (!playerGame || !opponentGame) {
+  if (
+    player.color === opponent.color ||
+    !playerGame ||
+    !opponentGame ||
+    playerGame.variant !== opponentGame.variant
+  ) {
     throw failedPrecondition("something is wrong with the game state.");
   }
-  const game = selectLaterGame(playerGame, opponentGame);
+  let game = selectLaterGame(playerGame, opponentGame);
   if (!game) {
     throw failedPrecondition("something is wrong with the game state.");
   }
   let historyValid = false;
   try {
-    historyValid = game.verifyHistory(
+    const [white, black] =
+      player.color === "white" ? [player, opponent] : [opponent, player];
+    game = replayStoredRound(
+      game.variant,
+      { white: white.fen, black: black.fen },
       buildOrderedMoveHistory(player, opponent),
-    );
+    ).game;
+    historyValid = true;
   } catch {}
   return {
     activeColor: game.activeColor,
@@ -136,32 +151,45 @@ export function resolveMatchTimerGame(
   };
 }
 
-async function authorizeTimerMatch(
+function authorizeTimerMatch(
   identity: RequestIdentity,
   request: StartMatchTimerRequest,
   repository: MatchTimerRepository,
   dependencies: MatchAdmissionDependencies,
-): Promise<InviteDocument> {
-  const signal = createMatchAdmissionSignal(dependencies.signal);
-  await authorizeMatchPlayer(identity, request.playerId, repository, {
-    signal,
-  });
-  const inviteValue = readInviteDocument(
-    await repository.readInviteMetadata(request.inviteId, signal),
-  );
-  if (
-    !inviteMatchesParticipants(
+) {
+  return withMatchAdmission(dependencies, async (signal) => {
+    await authorizeMatchPlayer(identity, request.playerId, repository, {
+      signal,
+    });
+    const inviteValue = readInviteDocument(
+      await repository.readInviteMetadata(request.inviteId, signal),
+    );
+    if (
+      !inviteValue ||
+      !inviteMatchesParticipants(
+        inviteValue,
+        request.playerId,
+        request.opponentId,
+      ) ||
+      parseInviteMatchIndex(request.inviteId, request.matchId) === null
+    ) {
+      throw new AuthApiFailure(403, "permission-denied", "permission-denied");
+    }
+    const registration = matchRegistration(
+      request.inviteId,
+      request.matchId,
       inviteValue,
-      request.playerId,
-      request.opponentId,
-    ) ||
-    parseInviteMatchIndex(request.inviteId, request.matchId) === null
-  ) {
-    throw new AuthApiFailure(403, "permission-denied", "permission-denied");
-  }
-  signal.throwIfAborted();
-  await dependencies.assertMutationAllowed?.();
-  return inviteValue!;
+    );
+    if (registration === "unapproved")
+      throw failedPrecondition("match-timer-unapproved");
+    const rematch: RematchTimerAdmission | undefined =
+      request.inviteId === request.matchId
+        ? undefined
+        : registration === null
+          ? "recovery"
+          : "approved";
+    return { inviteValue, rematch };
+  });
 }
 
 export async function enforceMatchTimerRateLimit(
@@ -192,8 +220,13 @@ export async function startMatchTimer(
   repository: MatchTimerRepository,
   dependencies: StartMatchTimerDependencies,
 ): Promise<StartMatchTimerResponse> {
-  await authorizeTimerMatch(identity, request, repository, dependencies);
-  return dependencies.startCanonical(request);
+  const { rematch } = await authorizeTimerMatch(
+    identity,
+    request,
+    repository,
+    dependencies,
+  );
+  return dependencies.startCanonical(request, rematch);
 }
 
 export async function claimMatchVictoryByTimer(
@@ -202,13 +235,13 @@ export async function claimMatchVictoryByTimer(
   repository: MatchTimerRepository,
   dependencies: ClaimMatchVictoryByTimerDependencies,
 ): Promise<ClaimMatchVictoryByTimerResponse> {
-  const inviteValue = await authorizeTimerMatch(
+  const { inviteValue, rematch } = await authorizeTimerMatch(
     identity,
     request,
     repository,
     dependencies,
   );
-  return dependencies.claimCanonical(request, inviteValue);
+  return dependencies.claimCanonical(request, inviteValue, rematch);
 }
 
 export {

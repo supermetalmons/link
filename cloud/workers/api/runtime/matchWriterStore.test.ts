@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -8,7 +9,8 @@ import { applicationWriteFenceSql } from "../src/applicationDataControl.ts";
 import { ensureInviteRoomSchema } from "../src/inviteRoomSchema.ts";
 import { MatchStateStore } from "../src/matchStateStore.ts";
 import { MatchWriterStore } from "../src/matchWriterStore.ts";
-import { hashMatchWriter, matchWriterJson } from "../src/matchWriterRecords.ts";
+import { sha256Hex } from "../src/canonicalJson.ts";
+import { matchWriterJson } from "../src/matchWriterRecords.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 
 const now = 2_000_000_000_000;
@@ -67,6 +69,7 @@ async function fixture(
       const store = new MatchStateStore(writer.guardStorage(), {
         now: () => clock,
         assertTimerWriter: () => writer.assertWriter(),
+        writeMove: (write) => writer.writeMove(write),
         recordTimerWriterOutcome: (result) =>
           writer.recordCommittedOutcome(result),
         resolveGame: () => ({
@@ -92,6 +95,7 @@ async function fixture(
           marker: `${playerId}-created`,
           value: matchDocumentFixture({
             color: index === 0 ? "white" : "black",
+            fen: classic.initial,
           }),
         })),
       };
@@ -174,9 +178,10 @@ describe("permanent strict-local writer fence", () => {
         matchId: input.matchId,
         epoch: input.epoch,
         playerId: input.playerId,
+        opponentId: input.opponentId,
         previousFlatMovesString: "",
-        flatMovesString: "a",
-        fen: "first",
+        flatMovesString: classic.first.input,
+        fen: classic.first.fen,
       };
       const exec = vi.spyOn(raw.sql, "exec");
       const check = vi.spyOn(writer, "assertWriter");
@@ -187,7 +192,24 @@ describe("permanent strict-local writer fence", () => {
         expect(result.outcome).toBe("applied");
         expect(check).toHaveBeenCalledTimes(7);
         const queries = exec.mock.calls.map(([sql]) => sql);
-        expect(queries.length).toBeLessThanOrEqual(32);
+        expect(queries.length).toBeLessThanOrEqual(28);
+        const cursors = exec.mock.results.map(({ value }) => value);
+        expect(
+          cursors.reduce((total, cursor) => total + cursor.rowsWritten, 0),
+        ).toBeLessThanOrEqual(10);
+        expect(
+          cursors.reduce((total, cursor) => total + cursor.rowsRead, 0),
+        ).toBeLessThanOrEqual(56);
+        expect(
+          queries.filter((query) =>
+            query.startsWith("INSERT INTO timer_handoff_write_context"),
+          ),
+        ).toHaveLength(1);
+        expect(
+          queries.filter((query) =>
+            query.startsWith("DELETE FROM timer_handoff_write_context"),
+          ),
+        ).toHaveLength(1);
         expect(
           queries.filter((sql) =>
             sql.includes("FROM timer_handoff_writer_outcomes"),
@@ -207,6 +229,59 @@ describe("permanent strict-local writer fence", () => {
       }
     });
   });
+
+  it.each([
+    [
+      "UPDATE timer_handoff_control SET revision = revision + 1",
+      "timer-handoff-writer-fenced",
+    ],
+    [
+      "UPDATE application_data_control SET generation = generation + 1",
+      "application-data-unavailable",
+    ],
+    [
+      "UPDATE match_state_revisions_canonical SET revision = revision + 1",
+      "match-state-revision-changed",
+    ],
+  ])(
+    "rolls back the entire move if state changes between the record and log (%s)",
+    async (sql, error) => {
+      await fixture(async ({ input, raw, writer, store }) => {
+        const request = {
+          inviteId: input.inviteId,
+          matchId: input.matchId,
+          epoch: input.epoch,
+          playerId: input.playerId,
+          opponentId: input.opponentId,
+          previousFlatMovesString: "",
+          flatMovesString: classic.first.input,
+          fen: classic.first.fen,
+        };
+        const publish = vi.fn();
+        const commit = () =>
+          writer.runWriter({ kind: "move", request }, () =>
+            store.move(request, publish),
+          );
+        raw.sql.exec(
+          `CREATE TRIGGER interrupt_move AFTER UPDATE OF value_json ON match_state_records_canonical BEGIN ${sql}; END;`,
+        );
+        const before = localState(raw);
+        await expect(commit()).rejects.toThrow(error);
+        expect(localState(raw)).toEqual(before);
+        expect(publish).not.toHaveBeenCalled();
+        expect(pendingWriters(raw)).toEqual([]);
+        for (const table of [
+          "application_write_context",
+          "timer_handoff_write_context",
+        ])
+          expect(raw.sql.exec(`SELECT * FROM ${table}`).toArray()).toEqual([]);
+        raw.sql.exec("DROP TRIGGER interrupt_move");
+        expect((await commit()).outcome).toBe("applied");
+        expect(publish).toHaveBeenCalledOnce();
+        expect(store.readPair(input).playerMatch?.fen).toBe(classic.first.fen);
+      });
+    },
+  );
 
   it.each([
     [
@@ -325,7 +400,7 @@ describe("permanent strict-local writer fence", () => {
           );
           if (revision !== undefined)
             sql.exec(
-              "INSERT INTO match_state_revisions_canonical VALUES (?, ?)",
+              "INSERT INTO match_state_revisions_canonical(match_id,revision) VALUES (?, ?)",
               id,
               revision,
             );
@@ -602,7 +677,7 @@ describe("permanent strict-local writer fence", () => {
       };
       const proof = {
         ...payload,
-        receiptDigest: await hashMatchWriter(payload),
+        receiptDigest: await sha256Hex(matchWriterJson(payload)),
       };
       f.raw.sql.exec(
         "UPDATE timer_handoff_control SET revision = 1, handoff_id = ?, empty_seal_json = ?",

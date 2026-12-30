@@ -13,9 +13,32 @@ export type MatchAdmissionDependencies = {
   signal?: AbortSignal;
 };
 
-export function createMatchAdmissionSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(MATCH_ADMISSION_TIMEOUT_MS);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+export async function withMatchAdmission<T>(
+  { signal: parent, assertMutationAllowed }: MatchAdmissionDependencies,
+  authorize: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  parent?.throwIfAborted();
+  const controller = new AbortController();
+  const signal = parent
+    ? AbortSignal.any([parent, controller.signal])
+    : controller.signal;
+  // An uncancelled deadline keeps the socket's Durable Object awake after the reply.
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException("The operation timed out.", "TimeoutError"),
+      ),
+    MATCH_ADMISSION_TIMEOUT_MS,
+  );
+  try {
+    const admission = await authorize(signal);
+    signal.throwIfAborted();
+    await assertMutationAllowed?.();
+    signal.throwIfAborted();
+    return admission;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function authorizeMatchPlayer(

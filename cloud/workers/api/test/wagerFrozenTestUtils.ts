@@ -244,6 +244,7 @@ export function attachMemoryWagerFrozenStore(
     readAutomatchReceipt: unexpected,
     readGameSessionMutationReceipt: unexpected,
     commitSessionChanges: unexpected,
+    prepareExistingRematch: unexpected,
     createMatchRecords: unexpected,
     applyMatchEventEffects: unexpected,
     readMatchRecord: async (

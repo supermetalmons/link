@@ -4,6 +4,7 @@ import {
 } from "@mons/shared/invite-records";
 import {
   resolveMatchOutcome,
+  resolveSurrenderOrTimer,
   type MatchWinnerResolution,
 } from "@mons/shared/match-protocol";
 import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
@@ -45,6 +46,14 @@ export function hasTerminalResult(
 ) {
   const result = completionVerdict(player, opponent);
   return result.winner !== null || result.reason === "conflicting-results";
+}
+
+export function preserveRematchClock(
+  player: MatchDocument | null,
+  opponent: MatchDocument | null,
+) {
+  if (resolveSurrenderOrTimer(player, opponent)) return true;
+  return !!player && !!opponent && hasTerminalResult(player, opponent);
 }
 
 export function createCompletionReader(

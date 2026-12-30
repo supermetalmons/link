@@ -1,3 +1,4 @@
+import { isPendingRematchApproval } from "./gameSessionTransitions.ts";
 import { InviteMutationQueue } from "./inviteMutationQueue.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
@@ -98,6 +99,7 @@ import { settleMatchWagers } from "./matchWagerSettlement.ts";
 import type {
   CommittedMatchMove,
   MatchSettlementTarget,
+  ExistingRematchApproval,
   MatchStateClaimTimerRequest,
   MatchStateMoveRequest,
   MatchStatePairRequest,
@@ -300,6 +302,7 @@ export class InviteReactions extends DurableObject<Env> {
     });
     this.matchState = new MatchStateStore(this.matchWriter.guardStorage(), {
       assertTimerWriter: () => this.matchWriter.assertWriter(),
+      writeMove: (write) => this.matchWriter.writeMove(write),
       recordTimerWriterOutcome: (result) =>
         this.matchWriter.recordCommittedOutcome(result),
       scheduleAlarm: (atMs, transaction) =>
@@ -499,6 +502,21 @@ export class InviteReactions extends DurableObject<Env> {
       await this.matchSync.notify(inviteId, [matchId]);
     }
     const read = await this.matchSync.read(inviteId, matchId, options.fresh);
+    if (options.checkResult && read.status === "ok") {
+      const { hostMatch, guestMatch } = read.snapshot;
+      const version = this.matchSync.currentSourceVersion(read.snapshot);
+      if (
+        version !== null &&
+        hostMatch?.status === "active" &&
+        guestMatch?.status === "active" &&
+        hostMatch.timer.state !== "finished" &&
+        guestMatch.timer.state !== "finished" &&
+        selectInviteMatch(inviteId, read.metadata.snapshot, null).matchId ===
+          matchId &&
+        this.matchState.isUnsealed(matchId, version)
+      )
+        return { ...read, unsealed: true };
+    }
     if (read.status === "missing" && options.metadataOnMissing) {
       return {
         ...read,
@@ -636,15 +654,44 @@ export class InviteReactions extends DurableObject<Env> {
     );
   }
 
-  async submitCanonicalMove(
-    input: MatchStateMoveRequest,
+  async prepareExistingRematch(
+    input: ExistingRematchApproval,
     parent?: ApplicationAdmission,
   ) {
     return this.withApplicationOperation(
       "rpc",
+      () =>
+        this.mutateCanonicalMatch(
+          { kind: "prepare-rematch", request: input },
+          async () => {
+            // A delayed recovery must never clear a clock started after approval.
+            const db = scopedApplicationEnv(this.env).PROFILE_GAMES_DB;
+            if (!(await isPendingRematchApproval(db, input)))
+              throw new AuthApiFailure(
+                503,
+                "unavailable",
+                "rematch-transition-changed",
+              );
+            return this.matchState.prepareExistingRematch(input);
+          },
+          () => null,
+        ),
+      readApplicationRpcAdmission(parent),
+    );
+  }
+
+  async submitCanonicalMove(
+    input: MatchStateMoveRequest,
+    parent?: ApplicationAdmission,
+  ) {
+    const result = await this.withApplicationOperation(
+      "rpc",
       () => this.commitMove(input),
       readApplicationRpcAdmission(parent),
     );
+    return !result.ok && result.status === 400
+      ? { ...result, admissionVersion: 1 as const }
+      : result;
   }
 
   private commitMove(input: MatchStateMoveRequest, checkSession?: () => void) {

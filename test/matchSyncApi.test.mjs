@@ -96,6 +96,25 @@ test("uses match sync and application socket protocols and keeps validated JWTs 
   });
 });
 
+test("only an explicit result check accepts confirmation, with a safe fallback on older APIs", async () => {
+  const confirmed = { ...value(), unsealed: true };
+  const urls = /** @type {string[]} */ ([]);
+  globalThis.fetch = async (input) => {
+    urls.push(String(input));
+    if (urls.length === 3) return response({}, 400);
+    return response(urls.length === 4 ? value() : confirmed);
+  };
+  const read = (checkResult = false) =>
+    readMatchSyncViaApi("invite", "invite", undefined, { checkResult });
+  await assert.rejects(read(), { code: "invalid-response" });
+  assert.deepEqual(await read(true), confirmed);
+  assert.deepEqual(await read(true), value());
+  assert.deepEqual(
+    urls.map((url) => new URL(url).search),
+    ["", "?checkResult=1", "?checkResult=1", ""],
+  );
+});
+
 test("reads a bounded authenticated snapshot and permits public spectator reads", async () => {
   /**
    * @type {Array<{ url: RequestInfo | URL; options: RequestInit | undefined }>}

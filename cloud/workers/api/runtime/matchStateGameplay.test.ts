@@ -1,3 +1,5 @@
+import { timerClaimFixture } from "../test/matchClaimFixture.ts";
+import { classic, opening } from "./roundFixture.ts";
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import { canonicalScoreMatchPair } from "../../../../test/fixtures/completedMatchPair.mjs";
 import { runCanonicalMatchAlarm as runDurableObjectAlarm } from "./canonicalMatchTestFixture.ts";
@@ -33,6 +35,7 @@ import {
 import {
   MATCH_TIMER_TERMINAL,
   parseStrictMatchTimer,
+  type RunningMatchTimer,
 } from "@mons/shared/timers";
 import {
   runInDurableObject as runInColdRoom,
@@ -45,6 +48,10 @@ import { decodeEventUpdates } from "../test/eventLegacyFixtureCodec.ts";
 import { readEventSnapshot } from "../src/eventD1.ts";
 import { createEventGameplayRepository } from "../src/eventRepository.ts";
 import { createGameplayRepository } from "../src/gameplayRepository.ts";
+import {
+  parseGameSessionIntent,
+  serializeGameSessionIntent,
+} from "../src/gameSessionIntentRecords.ts";
 import { buildWagerClaim, resumeWagerSettlement } from "../src/wagerOutcome.ts";
 import { createWagerReservationRuntime } from "../src/wagerReservationRuntime.ts";
 import {
@@ -91,7 +98,7 @@ const forbidden = new Set([
   "GAMEPLAY_SERVICE_ACCOUNT_PRIVATE_KEY",
 ]);
 
-function runtime() {
+function runtime(useClassic = false) {
   const credentialReads: string[] = [];
   const workerEnv = new Proxy(
     {
@@ -153,6 +160,10 @@ function runtime() {
         },
       },
       {
+        ...(useClassic && {
+          gameSession: { random: () => 0 },
+          automatch: { random: () => 0 },
+        }),
         verifyIdentity: async () => {
           await onAuthenticate?.();
           return { uid };
@@ -207,14 +218,55 @@ function mutation(inviteId: string) {
   };
 }
 
+async function interruptApproval(
+  post: ReturnType<typeof runtime>["post"],
+  actor: string,
+  approval: ReturnType<typeof mutation>,
+) {
+  await db.exec(
+    "CREATE TRIGGER fail_approval BEFORE UPDATE OF status ON game_session_transitions_canonical WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'test-approval-retry'); END;",
+  );
+  try {
+    await post(actor, "/rematches/propose", approval, 503);
+  } finally {
+    await db.exec("DROP TRIGGER fail_approval");
+  }
+}
+
+async function restoreLegacyApproval(
+  inviteId: string,
+  timer: RunningMatchTimer,
+) {
+  const json = await db
+    .prepare(
+      "SELECT payload_json FROM game_session_transitions_canonical WHERE invite_id = ? AND status = 'pending'",
+    )
+    .bind(inviteId)
+    .first<string>("payload_json");
+  const pending = parseGameSessionIntent(JSON.parse(json!));
+  delete pending.inviteMutations[0]!.rematchClockVersion;
+  const receipt = pending.mutations.find(
+    ({ current }) => current.root === "gameplayMutationReceipts",
+  )?.value;
+  if (!receipt || !("kind" in receipt) || receipt.kind !== "rematch-propose")
+    throw new Error("missing-rematch-receipt");
+  receipt.response.match.timer = timer;
+  await db
+    .prepare(
+      "UPDATE game_session_transitions_canonical SET payload_json = ? WHERE transition_id = ?",
+    )
+    .bind(serializeGameSessionIntent(pending), pending.transitionId)
+    .run();
+}
+
 function firstMove(inviteId: string, playerId: string) {
   return {
     inviteId,
     matchId: inviteId,
     playerId,
     previousFlatMovesString: "",
-    flatMovesString: "l0,0;l0,1",
-    fen: "advanced-fen",
+    flatMovesString: classic.first.input,
+    fen: classic.first.fen,
   };
 }
 
@@ -610,7 +662,7 @@ describe("gameplay with canonical Durable Object storage", () => {
 
   it("settles a compact scoring move after the room and both clients disappear", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
-    const { workerEnv, post } = runtime();
+    const { workerEnv, post } = runtime(true);
     const id = crypto.randomUUID().slice(0, 8);
     const host = "score-host-" + id;
     const guest = "score-guest-" + id;
@@ -639,20 +691,30 @@ describe("gameplay with canonical Durable Object storage", () => {
       expect(await frozen(uid)).toMatchObject({ frozen: { dust: 2 } });
     const pair = canonicalScoreMatchPair({ completed: false });
     const rpc = getMatchStateRpc(env, inviteId);
-    for (const [playerId, match] of [
-      [white, pair.hostMatch],
-      [black, pair.guestMatch],
-    ] as const) {
+    const active = new Game();
+    const moves = {
+      white: pair.hostMatch.flatMovesString.split("-"),
+      black: pair.guestMatch.flatMovesString.split("-"),
+    };
+    const histories = { white: "", black: "" };
+    while (moves.white.length || moves.black.length) {
+      const side = active.activeColor;
+      const previousFlatMovesString = histories[side];
+      do {
+        const action = moves[side].shift()!;
+        expect(active.playFen(action).kind).toBe("complete");
+        histories[side] = [histories[side], action].filter(Boolean).join("-");
+      } while (active.activeColor === side && moves[side].length);
       expect(
         unwrapMatchStateWireFixture(
           await rpc.submitCanonicalMove({
             epoch: 2,
-            inviteId,
-            matchId: inviteId,
-            playerId,
-            previousFlatMovesString: "",
-            flatMovesString: match.flatMovesString,
-            fen: match.fen,
+            ...key,
+            playerId: side === "white" ? white : black,
+            opponentId: side === "white" ? black : white,
+            previousFlatMovesString,
+            flatMovesString: histories[side],
+            fen: active.toFen(),
           }),
         ),
       ).toMatchObject({ outcome: "applied" });
@@ -1015,6 +1077,7 @@ describe("gameplay with canonical Durable Object storage", () => {
                   playerId,
                   opponentId,
                   epoch: pair.epoch,
+                  rematch: "recovery",
                   eventId: null,
                 }),
               );
@@ -1106,7 +1169,7 @@ describe("gameplay with canonical Durable Object storage", () => {
           inviteId,
         );
         storage.sql.exec(
-          "INSERT INTO match_state_revisions_canonical VALUES (?, 2)",
+          "INSERT INTO match_state_revisions_canonical(match_id,revision) VALUES (?, 2)",
           id,
         );
         storage.sql.exec(
@@ -1938,8 +2001,583 @@ describe("gameplay with canonical Durable Object storage", () => {
     },
   );
 
+  it("an unlisted round can recover the same clock but cannot start one", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const { workerEnv, post } = runtime(true);
+    const { inviteId, host, guest } = await series(post);
+    for (const actor of [host, guest])
+      await post(actor, "/rematches/propose", mutation(inviteId));
+    const matchId = inviteId + "1";
+    const timer = { inviteId, matchId, playerId: host, opponentId: guest };
+    const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+    const setListed = async (listed: boolean) => {
+      const indices = listed ? "[1]" : "[]";
+      await db
+        .prepare(
+          `UPDATE invite_sources_canonical SET source_json = json_set(source_json, '$.hostRematches.indices', json(?), '$.guestRematches.indices', json(?)), revision = revision + 1 WHERE invite_id = ?`,
+        )
+        .bind(indices, indices, inviteId)
+        .run();
+    };
+    await setListed(false);
+    await post(host, "/matches/timer/start", timer, 409);
+    await post(host, "/matches/timer/claim", timer, 409);
+    await runInDurableObject(room, (_, ctx) => {
+      expect(
+        ctx.storage.sql
+          .exec(
+            "SELECT * FROM match_state_timer_starts_canonical WHERE match_id = ?",
+            matchId,
+          )
+          .toArray(),
+      ).toEqual([]);
+    });
+    await setListed(true);
+    const { timer: started } = await post(host, "/matches/timer/start", timer);
+    await setListed(false);
+    await evictCanonicalMatchRoom(room);
+    expect((await post(host, "/matches/timer/start", timer)).timer).toEqual(
+      started,
+    );
+    clock.mockReturnValue(parseStrictMatchTimer(started)!.deadlineAtMs + 1);
+    expect(await post(host, "/matches/timer/claim", timer)).toEqual({
+      ok: true,
+    });
+    expect(await post(host, "/matches/timer/claim", timer)).toEqual({
+      ok: true,
+    });
+  });
+
+  it.each([
+    { approver: "host", legacy: false },
+    { approver: "guest", legacy: false },
+    { approver: "host", legacy: true },
+  ])(
+    "drops a legacy proposal clock on approval by the $approver and preserves the replacement across retries (unmarked=$legacy)",
+    async ({ approver, legacy }) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const accepting = approver === "host" ? host : guest;
+      const proposing = accepting === host ? guest : host;
+      await post(proposing, "/rematches/propose", mutation(inviteId));
+      const matchId = inviteId + "1";
+      await post(accepting, "/matches/ensure", {
+        ...mutation(inviteId),
+        matchId,
+      });
+      const timer = { inviteId, matchId, playerId: host, opponentId: guest };
+      const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+      const rpc = getMatchStateRpc(env, inviteId);
+      expect(
+        await rpc.startCanonicalMatchTimer({ ...timer, epoch: 2 }),
+      ).toMatchObject({ ok: false, status: 503 });
+      const started = unwrapMatchStateWireFixture(
+        await rpc.startCanonicalMatchTimer({
+          ...timer,
+          epoch: 2,
+          rematch: "approved",
+        }),
+      );
+      if (approver === "host") {
+        const pending = timerClaimFixture({
+          inviteId,
+          playerId: host,
+          opponentId: guest,
+          status: "pending",
+          timer: started.timer,
+          expiresAtMs: started.timer.deadlineAtMs,
+        });
+        await withWriter(room, (_, { storage }) => {
+          storage.sql.exec(
+            "INSERT INTO match_state_claims_canonical(match_id, value_json) VALUES (?, ?)",
+            matchId,
+            JSON.stringify(pending),
+          );
+        });
+      }
+      const approval = mutation(inviteId);
+      if (legacy) {
+        await post(accepting, "/rematches/propose", approval, 503);
+        await restoreLegacyApproval(inviteId, started.timer);
+      }
+      clock.mockReturnValue(started.timer.deadlineAtMs + 1);
+      await evictCanonicalMatchRoom(room);
+      if (approver === "host") {
+        await interruptApproval(post, accepting, approval);
+        expect(
+          unwrapMatchStateWireFixture(
+            await rpc.readCanonicalMatchRecord({
+              inviteId,
+              matchId,
+              playerId: host,
+              epoch: 2,
+            }),
+          )?.timer,
+        ).toEqual({ state: "idle" });
+        await evictCanonicalMatchRoom(room);
+        expect(
+          await createGameplayRepository(
+            workerEnv,
+          ).automatchPersistence.sweep(),
+        ).toEqual({ recovered: 1, failed: 0 });
+      }
+      expect(
+        await post(accepting, "/rematches/propose", approval),
+      ).toMatchObject({ match: { timer: { state: "idle" } } });
+      expect((await snapshot(workerEnv, host, matchId))?.timer).toEqual({
+        state: "idle",
+      });
+      await post(host, "/matches/timer/claim", timer, 409);
+      const fresh = parseStrictMatchTimer(
+        (await post(host, "/matches/timer/start", timer)).timer,
+      )!;
+      expect(fresh.deadlineAtMs).toBeGreaterThan(started.timer.deadlineAtMs);
+      expect(
+        await post(accepting, "/rematches/propose", approval),
+      ).toMatchObject({ match: { timer: { state: "idle" } } });
+      await evictCanonicalMatchRoom(room);
+      expect(
+        await rpc.prepareExistingRematch({
+          inviteId,
+          matchId,
+          hostId: host,
+          guestId: guest,
+          epoch: 2,
+          transitionId: "stale-transition",
+        }),
+      ).toMatchObject({ ok: false, status: 503 });
+      expect((await post(host, "/matches/timer/start", timer)).timer).toEqual(
+        fresh,
+      );
+      clock.mockReturnValue(fresh.deadlineAtMs + 1);
+      expect(await post(host, "/matches/timer/claim", timer)).toEqual({
+        ok: true,
+      });
+    },
+  );
+
+  it.each(["surrender", "retained claim", "score", "unmarked claim"] as const)(
+    "the approval receipt preserves the clock after a legacy %s",
+    async (ending) => {
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const matchId = inviteId + "1";
+      await post(guest, "/rematches/propose", mutation(inviteId));
+      await post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
+      const rpc = getMatchStateRpc(env, inviteId);
+      const started = unwrapMatchStateWireFixture(
+        await rpc.startCanonicalMatchTimer({
+          inviteId,
+          matchId,
+          playerId: host,
+          opponentId: guest,
+          epoch: 2,
+          rematch: "approved",
+        }),
+      );
+      if (ending === "surrender") {
+        await post(guest, "/matches/surrender", {
+          inviteId,
+          matchId,
+          playerId: guest,
+        });
+      } else if (ending === "score") {
+        const { hostMatch, guestMatch } = canonicalScoreMatchPair({
+          hostColor: "black",
+        });
+        await withWriter(
+          workerEnv.INVITE_REACTIONS.getByName(inviteId),
+          (_, { storage }) => {
+            for (const [uid, match] of [
+              [host, hostMatch],
+              [guest, guestMatch],
+            ] as const) {
+              storage.sql.exec(
+                `UPDATE match_state_records_canonical SET value_json = json_set(
+                  value_json, '$.fen', ?, '$.flatMovesString', ?, '$.gameVariant', 'Classic')
+               WHERE match_id=? AND player_id=?`,
+                match.fen,
+                match.flatMovesString,
+                matchId,
+                uid,
+              );
+            }
+          },
+        );
+      } else {
+        vi.spyOn(Date, "now").mockReturnValue(started.timer.deadlineAtMs + 1);
+        const claim = timerClaimFixture({
+          inviteId,
+          playerId: host,
+          opponentId: guest,
+          status: "claimed",
+          timer: started.timer,
+          claimedAtMs: started.timer.deadlineAtMs,
+        });
+        await withWriter(
+          workerEnv.INVITE_REACTIONS.getByName(inviteId),
+          (_, { storage }) => {
+            storage.sql.exec(
+              "INSERT INTO match_state_claims_canonical (match_id,value_json) VALUES (?,?)",
+              matchId,
+              JSON.stringify(claim),
+            );
+          },
+        );
+      }
+      const approval = mutation(inviteId);
+      if (ending === "unmarked claim") {
+        await interruptApproval(post, host, approval);
+        await restoreLegacyApproval(inviteId, started.timer);
+      }
+      const receipt = await post(host, "/rematches/propose", approval);
+      expect((await snapshot(workerEnv, host, matchId))?.timer).toEqual(
+        started.timer,
+      );
+      expect(receipt).toMatchObject({ match: { timer: started.timer } });
+      expect(await post(host, "/rematches/propose", approval)).toEqual(receipt);
+    },
+  );
+
+  it.each(["document", "marker", "both"] as const)(
+    "clears a surviving proposer's clock when acceptance creates the second seat (%s)",
+    async (evidence) => {
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const matchId = inviteId + "1";
+      const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+      const request = { inviteId, matchId, playerId: host, opponentId: guest };
+      await post(host, "/rematches/propose", mutation(inviteId));
+      const saved = await snapshot(workerEnv, host, matchId);
+      expect(saved?.color).toBe("black");
+      expect(await snapshot(workerEnv, guest, matchId)).toBeNull();
+      await withWriter(room, (_, { storage }) => {
+        if (evidence !== "marker")
+          storage.sql.exec(
+            `UPDATE match_state_records_canonical SET value_json = json_set(value_json, '$.timer', json(?))
+             WHERE match_id = ? AND player_id = ?`,
+            JSON.stringify({
+              state: "running",
+              turnNumber: 1,
+              deadlineAtMs: now - 1,
+            }),
+            matchId,
+            host,
+          );
+        if (evidence !== "document")
+          storage.sql.exec(
+            "INSERT INTO match_state_timer_starts_canonical(match_id,player_id,opponent_id,turn_number,deadline_at_ms,updated_at_ms) VALUES(?,?,?,1,?,?)",
+            matchId,
+            host,
+            guest,
+            now - 1,
+            now - 90501,
+          );
+      });
+      const approval = mutation(inviteId);
+      await post(guest, "/rematches/propose", approval);
+      await evictCanonicalMatchRoom(room);
+      expect(await snapshot(workerEnv, host, matchId)).toEqual(saved);
+      await post(host, "/matches/timer/claim", request, 409);
+      const { timer } = await post(host, "/matches/timer/start", request);
+      expect(parseStrictMatchTimer(timer)!.deadlineAtMs).toBeGreaterThan(now);
+      await post(guest, "/rematches/propose", approval);
+      expect((await post(host, "/matches/timer/start", request)).timer).toEqual(
+        timer,
+      );
+    },
+  );
+
+  it("only attests to the current unsealed pair on explicit result checks", async () => {
+    const { workerEnv, post } = runtime(true);
+    const { inviteId, host, guest } = await series(post);
+    const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+    const current = () =>
+      room.readMatches(inviteId, inviteId, { checkResult: true });
+    expect(await room.readMatches(inviteId, inviteId)).not.toHaveProperty(
+      "unsealed",
+    );
+    expect(await current()).toMatchObject({ status: "ok", unsealed: true });
+    expect(await room.readMatches(inviteId, inviteId)).not.toHaveProperty(
+      "unsealed",
+    );
+    await evictCanonicalMatchRoom(room);
+    expect(await current()).toMatchObject({ status: "ok", unsealed: true });
+    await post(host, "/matches/surrender", {
+      inviteId,
+      matchId: inviteId,
+      playerId: host,
+    });
+    expect(await current()).not.toHaveProperty("unsealed");
+    await post(guest, "/rematches/propose", mutation(inviteId));
+    const matchId = inviteId + "1";
+    await post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
+    expect(
+      await room.readMatches(inviteId, matchId, { checkResult: true }),
+    ).not.toHaveProperty("unsealed");
+  });
+
+  it("an incompatible saved seat leaves approval pending until both boards replay", async () => {
+    const { workerEnv, post } = runtime(true);
+    const { inviteId, host, guest } = await series(post);
+    const matchId = inviteId + "1";
+    const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+    await post(guest, "/rematches/propose", mutation(inviteId));
+    await post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
+    const initial = (await snapshot(workerEnv, guest, matchId))!;
+    const { first, second } = opening(initial.fen);
+    const setPositions = (hostFen: string) =>
+      withWriter(room, (_, { storage }) => {
+        storage.sql.exec(
+          `UPDATE match_state_records_canonical SET value_json = json_set(value_json,
+         '$.fen', CASE WHEN player_id = ? THEN ? ELSE ? END,
+         '$.flatMovesString', CASE WHEN player_id = ? THEN ? ELSE '' END)
+         WHERE match_id = ?`,
+          host,
+          hostFen,
+          first.fen,
+          guest,
+          first.input,
+          matchId,
+        );
+      });
+    await setPositions(second.fen);
+    const approval = mutation(inviteId);
+    expect(await post(host, "/rematches/propose", approval, 409)).toMatchObject(
+      { message: "rematch-match-invalid" },
+    );
+    expect((await snapshot(workerEnv, host, matchId))?.fen).toBe(second.fen);
+    expect((await snapshot(workerEnv, guest, matchId))?.flatMovesString).toBe(
+      first.input,
+    );
+    await setPositions(initial.fen);
+    await evictCanonicalMatchRoom(room);
+    expect(await post(host, "/rematches/propose", approval)).toMatchObject({
+      matchId,
+      match: { fen: initial.fen, color: "black" },
+    });
+  });
+
+  it.each(["existing", "missing"] as const)(
+    "uses the saved proposer's color and board when accepting with a %s seat",
+    async (seat) => {
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const matchId = inviteId + "1";
+      const room = workerEnv.INVITE_REACTIONS.getByName(inviteId);
+      await post(guest, "/rematches/propose", mutation(inviteId));
+      if (seat === "existing")
+        await post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
+      const initial = (await snapshot(workerEnv, guest, matchId))!;
+      expect(initial.color).toBe("white");
+      const { first, second, both } = opening(initial.fen);
+      const variant = Game.fromFen(initial.fen)!.variant;
+      await db
+        .prepare(
+          `UPDATE invite_sources_canonical SET source_json = json_set(source_json,
+           '$.hostColor', 'black'), revision = revision + 1 WHERE invite_id = ?`,
+        )
+        .bind(inviteId)
+        .run();
+      await withWriter(room, (_, { storage }) => {
+        storage.sql.exec(
+          `UPDATE match_state_records_canonical SET value_json = json_set(value_json,
+           '$.gameVariant', ?, '$.fen', ?, '$.flatMovesString', ?)
+           WHERE match_id = ? AND player_id = ?`,
+          variant === "Classic" ? "SwappedManaRows" : "Classic",
+          first.fen,
+          first.input,
+          matchId,
+          guest,
+        );
+      });
+      const approval = mutation(inviteId);
+      const receipt = await post(host, "/rematches/propose", approval);
+      expect(receipt).toMatchObject({
+        match: {
+          color: "black",
+          fen: seat === "existing" ? initial.fen : first.fen,
+        },
+      });
+      expect(await post(host, "/rematches/propose", approval)).toEqual(receipt);
+      await evictCanonicalMatchRoom(room);
+      const command = await compactMove(
+        {
+          inviteId,
+          matchId,
+          playerId: guest,
+          gameVariant: variant,
+          previousFlatMovesString: first.input,
+          flatMovesString: both,
+          fen: second.fen,
+        },
+        first.fen,
+      );
+      expect(await post(guest, "/matches/move", command)).toMatchObject({
+        outcome: "applied",
+      });
+    },
+  );
+
+  it.each([
+    { returning: "after", hostColor: "white" },
+    { returning: "after", hostColor: "black" },
+    { returning: "before", hostColor: "black" },
+  ])(
+    "restores a missing proposer $returning approval when the invite lists a $hostColor host",
+    async ({ returning, hostColor }) => {
+      const { workerEnv, post } = runtime(true);
+      const { inviteId, host, guest } = await series(post);
+      const matchId = inviteId + "1";
+      await post(guest, "/rematches/propose", mutation(inviteId));
+      const saved = await snapshot(workerEnv, guest, matchId);
+      expect(saved?.color).toBe("white");
+      await db
+        .prepare(
+          `UPDATE invite_sources_canonical SET source_json = json_set(source_json,
+          '$.hostColor', ?, '$.hostRematches.indices', json('[1]'), '$.guestRematches.indices', json('[]')),
+          revision = revision + 1 WHERE invite_id = ?`,
+        )
+        .bind(hostColor, inviteId)
+        .run();
+      expect(await snapshot(workerEnv, host, matchId)).toBeNull();
+      const ensure = () =>
+        post(host, "/matches/ensure", { ...mutation(inviteId), matchId });
+      const before = returning === "before" ? await ensure() : null;
+      const approval = mutation(inviteId);
+      const receipt = await post(guest, "/rematches/propose", approval);
+      expect(receipt).toMatchObject({
+        match: { color: saved!.color, fen: saved!.fen },
+      });
+      expect(await snapshot(workerEnv, guest, matchId)).toEqual(saved);
+      expect(before ?? (await ensure())).toMatchObject({
+        created: true,
+        match: { color: "black", fen: saved!.fen, timer: { state: "idle" } },
+      });
+      await evictCanonicalMatchRoom(
+        workerEnv.INVITE_REACTIONS.getByName(inviteId),
+      );
+      expect(await post(guest, "/rematches/propose", approval)).toEqual(
+        receipt,
+      );
+      expect(
+        await post(host, "/matches/timer/start", {
+          inviteId,
+          matchId,
+          playerId: host,
+          opponentId: guest,
+        }),
+      ).toMatchObject({ timer: { state: "running", turnNumber: 1 } });
+      const { first } = opening(saved!.fen);
+      expect(
+        await post(
+          guest,
+          "/matches/move",
+          await compactMove(
+            {
+              inviteId,
+              matchId,
+              playerId: guest,
+              previousFlatMovesString: "",
+              flatMovesString: first.input,
+              fen: first.fen,
+            },
+            saved!.fen,
+          ),
+        ),
+      ).toMatchObject({ outcome: "applied" });
+    },
+  );
+
+  it("creating both seat records does not start a proposed rematch before approval", async () => {
+    const { workerEnv, post } = runtime(true);
+    const { inviteId, host, guest } = await series(post);
+    await post(host, "/matches/surrender", {
+      inviteId,
+      matchId: inviteId,
+      playerId: host,
+    });
+    const matchId = inviteId + "1";
+    await post(host, "/rematches/propose", mutation(inviteId));
+    await post(guest, "/matches/ensure", { ...mutation(inviteId), matchId });
+    const actor = (await snapshot(workerEnv, guest, matchId))!;
+    expect(actor.color).toBe("white");
+    const { first } = opening(actor.fen);
+    const command = await compactMove(
+      {
+        inviteId,
+        matchId,
+        playerId: guest,
+        previousFlatMovesString: "",
+        flatMovesString: first.input,
+        fen: first.fen,
+      },
+      actor.fen,
+    );
+    expect(await post(guest, "/matches/move", command, 409)).toMatchObject({
+      message: "match-move-unapproved",
+    });
+    expect(await snapshot(workerEnv, guest, matchId)).toEqual(actor);
+    const timer = { inviteId, matchId, playerId: host, opponentId: guest };
+    for (const path of ["/matches/timer/start", "/matches/timer/claim"]) {
+      expect(await post(host, path, timer, 409)).toMatchObject({
+        message: "match-timer-unapproved",
+      });
+    }
+    expect((await snapshot(workerEnv, host, matchId))?.timer).toEqual({
+      state: "idle",
+    });
+    await post(guest, "/rematches/propose", mutation(inviteId));
+    expect(await post(host, "/matches/timer/start", timer)).toMatchObject({
+      timer: { state: "running", turnNumber: 1 },
+    });
+    expect(await post(guest, "/matches/move", command)).toMatchObject({
+      outcome: "applied",
+    });
+  });
+
+  it("rejects illegal HTTP moves without changing either player and admits a corrected command", async () => {
+    const { workerEnv, post } = runtime(true);
+    const { inviteId, host, guest } = await openInvite(post);
+    const initial = await snapshot(workerEnv, host, inviteId);
+    const first = await compactMove(firstMove(inviteId, host), initial!.fen);
+    await post(host, "/matches/move", first, 409).then((result) =>
+      expect(result.message).toBe("match-move-unpaired"),
+    );
+    await post(guest, "/invites/join", mutation(inviteId));
+    const other = await snapshot(workerEnv, guest, inviteId);
+    for (const command of [
+      { ...first, playerId: guest },
+      { ...first, actions: [[classic.first.input, classic.initial]] },
+      { ...first, actions: [["z", classic.initial]] },
+    ]) {
+      const result = await post(
+        command.playerId,
+        "/matches/move",
+        command,
+        409,
+      );
+      expect(result).toMatchObject({
+        error: "failed-precondition",
+        message: "match-move-illegal",
+      });
+    }
+    expect(await snapshot(workerEnv, host, inviteId)).toEqual(initial);
+    expect(await snapshot(workerEnv, guest, inviteId)).toEqual(other);
+    expect(await post(host, "/matches/move", first)).toMatchObject({
+      outcome: "applied",
+    });
+    expect(await snapshot(workerEnv, host, inviteId)).toMatchObject({
+      fen: classic.first.fen,
+    });
+  });
+
   it("accepts direct moves during a profile outage and requires live ownership for linked moves", async () => {
-    const { workerEnv, post } = runtime();
+    const { workerEnv, post } = runtime(true);
     const { inviteId, host, guest } = await series(post);
     const alias = `linked-${inviteId}`;
     await insertProfile(host, alias);
@@ -1947,8 +2585,8 @@ describe("gameplay with canonical Durable Object storage", () => {
     const next = {
       ...move,
       previousFlatMovesString: move.flatMovesString,
-      flatMovesString: `${move.flatMovesString}-l0,1;l0,2`,
-      fen: "second",
+      flatMovesString: classic.both,
+      fen: classic.second.fen,
     };
     const command = await compactMove(
       move,
@@ -1981,7 +2619,7 @@ describe("gameplay with canonical Durable Object storage", () => {
   });
 
   it("does not change the room when moves freeze before or during authentication", async () => {
-    const { workerEnv, post } = runtime();
+    const { workerEnv, post } = runtime(true);
     const { inviteId, host } = await series(post);
     const before = await snapshot(workerEnv, host, inviteId);
     const move = await compactMove(firstMove(inviteId, host), before!.fen);
@@ -2062,7 +2700,7 @@ describe("gameplay with canonical Durable Object storage", () => {
   );
 
   it("runs manual create, join, move, surrender and rematch through default HTTP repositories", async () => {
-    const { workerEnv, post, network, credentialReads } = runtime();
+    const { workerEnv, post, network, credentialReads } = runtime(true);
     const { inviteId, host, guest } = await series(post);
     const gameplay = createGameplayRepository(workerEnv);
     const events = createEventGameplayRepository(workerEnv);

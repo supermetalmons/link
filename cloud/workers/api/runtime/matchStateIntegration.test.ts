@@ -1,3 +1,5 @@
+import { classic } from "./roundFixture.ts";
+import { manaTurn } from "../../../../test/fixtures/completedMatchPair.mjs";
 import {
   evictCanonicalMatchRoom as evictDurableObject,
   runCanonicalMatchAlarm as runDurableObjectAlarm,
@@ -116,9 +118,10 @@ function move(inviteId: string) {
     inviteId,
     matchId: inviteId,
     playerId: "host-login",
+    opponentId: "guest-login",
     previousFlatMovesString: "",
-    flatMovesString: "a",
-    fen: "moved",
+    flatMovesString: classic.first.input,
+    fen: classic.first.fen,
   };
 }
 
@@ -192,6 +195,8 @@ afterEach(async () => {
 
 describe("canonical match room integration", () => {
   it("recovers an unacknowledged result on reconnect without a command replay", async () => {
+    // Keep the completion alarm from starting its own writer while we check the reconnect writer.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
     const { room, inviteId, input } = await fixture();
     await createMatches(input);
     await runInCanonicalMatchWriterFixture(room, (_, { storage }) => {
@@ -421,6 +426,7 @@ describe("canonical match room integration", () => {
     await runInDurableObject(room, async (instance) => {
       for (const method of [
         instance.createCanonicalMatch,
+        instance.prepareExistingRematch,
         instance.submitCanonicalMove,
         instance.surrenderCanonicalMatch,
         instance.startCanonicalMatchTimer,
@@ -636,7 +642,7 @@ describe("canonical match room integration", () => {
       type: "delta",
       baseRevision: initial.snapshot.revision,
       revision: initial.snapshot.revision + 1,
-      host: { fen: "moved", from: 0, append: "a" },
+      host: { fen: classic.first.fen, from: 0, append: classic.first.input },
       guest: null,
     });
     await runInDurableObject(room, async (instance, state) => {
@@ -667,14 +673,18 @@ describe("canonical match room integration", () => {
       const publish = vi.spyOn(matchSync, "publishMove");
       const reads = vi.spyOn(matchState, "readSyncState");
       const exec = vi.spyOn(state.storage.sql, "exec");
-      for (const [playerId, fen] of [
-        ["host-login", "moved"],
-        ["guest-login", "replied"],
+      const { guestMatch: white, hostMatch: black } = manaTurn(4);
+      for (const [playerId, { fen, flatMovesString }] of [
+        ["host-login", white],
+        ["guest-login", black],
       ] as const) {
         expect(
           await instance.submitCanonicalMove({
             ...move(inviteId),
             playerId,
+            opponentId:
+              playerId === "host-login" ? "guest-login" : "host-login",
+            flatMovesString,
             fen,
           }),
         ).toEqual({
@@ -697,20 +707,20 @@ describe("canonical match room integration", () => {
         exec.mock.calls.filter(([sql]) =>
           /^SELECT .* FROM match_state_records_canonical/.test(sql),
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
       const snapshot = await instance.readMatches(inviteId, inviteId);
       expect(snapshot).toMatchObject({
         snapshot: {
           revision: initial.snapshot.revision + 2,
           hostMatch: {
             ...initial.snapshot.hostMatch,
-            fen: "moved",
-            flatMovesString: "a",
+            fen: white.fen,
+            flatMovesString: white.flatMovesString,
           },
           guestMatch: {
             ...initial.snapshot.guestMatch,
-            fen: "replied",
-            flatMovesString: "a",
+            fen: black.fen,
+            flatMovesString: black.flatMovesString,
           },
         },
       });
@@ -748,7 +758,10 @@ describe("canonical match room integration", () => {
       ).toMatchObject({
         snapshot: {
           revision,
-          hostMatch: { fen: "moved", flatMovesString: "a" },
+          hostMatch: {
+            fen: classic.first.fen,
+            flatMovesString: classic.first.input,
+          },
         },
       });
       expect(messages).toHaveLength(2);
@@ -820,7 +833,9 @@ describe("canonical match room integration", () => {
         type: "snapshot",
         snapshot: {
           revision: 2,
-          hostMatch: { fen: order === "before" ? match.fen : "moved" },
+          hostMatch: {
+            fen: order === "before" ? match.fen : classic.first.fen,
+          },
           guestMatch: { timer: MATCH_TIMER_TERMINAL },
         },
       });
@@ -879,7 +894,7 @@ describe("canonical match room integration", () => {
       type: "delta",
       baseRevision: 1,
       revision: 2,
-      host: { fen: "moved", append: "a" },
+      host: { fen: classic.first.fen, append: classic.first.input },
     });
   });
 
@@ -901,7 +916,7 @@ describe("canonical match room integration", () => {
       expect(read).not.toHaveBeenCalled();
       expect(await state.storage.getAlarm()).toBeNull();
       expect(await instance.readMatches(inviteId, inviteId)).toMatchObject({
-        snapshot: { revision: 2, hostMatch: { fen: "moved" } },
+        snapshot: { revision: 2, hostMatch: { fen: classic.first.fen } },
       });
     });
   });

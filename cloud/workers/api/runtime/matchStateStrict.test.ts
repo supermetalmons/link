@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import {
   canonicalMatchEnvironment,
@@ -158,10 +159,16 @@ describe("strict match runtime", () => {
       records: [
         {
           ...request,
+          playerId: "strict-opponent",
+          marker: "opponent-created",
+          value: matchCreationFixture({ color: "black", fen: classic.initial }),
+        },
+        {
+          ...request,
           marker: "created",
           value: matchCreationFixture({
             color: "white",
-            fen: "initial",
+            fen: classic.initial,
             flatMovesString: "",
           }),
         },
@@ -171,9 +178,10 @@ describe("strict match runtime", () => {
     expect(
       await operations.submitCanonical({
         ...request,
+        opponentId: "strict-opponent",
         previousFlatMovesString: "",
-        flatMovesString: "a",
-        fen: "first",
+        flatMovesString: classic.first.input,
+        fen: classic.first.fen,
       }),
     ).toMatchObject({ outcome: "applied" });
     expect(
@@ -181,9 +189,75 @@ describe("strict match runtime", () => {
         playerId: request.playerId,
         matchId: request.matchId,
       }),
-    ).toMatchObject({ fen: "first", sessionCreation: "created" });
+    ).toMatchObject({ fen: classic.first.fen, sessionCreation: "created" });
     expect(await admissions()).toEqual(before);
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("checks ordinary rematch clocks in the creation request and rechecks older replies", async () => {
+    const request = input();
+    const matchId = request.inviteId + "1";
+    const approval = {
+      inviteId: request.inviteId,
+      matchId,
+      hostId: request.playerId,
+      guestId: "strict-opponent",
+      epoch: 2,
+      transitionId: "approve",
+    };
+    const rpc = getMatchStateRpc(env, request.inviteId);
+    let legacy = false;
+    const prepare = vi.fn(async () => ({ ok: true, value: false }));
+    const create = vi.fn(
+      async (input: Parameters<typeof rpc.createCanonicalMatch>[0]) => {
+        const reply = await rpc.createCanonicalMatch(input);
+        if (legacy && reply.ok) delete reply.value.clockFreeMatchId;
+        return reply;
+      },
+    );
+    const source = createMatchStateSource(
+      strictEnv({
+        INVITE_REACTIONS: new Proxy(env.INVITE_REACTIONS, {
+          get(target, property, receiver) {
+            if (property === "getByName")
+              return () => ({
+                createCanonicalMatch: create,
+                prepareExistingRematch: prepare,
+              });
+            return Reflect.get(target, property, receiver);
+          },
+        }),
+      }),
+    );
+    const records = [approval.hostId, approval.guestId].map(
+      (playerId, index) => ({
+        playerId,
+        matchId,
+        marker: playerId + "-created",
+        value: matchCreationFixture({
+          color: index === 0 ? "white" : "black",
+          fen: classic.initial,
+        }),
+      }),
+    );
+    const common = { inviteId: request.inviteId, sessionCommitEpoch: 2 };
+    await source.createMatchRecords({
+      ...common,
+      transitionId: "propose",
+      records: records.slice(0, 1),
+    });
+    const accept = {
+      ...common,
+      transitionId: approval.transitionId,
+      approval,
+      records: records.slice(1),
+    };
+    await source.createMatchRecords(accept);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledTimes(2);
+    legacy = true;
+    await source.createMatchRecords(accept);
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(approval);
   });
 
   it("allows reads while frozen and blocks writes without changing retained evidence", async () => {
@@ -198,7 +272,7 @@ describe("strict match runtime", () => {
         {
           ...request,
           marker: "created",
-          value: matchCreationFixture({ color: "white", fen: "initial" }),
+          value: matchCreationFixture({ color: "white", fen: classic.initial }),
         },
       ],
     });
@@ -212,7 +286,7 @@ describe("strict match runtime", () => {
         playerId: request.playerId,
         matchId: request.matchId,
       }),
-    ).toMatchObject({ fen: "initial" });
+    ).toMatchObject({ fen: classic.initial });
     await expect(canonicalMatchOperations(workerEnv)).rejects.toThrow(
       "match-state-writes-disabled",
     );
@@ -240,10 +314,19 @@ describe("strict match runtime", () => {
         records: [
           {
             ...request,
+            playerId: "strict-opponent",
+            marker: "opponent-created",
+            value: matchCreationFixture({
+              color: "black",
+              fen: classic.initial,
+            }),
+          },
+          {
+            ...request,
             marker: "created",
             value: matchCreationFixture({
               color: "white",
-              fen: "initial",
+              fen: classic.initial,
               flatMovesString: "",
               status: "",
               timer: "4;12345",
@@ -295,9 +378,10 @@ describe("strict match runtime", () => {
         operation === "move"
           ? operations.submitCanonical({
               ...request,
+              opponentId: "strict-opponent",
               previousFlatMovesString: "",
-              flatMovesString: "a",
-              fen: "first",
+              flatMovesString: classic.first.input,
+              fen: classic.first.fen,
             })
           : operations.surrenderCanonical(request);
       await expect(execute()).rejects.toThrow("injected-lost-do-response");
@@ -308,7 +392,7 @@ describe("strict match runtime", () => {
         playerMatch: {
           ...matchRecordFixture(initial.playerMatch),
           ...(operation === "move"
-            ? { fen: "first", flatMovesString: "a" }
+            ? { fen: classic.first.fen, flatMovesString: classic.first.input }
             : { status: "surrendered" }),
         },
       });
@@ -413,9 +497,10 @@ describe("strict match runtime", () => {
           () =>
             operations.submitCanonical({
               ...request,
+              opponentId: "strict-opponent",
               previousFlatMovesString: "",
-              flatMovesString: "a",
-              fen: "first",
+              flatMovesString: classic.first.input,
+              fen: classic.first.fen,
             }),
           () => operations.surrenderCanonical(request),
           () => operations.startCanonical(timerRequest),
@@ -473,7 +558,7 @@ describe("strict match runtime", () => {
         {
           ...request,
           marker: "created",
-          value: matchCreationFixture({ color: "white", fen: "initial" }),
+          value: matchCreationFixture({ color: "white", fen: classic.initial }),
         },
       ],
     };

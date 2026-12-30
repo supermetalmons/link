@@ -193,6 +193,10 @@ async function fixture({
         inputs.map((input) => memoryState.readMatchPair(input, signal)),
       );
     },
+    async prepareExistingRematch() {
+      sourceWrites++;
+      throw new Error("unexpected-source-write");
+    },
     async createMatchRecords() {
       sourceWrites++;
       throw new Error("unexpected-source-write");
@@ -603,6 +607,7 @@ describe("D1 wager gameplay integration", () => {
           await store.move({
             ...input,
             playerId: guest,
+            opponentId: host,
             previousFlatMovesString: guestMatch.flatMovesString,
             flatMovesString: end.flatMovesString,
             fen: end.fen,

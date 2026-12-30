@@ -76,7 +76,7 @@ async function seedLegacyRounds(
     inviteId,
   );
   storage.sql.exec(
-    "INSERT INTO match_state_revisions_canonical SELECT value, 2 FROM json_each(?)",
+    "INSERT INTO match_state_revisions_canonical(match_id,revision) SELECT value, 2 FROM json_each(?)",
     JSON.stringify(ids),
   );
   storage.sql.exec(
@@ -542,7 +542,7 @@ it("keeps imports outside automatic settlement and reports review per destinatio
   await withWriter(room, async (_, { storage }) => {
     expect(await storage.getAlarm()).toBeNull();
     storage.sql.exec(
-      "INSERT INTO match_state_revisions_canonical VALUES (?, 2)",
+      "INSERT INTO match_state_revisions_canonical(match_id,revision) VALUES (?, 2)",
       inviteId,
     );
   });

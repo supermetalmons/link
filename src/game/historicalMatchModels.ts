@@ -36,6 +36,10 @@ export const getTrustedGameFromMatchPair = (
 ): TrustedMatchPairGame | null =>
   reconstructMatch(pair, rules, "live", onScore, livePrefix);
 
+export function hasVerifiedMatchPositions(pair: HistoricalMatchPair) {
+  return reconstructMatch(pair, rules, "transition") !== null;
+}
+
 function withArchiveSeats(
   pair: HistoricalMatchPair,
   hostColor: MonsRules.Color | null,

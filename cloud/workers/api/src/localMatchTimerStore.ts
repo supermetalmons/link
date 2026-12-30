@@ -100,6 +100,37 @@ export class LocalMatchTimerStore {
     return rows.map(decodeMarker);
   }
 
+  hasProposalClock(matchId: string): boolean {
+    const row = this.sql
+      .exec<{ present: number }>(
+        `SELECT EXISTS (SELECT 1 FROM match_state_timer_starts_canonical WHERE match_id = ?)
+       OR EXISTS (SELECT 1 FROM match_state_claims_canonical WHERE match_id = ?)
+       OR EXISTS (SELECT 1 FROM match_state_records_canonical
+                  WHERE match_id = ? AND json_extract(value_json, '$.timer.state') = 'running') AS present`,
+        matchId,
+        matchId,
+        matchId,
+      )
+      .one();
+    return row.present !== 0;
+  }
+
+  clearProposalMarkers(matchId: string, hostId: string, guestId: string) {
+    const markers = this.readMarkers(matchId);
+    if (!markers.length) return;
+    for (const { playerId, opponentId } of markers) {
+      if (!(
+        (playerId === hostId && opponentId === guestId) ||
+        (playerId === guestId && opponentId === hostId)
+      ))
+        invalid();
+    }
+    this.sql.exec(
+      "DELETE FROM match_state_timer_starts_canonical WHERE match_id = ?",
+      matchId,
+    );
+  }
+
   getOrAdvance(
     matchId: string,
     playerId: string,

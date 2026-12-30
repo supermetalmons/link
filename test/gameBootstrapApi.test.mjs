@@ -2,7 +2,10 @@ import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { GAME_BOOTSTRAP_MAX_RESPONSE_BYTES } from "@mons/shared/game-bootstrap";
+import {
+  GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
+  isReadGameBootstrapResponse,
+} from "@mons/shared/game-bootstrap";
 
 registerTypeScriptTestHooks();
 
@@ -103,6 +106,131 @@ test("reads a bounded bootstrap and selects approved matches explicitly", async 
     required(calls[1]).url,
     "https://api.mons.link/invites/invite/bootstrap?selection=approved",
   );
+});
+
+function pendingBootstrap(
+  /** @type {number[]} */ own,
+  /** @type {number[]} */ other,
+  /** @type {string} */ matchId,
+  actor = "host",
+) {
+  const result = value({ matchId });
+  return {
+    ...result,
+    hasPendingProposal: true,
+    metadata: {
+      ...result.metadata,
+      hostRematches: { state: "open", indices: actor === "host" ? own : other },
+      guestRematches: {
+        state: "open",
+        indices: actor === "guest" ? own : other,
+      },
+    },
+    viewer: { ...result.viewer, role: actor, actorUid: actor },
+  };
+}
+
+test("only the old guessed pending round falls back to the latest approved board", async () => {
+  for (const actor of ["host", "guest"]) {
+    for (const [
+      own,
+      other,
+      index,
+    ] of /** @type {[number[], number[], number][]} */ ([
+      [[1, 3], [1], 1],
+      [[1, 2, 3], [1], 1],
+      [[1, 2], [3], 0],
+    ])) {
+      const stale = pendingBootstrap(own, other, "invite" + (index + 1), actor);
+      const approved = {
+        ...stale,
+        hasPendingProposal: false,
+        match: { ...stale.match, matchId: index ? "invite" + index : "invite" },
+      };
+      assert.equal(isReadGameBootstrapResponse(stale), false);
+      const urls = /** @type {string[]} */ ([]);
+      globalThis.fetch = async (url) => {
+        urls.push(String(url));
+        return response(urls.length === 1 ? stale : approved);
+      };
+      assert.deepEqual(await readGameBootstrapViaApi("invite"), approved);
+      assert.deepEqual(urls, [
+        "https://api.mons.link/invites/invite/bootstrap",
+        "https://api.mons.link/invites/invite/bootstrap?selection=approved",
+      ]);
+    }
+  }
+});
+
+test("current proposals, invalid responses and explicit approved requests never trigger a selection retry", async () => {
+  const pending = pendingBootstrap([1, 2], [1], "invite2");
+  const old = pendingBootstrap([1, 3], [1], "invite2");
+  let reads = 0;
+  globalThis.fetch = async () => {
+    reads++;
+    return response(pending);
+  };
+  assert.deepEqual(await readGameBootstrapViaApi("invite"), pending);
+  assert.equal(reads, 1);
+  for (const invalid of [
+    { ...old, extra: true },
+    { ...old, match: { ...old.match, guestPlayerId: "other" } },
+    { ...old, viewer: { ...old.viewer, role: "watch", actorUid: null } },
+    { ...old, viewer: { ...old.viewer, role: "guest", actorUid: "guest" } },
+    {
+      ...old,
+      metadata: {
+        ...old.metadata,
+        guestRematches: { state: "ended", indices: [1] },
+      },
+    },
+    pendingBootstrap([1, 3], [1], "invite3"),
+    pendingBootstrap([1, 2], [1], "invite3"),
+    pendingBootstrap([1, 3], [1, 2], "invite2"),
+  ]) {
+    reads = 0;
+    globalThis.fetch = async () => {
+      reads++;
+      return response(invalid);
+    };
+    await assert.rejects(readGameBootstrapViaApi("invite"), {
+      code: "invalid-response",
+    });
+    assert.equal(reads, 1);
+  }
+  reads = 0;
+  globalThis.fetch = async () => {
+    reads++;
+    return response(old);
+  };
+  await assert.rejects(
+    readGameBootstrapViaApi("invite", undefined, { selection: "approved" }),
+    { code: "invalid-response" },
+  );
+  assert.equal(reads, 1);
+  await assert.rejects(readGameBootstrapViaApi("invite"), {
+    code: "invalid-response",
+  });
+  assert.equal(reads, 3);
+});
+
+test("the legacy selection retry shares the original deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const late = deferred();
+  let calls = 0;
+  globalThis.fetch = async () => {
+    t.mock.timers.tick(GAME_BOOTSTRAP_REQUEST_TIMEOUT_MS - 10);
+    return response(pendingBootstrap([1, 3], [1], "invite2"));
+  };
+  const result = readGameBootstrapViaApi("invite", async () =>
+    ++calls === 1 ? "first" : late.promise,
+  );
+  const rejected = assert.rejects(result, { code: "timeout" });
+  await flush();
+  assert.equal(calls, 2);
+  t.mock.timers.tick(10);
+  await rejected;
+  late.resolve("late");
 });
 
 test("refreshes auth exactly once for 401 and preserves the shared deadline", async () => {

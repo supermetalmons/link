@@ -10,13 +10,18 @@ import type {
   ProposeRematchResponse,
 } from "@mons/shared/game-sessions";
 import type { GameSeed } from "@mons/shared/game-variants";
-import { buildFreshMatchRecord } from "@mons/shared/match-protocol";
+import {
+  buildFreshMatchRecord,
+  resolveSurrenderOrTimer,
+  resolveMatchOutcome,
+} from "@mons/shared/match-protocol";
+import { Game, resolveMatch } from "mons-rules";
+import { replaySavedPositions } from "./matchRound.ts";
 import {
   getLatestApprovedRematchIndex,
   getLatestRematchIndex,
   getNextRematchProposalIndex,
   isPendingRematchForActor,
-  parseRematchIndices,
   rematchSeriesEnded,
   type RematchSeries,
 } from "@mons/shared/rematches";
@@ -34,6 +39,7 @@ type RematchActor = Readonly<{
 export type RematchProposalInspection = Readonly<{
   index: number;
   matchId: string;
+  firstProposal: boolean;
 }>;
 
 type RematchResponse = ProposeRematchResponse | EndRematchResponse;
@@ -60,13 +66,37 @@ function rematchColor(
   invite: InviteDocument,
   role: "guest" | "host",
   index: number,
+  opponent: GameSessionMatch | null,
 ): "black" | "white" {
+  if (opponent) return opponent.color === "white" ? "black" : "white";
   const hostColor = inviteRematchState(invite).hostColor;
   const guestColor = hostColor === "white" ? "black" : "white";
   if (index % 2 === 0) {
     return role === "host" ? hostColor : guestColor;
   }
   return role === "host" ? guestColor : hostColor;
+}
+
+function checkRematchPositions(
+  actor: GameSessionMatch,
+  opponent: GameSessionMatch | null,
+) {
+  if (resolveSurrenderOrTimer(actor, opponent)) return;
+  // A missing seat will be seeded from the survivor by /matches/ensure.
+  const other = opponent ?? { fen: actor.fen, flatMovesString: "" };
+  try {
+    if (actor.color === "white") replaySavedPositions(actor, other);
+    else replaySavedPositions(other, actor);
+  } catch (error) {
+    if (!(error instanceof AuthApiFailure) || error.message !== "match-invalid")
+      throw error;
+    if (
+      opponent &&
+      resolveMatchOutcome(actor, opponent, { Game, resolveMatch }).winner
+    )
+      return;
+    throw failedPrecondition("rematch-match-invalid");
+  }
 }
 
 function rematchHistoryDraft(
@@ -92,11 +122,17 @@ export function inspectRematchProposal({
   inviteId: string;
   role: RematchRole;
 }): RematchProposalInspection {
-  const index = getNextRematchProposalIndex(inviteRematchState(invite), role);
+  const state = inviteRematchState(invite);
+  const index = getNextRematchProposalIndex(state, role);
   if (!index) {
     throw failedPrecondition("rematch-unavailable");
   }
-  return { index, matchId: `${inviteId}${index}` };
+  const other = role === "host" ? state.guestRematches : state.hostRematches;
+  return {
+    index,
+    matchId: `${inviteId}${index}`,
+    firstProposal: other.indices.at(-1) !== index,
+  };
 }
 
 export function finalizeRematchProposal(
@@ -104,7 +140,8 @@ export function finalizeRematchProposal(
     invite,
     request,
     actor,
-    inspection: { index, matchId },
+    inspection: { index, matchId, firstProposal },
+    retainedResult,
     storedMatch,
     storedOpponent,
   }: {
@@ -112,6 +149,7 @@ export function finalizeRematchProposal(
     request: Pick<ProposeRematchRequest, "inviteId" | "emojiId" | "aura">;
     actor: RematchActor;
     inspection: RematchProposalInspection;
+    retainedResult?: boolean;
     storedMatch: unknown;
     storedOpponent: unknown;
   },
@@ -124,14 +162,19 @@ export function finalizeRematchProposal(
   },
 ): RematchPlan<ProposeRematchResponse> {
   const existingMatch = normalizeMatch(storedMatch);
-  const color = rematchColor(invite, actor.role, index);
-  if (
-    (storedMatch !== null && storedMatch !== undefined && !existingMatch) ||
-    (existingMatch && existingMatch.color !== color)
-  ) {
+  if (storedMatch !== null && storedMatch !== undefined && !existingMatch) {
     throw failedPrecondition("rematch-match-invalid");
   }
   const opponentMatch = normalizeMatch(storedOpponent);
+  const color = rematchColor(invite, actor.role, index, opponentMatch);
+  const missingProposer =
+    !firstProposal && (storedOpponent === null || storedOpponent === undefined);
+  if (
+    (!firstProposal && !missingProposer && !opponentMatch) ||
+    (existingMatch && !missingProposer && existingMatch.color !== color)
+  ) {
+    throw failedPrecondition("rematch-match-invalid");
+  }
   const seed = opponentMatch
     ? {
         gameVariant: opponentMatch.gameVariant,
@@ -147,12 +190,13 @@ export function finalizeRematchProposal(
     }),
     color,
   };
+  if (
+    !retainedResult &&
+    ((existingMatch && opponentMatch) ||
+      (!firstProposal && (existingMatch || opponentMatch)))
+  )
+    checkRematchPositions(match, opponentMatch);
   const field = actor.role === "host" ? "hostRematches" : "guestRematches";
-  const opponentField =
-    actor.role === "host" ? "guestRematches" : "hostRematches";
-  const firstProposal = !parseRematchIndices(
-    inviteRematchState(invite)[opponentField],
-  ).includes(index);
   const current = inviteRematchState(invite)[field];
   const rematches: RematchSeries = {
     state: "open",
@@ -165,7 +209,10 @@ export function finalizeRematchProposal(
       actorUid: actor.actorUid,
       matchId,
       rematches,
-      match,
+      match:
+        !firstProposal && !retainedResult && match.timer.state === "running"
+          ? { ...match, timer: { state: "idle" } }
+          : match,
     },
     projectReason: `manual-${field}-updated`,
     ...(firstProposal

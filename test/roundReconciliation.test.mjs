@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Game } from "mons-rules";
 import { reconcileRound } from "../src/connection/roundReconciliation.ts";
 import {
   canonicalScoreMatchPair,
@@ -46,6 +47,64 @@ const corrected = {
     status: /** @type {const} */ ("surrendered"),
   },
 };
+
+test("match-invalid holds a conflicting opponent position across reconnect and reload", async (t) => {
+  const hostMatch = whiteOpening(["l10,5;l9,4"]);
+  const other = whiteOpening(["l10,5;l9,5"]);
+  let attempts = 0;
+  const records = new Map();
+  const create = () => {
+    const h = harness({
+      records,
+      readMatch: () => hostMatch,
+      submitMove: async () => {
+        attempts++;
+        throw Object.assign(new Error("match-invalid"), {
+          code: "failed-precondition",
+        });
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    const services = h.instance["services"];
+    const bootstrap = services.readGameBootstrapViaApi;
+    services.readGameBootstrapViaApi = async (...args) => {
+      const result = await bootstrap(...args);
+      const guest = result.match.guestMatch;
+      assert.ok(guest);
+      return {
+        ...result,
+        match: { ...result.match, guestMatch: { ...guest, fen: other.fen } },
+      };
+    };
+    return h;
+  };
+  const h = create();
+  await h.connect();
+  h.instance.sendMove("z", whiteOpening([]).fen, "invite");
+  await settle();
+  assert.equal(h.events.bootstrapReads.length, 2);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  h.instance.detachFromMatchSession();
+  const reload = create();
+  await reload.connect();
+  assert.equal(reload.instance.canSendMove("invite"), false);
+  const channel = reload.events.matches.at(-1)?.options;
+  const initial = channel?.initialSnapshot;
+  assert.ok(channel && initial?.guestMatch);
+  const play = t.mock.method(Game.prototype, "playFen");
+  channel.onSnapshot({ ...initial, revision: 2 });
+  assert.equal(play.mock.callCount(), 0);
+  assert.equal(channel.awaitingCorrection?.(), true);
+  assert.equal(reload.instance.canSendMove("invite"), false);
+  channel.onSnapshot({
+    ...initial,
+    revision: 3,
+    guestMatch: { ...initial.guestMatch, fen: whiteOpening([]).fen },
+  });
+  assert.equal(reload.instance.canSendMove("invite"), true);
+  assert.equal(channel.awaitingCorrection?.(), false);
+  assert.equal(attempts, 1);
+});
 
 test("only a newer verified position can clear a suspected score, and it cannot clear a timer claim", () => {
   const start = reconcileRound(opening);
@@ -381,6 +440,45 @@ async function pendingOpening(resign = true) {
   await settle();
   return { original, channel, pair: channel.initialSnapshot, moved, ack };
 }
+
+test("a partial replacement guest snapshot sets the minimum revision for readmission", async (t) => {
+  const { original, channel, pair } = await pendingOpening(false);
+  assert.ok(pair.guestMatch);
+  channel.onSnapshot({
+    ...pair,
+    revision: 10,
+    guestMatch: { ...pair.guestMatch, status: "surrendered" },
+  });
+  const saved = new Map(original.records);
+  original.instance.detachFromMatchSession();
+
+  const h = harness({
+    records: new Map(saved),
+    initial: response(snapshot({ guestId: "replacement", revision: 11 })),
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  const api = h.instance["services"];
+  const bootstrap = api.readGameBootstrapViaApi;
+  api.readGameBootstrapViaApi = async (...args) => {
+    const result = await bootstrap(...args);
+    const changes =
+      h.events.bootstrapReads.length === 1
+        ? { guestMatch: null }
+        : { revision: 10 };
+    return { ...result, match: { ...result.match, ...changes } };
+  };
+  await h.connect();
+  assert.equal(h.instance.canSendMove("invite"), false);
+  await h.connect();
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.deepEqual(h.records, saved);
+  const current = h.events.matches.at(-1)?.options;
+  assert.ok(current?.initialSnapshot);
+  assert.equal(current.needsBoardRepair?.(), true);
+  current.onSnapshot({ ...current.initialSnapshot, revision: 11 });
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.equal(current.needsBoardRepair?.(), false);
+});
 
 for (const before of [true, false]) {
   test(`an empty opening snapshot missing the guest ${before ? "before" : "after"} End Match blocks a late acknowledgement`, async (t) => {

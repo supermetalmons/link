@@ -71,6 +71,17 @@ async function readMatchStatePairs(
 }
 
 export function createMatchStateSource(env: Env): MatchStatePort {
+  const prepareExistingRematch: MatchStatePort["prepareExistingRematch"] =
+    async (input) => {
+      const result = await getMatchStateRpc(
+        env,
+        input.inviteId,
+      ).prepareExistingRematch(input);
+      unwrapMatchStateRpc(result, (value) => {
+        if (typeof value !== "boolean")
+          throw new Error("match-state-unavailable");
+      });
+    };
   return {
     async readMatchRecord(input, signal) {
       const value = await readMatchStateRecord(env, input, {
@@ -113,22 +124,28 @@ export function createMatchStateSource(env: Env): MatchStatePort {
         );
       }
     },
+    prepareExistingRematch,
     async createMatchRecords(input, signal) {
       signal?.throwIfAborted();
       const control = await requireActiveDurableMatchState(
         env.PROFILE_GAMES_DB,
         input.sessionCommitEpoch,
       );
-      unwrapMatchStateRpc(
+      const { approval } = input;
+      const created = unwrapMatchStateRpc(
         await getMatchStateRpc(env, input.inviteId).createCanonicalMatch(
           matchCreateWireRequest({
             inviteId: input.inviteId,
             epoch: control.epoch,
             records: input.records,
+            ...(approval && { checkRematchClock: approval.matchId }),
           }),
         ),
         decodeMatchStateCreateResult,
       );
+      // Older rooms cannot attest to an empty clock, so use the guarded cleanup there too.
+      if (approval && created.clockFreeMatchId !== approval.matchId)
+        await prepareExistingRematch(approval);
       if (input.sessionCommitEpoch === undefined)
         await env.PROFILE_GAMES_DB.batch(
           buildDurableMatchRouteStatements(

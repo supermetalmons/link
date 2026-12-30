@@ -1,3 +1,4 @@
+import { rematchApproval } from "./gameSessionIntentRecords.ts";
 import { matchCreationWireValue } from "./matchRecordCodec.ts";
 import { normalizeHistoricalMatchRecord } from "@mons/shared/game-sessions";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
@@ -8,6 +9,7 @@ import {
   isAutomatchRevisionConflict,
   type AutomatchRecordMutation,
 } from "./automatchD1.ts";
+import type { ExistingRematchApproval } from "./matchStateTypes.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
 import type { GameSessionChange } from "./gameSessionContracts.ts";
 import {
@@ -87,7 +89,10 @@ type InviteOperation = { admission: InviteAdmission; control: InviteControl };
 
 export type GameSessionTransitionsOptions = {
   db: D1Database;
-  state: Pick<MatchStatePort, "createMatchRecords">;
+  state: Pick<
+    MatchStatePort,
+    "createMatchRecords" | "prepareExistingRematch" | "readMatchPair"
+  >;
   store?: TransitionStore;
   inviteStore?: InviteTransitionStore;
   inviteAdmission?: InviteAdmission;
@@ -187,6 +192,37 @@ function readGameSessionResourceTransition(
   ).first<TransitionRow>();
 }
 
+function existingRematchApproval(
+  payload: GameSessionIntentWrite,
+  epoch: number,
+): ExistingRematchApproval | null {
+  const approval = rematchApproval(payload.inviteMutations[0]!);
+  return approval && { ...approval, epoch, transitionId: payload.transitionId };
+}
+
+export async function isPendingRematchApproval(
+  db: D1Database,
+  request: ExistingRematchApproval,
+): Promise<boolean> {
+  const active = await readGameSessionResourceTransition(db, request.inviteId);
+  if (
+    active?.transition_id !== request.transitionId ||
+    active.status !== "pending"
+  )
+    return false;
+  const approval = existingRematchApproval(
+    readGameSessionIntent(active),
+    request.epoch,
+  );
+  return (
+    approval !== null &&
+    approval.inviteId === request.inviteId &&
+    approval.matchId === request.matchId &&
+    approval.hostId === request.hostId &&
+    approval.guestId === request.guestId
+  );
+}
+
 export function assertNoGameSessionResourceTransition(row: unknown): void {
   if (row) fail("resource-pending");
 }
@@ -269,6 +305,37 @@ export function createGameSessionTransitions({
   const assertResourceAvailable = (resourceKey: string): Promise<void> =>
     assertGameSessionResourceAvailable(db, resourceKey);
 
+  async function reconcileLegacyApprovalReceipt(
+    payload: GameSessionIntentWrite,
+    { inviteId, matchId, hostId, guestId, epoch }: ExistingRematchApproval,
+    signal?: AbortSignal,
+  ) {
+    for (const { value } of payload.mutations) {
+      if (!value || !("kind" in value) || value.kind !== "rematch-propose")
+        continue;
+      const { actorUid, match } = value.response;
+      if (
+        value.inviteId !== inviteId ||
+        value.response.matchId !== matchId ||
+        (actorUid !== hostId && actorUid !== guestId) ||
+        match.timer.state !== "running"
+      )
+        continue;
+      const pair = await state.readMatchPair(
+        {
+          inviteId,
+          matchId,
+          playerId: actorUid,
+          opponentId: actorUid === hostId ? guestId : hostId,
+        },
+        signal,
+      );
+      if (pair.epoch !== epoch || !pair.playerMatch)
+        fail("rematch-clock-unavailable");
+      match.timer = pair.playerMatch.timer;
+    }
+  }
+
   async function materialize(
     payload: GameSessionIntentWrite,
     operation: InviteOperation,
@@ -279,6 +346,7 @@ export function createGameSessionTransitions({
     if (payload.inviteSourceEpoch !== operation.control.epoch)
       fail("invite-source-backend-conflict");
     const records = payload.creations.map(decodeSessionMatchCreation);
+    const approval = existingRematchApproval(payload, sessionCommitEpoch);
     if (records.length) {
       await measureAutomatchPhase("creation", () =>
         state.createMatchRecords(
@@ -287,12 +355,17 @@ export function createGameSessionTransitions({
             transitionId: payload.transitionId,
             records,
             sessionCommitEpoch,
+            ...(approval && { approval }),
           },
           signal,
         ),
       );
+    } else if (approval) {
+      await state.prepareExistingRematch(approval);
     }
     signal?.throwIfAborted();
+    if (approval && !payload.inviteMutations[0]!.rematchClockVersion)
+      await reconcileLegacyApprovalReceipt(payload, approval, signal);
     const presentations = prepareMatchPresentations
       ? await prepareMatchPresentations(
           records.map((creation) => {
@@ -484,17 +557,23 @@ export function createGameSessionTransitions({
       fail("invalid-intent-id");
     for (let attempt = 0; attempt < MAX_PREPARATION_ATTEMPTS; attempt++) {
       signal?.throwIfAborted();
-      const inviteMutations = await inviteStore.prepareChanges(
+      const prepared = await inviteStore.prepareChanges(
         inviteChanges,
         createdAtMs,
         signal,
       );
       if (
-        inviteMutations.length !== 1 ||
-        inviteMutations[0]!.current.inviteId !== split.inviteId
+        prepared.length !== 1 ||
+        prepared[0]!.current.inviteId !== split.inviteId
       )
         fail("invalid-invite-source-mutation");
-      const currentInvite = inviteMutations[0]!.current.value;
+      const mutation = prepared[0]!;
+      // D1 requires a v3 envelope. Older recovery rejects the extra nested field before publishing.
+      const inviteMutations: GameSessionIntentWrite["inviteMutations"] =
+        rematchApproval(mutation)
+          ? [{ ...mutation, rematchClockVersion: 1 }]
+          : prepared;
+      const currentInvite = mutation.current.value;
       if (
         isEventOwnedInviteSource(currentInvite) ||
         isEventOwnedInviteSource(split.inviteUpdates) ||

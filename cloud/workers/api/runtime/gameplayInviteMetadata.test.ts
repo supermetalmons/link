@@ -35,6 +35,7 @@ const raw: MatchStatePort = {
   readMatchRecords: unexpectedRead,
   readMatchPair: unexpectedRead,
   readMatchPairs: unexpectedRead,
+  prepareExistingRematch: unexpectedWrite,
   createMatchRecords: unexpectedWrite,
   applyMatchEventEffects: unexpectedWrite,
 };

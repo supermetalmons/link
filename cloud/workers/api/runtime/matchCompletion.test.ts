@@ -53,7 +53,12 @@ async function setup() {
     },
     guestMatch.fen,
   );
-  return { room, input, records, move: { ...command, epoch: 1 } };
+  return {
+    room,
+    input,
+    records,
+    move: { ...command, epoch: 1, opponentId: white },
+  };
 }
 
 function receipt(storage: DurableObjectStorage) {
@@ -312,6 +317,7 @@ it("rejects a late surrender, move or event timer before it can alter a pre-upgr
       store.move({
         ...input,
         playerId: black,
+        opponentId: white,
         previousFlatMovesString,
         flatMovesString: previousFlatMovesString + "-extra",
         fen: new Game().toFen(),
@@ -505,24 +511,24 @@ it("does not settle a single malformed position or an unconfirmed scoring histor
     const base = {
       ...input,
       playerId: black,
+      opponentId: white,
       previousFlatMovesString: records[1]!.value.flatMovesString,
     };
     const flatMovesString = base.previousFlatMovesString + "-bad";
-    await store.move({ ...base, flatMovesString, fen: "malformed" });
-    await store.move({
-      ...base,
-      previousFlatMovesString: flatMovesString,
-      flatMovesString: flatMovesString + "-bad",
-      fen: move.actions[0]![1],
-    });
+    const before = store.readRecord(base);
+    for (const fen of ["malformed", move.actions[0]![1]]) {
+      await expect(
+        store.move({ ...base, flatMovesString, fen }),
+      ).rejects.toThrow("match-move-illegal");
+      expect(store.readRecord(base)).toEqual(before);
+    }
     expect(store.completions.nextAt()).toBeNull();
     expect(await ctx.storage.getAlarm()).toBeNull();
   });
 });
 
-it("does not lose a scoring position while the other player's final command is still pending", async () => {
+it("rejects a scoring command when the stored pair cannot be replayed", async () => {
   const { room, input, records, move } = await setup();
-  const expected = records[0]!.value;
   records[0]!.value = matchDocumentFixture({
     color: "white",
     fen: new Game().toFen(),
@@ -530,20 +536,12 @@ it("does not lose a scoring position while the other player's final command is s
   await withWriter(room, async (_, ctx) => {
     const store = new MatchStateStore(ctx.storage, { now: () => now });
     await store.createRecords({ ...input, records });
-    await store.move(move);
+    const target = { ...input, playerId: white, opponentId: black };
+    const before = store.readPair(target);
+    await expect(store.move(move)).rejects.toThrow("match-invalid");
+    expect(store.readPair(target)).toEqual(before);
     expect(store.completions.nextAt()).toBeNull();
-    await store.move({
-      ...input,
-      playerId: white,
-      previousFlatMovesString: "",
-      flatMovesString: expected.flatMovesString,
-      fen: expected.fen,
-    });
-    expect(receipt(ctx.storage)).toMatchObject({
-      winner_uid: black,
-      revision: 3,
-    });
-    await ctx.storage.deleteAlarm();
+    expect(await ctx.storage.getAlarm()).toBeNull();
   });
 });
 

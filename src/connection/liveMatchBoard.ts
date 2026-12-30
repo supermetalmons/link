@@ -19,14 +19,17 @@ import type {
   Match,
   PlayerProfile,
 } from "./connectionModels";
-import { coversMovePosition, sameState } from "./moveJournal";
+import {
+  coversMovePosition,
+  sameState,
+  type RoundRecovery,
+} from "./moveJournal";
 import type { MoveDelivery } from "./moveDelivery";
 import type { MatchSyncChannel } from "./matchSyncChannel";
 import { sameReplayPair, type RoundReplay } from "./matchCompletion";
 import {
   reconcileRound,
   type AcceptedRound,
-  type RoundRecovery,
   type RoundState,
 } from "./roundReconciliation";
 import type { LiveMatchTransport } from "./liveMatchTransport";
@@ -107,7 +110,13 @@ export class LiveMatchBoard {
     this.delivery = deps.openDelivery(own);
     this.delivery?.attach();
     const round = deps.round();
-    round.recovery ??= this.delivery?.resultCheckpoint?.recovery ?? null;
+    const checkpoint = this.delivery?.resultCheckpoint;
+    if (
+      checkpoint &&
+      checkpoint.hostPlayerId === deps.invite().hostId &&
+      checkpoint.guestPlayerId === deps.invite().guestId
+    )
+      round.recovery ??= checkpoint.recovery;
     if (round.recovery || round.progress?.final) this.resultRound = round;
   }
 
@@ -203,7 +212,8 @@ export class LiveMatchBoard {
   }
 
   prepareEnd() {
-    if (!this.delivery?.hasPendingMoves) return;
+    if (this.delivery?.isConflicted) return false;
+    if (!this.delivery?.hasPendingMoves) return true;
     const snapshot = this.snapshot;
     if (
       snapshot?.guestPlayerId &&
@@ -212,6 +222,7 @@ export class LiveMatchBoard {
       this.historyBehind = true;
     if (this.historyBehind || this.delivery.needsPair)
       this.delivery.requirePairForEnd();
+    return true;
   }
 
   confirmTimerClaim(evidence?: MatchSyncSnapshot) {
@@ -344,7 +355,9 @@ export class LiveMatchBoard {
         inviteId,
         matchId,
         needsBoardRepair: () => this.needsRepair,
-        awaitingResult: () => this.awaitingResult,
+        awaitingCorrection: () =>
+          this.awaitingResult ||
+          (this.historyBehind && !!this.delivery?.rejectedBaseline?.invalid),
         onRepairStalled: (stalled) => {
           if (current()) this.setRepairStalled(stalled);
         },
@@ -364,14 +377,17 @@ export class LiveMatchBoard {
             inviteId,
             matchId,
             transport.tokenProvider(),
-            { signal },
+            {
+              signal,
+              ...(this.delivery?.needsResultCheck && { checkResult: true }),
+            },
           ),
-        onSnapshot: (snapshot, retry) => {
+        onSnapshot: (snapshot, retry, unsealed) => {
           if (!this.subscription || !current()) return;
           if (snapshot.revision < (this.subscription.snapshot?.revision ?? 0))
             return;
           this.subscription.snapshot = snapshot;
-          this.apply(snapshot, players, current, retry);
+          this.apply(snapshot, players, current, retry, unsealed);
         },
         onError: (error) =>
           services.console.error("Error receiving matches:", error),
@@ -504,11 +520,14 @@ export class LiveMatchBoard {
 
   private boardTransition(decision: AcceptedRound, actor: Match | null) {
     if (decision.kind === "play")
-      return decision.game && this.needsRepair ? "resume" : "update";
+      return decision.game && (this.needsRepair || this.delivery?.needsPair)
+        ? "resume"
+        : "update";
 
     if (
       (this.resultRound && !this.resultRound.progress?.final) ||
-      this.delivery?.hasPendingMoves
+      this.delivery?.hasPendingMoves ||
+      this.delivery?.isConflicted
     ) {
       const pair = decision.progress.final;
       if (!this.applied || !pair?.guestPlayerId) return "replace";
@@ -548,14 +567,33 @@ export class LiveMatchBoard {
     players: ReadonlySet<string>,
     current: () => boolean,
     retry = false,
+    unsealed?: MatchSyncSnapshot,
   ) {
     if (!current() || !this.matchesInvite(source)) return;
     const { context, services } = this.deps.transport;
     const actorUid = context.canWrite ? context.actorUid : null;
     const round = this.resultRound ?? this.deps.round();
-    const incoming = reconcileRound(source, round, this.delivery);
-    let decision = incoming;
     round.observedRevision = Math.max(round.observedRevision, source.revision);
+    if (this.delivery?.preparePair(source, round.observedRevision) === false) {
+      this.historyBehind = true;
+      return;
+    }
+    const restored =
+      unsealed &&
+      this.delivery?.needsResultCheck &&
+      !round.progress?.final &&
+      source.revision >= round.observedRevision &&
+      source.revision === unsealed.revision &&
+      sameReplayPair(source, unsealed) &&
+      round.replay.inspect(source).phase === "ongoing" &&
+      this.delivery.clearLegacyFinish(source);
+    if (restored) delete round.retained;
+    const incoming = reconcileRound(
+      source,
+      restored ? { ...round, recovery: null } : round,
+      this.delivery,
+    );
+    let decision = incoming;
     if (decision.kind === "wait") {
       this.deferResult(source, decision.recovery);
       return;
@@ -581,7 +619,7 @@ export class LiveMatchBoard {
       delete this.resultRound;
       this.setRepairStalled(false);
     }
-    if (!terminal) {
+    if (decision.kind === "play") {
       round.progress = decision.progress;
       if (!decision.game) {
         this.delivery?.recordProgress(source);
@@ -589,7 +627,9 @@ export class LiveMatchBoard {
       } else if (actor) {
         this.delivery ??= this.deps.openDelivery(actor);
         this.delivery?.recordProgress(source, decision.progress);
-        if (transition === "resume" && this.delivery?.hasPendingMoves) {
+        if (transition === "resume" && this.delivery?.rejectedBaseline) {
+          this.delivery.resetAfterConflict(actor, decision.correctedVariant);
+        } else if (transition === "resume" && this.delivery?.hasPendingMoves) {
           try {
             this.delivery.resumeVerifiedMoves(actor);
           } catch {
@@ -674,6 +714,7 @@ export class LiveMatchBoard {
       this.delivery?.acceptResult(actor);
       this.own = { ...actor };
     }
+    if (actor) this.delivery?.recordProgress(source, decision.progress);
     const firstResult = !round.progress?.final;
     round.progress = decision.progress;
     round.recovery = null;

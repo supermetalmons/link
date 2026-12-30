@@ -538,6 +538,7 @@
   ],
   "shared/game-bootstrap.js": [
     "GAME_BOOTSTRAP_MAX_RESPONSE_BYTES",
+    "isLegacyPendingBootstrap",
     "isReadGameBootstrapResponse"
   ],
   "shared/game-sessions.js": [

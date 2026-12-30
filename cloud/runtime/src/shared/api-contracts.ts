@@ -226,7 +226,8 @@ export type ApiEndpoints = {
     undefined,
     Sync.ReadMatchSyncResponse,
     ApiJson<Sync.ReadMatchSyncResponse>,
-    MatchParameters
+    MatchParameters,
+    { checkResult?: "1" }
   >;
   "GET /invites/:inviteId/matches/:matchId/socket": Endpoint<
     undefined,

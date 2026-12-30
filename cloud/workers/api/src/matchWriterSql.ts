@@ -51,6 +51,31 @@ BEGIN SELECT RAISE(ABORT, 'match-completion-immutable'); END`,
 ];
 export const MATCH_COMPLETION_SCHEMA = completionSchema.join(";\n") + ";";
 
+export function ensureRoundLayout(storage: DurableObjectStorage) {
+  const key = "invite-room:move-log-version";
+  const version = storage.kv.get(key);
+  const columns = storage.sql.exec(
+    "SELECT * FROM match_state_revisions_canonical LIMIT 0",
+  ).columnNames;
+  if (
+    version === undefined &&
+    !columns.includes("move_log") &&
+    !columns.includes("turn_fen")
+  ) {
+    storage.sql.exec(`
+      ALTER TABLE match_state_revisions_canonical ADD COLUMN move_log TEXT;
+      ALTER TABLE match_state_revisions_canonical ADD COLUMN turn_fen TEXT;
+    `);
+    storage.kv.put(key, 1);
+  } else if (
+    version !== 1 ||
+    !columns.includes("move_log") ||
+    !columns.includes("turn_fen")
+  ) {
+    throw new Error("invite-room-move-log-layout-unavailable");
+  }
+}
+
 export const MATCH_WRITER_SCHEMA = `
 CREATE TABLE IF NOT EXISTS timer_handoff_control (
   singleton INTEGER PRIMARY KEY CHECK(singleton = 1),

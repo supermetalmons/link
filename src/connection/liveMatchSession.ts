@@ -63,7 +63,7 @@ type Dependencies = LiveMatchAccess &
     admission(): { reading: boolean } | null;
     cancelAdmission(): void;
     signIn(): Promise<string | undefined>;
-    reconnect(): void;
+    reconnect(replacement?: InviteMetadataSnapshot): void;
     onReadError(error: unknown): void;
   };
 
@@ -297,8 +297,10 @@ export class LiveMatchSession {
     viewer?: InviteMetadataViewer,
     notifyInitially = false,
   ) {
-    if (!this.transport.isActive() || !this.metadataState.accept(snapshot))
-      return;
+    if (!this.transport.isActive()) return;
+    if (this.metadataState.replacesGuest(snapshot))
+      return this.deps.reconnect(snapshot);
+    if (!this.metadataState.accept(snapshot)) return;
     const { context, deps, invite: previous } = this;
     const { services } = deps;
     const viewerChanged =

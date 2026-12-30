@@ -1447,7 +1447,9 @@ test("proposes and ends rematches through participant-owned writes", async () =>
       ...baseInvite,
       hostRematches: { state: "open", indices: [1] },
     },
-    "players/login-1/matches/abcdefghijk1": match("white"),
+    "players/login-1/matches/abcdefghijk1": matchDocumentFixture(
+      proposal.match,
+    ),
     [descriptorPath]: firstDescriptor,
   });
   const guestProposal = await proposeRematch(

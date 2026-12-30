@@ -9,7 +9,11 @@ import {
   isStartMatchTimerRequest,
 } from "@mons/shared/timers";
 import { enforceGameSessionMutationRateLimit } from "../gameSessionMutationRunner.ts";
-import { enforceMatchMoveRateLimit, submitMove } from "../matchMove.ts";
+import {
+  enforceMatchMoveRateLimit,
+  submitMove,
+  type AdmittedMove,
+} from "../matchMove.ts";
 import { surrenderMatch } from "../matchSurrender.ts";
 import {
   claimMatchVictoryByTimer,
@@ -49,7 +53,7 @@ export const matchRoutes = [
         runtime.env.MOVE_RATE_LIMITER,
         runtime.identity.uid,
       );
-      const submit = (move: typeof body) =>
+      const submit = (move: AdmittedMove) =>
         canonical.submitCanonical(move, dependencies.move?.submitCanonical);
       return submitMove(runtime.identity, body, runtime.repository, {
         submitCanonical: measureMove

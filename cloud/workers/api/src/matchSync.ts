@@ -19,13 +19,19 @@ export type MatchSyncMetadata = Extract<
 >;
 
 export type MatchSyncReadResult =
-  | { status: "ok"; snapshot: MatchSyncSnapshot; metadata: MatchSyncMetadata }
+  | {
+      status: "ok";
+      snapshot: MatchSyncSnapshot;
+      metadata: MatchSyncMetadata;
+      unsealed?: true;
+    }
   | { status: "missing"; latestMetadata?: InviteMetadataReadResult }
   | { status: "invalid" };
 
 export type MatchSyncReadOptions = {
   fresh?: boolean;
   metadataOnMissing?: boolean;
+  checkResult?: boolean;
 };
 
 export function isRegisteredSyncMatch(

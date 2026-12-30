@@ -32,7 +32,7 @@ function harness({
 }: {
   response?: SubmitMoveResponse;
   failure?: Error;
-  onRead?: () => void;
+  onRead?: (signal: AbortSignal) => void;
 } = {}) {
   const steps: string[] = [];
   const calls: MoveInput[] = [];
@@ -42,7 +42,7 @@ function harness({
       assert.ok(signal);
       signal.throwIfAborted();
       steps.push("invite");
-      onRead();
+      onRead(signal);
       return retainedInviteSourceFixture({
         hostId: "actor",
         guestId: "opponent",
@@ -111,7 +111,7 @@ test("move delegates each outcome to the canonical match operation", async () =>
     assert.equal(await h.run(), response);
     assert.deepEqual(h.steps, ["invite", "admission", "canonical"]);
     assert.equal(h.calls.length, 1);
-    assert.equal(h.calls[0], request);
+    assert.deepEqual(h.calls[0], { ...request, opponentId: "opponent" });
   }
 });
 
@@ -167,4 +167,38 @@ test("move observes cancellation before admission and preserves admission failur
   );
   assert.deepEqual(blocked.steps, ["invite"]);
   assert.deepEqual(blocked.calls, []);
+});
+
+test("move admission releases its deadline on success and failure, and times out a slow final check", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settled: AbortSignal[] = [];
+  const onRead = (signal: AbortSignal) => settled.push(signal);
+  await harness({ onRead }).run();
+  await assert.rejects(
+    harness({ onRead }).run({
+      assertMutationAllowed: async () => {
+        throw new Error("blocked");
+      },
+    }),
+    /blocked/,
+  );
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(
+    settled.map((signal) => signal.aborted),
+    [false, false],
+  );
+
+  const slow = harness({
+    onRead(signal) {
+      t.mock.timers.tick(19_999);
+      assert.equal(signal.aborted, false);
+    },
+  });
+  await assert.rejects(
+    slow.run({
+      assertMutationAllowed: async () => t.mock.timers.tick(1),
+    }),
+    { name: "TimeoutError" },
+  );
+  assert.deepEqual(slow.calls, []);
 });

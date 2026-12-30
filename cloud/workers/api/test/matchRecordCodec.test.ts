@@ -14,13 +14,11 @@ import {
   normalizeNewMatchDocument,
   readMatchCreationInput,
   readMatchDocument,
-  readMoveMatch,
   readRetainedMatchValue,
   readStoredMatchJson,
   storedMatchValue,
-  writeMovedMatch,
 } from "../src/matchRecordCodec.ts";
-import { decideMatchStateMove } from "../src/matchStateLogic.ts";
+import { planMatchMove } from "../src/matchStateLogic.ts";
 
 const request = {
   inviteId: "invite",
@@ -68,35 +66,19 @@ test("stored match reads preserve complete documents and distinguish missing row
   );
 });
 
-test("moves preserve identity and appearance while enforcing the declared variant", () => {
-  const document = matchDocumentFixture({
-    fen: "initial",
-    sessionCreation: "creation",
-  });
-  const moved = writeMovedMatch(document, request);
-  assert.deepEqual(moved, { ...document, fen: "first", flatMovesString: "a" });
-  assert.notStrictEqual(moved, document);
-  assert.throws(
-    () => writeMovedMatch(document, { ...request, gameVariant: "different" }),
-    /game-variant-conflict/,
-  );
-  assert.deepEqual(readMoveMatch({ fen: "initial" }), { kind: "invalid" });
-  assert.deepEqual(readMoveMatch(null), { kind: "missing" });
-});
-
 test("duplicate and superseded moves remain idempotent with complete known state", () => {
   const document = matchDocumentFixture({
     fen: "second",
     flatMovesString: "a-b",
   });
-  const duplicate = decideMatchStateMove(document, {
+  const duplicate = planMatchMove(document, {
     ...request,
     fen: "second",
     flatMovesString: "a-b",
   });
   assert.equal(duplicate.outcome, "already-applied");
   assert.deepEqual(duplicate.value, document);
-  const superseded = decideMatchStateMove(document, {
+  const superseded = planMatchMove(document, {
     ...request,
     previousStates: [{ moveCount: 0, fen: "initial" }],
   });

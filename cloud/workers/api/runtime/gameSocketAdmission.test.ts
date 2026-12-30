@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import type { GameSocketMessage } from "@mons/shared/game-socket";
 import { MATCH_SYNC_REFRESH_MS } from "@mons/shared/match-sync";
 import {
@@ -609,9 +610,10 @@ describe("shared game admission", () => {
                 matchId,
                 epoch: 2,
                 playerId: game.invite.hostId,
+                opponentId: game.invite.guestId,
                 previousFlatMovesString: "",
-                flatMovesString: "a",
-                fen: "moved",
+                flatMovesString: classic.first.input,
+                fen: classic.first.fen,
               }),
             );
             expect(result).toMatchObject({ outcome: "applied" });
@@ -626,7 +628,12 @@ describe("shared game admission", () => {
           frames.find((frame) => frame.channel === "matches"),
         ).toMatchObject({
           message: {
-            snapshot: { hostMatch: { fen: "moved", flatMovesString: "a" } },
+            snapshot: {
+              hostMatch: {
+                fen: classic.first.fen,
+                flatMovesString: classic.first.input,
+              },
+            },
           },
         });
         expect(attempts).toHaveBeenCalledTimes(state === "refreshed" ? 1 : 2);

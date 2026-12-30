@@ -14,6 +14,8 @@ import {
   type MoveDeliveryState,
   type MoveDeliveryStorage,
   type PendingMove,
+  type ResultCheckpoint,
+  type RoundRecovery,
   type StoredMoves,
 } from "./moveJournal.ts";
 import {
@@ -27,13 +29,13 @@ import {
   type SubmitMoveResponse,
 } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
+import { hasVerifiedMatchPositions } from "../game/historicalMatchModels.ts";
 import {
   reconcileRound,
   matchesResultScope,
   matchesRoundPlayers,
   preservesHistories,
-  type ResultCheckpoint,
-  type RoundRecovery,
+  verifiesReplacementPair,
 } from "./roundReconciliation.ts";
 
 export {
@@ -72,6 +74,8 @@ type MoveDeliveryDependencies = {
   readDetachedMatch?: (signal: AbortSignal) => Promise<DetachedMatchRead>;
   onError: (error: Error, kind: "storage" | "paused" | "conflict") => void;
   onRemoteAdvance: () => void;
+  onDetachedDrain?: () => void;
+  onRejected?: () => void;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => Timer;
   clearTimer?: (timer: Timer) => void;
@@ -109,6 +113,23 @@ export function requiresMoveSnapshot(error: unknown): boolean {
   );
 }
 
+function rejectedMove(error: unknown): error is Error {
+  if (!(error instanceof Error)) return false;
+  const code = errorCode(error);
+  if (code === "invalid-argument") return error.message === "invalid-request";
+  return (
+    code === "failed-precondition" &&
+    [
+      "match-move-illegal",
+      "match-move-unapproved",
+      "match-state-game-variant-conflict",
+      "match-invalid",
+      "match-state-ambiguous-pair",
+      "match-state-revision-changed",
+    ].includes(error.message)
+  );
+}
+
 function terminalError(error: unknown): boolean {
   if (error instanceof Error && error.message === "match-move-blocked")
     return false;
@@ -135,9 +156,12 @@ export class MoveDelivery {
   private retryAt = 0;
   private failures = 0;
   private incompleteDetachedReads = 0;
+  private hasStoredJournal: boolean;
+  private inlineCheckpoint = false;
+  private unsavedOutcome = false;
   private lastAttemptCount = -1;
   private paused: Error | null = null;
-  private conflicted = false;
+  private conflictKind: "pending" | StoredMoves["rejected"];
   private verifying = false;
   private readController = new AbortController();
   private reconciliation: Promise<void> | null = null;
@@ -148,6 +172,7 @@ export class MoveDelivery {
   private awaitingHistory = false;
   private checkpoint: ResultCheckpoint | null = null;
   private finished = false;
+  private legacyFinish = false;
 
   static restore(
     scope: MoveDeliveryScope,
@@ -185,22 +210,30 @@ export class MoveDelivery {
     } catch (error) {
       this.reportStorageError(error);
     }
+    this.hasStoredJournal = !!stored;
     this.confirmed = positionOf(stored?.confirmed ?? initial);
     this.gameVariant =
       stored?.gameVariant ?? (initial.gameVariant || undefined);
     this.pending = stored?.pending ?? [];
     this.finished = stored?.finished === true;
-    if (this.hasPendingMoves && !this.finished) {
+    if (stored?.rejected) {
+      this.conflictKind = stored.rejected;
+      this.paused = new MoveDeliveryError("move-delivery-conflict");
+    }
+    if (stored) {
       try {
-        const text = dependencies.storage?.getItem(`${this.key}:result`);
-        if (text) {
-          const { awaitingHistory, ...checkpoint } = readRoundCheckpoint(
-            text,
-            this.key,
-          );
+        let saved = stored.checkpoint;
+        this.inlineCheckpoint = !!saved;
+        if (!saved) {
+          const text = dependencies.storage?.getItem(`${this.key}:result`);
+          if (text) saved = readRoundCheckpoint(text, this.key);
+        }
+        if (saved) {
+          const { awaitingHistory, ...checkpoint } = saved;
           this.awaitingHistory = !!awaitingHistory;
           this.checkpoint = checkpoint;
         }
+        this.legacyFinish = this.finished && !this.checkpoint;
       } catch (error) {
         this.reportStorageError(error);
       }
@@ -211,8 +244,49 @@ export class MoveDelivery {
     return this.pending.length > 0;
   }
 
+  get isFinished(): boolean {
+    return this.finished;
+  }
+
+  get needsResultCheck(): boolean {
+    return this.legacyFinish && this.finished && !this.checkpoint;
+  }
+
+  clearLegacyFinish(snapshot: MatchSyncSnapshot): boolean {
+    if (!this.needsResultCheck || !matchesRoundPlayers(snapshot, this))
+      return false;
+    const actor =
+      this.scope.playerId === snapshot.hostPlayerId
+        ? snapshot.hostMatch
+        : snapshot.guestMatch;
+    if (!actor || !hasVerifiedMatchPositions(snapshot) || !this.retireIfIdle())
+      return false;
+    this.legacyFinish = false;
+    this.finished = false;
+    this.gameVariant = actor.gameVariant;
+    this.confirmAll(actor);
+    return true;
+  }
+
   get isConflicted(): boolean {
-    return this.conflicted;
+    return this.conflictKind !== undefined;
+  }
+
+  private get rejection() {
+    return this.conflictKind === "pending" ? undefined : this.conflictKind;
+  }
+
+  private get keepJournal() {
+    return this.hasPendingMoves || this.finished || !!this.rejection;
+  }
+
+  get rejectedBaseline() {
+    if (!this.isConflicted) return undefined;
+    return {
+      position: this.confirmed,
+      variant: this.rejection === "variant" ? this.gameVariant : undefined,
+      invalid: this.rejection === "invalid",
+    };
   }
 
   private get requiresReadmission(): boolean {
@@ -226,8 +300,8 @@ export class MoveDelivery {
   get canEnqueue(): boolean {
     return (
       !this.finished &&
-      !this.waitingForResult &&
-      !this.conflicted &&
+      !this.needsPair &&
+      !this.isConflicted &&
       !this.requiresReadmission &&
       !requiresMoveSnapshot(this.paused)
     );
@@ -246,12 +320,55 @@ export class MoveDelivery {
   }
 
   get resultCheckpoint() {
-    return this.hasPendingMoves ? this.checkpoint : null;
+    return this.hasPendingMoves || this.rejection ? this.checkpoint : null;
+  }
+
+  get lastProgress() {
+    return this.checkpoint;
+  }
+
+  preparePair(snapshot: MatchSyncSnapshot, observedRevision: number): boolean {
+    const prior = this.checkpoint;
+    if (
+      !prior ||
+      (snapshot.hostPlayerId === prior.hostPlayerId &&
+        snapshot.guestPlayerId === prior.guestPlayerId)
+    )
+      return true;
+    const actor =
+      this.scope.playerId === snapshot.hostPlayerId
+        ? snapshot.hostMatch
+        : snapshot.guestMatch;
+    const eligible =
+      snapshot.revision >= observedRevision &&
+      actor &&
+      validState(actor) &&
+      matchesRoundPlayers(snapshot, {
+        scope: this.scope,
+        resultCheckpoint: null,
+      });
+    if (this.keepJournal || this.unsavedOutcome) this.retireGeneration();
+    else if (!this.retireIfIdle()) return false;
+    if (!eligible || !verifiesReplacementPair(snapshot, prior)) {
+      if (this.hasPendingMoves && !this.awaitingHistory) this.waitForHistory();
+      return false;
+    }
+    if (this.hasPendingMoves) {
+      this.archiveUndelivered("conflict");
+      this.rejectBarriers(new MoveDeliveryError("move-delivery-conflict"));
+      this.dependencies.onRejected?.();
+    }
+    this.finished = false;
+    this.awaitingHistory = false;
+    this.gameVariant = actor.gameVariant;
+    this.confirmAll(actor);
+    this.checkpoint = null;
+    return true;
   }
 
   attach() {
     this.incompleteDetachedReads = 0;
-    if (this.needsPair) {
+    if (this.hasPendingMoves && this.needsPair) {
       this.cancelReads();
       this.clearRetryTimer();
       this.paused = null;
@@ -264,7 +381,7 @@ export class MoveDelivery {
 
   get needsPair() {
     return (
-      this.hasPendingMoves && (this.awaitingHistory || this.waitingForResult)
+      this.waitingForResult || (this.hasPendingMoves && this.awaitingHistory)
     );
   }
 
@@ -292,7 +409,11 @@ export class MoveDelivery {
 
   recordProgress(
     snapshot: MatchSyncSnapshot,
-    progress?: Pick<ResultCheckpoint, "hostMoves" | "guestMoves"> | "stale",
+    progress?:
+      | (Pick<ResultCheckpoint, "hostMoves" | "guestMoves"> & {
+          final?: MatchSyncSnapshot | null;
+        })
+      | "stale",
   ) {
     const { hostPlayerId, guestPlayerId } = snapshot;
     const revision =
@@ -320,11 +441,16 @@ export class MoveDelivery {
       hostPlayerId,
       guestPlayerId,
       revision,
-      recovery: confirmed ? null : (this.checkpoint?.recovery ?? null),
+      recovery: confirmed
+        ? confirmed.final
+          ? "finish"
+          : null
+        : (this.checkpoint?.recovery ?? null),
       hostMoves: confirmed?.hostMoves ?? this.checkpoint?.hostMoves ?? "",
       guestMoves: confirmed?.guestMoves ?? this.checkpoint?.guestMoves ?? "",
     };
-    if (this.hasPendingMoves) this.persistCheckpoint();
+    if (this.keepJournal) this.persistCheckpoint();
+    else if (confirmed && this.hasStoredJournal) this.persist();
   }
 
   waitForResult(
@@ -342,7 +468,7 @@ export class MoveDelivery {
     const revision = Math.max(snapshot.revision, this.resultRevision ?? 0);
     if (!this.waitingForResult) {
       this.retireGeneration();
-      if (!this.hasPendingMoves) return;
+      if (!this.hasPendingMoves && !this.rejection) return;
       if (!requiresMoveSnapshot(this.paused)) this.retryAt = 0;
     } else if (this.checkpoint?.recovery === "finish") recovery = "finish";
     if (
@@ -362,22 +488,53 @@ export class MoveDelivery {
     this.scheduleRefresh();
   }
 
+  private get savedCheckpoint() {
+    return (
+      this.checkpoint && {
+        ...this.checkpoint,
+        ...(this.finished && { recovery: "finish" as const }),
+        ...(this.awaitingHistory && { awaitingHistory: true as const }),
+      }
+    );
+  }
+
+  private writeCheckpoint(storage: MoveDeliveryStorage) {
+    if (!this.checkpoint) return;
+    if (this.keepJournal)
+      storage.setItem(
+        `${this.key}:result`,
+        JSON.stringify({
+          version: 1,
+          scope: this.scope,
+          ...this.savedCheckpoint,
+        }),
+      );
+    else storage.removeItem(`${this.key}:result`);
+  }
+
+  private persistJournal(storage: MoveDeliveryStorage, checkpointOnly = false) {
+    if (!this.inlineCheckpoint) {
+      try {
+        this.writeCheckpoint(storage);
+        if (checkpointOnly && this.hasStoredJournal) return;
+      } catch (error) {
+        this.inlineCheckpoint = true;
+        this.reportStorageError(error);
+      }
+    }
+    storage.setItem(this.key, JSON.stringify(this.stored()));
+    this.hasStoredJournal = true;
+    this.unsavedOutcome = false;
+  }
+
   private persistCheckpoint(): void {
     try {
       const storage = this.dependencies.storage;
       if (!storage || !this.checkpoint) return;
-      if (this.hasPendingMoves)
-        storage.setItem(
-          `${this.key}:result`,
-          JSON.stringify({
-            version: 1,
-            scope: this.scope,
-            ...this.checkpoint,
-            ...(this.awaitingHistory && { awaitingHistory: true }),
-          }),
-        );
-      else storage.removeItem(`${this.key}:result`);
+      if (this.keepJournal) this.persistJournal(storage, true);
+      else this.writeCheckpoint(storage);
     } catch (error) {
+      if (this.finished || this.rejection) this.unsavedOutcome = true;
       this.reportStorageError(error);
     }
   }
@@ -415,8 +572,7 @@ export class MoveDelivery {
   enqueue(moveFen: string, fen: string): MoveDeliveryState {
     if (!this.canEnqueue) {
       if (this.finished) throw new MoveDeliveryError("match-move-finished");
-      if (this.waitingForResult)
-        throw new MoveDeliveryError("match-move-blocked");
+      if (this.needsPair) throw new MoveDeliveryError("match-move-blocked");
       throw this.paused;
     }
     const target = {
@@ -448,7 +604,7 @@ export class MoveDelivery {
       (!advancesDisplay && !confirmsPosition) ||
       this.finished ||
       this.waitingForResult ||
-      this.conflicted ||
+      this.isConflicted ||
       !this.dependencies.isAuthorized() ||
       !validState(remote)
     )
@@ -473,7 +629,7 @@ export class MoveDelivery {
       )
         return false;
       const error = new MoveDeliveryError("move-delivery-snapshot-behind");
-      this.conflicted = false;
+      this.conflictKind = undefined;
       this.pauseForRetry(error);
       throw error;
     }
@@ -497,7 +653,7 @@ export class MoveDelivery {
       return { ...this.confirmed };
     }
     const advanced = this.confirm(remote);
-    this.conflicted = false;
+    this.conflictKind = undefined;
     this.paused = null;
     if (advanced) this.pump();
     return this.latest;
@@ -510,9 +666,13 @@ export class MoveDelivery {
 
   resume(): void {
     this.suspended = false;
+    this.restart(false);
+  }
+
+  private restart(detachedPairVerified: boolean): void {
     if (this.needsPair) return this.resumeDetachedRecovery();
     if (
-      this.conflicted ||
+      this.isConflicted ||
       this.finished ||
       this.requiresReadmission ||
       !this.dependencies.isAuthorized()
@@ -524,7 +684,7 @@ export class MoveDelivery {
     this.retryAt = 0;
     this.failures = 0;
     this.clearRetryTimer();
-    this.pump();
+    this.pump(detachedPairVerified);
   }
 
   suspend(): void {
@@ -533,23 +693,46 @@ export class MoveDelivery {
     this.cancelReads();
   }
 
-  resetAfterConflict(remote: MoveDeliveryState): void {
-    if (!this.conflicted || this.waitingForResult || !validState(remote))
+  retireIfIdle(): boolean {
+    if (
+      this.unsavedOutcome ||
+      this.hasPendingMoves ||
+      this.barriers.size ||
+      this.attempts.size
+    )
+      return false;
+    this.retireGeneration();
+    return true;
+  }
+
+  retryUnsavedOutcome() {
+    if (!this.unsavedOutcome) return;
+    this.persist();
+    if (!this.unsavedOutcome && !this.isCurrentBoard)
+      this.dependencies.onDetachedDrain?.();
+  }
+
+  resetAfterConflict(
+    remote: MoveDeliveryState & { gameVariant?: string },
+    correctedVariant?: string,
+  ): void {
+    if (!this.isConflicted || this.waitingForResult || !validState(remote))
       return;
-    if (!coversMovePosition(remote, this.confirmed)) this.baselineConflict();
-    try {
-      this.dependencies.storage?.setItem(
-        `${this.key}:conflict`,
-        JSON.stringify(this.stored()),
-      );
-    } catch (error) {
-      this.reportStorageError(error);
-    }
+    const newOpening =
+      correctedVariant &&
+      this.rejectedBaseline?.variant &&
+      !this.confirmedMoves &&
+      !remote.flatMovesString;
+    if (!newOpening && !coversMovePosition(remote, this.confirmed))
+      this.baselineConflict();
+    if (this.hasPendingMoves) this.archiveUndelivered("conflict");
     this.retireGeneration();
     this.confirmationRevision++;
     this.confirmed = positionOf(remote);
+    this.gameVariant =
+      correctedVariant || remote.gameVariant || this.gameVariant;
     this.pending = [];
-    this.conflicted = false;
+    this.conflictKind = undefined;
     this.paused = null;
     this.windowStartedAt = null;
     this.persist();
@@ -615,8 +798,10 @@ export class MoveDelivery {
       this.recordProgress(snapshot, decision.progress);
       return actor;
     }
-    if (actor && decision.kind === "finish") this.acceptResult(actor);
-    else {
+    if (actor && decision.kind === "finish") {
+      this.acceptResult(actor);
+      this.recordProgress(snapshot, decision.progress);
+    } else {
       if (decision.kind === "wait")
         this.waitForResult(snapshot, decision.recovery);
       else this.recordProgress(snapshot, "stale");
@@ -625,11 +810,19 @@ export class MoveDelivery {
     return null;
   }
 
+  private requireDetachedPair() {
+    if (!this.resultCheckpoint || this.needsPair || this.isCurrentBoard)
+      return false;
+    this.waitForHistory();
+    return true;
+  }
+
   private async reconcileFromServer(
-    reason: "refresh" | "conflict",
+    reason: "refresh" | "conflict" | "retry",
   ): Promise<void> {
     if (!this.needsSnapshotRead()) return;
     if (this.reconciliation) return this.reconciliation;
+    this.requireDetachedPair();
     if (
       !this.isCurrentBoard &&
       (this.needsPair || requiresMoveSnapshot(this.paused)) &&
@@ -638,6 +831,7 @@ export class MoveDelivery {
       return this.scheduleRefresh();
     const readRevision = this.confirmationRevision;
     const { signal } = this.readController;
+    let detachedPairVerified = false;
     const reconciliation = (async () => {
       try {
         let remote = this.needsPair
@@ -650,6 +844,7 @@ export class MoveDelivery {
                   : (this.dependencies.attemptTimeoutMs ?? 20_000),
             });
         if (signal.aborted || !this.dependencies.isAuthorized()) return;
+        if (this.requireDetachedPair()) return this.resumeDetachedRecovery();
         if (!remote) {
           if (!this.needsPair && !requiresMoveSnapshot(this.paused))
             this.conflict();
@@ -665,6 +860,7 @@ export class MoveDelivery {
             return;
           remote = this.applyDetachedRead(result, readRevision);
           if (!remote) return;
+          detachedPairVerified = true;
         }
         this.reconcile(remote, readRevision);
       } catch (error) {
@@ -679,7 +875,7 @@ export class MoveDelivery {
         }
         if (
           signal.aborted ||
-          this.conflicted ||
+          this.isConflicted ||
           requiresMoveSnapshot(this.paused)
         )
           return;
@@ -698,7 +894,10 @@ export class MoveDelivery {
       if (!signal.aborted) {
         if (this.needsPair || requiresMoveSnapshot(this.paused))
           this.scheduleRefresh();
-        else if (reason === "refresh" && !this.paused) this.resume();
+        else if (reason === "refresh" && !this.paused)
+          this.restart(detachedPairVerified);
+        else if (reason === "retry" || detachedPairVerified)
+          this.pump(detachedPairVerified);
       }
     }
   }
@@ -706,10 +905,10 @@ export class MoveDelivery {
   flush({ waitForReadmission = false } = {}): Promise<void> {
     if (this.finished)
       return Promise.reject(new MoveDeliveryError("match-move-finished"));
+    if (this.isConflicted) return Promise.reject(this.paused);
     const target = this.latest;
     if (coversMovePosition(this.confirmed, target)) return Promise.resolve();
-    if (this.conflicted || this.requiresReadmission)
-      return Promise.reject(this.paused);
+    if (this.requiresReadmission) return Promise.reject(this.paused);
     if (!this.dependencies.isAuthorized())
       return Promise.reject(
         new MoveDeliveryError("move-authentication-changed"),
@@ -731,7 +930,7 @@ export class MoveDelivery {
     if (!sameState(this.confirmed, state)) this.confirmationRevision++;
     this.confirmed = positionOf(state);
     this.pending = [];
-    this.conflicted = false;
+    this.conflictKind = undefined;
     this.paused = null;
     this.settleConfirmation();
   }
@@ -768,6 +967,8 @@ export class MoveDelivery {
     }
     this.persist();
     this.resolveBarriers();
+    if (!this.hasPendingMoves && !this.isCurrentBoard)
+      this.dependencies.onDetachedDrain?.();
   }
 
   private buildRequest(): MoveDeliveryRequest | null {
@@ -801,7 +1002,7 @@ export class MoveDelivery {
     return null;
   }
 
-  private pump(): void {
+  private pump(detachedPairVerified = false): void {
     if (
       this.finished ||
       this.needsPair ||
@@ -827,7 +1028,9 @@ export class MoveDelivery {
       (this.dependencies.retryWindowMs ?? 60_000) -
       (this.now() - this.windowStartedAt);
     if (remaining <= 0) {
-      void this.verifyAfterWindow();
+      if (detachedPairVerified)
+        this.pauseForRetry(new MoveDeliveryError("move-delivery-unavailable"));
+      else void this.verifyAfterWindow();
       return;
     }
     let request: MoveDeliveryRequest | null;
@@ -853,6 +1056,14 @@ export class MoveDelivery {
       this.scheduleRetry(Math.min(this.retryAt - this.now(), remaining));
       return;
     }
+    if (
+      this.resultCheckpoint &&
+      !detachedPairVerified &&
+      !this.isCurrentBoard
+    ) {
+      void this.reconcileFromServer("retry");
+      return;
+    }
     this.clearRetryTimer();
     this.lastAttemptCount = count;
     const attempt: Attempt = {
@@ -876,7 +1087,11 @@ export class MoveDelivery {
         timeoutMs,
       });
       active = this.attempts.delete(attempt);
-      if (!active || this.conflicted || attempt.generation !== this.generation)
+      if (
+        !active ||
+        this.isConflicted ||
+        attempt.generation !== this.generation
+      )
         return;
       if (response.outcome === "superseded") {
         const remote = {
@@ -892,7 +1107,7 @@ export class MoveDelivery {
       if (
         !active ||
         coversMovePosition(this.confirmed, attempt.target) ||
-        this.conflicted ||
+        this.isConflicted ||
         attempt.generation !== this.generation
       )
         return;
@@ -903,6 +1118,33 @@ export class MoveDelivery {
       if (attempt.controller.signal.aborted) return;
       if (error instanceof Error && error.message === "match-move-finished") {
         this.finish(error);
+        return;
+      }
+      if (
+        error instanceof Error &&
+        errorCode(error) === "failed-precondition" &&
+        error.message === "match-move-unpaired"
+      ) {
+        this.retireGeneration();
+        this.waitForHistory();
+        if (this.isCurrentBoard) this.dependencies.onRemoteAdvance();
+        else this.scheduleRefresh();
+        return;
+      }
+      if (rejectedMove(error)) {
+        this.archiveUndelivered("conflict");
+        this.retireGeneration();
+        this.pending = [];
+        this.awaitingHistory = false;
+        this.conflictKind =
+          error.message === "match-state-game-variant-conflict"
+            ? "variant"
+            : error.message === "match-invalid"
+              ? "invalid"
+              : "move";
+        this.persist();
+        this.stop(error, true);
+        if (!this.isCurrentBoard) this.dependencies.onDetachedDrain?.();
         return;
       }
       const canRetryMove = !this.paused && !this.needsPair;
@@ -947,17 +1189,21 @@ export class MoveDelivery {
         !signal.aborted
       ) {
         try {
+          if (this.requireDetachedPair())
+            return this.reconcileFromServer("retry");
           const readRevision = this.confirmationRevision;
           const remote = await this.dependencies.read({
             signal,
             timeoutMs: Math.min(1200, windowMs - (this.now() - startedAt)),
           });
           if (signal.aborted || !this.dependencies.isAuthorized()) return;
+          if (this.requireDetachedPair())
+            return this.reconcileFromServer("retry");
           if (remote) this.reconcile(remote, readRevision);
-          if (!this.hasPendingMoves || this.conflicted) return;
+          if (!this.hasPendingMoves || this.isConflicted) return;
           if (this.confirmationRevision !== readRevision) return;
         } catch {
-          if (signal.aborted || this.conflicted) return;
+          if (signal.aborted || this.isConflicted) return;
         }
         const remaining = windowMs - (this.now() - startedAt);
         if (remaining > 0) {
@@ -1002,10 +1248,12 @@ export class MoveDelivery {
     this.reconciliation = null;
   }
 
-  private archiveUndelivered(): void {
+  private archiveUndelivered(
+    reason: "conflict" | "finished" = "finished",
+  ): void {
     try {
       this.dependencies.storage?.setItem(
-        `${this.key}:finished`,
+        `${this.key}:${reason}`,
         JSON.stringify(this.stored()),
       );
     } catch (storageError) {
@@ -1017,25 +1265,29 @@ export class MoveDelivery {
     this.archiveUndelivered();
     this.retireGeneration();
     this.finished = true;
+    if (this.checkpoint)
+      this.checkpoint = { ...this.checkpoint, recovery: "finish" };
     this.pending = [];
     this.persist();
     this.stop(error, false);
     this.dependencies.onRemoteAdvance();
+    if (!this.isCurrentBoard) this.dependencies.onDetachedDrain?.();
   }
 
   private baselineConflict(): never {
     const error = new MoveDeliveryError("move-delivery-baseline-conflict");
-    this.conflicted = false;
+    this.conflictKind = undefined;
     this.pauseForRetry(error);
     throw error;
   }
 
   private stop(error: Error, conflict: boolean): void {
     this.paused = error;
-    this.conflicted ||= conflict;
+    if (conflict) this.conflictKind ??= "pending";
     this.clearRetryTimer();
     for (const attempt of this.attempts) attempt.controller.abort();
     this.rejectBarriers(error);
+    if (conflict) this.dependencies.onRejected?.();
     this.dependencies.onError(error, conflict ? "conflict" : "paused");
   }
 
@@ -1116,18 +1368,36 @@ export class MoveDelivery {
   }
 
   private persist(): void {
+    const { storage } = this.dependencies;
     try {
-      const { storage } = this.dependencies;
       if (!storage) throw new Error("move-storage-unavailable");
-      if (!this.hasPendingMoves && !this.finished) storage.removeItem(this.key);
-      else storage.setItem(this.key, JSON.stringify(this.stored()));
+      if (this.keepJournal) return this.persistJournal(storage);
+      storage.removeItem(this.key);
+      this.hasStoredJournal = false;
+      this.inlineCheckpoint = false;
+      this.unsavedOutcome = false;
       this.persistCheckpoint();
     } catch (error) {
+      if (storage && !this.hasPendingMoves) {
+        this.unsavedOutcome = this.keepJournal || this.hasStoredJournal;
+        if (this.keepJournal) {
+          try {
+            storage.removeItem(this.key);
+            this.hasStoredJournal = false;
+          } catch {}
+        } else if (this.hasStoredJournal) {
+          // A reload must see the acknowledged position even when deletion fails.
+          try {
+            storage.setItem(this.key, JSON.stringify(this.stored()));
+          } catch {}
+        }
+      }
       this.reportStorageError(error);
     }
   }
 
   private stored(): StoredMoves {
+    const checkpoint = this.inlineCheckpoint && this.savedCheckpoint;
     return {
       version: 1,
       scope: this.scope,
@@ -1138,6 +1408,8 @@ export class MoveDelivery {
       pending: this.pending.map(({ moveFen, fen }) => ({ moveFen, fen })),
       ...(this.gameVariant ? { gameVariant: this.gameVariant } : {}),
       ...(this.finished ? { finished: true } : {}),
+      ...(this.rejection && { rejected: this.rejection }),
+      ...(checkpoint && { checkpoint }),
     };
   }
 

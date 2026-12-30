@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Game } from "mons-rules/rules";
 import {
   normalizeHistoricalMatchRecord,
   type GameSessionMatch,
@@ -200,6 +201,7 @@ for (const entry of indexCases) {
         assert.deepEqual(inspectRematchProposal({ invite, inviteId, role }), {
           index: expected,
           matchId: `${inviteId}${expected}`,
+          firstProposal: entry.host === entry.guest,
         });
       }
     }
@@ -225,10 +227,9 @@ for (const [hostColor, role, index, expectedColor] of [
       }),
       role,
     );
-    input.storedOpponent = matchFixture("white");
     const plan = finalizeRematchProposal(input, {
       normalizeMatch,
-      buildDeterministicGameSeed: () => assert.fail("unexpected-seed"),
+      buildDeterministicGameSeed: () => seed,
     });
     assert.equal(plan.response.actorUid, `${role}-player`);
     assert.deepEqual(plan.response.match, {
@@ -237,8 +238,7 @@ for (const [hostColor, role, index, expectedColor] of [
       color: expectedColor,
       emojiId: 3,
       aura: "none" as const,
-      gameVariant: "StoredVariant",
-      fen: "stored-fen",
+      ...seed,
       status: "active",
       flatMovesString: "",
       timer: { state: "idle" },
@@ -274,7 +274,6 @@ for (const [label, storedMatch] of [
   ["array", []],
   ["missing FEN", { color: "black" }],
   ["empty FEN", matchFixture("black", { fen: "" })],
-  ["wrong color", matchFixture("white")],
 ] as const) {
   test(`invalid actor (${label}) rejects before opponent normalization or seed construction`, () => {
     const input = proposalInput();
@@ -293,6 +292,93 @@ for (const [label, storedMatch] of [
       precondition("rematch-match-invalid"),
     );
     assert.deepEqual(normalized, [storedMatch]);
+  });
+}
+
+for (const state of [
+  "unrelated board",
+  "matching wrong heads",
+  "moved seed",
+] as const) {
+  test(`approval rejects a same-variant legacy pair with ${state}`, () => {
+    const input = proposalInput(
+      inviteFixture({ guestRematches: { state: "open", indices: [1] } }),
+    );
+    const game = new Game();
+    const other = new Game();
+    const move = "l10,5;l9,4";
+    assert.equal(game.playFen(move).kind, "complete");
+    assert.equal(other.playFen("l10,5;l9,5").kind, "complete");
+    const common = { status: "active", timer: { state: "idle" } } as const;
+    input.storedMatch = matchFixture("black", {
+      ...common,
+      fen: other.toFen(),
+      flatMovesString: "",
+    });
+    input.storedOpponent = matchFixture("white", {
+      ...common,
+      fen: state === "unrelated board" ? game.toFen() : other.toFen(),
+      flatMovesString: state === "moved seed" ? "" : move,
+    });
+    assert.throws(
+      () =>
+        finalizeRematchProposal(input, {
+          normalizeMatch,
+          buildDeterministicGameSeed: () => assert.fail("unexpected-seed"),
+        }),
+      precondition("rematch-match-invalid"),
+    );
+  });
+}
+
+for (const variant of ["Classic", "SwappedManaRows"] as const) {
+  test(`approval rejects inconsistent saved positions (${variant})`, () => {
+    const input = proposalInput(
+      inviteFixture({ guestRematches: { state: "open", indices: [1] } }),
+    );
+    const guest = new Game({ variant });
+    const move = "l10,5;l9,4";
+    assert.equal(guest.playFen(move).kind, "complete");
+    input.storedMatch = matchFixture("black", {
+      fen: new Game().toFen(),
+      flatMovesString: "",
+      status: "active",
+      timer: { state: "idle" },
+    });
+    input.storedOpponent = matchFixture("white", {
+      fen: guest.toFen(),
+      flatMovesString: variant === "Classic" ? "" : move,
+      status: "active",
+      timer: { state: "idle" },
+    });
+    assert.throws(
+      () =>
+        finalizeRematchProposal(input, {
+          normalizeMatch,
+          buildDeterministicGameSeed: () => assert.fail("unexpected-seed"),
+        }),
+      precondition("rematch-match-invalid"),
+    );
+  });
+}
+
+for (const [label, storedOpponent] of [
+  ["a missing opponent", null],
+  ["an invalid opponent", { opponent: true }],
+  ["duplicate seats", matchFixture("white")],
+] as const) {
+  test(`an unexpected actor color rejects with ${label}`, () => {
+    const input = proposalInput();
+    input.storedMatch = matchFixture("white");
+    input.storedOpponent = storedOpponent;
+    assert.throws(
+      () =>
+        finalizeRematchProposal(input, {
+          normalizeMatch,
+          buildDeterministicGameSeed: () => assert.fail("unexpected-seed"),
+        }),
+      precondition("rematch-match-invalid"),
+    );
   });
 }
 

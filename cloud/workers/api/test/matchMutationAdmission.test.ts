@@ -86,6 +86,7 @@ function harness(
   } = {},
 ) {
   const steps: string[] = [];
+  let replayOnly = false;
   const repository: MatchMutationRepository = {
     async readInviteMetadata(inviteId, readSignal) {
       assert.equal(inviteId, body.inviteId);
@@ -125,14 +126,22 @@ function harness(
   return {
     repository,
     steps,
+    replayOnly: () => replayOnly,
     run: () =>
       command === "move"
         ? submitMove({ uid }, body, repository, {
             ...dependencies,
             async submitCanonical(input) {
-              assert.equal(input, body);
+              replayOnly = input.opponentId === null;
+              assert.deepEqual(input, {
+                ...body,
+                opponentId: replayOnly ? null : "opponent",
+              });
               steps.push("canonical");
-              return { ...response, outcome: "applied" };
+              return {
+                ...response,
+                outcome: replayOnly ? "already-applied" : "applied",
+              };
             },
           })
         : surrenderMatch({ uid }, surrenderRequest, repository, {
@@ -173,6 +182,10 @@ for (const command of ["move", "surrender"] as const) {
           inviteValue: { ...invite, ...rematches },
         });
         await h.run();
+        assert.equal(
+          h.replayOnly(),
+          command === "move" && matchId === "invite2",
+        );
         assert.deepEqual(h.steps, ["invite", "guard", "canonical"]);
       }
     }
@@ -258,6 +271,7 @@ for (const command of ["move", "surrender"] as const) {
         body: { ...request, matchId: scenario.matchId },
       });
       await h.run();
+      assert.equal(h.replayOnly(), command === "move");
       assert.deepEqual(h.steps, ["invite", "guard", "canonical"]);
       assert.deepEqual(scenario.inviteValue, before);
     }

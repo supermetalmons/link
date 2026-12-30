@@ -1,3 +1,5 @@
+import { Game as RulesGame } from "mons-rules/rules";
+import { classic } from "./roundFixture.ts";
 import { timerClaimFixture } from "../test/matchClaimFixture.ts";
 import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 import {
@@ -39,7 +41,7 @@ function observedStore(storage: DurableObjectStorage) {
   });
   const store = new MatchStateStore(measured, {});
   calls.length = 0;
-  return { store, calls };
+  return { store, calls, measured };
 }
 
 function fixture(
@@ -74,7 +76,7 @@ function createPair(store: MatchStateStore, input: MatchStateSyncReadRequest) {
         marker: "host-created",
         value: matchDocumentFixture({
           color: "white",
-          fen: "initial",
+          fen: classic.initial,
           flatMovesString: "",
         }),
       },
@@ -84,7 +86,7 @@ function createPair(store: MatchStateStore, input: MatchStateSyncReadRequest) {
         marker: "guest-created",
         value: matchDocumentFixture({
           color: "black",
-          fen: "initial",
+          fen: classic.initial,
           flatMovesString: "",
         }),
       },
@@ -95,60 +97,69 @@ function createPair(store: MatchStateStore, input: MatchStateSyncReadRequest) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("conditional canonical sync reads", () => {
-  it("reads only the actor on consecutive ordinary moves and reopens the pair for scoring", async () => {
-    await fixture(async (input, storage) => {
-      const { store, calls } = observedStore(storage);
-      const game = new Game();
-      const players = { white: input.playerId, black: input.opponentId! };
-      await store.createRecords({
-        ...input,
-        records: Object.entries(players).map(([color, playerId]) => ({
-          playerId,
-          matchId: input.matchId,
-          marker: playerId,
-          value: matchDocumentFixture({ color, fen: game.toFen() }),
-        })),
-      });
-      const { hostMatch, guestMatch } = canonicalScoreMatchPair();
-      const moves = {
-        white: hostMatch.flatMovesString.split("-"),
-        black: guestMatch.flatMovesString.split("-"),
-      };
-      const history = { white: "", black: "" };
-      const count = moves.white.length + moves.black.length;
-      for (let index = 0; index < count; index++) {
-        const color = game.activeColor;
-        const action = moves[color].shift()!;
-        const previousFlatMovesString = history[color];
-        history[color] = [previousFlatMovesString, action]
-          .filter(Boolean)
-          .join("-");
-        expect(game.playFen(action).kind).toBe("complete");
-        calls.length = 0;
-        await store.move({
-          inviteId: input.inviteId,
-          matchId: input.matchId,
-          epoch: input.epoch,
-          playerId: players[color],
-          previousFlatMovesString,
-          flatMovesString: history[color],
-          fen: game.toFen(),
+  it.each(["warm", "cold"])(
+    "validates a full scoring game with bounded replay and storage reads (%s)",
+    async (mode) => {
+      await fixture(async (input, storage) => {
+        const { store, calls, measured } = observedStore(storage);
+        const game = new Game();
+        const players = { white: input.playerId, black: input.opponentId! };
+        await store.createRecords({
+          ...input,
+          records: Object.entries(players).map(([color, playerId]) => ({
+            playerId,
+            matchId: input.matchId,
+            marker: playerId,
+            value: matchDocumentFixture({ color, fen: game.toFen() }),
+          })),
         });
-        const reads = calls.filter(
-          ({ query }) =>
-            query.startsWith("SELECT") &&
-            query.includes("FROM match_state_records_canonical"),
-        );
-        expect(reads).toHaveLength(1);
-        expect(reads[0]!.cursor.rowsRead).toBe(
-          index === 0 || game.winner ? 2 : 1,
-        );
-        expect(store.completions.nextAt() !== null).toBe(index === count - 1);
-      }
-      expect(game.winner).toBe("black");
-      await storage.deleteAlarm();
-    });
-  });
+        const { hostMatch, guestMatch } = canonicalScoreMatchPair();
+        const moves = {
+          white: hostMatch.flatMovesString.split("-"),
+          black: guestMatch.flatMovesString.split("-"),
+        };
+        const history = { white: "", black: "" };
+        const count = moves.white.length + moves.black.length;
+        const validate = vi.spyOn(RulesGame.prototype, "playFen");
+        for (let index = 0; index < count; index++) {
+          const undoDepth = Math.max(0, game.takebackFens.length - 1);
+          const color = game.activeColor;
+          const action = moves[color].shift()!;
+          const previousFlatMovesString = history[color];
+          history[color] = [previousFlatMovesString, action]
+            .filter(Boolean)
+            .join("-");
+          expect(game.playFen(action).kind).toBe("complete");
+          calls.length = 0;
+          validate.mockClear();
+          const active =
+            mode === "warm" ? store : new MatchStateStore(measured, {});
+          await active.move({
+            inviteId: input.inviteId,
+            matchId: input.matchId,
+            epoch: input.epoch,
+            playerId: players[color],
+            opponentId: color === "white" ? players.black : players.white,
+            previousFlatMovesString,
+            flatMovesString: history[color],
+            fen: game.toFen(),
+          });
+          const reads = calls.filter(
+            ({ query }) =>
+              query.startsWith("SELECT") &&
+              query.includes("FROM match_state_records_canonical"),
+          );
+          const cold = index === 0 || mode === "cold";
+          expect(reads).toHaveLength(cold ? 1 : 0);
+          if (cold) expect(reads[0]!.cursor.rowsRead).toBe(2);
+          expect(validate).toHaveBeenCalledTimes(1 + (cold ? undoDepth : 0));
+          expect(store.completions.nextAt() !== null).toBe(index === count - 1);
+        }
+        expect(game.winner).toBe("black");
+        await storage.deleteAlarm();
+      });
+    },
+  );
 
   it("checks authority and revision without reading or parsing unchanged records", async () => {
     await fixture(async (input, storage) => {
@@ -243,9 +254,10 @@ describe("conditional canonical sync reads", () => {
         epoch: input.epoch,
         matchId: input.matchId,
         playerId: input.playerId,
+        opponentId: input.opponentId,
         previousFlatMovesString: "",
-        flatMovesString: "a",
-        fen: "moved",
+        flatMovesString: classic.first.input,
+        fen: classic.first.fen,
       });
       calls.length = 0;
       expect(
@@ -253,7 +265,7 @@ describe("conditional canonical sync reads", () => {
       ).toMatchObject({
         status: "changed",
         revision: cold.revision + 1,
-        playerMatch: { fen: "moved" },
+        playerMatch: { fen: classic.first.fen },
       });
       expect(calls).toHaveLength(3);
       expect(
@@ -350,12 +362,12 @@ describe("conditional canonical sync reads", () => {
       expect(store.readPair(input)).toMatchObject({
         revision: 0,
         claim,
-        playerMatch: { fen: "initial" },
+        playerMatch: { fen: classic.initial },
       });
       expect(store.readSyncState(input)).toMatchObject({
         status: "changed",
         revision: 0,
-        playerMatch: { fen: "initial" },
+        playerMatch: { fen: classic.initial },
       });
       expect(store.readSyncState({ ...input, knownRevision: 0 })).toEqual({
         status: "unchanged",

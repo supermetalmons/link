@@ -559,12 +559,15 @@ export function proposeRematchViaApi(
 export function endRematchViaApi(
   request: EndRematchRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<EndRematchResponse> {
   return gameplayMutation(
     "/rematches/end",
     request,
     tokenProvider,
     isEndRematchResponse,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 
@@ -643,6 +646,7 @@ export async function submitMoveViaApi(
 export function surrenderMatchViaApi(
   request: SurrenderMatchRequest,
   tokenProvider: AuthTokenProvider,
+  options: MatchCommandOptions = {},
 ): Promise<SurrenderMatchResponse> {
   if (!isSurrenderMatchRequest(request)) {
     return Promise.reject(
@@ -659,6 +663,8 @@ export function surrenderMatchViaApi(
       value.inviteId === inviteId &&
       value.matchId === matchId &&
       value.actorUid === playerId,
+    GAMEPLAY_API_TIMEOUT_MS,
+    options,
   );
 }
 

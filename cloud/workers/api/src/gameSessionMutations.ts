@@ -52,6 +52,7 @@ import {
 } from "./sessionValueOperations.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import type { GameplayProfile } from "./gameplayRepository.ts";
+import { preserveRematchClock } from "./matchCompletion.ts";
 import type { GameSessionRepository } from "./gameplayContracts.ts";
 import { resolveInviteParticipant } from "./inviteAccess.ts";
 import type { GameSessionChange } from "./gameSessionContracts.ts";
@@ -478,12 +479,30 @@ export async function proposeRematch(
         { playerId: participant.actorUid, matchId },
         { playerId: participant.opponentUid, matchId },
       ]);
+      // Only legacy approvals can carry an existing clock and a separately committed result.
+      const clockState =
+        !inspection.firstProposal && storedMatch?.timer?.state === "running"
+          ? await repository.readMatchPair({
+              inviteId: request.inviteId,
+              matchId,
+              playerId: participant.actorUid,
+              opponentId: participant.opponentUid,
+            })
+          : null;
       const plan = finalizeRematchProposal(
         {
           invite,
           request,
           actor: participant,
           inspection,
+          retainedResult:
+            clockState !== null &&
+            (clockState.claim?.status === "claimed" ||
+              clockState.outcomeUnderReview === true ||
+              preserveRematchClock(
+                clockState.playerMatch,
+                clockState.opponentMatch,
+              )),
           storedMatch,
           storedOpponent,
         },

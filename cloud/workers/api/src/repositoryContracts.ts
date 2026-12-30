@@ -1,5 +1,6 @@
 import type { RetainedMatchValue } from "./matchRecordCodec.ts";
 import type {
+  ExistingRematchApproval,
   MatchStateCreation,
   MatchStateEventEffectsRequest,
   MatchStatePair,
@@ -31,12 +32,14 @@ export type MatchStatePort = {
     inputs: readonly Omit<MatchStatePairRequest, "epoch">[],
     signal?: AbortSignal,
   ): Promise<MatchStatePair[]>;
+  prepareExistingRematch(input: ExistingRematchApproval): Promise<void>;
   createMatchRecords(
     input: {
       inviteId: string;
       transitionId: string;
       records: MatchStateCreation[];
       sessionCommitEpoch?: number;
+      approval?: ExistingRematchApproval;
     },
     signal?: AbortSignal,
   ): Promise<void>;

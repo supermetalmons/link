@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { Game } from "mons-rules";
 import { describe, expect, it } from "vitest";
@@ -23,6 +24,7 @@ import { APPLICATION_ADMISSION_HEADER } from "../src/applicationRoomRpc.ts";
 
 const VERSION_KEY = "invite-room:schema-version";
 const INDEX_KEY = "invite-room:match-sync-due-index";
+const LOG_VERSION_KEY = "invite-room:move-log-version";
 const LAYOUT_KEY = "invite-room:timer-layout-version";
 const COMPLETION_KEY = "invite-room:completion-version";
 const COMPLETION_TABLE = "match_completions_canonical";
@@ -180,6 +182,112 @@ describe("strict local invite room schema", () => {
           "UPDATE match_state_revisions_canonical SET revision = revision + 1",
         ),
       ).toThrow("timer-handoff-writer-fenced");
+    });
+  });
+
+  it("adds the move log to an existing fenced room without rewriting player records or advancing its revision", async () => {
+    await runInDurableObject(room(), async (_, { storage }) => {
+      const writer = await bootstrap(storage);
+      const target = {
+        inviteId: "upgrade",
+        matchId: "upgrade",
+        epoch: 1,
+        playerId: "host",
+        opponentId: "guest",
+      };
+      const request = {
+        ...target,
+        records: [target.playerId, target.opponentId].map((playerId, i) => ({
+          matchId: target.matchId,
+          playerId,
+          marker: playerId,
+          value: matchDocumentFixture(
+            i === 0
+              ? {
+                  color: "white",
+                  fen: classic.first.fen,
+                  flatMovesString: classic.first.input,
+                }
+              : { color: "black", fen: classic.initial },
+          ),
+        })),
+      };
+      const store = new MatchStateStore(writer.guardStorage(), {});
+      await writer.runWriter({ kind: "create", request }, () =>
+        store.createRecords(request),
+      );
+      const before = store.readPair(target);
+      storage.sql.exec(
+        "ALTER TABLE match_state_revisions_canonical DROP COLUMN move_log; ALTER TABLE match_state_revisions_canonical DROP COLUMN turn_fen;",
+      );
+      storage.kv.delete(LOG_VERSION_KEY);
+      const upgraded = new MatchWriterStore(storage);
+      upgraded.initialize();
+      const next = new MatchStateStore(upgraded.guardStorage(), {});
+      expect(storage.kv.get(LOG_VERSION_KEY)).toBe(1);
+      expect(next.readPair(target)).toEqual(before);
+      const log = () =>
+        storage.sql
+          .exec(
+            "SELECT revision, move_log, turn_fen FROM match_state_revisions_canonical",
+          )
+          .one();
+      expect(log()).toEqual({ revision: 1, move_log: null, turn_fen: null });
+      const move = {
+        inviteId: target.inviteId,
+        matchId: target.matchId,
+        epoch: 1,
+        playerId: target.playerId,
+        opponentId: target.opponentId,
+        previousFlatMovesString: classic.first.input,
+        flatMovesString: classic.both,
+        fen: classic.second.fen,
+      };
+      await upgraded.runWriter({ kind: "move", request: move }, () =>
+        next.move(move),
+      );
+      expect(log()).toEqual({
+        revision: 2,
+        move_log: "KF;JE-JE;IF",
+        turn_fen: classic.initial,
+      });
+      expect(() =>
+        storage.sql.exec(
+          "UPDATE match_state_revisions_canonical SET move_log = NULL",
+        ),
+      ).toThrow("timer-handoff-writer-fenced");
+      new MatchWriterStore(storage).initialize();
+      expect(log()).toEqual({
+        revision: 2,
+        move_log: "KF;JE-JE;IF",
+        turn_fen: classic.initial,
+      });
+    });
+  });
+
+  it.each([
+    "missing version",
+    "future version",
+    "missing log",
+    "missing checkpoint",
+  ])("rejects a partial move layout without repair (%s)", async (change) => {
+    await runInDurableObject(room(), async (_, { storage }) => {
+      await bootstrap(storage);
+      if (change === "missing version") storage.kv.delete(LOG_VERSION_KEY);
+      if (change === "future version") storage.kv.put(LOG_VERSION_KEY, 2);
+      if (change === "missing log")
+        storage.sql.exec(
+          "ALTER TABLE match_state_revisions_canonical DROP COLUMN move_log",
+        );
+      if (change === "missing checkpoint")
+        storage.sql.exec(
+          "ALTER TABLE match_state_revisions_canonical DROP COLUMN turn_fen",
+        );
+      const before = snapshot(storage);
+      expect(() => new MatchWriterStore(storage).initialize()).toThrow(
+        "invite-room-move-log-layout-unavailable",
+      );
+      expect(snapshot(storage)).toEqual(before);
     });
   });
 

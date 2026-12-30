@@ -16,6 +16,8 @@ import { InviteMetadataState } from "./inviteMetadataState";
 import { requiresMoveSnapshot } from "./moveDelivery";
 import type { beginMoveRecovery } from "./moveRecovery";
 
+const ADMISSION_RETRY_MS = [1_000, 2_000, 4_000] as const;
+
 type Dependencies = {
   user: SessionUser;
   inviteId: string;
@@ -36,6 +38,9 @@ type Dependencies = {
   >;
   moves: ReturnType<typeof beginMoveRecovery>;
   cachedMetadata: InviteMetadataState | null;
+  resolveInvitePlayers(invite: InviteMetadataSnapshot): InviteMetadataSnapshot;
+  replacingGuest: boolean;
+  waitForRetry(delayMs: number, signal: AbortSignal): Promise<void>;
   isCurrentUser(): boolean;
   hasPendingCreation(): boolean;
   waitForPendingCreation(): Promise<boolean>;
@@ -61,7 +66,8 @@ export type AdmittedMatch = {
 } & ({ actorUid: string; myMatch: Match } | { actorUid: null; myMatch: null });
 
 type Result =
-  | { kind: "missing" | "canceled" | "retry" | "unavailable" }
+  | { kind: "missing" | "canceled" | "unavailable" }
+  | { kind: "retry"; replacement?: InviteMetadataState }
   | { kind: "ready"; value: AdmittedMatch };
 
 export function classifyGameReadFailure(error: unknown) {
@@ -96,18 +102,13 @@ export function classifyGameReadFailure(error: unknown) {
 }
 
 export function createMatchAdmission(deps: Dependencies) {
-  const {
-    user,
-    inviteId,
-    autojoin,
-    tokenProvider,
-    services,
-    moves,
-    cachedMetadata,
-  } = deps;
+  const { user, inviteId, autojoin, tokenProvider, services, moves } = deps;
+  let metadata = deps.cachedMetadata;
+  let verifyingGuest = deps.replacingGuest;
   const uid = user.uid;
   const controller = new AbortController();
   const { signal } = controller;
+  let retries = 0;
   let firstRead = true;
   let reuseInitialIdentity = false;
   let reading = true;
@@ -118,30 +119,45 @@ export function createMatchAdmission(deps: Dependencies) {
     moves.beforeRead();
     const selection =
       deps.isRematchEndPending() ||
-      (cachedMetadata && rematchSeriesEnded(cachedMetadata.snapshot))
+      (metadata && rematchSeriesEnded(metadata.snapshot))
         ? "approved"
         : "current";
-    const initial = firstRead
-      ? services.takeInitialGameBootstrap(
-          inviteId,
-          user,
-          selection,
-          deps.automatch.getPendingOperationId(uid),
-        )
-      : null;
+    const initial =
+      firstRead && !deps.replacingGuest
+        ? services.takeInitialGameBootstrap(
+            inviteId,
+            user,
+            selection,
+            deps.automatch.getPendingOperationId(uid),
+          )
+        : null;
     firstRead = false;
     reuseInitialIdentity = false;
-    if (!initial)
-      return services.readGameBootstrapViaApi(inviteId, tokenProvider, {
-        signal,
-        selection,
-      });
+    if (!initial) {
+      try {
+        return await services.readGameBootstrapViaApi(inviteId, tokenProvider, {
+          signal,
+          selection,
+        });
+      } catch (error) {
+        const delay = ADMISSION_RETRY_MS[retries];
+        if (!active() || !verifyingGuest || delay === undefined) throw error;
+        const failure = classifyGameReadFailure(error);
+        if (failure.kind !== "retry") throw error;
+        retries++;
+        await deps.waitForRetry(
+          Math.max(delay, failure.retryAfterMs ?? 0),
+          signal,
+        );
+        return readBootstrap();
+      }
+    }
 
     const abort = () => initial.abort();
     signal.addEventListener("abort", abort, { once: true });
     try {
       const bootstrap = await initial.promise;
-      if (moves.hasJournal()) return readBootstrap();
+      if (moves.needsFreshBootstrap()) return readBootstrap();
       reuseInitialIdentity = initial.reuseInitialIdentity !== false;
       return bootstrap;
     } catch (error) {
@@ -201,12 +217,13 @@ export function createMatchAdmission(deps: Dependencies) {
     return active() ? fetchInviteWithPendingCreation() : null;
   }
 
-  function reconcile(
-    metadata: InviteMetadataState,
-    bootstrap: ReadGameBootstrapResponse,
-  ) {
+  function reconcile(bootstrap: ReadGameBootstrapResponse) {
     if (!active()) throw new GameBootstrapApiError("aborted");
-    metadata.accept(bootstrap.metadata);
+    const incoming = deps.resolveInvitePlayers(bootstrap.metadata);
+    const replacement = metadata?.replacesGuest(incoming);
+    if (replacement || incoming !== bootstrap.metadata) verifyingGuest = true;
+    if (!metadata || replacement) metadata = new InviteMetadataState(incoming);
+    else metadata.accept(incoming);
     const invite = metadata.snapshot;
     const { viewer, match } = bootstrap;
     deps.automatch.reconcilePendingRequest(
@@ -220,6 +237,8 @@ export function createMatchAdmission(deps: Dependencies) {
       !invite.guestId
     )
       return null;
+    deps.reconcileRematchEnd(invite);
+    if (!active()) throw new GameBootstrapApiError("aborted");
     const selection = deps.selectMatch(invite, viewer.actorUid);
     const matchesSelection =
       match.inviteId === inviteId &&
@@ -231,15 +250,40 @@ export function createMatchAdmission(deps: Dependencies) {
       viewer.actorUid === match.hostPlayerId
         ? match.hostMatch
         : match.guestMatch;
-    return { invite, viewer, match, selection, matchesSelection, actorMatch };
+    return {
+      metadata,
+      invite,
+      viewer,
+      match,
+      selection,
+      matchesSelection,
+      actorMatch,
+      staleGuest: verifyingGuest && match.guestPlayerId !== invite.guestId,
+    };
+  }
+
+  async function rereadSelection(
+    current: NonNullable<ReturnType<typeof reconcile>>,
+  ) {
+    for (let attempt = 0; !current.matchesSelection; attempt++) {
+      if (current.staleGuest && attempt > 0) {
+        const delay = ADMISSION_RETRY_MS[attempt - 1];
+        if (delay === undefined)
+          throw new GameBootstrapApiError("bootstrap-metadata-changed");
+        await deps.waitForRetry(delay, signal);
+      } else if (attempt >= 2)
+        throw new GameBootstrapApiError("bootstrap-metadata-changed");
+      const next = reconcile(await readBootstrap());
+      if (!next) return null;
+      current = next;
+    }
+    return current;
   }
 
   async function resolve(complete: (result: Result) => void | Promise<void>) {
     const initial = await resolveInvite();
     if (!initial) return complete({ kind: "missing" });
-    const metadata =
-      cachedMetadata ?? new InviteMetadataState(initial.metadata);
-    let current = reconcile(metadata, initial);
+    let current = reconcile(initial);
     if (!current) return complete({ kind: "canceled" });
     if (
       autojoin &&
@@ -250,19 +294,15 @@ export function createMatchAdmission(deps: Dependencies) {
       try {
         await joinAsGuest();
       } catch {}
-      current = reconcile(metadata, await readBootstrap());
+      current = reconcile(await readBootstrap());
       if (!current) return complete({ kind: "canceled" });
     }
-    for (let attempt = 0; !current.matchesSelection; attempt++) {
-      if (attempt >= 2)
-        throw new GameBootstrapApiError("bootstrap-metadata-changed");
-      current = reconcile(metadata, await readBootstrap());
+    if (!current.matchesSelection) {
+      current = await rereadSelection(current);
       if (!current) return complete({ kind: "canceled" });
     }
     const { actorUid, role } = current.viewer;
     const { matchId } = current.selection;
-    deps.reconcileRematchEnd(current.invite);
-    if (!active()) throw new GameBootstrapApiError("aborted");
     const participant = role !== "watch" && !!actorUid;
     if (participant && !current.actorMatch) {
       try {
@@ -282,7 +322,8 @@ export function createMatchAdmission(deps: Dependencies) {
         services.console.error("Failed to ensure participant match", error);
         return complete({ kind: "unavailable" });
       }
-      const next = reconcile(metadata, await readBootstrap());
+      let next = reconcile(await readBootstrap());
+      if (next?.staleGuest) next = await rereadSelection(next);
       if (!next) return complete({ kind: "canceled" });
       if (
         !next.matchesSelection ||
@@ -292,7 +333,10 @@ export function createMatchAdmission(deps: Dependencies) {
         next.invite.hostId !== current.invite.hostId ||
         next.invite.guestId !== current.invite.guestId
       )
-        return complete({ kind: "retry" });
+        return complete({
+          kind: "retry",
+          ...(verifyingGuest && { replacement: next.metadata }),
+        });
       current = next;
     }
     if (participant && !current.actorMatch) {
@@ -311,7 +355,7 @@ export function createMatchAdmission(deps: Dependencies) {
     return complete({
       kind: "ready",
       value: {
-        metadata,
+        metadata: current.metadata,
         invite: current.invite,
         viewer: current.viewer,
         match: current.match,

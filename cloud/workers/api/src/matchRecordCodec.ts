@@ -1,6 +1,5 @@
 import {
   isGameSessionMatch,
-  type SubmitMoveRequest,
   type GameSessionMatch,
 } from "@mons/shared/game-sessions";
 import type { FreshMatchRecord } from "@mons/shared/match-protocol";
@@ -83,45 +82,6 @@ export function matchWireValue(value: RetainedMatchValue): MatchWireValue {
 export function canonicalMatchDocumentJson(value: unknown): string {
   return canonicalJson(value, () => {
     throw new TypeError("match-state-invalid-json");
-  });
-}
-
-export type MoveMatchRead =
-  | { kind: "missing" }
-  | { kind: "invalid" }
-  | {
-      kind: "playable";
-      document: MatchDocument;
-      fen: string;
-      flatMovesString: string;
-    };
-
-export function readMoveMatch(value: unknown): MoveMatchRead {
-  if (value === null || value === undefined) return { kind: "missing" };
-  const document = readMatchDocument(value);
-  return document
-    ? {
-        kind: "playable",
-        document,
-        fen: document.fen,
-        flatMovesString: document.flatMovesString,
-      }
-    : { kind: "invalid" };
-}
-
-export function writeMovedMatch(
-  current: MatchDocument,
-  request: Pick<SubmitMoveRequest, "gameVariant" | "fen" | "flatMovesString">,
-): MatchDocument {
-  if (
-    request.gameVariant !== undefined &&
-    current.gameVariant !== request.gameVariant
-  )
-    throw new TypeError("match-state-game-variant-conflict");
-  return requireMatchDocument({
-    ...current,
-    fen: request.fen,
-    flatMovesString: request.flatMovesString,
   });
 }
 

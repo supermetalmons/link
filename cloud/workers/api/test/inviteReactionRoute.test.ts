@@ -106,6 +106,9 @@ function setup(
       readMatchPairs: async () => {
         throw new Error("unexpected-source-read");
       },
+      prepareExistingRematch: async () => {
+        throw new Error("unexpected-write");
+      },
       createMatchRecords: async () => {
         throw new Error("unexpected-write");
       },

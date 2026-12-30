@@ -1,4 +1,8 @@
 import {
+  writeAcceptedMove,
+  type AcceptedMoveWrite,
+} from "./matchRoundStorage.ts";
+import {
   isRetiredOrphanTimer,
   type OrphanTimerIdentity,
 } from "./retiredOrphanTimers.ts";
@@ -13,6 +17,7 @@ import {
   matchSurrenderState,
   matchSurrenderHasFen,
   writeSurrenderedMatch,
+  writeMatchTimer,
   supersededMatchPosition,
   writeRetainedMatchTerminalTimer,
   matchTimerEquals,
@@ -50,14 +55,18 @@ import {
   type StartMatchTimerResponse,
 } from "@mons/shared/timers";
 import { AuthApiFailure } from "./authErrors.ts";
-import { Game } from "mons-rules";
+import {
+  advanceRound,
+  restoreRound,
+  type RoundLog,
+  type VerifiedRound,
+} from "./matchRound.ts";
 import {
   MatchFinalization,
   type FinishedMatch,
   type HistoryPage,
   matchPhase,
   requireUnfinished,
-  type MatchPhase,
   type MatchSide,
 } from "./matchFinalization.ts";
 import {
@@ -78,7 +87,7 @@ import {
 } from "./matchTimer.ts";
 import {
   canonicalMatchStateJson,
-  decideMatchStateMove,
+  planMatchMove,
   isCommittedMatchStateClaim,
   normalizeCreatedMatchState,
 } from "./matchStateLogic.ts";
@@ -92,9 +101,11 @@ import {
   validateEventTimer,
   type TimerPair,
 } from "./matchStateTimerPolicy.ts";
+import { preserveRematchClock } from "./matchCompletion.ts";
 import { MAX_MATCH_STATE_RECORD_READS } from "./matchStateTypes.ts";
 import type {
   CommittedMatchMove,
+  ExistingRematchApproval,
   MatchStateAuthority,
   MatchStateClaimTimerRequest,
   MatchStateCreateResult,
@@ -117,6 +128,10 @@ const READ_REVISION_SQL =
 const READ_PLAYER_SQL =
   "SELECT player_id, value_json FROM match_state_records_canonical WHERE match_id = ? AND player_id = ?";
 
+type MoveFence = { claim_json: string | null; finished: number };
+type MoveRow = RoundLog &
+  MoveFence & { revision: number | null; quarantined: number | null };
+
 type SourceRow = {
   invite_id: string;
   active_epoch: number | null;
@@ -128,6 +143,7 @@ type SourceRow = {
 export type MatchStateStoreOptions = {
   retiredTimer?: (identity: OrphanTimerIdentity) => boolean;
   assertTimerWriter?: () => void;
+  writeMove?: (write: AcceptedMoveWrite) => void;
   recordTimerWriterOutcome?: (result: unknown) => void;
   now?: () => number;
   scheduleAlarm?: (
@@ -189,8 +205,12 @@ function eventMatches(input: ReturnType<typeof parseMatchStateEventEffects>) {
 }
 
 export class MatchStateStore {
-  private ongoing: { matchId: string; revision: number; epoch: number } | null =
-    null;
+  private verified: {
+    matchId: string;
+    revision: number;
+    epoch: number;
+    round: VerifiedRound;
+  } | null = null;
   readonly completions: MatchCompletionOutbox;
   readonly effects: MatchEffectsOutbox;
   private readonly now: () => number;
@@ -511,30 +531,65 @@ export class MatchStateStore {
     return { playerMatch: read(playerId), opponentMatch: read(opponentId) };
   }
 
-  readPair(input: MatchStatePairRequest): MatchStatePair {
-    this.authority(input);
-    this.pairTarget(input);
-    const { revision, claim_json, quarantined } = this.storage.sql
-      .exec<{
-        revision: number | null;
-        claim_json: string | null;
-        quarantined: number | null;
-      }>(
-        `SELECT (${READ_REVISION_SQL}) AS revision, (${READ_CLAIM_SQL}) AS claim_json,
-          (SELECT json_extract(review_json, '$.result') IS NOT NULL FROM match_completions_canonical WHERE match_id = ?1) AS quarantined`,
-        input.matchId,
-        input.matchId,
+  isUnsealed(
+    matchId: string,
+    { epoch, revision }: { epoch: number; revision: number },
+  ) {
+    const { log, prior } = this.readRound({ matchId, epoch }, false);
+    if (prior !== revision || log.finished) return false;
+    if (log.claim_json === null) return true;
+    const claim = pendingTimerClaim(readStoredTimerClaim(log.claim_json));
+    return !!claim && claim.expiresAtMs <= this.now();
+  }
+
+  private readRound(
+    { matchId, epoch }: Pick<MatchStateRecordRequest, "matchId" | "epoch">,
+    includeLog: boolean,
+  ) {
+    const known =
+      this.verified?.matchId === matchId && this.verified.epoch === epoch
+        ? this.verified
+        : null;
+    const skipRevision = includeLog ? (known?.revision ?? -1) : null;
+    const log = this.storage.sql
+      .exec<MoveRow>(
+        `SELECT r.revision,
+              CASE WHEN r.revision != ? THEN r.move_log END AS move_log,
+              CASE WHEN r.revision != ? THEN r.turn_fen END AS turn_fen,
+              t.value_json AS claim_json, c.match_id IS NOT NULL AS finished,
+              CASE WHEN c.match_id IS NOT NULL THEN json_extract(c.review_json, '$.result') IS NOT NULL END AS quarantined
+       FROM (SELECT ? AS id) m
+       LEFT JOIN match_state_revisions_canonical r ON r.match_id = m.id
+       LEFT JOIN match_state_claims_canonical t ON t.match_id = m.id
+       LEFT JOIN match_completions_canonical c ON c.match_id = m.id`,
+        skipRevision,
+        skipRevision,
+        matchId,
       )
       .one();
+    const prior = log.revision ?? 0;
+    const cached = known?.revision === prior ? known.round : null;
+    return { log, prior, cached };
+  }
+
+  readPair(input: MatchStatePairRequest): MatchStatePair {
+    return this.loadPair(input, false).pair;
+  }
+
+  private loadPair(input: MatchStatePairRequest, timer: boolean) {
+    this.authority(input);
+    this.pairTarget(input);
+    const { log, prior, cached } = this.readRound(input, timer);
+    const { claim_json, quarantined } = log;
     const pair: MatchStatePair = {
       ...input,
-      revision: revision ?? 0,
+      revision: prior,
       ...this.pairRecords(input),
       claim: claim_json === null ? null : readStoredTimerClaim(claim_json),
     };
     if (quarantined ?? this.retainedResultConflict(pair))
       pair.outcomeUnderReview = true;
-    return pair;
+    return { pair, log, cached };
   }
 
   readSyncState(input: MatchStateSyncReadRequest): MatchStateSyncReadResult {
@@ -623,6 +678,13 @@ export class MatchStateStore {
       const result = this.create(input);
       const touched = new Set(input.records.map(({ matchId }) => matchId));
       for (const matchId of touched) finish.observeRound(matchId);
+      const check = input.checkRematchClock;
+      if (
+        check &&
+        touched.has(check) &&
+        !this.localTimers.hasProposalClock(check)
+      )
+        result.clockFreeMatchId = check;
       return result;
     });
   }
@@ -635,15 +697,18 @@ export class MatchStateStore {
   private assertUnfenced(
     input: MatchStateRecordRequest,
     kind: "move" | "surrender",
+    fence?: MoveFence,
   ): void {
-    const { claim_json, finished } = this.storage.sql
-      .exec<{ claim_json: string | null; finished: number }>(
-        `SELECT (${READ_CLAIM_SQL}) AS claim_json,
+    const { claim_json, finished } =
+      fence ??
+      this.storage.sql
+        .exec<MoveFence>(
+          `SELECT (${READ_CLAIM_SQL}) AS claim_json,
               EXISTS(SELECT 1 FROM match_completions_canonical WHERE match_id = ?) AS finished`,
-        input.matchId,
-        input.matchId,
-      )
-      .one();
+          input.matchId,
+          input.matchId,
+        )
+        .one();
     if (finished)
       fail(kind === "move" ? "match-move-finished" : "match-surrender-blocked");
     const claim = claim_json === null ? null : readStoredTimerClaim(claim_json);
@@ -656,94 +721,125 @@ export class MatchStateStore {
     );
   }
 
+  private readMoveState(input: MatchStateRecordRequest) {
+    const { log, prior, cached } = this.readRound(input, true);
+    const players = cached
+      ? [cached.seats.white, cached.seats.black]
+      : this.players(input.matchId);
+    const terminal = players.some(
+      ({ match }) =>
+        match.status === "surrendered" || match.timer.state === "finished",
+    );
+    return { log, prior, cached, players, terminal };
+  }
+
   async move(
     input: MatchStateMoveRequest,
     onApplied?: (move: CommittedMatchMove) => void,
   ): Promise<SubmitMoveResponse> {
     this.options.assertTimerWriter?.();
-    const { epoch, ...request } = input;
+    const { epoch, opponentId, ...request } = input;
     validEpoch(epoch);
     if (!isMoveInput(request)) {
       throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
     }
+    if (opponentId === undefined) unavailable("match-state-admission-required");
     this.authority(input);
-    this.target(input);
+    this.pairTarget(input);
     const { matchId, playerId } = input;
-    const known = this.ongoing;
-    const knownOngoing =
-      known?.matchId === matchId &&
-      known.epoch === epoch &&
-      this.revision(matchId) === known.revision;
-    const candidate = knownOngoing
-      ? Game.fromFen("v" in request ? request.actions.at(-1)![1] : request.fen)
-      : undefined;
-    const players =
-      candidate && candidate.winner === undefined
-        ? null
-        : this.players(matchId);
-    const actor = players?.find((player) => player.uid === playerId);
-    const current = players
-      ? (actor?.match ?? null)
-      : this.record(matchId, playerId);
-    const decision = decideMatchStateMove(current, request);
-    const before: MatchPhase =
-      players && !knownOngoing ? matchPhase(players) : { kind: "ongoing" };
+    const { log, prior, cached, players, terminal } = this.readMoveState(input);
+    const actor = players.find((player) => player.uid === playerId);
+    const decision = planMatchMove(
+      actor?.match,
+      request,
+      actor && cached?.counts[actor.match.color],
+    );
     const base = {
       ok: true as const,
       inviteId: input.inviteId,
       matchId,
       actorUid: playerId,
     };
-    const response: SubmitMoveResponse =
-      decision.outcome === "superseded"
-        ? {
-            ...base,
-            outcome: "superseded",
-            ...supersededMatchPosition(decision.value),
-          }
-        : { ...base, outcome: decision.outcome };
-    const applied = decision.outcome === "applied";
-    if (applied) {
-      requireUnfinished(before, "match-move-finished");
-      if (actor) actor.match = decision.value;
+    const paired =
+      players.length === 2 && players.some(({ uid }) => uid === opponentId);
+    if (decision.outcome !== "append") {
+      const response: SubmitMoveResponse =
+        decision.outcome === "superseded"
+          ? {
+              ...base,
+              outcome: decision.outcome,
+              ...supersededMatchPosition(decision.value),
+            }
+          : { ...base, outcome: decision.outcome };
+      if (paired && !cached && !log.finished && (terminal || !log.move_log)) {
+        const phase = matchPhase(players);
+        if (phase.kind === "finished" || phase.kind === "conflict")
+          await this.withFinalization(input, (finish) => {
+            this.authority(input);
+            if (this.revision(matchId) !== prior)
+              fail("match-state-revision-changed");
+            finish.seal(matchId, phase);
+            return response;
+          });
+      }
+      return response;
     }
-    const after = applied && players ? matchPhase(players) : before;
+    this.assertUnfenced(input, "move", log);
+    if (terminal) fail("match-move-finished");
+    if (!opponentId && matchId !== input.inviteId)
+      fail("match-move-unapproved");
+    if (!opponentId || players.length !== 2) fail("match-move-unpaired");
+    if (!paired) fail("match-invalid");
+    // playFen mutates the game. A rejected batch or a rolled-back write must discard it.
+    this.verified = null;
+    const { round, prefix } = cached
+      ? { round: cached, prefix: "" }
+      : restoreRound(players, log);
+    const { value, append, finished } = advanceRound(
+      round,
+      playerId,
+      decision.actions,
+      prefix,
+    );
+    const response = { ...base, outcome: "applied" as const };
+    const revision = prior + 1;
     const commit = () => {
-      if (!applied) return;
-      this.assertUnfenced(input, "move");
-      this.putRecord(matchId, playerId, decision.value);
-      return this.bump(matchId);
+      const write = {
+        matchId,
+        playerId,
+        prior,
+        record: canonicalMatchStateJson(value),
+        append,
+        turnFen: round.turnFen,
+      };
+      if (this.options.writeMove) this.options.writeMove(write);
+      else writeAcceptedMove(this.storage.sql, write);
     };
-    let revision: number | undefined;
-    if (after.kind === "finished" || after.kind === "conflict") {
-      const prior = this.revision(matchId);
+    if (finished) {
       await this.withFinalization(input, (finish) => {
         this.authority(input);
         if (this.revision(matchId) !== prior)
           fail("match-state-revision-changed");
-        revision = commit();
-        finish.seal(matchId, after);
+        this.assertUnfenced(input, "move");
+        commit();
+        finish.seal(matchId, finished);
         return response;
       });
     } else {
-      revision = this.storage.transactionSync(() => {
-        const next = commit();
+      this.storage.transactionSync(() => {
+        commit();
         this.committed(response);
-        return next;
       });
+      this.verified = { matchId, revision, epoch, round };
     }
-    if (revision !== undefined) {
-      this.ongoing =
-        after.kind === "ongoing" ? { matchId, revision, epoch } : null;
-      onApplied?.({
-        epoch,
-        inviteId: input.inviteId,
-        matchId,
-        playerId,
-        revision,
-        value: decision.value,
-      });
-    }
+    onApplied?.({
+      epoch,
+      inviteId: input.inviteId,
+      matchId,
+      playerId,
+      revision,
+      value,
+    });
     return response;
   }
 
@@ -783,30 +879,72 @@ export class MatchStateStore {
     });
   }
 
-  private timerSnapshot(input: MatchStateStartTimerRequest): MatchStatePair {
-    const { epoch, ...request } = input;
+  private timerSnapshot(input: MatchStateStartTimerRequest) {
+    const { epoch, rematch, ...request } = input;
     validEpoch(epoch);
-    if (!isStartMatchTimerRequest(request)) {
+    if (
+      (rematch !== undefined &&
+        rematch !== "approved" &&
+        rematch !== "recovery") ||
+      !isStartMatchTimerRequest(request)
+    ) {
       throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
     }
-    return this.readPair(input);
+    if (request.matchId !== request.inviteId && !rematch)
+      unavailable("match-state-admission-required");
+    return this.loadPair(input, true);
   }
 
-  private resolveTimerPair(pair: MatchStatePair): TimerPair {
-    const player = parseMatchTimerRecord(pair.playerMatch);
-    const opponent = parseMatchTimerRecord(pair.opponentMatch);
-    if (!player || !opponent || player.color === opponent.color) {
+  private resolveTimerPair({
+    pair,
+    log,
+    cached,
+  }: ReturnType<MatchStateStore["timerSnapshot"]>): TimerPair {
+    const { playerMatch: player, opponentMatch: opponent, opponentId } = pair;
+    if (!player || !opponent || !opponentId || player.color === opponent.color)
       fail("something is wrong with the game state.");
-    }
+
+    let round = cached;
+    if (
+      !this.options.resolveGame &&
+      !round &&
+      (log.move_log !== null || log.turn_fen !== null)
+    )
+      round = restoreRound(
+        [
+          { uid: pair.playerId, match: player },
+          { uid: opponentId, match: opponent },
+        ],
+        log,
+      ).round;
+
+    const current = () => {
+      if (!round || this.options.resolveGame)
+        return this.resolveGame(player, opponent);
+      const { seats, game } = round;
+      const matches = (uid: string, match: MatchDocument) => {
+        const side = seats[match.color];
+        return (
+          side.uid === uid &&
+          side.match.fen === match.fen &&
+          side.match.flatMovesString === match.flatMovesString &&
+          side.match.gameVariant === match.gameVariant
+        );
+      };
+      if (!matches(pair.playerId, player) || !matches(opponentId, opponent))
+        fail("match-invalid");
+      return {
+        activeColor: game.activeColor,
+        turnNumber: game.turnNumber,
+        winner: game.winner,
+        historyValid: true,
+      };
+    };
     return {
-      pair: {
-        ...pair,
-        playerMatch: readMatchDocument(pair.playerMatch)!,
-        opponentMatch: readMatchDocument(pair.opponentMatch)!,
-      },
+      pair: { ...pair, playerMatch: player, opponentMatch: opponent },
       player,
       opponent,
-      game: this.resolveGame(player, opponent),
+      game: current(),
     };
   }
 
@@ -835,6 +973,60 @@ export class MatchStateStore {
     if (this.retiredTimer(input, timer)) fail("match-timer-retired");
   }
 
+  prepareExistingRematch(input: ExistingRematchApproval) {
+    this.options.assertTimerWriter?.();
+    return this.storage.transactionSync(() => {
+      const { inviteId, matchId, hostId, guestId, epoch } = input;
+      if (!parseInviteMatchIndex(inviteId, matchId)) fail("match-invalid");
+      const target = {
+        inviteId,
+        matchId,
+        epoch,
+        playerId: hostId,
+        opponentId: guestId,
+      };
+      this.authority(target);
+      this.pairTarget(target);
+      const { log } = this.readRound(target, false);
+      if (log.finished) return this.committed(false);
+      const claim =
+        log.claim_json === null ? null : readStoredTimerClaim(log.claim_json);
+      if (claim?.status === "claimed") return this.committed(false);
+      const players = this.players(matchId);
+      // A missing legacy seat is restored by /matches/ensure after approval.
+      if (
+        !players.length ||
+        players.some(({ uid }) => uid !== hostId && uid !== guestId)
+      )
+        fail("match-invalid");
+      if (preserveRematchClock(players[0]!.match, players[1]?.match ?? null))
+        return this.committed(false);
+      if (claim) {
+        if (
+          !timerClaimIdentityMatches(claim, hostId, guestId, inviteId) &&
+          !timerClaimIdentityMatches(claim, guestId, hostId, inviteId)
+        )
+          fail("match-state-event-claim-conflict");
+        const now = this.now();
+        validTimestamp(now);
+        if (claim.expiresAtMs > now) unavailable("match-timer-claim-pending");
+        this.storage.sql.exec(
+          "DELETE FROM match_state_claims_canonical WHERE match_id = ?",
+          matchId,
+        );
+      }
+      this.localTimers.clearProposalMarkers(matchId, hostId, guestId);
+      let changed = claim !== null;
+      for (const { uid, match } of players) {
+        if (match.timer.state !== "running") continue;
+        this.putRecord(matchId, uid, writeMatchTimer(match, { state: "idle" }));
+        changed = true;
+      }
+      if (changed) this.bump(matchId);
+      return this.committed(changed);
+    });
+  }
+
   async startTimer(
     input: MatchStateStartTimerRequest,
   ): Promise<StartMatchTimerResponse> {
@@ -845,7 +1037,8 @@ export class MatchStateStore {
   private startLocalTimer(
     input: MatchStateStartTimerRequest,
   ): StartMatchTimerResponse {
-    const snapshot = this.timerSnapshot(input);
+    const loaded = this.timerSnapshot(input);
+    const snapshot = loaded.pair;
     if (this.localTimers.mode(input.matchId) !== "local")
       unavailable("match-timer-cohort-missing");
     const currentTimer = parseMatchTimerRecord(snapshot.playerMatch);
@@ -855,8 +1048,24 @@ export class MatchStateStore {
       rawMatchTimerIsTerminal(snapshot.opponentMatch)
     )
       fail("game is already over.");
-    const current = this.resolveTimerPair(snapshot);
+    const current = this.resolveTimerPair(loaded);
     const prepared = prepareMatchStateTimerStart(current);
+    if (input.rematch === "recovery" && !prepared.existingTimer) {
+      const [marker] = this.localTimers.readMarkers(
+        input.matchId,
+        input.playerId,
+      );
+      if (
+        !marker ||
+        marker.opponentId !== input.opponentId ||
+        marker.timer.turnNumber !== prepared.turnNumber
+      )
+        fail("match-timer-unregistered");
+      return this.commitTimerStart(input, current, {
+        timer: marker.timer,
+        turnNumber: prepared.turnNumber,
+      });
+    }
     const nowMs = this.now();
     validTimestamp(nowMs);
     const candidate = buildMatchStateTimerStartCandidate(prepared, nowMs);
@@ -923,7 +1132,8 @@ export class MatchStateStore {
     const outcome = await this.withFinalization<
       ClaimMatchVictoryByTimerResponse | { ok: false; reason: "state-conflict" }
     >(input, (finish) => {
-      const snapshot = this.timerSnapshot(timerRequest);
+      const loaded = this.timerSnapshot(timerRequest);
+      const snapshot = loaded.pair;
       const replay = snapshot.playerMatch?.timer.state === "finished";
       let sealedAt: number | null = null;
       if (
@@ -945,7 +1155,7 @@ export class MatchStateStore {
       }
       if (snapshot.playerMatch)
         this.assertTimerNotRetired(timerRequest, snapshot.playerMatch.timer);
-      const current = this.resolveTimerPair(snapshot);
+      const current = this.resolveTimerPair(loaded);
       validTimestamp(finish.nowMs);
       const evidence = timerEvidence(
         snapshot.claim,

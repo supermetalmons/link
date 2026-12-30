@@ -13,6 +13,7 @@ export const APPLICATION_ROOM_RPC_ARITY = {
   readCanonicalMatchRecords: 1,
   readCanonicalMatchPair: 1,
   createCanonicalMatch: 1,
+  prepareExistingRematch: 1,
   submitCanonicalMove: 1,
   surrenderCanonicalMatch: 1,
   startCanonicalMatchTimer: 1,

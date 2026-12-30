@@ -1,18 +1,17 @@
 import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { TrustedMatchPairGame } from "./connectionModels";
+import { hasVerifiedMatchPositions } from "../game/historicalMatchModels.ts";
 import { inspectMatchResult, type RoundReplay } from "./matchCompletion.ts";
+import {
+  coversMovePosition,
+  type MoveDeliveryState,
+  type ResultCheckpoint,
+  type RoundCheckpoint,
+  type RoundRecovery,
+} from "./moveJournal.ts";
 
-export type RoundRecovery = { verifyAfter: number } | "finish";
-
-type Histories = { hostMoves: string; guestMoves: string };
-
-export type ResultCheckpoint = Histories & {
-  recovery: RoundRecovery | null;
-  hostPlayerId: string;
-  guestPlayerId: string;
-  revision: number;
-};
+type Histories = Pick<RoundCheckpoint, "hostMoves" | "guestMoves">;
 
 type Progress = Histories & {
   revision: number;
@@ -21,6 +20,7 @@ type Progress = Histories & {
 
 export type RoundState = {
   replay?: RoundReplay;
+  retained?: RoundCheckpoint;
   observedRevision: number;
   progress: Progress | null;
   recovery: RoundRecovery | null;
@@ -32,10 +32,23 @@ type Journal = {
   readonly confirmedMoves: string;
   readonly hasPendingMoves: boolean;
   readonly needsPair: boolean;
+  readonly isFinished?: boolean;
+  readonly rejectedBaseline?:
+    | {
+        position: MoveDeliveryState;
+        variant: string | undefined;
+        invalid?: boolean;
+      }
+    | undefined;
 };
 
 export type AcceptedRound =
-  | { kind: "play"; progress: Progress; game: TrustedMatchPairGame | null }
+  | {
+      kind: "play";
+      progress: Progress;
+      game: TrustedMatchPairGame | null;
+      correctedVariant?: string;
+    }
   | { kind: "finish"; progress: Progress; game: TrustedMatchPairGame };
 
 type Decision =
@@ -43,7 +56,10 @@ type Decision =
 
 export function matchesRoundPlayers(
   snapshot: MatchSyncSnapshot,
-  { scope, resultCheckpoint: held }: Journal,
+  {
+    scope,
+    resultCheckpoint: held,
+  }: Pick<Journal, "scope" | "resultCheckpoint">,
 ): boolean {
   const { hostPlayerId, guestPlayerId, revision } = snapshot;
   return (
@@ -77,6 +93,19 @@ export function preservesHistories(history: Histories, next: Histories) {
   );
 }
 
+export function verifiesReplacementPair(
+  snapshot: MatchSyncSnapshot,
+  prior: RoundCheckpoint,
+) {
+  return (
+    snapshot.revision >= prior.revision &&
+    !!snapshot.guestPlayerId &&
+    !!snapshot.hostMatch &&
+    !!snapshot.guestMatch &&
+    hasVerifiedMatchPositions(snapshot)
+  );
+}
+
 export function reconcileRound(
   snapshot: MatchSyncSnapshot,
   state?: RoundState,
@@ -84,14 +113,31 @@ export function reconcileRound(
 ): Decision {
   const { hostMatch, guestMatch, revision } = snapshot;
   const previous = state?.progress;
-  const checkpoint = journal?.resultCheckpoint;
+  let checkpoint: RoundCheckpoint | null | undefined =
+    journal?.resultCheckpoint;
+  const retained = state?.retained;
+  if (
+    !checkpoint &&
+    !previous &&
+    retained?.hostPlayerId === snapshot.hostPlayerId
+  ) {
+    if (
+      retained.guestPlayerId &&
+      retained.guestPlayerId !== snapshot.guestPlayerId
+    ) {
+      if (!verifiesReplacementPair(snapshot, retained))
+        return { kind: "stale" };
+    } else checkpoint = retained;
+  }
   const result =
     state?.replay?.inspect(snapshot) ?? inspectMatchResult(snapshot);
   const floor = Math.max(
     state?.observedRevision ?? -1,
     checkpoint?.revision ?? -1,
   );
-  const recovery = state?.recovery ?? checkpoint?.recovery;
+  const recovery = journal?.isFinished
+    ? "finish"
+    : (state?.recovery ?? checkpoint?.recovery);
   const progress = {
     revision,
     hostMoves:
@@ -148,10 +194,38 @@ export function reconcileRound(
     (result.phase === "unknown" &&
       snapshot.guestPlayerId &&
       (journal?.needsPair ||
+        (checkpoint && checkpoint === retained) ||
         hostMatch?.flatMovesString ||
         guestMatch?.flatMovesString))
   )
     return { kind: "stale" };
+  const rejected = journal?.rejectedBaseline;
+  if (rejected) {
+    if (!actor || result.phase !== "ongoing") return { kind: "stale" };
+    const { gameModel } = result.game;
+    if (rejected.variant === gameModel.variant) return { kind: "stale" };
+    const correctOpening =
+      rejected.variant &&
+      !rejected.position.flatMovesString &&
+      !actor.flatMovesString;
+    if (!correctOpening && !coversMovePosition(actor, rejected.position))
+      return { kind: "stale" };
+    if (
+      (rejected.invalid || correctOpening) &&
+      !(
+        state?.replay?.verifyPositions(snapshot) ??
+        hasVerifiedMatchPositions(snapshot)
+      )
+    )
+      return { kind: "stale" };
+    if (rejected.variant)
+      return {
+        kind: "play",
+        progress,
+        game: result.game,
+        correctedVariant: gameModel.variant,
+      };
+  }
   return {
     kind: "play",
     progress,

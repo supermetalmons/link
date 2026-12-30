@@ -42,13 +42,17 @@ const parseCanonicalRematchIndex = (value: unknown) => {
   return Number.isSafeInteger(parsed) ? parsed : null;
 };
 
-const parseRematchIndices = (
+const checkedIndices = (
   value: RematchSeries | null | undefined,
-): number[] => {
+): readonly number[] => {
   if (value === null || value === undefined) return [];
   if (!isRematchSeries(value)) throw new TypeError("invalid-rematch-series");
-  return [...value.indices];
+  return value.indices;
 };
+
+const parseRematchIndices = (
+  value: RematchSeries | null | undefined,
+): number[] => [...checkedIndices(value)];
 
 const rematchSeriesEnded = (
   inviteData: RematchInviteData | null | undefined,
@@ -110,8 +114,8 @@ export function registeredInviteMatchIndex(
 ): number | null {
   const index = parseInviteMatchIndex(inviteId, matchId);
   if (index === null || index === 0) return index;
-  return parseRematchIndices(rematches.hostRematches).includes(index) ||
-    parseRematchIndices(rematches.guestRematches).includes(index)
+  return checkedIndices(rematches.hostRematches).includes(index) ||
+    checkedIndices(rematches.guestRematches).includes(index)
     ? index
     : null;
 }
@@ -136,68 +140,60 @@ const getLatestRematchIndex = (
   inviteData: RematchInviteData | null | undefined,
   minimumIndex: number = 0,
 ): number => {
-  const hostIndices = parseRematchIndices(
-    inviteData ? inviteData.hostRematches : null,
-  );
-  const guestIndices = parseRematchIndices(
-    inviteData ? inviteData.guestRematches : null,
-  );
-
-  let maxIndex =
+  const host = checkedIndices(inviteData?.hostRematches);
+  const guest = checkedIndices(inviteData?.guestRematches);
+  const minimum =
     Number.isFinite(minimumIndex) && minimumIndex > 0
       ? Math.floor(minimumIndex)
       : 0;
-  hostIndices.forEach((index) => {
-    if (index > maxIndex) {
-      maxIndex = index;
-    }
-  });
-  guestIndices.forEach((index) => {
-    if (index > maxIndex) {
-      maxIndex = index;
-    }
-  });
-  return maxIndex;
+  return Math.max(host.at(-1) ?? 0, guest.at(-1) ?? 0, minimum);
 };
+
+function approvedPrefix(invite: RematchInviteData | null | undefined) {
+  const host = checkedIndices(invite?.hostRematches);
+  const guest = checkedIndices(invite?.guestRematches);
+  let count = 0;
+  while (count < host.length && host[count] === guest[count]) count++;
+  return { host, guest, count };
+}
 
 const getApprovedRematchIndices = (
   inviteData: RematchInviteData | null | undefined,
 ): number[] => {
-  const hostIndices = parseRematchIndices(
-    inviteData ? inviteData.hostRematches : null,
-  );
-  const guestIndices = parseRematchIndices(
-    inviteData ? inviteData.guestRematches : null,
-  );
-  const approved: number[] = [];
-  for (const index of hostIndices) {
-    if (guestIndices[approved.length] !== index) break;
-    approved.push(index);
-  }
-  return approved;
+  const { host, count } = approvedPrefix(inviteData);
+  return host.slice(0, count);
 };
 
 const getLatestApprovedRematchIndex = (
   inviteData: RematchInviteData | null | undefined,
-): number => getApprovedRematchIndices(inviteData).at(-1) || 0;
+): number => {
+  const { host, count } = approvedPrefix(inviteData);
+  return host[count - 1] ?? 0;
+};
+
+function nextProposalIndex(
+  own: readonly number[],
+  other: readonly number[],
+  approved: number,
+): number | null {
+  if (own.length !== approved) return null;
+  const next = (own[approved - 1] ?? 0) + 1;
+  if (!Number.isSafeInteger(next)) return null;
+  if (other.length === approved) return next;
+  return other.length === approved + 1 && other[approved] === next
+    ? next
+    : null;
+}
 
 const getNextRematchProposalIndex = (
   inviteData: RematchInviteData,
   role: "guest" | "host",
 ): number | null => {
   if (rematchSeriesEnded(inviteData)) return null;
-  const approved = getApprovedRematchIndices(inviteData);
-  const host = inviteData.hostRematches.indices;
-  const guest = inviteData.guestRematches.indices;
-  const own = role === "host" ? host : guest;
-  const other = role === "host" ? guest : host;
-  if (own.length !== approved.length) return null;
-  const next = (approved.at(-1) ?? 0) + 1;
-  if (!Number.isSafeInteger(next)) return null;
-  if (other.length === approved.length) return next;
-  return other.length === approved.length + 1 && other.at(-1) === next
-    ? next
-    : null;
+  const { host, guest, count } = approvedPrefix(inviteData);
+  return role === "host"
+    ? nextProposalIndex(host, guest, count)
+    : nextProposalIndex(guest, host, count);
 };
 
 export function isPendingRematchForActor(
@@ -223,22 +219,18 @@ const selectInviteMatch = (
   actorUid: string | null,
   options: { preferApproved?: boolean } = {},
 ): { matchId: string; hasPendingProposal: boolean } => {
-  const hostIndices = parseRematchIndices(inviteData?.hostRematches);
-  const guestIndices = parseRematchIndices(inviteData?.guestRematches);
-  let index = getLatestApprovedRematchIndex(inviteData);
-  const hasPendingProposal = Boolean(
-    !options.preferApproved &&
-    !rematchSeriesEnded(inviteData) &&
-    actorUid &&
-    ((inviteData?.hostId === actorUid &&
-      hostIndices.length > guestIndices.length) ||
-      (inviteData?.guestId === actorUid &&
-        guestIndices.length > hostIndices.length)),
-  );
-  if (hasPendingProposal) index += 1;
+  const { host, guest, count } = approvedPrefix(inviteData);
+  let pending: number | null = null;
+  if (!options.preferApproved && !rematchSeriesEnded(inviteData) && actorUid) {
+    if (inviteData?.hostId === actorUid && host.length > count)
+      pending = nextProposalIndex(guest, host, count);
+    else if (inviteData?.guestId === actorUid && guest.length > count)
+      pending = nextProposalIndex(host, guest, count);
+  }
+  const index = pending ?? host[count - 1] ?? 0;
   return {
     matchId: index > 0 ? `${inviteId}${index}` : inviteId,
-    hasPendingProposal,
+    hasPendingProposal: pending !== null,
   };
 };
 

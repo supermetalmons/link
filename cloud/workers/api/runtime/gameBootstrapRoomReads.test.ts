@@ -15,6 +15,7 @@ import {
 } from "./canonicalMatchTestFixture.ts";
 import { observeRoomPrefetches } from "./gameBootstrapTestUtils.ts";
 import { closeGameSockets, gameSocketFixture } from "./gameSocketFixture.ts";
+import { classic } from "./roundFixture.ts";
 
 beforeAll(activateCanonicalApplicationFixture);
 afterEach(async () => {
@@ -44,8 +45,8 @@ it("bounds gameplay D1 calls on cold and cached bootstrap room reads", async () 
             matchId,
             hostPlayerId: invite.hostId,
             guestPlayerId: invite.guestId,
-            hostMatch: { fen: "initial" },
-            guestMatch: { fen: "initial" },
+            hostMatch: { fen: classic.initial },
+            guestMatch: { fen: classic.initial },
           },
         });
         expect(await measureRead("cached", 0, read)).toEqual(cold);

@@ -526,6 +526,19 @@ export class MatchSyncRoom {
       : null;
   }
 
+  currentSourceVersion(snapshot: MatchSyncSnapshot) {
+    const state = this.states.get(snapshot.matchId);
+    if (
+      this.freshResult(state)?.snapshot !== snapshot ||
+      state?.projection?.snapshot !== snapshot
+    )
+      return null;
+    return {
+      epoch: state.projection.sourceEpoch,
+      revision: state.projection.matchRevision,
+    };
+  }
+
   read(
     inviteId: SocketInviteKey,
     matchId: SocketMatchKey,

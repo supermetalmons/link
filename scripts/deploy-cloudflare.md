@@ -205,6 +205,14 @@ Before a destructive schema change, qualify every version-pinned Workflow that c
 
 ## Gameplay and delivery verification
 
+The invite room adds nullable `move_log` and `turn_fen` columns to its guarded SQLite revision table and records `invite-room:move-log-version` in the same initialization transaction. No D1 backfill or mandatory client upgrade is needed. Existing rounds adopt the log on their next accepted move. Internal moves carry the verified opponent. Rematch timer requests carry approval or recovery status. A new room returns a retryable response when an older Worker omits these fields. When an older room rejects the added fields, the Worker converts its unversioned invalid-request response into a retryable error. Keep the fields on every retry. Current rooms identify genuine move validation errors so that they remain final. Run `npm run test:multiplayer` for local optimistic play, rejection and retry coverage.
+
+Promote the API before the frontend. New approvals keep the D1 version-3 envelope and mark the nested invite mutation with `rematchClockVersion: 1`. Older recovery code rejects that mutation before publishing. A compatible Worker must finish those pending approvals, including after rollback. The new reader also accepts unmarked v3 approvals. If an old receipt contains a running clock, recovery reads that player’s timer after cleanup and publishes the reconciled receipt for subsequent retries.
+
+Keep the current rematch selector and pending-action readers in a frontend rollback build. An older build skips pending End Match records carrying `opponentUid` and `inviteRevision`, and cannot restore move journals containing `rejected` or an inline `checkpoint`. Preserve tab storage for a compatible build. For irregular one-sided histories, an outdated tab may need to reload after the frontend promotion. A current browser retries a recognized older pending-round response once with `selection=approved`.
+
+Once rooms have accepted moves with the [ordered log](../cloud/README.md#ordered-moves), use an API rollback build that still validates moves and maintains both columns. An older writer could advance the player records without extending the log. For snapshot-only delivery use a compatible `v2-snapshots` build. Keep the log, checkpoints and layout marker intact.
+
 For changes to gameplay or shared state adapters, run the isolated lifecycle smoke after API promotion:
 
 ```sh

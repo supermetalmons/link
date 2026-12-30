@@ -124,13 +124,14 @@ function setup({
   const dependencies: MatchSyncRouteDependencies = {
     repository,
     room: {
-      readMatches: async (inviteId, matchId) => {
+      readMatches: async (inviteId, matchId, options) => {
         calls.reads++;
         assert.equal(inviteId, snapshot.inviteId);
         assert.equal(matchId, snapshot.matchId);
         return {
           status: "ok",
           snapshot,
+          ...(options?.checkResult && { unsealed: true as const }),
           metadata: {
             status: "ok",
             snapshot: { ...metadata, guestId },
@@ -198,6 +199,27 @@ test("paired spectators receive a bounded no-store snapshot without private meta
   assert.deepEqual(body, { ok: true, snapshot: state.snapshot });
   assert.deepEqual(state.calls.rates, ["read:match-read:spectator:192.0.2.1"]);
   assert.equal(JSON.stringify(body).includes("private-seed"), false);
+});
+
+test("only participants requesting a result check receive the room confirmation", async () => {
+  const state = setup();
+  const path = "/invites/invite-one/matches/invite-one1/snapshot?checkResult=1";
+  const plain = { ok: true, snapshot: state.snapshot };
+  assert.deepEqual(
+    await (await state.handle(request({ authenticated: true }))).json(),
+    plain,
+  );
+  assert.deepEqual(await (await state.handle(request({ path }))).json(), plain);
+  assert.deepEqual(
+    await (await state.handle(request({ path, authenticated: true }))).json(),
+    { ...plain, unsealed: true },
+  );
+  for (const invalid of [
+    path + "0",
+    path + "&checkResult=1",
+    path.replace("snapshot", "socket"),
+  ])
+    assert.equal((await state.handle(request({ path: invalid }))).status, 400);
 });
 
 test("pending invitations preserve participant and spectator access rules", async () => {

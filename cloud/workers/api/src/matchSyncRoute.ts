@@ -14,6 +14,7 @@ import {
 import { normalizeInviteMetadata } from "./inviteMetadata.ts";
 import {
   isRegisteredSyncMatch,
+  type MatchSyncReadOptions,
   type MatchSyncReadResult,
 } from "./matchSync.ts";
 type ReadMatchSyncResponse =
@@ -27,6 +28,7 @@ export type MatchSyncRouteDependencies = InviteReadRouteDependencies & {
     readMatches(
       inviteId: string,
       matchId: string,
+      options?: MatchSyncReadOptions,
     ): Promise<MatchSyncReadResult>;
     fetch(request: Request): Promise<Response>;
   };
@@ -40,6 +42,7 @@ function readRoute(
   request: Request,
 ): ApiParameters<"GET /invites/:inviteId/matches/:matchId/snapshot"> & {
   socket: boolean;
+  checkResult: boolean;
 } {
   const url = new URL(request.url);
   const match = MATCH_SYNC_ROUTE_PATTERN.exec(url.pathname);
@@ -51,16 +54,18 @@ function readRoute(
   } catch {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-match-id");
   }
+  const checkResult =
+    match?.[3] === "snapshot" && url.search === "?checkResult=1";
   if (
     !isSafeRecordKey(inviteId) ||
     !isSafeRecordKey(matchId) ||
     inviteId !== inviteId.trim() ||
     matchId !== matchId.trim() ||
-    url.search
+    (url.search && !checkResult)
   ) {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-match-id");
   }
-  return { inviteId, matchId, socket: match?.[3] === "socket" };
+  return { inviteId, matchId, socket: match?.[3] === "socket", checkResult };
 }
 
 export async function handleMatchSyncRoute(
@@ -89,7 +94,9 @@ export async function handleMatchSyncRoute(
       dependencies.room || env.INVITE_REACTIONS.getByName(inviteId),
     async prepare(room, access) {
       const { inviteId, matchId } = access;
-      const read = await room.readMatches(inviteId, matchId);
+      const read = access.checkResult
+        ? await room.readMatches(inviteId, matchId, { checkResult: true })
+        : await room.readMatches(inviteId, matchId);
       if (read.status === "missing") {
         throw new AuthApiFailure(404, "not-found", "match-not-found");
       }
@@ -103,6 +110,8 @@ export async function handleMatchSyncRoute(
         metadata.passwordProtected,
       );
       const body: ReadMatchSyncResponse = { ok: true, snapshot: read.snapshot };
+      if (access.checkResult && read.unsealed && role.role !== "watch")
+        body.unsealed = true;
       if (
         !isReadMatchSyncResponse(body) ||
         body.snapshot.inviteId !== inviteId ||

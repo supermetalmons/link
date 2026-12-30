@@ -238,7 +238,8 @@ const isBaseRequest = (
 const isBoundedString = (value: unknown, maxBytes: number): value is string =>
   typeof value === "string" &&
   value.length <= maxBytes &&
-  new TextEncoder().encode(value).byteLength <= maxBytes;
+  (value.length * 3 <= maxBytes ||
+    new TextEncoder().encode(value).byteLength <= maxBytes);
 
 const isCreateInviteRequest = (value: unknown): value is CreateInviteRequest =>
   isBaseRequest(value, ["operationId", "inviteId", "emojiId", "aura"]) &&
@@ -309,8 +310,13 @@ const isSurrenderMatchResponse = (
     playerId: value.actorUid,
   });
 
-const countMoveHistory = (history: string): number =>
-  history === "" ? 0 : history.split("-").length;
+function countMoveHistory(history: string): number {
+  if (!history) return 0;
+  let count = 1;
+  for (let i = history.indexOf("-"); i !== -1; i = history.indexOf("-", i + 1))
+    count++;
+  return count;
+}
 
 const isMoveHistoryPrefix = (prefix: string, history: string): boolean =>
   prefix === "" || prefix === history || history.startsWith(`${prefix}-`);
@@ -375,8 +381,7 @@ const isSubmitMoveRequest = (value: unknown): value is SubmitMoveRequest => {
         state.moveCount === baseCount + index &&
         isMoveFen(state.fen),
     ) &&
-    new TextEncoder().encode(JSON.stringify(value)).byteLength <=
-      MAX_MATCH_MOVE_REQUEST_BYTES
+    isBoundedString(JSON.stringify(value), MAX_MATCH_MOVE_REQUEST_BYTES)
   );
 };
 

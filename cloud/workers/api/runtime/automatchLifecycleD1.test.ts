@@ -3,6 +3,7 @@ import { parseAutomatchPath } from "../test/legacyAutomatchStoreFixture.ts";
 import { createLegacyAutomatchD1Store as createAutomatchD1Store } from "../test/legacyAutomatchStoreFixture.ts";
 import { matchTestPort } from "../test/gameSessionTestPorts.ts";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Game } from "mons-rules/rules";
 import { env as baseEnv } from "cloudflare:workers";
 import { activateCanonicalApplicationFixture } from "./applicationRoomFixture.ts";
 import { eventApplicationEnvironment } from "./eventApplicationFixture.ts";
@@ -724,7 +725,7 @@ describe("automatch lifecycle through D1 persistence", () => {
     await assertSettled();
   });
 
-  it("reuses an ensured rematch without resetting it", async () => {
+  it("preserves the ensured rematch board and history while clearing the pre-approval clock", async () => {
     const memoryState = new MemoryMatchState();
     const host = client(memoryState, "host");
     const guest = client(memoryState, "guest");
@@ -752,7 +753,26 @@ describe("automatch lifecycle through D1 persistence", () => {
     const path = `players/guest/matches/${proposed.matchId}`;
     const stored = memoryState.read(path);
     if (!record(stored)) throw new Error("expected-ensured-match");
-    stored.flatMovesString = "preserved-rematch-move";
+    const game = Game.fromFen(proposed.match.fen)!;
+    if (stored.color === "black") {
+      const moves = [3, 4, 5, 6, 7].map(
+        (column) => `l10,${column};l9,${column}`,
+      );
+      for (const input of moves)
+        expect(game.playFen(input).kind).toBe("complete");
+      const hostPath = `players/host/matches/${proposed.matchId}`;
+      const proposer = memoryState.read(hostPath);
+      if (!record(proposer)) throw new Error("expected-proposer");
+      memoryState.put(hostPath, {
+        ...proposer,
+        flatMovesString: moves.join("-"),
+        fen: game.toFen(),
+      });
+    }
+    const move = stored.color === "white" ? "l10,5;l9,4" : "l0,5;l1,4";
+    expect(game.playFen(move).kind).toBe("complete");
+    stored.flatMovesString = move;
+    stored.fen = game.toFen();
     stored.timer = { state: "running", turnNumber: 2, deadlineAtMs: 123456 };
     memoryState.put(path, stored);
     const approvalRequest = request();
@@ -765,9 +785,12 @@ describe("automatch lifecycle through D1 persistence", () => {
     expect(approved.rematches).toEqual({ state: "open", indices: [1] });
     expect(approved.match).toMatchObject({
       flatMovesString: stored.flatMovesString,
-      timer: stored.timer,
+      timer: { state: "idle" },
     });
-    expect(memoryState.read(path)).toEqual(stored);
+    expect(memoryState.read(path)).toEqual({
+      ...stored,
+      timer: { state: "idle" },
+    });
     expect(
       await proposeRematch(
         guest.identity,

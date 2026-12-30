@@ -6,7 +6,10 @@ import {
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { LiveReplayPrefix } from "@mons/shared/match-replay";
 import { matchTimersEqual } from "@mons/shared/timers";
-import { getTrustedGameFromMatchPair } from "../game/historicalMatchModels.ts";
+import {
+  getTrustedGameFromMatchPair,
+  hasVerifiedMatchPositions,
+} from "../game/historicalMatchModels.ts";
 import type { Match, TrustedMatchPairGame } from "./connectionModels";
 
 type MatchPair = Pick<MatchSyncSnapshot, "hostMatch" | "guestMatch">;
@@ -87,8 +90,16 @@ export class RoundReplay {
   private last?: {
     snapshot: MatchSyncSnapshot;
     result: LiveResult;
+    verifiedPositions?: boolean;
     missingUndoTurn?: number;
   };
+
+  verifyPositions(snapshot: MatchSyncSnapshot): boolean {
+    const last = this.last;
+    if (!last || !sameReplayPair(last.snapshot, snapshot))
+      return hasVerifiedMatchPositions(snapshot);
+    return (last.verifiedPositions ??= hasVerifiedMatchPositions(snapshot));
+  }
 
   inspect(snapshot: MatchSyncSnapshot): LiveResult {
     const { hostMatch, guestMatch } = snapshot;

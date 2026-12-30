@@ -1,4 +1,8 @@
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
+import {
+  parseGameSessionIntent,
+  serializeGameSessionIntent,
+} from "../src/gameSessionIntentRecords.ts";
 import { canonicalAutomatchFixture } from "../test/automatchRecordFixture.ts";
 import { createLegacyInviteSourceD1Store as createInviteSourceD1Store } from "../test/legacyInviteSourceFixture.ts";
 import {
@@ -529,6 +533,10 @@ describe("recoverable D1 game-session transitions", () => {
         inviteMutations: [{ current: { inviteId: INVITE, revision: 0 } }],
       });
       expect(payload.invite).toBeUndefined();
+      expect(Object.keys(payload.inviteMutations[0]).sort()).toEqual([
+        "current",
+        "value",
+      ]);
       expect(state.writes.get(MATCH_PATH)).toBe(1);
       expect(await pendingCount()).toBe(0);
       expect(await inviteAdmissionCount()).toBe(0);
@@ -732,6 +740,112 @@ describe("recoverable D1 game-session transitions", () => {
       });
       expect(state.writes.get(MATCH_PATH)).toBe(1);
     });
+
+    it.each([
+      { creation: false, legacy: false },
+      { creation: true, legacy: false },
+      { creation: false, legacy: true },
+    ])(
+      "requires rematch clock preparation before publishing an approval (creation=$creation, legacy=$legacy)",
+      async ({ creation, legacy }) => {
+        const state = new MemoryStateRepository();
+        const source = await activateInviteSource(state);
+        await db.batch(
+          source.buildCommitStatements(
+            await source.preparePatch({
+              [INVITE_PATH]: {
+                hostId: HOST,
+                guestId: "guest",
+                guestRematches: "1",
+              },
+            }),
+          ),
+        );
+        let available = false;
+        let checks = 0;
+        const transitions = coordinator(state, {
+          state: {
+            async readMatchPair() {
+              throw new Error("unexpected-receipt-clock-read");
+            },
+            async createMatchRecords({ approval }) {
+              if (!approval) throw new Error("missing-approval");
+              await this.prepareExistingRematch(approval);
+            },
+            async prepareExistingRematch(approval) {
+              expect(approval.matchId).toBe(INVITE + "1");
+              checks++;
+              if (!available) throw new Error("clock-unavailable");
+            },
+          },
+        });
+        await expect(
+          transitions.commit(
+            {
+              [INVITE_PATH + "/hostRematches"]: "1",
+              ...(creation && {
+                [MATCH_PATH + "1"]: {
+                  color: "black",
+                  fen: "seed",
+                  gameVariant: "v1",
+                },
+              }),
+              ...receiptUpdates(),
+            },
+            await leases([INVITE]),
+          ),
+        ).rejects.toThrow("clock-unavailable");
+        const json = (await db
+          .prepare(
+            "SELECT payload_json FROM game_session_transitions_canonical WHERE status = 'pending'",
+          )
+          .first<string>("payload_json"))!;
+        const raw = JSON.parse(json);
+        const mutation = raw.inviteMutations[0];
+        expect(raw.version).toBe(3);
+        expect(mutation.rematchClockVersion).toBe(1);
+        expect(serializeGameSessionIntent(parseGameSessionIntent(raw))).toBe(
+          json,
+        );
+        expect(() =>
+          parseGameSessionIntent({
+            ...raw,
+            inviteMutations: [{ ...mutation, rematchClockVersion: 2 }],
+          }),
+        ).toThrow("invalid-invite-source-intent");
+        expect(() =>
+          parseGameSessionIntent({
+            ...raw,
+            inviteMutations: [{ ...mutation, value: mutation.current.value }],
+          }),
+        ).toThrow("invalid-invite-source-intent");
+        if (legacy) {
+          delete mutation.rematchClockVersion;
+          const old = JSON.stringify(raw);
+          expect(serializeGameSessionIntent(parseGameSessionIntent(raw))).toBe(
+            old,
+          );
+          await db
+            .prepare(
+              "UPDATE game_session_transitions_canonical SET payload_json = ? WHERE status = 'pending'",
+            )
+            .bind(old)
+            .run();
+        }
+        expect(await transitions.sweep(1)).toEqual({ recovered: 0, failed: 1 });
+        expect(await pendingCount()).toBe(1);
+        expect(
+          (await source.read(INVITE)).value?.hostRematches.indices,
+        ).toEqual([]);
+        available = true;
+        expect(await transitions.recoverResource(INVITE)).toBe(true);
+        expect(checks).toBe(3);
+        expect(
+          (await source.read(INVITE)).value?.hostRematches.indices,
+        ).toEqual([1]);
+        expect(await pendingCount()).toBe(0);
+      },
+    );
 
     it("retains the original source precondition and rematch seed during recovery", async () => {
       const state = new MemoryStateRepository();
@@ -1099,7 +1213,7 @@ describe("recoverable D1 game-session transitions", () => {
       onCommitted: async (inviteId) => {
         notifications.push(inviteId);
       },
-      state: { createMatchRecords: matchTestPort(state).createMatchRecords },
+      state: matchTestPort(state),
       store: interleavePreparations(store, async (attempt) => {
         preparations = attempt;
         if (attempt !== 1) return;

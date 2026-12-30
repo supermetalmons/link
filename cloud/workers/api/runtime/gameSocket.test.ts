@@ -1,3 +1,4 @@
+import { classic } from "./roundFixture.ts";
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
 import {
   GAME_SOCKET_PROTOCOL,
@@ -127,15 +128,16 @@ function messages(frames: GameSocketMessage[], channel: Channel) {
     .map(({ message }) => message);
 }
 
-function moveRequest({ inviteId, matchId }: Game) {
+function moveRequest({ inviteId, matchId, invite }: Game) {
   return {
     inviteId,
     matchId,
     epoch: 2,
     playerId: "host-login",
+    opponentId: invite.guestId,
     previousFlatMovesString: "",
-    flatMovesString: "a",
-    fen: "moved",
+    flatMovesString: classic.first.input,
+    fen: classic.first.fen,
   };
 }
 
@@ -198,7 +200,7 @@ it("admits a participant and both kinds of spectators on one socket each, with i
   expect(messages(participant.frames, "matches")[0]).toMatchObject({
     snapshot: {
       matchId: game.matchId,
-      hostMatch: { fen: "initial" },
+      hostMatch: { fen: classic.initial },
       guestMatch: { color: "black" },
     },
   });
@@ -215,7 +217,12 @@ it("admits a participant and both kinds of spectators on one socket each, with i
         type: "delta",
         baseRevision: 1,
         revision: 2,
-        host: { playerId: "host-login", from: 0, append: "a", fen: "moved" },
+        host: {
+          playerId: "host-login",
+          from: 0,
+          append: classic.first.input,
+          fen: classic.first.fen,
+        },
         guest: null,
       },
     });
@@ -475,7 +482,9 @@ it.each([
         socket.accept();
         await expect
           .poll(() => messages(frames, "matches"))
-          .toMatchObject([{ snapshot: { hostMatch: { fen: "moved" } } }]);
+          .toMatchObject([
+            { snapshot: { hostMatch: { fen: classic.first.fen } } },
+          ]);
         expect(matchSync.nextAlarm()).toBe(due);
         if (!closeLast) await instance.webSocketClose(first);
         unwrapMatchStateWireFixture(
