@@ -437,6 +437,7 @@ for (const cancelPending of [true, false]) {
     assert.equal(send.mock.callCount(), 1);
     const request = required(send.mock.calls[0]).arguments[0];
     assert.equal(request.inviteId, record.inviteId);
+    assert.equal(request.approvedMatchId, record.matchId);
     assert.equal(request.pendingMatchId, undefined);
     assert.ok(request.operationId);
     assert.notEqual(request.operationId, pending.operationId);
@@ -547,7 +548,13 @@ for (const { legacy, next, send } of [
     assert.deepEqual(
       end.mock.calls.map(({ arguments: [request] }) => request),
       send
-        ? [{ inviteId: record.inviteId, operationId: record.operationId }]
+        ? [
+            {
+              inviteId: record.inviteId,
+              operationId: record.operationId,
+              approvedMatchId: record.matchId,
+            },
+          ]
         : [],
     );
   });
@@ -915,6 +922,46 @@ test("approvals during a storage outage release detached games and retire only t
   assert.equal(h.instance["rematchEndDeliveries"].size, 0);
 });
 
+test("a detached stale close clears its journal without retrying against the new round", async (t) => {
+  const approved = { state: /** @type {const} */ ("open"), indices: [1] };
+  const pending = { ...pairedRecord, cancelPending: false };
+  const h = game({
+    initial: response(
+      snapshot({
+        revision: 4,
+        hostRematches: approved,
+        guestRematches: approved,
+      }),
+    ),
+    records: new Map([[key, JSON.stringify({ version: 1, record: pending })]]),
+    end: async () => {
+      throw new GameplayApiError(
+        "failed-precondition",
+        "rematch-target-changed",
+      );
+    },
+  });
+  t.after(h.pauseEnds);
+  const send = t.mock.method(h.instance["services"], "endRematchViaApi");
+  h.wake();
+  await settleGame();
+  assert.equal(h.pendingEnd(), null);
+  h.wake();
+  await settleGame();
+  assert.deepEqual(
+    send.mock.calls.map(({ arguments: [request] }) => request),
+    [
+      {
+        inviteId: pending.inviteId,
+        operationId: pending.operationId,
+        approvedMatchId: pending.matchId,
+      },
+    ],
+  );
+  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+  assert.deepEqual(h.events.errors, []);
+});
+
 test("approval during a detached cancellation still retires the hidden legacy request", async (t) => {
   const receipt = deferred();
   const proposal = { state: /** @type {const} */ ("open"), indices: [1] };
@@ -1077,7 +1124,9 @@ for (const cancelPending of [false, true]) {
     assert.deepEqual(end.mock.calls[0]?.arguments[0], {
       inviteId: record.inviteId,
       operationId: record.operationId,
-      ...(cancelPending && { pendingMatchId: record.matchId }),
+      ...(cancelPending
+        ? { pendingMatchId: pending.matchId }
+        : { approvedMatchId: pending.matchId }),
     });
     assert.equal(h.pendingEnd(), null);
   });

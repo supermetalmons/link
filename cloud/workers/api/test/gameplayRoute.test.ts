@@ -1381,6 +1381,40 @@ test("routes strict authenticated structural game-session mutations", async () =
   assert.equal(malformed.status, 400);
 });
 
+test("End Match returns the target conflict when another round was approved", async () => {
+  const inviteId = "abcdefghijk";
+  const response = await handleGameplayRoute(
+    request("/rematches/end", {
+      body: {
+        operationId: "00000000-0000-4000-8000-000000000004",
+        inviteId,
+        approvedMatchId: inviteId,
+      },
+    }),
+    env,
+    context(),
+    {
+      verifyIdentity: async () => identity,
+      repository: repository({
+        readInviteMetadata: async () =>
+          retainedInviteSourceFixture({
+            hostId: identity.uid,
+            guestId: "guest-login",
+            hostColor: "white",
+            hostRematches: { state: "open", indices: [1] },
+            guestRematches: { state: "open", indices: [1] },
+          }),
+      }),
+    },
+  );
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), {
+    ok: false,
+    error: "failed-precondition",
+    message: "rematch-target-changed",
+  });
+});
+
 test("logs typed coordination failures while keeping responses sanitized", async () => {
   const failures: Array<{ operation: string; store: string }> = [];
   const routeFailures: string[] = [];

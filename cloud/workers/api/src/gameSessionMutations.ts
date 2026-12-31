@@ -562,12 +562,9 @@ export async function endRematchSeries(
         repository,
       );
       const plan = planRematchEnd({
+        ...request,
         invite,
-        inviteId: request.inviteId,
         actor: participant,
-        ...(request.pendingMatchId !== undefined && {
-          pendingMatchId: request.pendingMatchId,
-        }),
       });
       return completeRematchOutcome(plan, () =>
         (dependencies.now || Date.now)(),

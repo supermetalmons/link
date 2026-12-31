@@ -245,16 +245,25 @@ export function planRematchEnd({
   invite,
   inviteId,
   actor,
+  approvedMatchId,
   pendingMatchId,
 }: {
   invite: InviteDocument;
   inviteId: string;
   actor: RematchActor;
+  approvedMatchId?: string;
   pendingMatchId?: string;
 }): RematchPlan<EndRematchResponse> {
+  const state = inviteRematchState(invite);
+  const latestApprovedIndex = getLatestApprovedRematchIndex(state);
+  const matchId =
+    latestApprovedIndex === 0 ? inviteId : `${inviteId}${latestApprovedIndex}`;
+  if (approvedMatchId !== undefined && approvedMatchId !== matchId) {
+    throw failedPrecondition("rematch-target-changed");
+  }
   const field = actor.role === "host" ? "hostRematches" : "guestRematches";
-  const current = inviteRematchState(invite)[field];
-  if (rematchSeriesEnded(inviteRematchState(invite))) {
+  const current = state[field];
+  if (rematchSeriesEnded(state)) {
     return {
       response: {
         ok: true,
@@ -271,12 +280,7 @@ export function planRematchEnd({
     throw failedPrecondition("rematch-no-longer-pending");
   }
   const rematches: RematchSeries = { ...current, state: "ended" };
-  const latestApprovedIndex = getLatestApprovedRematchIndex(
-    inviteRematchState(invite),
-  );
-  const latestProposedIndex = getLatestRematchIndex(inviteRematchState(invite));
-  const matchId =
-    latestApprovedIndex === 0 ? inviteId : `${inviteId}${latestApprovedIndex}`;
+  const latestProposedIndex = getLatestRematchIndex(state);
   return {
     response: {
       ok: true,

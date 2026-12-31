@@ -77,6 +77,7 @@ type Rematch = {
   hostMatch?: GameSessionMatch;
   guestMatch?: MatchSnapshot["guestMatch"];
   approved?: boolean;
+  notify?: boolean;
 };
 
 type ApiReply = { status?: number; body: Record<string, unknown> };
@@ -325,18 +326,25 @@ export function createGameRoom({
   }
 
   function endRematch(request: Request): ApiReply {
-    const { pendingMatchId } = jsonRecord(request.postDataJSON());
-    const proposal = selectInviteMatch(inviteId, currentMetadata, hostId);
+    const { pendingMatchId, approvedMatchId } = jsonRecord(
+      request.postDataJSON(),
+    );
+    const target = selectInviteMatch(inviteId, currentMetadata, hostId, {
+      preferApproved: !pendingMatchId,
+    });
     if (
-      pendingMatchId &&
-      (!proposal.hasPendingProposal || pendingMatchId !== proposal.matchId)
+      pendingMatchId
+        ? !target.hasPendingProposal || pendingMatchId !== target.matchId
+        : approvedMatchId !== undefined && approvedMatchId !== target.matchId
     ) {
       return {
         status: 409,
         body: {
           ok: false,
           error: "failed-precondition",
-          message: "rematch-no-longer-pending",
+          message: pendingMatchId
+            ? "rematch-no-longer-pending"
+            : "rematch-target-changed",
         },
       };
     }
@@ -543,9 +551,8 @@ export function createGameRoom({
         hostMatch = record(present(currentMatch.guestMatch).color),
         guestMatch = record(present(currentMatch.hostMatch).color),
         approved = guestMatch !== null,
+        notify = true,
       }: Rematch = {}) {
-        const ready = deferred();
-        channels.matches.ready = ready;
         const indices = currentMetadata.hostRematches.indices;
         const next = (indices.at(-1) ?? 0) + 1;
         if (!approved) approvedMatch = { ...currentMatch };
@@ -564,6 +571,9 @@ export function createGameRoom({
             state: "open",
             indices: [...indices, next],
           };
+        if (!notify) return;
+        const ready = deferred();
+        channels.matches.ready = ready;
         present(publishers.get("metadata"))();
         await withinDeadline(ready.promise);
       },

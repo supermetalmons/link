@@ -31,6 +31,7 @@ import {
   MATCH_MOVE_PATH,
   countMoveHistory,
   normalizeMatchSnapshot,
+  type EndRematchRequest,
   type SubmitMoveRequest,
   type GameSessionMatch,
 } from "@mons/shared/game-sessions";
@@ -76,6 +77,7 @@ const OPERATION_NAMES = [
   "hostRematch",
   "guestRematch",
   "staleHostRematch",
+  "staleEnd",
   "end",
 ] as const;
 
@@ -1158,7 +1160,7 @@ async function verifyLiveMatch(
   matchId: string,
   channels: MatchChannel[],
   dependencies: Dependencies,
-): Promise<void> {
+): Promise<MatchSyncSnapshot> {
   const hostMatch = await readMatch(host.uid, matchId, dependencies, options);
   const game = Game.fromFen(String(hostMatch.value.fen));
   if (!game)
@@ -1339,8 +1341,9 @@ async function verifyLiveMatch(
     final.revision,
   );
   try {
-    await reconnect.waitFor(matchSyncState(final));
+    const reconnected = await reconnect.waitFor(matchSyncState(final));
     await reconnect.heartbeat();
+    return reconnected;
   } finally {
     reconnect.close();
   }
@@ -1478,6 +1481,7 @@ async function runSmoke(
         }
       : {}),
   });
+  let endBody: EndRematchRequest = operationBody("end", false);
   try {
     sessions.push(
       await createToolSession(validated.baseUrl, dependencies.fetch),
@@ -1730,47 +1734,61 @@ async function runSmoke(
       activeMatchChannels,
       dependencies,
     );
-    await verifyLiveMatch(
+    const rematch = await verifyLiveMatch(
       validated,
       inviteId,
       host,
       guest,
-      `${inviteId}1`,
+      hostRematch.matchId,
       activeMatchChannels,
       dependencies,
     );
     report.checks.push("api-rematch-move-surrender-replay-and-opponent-read");
     report.checks.push("rematch-live-creation-moves-surrender-and-reconnect");
     report.checks.push("canonical-rematch-timer-deadline-replay");
-    const stale = await apiRequest(
-      validated,
-      "/rematches/propose",
-      host,
-      { ...hostProposal, operationId: operationIds.staleHostRematch },
-      dependencies,
-      { expectedStatus: 409 },
-    );
-    if (
-      !isDeepStrictEqual(stale, {
-        ok: false,
-        error: "failed-precondition",
-        message: "rematch-target-changed",
-      })
-    )
-      throw new SmokeFailure(
-        "Lifecycle stale rematch proposal returned an unexpected error.",
+    const verifyStaleTarget = async (
+      path: string,
+      body: Record<string, unknown>,
+      action: string,
+    ) => {
+      const stale = await apiRequest(
+        validated,
+        path,
+        host,
+        body,
+        dependencies,
+        {
+          expectedStatus: 409,
+        },
       );
-    const afterStale = await readMetadata(
-      validated,
-      inviteId,
-      host,
-      "host",
-      expected,
-      snapshot.revision,
-      dependencies,
+      if (
+        !isDeepStrictEqual(stale, {
+          ok: false,
+          error: "failed-precondition",
+          message: "rematch-target-changed",
+        })
+      )
+        throw new SmokeFailure(
+          `Lifecycle stale ${action} returned an unexpected error.`,
+        );
+      const afterStale = await readMetadata(
+        validated,
+        inviteId,
+        host,
+        "host",
+        expected,
+        snapshot.revision,
+        dependencies,
+      );
+      if (!isDeepStrictEqual(afterStale, snapshot))
+        throw new SmokeFailure(`Lifecycle stale ${action} changed the series.`);
+    };
+    await verifyStaleTarget(
+      "/rematches/propose",
+      { ...hostProposal, operationId: operationIds.staleHostRematch },
+      "rematch proposal",
     );
     if (
-      !isDeepStrictEqual(afterStale, snapshot) ||
       (await readMatchSnapshot(
         host.uid,
         `${inviteId}2`,
@@ -1779,14 +1797,34 @@ async function runSmoke(
       )) !== null
     )
       throw new SmokeFailure(
-        "Lifecycle stale rematch proposal changed the series or created a match.",
+        "Lifecycle stale rematch proposal created a match.",
       );
     report.checks.push("stale-rematch-target-rejected-without-mutation");
+    await verifyStaleTarget(
+      "/rematches/end",
+      { ...operationBody("staleEnd", false), approvedMatchId: inviteId },
+      "End Match",
+    );
+    const afterEnd = await apiRequest(
+      validated,
+      `/invites/${inviteId}/matches/${rematch.matchId}/snapshot`,
+      host,
+      null,
+      dependencies,
+      { maxBytes: MATCH_SYNC_MAX_MESSAGE_BYTES },
+    );
+    if (
+      !isReadMatchSyncResponse(afterEnd) ||
+      !isDeepStrictEqual(afterEnd.snapshot, rematch)
+    )
+      throw new SmokeFailure("Lifecycle stale End Match changed the match.");
+    report.checks.push("stale-end-target-rejected-without-mutation");
+    endBody = { ...endBody, approvedMatchId: rematch.matchId };
     await mutation(
       validated,
       "/rematches/end",
       host,
-      operationBody("end", false),
+      endBody,
       isEndRematchResponse,
       (value) =>
         value.inviteId === inviteId &&
@@ -1871,7 +1909,7 @@ async function runSmoke(
           validated,
           "/rematches/end",
           host,
-          operationBody("end", false),
+          endBody,
           dependencies,
         );
         if (

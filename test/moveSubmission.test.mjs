@@ -2586,7 +2586,11 @@ const endingActions = /** @type {const} */ ([
       playerId: scope.playerId,
     },
   ],
-  ["sendEndMatchIndicator", "end", { inviteId: scope.inviteId }],
+  [
+    "sendEndMatchIndicator",
+    "end",
+    { inviteId: scope.inviteId, approvedMatchId: scope.matchId },
+  ],
 ]);
 
 for (const [method, kind, expectedRequest] of endingActions) {

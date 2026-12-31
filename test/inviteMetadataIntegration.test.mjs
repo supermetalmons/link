@@ -402,6 +402,81 @@ test("prefetched bootstrap is reused only while no matching move recovery has st
   }
 });
 
+for (const outcome of ["approved", "conflict", "canceled"]) {
+  test(`a cancellation settled before admission discards the pending prefetch (${outcome})`, async (t) => {
+    const record = {
+      ...pendingEndRecord("invite1"),
+      cancelPending: true,
+      opponentUid: "guest",
+      inviteRevision: 1,
+    };
+    const proposal = { state: /** @type {const} */ ("open"), indices: [1] };
+    const pending = snapshot({ hostRematches: proposal });
+    const canceled = outcome === "canceled";
+    const latest = snapshot({
+      revision: 2,
+      hostRematches: canceled ? { ...proposal, state: "ended" } : proposal,
+      guestRematches: canceled ? pending.guestRematches : proposal,
+    });
+    const end = t.mock.fn(async () => {
+      if (!canceled)
+        throw new GameplayApiError(
+          "failed-precondition",
+          "rematch-no-longer-pending",
+        );
+      return {
+        ok: /** @type {const} */ (true),
+        inviteId: record.inviteId,
+        actorUid: record.actorUid,
+        rematches: latest.hostRematches,
+      };
+    });
+    const h = harness({
+      records: new Map([
+        [
+          rematchEndDeliveryStorageKey(record),
+          JSON.stringify({ version: 1, record }),
+        ],
+      ]),
+      end,
+      read: (attempt) =>
+        response(attempt === 1 && outcome !== "approved" ? pending : latest),
+      takeBootstrap: () => ({
+        abort() {},
+        promise: Promise.resolve({
+          ok: true,
+          schemaVersion: 1,
+          metadata: pending,
+          viewer: response().viewer,
+          hasPendingProposal: true,
+          match: {
+            inviteId: record.inviteId,
+            matchId: record.matchId,
+            revision: 1,
+            hostPlayerId: record.actorUid,
+            guestPlayerId: record.opponentUid,
+            hostMatch: match,
+            guestMatch: null,
+          },
+        }),
+      }),
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    h.wake();
+    await settle();
+    assert.equal(h.pendingEnd(), null);
+    await h.connect();
+    assert.equal(h.events.bootstrapReads.length, 1);
+    assert.equal(
+      h.context()?.matchId,
+      canceled ? record.inviteId : record.matchId,
+    );
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), canceled);
+    assert.ok(!h.events.ui.includes("pending-rematch"));
+    assert.equal(end.mock.callCount(), outcome === "approved" ? 0 : 1);
+  });
+}
+
 test("selection drift after adopting the initial request refetches once with the current choice", async () => {
   for (const original of ["current", "approved"]) {
     /** @type {PromiseWithResolvers<import("@mons/shared/game-bootstrap").ReadGameBootstrapResponse>} */
@@ -4117,6 +4192,159 @@ test("End Match waits for an ordinary reconnect but can cancel a pending proposa
   }
 });
 
+for (const { beforeSend, failure } of [
+  { beforeSend: true, failure: new InviteMetadataApiError("http-503", 503) },
+  { beforeSend: false, failure: new InviteMetadataApiError("http-503", 503) },
+  {
+    beforeSend: false,
+    failure: new InviteMetadataApiError("http-429", 429, 60_000),
+  },
+]) {
+  test(`End Match recovers an approval detected ${beforeSend ? "before sending" : "by HTTP 409"} despite a ${failure.status} read and no socket update`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { metadataChannel, emit } = createMetadataFeed();
+    const approved = snapshot({
+      revision: 2,
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: [1] },
+    });
+    const end = t.mock.fn(async () => {
+      throw new GameplayApiError(
+        "failed-precondition",
+        "rematch-target-changed",
+      );
+    });
+    const h = harness({
+      metadataChannel,
+      end,
+      read(attempt) {
+        if (attempt === 2 && beforeSend) return response(approved);
+        if (attempt === 3) throw failure;
+        return attempt < 3 ? response() : response(approved);
+      },
+      readMatch: (_, { matchId }) =>
+        matchId === "invite" ? { ...match, status: "surrendered" } : match,
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    emit(snapshot());
+    assert.equal(clickEndMatch(h), true);
+    await settle();
+    assert.equal(h.pendingEnd(), null);
+    assert.equal(loggedError(h.events.errors[0]), failure);
+    const reads = h.events.reads.length;
+    t.mock.timers.tick(
+      (failure.retryAfterMs ?? INVITE_METADATA_REFRESH_MS) - 1,
+    );
+    await settle();
+    assert.equal(h.events.reads.length, reads);
+    assert.equal(h.context()?.matchId, "invite");
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(h.context()?.matchId, "invite1");
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
+    assert.equal(end.mock.callCount(), beforeSend ? 0 : 1);
+  });
+}
+
+for (const cancel of [false, true]) {
+  test(`a rejected ${cancel ? "cancellation" : "series close"} keeps checking stale metadata across reconnects until approval`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { metadataChannel, emit } = createMetadataFeed();
+    const proposal = { state: /** @type {const} */ ("open"), indices: [1] };
+    const initial = snapshot(cancel ? { hostRematches: proposal } : {});
+    const stale = snapshot({ revision: 2, hostRematches: proposal });
+    const approved = snapshot({
+      ...stale,
+      revision: 3,
+      guestRematches: proposal,
+    });
+    const end = t.mock.fn(async () => {
+      throw new GameplayApiError(
+        "failed-precondition",
+        cancel ? "rematch-no-longer-pending" : "rematch-target-changed",
+      );
+    });
+    const h = harness({
+      metadataChannel,
+      end,
+      initial: response(initial),
+      readMatch: (_, { matchId }) =>
+        matchId === "invite" ? { ...match, status: "surrendered" } : match,
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    emit(initial);
+    assert.equal(clickEndMatch(h, { waiting: cancel }), true);
+    await settle();
+    assert.equal(h.pendingEnd(), null);
+    assert.equal(h.events.bootstrapReads.length, 1);
+    if (!cancel) {
+      await h.connect();
+      emit(initial);
+    }
+    const reads = h.events.reads.length;
+    h.setResponse(response(stale));
+    t.mock.timers.tick(INVITE_METADATA_REFRESH_MS);
+    await settle();
+    assert.equal(h.events.reads.length, reads + 1);
+    assert.equal(
+      h.instance.getRematchSeriesDescriptor()?.latestApprovedMatchId,
+      "invite",
+    );
+    assert.equal(h.events.bootstrapReads.length, cancel ? 1 : 2);
+    h.setResponse(response(approved));
+    t.mock.timers.tick(INVITE_METADATA_REFRESH_MS);
+    await settle();
+    assert.equal(h.context()?.matchId, "invite1");
+    assert.equal(
+      h.instance.getRematchSeriesDescriptor()?.latestApprovedMatchId,
+      "invite1",
+    );
+    assert.equal(h.events.bootstrapReads.length, cancel ? 1 : 3);
+    emit(approved);
+    const settledReads = h.events.reads.length;
+    t.mock.timers.tick(3 * INVITE_METADATA_REFRESH_MS);
+    await settle();
+    assert.equal(h.events.reads.length, settledReads);
+    assert.equal(end.mock.callCount(), 1);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
+
+test("a rejected cancellation stops refreshing when the same login changes seats", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const { metadataChannel, emit } = createMetadataFeed();
+  const pending = snapshot({ guestRematches: { state: "open", indices: [1] } });
+  const end = t.mock.fn(async () => {
+    h.setResponse(response(pending));
+    throw new GameplayApiError(
+      "failed-precondition",
+      "rematch-no-longer-pending",
+    );
+  });
+  const h = harness({
+    metadataChannel,
+    initial: response(pending, { role: "guest", actorUid: "guest" }),
+    end,
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  emit(pending);
+  assert.equal(clickEndMatch(h, { waiting: true }), true);
+  await settle();
+  assert.equal(h.pendingEnd(), null);
+  assert.equal(h.context()?.role, "host");
+  assert.equal(h.context()?.matchId, "invite");
+  emit(pending);
+  const reads = h.events.reads.length;
+  t.mock.timers.tick(3 * INVITE_METADATA_REFRESH_MS);
+  await settle();
+  assert.equal(h.events.reads.length, reads);
+  assert.equal(end.mock.callCount(), 1);
+  assert.deepEqual(h.events.errors, []);
+});
+
 test("a queued cancellation cannot end a rematch approved before reload", async () => {
   const records = new Map();
   const initial = harness({
@@ -4201,6 +4429,7 @@ test("approval retires a delayed cancellation before a later end of the complete
     sent.map((request) => request.pendingMatchId),
     ["invite1", undefined],
   );
+  assert.equal(required(sent[1]).approvedMatchId, "invite1");
   assert.notEqual(required(sent[0]).operationId, required(sent[1]).operationId);
   assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
   h.instance.detachFromMatchSession();
@@ -4256,6 +4485,11 @@ test("end intent is durable before optimistic Finished and survives busy rejecti
   reloaded.setResponse(response(snapshot({ revision: 2 })));
   t.mock.timers.tick(1_000);
   await settle();
+  assert.deepEqual(resumedRequest, {
+    inviteId: "invite",
+    approvedMatchId: "invite",
+    operationId: required(reloaded.pendingEnd()).operationId,
+  });
   assert.deepEqual(resumedRequest, originalRequest);
   required(resumed.resolve)({
     ok: true,
@@ -4744,7 +4978,13 @@ for (const outcome of ["playing", "completed", "superseded"]) {
     assert.deepEqual(
       sends,
       outcome === "completed"
-        ? [{ inviteId: record.inviteId, operationId: record.operationId }]
+        ? [
+            {
+              inviteId: record.inviteId,
+              operationId: record.operationId,
+              approvedMatchId: record.matchId,
+            },
+          ]
         : [],
     );
     assert.equal(records.size, 0);
@@ -4756,6 +4996,130 @@ for (const outcome of ["playing", "completed", "superseded"]) {
     h.instance.detachFromMatchSession();
   });
 }
+
+for (const outcome of [
+  "approval before sending",
+  "HTTP 409",
+  "confirmed close",
+]) {
+  test(`a restored End Match retains ${outcome} while the initial bootstrap is pending`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { metadataChannel, emit } = createMetadataFeed();
+    const bootstrap = deferred();
+    const beforeSend = outcome === "approval before sending";
+    const closed = outcome === "confirmed close";
+    const failure = new GameBootstrapApiError("http-503", 503);
+    const record = {
+      ...pendingEndRecord(),
+      cancelPending: false,
+      opponentUid: "guest",
+      inviteRevision: 1,
+    };
+    const approved = snapshot({
+      revision: 2,
+      hostRematches: { state: "open", indices: [1] },
+      guestRematches: { state: "open", indices: [1] },
+    });
+    const end = t.mock.fn(async () => {
+      if (closed)
+        return {
+          ok: /** @type {const} */ (true),
+          inviteId: record.inviteId,
+          actorUid: record.actorUid,
+          rematches: { state: /** @type {const} */ ("ended"), indices: [] },
+        };
+      throw new GameplayApiError(
+        "failed-precondition",
+        "rematch-target-changed",
+      );
+    });
+    const h = harness({
+      records: new Map([
+        [
+          rematchEndDeliveryStorageKey(record),
+          JSON.stringify({ version: 1, record }),
+        ],
+      ]),
+      metadataChannel,
+      end,
+      async read(attempt) {
+        if (attempt === 1) {
+          await bootstrap.promise;
+          return response();
+        }
+        if (attempt === 3 && beforeSend) throw failure;
+        return closed || (attempt === 2 && !beforeSend)
+          ? response()
+          : response(approved);
+      },
+      readMatch: (_, { matchId }) =>
+        matchId === "invite" ? { ...match, status: "surrendered" } : match,
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    assert.equal(h.context(), null);
+    h.wake();
+    await settle();
+    assert.equal(h.pendingEnd(), null);
+    bootstrap.resolve();
+    await settle();
+    emit(snapshot());
+    t.mock.timers.tick(INVITE_METADATA_REFRESH_MS);
+    await settle();
+    assert.equal(h.context()?.matchId, closed ? "invite" : "invite1");
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), closed);
+    assert.equal(end.mock.callCount(), beforeSend ? 0 : 1);
+    if (beforeSend) assert.equal(loggedError(h.events.errors[0]), failure);
+    assert.equal(h.events.errors.length, beforeSend ? 1 : 0);
+  });
+}
+
+test("a deferred cancellation check preserves the host admitted at the same invite revision", async (t) => {
+  const record = {
+    ...pendingEndRecord("invite1"),
+    actorUid: "guest",
+    opponentUid: "host",
+    inviteRevision: 1,
+    cancelPending: true,
+  };
+  const approved = snapshot({
+    revision: 2,
+    hostRematches: { state: "open", indices: [1] },
+    guestRematches: { state: "open", indices: [1] },
+  });
+  const bootstrap = deferred();
+  const end = t.mock.fn(() => assert.fail("unexpected End Match"));
+  const h = harness({
+    records: new Map([
+      [
+        rematchEndDeliveryStorageKey(record),
+        JSON.stringify({ version: 1, record }),
+      ],
+    ]),
+    metadataChannel: createMetadataFeed().metadataChannel,
+    end,
+    async read(attempt) {
+      if (attempt === 1) await bootstrap.promise;
+      if (attempt === 2)
+        return response(approved, { role: "guest", actorUid: "guest" });
+      return response(approved);
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  h.wake();
+  await settle();
+  assert.equal(h.pendingEnd(), null);
+  assert.equal(h.context(), null);
+  bootstrap.resolve();
+  await settle();
+  assert.equal(h.context()?.role, "host");
+  assert.equal(h.context()?.actorUid, "host");
+  assert.equal(h.context()?.matchId, record.matchId);
+  assert.equal(h.events.bootstrapReads.length, 1);
+  assert.equal(end.mock.callCount(), 0);
+  assert.deepEqual(h.events.errors, []);
+});
 
 test("an authenticated wake resumes a stored end even without reopening that invite", async () => {
   const record = {
@@ -4788,6 +5152,7 @@ test("an authenticated wake resumes a stored end even without reopening that inv
   h.wake();
   await settle();
   assert.equal(required(request.value).operationId, record.operationId);
+  assert.equal(required(request.value).approvedMatchId, record.matchId);
   assert.equal(records.size, 0);
   assert.equal(h.events.ui.includes("ended"), false);
 });

@@ -24,7 +24,9 @@ Play Again includes the intended `matchId` in `POST /rematches/propose`. The bro
 
 Under the invite lock the Worker replays an identical receipt or checks the target before creating a round. If another tab already advanced the series, the Worker returns HTTP 409 with `rematch-target-changed` and the browser reloads the current match. Older clients can still omit the target.
 
-To cancel a proposal, the browser includes its `pendingMatchId` in `POST /rematches/end` and preserves that condition on retry. The Worker checks the proposer and match under the invite lock. If acceptance won the race, the Worker returns HTTP 409 with `rematch-no-longer-pending` and the browser reopens the accepted match. Ending a completed series omits `pendingMatchId`.
+End Match sends exactly one target to `POST /rematches/end`. The Worker checks it under the invite lock. A series close uses `approvedMatchId` (the invite ID for the original round). If the latest approved round differs, the Worker returns HTTP 409 with `rematch-target-changed`. A one-sided proposal leaves that target valid. Cancellation uses `pendingMatchId` and requires the actor's exact pending proposal. If acceptance won the race, the Worker returns HTTP 409 with `rematch-no-longer-pending`.
+
+Both conflicts retire the saved request and trigger an invite refresh. Retries preserve the action, target and operation ID. Older tabs that omit both fields retain the original unconditional close behavior and receipt format.
 
 Preserve existing login IDs, applied SQL migrations, immutable snapshots, imported legacy match records, rating completions, source digests, and both event receipt stages. The data epoch is 1; the [canonical cleanup report](reports/canonical-cleanup-2026-11-01.md) records the completed cutover and retained evidence. Typed timestamp and counter commands resolve before persistence and digest calculation; stored compatibility formats do not authorize rewriting historical data.
 

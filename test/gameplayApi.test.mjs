@@ -1807,23 +1807,38 @@ test("sends exact structural game-session mutations with stable operation IDs", 
     operationId: required(operationIds[2]),
     matchId: "abcdefghijk1",
   };
-  const endRequest = {
+  const legacyEnd = {
     operationId: required(operationIds[3]),
     inviteId: "abcdefghijk",
   };
+  const endRequest = { ...legacyEnd, approvedMatchId: "abcdefghijk1" };
+  assert.equal(isEndRematchRequest(legacyEnd), true);
   assert.equal(
-    isEndRematchRequest({ ...endRequest, pendingMatchId: "abcdefghijk1" }),
+    isEndRematchRequest({ ...legacyEnd, approvedMatchId: legacyEnd.inviteId }),
     true,
   );
-  for (const pendingMatchId of [
-    "abcdefghijk",
+  assert.equal(
+    isEndRematchRequest({ ...legacyEnd, pendingMatchId: "abcdefghijk1" }),
+    true,
+  );
+  assert.equal(
+    isEndRematchRequest({ ...endRequest, pendingMatchId: "abcdefghijk1" }),
+    false,
+  );
+  assert.equal(
+    isEndRematchRequest({ ...legacyEnd, pendingMatchId: legacyEnd.inviteId }),
+    false,
+  );
+  for (const target of [
     "abcdefghijk0",
     "abcdefghijk01",
+    "abcdefghijk9007199254740992",
     "other1",
     1,
     null,
   ]) {
-    assert.equal(isEndRematchRequest({ ...endRequest, pendingMatchId }), false);
+    for (const key of ["approvedMatchId", "pendingMatchId"])
+      assert.equal(isEndRematchRequest({ ...legacyEnd, [key]: target }), false);
   }
   const ensureRequest = {
     ...createRequest,
@@ -2670,6 +2685,7 @@ test("end transport leaves busy and unavailable retries to the durable delivery"
       endRematchViaApi(
         {
           inviteId: "abcdefghijk",
+          approvedMatchId: "abcdefghijk",
           operationId: "00000000-0000-4000-8000-000000000001",
         },
         async () => "token",

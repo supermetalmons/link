@@ -193,6 +193,10 @@ export class MoveJournals {
     return false;
   }
 
+  invalidatePrefetch(inviteId: string) {
+    this.recoveredBeforeStartup?.add(inviteId);
+  }
+
   beginRecovery(loginUid: string, inviteId: string) {
     const prefetchStale = this.recoveredBeforeStartup?.has(inviteId);
     this.recoveredBeforeStartup = null;
@@ -377,7 +381,7 @@ export class MoveJournals {
   prune(retained: ReadonlySet<string>) {
     for (const [key, delivery] of this.deliveries) {
       if (!retained.has(key) && delivery.retireIfIdle()) {
-        this.recoveredBeforeStartup?.add(delivery.scope.inviteId);
+        this.invalidatePrefetch(delivery.scope.inviteId);
         const receipt = this.receipt(key, delivery);
         if (receipt) {
           this.recent.delete(key);

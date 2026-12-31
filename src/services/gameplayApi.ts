@@ -42,7 +42,7 @@ import {
   isMoveHistoryPrefix,
   type CreateInviteRequest,
   type CreateInviteResponse,
-  type EndRematchRequest,
+  type TargetedEndRematchRequest,
   type EndRematchResponse,
   type EnsureMatchRequest,
   type EnsureMatchResponse,
@@ -557,7 +557,7 @@ export function proposeRematchViaApi(
 }
 
 export function endRematchViaApi(
-  request: EndRematchRequest,
+  request: TargetedEndRematchRequest,
   tokenProvider: AuthTokenProvider,
   options: MatchCommandOptions = {},
 ): Promise<EndRematchResponse> {

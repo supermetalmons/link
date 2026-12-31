@@ -20,6 +20,7 @@ import { Game } from "mons-rules";
 import {
   countMoveHistory,
   isCreateInviteRequest,
+  isEndRematchRequest,
   isJoinInviteRequest,
   isMoveHistoryPrefix,
   isProposeRematchRequest,
@@ -556,7 +557,10 @@ function harness(
     } else {
       assert.ok(source);
       if (
-        url.pathname === "/rematches/propose" &&
+        (url.pathname === "/rematches/propose" ||
+          (url.pathname === "/rematches/end" &&
+            "approvedMatchId" in body &&
+            body.approvedMatchId === INVITE)) &&
         source.hostRematches.indices.length &&
         source.guestRematches.indices.length
       ) {
@@ -719,8 +723,10 @@ function harness(
           return;
         }
         const snapshot = matchId ? syncSnapshot(matchId) : null;
-        if (snapshot && reconnect && options.reconnectMatchRevision)
+        if (snapshot && reconnect && options.reconnectMatchRevision) {
           snapshot.revision = options.reconnectMatchRevision(snapshot.revision);
+          syncSnapshots.set(snapshot.matchId, structuredClone(snapshot));
+        }
         if (snapshot) socket.revision = snapshot.revision;
         socket.emit(
           "message",
@@ -772,6 +778,7 @@ function harness(
     deleted,
     receipts,
     matches,
+    syncSnapshots,
     timers,
     timeoutDurations,
     source: () => source,
@@ -820,6 +827,7 @@ test("emitted create, join, and rematch payloads satisfy shared request guards",
     ["/invites/create", isCreateInviteRequest],
     ["/invites/join", isJoinInviteRequest],
     ["/rematches/propose", isProposeRematchRequest],
+    ["/rematches/end", isEndRematchRequest],
   ]);
   const observed = new Set<string>();
   const state = harness({
@@ -1127,9 +1135,12 @@ test("runs the isolated lifecycle with API move and surrender replay", async () 
   const report = await runSmoke({ baseUrl: API }, state.dependencies);
   assert.equal(report.inviteId, INVITE);
   assert.deepEqual(report.matchIds, [INVITE, `${INVITE}1`]);
-  assert.equal(report.checks.length, 18);
+  assert.equal(report.checks.length, 19);
   assert.ok(
     report.checks.includes("stale-rematch-target-rejected-without-mutation"),
+  );
+  assert.ok(
+    report.checks.includes("stale-end-target-rejected-without-mutation"),
   );
   assert.ok(report.checks.includes("pending-match-http-socket-and-heartbeat"));
   assert.ok(report.checks.includes("join-live-match-and-public-spectator"));
@@ -1215,6 +1226,27 @@ test("runs the isolated lifecycle with API move and surrender replay", async () 
     ],
   );
   assert.ok(!state.receipts.has(report.operationIds.staleHostRematch));
+  const end = {
+    inviteId: INVITE,
+    operationId: report.operationIds.end,
+    approvedMatchId: `${INVITE}1`,
+  };
+  assert.deepEqual(
+    state.requests
+      .filter(({ url }) => url.pathname === "/rematches/end")
+      .map(({ body }) => body),
+    [
+      {
+        inviteId: INVITE,
+        operationId: report.operationIds.staleEnd,
+        approvedMatchId: INVITE,
+      },
+      end,
+      end,
+    ],
+  );
+  assert.ok(!state.receipts.has(report.operationIds.staleEnd));
+  assert.deepEqual(state.receipts.get(report.operationIds.end)?.body, end);
   assert.equal(state.matches.size, 4);
   assert.equal(
     state.matches.get(`${HOST}/${INVITE}1`)?.value.status,
@@ -1225,48 +1257,92 @@ test("runs the isolated lifecycle with API move and surrender replay", async () 
     assert.ok(!state.logs.join("\n").includes(token));
 });
 
-test("a stale rematch must fail with the exact conflict and leave no new round", async (t) => {
-  for (const failure of ["status", "code", "message", "revision", "match"]) {
-    await t.test(failure, async () => {
-      const state = harness({
-        async intercept(request, respond) {
-          const response = respond();
-          if (
-            request.url.pathname !== "/rematches/propose" ||
-            response.status !== 409
-          )
-            return response;
-          const conflict = await response.json();
-          if (failure === "status") return json(conflict, 200);
-          if (failure === "code")
-            return json({ ...conflict, error: "aborted" }, 409);
-          if (failure === "message")
-            return json({ ...conflict, message: TOKENS.get(HOST) }, 409);
-          if (failure === "revision") state.source()!.revision++;
-          if (failure === "match")
-            state.matches.set(
-              `${HOST}/${INVITE}2`,
-              state.matches.get(`${HOST}/${INVITE}1`)!,
-            );
-          return json(conflict, 409);
-        },
+test("stale proposals and End Match must fail with the exact conflict and leave the series unchanged", async (t) => {
+  for (const action of ["propose", "end"]) {
+    for (const failure of ["status", "code", "message", "revision", "match"]) {
+      await t.test(`${action} ${failure}`, async () => {
+        const state = harness({
+          async intercept(request, respond) {
+            const response = respond();
+            if (
+              request.url.pathname !== `/rematches/${action}` ||
+              response.status !== 409
+            )
+              return response;
+            const conflict = await response.json();
+            if (failure === "status") return json(conflict, 200);
+            if (failure === "code")
+              return json({ ...conflict, error: "aborted" }, 409);
+            if (failure === "message")
+              return json({ ...conflict, message: TOKENS.get(HOST) }, 409);
+            if (failure === "revision") state.source()!.revision++;
+            if (failure === "match") {
+              const match = state.matches.get(`${HOST}/${INVITE}1`)!;
+              if (action === "end") match.value.status = "active";
+              else state.matches.set(`${HOST}/${INVITE}2`, match);
+            }
+            return json(conflict, 409);
+          },
+        });
+        await assert.rejects(
+          runSmoke({ baseUrl: API }, state.dependencies),
+          failure === "status"
+            ? /API request returned 200/
+            : /stale (rematch proposal|End Match) (returned an unexpected error|changed the series|created a match|changed the match)/,
+        );
+        assert.deepEqual(state.source()?.hostRematches, {
+          state: "ended",
+          indices: [1],
+        });
+        assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
+        assert.ok(state.sockets.every((socket) => socket.terminated));
+        assert.equal(state.timers.size, 0);
+        assert.ok(!state.logs.join("\n").includes(TOKENS.get(HOST)!));
       });
-      await assert.rejects(
-        runSmoke({ baseUrl: API }, state.dependencies),
-        failure === "status"
-          ? /API request returned 200/
-          : /stale rematch proposal (returned an unexpected error|changed the series or created a match)/,
-      );
-      assert.deepEqual(state.source()?.hostRematches, {
-        state: "ended",
-        indices: [1],
-      });
-      assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
-      assert.ok(state.sockets.every((socket) => socket.terminated));
-      assert.equal(state.timers.size, 0);
-      assert.ok(!state.logs.join("\n").includes(TOKENS.get(HOST)!));
-    });
+    }
   }
+});
+
+test("an older API rejecting targeted End Match still receives a legacy cleanup", async () => {
+  const state = harness({
+    intercept({ url, body }, respond) {
+      if (
+        url.pathname === "/rematches/end" &&
+        body &&
+        typeof body === "object" &&
+        "approvedMatchId" in body
+      )
+        return json({ ok: false, error: "invalid-argument" }, 400);
+      return respond();
+    },
+  });
+  await assert.rejects(
+    runSmoke({ baseUrl: API }, state.dependencies),
+    /API request returned 400/,
+  );
+  assert.equal(state.source()?.hostRematches.state, "ended");
+  assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
+});
+
+test("a changed End Match replay fails and cleanup preserves the approved target", async () => {
+  const attempts: unknown[] = [];
+  const state = harness({
+    async intercept({ url, body }, respond) {
+      const response = respond();
+      if (url.pathname !== "/rematches/end" || response.status !== 200)
+        return response;
+      attempts.push(body);
+      if (attempts.length === 2)
+        return json({ ...(await response.json()), actorUid: GUEST });
+      return response;
+    },
+  });
+  await assert.rejects(
+    runSmoke({ baseUrl: API }, state.dependencies),
+    /operation replay changed its receipt/,
+  );
+  assert.deepEqual(attempts, [attempts[0], attempts[0], attempts[0]]);
+  assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
 });
 
 test("uncertain API move replays the identical request without applying it twice", async () => {
@@ -1910,7 +1986,7 @@ test("rejects revision resets only on reconnect and cleans up every fixture", as
   assert.equal(state.timers.size, 0);
 });
 
-test("accepts unchanged or advancing reconnect revisions without changing match comparisons", async (t) => {
+test("uses the unchanged or advancing reconnect revision for the stale End Match check", async (t) => {
   for (const advance of [0, 1]) {
     await t.test(advance ? "higher revision" : "same revision", async () => {
       let reconnects = 0;
@@ -1922,13 +1998,31 @@ test("accepts unchanged or advancing reconnect revisions without changing match 
       });
       const report = await runSmoke({ baseUrl: API }, state.dependencies);
       assert.equal(reconnects, 2);
-      assert.equal(report.checks.length, 18);
+      assert.equal(report.checks.length, 19);
       assert.ok(state.source()?.hostRematches.state === "ended");
       assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
       assert.ok(state.sockets.every((socket) => socket.terminated));
       assert.equal(state.timers.size, 0);
     });
   }
+});
+
+test("rejects a match revision change after reconnect even when the board is unchanged", async () => {
+  const state = harness({
+    reconnectMatchRevision: (revision) => revision + 1,
+    intercept({ url }, respond) {
+      const response = respond();
+      if (url.pathname === "/rematches/end" && response.status === 409)
+        state.syncSnapshots.get(`${INVITE}1`)!.revision++;
+      return response;
+    },
+  });
+  await assert.rejects(
+    runSmoke({ baseUrl: API }, state.dependencies),
+    /stale End Match changed the match/,
+  );
+  assert.equal(state.source()?.hostRematches.state, "ended");
+  assert.deepEqual(state.deleted.sort(), [GUEST, HOST]);
 });
 
 test("cancels oversized responses, sanitizes failures, and deletes the known sessions", async () => {

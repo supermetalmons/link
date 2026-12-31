@@ -189,6 +189,11 @@ type InviteRecovery = {
   user: SessionUser | null;
 };
 
+type ActiveAdmission = Pick<
+  ReturnType<typeof createMatchAdmission>,
+  "uid" | "inviteId" | "reading" | "active" | "cancel"
+> & { onRematchEnd?: (session: LiveMatchSession) => void };
+
 export class Connection {
   private readonly services: ConnectionServices;
   private readonly auth: ConnectionServices["sessionAuth"];
@@ -215,10 +220,7 @@ export class Connection {
     return this.activeContext?.inviteId ?? null;
   }
 
-  private admission: Pick<
-    ReturnType<typeof createMatchAdmission>,
-    "uid" | "inviteId" | "reading" | "active" | "cancel"
-  > | null = null;
+  private admission: ActiveAdmission | null = null;
   private matchPresentations = new Map<string, MatchPresentation>();
 
   private sameProfilePlayerUid: string | null = null;
@@ -1605,6 +1607,23 @@ export class Connection {
       : null;
   }
 
+  private applyRematchEnd(
+    loginUid: string,
+    inviteId: string,
+    apply: (session: LiveMatchSession, deferred: boolean) => void,
+  ) {
+    const live = this.liveForInvite(loginUid, inviteId);
+    if (live) return apply(live, false);
+    const admission = this.admission;
+    if (
+      admission?.uid === loginUid &&
+      admission.inviteId === inviteId &&
+      admission.reading &&
+      admission.active()
+    )
+      admission.onRematchEnd = (session) => apply(session, true);
+  }
+
   private getRematchEndDelivery(
     loginUid: string,
     inviteId: string,
@@ -1629,6 +1648,7 @@ export class Connection {
         onError: (error) =>
           this.services.console.error("Error ending rematch series:", error),
         onSettled: () => {
+          this.journals.invalidatePrefetch(inviteId);
           this.notifyNavigationGamesChanged();
           if (this.isCurrentAuthUser(loginUid))
             this.liveForInvite(loginUid, inviteId)?.metadata?.requestRefresh();
@@ -1757,11 +1777,12 @@ export class Connection {
       invite = metadata.snapshot;
       if (!current()) return;
       const step = delivery.observeInvite(invite, "attempt");
-      if (step === "settled")
-        return this.liveForInvite(loginUid, inviteId)?.applyMetadata(
-          invite,
-          metadata.viewer,
-        );
+      if (step === "settled" || step === "superseded")
+        return this.applyRematchEnd(loginUid, inviteId, (live, deferred) => {
+          live.applyMetadata(invite, deferred ? undefined : metadata.viewer);
+          if (deferred && live.viewer.actorUid !== metadata.viewer.actorUid)
+            live.metadata?.requestRefresh();
+        });
       if (step === "wait") return { unverified: null };
       if (!current()) return;
       if (
@@ -1813,7 +1834,9 @@ export class Connection {
         {
           operationId,
           inviteId,
-          ...(pending && { pendingMatchId: matchId }),
+          ...(pending
+            ? { pendingMatchId: matchId }
+            : { approvedMatchId: matchId }),
         },
         token,
         {
@@ -1823,30 +1846,42 @@ export class Connection {
         },
       );
     } catch (error) {
-      token.assertCurrentUser();
+      if (!current()) return;
       if (error instanceof StaleMatchCommand) return "deferred";
       if (
-        pending &&
         error instanceof GameplayApiError &&
         error.code === "failed-precondition" &&
-        error.message === "rematch-no-longer-pending"
-      )
+        error.message ===
+          (pending ? "rematch-no-longer-pending" : "rematch-target-changed")
+      ) {
+        this.applyRematchEnd(loginUid, inviteId, (live, deferred) => {
+          if (
+            live.viewer.actorUid !== actorUid ||
+            !samePlayers(invite, live.invite)
+          )
+            return;
+          live.metadataState.invalidateApprovedRound(
+            actorUid,
+            getLatestApprovedRematchIndex(invite),
+          );
+          if (deferred && live.metadataState.needsRematchRefresh)
+            live.metadata?.requestRefresh();
+        });
         return "superseded";
+      }
       throw error;
     }
-    token.assertCurrentUser();
-    const session = this.liveForInvite(loginUid, inviteId);
-    if (
-      session &&
-      current() &&
-      (!record.opponentUid || samePlayers(invite, session.invite))
-    ) {
+    if (!current()) return;
+    this.applyRematchEnd(loginUid, inviteId, (session, deferred) => {
+      if (!samePlayers(invite, session.invite)) return;
+      if (deferred && session.context.matchId !== matchId)
+        return session.metadata?.requestRefresh();
       session.metadataState.confirmRematches(
         response.actorUid,
         response.rematches,
       );
       session.applyMetadata(session.metadataState.snapshot);
-    }
+    });
   }
 
   public sendEndMatchIndicator(cancelPending = false): boolean {
@@ -2912,6 +2947,7 @@ export class Connection {
       round,
     );
     live.start(admitted, previousMatchId, active);
+    if (active()) this.admission?.onRematchEnd?.(live);
   }
 
   private handleMissingInvite(

@@ -791,81 +791,84 @@ test("surfaces release failure after successful leased work", async () => {
   });
 });
 
-test("approval while waiting for the invite lock blocks cancellation but allows an ordinary end", async () => {
+test("approval while waiting for the invite lock blocks stale ends and cancellations but preserves legacy ends", async () => {
   const inviteId = "abcdefghijk";
-  const invite = {
-    version: 2,
-    hostId: identity.uid,
-    guestId: "guest-login",
-    hostColor: "white",
-    hostRematches: { state: "open", indices: [1] },
-  };
-  const state = repository({ [`invites/${inviteId}`]: invite });
-  const stores = coordination(state.repository);
-  let nowMs = 1_000;
-  await stores.mutationLocks.acquire(
-    { lockId: inviteId, operationId: ids.proposeGuest },
-    "other-owner",
-    nowMs,
-  );
-  const waits: number[] = [];
   const request = { operationId: ids.end, inviteId };
-  const dependencies = {
-    createOwnerId: () => "end-owner",
-    now: () => nowMs,
-    wait: async (milliseconds: number) => {
-      assert.equal(stores.lockRows.get(inviteId)?.ownerId, "other-owner");
-      assert.equal(state.patches.length, 0);
-      waits.push(milliseconds);
-      nowMs += milliseconds;
-      if (waits.length === 2) {
-        state.values.set(`invites/${inviteId}`, {
-          ...invite,
-          guestRematches: { state: "open", indices: [1] },
-        });
-        await stores.mutationLocks.release(
-          { lockId: inviteId, operationId: ids.proposeGuest },
-          "other-owner",
-        );
-      }
-    },
-  };
-  for (const pendingMatchId of [`${inviteId}1`, `${inviteId}2`]) {
+  for (const target of [
+    { approvedMatchId: inviteId },
+    { pendingMatchId: `${inviteId}1` },
+    { pendingMatchId: `${inviteId}2` },
+  ]) {
+    const invite = {
+      version: 2,
+      hostId: identity.uid,
+      guestId: "guest-login",
+      hostColor: "white",
+      hostRematches: { state: "open", indices: [1] },
+    };
+    const state = repository({ [`invites/${inviteId}`]: invite });
+    const stores = coordination(state.repository);
+    let nowMs = 1_000;
+    await stores.mutationLocks.acquire(
+      { lockId: inviteId, operationId: ids.proposeGuest },
+      "other-owner",
+      nowMs,
+    );
+    const waits: number[] = [];
+    const dependencies = {
+      createOwnerId: () => "end-owner",
+      now: () => nowMs,
+      wait: async (milliseconds: number) => {
+        assert.equal(stores.lockRows.get(inviteId)?.ownerId, "other-owner");
+        assert.equal(state.patches.length, 0);
+        waits.push(milliseconds);
+        nowMs += milliseconds;
+        if (waits.length === 2) {
+          state.values.set(`invites/${inviteId}`, {
+            ...invite,
+            guestRematches: { state: "open", indices: [1] },
+          });
+          await stores.mutationLocks.release(
+            { lockId: inviteId, operationId: ids.proposeGuest },
+            "other-owner",
+          );
+        }
+      },
+    };
+    const end = (body: EndRematchRequest) =>
+      endRematchSeries(identity, body, state.repository, dependencies);
+    const message = target.pendingMatchId
+      ? "rematch-no-longer-pending"
+      : "rematch-target-changed";
     await assert.rejects(
-      endRematchSeries(
-        identity,
-        { ...request, pendingMatchId },
-        state.repository,
-        dependencies,
-      ),
+      end({ ...request, ...target }),
       (error: unknown) =>
         error instanceof AuthApiFailure &&
         error.status === 409 &&
         error.code === "failed-precondition" &&
-        error.message === "rematch-no-longer-pending",
+        error.message === message,
     );
-  }
-  assert.deepEqual(waits, [100, 200]);
-  assert.equal(state.patches.length, 0);
-  assert.equal(stores.lockRows.size, 0);
+    assert.deepEqual(waits, [100, 200]);
+    assert.equal(state.patches.length, 0);
+    assert.equal(stores.lockRows.size, 0);
 
-  const response = await endRematchSeries(
-    identity,
-    request,
-    state.repository,
-    dependencies,
-  );
-  assert.deepEqual(response.rematches, { state: "ended", indices: [1] });
-  assert.deepEqual(state.patches[0]![`invites/${inviteId}/hostRematches`], {
-    state: "ended",
-    indices: [1],
-  });
-  assert.equal(stores.lockRows.size, 0);
-  assert.deepEqual(
-    await endRematchSeries(identity, request, state.repository, dependencies),
-    response,
-  );
-  assert.equal(state.patches.length, 1);
+    const response = await end(request);
+    assert.deepEqual(response.rematches, { state: "ended", indices: [1] });
+    assert.partialDeepStrictEqual(
+      state.values.get(`gameplayMutationReceipts/${ids.end}`),
+      {
+        fingerprint:
+          "f43d85538ceebd57faaafe1193e05caeb0c0a62e4695377b64fb08784dd9c847",
+      },
+    );
+    assert.deepEqual(state.patches[0]![`invites/${inviteId}/hostRematches`], {
+      state: "ended",
+      indices: [1],
+    });
+    assert.equal(stores.lockRows.size, 0);
+    assert.deepEqual(await end(request), response);
+    assert.equal(state.patches.length, 1);
+  }
 });
 
 test("ending bounds busy retries without stealing the active lease or writing", async () => {
@@ -1596,6 +1599,54 @@ test("a rematch receipt replays only for the requested round", async () => {
   assert.equal(state.patches.length, 1);
 });
 
+test("End Match targets the last approved round even with a pending proposal", async () => {
+  const inviteId = "abcdefghijk";
+  const end = { operationId: ids.end, inviteId };
+  for (const indices of [[], [1]]) {
+    const approvedMatchId = indices.length ? `${inviteId}1` : inviteId;
+    const next = indices.length + 1;
+    const state = repository({
+      [`invites/${inviteId}`]: {
+        hostId: identity.uid,
+        guestId: "guest-login",
+        hostColor: "white",
+        hostRematches: { state: "open", indices },
+        guestRematches: { state: "open", indices: [...indices, next] },
+      },
+    });
+    const request = { ...end, approvedMatchId };
+    const changed = { ...end, approvedMatchId: `${inviteId}${next}` };
+    const close = (body: EndRematchRequest) =>
+      endRematchSeries(identity, body, state.repository);
+    await assert.rejects(close(changed), {
+      status: 409,
+      code: "failed-precondition",
+      message: "rematch-target-changed",
+    });
+    assert.equal(state.patches.length, 0);
+    const response = await close(request);
+    assert.deepEqual(response.rematches, { state: "ended", indices });
+    assert.deepEqual(
+      state.patches[0]![`invites/${inviteId}/hostRematches`],
+      response.rematches,
+    );
+    state.values.delete(`invites/${inviteId}`);
+    assert.deepEqual(await close(request), response);
+    for (const other of [
+      end,
+      changed,
+      ...(indices.length ? [{ ...end, pendingMatchId: approvedMatchId }] : []),
+    ]) {
+      await assert.rejects(close(other), {
+        status: 409,
+        code: "failed-precondition",
+        message: "operation-conflict",
+      });
+    }
+    assert.equal(state.patches.length, 1);
+  }
+});
+
 test("only the proposer can cancel the exact pending rematch", async () => {
   const inviteId = "abcdefghijk";
   const guest = { uid: "guest-login" };
@@ -1628,6 +1679,13 @@ test("only the proposer can cancel the exact pending rematch", async () => {
 
   const response = await endRematchSeries(guest, cancel, state.repository);
   assert.deepEqual(response.rematches, { state: "ended", indices: [1, 2] });
+  assert.partialDeepStrictEqual(
+    state.values.get(`gameplayMutationReceipts/${ids.end}`),
+    {
+      fingerprint:
+        "d988c3b4a7868f97ea4d15e686290a4b1c145f35c1a9558ddbe731cce15cf907",
+    },
+  );
   assert.deepEqual(
     state.patches[0]![`invites/${inviteId}/guestRematches`],
     response.rematches,

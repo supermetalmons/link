@@ -1,5 +1,9 @@
-import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
+import type {
+  InviteMetadataSnapshot,
+  InviteMetadataViewer,
+} from "@mons/shared/invite-metadata";
 import {
+  getLatestApprovedRematchIndex,
   parseRematchIndices,
   type RematchSeries,
   rematchSeriesEnded,
@@ -18,6 +22,7 @@ function extendsRematches(
 
 export class InviteMetadataState {
   private value: InviteMetadataSnapshot;
+  private superseded: { actorUid: string; index: number } | null = null;
 
   constructor(snapshot: InviteMetadataSnapshot) {
     this.value = structuredClone(snapshot);
@@ -29,6 +34,19 @@ export class InviteMetadataState {
 
   get snapshot(): InviteMetadataSnapshot {
     return structuredClone(this.value);
+  }
+
+  invalidateApprovedRound(actorUid: string, index: number) {
+    if (this.superseded?.actorUid !== actorUid || index > this.superseded.index)
+      this.superseded = { actorUid, index };
+  }
+
+  get needsRematchRefresh() {
+    return (
+      this.superseded !== null &&
+      !rematchSeriesEnded(this.value) &&
+      getLatestApprovedRematchIndex(this.value) <= this.superseded.index
+    );
   }
 
   replacesGuest(snapshot: InviteMetadataSnapshot): boolean {
@@ -43,7 +61,10 @@ export class InviteMetadataState {
     );
   }
 
-  accept(snapshot: InviteMetadataSnapshot): boolean {
+  accept(
+    snapshot: InviteMetadataSnapshot,
+    viewer?: InviteMetadataViewer,
+  ): boolean {
     const previous = this.value;
     if (
       snapshot.inviteId !== previous.inviteId ||
@@ -55,6 +76,8 @@ export class InviteMetadataState {
     ) {
       return false;
     }
+    if (viewer && viewer.actorUid !== this.superseded?.actorUid)
+      this.superseded = null;
     let hostRematches = extendsRematches(
       snapshot.hostRematches,
       previous.hostRematches,

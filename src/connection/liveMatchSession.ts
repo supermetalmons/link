@@ -225,7 +225,11 @@ export class LiveMatchSession {
   }
 
   get needsRefresh() {
-    return !!(this.reconnectReason || this.deps.target()?.switching);
+    return !!(
+      this.reconnectReason ||
+      this.metadataState.needsRematchRefresh ||
+      this.deps.target()?.switching
+    );
   }
 
   deferAdmission() {
@@ -267,7 +271,8 @@ export class LiveMatchSession {
   }
 
   refreshRematch() {
-    if (!this.transport.isActive()) return;
+    if (!this.transport.isActive() || this.metadataState.needsRematchRefresh)
+      return;
     const target = this.deps.target();
     if (!target) return;
     if (!target.switching) {
@@ -295,7 +300,7 @@ export class LiveMatchSession {
     if (!this.transport.isActive()) return;
     if (this.metadataState.replacesGuest(snapshot))
       return this.deps.reconnect(snapshot);
-    if (!this.metadataState.accept(snapshot)) return;
+    if (!this.metadataState.accept(snapshot, viewer)) return;
     const { context, deps, invite: previous } = this;
     const { services } = deps;
     const viewerChanged =

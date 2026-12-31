@@ -136,9 +136,18 @@ export type ProposeRematchResponse = {
   match: GameSessionMatch;
 };
 
-export type EndRematchRequest = GameSessionOperation & {
-  pendingMatchId?: string;
-};
+export type TargetedEndRematchRequest = GameSessionOperation &
+  (
+    | { approvedMatchId: string; pendingMatchId?: never }
+    | { pendingMatchId: string; approvedMatchId?: never }
+  );
+
+export type EndRematchRequest =
+  | TargetedEndRematchRequest
+  | (GameSessionOperation & {
+      approvedMatchId?: never;
+      pendingMatchId?: never;
+    });
 
 export type EndRematchResponse = {
   ok: true;
@@ -260,6 +269,10 @@ const isResolveInviteRoleRequest = (
 
 const isEndRematchRequest = (value: unknown): value is EndRematchRequest =>
   isBaseRequest(value, ["operationId", "inviteId"]) ||
+  (isBaseRequest(value, ["operationId", "inviteId", "approvedMatchId"]) &&
+    typeof value.approvedMatchId === "string" &&
+    isSafeRecordKey(value.approvedMatchId) &&
+    parseInviteMatchIndex(value.inviteId, value.approvedMatchId) !== null) ||
   (isBaseRequest(value, ["operationId", "inviteId", "pendingMatchId"]) &&
     typeof value.pendingMatchId === "string" &&
     isSafeRecordKey(value.pendingMatchId) &&

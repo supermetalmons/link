@@ -1326,10 +1326,11 @@ test(
 
 /**
  * @param {import("playwright").Locator} end
+ * @param {{ pendingMatchId: string } | { approvedMatchId: string }} target
  * @param {number} expectedStatus
  * @param {Promise<import("playwright").Request>} [bootstrapRead]
  */
-async function submitPendingRematchEnd(end, expectedStatus, bootstrapRead) {
+async function submitRematchEnd(end, target, expectedStatus, bootstrapRead) {
   const page = end.page();
   const posted = page.waitForResponse(
     (response) =>
@@ -1352,13 +1353,65 @@ async function submitPendingRematchEnd(end, expectedStatus, bootstrapRead) {
   assert.deepEqual(body, {
     inviteId,
     operationId: body.operationId,
-    pendingMatchId: inviteId + "1",
+    ...target,
   });
+  if (expectedStatus === 409)
+    assert.equal(
+      jsonRecord(await response.json()).message,
+      "pendingMatchId" in target
+        ? "rematch-no-longer-pending"
+        : "rematch-target-changed",
+    );
 }
+
+/** @param {import("playwright").Page} page */
+async function assertRematchEndSuperseded(page) {
+  await page.waitForFunction(
+    (key) => sessionStorage.getItem(key) === null,
+    rematchEndDeliveryStorageKey({ loginUid: hostId, inviteId }),
+  );
+  await page.getByRole("button", { name: /^Resign$/ }).waitFor();
+  await assertBoardAcceptsInput(page);
+  assert.equal(
+    await page.getByRole("button", { name: /^(End Match|Finished)$/ }).count(),
+    0,
+  );
+}
+
+test(
+  "End Match recovers the playable rematch approved after the metadata check without a socket update",
+  { smoke: true, skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, requests, coreSocketsReady, publishNextRematch }) => {
+        await withinDeadline(coreSocketsReady);
+        await page.route("**/rematches/end", async (route) => {
+          if (route.request().method() === "POST")
+            await publishNextRematch({ notify: false });
+          return route.fallback();
+        });
+        const end = page.getByRole("button", { name: /^End Match$/ });
+        await submitRematchEnd(end, { approvedMatchId: inviteId }, 409);
+        await assertRematchEndSuperseded(page);
+        assert.equal(
+          requests.filter(({ path }) => path === "/rematches/end").length,
+          1,
+        );
+      },
+      {
+        healthyCoreSockets: true,
+        holdExtras: false,
+        sessionMode: "restored",
+        initialMetadata: { hostColor: "black" },
+        initialMatch: canonicalScoreMatchPair({ hostColor: "black" }),
+      },
+    );
+  },
+);
 
 for (const beforeCheck of [true, false]) {
   test(
-    `End Match returns from an archive to a playable rematch approved before ${beforeCheck ? "the metadata check" : "the conditional POST"}`,
+    `End Match returns from an archive to a playable rematch approved before ${beforeCheck ? "the metadata check" : "the conditional POST despite a failed metadata refresh"}`,
     { skip: benchmark, timeout: 60_000 },
     async () => {
       await fixture(
@@ -1376,59 +1429,53 @@ for (const beforeCheck of [true, false]) {
             .first()
             .waitFor();
           let bootstrapReads = 0;
+          const unavailable = {
+            status: 503,
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: { ok: false, error: "unavailable" },
+          };
           await page.route(`**/invites/${inviteId}/bootstrap**`, (route) => {
             if (route.request().method() !== "GET") return route.fallback();
             bootstrapReads++;
-            return route.fulfill({
-              status: 503,
-              headers: { "Access-Control-Allow-Origin": "*" },
-              json: {
-                ok: false,
-                error: "unavailable",
-                message: "Bootstrap unavailable",
-              },
-            });
+            return route.fulfill(unavailable);
           });
-          const check = page.waitForResponse(
-            (response) =>
-              response.url().endsWith(`/invites/${inviteId}/metadata`) &&
-              response.request().method() === "GET",
-          );
+          const metadata = `**/invites/${inviteId}/metadata`;
+          const check = page.waitForResponse(metadata);
           if (beforeCheck) {
             approvePendingRematch();
             await end.click();
           } else {
-            await page.route("**/rematches/end", (route) => {
-              if (route.request().method() === "POST") approvePendingRematch();
+            await page.route("**/rematches/end", async (route) => {
+              if (route.request().method() !== "POST") return route.fallback();
+              approvePendingRematch();
+              await page.route(metadata, (read) => read.fulfill(unavailable), {
+                times: 1,
+              });
               return route.fallback();
             });
-            await submitPendingRematchEnd(end, 409);
+            const refresh = check.then(() => page.waitForResponse(metadata));
+            await submitRematchEnd(
+              end,
+              { pendingMatchId: inviteId + "1" },
+              409,
+            );
+            assert.equal((await refresh).status(), 503);
+            const retry = await page.waitForResponse(metadata, {
+              timeout: 8_000,
+            });
+            assert.equal(retry.status(), 200);
           }
           const { snapshot } = jsonRecord(await (await check).json());
           assert.deepEqual(jsonRecord(snapshot).guestRematches, {
             state: "open",
             indices: beforeCheck ? [1] : [],
           });
-          await page.waitForFunction(
-            (key) => sessionStorage.getItem(key) === null,
-            rematchEndDeliveryStorageKey({ loginUid: hostId, inviteId }),
-          );
+          await assertRematchEndSuperseded(page);
           assert.equal(
             bootstrapReads,
             0,
             "Unexpected bootstrap during End Match",
           );
-          await page
-            .getByRole("button", { name: "Resign", exact: true })
-            .waitFor();
-          await assertBoardAcceptsInput(page);
-          assert.equal(
-            await page
-              .getByRole("button", { name: /^(End Match|Finished)$/ })
-              .count(),
-            0,
-          );
-          assert.equal(bootstrapReads, 0);
           assert.equal(
             requests.filter(({ path }) => path === "/rematches/end").length,
             beforeCheck ? 0 : 1,
@@ -1476,7 +1523,12 @@ for (const local of [true, false]) {
                 `/invites/${inviteId}/bootstrap`,
           );
           if (local) {
-            await submitPendingRematchEnd(end, 200, bootstrapRead);
+            await submitRematchEnd(
+              end,
+              { pendingMatchId: inviteId + "1" },
+              200,
+              bootstrapRead,
+            );
           } else {
             publishMetadata({
               revision: 2,

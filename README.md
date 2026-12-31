@@ -113,7 +113,9 @@ If a save fails, the browser keeps the request in memory. Reload recovery requir
 
 Cleanup checks the operation ID. A cancellation can also retire an obsolete request for an earlier proposal or a matching legacy request that lacks the action type. If storage is full, the browser tries to remove the ambiguous record to prevent a reload from turning it into a series close. A valid close for the latest approved round stays intact.
 
-The server checks proposal cancellation atomically. Ordinary series closure still has a race if another device advances the series between the metadata check and the write.
+The browser sends the original round ID on every End Match attempt, including after a reload. The server checks the target under the invite lock. If another device wins the race by approving a rematch, the browser clears the obsolete close or cancellation. It keeps checking invite metadata across reconnects until it sees a newer approved round, the end of the series, a change of players or a change in which player the login represents. A proposal alone leaves the approved round unchanged. If the approved round is already on screen, play resumes without reloading the board.
+
+If a saved End Match request settles before the first board loads, the browser discards any older prefetch for that invite. Once loading is underway, the browser applies the delayed result to the matching board and keeps the player identity established by that load. Switching invites or signing in as someone else discards the delayed update.
 
 ### Gameplay storage
 
