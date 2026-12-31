@@ -109,6 +109,7 @@ function harness({ windowMs = 3500, ignoreReadAbort = false } = {}) {
   });
   const h = {
     outbox,
+    timers,
     reads,
     submissions,
     errors,
@@ -332,6 +333,41 @@ test("a snapshot received after account pause cannot acknowledge accepted moves"
   assert.equal(h.outbox.confirmationVersion, 0);
   assert.equal(h.outbox.hasPendingMoves, true);
   assert.equal(h.records.has(h.key), true);
+});
+
+test("suspending between verification reads cancels the delay and settles the shared read", async (t) => {
+  const h = harness();
+  t.after(() => h.outbox.pause());
+  const barrier = await h.begin();
+  const refresh = h.outbox.refresh();
+  required(h.reads[0]).resolve(null);
+  await settle();
+  assert.deepEqual(h.delays, [350]);
+  h.outbox.suspend();
+  assert.equal(h.timers.size, 0);
+  await refresh;
+  assert.equal(barrier.status, "pending");
+  await h.advance(15_000);
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.submissions.length, 1);
+  assert.equal(h.outbox.hasPendingMoves, true);
+});
+
+test("a verified update between probes settles the flush without another read or backoff", async (t) => {
+  const h = harness();
+  t.after(() => h.outbox.pause());
+  const barrier = await h.begin();
+  required(h.reads[0]).resolve(null);
+  await settle();
+  assert.deepEqual(h.delays, [350]);
+  h.outbox.reconcile(target);
+  await barrier.done;
+  assert.equal(barrier.status, "fulfilled");
+  await h.advance(15_000);
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.submissions.length, 1);
+  assert.equal(h.timers.size, 0);
+  assert.deepEqual(h.errors, []);
 });
 
 test("a stale verification read cannot replace or pause a reset delivery generation", async (t) => {

@@ -1,3 +1,8 @@
+import {
+  MoveDeliveryError,
+  type MoveOutcome,
+  type MoveRejection,
+} from "./moveFailure.ts";
 import { applicationStorageKey } from "../session/applicationDataStorage.ts";
 import {
   countMoveHistory,
@@ -56,7 +61,7 @@ export type StoredMoves = {
   pending: PendingMove[];
   gameVariant?: string;
   finished?: true;
-  rejected?: "move" | "variant" | "invalid";
+  rejected?: MoveRejection;
   checkpoint?: ResultCheckpoint & { awaitingHistory?: true };
 };
 
@@ -75,24 +80,8 @@ export function matchStorage(
   }
 }
 
-export const INVITE_NOT_FOUND = "invite-not-found";
-export const MOVE_CONFLICT = "move-delivery-conflict";
-export const MOVE_FINISHED = "match-move-finished";
-export const MOVE_AUTH_CHANGED = "move-authentication-changed";
-export const SNAPSHOT_UNAVAILABLE = "move-snapshot-unavailable";
-export const BASELINE_CONFLICT = "move-delivery-baseline-conflict";
 const INVALID_JOURNAL = "invalid-stored-moves";
 const INVALID_CHECKPOINT = "invalid-stored-move-result";
-
-export class MoveDeliveryError extends Error {
-  readonly code: string;
-
-  constructor(code: string) {
-    super(code);
-    this.name = "MoveDeliveryError";
-    this.code = code;
-  }
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -168,7 +157,6 @@ export function inlineCheckpoint(value: unknown, scope: MoveDeliveryScope) {
   );
 }
 
-export type MoveOutcome = NonNullable<StoredMoves["rejected"]> | "finished";
 export type JournalRead = {
   storage: MoveDeliveryStorage | null;
   stored?: StoredMoves;

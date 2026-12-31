@@ -441,8 +441,7 @@ export class MatchCommandDelivery {
       if (
         error instanceof GameplayApiError &&
         error.code === "failed-precondition" &&
-        error.message ===
-          (withdraw ? "rematch-no-longer-pending" : "rematch-target-changed")
+        error.sessionFailure === (withdraw ? "proposalGone" : "targetChanged")
       ) {
         applyRematchEnd(loginUid, inviteId, (live, deferred) => {
           if (

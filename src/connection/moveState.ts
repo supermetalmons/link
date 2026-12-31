@@ -1,10 +1,9 @@
+import { MOVE_CONFLICT, MoveDeliveryError } from "./moveFailure.ts";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import {
-  MOVE_CONFLICT,
   appendHistory,
   coversMovePosition,
   includeConfirmed,
-  MoveDeliveryError,
   pendingCountAt,
   positionAfter,
   positionOf,
@@ -36,6 +35,18 @@ export type MoveState = Readonly<{
   checkpoint: ResultCheckpoint | null;
   requirement: Requirement | null;
 }>;
+
+export function rejectionOf({ requirement }: MoveState) {
+  return requirement?.kind === "conflict" ? requirement.reason : undefined;
+}
+
+export function keepJournal(moves: MoveState) {
+  return (
+    !!moves.pending.length ||
+    moves.requirement?.kind === "finished" ||
+    !!rejectionOf(moves)
+  );
+}
 
 export function initialMoves(
   position: Position,
@@ -75,7 +86,13 @@ export type MoveEvent =
       type: "progress";
       snapshot: MatchSyncSnapshot;
       progress?: VerifiedProgress | "stale";
-      recovery?: RoundRecovery;
+      recovery?: never;
+    }
+  | {
+      type: "waitForResult";
+      snapshot: MatchSyncSnapshot;
+      progress?: never;
+      recovery: RoundRecovery;
     }
   | {
       type: "restore";
@@ -84,7 +101,20 @@ export type MoveEvent =
       initial: boolean;
     };
 
-export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
+export type InternalMoveEvent = Exclude<MoveEvent, { type: "queue" | "ack" }>;
+
+export function reduceMoves(
+  state: MoveState,
+  event: InternalMoveEvent,
+): MoveState;
+export function reduceMoves(
+  state: MoveState,
+  event: MoveEvent,
+): MoveState | MoveDeliveryError;
+export function reduceMoves(
+  state: MoveState,
+  event: MoveEvent,
+): MoveState | MoveDeliveryError {
   const { confirmed, pending, requirement, checkpoint } = state;
   switch (event.type) {
     case "queue": {
@@ -94,7 +124,7 @@ export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
         flatMovesString: appendHistory(state.latest.flatMovesString, moveFen),
       };
       if (!moveFen || moveFen.includes("-") || !validState(latest))
-        throw new MoveDeliveryError("invalid-move-output");
+        return new MoveDeliveryError("invalid-move-output");
       return { ...state, latest, pending: [...pending, event.move] };
     }
     case "ack": {
@@ -102,7 +132,7 @@ export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
       if (sameState(state.latest, event.position))
         return initialMoves(state.latest, state.variant, checkpoint);
       const count = pendingCountAt(state, event.position);
-      if (!count) throw new MoveDeliveryError(MOVE_CONFLICT);
+      if (!count) return new MoveDeliveryError(MOVE_CONFLICT);
       return {
         ...state,
         confirmed: positionOf(event.position),
@@ -150,6 +180,7 @@ export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
       };
       return { ...state, requirement: { kind: "pair", ...(held && { held }) } };
     }
+    case "waitForResult":
     case "progress": {
       const { hostPlayerId, guestPlayerId } = event.snapshot;
       if (!guestPlayerId) return state;

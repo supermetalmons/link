@@ -29,7 +29,7 @@ The browser sends live updates, reconnects, restored journals and background rea
 
 When a required player record stays missing for four consecutive live board checks, the [match channel](src/connection/matchSyncChannel.ts) waits 5, 10, 20 and then 30 seconds between checks. A newer revision or the missing record restores fast recovery. Longer server cooldowns still apply.
 
-The [move reducer](src/connection/moveState.ts) keeps the acknowledged position, pending actions and projected position together. A takeback advances the action history even when the position repeats. Checking input eligibility is read-only. Starting an action gives the [delivery controller](src/connection/moveDelivery.ts) a chance to reconcile newly available tab storage. After a missing invite or failed background recovery requires readmission, only activation of the matching writable session can release delivery. Wakes, retry timers and storage reads cannot do so.
+The [delivery state machine](src/connection/moveMachine.ts) uses the [move reducer](src/connection/moveState.ts) to keep the acknowledged position, pending actions and projected position together. A takeback advances the action history even when the position repeats. Checking [input eligibility](src/connection/moveDeliveryState.ts) is read-only. Starting an action lets the browser [reconcile newly available tab storage](src/connection/moveStorage.ts). After a missing invite or failed background recovery requires readmission, only activation of the matching writable session can release delivery. Wakes, retry timers and storage reads cannot do so.
 
 Each live round [reuses its last inspection](src/connection/matchCompletion.ts) across admission, reconciliation and board setup, including retries of a disputed pair. Every update still checks the revision and both confirmed histories. Only an ongoing, verified game can supply a starting position for later moves.
 
@@ -58,6 +58,8 @@ Live play, recovery, archives and settlement share [outcome checks](cloud/shared
 ### Round recovery
 
 [SessionRecovery](src/connection/moveRecovery.ts) connects the live board to the move queue and any saved End Match request. [Round reconciliation](src/connection/roundReconciliation.ts) compares incoming snapshots with the latest revision and both players’ confirmed histories. It tracks optimistic moves separately. A higher revision cannot erase a confirmed action, even when a takeback returns the board to a previous position.
+
+The [delivery controller](src/connection/moveDelivery.ts) translates HTTP and socket errors into [typed failure reasons](src/connection/moveFailure.ts). Each event produces the next state and an ordered list of effects. The controller applies the state first, then runs the effects, such as archiving a rejected queue before saving its replacement. The [snapshot reader](src/connection/moveReader.ts) shares one read across callers and cancels pending verification delays on suspension. [Transition tests](test/moveMachine.test.mjs) exercise retry limits, late replies, readmission and storage conflicts without a network or clock.
 
 If the browser cannot read a required record, it remembers new server evidence and shows Retry. A retry or an unchanged socket snapshot can recheck storage without an HTTP request. If the saved history is ahead, the existing channel fetches a current pair before play resumes. Play can start in memory if storage is unavailable and there is no known work to recover.
 

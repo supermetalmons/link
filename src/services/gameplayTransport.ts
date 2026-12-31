@@ -39,6 +39,21 @@ export type ConditionalReadOptions = {
 
 export class GameplayApiError extends ApiServiceError {
   override name = "GameplayApiError";
+
+  get sessionFailure():
+    "leaseContention" | "targetChanged" | "proposalGone" | null {
+    switch (this.message) {
+      case "invite-busy":
+      case "invite-lease-lost":
+        return this.code === "aborted" ? "leaseContention" : null;
+      case "rematch-target-changed":
+        return "targetChanged";
+      case "rematch-no-longer-pending":
+        return "proposalGone";
+      default:
+        return null;
+    }
+  }
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

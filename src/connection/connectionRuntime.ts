@@ -1661,7 +1661,7 @@ export class Connection {
         if (!isActive()) return;
         if (
           error instanceof GameplayApiError &&
-          error.message === "rematch-target-changed"
+          error.sessionFailure === "targetChanged"
         ) {
           if (nextProposalIndex() !== targetIndex) previous.refreshRematch();
           else previous.recover();

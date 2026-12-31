@@ -8,6 +8,8 @@ import {
   MOVE_AUTH_CHANGED,
   SNAPSHOT_UNAVAILABLE,
   BASELINE_CONFLICT,
+} from "./moveFailure.ts";
+import {
   includeConfirmed,
   type ResultCheckpoint,
   type RoundRecovery,

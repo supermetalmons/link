@@ -411,9 +411,7 @@ async function retryGameSessionMutation<const Path extends GameplayPath>(
     } catch (error) {
       const busy =
         error instanceof GameplayApiError &&
-        error.code === "aborted" &&
-        (error.message === "invite-busy" ||
-          error.message === "invite-lease-lost");
+        error.sessionFailure === "leaseContention";
       const unavailable =
         retryUnavailable &&
         error instanceof GameplayApiError &&

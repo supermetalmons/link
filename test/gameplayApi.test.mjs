@@ -2593,6 +2593,20 @@ test("accepts the largest valid ensured match response", async () => {
   );
 });
 
+test("session recovery distinguishes lease contention and changes to a rematch", () => {
+  for (const [code, message, expected] of /** @type {const} */ ([
+    ["aborted", "invite-busy", "leaseContention"],
+    ["aborted", "invite-lease-lost", "leaseContention"],
+    ["unavailable", "invite-busy", null],
+    ["aborted", "rematch-target-changed", "targetChanged"],
+    ["failed-precondition", "rematch-target-changed", "targetChanged"],
+    ["failed-precondition", "rematch-no-longer-pending", "proposalGone"],
+    ["failed-precondition", "other", null],
+  ])) {
+    assert.equal(new GameplayApiError(code, message).sessionFailure, expected);
+  }
+});
+
 for (const action of ["join", "ensure"]) {
   test(`canceling ${action} during retry backoff stops the next write immediately`, async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });

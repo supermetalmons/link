@@ -13,7 +13,7 @@ import type { AutomatchClient } from "./automatchClient";
 import type { ConnectionServices } from "./browserConnectionServices";
 import type { Match } from "./connectionModels";
 import { InviteMetadataState } from "./inviteMetadataState";
-import { requiresMoveSnapshot } from "./moveDelivery";
+import { requiresMoveSnapshot } from "./moveFailure";
 import type { beginMoveRecovery } from "./moveRecovery";
 
 const ADMISSION_RETRY_MS = [1_000, 2_000, 4_000] as const;

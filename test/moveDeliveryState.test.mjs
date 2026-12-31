@@ -83,7 +83,7 @@ function fakeClock() {
   };
 }
 
-/** @param {{ start?: typeof initial, online?: boolean, storageFailure?: boolean, records?: Map<string, string>, ignoreAbort?: boolean, retryWindowMs?: number, attemptTimeoutMs?: number, verificationWindowMs?: number, readDetachedMatch?: Dependencies["readDetachedMatch"] }} [options] */
+/** @param {{ start?: typeof initial, online?: boolean, storageFailure?: boolean, records?: Map<string, string>, ignoreAbort?: boolean, retryWindowMs?: number, attemptTimeoutMs?: number, verificationWindowMs?: number, submit?: Dependencies["submit"], readDetachedMatch?: Dependencies["readDetachedMatch"] }} [options] */
 function harness({
   start = initial,
   online = true,
@@ -93,6 +93,7 @@ function harness({
   retryWindowMs = 60_000,
   attemptTimeoutMs = 20_000,
   verificationWindowMs = 3500,
+  submit,
   readDetachedMatch,
 } = {}) {
   const clock = fakeClock();
@@ -171,6 +172,7 @@ function harness({
       submit: (request, options) => {
         assert.equal(loginUid, scope.loginUid);
         assert.ok(prepareMoveBatch(request));
+        if (submit) return submit(request, options);
         return pending(requests, { request, authorizedUid: loginUid }, options);
       },
       read: (options) => pending(reads, {}, options),
@@ -1155,6 +1157,35 @@ test("a valid refresh cannot release a pending reconnect's suspension", async (t
   await h.outbox.flush();
 });
 
+for (const remote of [null, { fen: "", flatMovesString: "" }]) {
+  test(`a ${remote ? "malformed" : "missing"} player snapshot keeps the pending journal until a verified reset`, async (t) => {
+    const h = harness();
+    t.after(() => h.outbox.pause());
+    h.outbox.enqueue("a", "a-fen");
+    const saved = h.stored();
+    const barrier = observe(h.outbox.flush());
+    const refresh = h.outbox.refresh();
+    required(h.reads[0]).resolve(remote);
+    await refresh;
+    await barrier.done;
+    assert.equal(barrier.error?.code, "move-delivery-conflict");
+    assert.equal(required(h.requests[0]).signal.aborted, true);
+    assert.equal(h.outbox.isConflicted, true);
+    assert.throws(
+      () => h.outbox.resetAfterConflict({ ...initial, fen: "wrong-opening" }),
+      { code: "move-delivery-baseline-conflict" },
+    );
+    assert.deepEqual(h.stored(), saved);
+    assert.equal(h.records.has(`${h.key}:conflict`), false);
+    h.outbox.resetAfterConflict(initial);
+    assert.equal(h.outbox.canEnqueue, true);
+    assert.deepEqual(
+      JSON.parse(required(h.records.get(`${h.key}:conflict`))),
+      saved,
+    );
+  });
+}
+
 test("a divergent branch archives pending state on reset and ignores late pre-reset acknowledgements", async (t) => {
   const h = harness({ ignoreAbort: true });
   t.after(() => h.outbox.pause());
@@ -1200,6 +1231,25 @@ test("equal history with a different checkpoint FEN is a conflict, not a partial
   );
   assert.equal(h.outbox.isConflicted, true);
   assert.equal(h.stored().pending.length, 2);
+});
+
+test("a flush observes a submission that fails before returning a promise", async () => {
+  const error = Object.assign(new Error("rejected"), {
+    code: "permission-denied",
+  });
+  const h = harness({
+    online: false,
+    submit() {
+      throw error;
+    },
+  });
+  h.outbox.enqueue("a", "a-fen");
+  h.setOnline(true);
+  const flushed = observe(h.outbox.flush());
+  await settle();
+  assert.equal(h.outbox.isConflicted, true);
+  assert.equal(flushed.state, "rejected");
+  assert.equal(flushed.error, error);
 });
 
 test("a flush barrier waits only for actions accepted before that barrier", async (t) => {
@@ -1266,6 +1316,26 @@ test("hydration suspension keeps barriers and pending actions while blocking new
   h.acknowledge(0);
   await completed.done;
   assert.equal(completed.state, "fulfilled");
+});
+
+test("a new move resumes a transiently paused queue and cancels its scheduled refresh", async (t) => {
+  const h = harness({ online: false });
+  t.after(() => h.outbox.pause());
+  h.outbox.enqueue("a", "a-fen");
+  const barrier = observe(h.outbox.flush());
+  h.setOnline(true);
+  const refresh = h.outbox.refresh();
+  required(h.reads[0]).reject(new Error("unavailable"));
+  await refresh;
+  assert.equal(h.clock.timers.size, 1);
+  assert.equal(h.outbox.canEnqueue, true);
+  h.outbox.enqueue("b", "b-fen");
+  assert.equal(h.clock.timers.size, 0);
+  assert.equal(h.requests.length, 1);
+  assert.equal(moveBatchHistory(required(h.requests[0]).request), "a-b");
+  h.acknowledge(0);
+  await barrier.done;
+  assert.equal(barrier.state, "fulfilled");
 });
 
 test("transient exhaustion retains journal and barriers and recovers after cooldown without a new online event", async (t) => {

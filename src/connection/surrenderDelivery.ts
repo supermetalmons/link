@@ -6,7 +6,7 @@ import {
   type LiveMatchTransport,
 } from "./liveMatchTransport";
 import { moveDeliveryStorageKey, type MoveDeliveryScope } from "./moveDelivery";
-import { MOVE_FINISHED } from "./moveJournal";
+import { isMoveFinished } from "./moveFailure";
 import { samePlayers, type MoveJournals } from "./moveJournals";
 import type {
   RematchEndDelivery,
@@ -152,11 +152,7 @@ export class SurrenderDelivery {
           },
         );
       } catch (error) {
-        if (
-          !submitted &&
-          !(error instanceof Error && error.message === MOVE_FINISHED)
-        )
-          throw error;
+        if (!submitted && !isMoveFinished(error)) throw error;
         if (!current()) return false;
         const snapshot = await readBack().catch((failure: unknown) => {
           attempt.settle({ unverified: failure });

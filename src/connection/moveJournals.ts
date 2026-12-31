@@ -1,3 +1,4 @@
+import { INVITE_NOT_FOUND, isMoveFinished } from "./moveFailure.ts";
 import type { ConnectionServices } from "./browserConnectionServices";
 import type { Match } from "./connectionModels";
 import type { LiveMatchRound } from "./liveMatchRound";
@@ -5,8 +6,6 @@ import type { LiveMatchTransport } from "./liveMatchTransport";
 import { classifyGameReadFailure } from "./matchAdmission";
 import type { MatchRuntimeContext } from "./matchRuntimeContext";
 import {
-  MOVE_FINISHED,
-  INVITE_NOT_FOUND,
   includeConfirmed,
   type ResultCheckpoint,
   type StoredMoves,
@@ -102,8 +101,7 @@ export async function flushMoves(delivery: MoveDelivery | undefined) {
   try {
     await delivery?.flush();
   } catch (error) {
-    if (!(error instanceof Error) || error.message !== MOVE_FINISHED)
-      throw error;
+    if (!isMoveFinished(error)) throw error;
   }
 }
 
