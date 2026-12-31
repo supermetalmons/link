@@ -27,6 +27,54 @@ export type PendingRematchEnd = RematchEndScope & {
 
 export type StoredRematchEnd = { version: 1; record: PendingRematchEnd };
 
+export type RematchEndRemoval = string | PendingRematchEnd;
+
+export function supersededBy(
+  saved: PendingRematchEnd,
+  next: PendingRematchEnd,
+) {
+  if (
+    next.cancelPending === undefined ||
+    next.actorUid !== saved.actorUid ||
+    !next.opponentUid ||
+    (saved.opponentUid && saved.opponentUid !== next.opponentUid) ||
+    (next.inviteRevision ?? -1) < (saved.inviteRevision ?? -1)
+  )
+    return false;
+  if (next.matchId === saved.matchId)
+    return next.cancelPending
+      ? saved.cancelPending === undefined
+      : saved.cancelPending === true;
+  const target = parseInviteMatchIndex(saved.inviteId, saved.matchId)!;
+  const latest = parseInviteMatchIndex(next.inviteId, next.matchId)!;
+  // Canceling a proposal leaves a close for the latest approved round valid.
+  if (next.cancelPending && isUnconditionalRematchEnd(saved))
+    return target < latest - 1;
+  return target < latest;
+}
+
+export function sameAction(saved: PendingRematchEnd, local: PendingRematchEnd) {
+  if (saved.matchId !== local.matchId || saved.actorUid !== local.actorUid)
+    return false;
+  if (local.cancelPending && saved.cancelPending === undefined)
+    return supersededBy(saved, local);
+  return (
+    saved.cancelPending === local.cancelPending &&
+    saved.opponentUid === local.opponentUid
+  );
+}
+
+export function matchesRemoval(
+  saved: PendingRematchEnd,
+  target: RematchEndRemoval | null,
+) {
+  if (!target || typeof target === "string")
+    return saved.operationId === target;
+  return (
+    saved.operationId === target.operationId || supersededBy(saved, target)
+  );
+}
+
 function extendsActorHistory(
   point: ResultCheckpoint,
   actorUid: string,
@@ -66,6 +114,43 @@ export function rematchEndDeliveryStorageKey(scope: RematchEndScope): string {
     scope.loginUid,
     scope.inviteId,
   ])}`;
+}
+
+function inviteForKey(key: string, loginUid: string) {
+  try {
+    const scope: unknown = JSON.parse(
+      key.slice(REMATCH_END_STORAGE_PREFIX.length),
+    );
+    if (
+      Array.isArray(scope) &&
+      scope.length === 2 &&
+      scope[0] === loginUid &&
+      typeof scope[1] === "string"
+    )
+      return scope[1];
+  } catch {}
+}
+
+export function storedEndInvites(
+  storage: Pick<Storage, "key" | "length"> | null,
+  loginUid: string,
+  removals: Map<string, RematchEndRemoval>,
+) {
+  const invites: string[] = [];
+  if (!storage) return invites;
+  try {
+    const count = storage.length;
+    const missing = new Set(removals.keys());
+    for (let index = 0; index < count; index++) {
+      const key = storage.key(index);
+      if (!key?.startsWith(REMATCH_END_STORAGE_PREFIX)) continue;
+      missing.delete(key);
+      const inviteId = inviteForKey(key, loginUid);
+      if (inviteId) invites.push(inviteId);
+    }
+    for (const key of missing) removals.delete(key);
+  } catch {}
+  return invites;
 }
 
 const identifier = (key: unknown): key is string =>
@@ -165,10 +250,12 @@ function parseStoredRematchEnd(text: string) {
 
 export function storedRematchEndOperationId(
   text: string | null,
+  matches?: (record: PendingRematchEnd) => boolean,
 ): string | null {
   if (!text) return text;
   try {
-    return parseStoredRematchEnd(text)?.operationId ?? null;
+    const record = parseStoredRematchEnd(text);
+    return record && (!matches || matches(record)) ? record.operationId : null;
   } catch {
     return null;
   }

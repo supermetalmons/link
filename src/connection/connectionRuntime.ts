@@ -1,10 +1,16 @@
+import { canDispatch } from "./moveRecovery";
 import { withLatestRatings } from "../utils/playerRatings";
 import {
   classifyGameReadFailure,
   createMatchAdmission,
   type AdmittedMatch,
 } from "./matchAdmission";
-import { MoveJournals, flushMoves, samePlayers } from "./moveJournals";
+import {
+  MoveJournals,
+  flushMoves,
+  moveScope,
+  samePlayers,
+} from "./moveJournals";
 import { StaleMatchCommand, type PendingSurrender } from "./liveMatchCommands";
 import { LiveMatchSession, type LiveMatchSeed } from "./liveMatchSession";
 import { LiveMatchRound } from "./liveMatchRound";
@@ -39,15 +45,13 @@ import type {
   RemoveWaitingNavigationGameResult,
 } from "./connectionModels";
 import { withAutomatchOperationLock } from "./automatchOperationLock";
-import {
-  moveDeliveryStorageKey,
-  type MoveDeliveryStorage,
-} from "./moveDelivery";
+import { moveDeliveryStorageKey } from "./moveDelivery";
+import { matchStorage } from "./moveJournal";
+import { storedEndInvites, type RematchEndRemoval } from "./rematchEndRecord";
 import {
   isUnconditionalRematchEnd,
   RematchEndDelivery,
   rematchEndDeliveryStorageKey,
-  REMATCH_END_STORAGE_PREFIX,
   type PendingRematchEnd,
   type RematchEndResult,
 } from "./rematchEndDelivery";
@@ -239,6 +243,7 @@ export class Connection {
     promise: Promise<boolean>;
   } | null = null;
   private readonly rematchEndDeliveries = new Map<string, RematchEndDelivery>();
+  private readonly rematchEndRemovals = new Map<string, RematchEndRemoval>();
   private readonly journals: MoveJournals;
   private readonly pendingSurrenders = new Map<string, PendingSurrender>();
   private pruningScheduled = false;
@@ -261,17 +266,15 @@ export class Connection {
       );
     for (const [key, delivery] of this.rematchEndDeliveries) {
       const { retained: pending, scope } = delivery;
-      const storageSettled = delivery.clearSettledStorage();
-      if (pending)
-        retained.add(
-          moveDeliveryStorageKey({ ...pending, playerId: pending.actorUid }),
-        );
+      const removal = delivery.clearSettledStorage();
+      if (pending) retained.add(moveDeliveryStorageKey(moveScope(pending)));
       else if (
-        storageSettled &&
-        (active?.loginUid !== scope.loginUid ||
-          active.inviteId !== scope.inviteId)
-      )
+        active?.loginUid !== scope.loginUid ||
+        active.inviteId !== scope.inviteId
+      ) {
+        if (removal !== null) this.rematchEndRemovals.set(key, removal);
         this.rematchEndDeliveries.delete(key);
+      }
     }
     this.journals.prune(retained);
   };
@@ -365,6 +368,7 @@ export class Connection {
     const scope = actorUid
       ? { inviteId, matchId, loginUid, playerId: actorUid }
       : null;
+    const end = this.getRematchEndDelivery(loginUid, inviteId);
     const live = new LiveMatchSession(
       seed,
       {
@@ -393,10 +397,10 @@ export class Connection {
         },
         logContextEvent: (event, payload) =>
           this.logContextEvent(event, payload),
-        openDelivery: (match) => scope && this.journals.open(scope, match),
+        moves: this.journals.forSession(scope, end),
         withConfirmedSurrender: (match) =>
           scope ? this.journals.withConfirmedSurrender(scope, match) : match,
-        end: this.getRematchEndDelivery(loginUid, inviteId),
+        end,
         reconcile: (invite, viewer) => {
           this.reconcileRematchEnd(loginUid, invite);
           this.automatchClient.reconcilePendingRequest(
@@ -675,8 +679,8 @@ export class Connection {
   }
 
   private readonly refreshDeliveries = () => {
-    this.journals.refresh();
     this.refreshRematchEndDeliveries();
+    this.journals.refresh();
   };
 
   private readonly refreshVisibleRematchEnds = () => {
@@ -701,11 +705,8 @@ export class Connection {
     this.journals = new MoveJournals({
       services,
       live: () => this.live,
-      endCheckpoint: ({ loginUid, inviteId, matchId, playerId }) => {
-        const end = this.getRematchEndDelivery(loginUid, inviteId).pending;
-        if (end?.matchId === matchId && end.actorUid === playerId)
-          return end.checkpoint;
-      },
+      endDelivery: ({ loginUid, inviteId }) =>
+        this.getRematchEndDelivery(loginUid, inviteId),
       onDetachedDrain: this.schedulePruning,
       onConfirmed: (moves, final) => {
         const { scope } = moves;
@@ -723,13 +724,8 @@ export class Connection {
           pending.settle("ended");
         if (end?.needsResult) end.observeRound(final, undefined, moves);
       },
-      onRejected: (scope) => {
-        this.cancelPendingSurrender(moveDeliveryStorageKey(scope));
-        this.getRematchEndDelivery(scope.loginUid, scope.inviteId).rejectMoves(
-          scope.matchId,
-          scope.playerId,
-        );
-      },
+      cancelSurrender: (scope) =>
+        this.cancelPendingSurrender(moveDeliveryStorageKey(scope)),
       tokenProvider: (uid) => this.getUserBoundAuthTokenProvider(uid),
     });
     this.automatchClient = new AutomatchClient({
@@ -1601,6 +1597,14 @@ export class Connection {
     return this.latestInvite?.eventOwned === true;
   }
 
+  private liveForInvite(loginUid: string, inviteId: string) {
+    const live = this.live;
+    return live?.context.loginUid === loginUid &&
+      live.context.inviteId === inviteId
+      ? live
+      : null;
+  }
+
   private getRematchEndDelivery(
     loginUid: string,
     inviteId: string,
@@ -1609,32 +1613,30 @@ export class Connection {
     const key = rematchEndDeliveryStorageKey(scope);
     const existing = this.rematchEndDeliveries.get(key);
     if (existing) return existing;
-    let persistence: MoveDeliveryStorage | null = null;
-    try {
-      if (typeof this.services.window !== "undefined")
-        persistence = this.services.window.sessionStorage;
-    } catch {}
-    const delivery: RematchEndDelivery = new RematchEndDelivery(scope, {
-      storage: persistence,
-      isAuthorized: () => this.isCurrentAuthUser(loginUid),
-      isOnline: () =>
-        typeof this.services.navigator === "undefined" ||
-        this.services.navigator.onLine,
-      submit: (record) => this.submitRematchEnd(delivery, record),
-      onIdle: this.schedulePruning,
-      onError: (error) =>
-        this.services.console.error("Error ending rematch series:", error),
-      onSettled: () => {
-        this.notifyNavigationGamesChanged();
-        if (
-          this.activeContext?.inviteId === inviteId &&
-          this.activeContext.loginUid === loginUid &&
-          this.isCurrentAuthUser(loginUid)
-        ) {
-          this.live?.metadata?.requestRefresh();
-        }
+    const { services } = this;
+    let storage: Storage | null = null;
+    const delivery: RematchEndDelivery = new RematchEndDelivery(
+      scope,
+      {
+        get storage() {
+          return (storage ??= matchStorage(services.window));
+        },
+        isAuthorized: () => this.isCurrentAuthUser(loginUid),
+        isOnline: () => services.navigator?.onLine ?? true,
+        findMoves: (record) => this.journals.find(moveScope(record)),
+        submit: (record) => this.submitRematchEnd(delivery, record),
+        onIdle: this.schedulePruning,
+        onError: (error) =>
+          this.services.console.error("Error ending rematch series:", error),
+        onSettled: () => {
+          this.notifyNavigationGamesChanged();
+          if (this.isCurrentAuthUser(loginUid))
+            this.liveForInvite(loginUid, inviteId)?.metadata?.requestRefresh();
+        },
       },
-    });
+      this.rematchEndRemovals.get(key),
+    );
+    this.rematchEndRemovals.delete(key);
     this.rematchEndDeliveries.set(key, delivery);
     if (!this.admission && !delivery.pending) this.schedulePruning();
     return delivery;
@@ -1656,28 +1658,24 @@ export class Connection {
   private refreshRematchEndDeliveries(): void {
     const loginUid = this.auth.currentUser?.uid;
     if (loginUid) {
-      try {
-        const persistence = this.services.window.sessionStorage;
-        for (let index = 0; index < persistence.length; index++) {
-          const key = persistence.key(index);
-          if (!key?.startsWith(REMATCH_END_STORAGE_PREFIX)) continue;
-          const scope: unknown = JSON.parse(
-            key.slice(REMATCH_END_STORAGE_PREFIX.length),
-          );
-          if (
-            Array.isArray(scope) &&
-            scope.length === 2 &&
-            scope[0] === loginUid &&
-            typeof scope[1] === "string"
-          )
-            this.getRematchEndDelivery(loginUid, scope[1]);
-        }
-      } catch {}
+      const storage = matchStorage(this.services.window);
+      for (const id of storedEndInvites(
+        storage,
+        loginUid,
+        this.rematchEndRemovals,
+      ))
+        this.getRematchEndDelivery(loginUid, id);
     }
     for (const delivery of this.rematchEndDeliveries.values()) {
-      if (delivery.pending && this.isCurrentAuthUser(delivery.pending.loginUid))
-        delivery.refresh();
-      else delivery.pause();
+      const { loginUid: owner, inviteId } = delivery.scope;
+      if (!this.isCurrentAuthUser(owner)) {
+        delivery.pause();
+        continue;
+      }
+      const live = this.liveForInvite(owner, inviteId);
+      if (live) live.board.refreshRecovery();
+      else delivery.attach();
+      if (delivery.pending) delivery.refresh();
     }
     this.schedulePruning();
   }
@@ -1715,11 +1713,10 @@ export class Connection {
     invite: InviteMetadataSnapshot,
   ): void {
     this.reconcileSurrenders(loginUid, invite);
-    const delivery = this.getRematchEndDelivery(loginUid, invite.inviteId);
-    const record = delivery.pending;
-    if (!record) return;
-    const moves = this.journals.find({ ...record, playerId: record.actorUid });
-    delivery.observeInvite(invite, "update", moves?.hasPendingMoves === false);
+    this.getRematchEndDelivery(loginUid, invite.inviteId).observeInvite(
+      invite,
+      "update",
+    );
   }
 
   private async submitRematchEnd(
@@ -1732,17 +1729,13 @@ export class Connection {
       token.assertCurrentUser();
       return delivery.pending?.operationId === operationId;
     };
-    const live = () =>
-      this.live?.context.loginUid === loginUid &&
-      this.live.context.inviteId === inviteId
-        ? this.live
-        : null;
     let invite: InviteMetadataSnapshot;
+    const scope = moveScope(record);
     let pending: boolean;
     try {
-      const scope = { loginUid, inviteId, matchId, playerId: actorUid };
       let moves = record.cancelPending ? null : this.journals.open(scope, null);
       if (!record.cancelPending) {
+        if (moves === undefined && delivery.storageReady) return "deferred";
         if (!moves) {
           const { match } = await this.services.readMatchSnapshotViaApi({
             playerId: actorUid,
@@ -1765,12 +1758,18 @@ export class Connection {
       if (!current()) return;
       const step = delivery.observeInvite(invite, "attempt");
       if (step === "settled")
-        return live()?.applyMetadata(invite, metadata.viewer);
+        return this.liveForInvite(loginUid, inviteId)?.applyMetadata(
+          invite,
+          metadata.viewer,
+        );
       if (step === "wait") return { unverified: null };
       if (!current()) return;
-      if (step === "verify" && moves) {
-        const round = this.journals.currentRound(scope, invite)?.boardState;
-        const final = round?.progress?.final;
+      if (
+        moves &&
+        (step === "verify" || (step === "send" && moves.needsResultCheck))
+      ) {
+        const round = this.journals.currentRound(scope, invite);
+        const final = round?.currentBoard()?.verifiedResult;
         const snapshot =
           final ??
           (await this.services.readMatchSyncViaApi(inviteId, matchId, token))
@@ -1781,19 +1780,33 @@ export class Connection {
           snapshot.guestPlayerId !== invite.guestId
         )
           return { unverified: null };
-        const state = final
+        const active = final
           ? round
           : this.journals.applyReadback(scope, snapshot);
         if (!current()) return;
-        if (delivery.observeRound(snapshot, state, moves, true) === "wait")
+        if (
+          delivery.observeRound(snapshot, active?.boardState, moves, true) ===
+          "wait"
+        )
           return { unverified: null };
         if (!current()) return;
       }
       pending = step === "withdraw";
     } catch (unverified) {
+      if (this.journals.find(scope)?.needsStorageRead) return "deferred";
       return { unverified };
     }
 
+    const eligible = () => {
+      const board = this.journals.currentRound(scope, invite)?.currentBoard();
+      return canDispatch(
+        pending ? "withdraw" : "close",
+        this.journals.find(scope),
+        board?.state,
+        delivery,
+      );
+    };
+    if (!eligible()) return "deferred";
     let response;
     try {
       response = await this.services.endRematchViaApi(
@@ -1805,24 +1818,24 @@ export class Connection {
         token,
         {
           assertCanSend() {
-            if (!current())
-              throw new GameplayApiError("aborted", "rematch-end-canceled");
+            if (!current() || !eligible()) throw new StaleMatchCommand();
           },
         },
       );
     } catch (error) {
       token.assertCurrentUser();
+      if (error instanceof StaleMatchCommand) return "deferred";
       if (
         pending &&
         error instanceof GameplayApiError &&
         error.code === "failed-precondition" &&
         error.message === "rematch-no-longer-pending"
       )
-        return;
+        return "superseded";
       throw error;
     }
     token.assertCurrentUser();
-    const session = live();
+    const session = this.liveForInvite(loginUid, inviteId);
     if (
       session &&
       current() &&
@@ -1878,8 +1891,8 @@ export class Connection {
       previous.refreshRematch();
       return false;
     }
-    const ready = commands.prepareRoundEnd();
-    if (!ready) return false;
+    const ready = commands.prepareRoundEnd("propose");
+    if (!ready || !isActive() || end.pending) return false;
     const targetMatchId = `${inviteId}${targetIndex}`;
 
     const operationId = crypto.randomUUID();
@@ -2735,11 +2748,7 @@ export class Connection {
     autojoin: boolean,
     replacement?: InviteMetadataState,
   ): void {
-    const existing =
-      this.live?.context.loginUid === uid &&
-      this.live.context.inviteId === inviteId
-        ? this.live
-        : null;
+    const existing = this.liveForInvite(uid, inviteId);
     if (existing?.deferAdmission()) return;
     const pendingCreation = this.pendingInviteCreation?.inviteId === inviteId;
     const cachedMetadata = replacement ?? existing?.metadataState ?? null;

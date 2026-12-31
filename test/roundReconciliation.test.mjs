@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Game } from "mons-rules";
 import {
+  moveDeliveryStorageKey,
+  readMoveJournal,
+} from "../src/connection/moveJournal.ts";
+import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
+import {
   reconcileJournal,
   reconcileRound,
 } from "../src/connection/roundReconciliation.ts";
@@ -16,6 +21,12 @@ import {
   snapshot,
 } from "./fixtures/inviteSession.ts";
 import { whiteOpening } from "./support/matchScenarios.ts";
+import { orders } from "./support/recoveryOrders.ts";
+import { createTestSession } from "./fixtures/gameSession.mjs";
+import { resignationOutcome } from "../src/game/roundResult.ts";
+
+const { MatchSyncChannel } =
+  await import("../src/connection/matchSyncChannel.ts");
 
 const players = {
   inviteId: "invite",
@@ -323,6 +334,39 @@ test("a weaker rejection received while detached cannot clear a stored invalid p
   assert.equal(h.instance.canSendMove("invite"), true);
 });
 
+for (const reason of ["match-move-illegal", "match-move-finished"]) {
+  test(`a detached ${reason} is saved on wake when storage returns`, async (t) => {
+    const h = recoverySession(t, {});
+    const { submit, ack } = holdNextMove(t, h);
+    await h.open();
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    const delivery = h.events.deliveries.at(-1);
+    assert.ok(delivery);
+    h.instance.detachFromMatchSession();
+    await settle();
+    ack.reject(
+      Object.assign(new Error(reason), { code: "failed-precondition" }),
+    );
+    await settle();
+    h.restoreStorage();
+    h.wake();
+    await settle();
+
+    const journal = readMoveJournal(
+      { storage: h.api.window.sessionStorage },
+      moveDeliveryStorageKey(delivery.scope),
+      (error) => assert.fail(String(error)),
+    );
+    assert.ok(journal?.stored);
+    assert.deepEqual(journal.stored.pending, []);
+    if (reason === "match-move-illegal")
+      assert.equal(journal.stored.rejected, "move");
+    else assert.equal(journal.stored.finished, true);
+    assert.equal(submit.mock.callCount(), 1);
+  });
+}
+
 test("an offline takeback queued before storage returns cannot overwrite a saved rejection", async (t) => {
   const {
     h: offline,
@@ -385,6 +429,211 @@ async function savedUndo({ queuedOpening = false, ending = "none" } = {}) {
     for (const key of records.keys())
       if (key.endsWith(":result")) records.delete(key);
   return { records, terminal };
+}
+
+/** @param {Storage} storage @param {string} prefix */
+function failNextRead(storage, prefix) {
+  const { getItem } = storage;
+  storage.getItem = (key) => {
+    if (!key.includes(prefix)) return getItem(key);
+    storage.getItem = getItem;
+    throw new Error("storage-unavailable");
+  };
+}
+
+test("a single failed admission read cannot erase a saved finish", async (t) => {
+  const { records, terminal } = await savedUndo({ ending: "complete" });
+  const h = recoverySession(
+    t,
+    { records, readMatch: () => hostOpening },
+    "enabled",
+  );
+  failNextRead(h.api.window.sessionStorage, "pending-moves:");
+  await h.open();
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  initialPair(h).channel.onSnapshot(terminal);
+  assert.equal(h.instance.isAwaitingMatchResult(), false);
+  assert.equal(h.instance.canSendMove("invite"), false);
+});
+
+test("an unreadable End Match cannot let an older winner bypass a saved finish", async (t) => {
+  const { records, terminal } = await savedUndo({ ending: "complete" });
+  const h = recoverySession(
+    t,
+    {
+      records,
+      initial: response(snapshot({ revision: 2 })),
+      readMatch: () => ({ ...hostOpening, status: "surrendered" }),
+    },
+    "enabled",
+  );
+  const storage = h.api.window.sessionStorage;
+  const { getItem } = storage;
+  storage.getItem = (key) => {
+    if (key.includes("pending-rematch-ends:")) throw new Error("unavailable");
+    return getItem(key);
+  };
+  await h.open();
+  assert.equal(h.events.updates.length, 0);
+  storage.getItem = getItem;
+  h.wake();
+  await settle();
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  initialPair(h).channel.onSnapshot(terminal);
+  assert.equal(
+    h.instance["live"]?.board.verifiedResult?.revision,
+    terminal.revision,
+  );
+  assert.equal(h.currentMatch()?.status, "active");
+});
+
+test("a corrected final replaces the displayed surrender even when the move history is identical", async (t) => {
+  const { records, terminal } = await savedUndo({ ending: "complete" });
+  const h = recoverySession(t, {
+    records,
+    initial: response(snapshot({ revision: 2 })),
+    readMatch: () => ({ ...hostOpening, status: "surrendered" }),
+  });
+  await h.open();
+  assert.equal(h.currentMatch()?.status, "surrendered");
+  h.restoreStorage();
+  initialPair(h).channel.onSnapshot(terminal);
+  await settle();
+  const pair = h.instance.getCachedHistoricalMatchPair("invite");
+  assert.equal(pair?.hostMatch?.status, "active");
+  assert.equal(pair?.guestMatch?.status, "surrendered");
+  assert.equal(h.currentMatch()?.status, "active");
+});
+
+for (const trigger of [
+  "reconnect",
+  "wake",
+  "snapshot",
+  "End Match",
+  "Play Again",
+]) {
+  test(`a newer saved finish displaces an older displayed winner on ${trigger}`, async (t) => {
+    const { records, terminal } = await savedUndo({ ending: "complete" });
+    const h = recoverySession(t, {
+      records,
+      initial: response(snapshot({ revision: 2 })),
+      readMatch: () => ({ ...hostOpening, status: "surrendered" }),
+    });
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    const propose = t.mock.method(h.api, "proposeRematchViaApi");
+    await h.open();
+    assert.equal(h.instance["live"]?.board.verifiedResult?.revision, 2);
+    const { channel, pair } = initialPair(h);
+    const verify = () => h.instance["live"]?.board.verifiedResult;
+    const moves = h.events.deliveries.at(-1);
+    assert.ok(moves);
+    h.restoreStorage();
+    if (trigger === "reconnect") await h.open();
+    if (trigger === "wake") h.wake();
+    if (trigger === "snapshot") channel.onSnapshot({ ...pair, revision: 3 });
+    if (trigger === "End Match")
+      assert.equal(h.instance.sendEndMatchIndicator(), false);
+    if (trigger === "Play Again")
+      assert.equal(h.instance.sendRematchProposal(), false);
+    await settle();
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(propose.mock.callCount(), 0);
+    const journal = readMoveJournal(
+      { storage: h.api.window.sessionStorage },
+      moveDeliveryStorageKey(moves.scope),
+      (error) => assert.fail(String(error)),
+    );
+    assert.equal(journal?.checkpoint?.revision, terminal.revision);
+    assert.equal(verify()?.revision, undefined);
+    assert.equal(h.instance.isAwaitingMatchResult(), true);
+    const current = initialPair(h).channel;
+    current.onSnapshot({ ...pair, revision: terminal.revision - 1 });
+    assert.equal(verify()?.revision, undefined);
+    current.onSnapshot(terminal);
+    await settle();
+    assert.equal(verify()?.revision, terminal.revision);
+    assert.equal(h.currentMatch()?.status, "active");
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    await settle();
+    assert.equal(end.mock.callCount(), 1);
+  });
+}
+
+for (const { trigger, moves } of [
+  { trigger: "wake" },
+  { trigger: "move preparation" },
+  { trigger: "wake", moves: true },
+  { trigger: "move preparation", moves: true },
+]) {
+  test(`an empty ${moves ? "move journal" : "End Match"} lookup releases the blocked board on ${trigger} without another snapshot`, async (t) => {
+    const records = new Map();
+    if (moves) {
+      const old = recoverySession(
+        t,
+        { records, surrender: () => new Promise(() => {}) },
+        "enabled",
+      );
+      await old.open();
+      assert.equal(old.instance.surrender(), true);
+      assert.equal(old.instance.sendEndMatchIndicator(), true);
+      assert.ok(old.pendingEnd()?.checkpoint);
+    }
+    const h = recoverySession(t, { records: new Map(records) }, "enabled");
+    Object.assign(h.api.navigator, { onLine: false });
+    const restore = blockReads(
+      h,
+      moves ? "pending-moves:" : "pending-rematch-ends:",
+    );
+    await h.open();
+    assert.equal(h.instance.canSendMove("invite"), false);
+    restore();
+    if (trigger === "wake") h.wake();
+    else assert.equal(h.instance.prepareMove("invite"), true);
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 1);
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    assert.equal(h.instance.canSendMove("invite"), true);
+    Object.assign(h.api.navigator, { onLine: true });
+    const { submit, ack } = holdNextMove(t, h);
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    ack.resolve(undefined);
+    await settle();
+  });
+}
+
+for (const action of ["queued undo", "resignation"]) {
+  test(`a failed End Match lookup during storage recovery cannot release a ${action} past a saved finish`, async (t) => {
+    const { records, terminal } = await savedUndo({ ending: "complete" });
+    const h = recoverySession(t, { records, readMatch: () => hostOpening });
+    const { submit } = holdNextMove(t, h);
+    await h.open();
+    if (action === "queued undo") {
+      Object.assign(h.api.navigator, { onLine: false });
+      h.instance.sendMove("z", startFen, "invite");
+      assert.equal(h.currentMatch()?.flatMovesString, firstMove + "-z");
+      Object.assign(h.api.navigator, { onLine: true });
+    }
+    h.restoreStorage();
+    failNextRead(h.api.window.sessionStorage, "pending-rematch-ends:");
+    if (action === "queued undo") h.wake();
+    else assert.equal(h.instance.surrender(), false);
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(h.events.surrenders.length, 0);
+
+    h.wake();
+    await settle();
+    assert.equal(h.instance.isAwaitingMatchResult(), true);
+    initialPair(h).channel.onSnapshot(terminal);
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    assert.equal(h.instance.canSendMove("invite"), false);
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(h.events.surrenders.length, 0);
+  });
 }
 
 /** @param {TestContext} t @param {string} ending */
@@ -495,30 +744,1139 @@ async function offlineOpening(t, revision = 1) {
   return original.records;
 }
 
+for (const { reason, leave } of [
+  { reason: "match-move-illegal" },
+  { reason: "match-invalid" },
+  { reason: "match-move-illegal", leave: true },
+]) {
+  test(`a saved move rejected with ${reason} stays retired after ${leave ? "navigation" : "reconnect"} while storage was unavailable`, async (t) => {
+    const h = recoverySession(t, { records: new Map(await offlineOpening(t)) });
+    const { submit, ack } = holdNextMove(t, h);
+    await h.open();
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    ack.reject(
+      Object.assign(new Error(reason), { code: "failed-precondition" }),
+    );
+    await settle();
+    assert.equal(h.events.bootstrapReads.length, 2);
+    assert.equal(h.instance.canSendMove("invite"), true);
+    if (leave) {
+      h.instance.detachFromMatchSession();
+      await settle();
+      assert.equal(h.instance["journals"]["deliveries"].size, 0);
+    }
+    const retry = holdNextMove(t, h);
+    h.restoreStorage();
+    h.wake();
+    await settle();
+    await h.open();
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(retry.submit.mock.callCount(), 0);
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    const delivery = h.events.deliveries.at(-1);
+    assert.ok(delivery);
+    assert.equal(h.records.has(moveDeliveryStorageKey(delivery.scope)), false);
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    assert.equal(retry.submit.mock.callCount(), 1);
+    retry.ack.resolve(undefined);
+    await settle();
+    assert.equal(h.currentMatch()?.flatMovesString, firstMove);
+  });
+}
+
+test("a deliberate retry made before storage returns survives removal of the old rejected branch", async (t) => {
+  const old = recoverySession(t, {}, "enabled");
+  Object.assign(old.api.navigator, { onLine: false });
+  await old.open();
+  old.instance.sendMove(firstMove, hostOpening.fen, "invite");
+  old.instance.sendMove("z", startFen, "invite");
+  const h = recoverySession(t, { records: new Map(old.records) });
+  const first = holdNextMove(t, h);
+  await h.open();
+  h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+  await settle();
+  first.ack.reject(
+    Object.assign(new Error("match-invalid"), { code: "failed-precondition" }),
+  );
+  await settle();
+  const retry = holdNextMove(t, h);
+  Object.assign(h.api.navigator, { onLine: false });
+  h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+  h.restoreStorage();
+  Object.assign(h.api.navigator, { onLine: true });
+  await h.open();
+  assert.deepEqual(
+    retry.submit.mock.calls.map(
+      ({ arguments: [call] }) => call.flatMovesString,
+    ),
+    [firstMove],
+  );
+  retry.ack.resolve(undefined);
+  await settle();
+  assert.equal(h.currentMatch()?.flatMovesString, firstMove);
+});
+
+for (const reason of ["match-move-illegal", "match-invalid"]) {
+  test(`a detached ${reason} cannot replay the same move from storage`, async (t) => {
+    const h = recoverySession(t, { records: new Map(await offlineOpening(t)) });
+    const { submit, ack } = holdNextMove(t, h);
+    await h.open();
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    h.instance.detachFromMatchSession();
+    ack.reject(
+      Object.assign(new Error(reason), { code: "failed-precondition" }),
+    );
+    await settle();
+    h.restoreStorage();
+    h.wake();
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    const reload = recoverySession(
+      t,
+      { records: new Map(h.records) },
+      "enabled",
+    );
+    const replay = holdNextMove(t, reload);
+    await reload.connect();
+    assert.equal(replay.submit.mock.callCount(), 0);
+    assert.equal(reload.instance.canSendMove("invite"), true);
+  });
+}
+
+for (const saved of ["opening", "empty", "finish"]) {
+  test(`a detached wake retries a failed End Match lookup (${saved})`, async (t) => {
+    const h = recoverySession(
+      t,
+      saved === "opening"
+        ? { records: new Map(await offlineOpening(t)) }
+        : saved === "finish"
+          ? {
+              records: (await savedUndo({ ending: "complete" })).records,
+              readMatch: () => hostOpening,
+            }
+          : {},
+    );
+    const { submit, ack } = holdNextMove(t, h);
+    await h.open();
+    const { channel, pair } = initialPair(h);
+    const gate = Promise.withResolvers();
+    const read = t.mock.method(h.api, "readMatchSyncViaApi", async () => {
+      await gate.promise;
+      return { ok: true, snapshot: { ...pair, revision: 3 } };
+    });
+    h.restoreStorage();
+    failNextRead(h.api.window.sessionStorage, "pending-rematch-ends:");
+    channel.onSnapshot({ ...pair, revision: 2 });
+    h.instance.detachFromMatchSession();
+    await settle();
+    assert.equal(read.mock.callCount(), 0);
+    h.wake();
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(read.mock.callCount(), Number(saved === "opening"));
+    gate.resolve(undefined);
+    ack.resolve(undefined);
+    await settle();
+    assert.deepEqual(
+      submit.mock.calls.map((call) => call.arguments[0].flatMovesString),
+      saved === "opening" ? [firstMove] : [],
+    );
+    assert.equal(h.instance["journals"]["deliveries"].size, 0);
+  });
+}
+
 const otherOpening = whiteOpening(["l10,6;l9,6"]);
+
+for (const [scenario, attempts] of /** @type {const} */ ([
+  ["first", [hostOpening, otherOpening]],
+  ["last", [otherOpening, hostOpening]],
+  [
+    "during a long outage",
+    [
+      hostOpening,
+      ...[3, 4, 5, 6, 7].flatMap((i) =>
+        [-1, 0, 1].map((offset) => whiteOpening([`l10,${i};l9,${i + offset}`])),
+      ),
+    ],
+  ],
+])) {
+  test(`a saved opening rejected ${scenario} stays retired across multiple rejections`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const h = recoverySession(t, { records: new Map(await offlineOpening(t)) });
+    await h.open();
+    const { pair } = initialPair(h);
+    for (const move of attempts) {
+      t.mock.timers.tick(3000);
+      const { submit, ack } = holdNextMove(t, h);
+      h.instance.sendMove(move.flatMovesString, move.fen, "invite");
+      await settle();
+      assert.equal(submit.mock.callCount(), 1);
+      if (move === attempts.at(-1)) h.instance.detachFromMatchSession();
+      ack.reject(
+        Object.assign(new Error("match-move-illegal"), {
+          code: "failed-precondition",
+        }),
+      );
+      await settle();
+    }
+    const retry = holdNextMove(t, h);
+    h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: pair });
+    h.restoreStorage();
+    h.wake();
+    await settle();
+    assert.equal(retry.submit.mock.callCount(), 0);
+    await h.open();
+    assert.equal(retry.submit.mock.callCount(), 0);
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    assert.equal(retry.submit.mock.callCount(), 1);
+    retry.ack.resolve(undefined);
+    await settle();
+  });
+}
+
+/** @param {ReturnType<typeof recoverySession>} h */
+function queueOpeningEnd(h, undo = false) {
+  h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+  if (undo) h.instance.sendMove("z", startFen, "invite");
+  assert.equal(h.instance.surrender(), true);
+  assert.equal(h.instance.sendEndMatchIndicator(), true);
+}
+
+/** @param {TestContext} t */
+async function endWithFullMoveStorage(t, inline = false) {
+  const original = recoverySession(t, {}, "enabled");
+  Object.assign(original.api.navigator, { onLine: false });
+  await original.open();
+  const storage = original.api.window.sessionStorage;
+  const { setItem } = storage;
+  let full = false;
+  storage.setItem = (key, text) => {
+    if (
+      key.includes("pending-moves:") &&
+      (full || (inline && key.endsWith(":result")))
+    )
+      throw new Error("quota");
+    setItem(key, text);
+  };
+  queueOpeningEnd(original);
+  full = true;
+  return original;
+}
+
+for (const longer of ["saved", "local"]) {
+  test(`restoring End Match preserves the ${longer} queued takeback`, async (t) => {
+    const saved = recoverySession(t, {}, "enabled");
+    Object.assign(saved.api.navigator, { onLine: false });
+    await saved.open();
+    queueOpeningEnd(saved, longer === "saved");
+    const local = recoverySession(t, { records: new Map(saved.records) });
+    Object.assign(local.api.navigator, { onLine: false });
+    await local.open();
+    queueOpeningEnd(local, longer === "local");
+    local.restoreStorage();
+    local.wake();
+    await settle();
+    assert.equal(
+      local.pendingEnd()?.operationId,
+      saved.pendingEnd()?.operationId,
+    );
+    assert.equal(local.pendingEnd()?.queuedThrough, firstMove + "-z");
+  });
+}
+
+for (const { scenario, repeat, delayed, disputed } of [
+  { scenario: "one failed read" },
+  { scenario: "unavailable storage" },
+  { scenario: "a disputed bootstrap and a failed move lookup", disputed: true },
+  { scenario: "a second pending resignation", repeat: true, delayed: true },
+  { scenario: "a second confirmed resignation", repeat: true },
+]) {
+  test(`the saved End Match checkpoint prevents stale replay after ${scenario}`, async (t) => {
+    const original = await endWithFullMoveStorage(t);
+    const { pair, channel, guest } = initialPair(original);
+    const final = {
+      ...pair,
+      revision: 3,
+      guestMatch: { ...guest, status: /** @type {const} */ ("surrendered") },
+    };
+    channel.onSnapshot({ ...final, hostMatch: null });
+    const saved = original.pendingEnd();
+    assert.equal(saved?.checkpoint?.recovery, "finish");
+    const h = recoverySession(t, {
+      records: new Map(original.records),
+      surrender: () => (delayed ? new Promise(() => {}) : {}),
+    });
+    if (scenario === "one failed read") {
+      h.restoreStorage();
+      failNextRead(h.api.window.sessionStorage, "pending-rematch-ends:");
+    }
+    if (disputed)
+      servePair(h, whiteOpening([]), { ...guest, fen: scored.guestMatch.fen });
+    const { submit } = holdNextMove(t, h);
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    await h.open();
+    if (repeat) {
+      Object.assign(h.api.navigator, { onLine: false });
+      assert.equal(h.instance.surrender(), true);
+      assert.equal(h.instance.sendEndMatchIndicator(), true);
+      await settle();
+      Object.assign(h.api.navigator, { onLine: true });
+    }
+    assert.equal(submit.mock.callCount(), 0);
+    h.restoreStorage();
+    if (disputed) {
+      assert.equal(h.instance.isAwaitingMatchResult(), true);
+      failNextRead(h.api.window.sessionStorage, "pending-moves:");
+    }
+    h.wake();
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    const live = initialPair(h);
+    live.channel.onSnapshot(live.pair);
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(h.instance.prepareMove("invite"), false);
+    assert.equal(end.mock.callCount(), 0);
+    live.channel.onSnapshot(final);
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(
+      end.mock.calls[0]?.arguments[0].operationId,
+      saved.operationId,
+    );
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+for (const { timing, offline, detached, onlyEndHidden } of [
+  { timing: "on click" },
+  { timing: "while offline", offline: true },
+  { timing: "after leaving", offline: true, detached: true },
+  { timing: "with only the End Match lookup blocked", onlyEndHidden: true },
+  {
+    timing: "with only the End Match lookup blocked while offline",
+    onlyEndHidden: true,
+    offline: true,
+  },
+]) {
+  test(`a fresh close survives restoration of an obsolete resignation ${timing}`, async (t) => {
+    const original = recoverySession(
+      t,
+      { surrender: () => new Promise(() => {}) },
+      "enabled",
+    );
+    await original.open();
+    assert.equal(original.instance.surrender(), true);
+    assert.equal(original.instance.sendEndMatchIndicator(), true);
+    const saved = original.pendingEnd();
+    assert.ok(saved?.afterSurrender);
+    const h = recoverySession(t, {
+      records: new Map(original.records),
+      initial: response(snapshot({ revision: 5 })),
+      readMatch: () => ({ ...hostOpening, status: "surrendered" }),
+    });
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    let restore = h.restoreStorage;
+    if (onlyEndHidden) {
+      h.restoreStorage();
+      restore = blockReads(h, "pending-rematch-ends:");
+    }
+    await h.open();
+    assert.equal(
+      h.instance["live"]?.board.verifiedResult?.hostMatch?.flatMovesString,
+      firstMove,
+    );
+    if (offline) Object.assign(h.api.navigator, { onLine: false });
+    else if (!onlyEndHidden) restore();
+    if (onlyEndHidden) assert.equal(h.instance.sendRematchProposal(), false);
+    assert.equal(h.instance.sendEndMatchIndicator(false), true);
+    const key = rematchEndDeliveryStorageKey(saved);
+    const accepted =
+      h.instance["rematchEndDeliveries"].get(key)?.pending?.operationId;
+    assert.ok(accepted);
+    assert.notEqual(accepted, saved.operationId);
+    if (detached) h.instance.detachFromMatchSession();
+    if (offline || onlyEndHidden) {
+      await settle();
+      assert.equal(end.mock.callCount(), 0);
+      restore();
+      h.wake();
+    }
+    if (offline) {
+      await settle();
+      assert.equal(end.mock.callCount(), 0);
+      assert.equal(h.pendingEnd()?.operationId, accepted);
+      Object.assign(h.api.navigator, { onLine: true });
+      h.wake();
+    }
+    await settle();
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(end.mock.calls[0]?.arguments[0].operationId, accepted);
+    assert.equal(h.pendingEnd(), null);
+    if (!detached) assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+  });
+}
+
+/** @param {TestContext} t */
+async function savedEndWithLaterJournal(t) {
+  const original = recoverySession(t, {}, "enabled");
+  Object.assign(original.api.navigator, { onLine: false });
+  await original.open();
+  queueOpeningEnd(original, true);
+  const storage = original.api.window.sessionStorage;
+  const { setItem } = storage;
+  storage.setItem = (key, text) => {
+    if (key.includes("pending-rematch-ends:")) throw new Error("quota");
+    setItem(key, text);
+  };
+  const { pair, channel, guest } = initialPair(original);
+  const final = {
+    ...pair,
+    revision: 10,
+    hostMatch: hostOpening,
+    guestMatch: { ...guest, status: /** @type {const} */ ("surrendered") },
+  };
+  channel.onSnapshot(final);
+  await settle();
+  assert.equal(original.pendingEnd()?.checkpoint?.revision, 1);
+  const close = new Map(
+    [...original.records].filter(([key]) =>
+      key.includes("pending-rematch-ends:"),
+    ),
+  );
+  assert.equal(close.size, 1);
+  return { records: new Map(original.records), close, pair, guest, final };
+}
+
+for (const mode of [
+  "resignation",
+  "ready",
+  "stale result",
+  "exhausted checks",
+]) {
+  test(`background verification settles a legacy finished journal and close (${mode})`, async (t) => {
+    const exhausted = mode === "exhausted checks";
+    if (exhausted) t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { records, final, close } = await savedEndWithLaterJournal(t);
+    for (const key of records.keys())
+      if (key.endsWith(":result")) records.delete(key);
+    if (mode === "ready" || exhausted) {
+      for (const [key, text] of close) {
+        const saved = JSON.parse(text);
+        delete saved.record.afterSurrender;
+        delete saved.record.checkpoint;
+        delete saved.record.queuedThrough;
+        records.set(key, JSON.stringify(saved));
+      }
+    }
+    const h = recoverySession(
+      t,
+      { records, readMatch: () => hostOpening },
+      "enabled",
+    );
+    const saved = h.pendingEnd();
+    assert.ok(saved);
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    const read = t.mock.method(h.api, "readMatchSyncViaApi", async () => ({
+      ok: true,
+      snapshot: exhausted
+        ? {
+            ...final,
+            revision: 2,
+            guestMatch: { ...final.guestMatch, status: "active" },
+          }
+        : final,
+    }));
+    if (exhausted) {
+      await h.open();
+      for (const delay of [1000, 2000, 4000, 8000]) {
+        t.mock.timers.tick(delay);
+        await settle();
+      }
+      assert.equal(read.mock.callCount(), 4);
+      assert.equal(end.mock.callCount(), 0);
+      initialPair(h).channel.onSnapshot(final);
+      await settle();
+      assert.equal(
+        h.instance["live"]?.board.verifiedResult?.revision,
+        final.revision,
+      );
+      assert.equal(end.mock.callCount(), 1);
+    } else if (mode === "stale result") {
+      read.mock.mockImplementationOnce(async () => ({
+        ok: true,
+        snapshot: { ...final, hostMatch: whiteOpening([]) },
+      }));
+      h.wake();
+      await settle();
+      assert.equal(end.mock.callCount(), 0);
+      assert.equal(h.pendingEnd()?.operationId, saved.operationId);
+    }
+    h.wake();
+    await settle();
+    h.wake();
+    await settle();
+    assert.equal(
+      read.mock.callCount(),
+      exhausted ? 4 : mode === "stale result" ? 2 : 1,
+    );
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(
+      end.mock.calls[0]?.arguments[0].operationId,
+      saved.operationId,
+    );
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+test("a verified result observed during a blocked lookup constrains the next winner", async (t) => {
+  const { close, pair, final } = await savedEndWithLaterJournal(t);
+  const h = recoverySession(t, { records: close }, "enabled");
+  const end = t.mock.method(h.api, "endRematchViaApi");
+  const restore = blockReads(h);
+  await h.open();
+  const { channel } = initialPair(h);
+  channel.onSnapshot(final);
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  restore();
+  channel.onSnapshot({
+    ...pair,
+    revision: 11,
+    hostMatch: { ...whiteOpening([]), status: "surrendered" },
+  });
+  await settle();
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  assert.equal(end.mock.callCount(), 0);
+  channel.onSnapshot({ ...final, revision: 12 });
+  await settle();
+  assert.equal(h.currentMatch()?.flatMovesString, firstMove);
+  assert.equal(end.mock.callCount(), 1);
+});
+
+for (const source of ["partial result", "recent finish"]) {
+  for (const events of orders(["wake", "readmission", "conflicting winner"])) {
+    test(`a saved close respects a ${source} through ${events.join(" → ")}`, async (t) => {
+      const { close, pair, final } = await savedEndWithLaterJournal(t);
+      const h = recoverySession(t, { records: close });
+      const end = t.mock.method(h.api, "endRematchViaApi");
+      Object.assign(h.api.navigator, { onLine: false });
+      const partial = source === "partial result";
+      if (partial) h.restoreStorage();
+      const restore = partial ? blockReads(h) : h.restoreStorage;
+      await h.open();
+      initialPair(h).channel.onSnapshot(
+        partial ? { ...final, hostMatch: null } : final,
+      );
+      await settle();
+      if (!partial) {
+        h.instance.detachFromMatchSession();
+        await settle();
+        assert.equal(h.instance["journals"]["deliveries"].size, 0);
+      }
+      const stale = { ...pair, revision: 2 };
+      const bootstrap = h.api.readGameBootstrapViaApi;
+      h.api.readGameBootstrapViaApi = async (...args) => ({
+        ...(await bootstrap(...args)),
+        match: stale,
+      });
+      h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: stale });
+      if (!partial) await h.open();
+      const saved = h.pendingEnd();
+      assert.ok(saved);
+      restore();
+      Object.assign(h.api.navigator, { onLine: true });
+      for (const event of events) {
+        if (event === "wake") h.wake();
+        else if (event === "readmission") await h.open();
+        else
+          initialPair(h).channel.onSnapshot({
+            ...pair,
+            revision: partial ? 3 : 11,
+            hostMatch: { ...whiteOpening([]), status: "surrendered" },
+          });
+        await settle();
+        assert.equal(end.mock.callCount(), 0, event);
+        assert.equal(h.instance.canSendMove("invite"), false, event);
+        assert.equal(h.instance.isAwaitingMatchResult(), true, event);
+        assert.equal(h.pendingEnd()?.operationId, saved.operationId, event);
+      }
+      initialPair(h).channel.onSnapshot({ ...final, revision: 12 });
+      await settle();
+      assert.equal(h.instance.isAwaitingMatchResult(), false);
+      assert.equal(h.currentMatch()?.flatMovesString, firstMove);
+      assert.equal(h.currentMatch()?.status, "active");
+      assert.equal(end.mock.callCount(), 1);
+      assert.equal(
+        end.mock.calls[0]?.arguments[0].operationId,
+        saved.operationId,
+      );
+      assert.equal(h.pendingEnd(), null);
+    });
+  }
+}
+
+for (const events of orders(["wake", "snapshot", "ack"])) {
+  test(`empty storage preserves a move before resignation through ${events.join(" → ")}`, async (t) => {
+    const h = recoverySession(t, {});
+    const { submit, ack } = holdNextMove(t, h);
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    await h.open();
+    const { channel, pair } = initialPair(h);
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    await settle();
+    assert.equal(h.instance.surrender(), true);
+    const completion = h.instance.finishMatch();
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    await settle();
+    h.restoreStorage();
+    let confirmed = false;
+    for (const event of events) {
+      if (event === "wake") h.wake();
+      else if (event === "snapshot")
+        channel.onSnapshot({ ...pair, revision: 2 });
+      else {
+        ack.resolve(undefined);
+        confirmed = true;
+      }
+      await settle();
+      assert.equal(submit.mock.callCount(), 1, event);
+      assert.equal(h.events.surrenders.length, Number(confirmed), event);
+      assert.ok(end.mock.callCount() <= Number(confirmed), event);
+    }
+    await completion;
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+/** @param {ReturnType<typeof recoverySession>} h */
+function observeResultControls(h) {
+  const session = createTestSession();
+  session.openInvite(false);
+  session.beginConnection(true);
+  session.boardView.installLiveMatch("invite");
+  session.completeConnection();
+  const controls = { waiting: false, retry: false };
+  session.bindControls({
+    getCurrentSessionId: () => 1,
+    isAwaitingMatchResult: () => h.instance.isAwaitingMatchResult(),
+    isSeriesEnded: () => false,
+    updateGameControlsContext(context, facts) {
+      controls.waiting = context.isAwaitingMatchResult;
+      controls.retry = controls.waiting && facts.matchRepairStalled;
+    },
+  });
+  h.api.didDeferMatchResult = () => session.deferResult();
+  h.api.setMatchRepairStalled = (stalled) =>
+    session.setMatchRepairStalled(stalled);
+  const receive = h.api.didReceiveMatchUpdates;
+  h.api.didReceiveMatchUpdates = (update, active) => {
+    if (!receive(update, active)) return false;
+    session.finishRound(
+      resignationOutcome(
+        update.snapshot.hostMatch?.status === "surrendered" ? "white" : "black",
+      ),
+    );
+    session.confirmResult();
+    return true;
+  };
+  return { session, controls };
+}
+
+test("an unchanged winner stays visible while only the End Match key is unreadable", async (t) => {
+  const h = recoverySession(
+    t,
+    {
+      initial: response(snapshot({ revision: 5 })),
+      readMatch: () => ({ ...hostOpening, status: "surrendered" }),
+    },
+    "enabled",
+  );
+  const end = t.mock.method(h.api, "endRematchViaApi");
+  const restore = blockReads(h, "pending-rematch-ends:");
+  const { session } = observeResultControls(h);
+  await h.open();
+  assert.equal(session.isGameOver, true);
+  const { channel, pair } = initialPair(h);
+  channel.onSnapshot({ ...pair, revision: 6 });
+  assert.equal(session.isGameOver, true);
+  assert.equal(h.instance.sendRematchProposal(), false);
+  assert.equal(h.instance.sendEndMatchIndicator(false), true);
+  await settle();
+  assert.equal(end.mock.callCount(), 0);
+  restore();
+  h.wake();
+  await settle();
+  assert.equal(end.mock.callCount(), 1);
+});
+
+for (const terminalAtStart of [false, true]) {
+  const actions = terminalAtStart
+    ? ["End Match", "Play Again"]
+    : ["move", "surrender"];
+  for (const trigger of ["snapshot", "wake", ...actions]) {
+    test(`a partially readable stored finish reaches the retry UI from a ${terminalAtStart ? "finished" : "playing"} board on ${trigger}`, async (t) => {
+      const { records, terminal } = await savedUndo({ ending: "complete" });
+      const h = recoverySession(t, {
+        records,
+        readMatch: () =>
+          terminalAtStart
+            ? { ...hostOpening, status: "surrendered" }
+            : hostOpening,
+      });
+      const { session, controls } = observeResultControls(h);
+      const reads = t.mock.method(h.api, "readMatchSyncViaApi");
+      await h.open();
+      assert.equal(session.isGameOver, terminalAtStart);
+      h.restoreStorage();
+      const restore = blockReads(h, ":result");
+      const { channel, pair } = initialPair(h);
+      if (trigger === "snapshot") channel.onSnapshot({ ...pair, revision: 3 });
+      if (trigger === "wake") h.wake();
+      if (trigger === "move")
+        assert.equal(h.instance.prepareMove("invite"), false);
+      if (trigger === "surrender") assert.equal(h.instance.surrender(), false);
+      if (trigger === "End Match")
+        assert.equal(h.instance.sendEndMatchIndicator(), false);
+      if (trigger === "Play Again")
+        assert.equal(h.instance.sendRematchProposal(), false);
+      assert.equal(session.isGameOver, false);
+      assert.deepEqual(controls, { waiting: true, retry: true });
+      h.instance.retryMatchResult();
+      await settle();
+      assert.equal(reads.mock.callCount(), 0);
+      assert.deepEqual(controls, { waiting: true, retry: true });
+      restore();
+      h.instance.retryMatchResult();
+      assert.deepEqual(controls, { waiting: true, retry: false });
+      channel.onSnapshot(terminal);
+      await settle();
+      assert.equal(session.isGameOver, true);
+      assert.deepEqual(controls, { waiting: false, retry: false });
+    });
+  }
+}
+
+/** @param {ReturnType<typeof recoverySession>} h */
+async function openWithHealthySocket(h) {
+  /** @type {import("../src/connection/socketChannel.ts").SocketFeedListener<import("@mons/shared/match-sync").MatchSyncUpdate> | undefined} */
+  let feed;
+  h.api.MatchSyncChannel = class extends MatchSyncChannel {
+    /** @param {ConstructorParameters<typeof MatchSyncChannel>[0]} options */
+    constructor(options) {
+      super({
+        ...options,
+        now: () => Date.now(),
+        feed(listener) {
+          feed = listener;
+          listener.onAttach();
+          return () => {};
+        },
+      });
+    }
+  };
+  await h.open();
+  /** @param {import("@mons/shared/match-sync").MatchSyncSnapshot} snapshot */
+  return (snapshot) => {
+    assert.ok(feed);
+    feed.onMessage(
+      { schemaVersion: 1, type: "snapshot", snapshot },
+      () => true,
+    );
+  };
+}
+
+for (const trigger of ["socket echo", "local retry"]) {
+  test(`paired startup recovers a missing End Match lookup on ${trigger}`, async (t) => {
+    const h = recoverySession(t, {}, "enabled");
+    const restore = blockReads(h, "pending-rematch-ends:");
+    const reads = t.mock.method(h.api, "readMatchSyncViaApi");
+    const { controls } = observeResultControls(h);
+    const emit = await openWithHealthySocket(h);
+    const pair = h.instance["live"]?.board.snapshot;
+    assert.ok(pair);
+    assert.equal(h.instance.canSendMove("invite"), false);
+    assert.deepEqual(controls, { waiting: true, retry: true });
+    restore();
+    if (trigger === "socket echo") emit(pair);
+    else h.instance.retryMatchResult();
+    await settle();
+    assert.equal(h.events.updates.length, 1);
+    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.deepEqual(controls, { waiting: false, retry: false });
+    assert.equal(reads.mock.callCount(), 0);
+  });
+}
+
+test("a recovered queue waits for a current pair and releases input after confirmation", async (t) => {
+  const records = new Map(await offlineOpening(t, 8));
+  const h = recoverySession(t, { records }, "enabled");
+  const restore = blockReads(h, ":result");
+  const { submit, ack } = holdNextMove(t, h);
+  await h.open();
+  const { channel, pair } = initialPair(h);
+  restore();
+  h.instance.retryMatchResult();
+  await settle();
+  assert.equal(channel.needsBoardRepair?.(), true);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  assert.equal(submit.mock.callCount(), 0);
+  channel.onSnapshot({ ...pair, revision: 9 });
+  await settle();
+  assert.equal(submit.mock.callCount(), 1);
+  ack.resolve(undefined);
+  await settle();
+  assert.equal(h.instance.isAwaitingMatchResult(), false);
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.equal(channel.needsBoardRepair?.(), false);
+});
+
+test("takeback preparation during a transient checkpoint failure preserves the original move retry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const records = new Map(await offlineOpening(t));
+  /** @type {string[]} */
+  const submitted = [];
+  const h = recoverySession(
+    t,
+    {
+      records,
+      submitMove: async ({ inviteId, matchId, playerId, flatMovesString }) => {
+        submitted.push(flatMovesString);
+        if (submitted.length === 1) throw new Error("network-unavailable");
+        return {
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        };
+      },
+    },
+    "enabled",
+  );
+  const restore = blockReads(h);
+  const emit = await openWithHealthySocket(h);
+  const pair = h.instance["live"]?.board.snapshot;
+  assert.ok(pair);
+  emit(pair);
+  h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+  await settle();
+  assert.deepEqual(submitted, [firstMove]);
+  restore();
+  failNextRead(h.api.window.sessionStorage, ":result");
+  assert.equal(h.instance.prepareMove("invite"), false);
+  h.instance.prepareMove("invite");
+  await settle();
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.deepEqual(submitted, [firstMove, firstMove]);
+  assert.equal(h.events.deliveries.at(-1)?.hasPendingMoves, false);
+  assert.equal(h.instance.canSendMove("invite"), true);
+});
+
+for (const first of ["network", "storage"]) {
+  test(`Retry stays available when ${first} access recovers first`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const { records, terminal } = await savedUndo({ ending: "complete" });
+    const h = recoverySession(t, { records, readMatch: () => hostOpening });
+    const { controls } = observeResultControls(h);
+    const partial = { ...terminal, hostMatch: null, revision: 2 };
+    const read = t.mock.method(h.api, "readMatchSyncViaApi", async () => ({
+      ok: true,
+      snapshot: partial,
+    }));
+    const emit = await openWithHealthySocket(h);
+    emit(partial);
+    for (let i = 0; i < 18; i++) {
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    assert.deepEqual(controls, { waiting: true, retry: true });
+    const before = read.mock.callCount();
+    h.restoreStorage();
+    const restore = blockReads(h, ":result");
+    if (first === "network") {
+      emit(terminal);
+      for (let i = 0; i < 120; i++) {
+        t.mock.timers.tick(1000);
+        await settle();
+      }
+      assert.equal(read.mock.callCount(), before);
+      assert.deepEqual(controls, { waiting: true, retry: true });
+      restore();
+      h.instance.retryMatchResult();
+    } else {
+      h.wake();
+      await settle();
+      restore();
+      h.instance.retryMatchResult();
+      await settle();
+      assert.deepEqual(controls, { waiting: true, retry: true });
+      read.mock.mockImplementation(async () => ({
+        ok: /** @type {const} */ (true),
+        snapshot: terminal,
+      }));
+      h.instance.retryMatchResult();
+    }
+    await settle();
+    assert.deepEqual(controls, { waiting: false, retry: false });
+  });
+}
+
+for (const blocked of ["move lookup", "server result"]) {
+  test(`healthy socket snapshot budget while waiting for ${blocked}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const local = blocked === "move lookup";
+    const { records, close, pair, final } = await savedEndWithLaterJournal(t);
+    if (!local) for (const key of close.keys()) records.delete(key);
+    const h = recoverySession(t, { records }, "enabled");
+    const restore = local ? blockReads(h) : () => {};
+    const { controls } = observeResultControls(h);
+    const read = t.mock.method(h.api, "readMatchSyncViaApi", async () => ({
+      ok: true,
+      snapshot: pair,
+    }));
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    const emit = await openWithHealthySocket(h);
+    emit(pair);
+    await settle();
+    for (let i = 0; i < 120; i++) {
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    const count = read.mock.callCount();
+    if (local) {
+      assert.equal(count, 0);
+      assert.equal(h.events.bootstrapReads.length, 1);
+      assert.equal(h.events.matchReads.length, 1);
+    } else {
+      assert.ok(
+        count > 0 && count <= 7,
+        `${count} repair reads in two minutes`,
+      );
+      assert.deepEqual(controls, { waiting: true, retry: true });
+    }
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(h.instance.canSendMove("invite"), false);
+    restore();
+    emit(final);
+    await settle();
+    assert.equal(h.instance.isAwaitingMatchResult(), false);
+    assert.deepEqual(controls, { waiting: false, retry: false });
+    assert.equal(end.mock.callCount(), Number(local));
+  });
+}
+
+for (const disputed of [false, true]) {
+  test(`a failed move lookup during End Match restoration cannot release an older winner${disputed ? " after a disputed bootstrap" : ""}`, async (t) => {
+    const { records, pair, guest, final } = await savedEndWithLaterJournal(t);
+    const h = recoverySession(t, { records });
+    if (disputed)
+      servePair(h, whiteOpening([]), { ...guest, fen: scored.guestMatch.fen });
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    await h.open();
+    assert.equal(h.instance.isAwaitingMatchResult(), disputed);
+    h.restoreStorage();
+    failNextRead(h.api.window.sessionStorage, "pending-moves:");
+    initialPair(h).channel.onSnapshot({
+      ...pair,
+      revision: 2,
+      hostMatch: { ...whiteOpening([]), status: "surrendered" },
+    });
+    await settle();
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(h.instance["live"]?.board.verifiedResult?.revision, undefined);
+    assert.equal(h.pendingEnd()?.afterSurrender, true);
+    initialPair(h).channel.onSnapshot(final);
+    await settle();
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(h.pendingEnd(), null);
+    assert.equal(h.currentMatch()?.status, "active");
+  });
+}
+
+for (const { phase, active, checkpoint } of [
+  { phase: "reconnect", active: true },
+  { phase: "reconnect" },
+  { phase: "startup" },
+  { phase: "reconnect", checkpoint: true },
+  { phase: "startup", checkpoint: true },
+  { phase: "background recovery", checkpoint: true },
+]) {
+  test(`${phase} holds a restored End Match and stale ${active ? "play" : "finish"} until the ${checkpoint ? "result checkpoint" : "move journal"} is readable`, async (t) => {
+    const { records, pair, final } = await savedEndWithLaterJournal(t);
+    const h = recoverySession(t, { records });
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    const { submit } = holdNextMove(t, h);
+    if (phase === "reconnect") await h.open();
+    h.restoreStorage();
+    const restore = blockReads(h, checkpoint ? ":result" : "pending-moves:");
+    const older = {
+      ...pair,
+      revision: 2,
+      hostMatch: active
+        ? hostOpening
+        : { ...hostOpening, status: /** @type {const} */ ("surrendered") },
+    };
+    const bootstrap = h.api.readGameBootstrapViaApi;
+    h.api.readGameBootstrapViaApi = async (...args) => ({
+      ...(await bootstrap(...args)),
+      match: older,
+    });
+    h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: older });
+    const background = phase === "background recovery";
+    if (background) {
+      h.wake();
+      await settle();
+    } else await h.open();
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(h.pendingEnd()?.afterSurrender, true);
+    assert.equal(h.instance["live"]?.board.verifiedResult?.revision, undefined);
+    if (!background) assert.equal(h.instance.prepareMove("invite"), false);
+    restore();
+    h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: final });
+    if (background) h.wake();
+    else initialPair(h).channel.onSnapshot(final);
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+/** @param {TestContext} t */
+async function hiddenEndAfterPartialResult(t) {
+  const original = recoverySession(
+    t,
+    { surrender: () => new Promise(() => {}) },
+    "enabled",
+  );
+  await original.open();
+  assert.equal(original.instance.surrender(), true);
+  assert.equal(original.instance.sendEndMatchIndicator(), true);
+  const { channel, pair, guest } = initialPair(original);
+  const final = {
+    ...pair,
+    revision: 3,
+    guestMatch: { ...guest, status: /** @type {const} */ ("surrendered") },
+  };
+  channel.onSnapshot({ ...final, hostMatch: null });
+  const h = recoverySession(t, { records: new Map(original.records) });
+  await h.open();
+  return { h, pair, final };
+}
+
+for (const failedRead of [false, true]) {
+  test(`a missing guest during End Match restoration cannot release a queued takeback${failedRead ? " after a failed journal read" : ""}`, async (t) => {
+    const { h, pair, final } = await hiddenEndAfterPartialResult(t);
+    const { submit } = holdNextMove(t, h);
+    const end = t.mock.method(h.api, "endRematchViaApi");
+    Object.assign(h.api.navigator, { onLine: false });
+    h.instance.sendMove(firstMove, hostOpening.fen, "invite");
+    h.instance.sendMove("z", startFen, "invite");
+    assert.equal(h.currentMatch()?.flatMovesString, firstMove + "-z");
+    Object.assign(h.api.navigator, { onLine: true });
+    h.restoreStorage();
+    if (failedRead) failNextRead(h.api.window.sessionStorage, "pending-moves:");
+    const { channel } = initialPair(h);
+    channel.onSnapshot({
+      ...pair,
+      revision: 2,
+      guestPlayerId: null,
+      guestMatch: null,
+    });
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(h.events.bootstrapReads.length, 1);
+    channel.onSnapshot(final);
+    await settle();
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+for (const trigger of [
+  "wake",
+  "snapshot",
+  "missing guest",
+  "input",
+  "input after a failed wake",
+]) {
+  test(`a recovered End Match without queued moves blocks stale play on ${trigger}`, async (t) => {
+    const { h, pair } = await hiddenEndAfterPartialResult(t);
+    h.restoreStorage();
+    if (trigger === "input after a failed wake") {
+      failNextRead(h.api.window.sessionStorage, "pending-rematch-ends:");
+      h.wake();
+    }
+    if (trigger === "wake") h.wake();
+    if (trigger === "snapshot")
+      initialPair(h).channel.onSnapshot({ ...pair, revision: 2 });
+    if (trigger === "missing guest") {
+      const live = initialPair(h);
+      live.channel.onSnapshot({
+        ...pair,
+        revision: 2,
+        guestPlayerId: null,
+        guestMatch: null,
+      });
+      assert.equal(h.instance.prepareMove("invite"), false);
+      live.channel.onSnapshot({ ...pair, revision: 3 });
+    }
+    if (trigger.startsWith("input"))
+      assert.equal(h.instance.prepareMove("invite"), false);
+    await settle();
+    assert.equal(h.instance.isAwaitingMatchResult(), true);
+    assert.equal(h.instance.canSendMove("invite"), false);
+    assert.equal(h.pendingEnd()?.checkpoint?.revision, 3);
+  });
+}
+
+test("same-login replacement keeps a restored checkpoint until the board catches up", async (t) => {
+  const original = recoverySession(
+    t,
+    {
+      initial: response(snapshot({ revision: 5 })),
+      readMatch: () => hostOpening,
+      surrender: () => new Promise(() => {}),
+    },
+    "enabled",
+  );
+  await original.open();
+  assert.equal(original.instance.surrender(), true);
+  assert.equal(original.instance.sendEndMatchIndicator(), true);
+  assert.equal(original.pendingEnd()?.checkpoint?.hostMoves, firstMove);
+  const h = recoverySession(t, { records: new Map(original.records) });
+  t.after(h.instance.subscribeToAuthChanges(() => {}));
+  h.api.readMatchSyncViaApi = () => new Promise(() => {});
+  await h.open();
+  const { channel, pair } = initialPair(h);
+  h.restoreStorage();
+  h.wake();
+  await settle();
+  assert.equal(h.instance.canSendMove("invite"), false);
+  h.authChange({ uid: "login", generation: "replacement" });
+  await settle();
+  channel.onSnapshot({ ...pair, revision: 2 });
+  assert.equal(h.instance.prepareMove("invite"), false);
+  channel.onSnapshot({ ...pair, revision: 6, hostMatch: hostOpening });
+  assert.equal(h.instance.canSendMove("invite"), true);
+});
 
 for (const inline of [false, true]) {
   for (const wake of [false, true]) {
     test(`a stale ${wake ? "wake" : "reload"} preserves the disputed result and ${inline ? "inline" : "split"} move journal`, async (t) => {
       t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-      const original = recoverySession(t, {}, "enabled");
-      Object.assign(original.api.navigator, { onLine: false });
-      await original.open();
-      const storage = original.api.window.sessionStorage;
-      const { setItem } = storage;
-      let full = false;
-      storage.setItem = (key, text) => {
-        if (
-          key.includes("pending-moves:") &&
-          (full || (inline && key.endsWith(":result")))
-        )
-          throw new Error("quota");
-        setItem(key, text);
-      };
-      original.instance.sendMove(firstMove, hostOpening.fen, "invite");
-      assert.equal(original.instance.surrender(), true);
-      assert.equal(original.instance.sendEndMatchIndicator(), true);
-      full = true;
+      const original = await endWithFullMoveStorage(t, inline);
       const { pair, channel, guest } = initialPair(original);
       channel.onSnapshot({
         ...pair,
@@ -564,11 +1922,11 @@ for (const inline of [false, true]) {
 }
 
 /** @param {ReturnType<typeof recoverySession>} h */
-function blockMoveReads(h) {
+function blockReads(h, fragment = "pending-moves:") {
   const storage = h.api.window.sessionStorage;
   const { getItem } = storage;
   storage.getItem = (key) => {
-    if (key.includes("pending-moves:")) throw new Error("storage-unavailable");
+    if (key.includes(fragment)) throw new Error("storage-unavailable");
     return getItem(key);
   };
   return () => {
@@ -589,7 +1947,7 @@ for (const trigger of ["snapshot", "move preparation", "wake"]) {
       },
       "enabled",
     );
-    const restore = blockMoveReads(h);
+    const restore = blockReads(h);
     const { submit } = holdNextMove(t, h);
     await h.open();
     restore();
@@ -705,6 +2063,29 @@ for (const ending of ["complete", "partial", "none"]) {
     assert.equal(channel.awaitingCorrection?.(), false);
   });
 }
+
+test("a failed checkpoint lookup cannot apply the previous guest's finish to a replacement", async (t) => {
+  const { records } = await savedUndo({ ending: "complete" });
+  const h = recoverySession(
+    t,
+    {
+      records,
+      initial: response(snapshot({ guestId: "replacement", revision: 12 })),
+    },
+    "enabled",
+  );
+  const restore = blockReads(h, ":result");
+  await h.open();
+  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  const { channel, pair } = initialPair(h);
+  restore();
+  channel.onSnapshot({ ...pair, revision: 12 });
+  await settle();
+  assert.equal(h.instance.isAwaitingMatchResult(), false);
+  assert.equal(h.instance.canSendMove("invite"), true);
+  assert.equal(h.currentMatch()?.flatMovesString, "");
+});
 
 for (const ending of ["legacy", "partial", "read-only partial"]) {
   test(`an unverified ${ending} finish cannot release Play Again after canceling an offline surrender`, async (t) => {
@@ -919,7 +2300,7 @@ for (const action of ["Play Again", "End Match"]) {
   test(`${action} preserves a confirmed surrender when a conflicting saved opening becomes readable`, async (t) => {
     const records = new Map(await offlineOpening(t));
     const h = recoverySession(t, { records }, "enabled");
-    const restore = blockMoveReads(h);
+    const restore = blockReads(h);
     Object.assign(h.api.navigator, { onLine: false });
     await h.open();
     h.instance.sendMove(
@@ -1055,7 +2436,7 @@ test("a second storage outage cannot unblock a conflicting opening during readmi
   const { submit, ack } = holdNextMove(t, h);
   h.restoreStorage();
   assert.equal(h.instance.prepareMove("invite"), false);
-  const restore = blockMoveReads(h);
+  const restore = blockReads(h);
   h.instance.sendMove("z", startFen, "invite");
   assert.equal(h.instance.surrender(), false);
   await settle();
@@ -1598,17 +2979,6 @@ test("only a newer verified position can clear a suspected score, and it cannot 
   );
 });
 
-/** @template T @param {T[]} values @returns {T[][]} */
-function orders(values) {
-  if (!values.length) return [[]];
-  return values.flatMap((value, index) =>
-    orders(values.filter((_, i) => i !== index)).map((rest) => [
-      value,
-      ...rest,
-    ]),
-  );
-}
-
 for (const final of [corrected, { ...players, ...scored, revision: 5 }]) {
   test(`all delivery orders converge on the verified ${final.guestMatch.status === "surrendered" ? "surrender" : "score"}`, () => {
     const start = reconcileRound(opening);
@@ -1997,7 +3367,7 @@ for (const trigger of ["partial snapshot", "wake"]) {
       { initial, records: new Map(prior.records) },
       "enabled",
     );
-    const restore = blockMoveReads(h);
+    const restore = blockReads(h);
     servePair(h, before.hostMatch, before.guestMatch);
     const { ack, submit } = holdNextMove(t, h);
     const end = t.mock.method(h.api, "endRematchViaApi");
@@ -2026,6 +3396,75 @@ for (const trigger of ["partial snapshot", "wake"]) {
     assert.equal(h.pendingEnd(), null);
   });
 }
+
+test("an older End Match checkpoint cannot hide the opponent's move confirmed while detached", async (t) => {
+  const { guestMatch: white, hostMatch: black } = manaTurn(4);
+  const moves = white.flatMovesString.split("-");
+  const last = moves.pop();
+  assert.ok(last);
+  const h = recoverySession(
+    t,
+    {
+      readMatch: () => whiteOpening(moves),
+      surrender: () => new Promise(() => {}),
+    },
+    "enabled",
+  );
+  holdNextMove(t, h);
+  const end = t.mock.method(h.api, "endRematchViaApi");
+  await h.open();
+  const { pair } = initialPair(h);
+  const stale = { ...pair, hostMatch: white, revision: 2 };
+  const newer = { ...stale, guestMatch: black, revision: 3 };
+  h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: newer });
+  h.instance.sendMove(last, white.fen, "invite");
+  assert.equal(h.instance.surrender(), true);
+  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  const retained = h.pendingEnd()?.checkpoint;
+  assert.ok(retained);
+  await settle();
+  h.instance.detachFromMatchSession();
+  await settle();
+  assert.equal(
+    h.events.deliveries[0]?.lastProgress?.guestMoves,
+    black.flatMovesString,
+  );
+  assert.equal(h.pendingEnd()?.checkpoint?.guestMoves, black.flatMovesString);
+  const earlier = {
+    retained,
+    observedRevision: -1,
+    recovery: null,
+    progress: null,
+  };
+  assert.equal(
+    reconcileRound(stale, earlier, h.events.deliveries[0]).kind,
+    "stale",
+  );
+
+  const bootstrap = h.api.readGameBootstrapViaApi;
+  h.api.readGameBootstrapViaApi = async (...args) => ({
+    ...(await bootstrap(...args)),
+    match: stale,
+  });
+  await h.open();
+  const { channel, guest } = initialPair(h);
+  channel.onSnapshot({
+    ...stale,
+    revision: 4,
+    guestMatch: { ...guest, status: "surrendered" },
+  });
+  await settle();
+  assert.equal(end.mock.callCount(), 0);
+  assert.ok(h.pendingEnd());
+  channel.onSnapshot({
+    ...newer,
+    revision: 5,
+    guestMatch: { ...black, status: "surrendered" },
+  });
+  await settle();
+  assert.equal(end.mock.callCount(), 1);
+  assert.equal(h.pendingEnd(), null);
+});
 
 test("a verified background ending releases End Match without another resignation or read", async (t) => {
   const { original: h, pair, moved, ack } = await pendingOpening();
@@ -2232,6 +3671,141 @@ async function queuedWinningEnd(partial = false) {
   original.authChange(null);
   original.instance.detachFromMatchSession();
   return { initial, records, before, final };
+}
+
+/** @param {TestContext} t */
+async function winningMoveRecovery(t) {
+  const { initial, records, before, final } = await queuedWinningEnd();
+  const h = recoverySession(t, {
+    initial,
+    records,
+    readMatch: () => before.hostMatch,
+  });
+  const { submit, ack } = holdNextMove(t, h);
+  const end = t.mock.method(h.api, "endRematchViaApi");
+  const match = { ...players, ...before, revision: 10 };
+  const bootstrap = h.api.readGameBootstrapViaApi;
+  h.api.readGameBootstrapViaApi = async (...args) => ({
+    ...(await bootstrap(...args)),
+    match,
+  });
+  h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: match });
+  const last = final.hostMatch.flatMovesString.split("-").at(-1);
+  assert.ok(last);
+  const play = () => h.instance.sendMove(last, final.hostMatch.fen, "invite");
+  return { h, submit, ack, end, before, final, play };
+}
+
+for (const trigger of [
+  "startup",
+  "wake",
+  "reconnect",
+  "background",
+  "socket recovery",
+  "move preparation",
+]) {
+  test(`a restored close waits for an unreadable winning move on ${trigger}`, async (t) => {
+    const { h, submit, ack, end, final } = await winningMoveRecovery(t);
+    const read = t.mock.method(h.api, "readMatchSnapshotViaApi");
+    if (trigger === "wake" || trigger === "reconnect") await h.open();
+    h.restoreStorage();
+    const restore = blockReads(h);
+    const saved = h.pendingEnd();
+    assert.ok(saved && !saved.checkpoint && saved.cancelPending === false);
+    if (trigger === "background" || trigger === "wake") h.wake();
+    else await h.open();
+    await settle();
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal(read.mock.callCount(), 0);
+    assert.equal(h.pendingEnd()?.operationId, saved.operationId);
+    if (trigger !== "background")
+      assert.equal(h.instance.prepareMove("invite"), false);
+    restore();
+    if (trigger === "socket recovery") {
+      const { channel, pair } = initialPair(h);
+      channel.onSnapshot({ ...pair, revision: 11 });
+    } else if (trigger === "move preparation") h.instance.prepareMove("invite");
+    else h.wake();
+    await settle();
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(
+      submit.mock.calls[0]?.arguments[0].flatMovesString,
+      final.hostMatch.flatMovesString,
+    );
+    ack.resolve(undefined);
+    await settle();
+    if (trigger === "socket recovery") {
+      h.instance.detachFromMatchSession();
+      await settle();
+    }
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(
+      end.mock.calls[0]?.arguments[0].operationId,
+      saved.operationId,
+    );
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+for (const recovery of ["wake", "reconnect", "navigation", "fresh close"]) {
+  test(`rejecting a winning move retires its hidden close on ${recovery}`, async (t) => {
+    const { h, submit, ack, end, before, play } = await winningMoveRecovery(t);
+    await h.open();
+    play();
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    ack.reject(
+      Object.assign(new Error("match-move-illegal"), {
+        code: "failed-precondition",
+      }),
+    );
+    await settle();
+    if (recovery === "navigation") {
+      h.instance.detachFromMatchSession();
+      await settle();
+    }
+    if (recovery === "fresh close") {
+      initialPair(h).channel.onSnapshot({
+        ...players,
+        ...before,
+        revision: 12,
+        guestMatch: { ...before.guestMatch, status: "surrendered" },
+      });
+      Object.assign(h.api.navigator, { onLine: false });
+      assert.equal(h.instance.sendEndMatchIndicator(), true);
+      Object.assign(h.api.navigator, { onLine: true });
+    }
+    h.restoreStorage();
+    if (recovery === "reconnect" || recovery === "navigation") await h.open();
+    h.wake();
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(end.mock.callCount(), Number(recovery === "fresh close"));
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+for (const empty of [true, false]) {
+  test(`restoring ${empty ? "empty storage" : "the same queued win"} keeps the winning move in flight while End Match waits`, async (t) => {
+    const { h, submit, ack, end, play } = await winningMoveRecovery(t);
+    if (empty) h.records.clear();
+    await h.open();
+    play();
+    void h.instance.finishMatch().catch(() => {});
+    if (empty) assert.equal(h.instance.sendEndMatchIndicator(), true);
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    h.restoreStorage();
+    h.wake();
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(end.mock.callCount(), 0);
+    ack.resolve(undefined);
+    await settle();
+    assert.equal(end.mock.callCount(), 1);
+  });
 }
 
 test("a verified reconnect keeps the winning move in flight while End Match waits", async (t) => {

@@ -8,7 +8,14 @@ import {
   snapshot,
 } from "./fixtures/inviteSession.ts";
 import { required } from "./fixtures/canonicalData.mjs";
+import {
+  canonicalScoreMatchPair,
+  manaTurn,
+} from "./fixtures/completedMatchPair.mjs";
+import { getTrustedGameFromMatchPair } from "../src/game/historicalMatchModels.ts";
 import { whiteOpening } from "./support/matchScenarios.ts";
+import { orders } from "./support/recoveryOrders.ts";
+import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
 
 const { MatchSyncChannel } =
   await import("../src/connection/matchSyncChannel.ts");
@@ -39,12 +46,442 @@ function useSocket(h) {
     );
 }
 
+/** @param {import("node:test").TestContext} t @param {Parameters<typeof harness>[0]} options */
+async function openWithoutStorage(t, options) {
+  const h = harness(options);
+  const api = h.instance["services"];
+  const { sessionStorage } = api.window;
+  let hidden = true;
+  Object.defineProperty(api.window, "sessionStorage", {
+    get: () => (hidden ? undefined : sessionStorage),
+  });
+  t.after(() => {
+    h.authChange(null);
+    h.instance.detachFromMatchSession();
+  });
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  return {
+    ...h,
+    api,
+    sessionStorage,
+    restore: () => {
+      hidden = false;
+    },
+  };
+}
+
+/** @param {import("node:test").TestContext} t @param {ReturnType<typeof harness>} h @param {"metadata" | "token"} [stage] */
+function holdCommand(t, h, stage = "token") {
+  const api = h.instance["services"];
+  const gate = Promise.withResolvers();
+  const waiting = t.mock.fn(() => gate.promise);
+  const sent = t.mock.fn();
+  const close = api.endRematchViaApi;
+  const propose = api.proposeRematchViaApi;
+  const metadata = api.readInviteMetadataViaApi;
+  api.readInviteMetadataViaApi = async (...args) => {
+    if (stage === "metadata") await waiting();
+    return metadata(...args);
+  };
+  api.endRematchViaApi = async (...args) => {
+    if (stage === "token") await waiting();
+    args[2]?.assertCanSend?.();
+    sent(args[0].operationId);
+    return close(...args);
+  };
+  api.proposeRematchViaApi = async (...args) => {
+    await waiting();
+    args[2]?.assertCanSend?.();
+    args[2]?.assertTarget?.(false);
+    sent();
+    return propose(...args);
+  };
+  return { gate, waiting, sent };
+}
+
+for (const [action, stage] of /** @type {const} */ ([
+  ["End Match", "metadata"],
+  ["End Match", "token"],
+  ["Play Again", "token"],
+])) {
+  for (const events of orders(["storage", "release", "result"])) {
+    if (events.indexOf("storage") > events.indexOf("release")) continue;
+    test(`${action} rechecks a stronger saved result during the ${stage} wait (${events.join(", ")})`, async (t) => {
+      const opening = whiteOpening(["l10,5;l9,4"]);
+      const source = harness({ readMatch: () => opening });
+      Object.assign(source.instance["services"].navigator, { onLine: false });
+      await source.connect();
+      source.instance.sendMove("z", whiteOpening([]).fen, "invite");
+      const original = required(source.events.matches[0]).options;
+      const pair = required(original.initialSnapshot);
+      const final = {
+        ...pair,
+        revision: 10,
+        guestMatch: {
+          ...required(pair.guestMatch),
+          status: /** @type {const} */ ("surrendered"),
+        },
+      };
+      original.onSnapshot(final);
+      assert.equal(source.events.deliveries.at(-1)?.isFinished, true);
+      const records = new Map(source.records);
+      source.instance.detachFromMatchSession();
+
+      const h = await openWithoutStorage(t, {
+        initial: response(snapshot({ revision: 2 })),
+        records,
+        readMatch: () => ({ ...opening, status: "surrendered" }),
+      });
+      const { instance } = h;
+      const { gate, waiting, sent } = holdCommand(t, h, stage);
+      const closing = action === "End Match";
+      assert.equal(
+        closing
+          ? instance.sendEndMatchIndicator()
+          : instance.sendRematchProposal(),
+        true,
+      );
+      await settle();
+      assert.equal(waiting.mock.callCount(), 1);
+      const channel = required(h.events.matches.at(-1)).options;
+      const retryProposal =
+        !closing && events.indexOf("release") < events.indexOf("result");
+      const seen = new Set();
+      for (const event of events) {
+        seen.add(event);
+        if (event === "storage") {
+          h.restore();
+          if (seen.has("result")) h.wake();
+          else
+            channel.onSnapshot({
+              ...required(channel.initialSnapshot),
+              revision: 3,
+            });
+        } else if (event === "release") gate.resolve(undefined);
+        else channel.onSnapshot(final);
+        await settle();
+        if (seen.has("storage") && !seen.has("result"))
+          assert.equal(instance.isAwaitingMatchResult(), true);
+        if (!seen.has("result") || !seen.has("release")) {
+          assert.equal(sent.mock.callCount(), 0, event);
+          assert.equal(h.context()?.matchId, "invite");
+          if (seen.has("release")) assert.equal(!!h.pendingEnd(), closing);
+        }
+      }
+      if (closing) {
+        assert.equal(sent.mock.callCount(), 1);
+        h.wake();
+      } else if (retryProposal) {
+        assert.equal(sent.mock.callCount(), 0);
+        assert.equal(instance.sendRematchProposal(), true);
+      }
+      await settle();
+      assert.equal(sent.mock.callCount(), 1);
+      assert.equal(h.pendingEnd(), null);
+    });
+  }
+}
+
+test("an End Match awaiting its token honors a newly restored resignation checkpoint", async (t) => {
+  const record = {
+    loginUid: "login",
+    inviteId: "invite",
+    matchId: "invite",
+    actorUid: "host",
+    opponentUid: "guest",
+    inviteRevision: 1,
+    operationId: crypto.randomUUID(),
+    cancelPending: false,
+    afterSurrender: true,
+    checkpoint: {
+      hostPlayerId: "host",
+      guestPlayerId: "guest",
+      hostMoves: "",
+      guestMoves: "",
+      revision: 9,
+      recovery: "finish",
+    },
+  };
+  const h = await openWithoutStorage(t, {
+    initial: response(snapshot({ revision: 5 })),
+    readMatch: () => ({ ...match, status: "surrendered" }),
+    records: new Map([
+      [
+        rematchEndDeliveryStorageKey(record),
+        JSON.stringify({ version: 1, record }),
+      ],
+    ]),
+  });
+  const gate = Promise.withResolvers();
+  const sent = t.mock.fn();
+  const close = h.api.endRematchViaApi;
+  const entered = t.mock.method(
+    h.api,
+    "endRematchViaApi",
+    async (/** @type {Parameters<typeof close>} */ ...args) => {
+      await gate.promise;
+      args[2]?.assertCanSend?.();
+      sent();
+      return close(...args);
+    },
+  );
+  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  await settle();
+  assert.equal(entered.mock.callCount(), 1);
+  const operationId = required(entered.mock.calls[0]).arguments[0].operationId;
+  h.restore();
+  h.wake();
+  await settle();
+  assert.equal(h.pendingEnd()?.operationId, operationId);
+  assert.equal(h.pendingEnd()?.checkpoint?.revision, 9);
+  gate.resolve(undefined);
+  await settle();
+  assert.equal(sent.mock.callCount(), 0);
+  const channel = required(h.events.matches.at(-1)).options;
+  channel.onSnapshot({ ...required(channel.initialSnapshot), revision: 9 });
+  await settle();
+  assert.equal(sent.mock.callCount(), 1);
+  assert.equal(
+    required(entered.mock.calls[1]).arguments[0].operationId,
+    operationId,
+  );
+  assert.equal(h.pendingEnd(), null);
+});
+
+for (const events of orders(["close", "ACK", "journal"])) {
+  if (events.indexOf("close") > events.indexOf("journal")) continue;
+  test(`a detached prefix ACK cannot release a saved close before the winning move (${events.join(", ")})`, async (t) => {
+    const initial = response(snapshot({ hostColor: "black" }));
+    const before = canonicalScoreMatchPair({
+      hostColor: "black",
+      completed: false,
+    });
+    const final = canonicalScoreMatchPair({ hostColor: "black" });
+    const moves = final.hostMatch.flatMovesString.split("-");
+    const source = harness({ initial });
+    Object.assign(source.instance["services"].navigator, { onLine: false });
+    const pair = {
+      inviteId: "invite",
+      matchId: "invite",
+      hostPlayerId: "host",
+      guestPlayerId: "guest",
+      ...before,
+      revision: 10,
+    };
+    const game = required(getTrustedGameFromMatchPair(pair)).gameModel;
+    const old = {
+      ...pair,
+      revision: 9,
+      hostMatch: {
+        ...pair.hostMatch,
+        flatMovesString: moves.slice(0, -2).join("-"),
+        fen: required(game.trackingEntries.at(-2)).fen,
+      },
+    };
+    const api = source.instance["services"];
+    const bootstrap = api.readGameBootstrapViaApi;
+    api.readGameBootstrapViaApi = async (...args) => ({
+      ...(await bootstrap(...args)),
+      match: old,
+    });
+    await source.connect();
+    assert.equal(
+      source.currentMatch()?.flatMovesString,
+      old.hostMatch.flatMovesString,
+    );
+    const prefix = required(moves.at(-2));
+    source.instance.sendMove(prefix, before.hostMatch.fen, "invite");
+    source.instance.sendMove(
+      required(moves.at(-1)),
+      final.hostMatch.fen,
+      "invite",
+    );
+    assert.equal(
+      source.currentMatch()?.flatMovesString,
+      final.hostMatch.flatMovesString,
+    );
+    assert.equal(source.instance.sendEndMatchIndicator(), true);
+    const records = new Map(source.records);
+    source.authChange(null);
+    source.instance.detachFromMatchSession();
+    const acknowledged = Promise.withResolvers();
+    const winning = Promise.withResolvers();
+    const h = await openWithoutStorage(t, {
+      initial: response(snapshot({ hostColor: "black", revision: 9 })),
+      records,
+      readMatch: () => old.hostMatch,
+      submitMove: async ({ inviteId, matchId, playerId, flatMovesString }) => {
+        await (
+          flatMovesString === before.hostMatch.flatMovesString
+            ? acknowledged
+            : winning
+        ).promise;
+        return {
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        };
+      },
+    });
+    required(h.events.matches[0]).options.onSnapshot(old);
+    const submit = t.mock.method(h.api, "submitMoveViaApi");
+    const close = t.mock.method(h.api, "endRematchViaApi");
+    h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: old });
+    h.instance.sendMove(prefix, before.hostMatch.fen, "invite");
+    await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    h.instance.detachFromMatchSession();
+    await settle();
+    const { getItem } = h.sessionStorage;
+    h.sessionStorage.getItem = (k) => {
+      if (k.includes("pending-moves:")) throw Error("unreadable journal");
+      return getItem(k);
+    };
+    const pending = required(h.pendingEnd());
+    let readable = false;
+    for (const event of events) {
+      if (event === "ACK") acknowledged.resolve(undefined);
+      else {
+        if (event === "close") h.restore();
+        else {
+          readable = true;
+          h.sessionStorage.getItem = getItem;
+          h.api.readMatchSyncViaApi = async () => ({
+            ok: true,
+            snapshot: pair,
+          });
+        }
+        h.wake();
+      }
+      await settle();
+      assert.equal(close.mock.callCount(), 0, event);
+      assert.equal(h.pendingEnd()?.operationId, pending.operationId, event);
+      if (!readable) assert.equal(submit.mock.callCount(), 1, event);
+    }
+    assert.equal(submit.mock.callCount(), 2);
+    winning.resolve(undefined);
+    await settle();
+    assert.deepEqual(
+      submit.mock.calls.map((x) => x.arguments[0].flatMovesString),
+      [before.hostMatch.flatMovesString, final.hostMatch.flatMovesString],
+    );
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(
+      close.mock.calls[0]?.arguments[0].operationId,
+      pending.operationId,
+    );
+    assert.equal(h.pendingEnd(), null);
+  });
+}
+
+for (const [claim, finished] of [
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+]) {
+  test(`recovering ${finished ? "a saved finish" : "Black's saved move"} cancels a timer ${claim ? "claim" : "start"} for White's previous turn`, async (t) => {
+    const { hostMatch: black, guestMatch: white } = manaTurn(4);
+    const guest = { ...match, color: /** @type {const} */ ("black") };
+    if (claim)
+      guest.timer = {
+        state: "running",
+        turnNumber: 1,
+        deadlineAtMs: Date.now() - 5000,
+      };
+    const options = {
+      initial: response(snapshot(), { role: "guest", actorUid: "guest" }),
+      readMatch: () => guest,
+    };
+    const original = harness(options);
+    Object.assign(original.instance["services"].navigator, { onLine: false });
+    await original.connect();
+    const channel = required(original.events.matches[0]).options;
+    const current = {
+      ...required(channel.initialSnapshot),
+      revision: 8,
+      hostMatch: white,
+    };
+    channel.onSnapshot(current);
+    original.instance.sendMove(black.flatMovesString, black.fen, "invite");
+    assert.equal(original.events.deliveries.at(-1)?.hasPendingMoves, true);
+    if (finished) {
+      channel.onSnapshot({
+        ...current,
+        revision: 9,
+        hostMatch: { ...white, status: "surrendered" },
+      });
+      assert.equal(original.events.deliveries.at(-1)?.isFinished, true);
+    }
+    const records = new Map(original.records);
+    original.authChange(null);
+    original.instance.detachFromMatchSession();
+
+    const h = harness({
+      ...options,
+      records,
+      submitMove: async ({ inviteId, matchId, playerId }) => ({
+        ok: true,
+        inviteId,
+        matchId,
+        actorUid: playerId,
+        outcome: "applied",
+      }),
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    const api = h.instance["services"];
+    const storage = api.window.sessionStorage;
+    Object.defineProperty(api.window, "sessionStorage", {
+      configurable: true,
+      value: undefined,
+    });
+    h.instance.connectToGame("login", "invite", false);
+    await settle();
+    assert.equal(h.instance["live"]?.board.snapshot?.revision, 1);
+    Object.defineProperty(api.window, "sessionStorage", { value: storage });
+    const bootstrap = api.readGameBootstrapViaApi;
+    api.readGameBootstrapViaApi = async (...args) => ({
+      ...(await bootstrap(...args)),
+      match: current,
+    });
+    const timer = t.mock.fn(async () => assert.fail("stale timer"));
+    api.startMatchTimerViaApi = timer;
+    api.claimMatchVictoryByTimerViaApi = timer;
+    const submit = t.mock.method(api, "submitMoveViaApi");
+    const command = claim
+      ? h.instance.claimVictoryByTimer()
+      : h.instance.startTimer();
+    await assert.rejects(command, /request-aborted/);
+    assert.equal(timer.mock.callCount(), 0);
+    if (finished) {
+      assert.equal(submit.mock.callCount(), 0);
+      await settle();
+      assert.equal(h.instance.isAwaitingMatchResult(), true);
+      return;
+    }
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(
+      submit.mock.calls[0]?.arguments[0].flatMovesString,
+      black.flatMovesString,
+    );
+    assert.equal(h.events.deliveries.at(-1)?.hasPendingMoves, false);
+  });
+}
+
 for (const action of ["End Match", "Play Again"]) {
   const end = action === "End Match";
-  /** @param {import("node:test").TestContext} t @param {Parameters<typeof harness>[0] & {offline?: boolean, socket?: boolean}} [options] */
+  /** @param {import("node:test").TestContext} t @param {Parameters<typeof harness>[0] & {offline?: boolean, socket?: boolean, replaceSession?: boolean}} [options] */
   async function queue(
     t,
-    { offline = false, socket = false, ...options } = {},
+    {
+      offline = false,
+      socket = false,
+      replaceSession = false,
+      ...options
+    } = {},
   ) {
     const receipt = Promise.withResolvers();
     const h = harness({
@@ -61,6 +498,11 @@ for (const action of ["End Match", "Play Again"]) {
     const api = h.instance["services"];
     const emit = socket ? useSocket(h) : undefined;
     await h.connect();
+    if (replaceSession) {
+      t.after(h.instance.subscribeToAuthChanges(() => {}));
+      h.authChange({ uid: "login", generation: "replacement" });
+      await settle();
+    }
     const request = t.mock.method(
       api,
       end ? "endRematchViaApi" : "proposeRematchViaApi",
@@ -90,6 +532,56 @@ for (const action of ["End Match", "Play Again"]) {
     return { ...h, api, receipt, request, completion, emit };
   }
 
+  for (const beforeClick of [true, false]) {
+    test(`${action} is blocked when an acknowledged move disappears ${beforeClick ? "before the click" : "during the token wait"}`, async (t) => {
+      const opening = whiteOpening(["l10,5;l9,4"]);
+      const h = harness({
+        readMatch: () => ({ ...opening, status: "surrendered" }),
+      });
+      t.after(() => h.instance.detachFromMatchSession());
+      const emit = useSocket(h);
+      await h.connect();
+      const pair = required(h.instance["live"]?.board.snapshot);
+      const truncate = () =>
+        emit({
+          ...pair,
+          revision: 3,
+          hostMatch: { ...whiteOpening([]), status: "surrendered" },
+        });
+      const { gate, waiting, sent } = holdCommand(t, h);
+      const click = () =>
+        end
+          ? h.instance.sendEndMatchIndicator()
+          : h.instance.sendRematchProposal();
+      if (beforeClick) truncate();
+      assert.equal(click(), !beforeClick);
+      await settle();
+      assert.equal(waiting.mock.callCount(), beforeClick ? 0 : 1);
+      const operationId =
+        end && !beforeClick ? required(h.pendingEnd()).operationId : null;
+      if (!beforeClick) truncate();
+      gate.resolve(undefined);
+      await settle();
+      assert.equal(sent.mock.callCount(), 0);
+      assert.equal(h.context()?.matchId, "invite");
+      assert.equal(h.pendingEnd()?.operationId ?? null, operationId);
+
+      emit({ ...pair, revision: 4 });
+      await settle();
+      if (operationId) {
+        assert.equal(sent.mock.calls[0]?.arguments[0], operationId);
+        h.wake();
+      } else {
+        assert.equal(sent.mock.callCount(), 0);
+        assert.equal(click(), true);
+      }
+      await settle();
+      assert.equal(sent.mock.callCount(), 1);
+      assert.equal(h.pendingEnd(), null);
+      assert.equal(h.context()?.matchId, end ? "invite" : "invite1");
+    });
+  }
+
   test(`${action} waits for the resignation receipt before dispatch`, async (t) => {
     const h = await queue(t);
     h.receipt.resolve(undefined);
@@ -100,6 +592,41 @@ for (const action of ["End Match", "Play Again"]) {
     assert.equal(h.context()?.matchId, end ? "invite" : "invite1");
     assert.deepEqual(h.events.errors, []);
   });
+
+  for (const events of orders(["replacement", "result"])) {
+    test(`${action} uses a verified resignation across same-login session replacement (${events.join(", ")})`, async (t) => {
+      const h = harness();
+      t.after(() => h.instance.detachFromMatchSession());
+      t.after(h.instance.subscribeToAuthChanges(() => {}));
+      const emit = useSocket(h);
+      await h.connect();
+      const verified = {
+        ...required(h.instance["live"]?.board.snapshot),
+        revision: 2,
+        hostMatch: { ...match, status: /** @type {const} */ ("surrendered") },
+      };
+      const request = t.mock.method(
+        h.instance["services"],
+        end ? "endRematchViaApi" : "proposeRematchViaApi",
+      );
+      for (const event of events) {
+        if (event === "replacement")
+          h.authChange({ uid: "login", generation: "replacement" });
+        else emit(verified);
+        await settle();
+        assert.equal(request.mock.callCount(), 0);
+      }
+      assert.equal(h.currentMatch()?.status, "surrendered");
+      assert.equal(
+        end
+          ? h.instance.sendEndMatchIndicator()
+          : h.instance.sendRematchProposal(),
+        true,
+      );
+      await settle();
+      assert.equal(request.mock.callCount(), 1);
+    });
+  }
 
   test(`${action} is canceled if the resignation fails and play continues`, async (t) => {
     const h = await queue(t);
@@ -238,6 +765,59 @@ for (const action of ["End Match", "Play Again"]) {
   }
 
   if (end) {
+    for (const replaceSession of [false, true]) {
+      for (const events of orders(["lost reply", "partial result"])) {
+        test(`an older resignation read cannot settle a newer partial ending${replaceSession ? " after session replacement" : ""} (${events.join(", ")})`, async (t) => {
+          const h = await queue(t, { socket: true, replaceSession });
+          t.after(h.pauseEnds);
+          const id = required(h.pendingEnd()).operationId;
+          const pair = required(h.instance["live"]?.board.snapshot);
+          const read = Promise.withResolvers();
+          h.api.readMatchSyncViaApi = async () => {
+            await read.promise;
+            return {
+              ok: true,
+              snapshot: {
+                ...pair,
+                revision: 2,
+                hostMatch: { ...match, status: "surrendered" },
+              },
+            };
+          };
+          const final = {
+            ...pair,
+            revision: 3,
+            guestMatch: {
+              ...required(pair.guestMatch),
+              status: /** @type {const} */ ("surrendered"),
+            },
+          };
+          const bootstrap = h.api.readGameBootstrapViaApi;
+          h.api.readGameBootstrapViaApi = async (...args) => ({
+            ...(await bootstrap(...args)),
+            match: final,
+          });
+          for (const event of events) {
+            if (event === "lost reply")
+              h.receipt.reject(new TypeError("lost-response"));
+            else required(h.emit)({ ...final, hostMatch: null });
+            await settle();
+            assert.equal(h.request.mock.callCount(), 0);
+            assert.equal(h.pendingEnd()?.operationId, id);
+          }
+          assert.equal(h.instance.isAwaitingMatchResult(), true);
+          assert.equal(h.pendingEnd()?.checkpoint?.revision, final.revision);
+          read.resolve(undefined);
+          await assert.rejects(h.completion, /lost-response/);
+          assert.equal(h.request.mock.callCount(), 0);
+          assert.equal(h.pendingEnd()?.operationId, id);
+          await settle();
+          assert.equal(h.request.mock.callCount(), 1);
+          assert.equal(h.request.mock.calls[0]?.arguments[0].operationId, id);
+        });
+      }
+    }
+
     for (const stale of [false, true]) {
       test(`resignation readback after reconnect ${stale ? "preserves a newer takeback" : "restores the opening before the next move"}`, async (t) => {
         const h = await queue(t, { socket: true });
@@ -474,8 +1054,11 @@ for (const action of ["End Match", "Play Again"]) {
       });
     }
 
-    for (const switched of [false, true]) {
-      test(`a late resignation reply requires verification after ${switched ? "switching accounts" : "session replacement"}`, async (t) => {
+    for (const events of [
+      ["replace", "reply"],
+      ...orders(["reply", "return"]).map((events) => ["switch", ...events]),
+    ]) {
+      test(`a late resignation reply requires verification across session changes (${events.join(", ")})`, async (t) => {
         const h = await queue(t);
         t.after(h.instance.subscribeToAuthChanges(() => {}));
         const pending = required(h.pendingEnd());
@@ -489,20 +1072,23 @@ for (const action of ["End Match", "Play Again"]) {
           },
         });
         const verify = t.mock.method(h.api, "readMatchSyncViaApi");
-        h.authChange({
-          uid: switched ? "other" : "login",
-          generation: "replacement",
-        });
-        await settle();
-        h.receipt.resolve(undefined);
-        await assert.rejects(h.completion, /authentication-changed/);
-        await settle();
-        if (switched) {
-          assert.equal(verify.mock.callCount(), 0);
-          assert.equal(h.request.mock.callCount(), 0);
-          assert.equal(h.pendingEnd()?.operationId, pending.operationId);
-          h.authChange({ uid: "login", generation: "returning" });
+        let owner = true;
+        let replied = false;
+        for (const event of events) {
+          if (event === "reply") {
+            replied = true;
+            h.receipt.resolve(undefined);
+            await assert.rejects(h.completion, /authentication-changed/);
+          } else {
+            owner = event !== "switch";
+            h.authChange({ uid: owner ? "login" : "other", generation: event });
+          }
           await settle();
+          if (!owner || !replied) {
+            assert.equal(verify.mock.callCount(), 0);
+            assert.equal(h.request.mock.callCount(), 0);
+            assert.equal(h.pendingEnd()?.operationId, pending.operationId);
+          }
         }
         h.wake();
         await settle();
@@ -587,6 +1173,86 @@ for (const action of ["End Match", "Play Again"]) {
     }
   }
 }
+
+test("a background read records the first partial ending without an existing checkpoint", async (t) => {
+  const moved = whiteOpening(["l10,5;l9,4"]);
+  const record = {
+    loginUid: "login",
+    actorUid: "host",
+    opponentUid: "guest",
+    inviteId: "invite",
+    matchId: "invite",
+    inviteRevision: 1,
+    operationId: crypto.randomUUID(),
+    cancelPending: false,
+    afterSurrender: true,
+  };
+  const h = harness({
+    readMatch: () => moved,
+    records: new Map([
+      [
+        rematchEndDeliveryStorageKey(record),
+        JSON.stringify({ version: 1, record }),
+      ],
+    ]),
+  });
+  t.after(h.pauseEnds);
+  const api = h.instance["services"];
+  const end = t.mock.method(api, "endRematchViaApi");
+  const { snapshot: pair } = await api.readMatchSyncViaApi("invite", "invite");
+  const final = {
+    ...pair,
+    revision: 3,
+    hostMatch: { ...moved, status: /** @type {const} */ ("surrendered") },
+  };
+  for (const snapshot of [
+    { ...final, guestMatch: null },
+    { ...pair, revision: 2 },
+  ]) {
+    api.readMatchSyncViaApi = async () => ({ ok: true, snapshot });
+    h.wake();
+    await settle();
+    assert.equal(h.pendingEnd()?.checkpoint?.revision, 3);
+    assert.equal(h.pendingEnd()?.checkpoint?.hostMoves, moved.flatMovesString);
+    assert.equal(h.pendingEnd()?.checkpoint?.recovery, "finish");
+    assert.equal(end.mock.callCount(), 0);
+  }
+  api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: final });
+  h.wake();
+  await settle();
+  assert.equal(end.mock.callCount(), 1);
+  assert.equal(h.pendingEnd(), null);
+});
+
+test("a missing guest before resignation holds the opening acknowledgement until both seats verify", async (t) => {
+  const ack = Promise.withResolvers();
+  const h = harness({
+    submitMove: async ({ inviteId, matchId, playerId }) => {
+      await ack.promise;
+      return {
+        ok: true,
+        inviteId,
+        matchId,
+        actorUid: playerId,
+        outcome: "applied",
+      };
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  const emit = useSocket(h);
+  await h.connect();
+  const pair = required(h.instance["live"]?.board.snapshot);
+  const moved = whiteOpening(["l10,5;l9,4"]);
+  h.instance.sendMove(moved.flatMovesString, moved.fen, "invite");
+  emit({ ...pair, revision: 2, guestMatch: null });
+  assert.equal(h.instance.surrender(), true);
+  ack.resolve(undefined);
+  await settle();
+  assert.equal(h.events.surrenders.length, 0);
+  emit({ ...pair, revision: 3, hostMatch: moved });
+  await settle();
+  assert.equal(h.events.surrenders.length, 1);
+});
 
 /** @param {import("node:test").TestContext} t @param {{observed?: ReturnType<typeof whiteOpening>, queued?: ReturnType<typeof whiteOpening>, beforeAck?: boolean}} [options] */
 async function reloadDuringResignation(

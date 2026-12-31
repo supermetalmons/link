@@ -261,8 +261,8 @@ function harness({
   /** @param {import("../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} context */
   const activate = (context, myMatch = { ...seed }) =>
     activateTestMatch(instance, context, {
-      hostId: scope.playerId,
-      guestId: "opponent",
+      hostId: context.role === "guest" ? "opponent" : scope.playerId,
+      guestId: context.role === "guest" ? scope.playerId : "opponent",
       ...approvedRematches(context),
       myMatch,
     });
@@ -1459,6 +1459,7 @@ for (const action of ["surrender", "timer claim"]) {
           }),
         },
       });
+      if (guest) h.activate({ ...h.live().context, role: "guest" });
       const cancel = t.mock.fn();
       const tracked = t.mock.method(
         h.instance["wagerClient"],

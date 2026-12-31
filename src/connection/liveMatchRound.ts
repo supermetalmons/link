@@ -135,6 +135,8 @@ export class LiveMatchRound {
 
   changeUser(user: SessionUser | null) {
     const next = new LiveMatchRound(user);
+    if (this.user?.uid === user?.uid && this.boardState.retained)
+      next.boardState.retained = this.boardState.retained;
     if (this.ratingState === "playing") next.startPlaying();
     return next;
   }

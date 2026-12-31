@@ -24,8 +24,7 @@ import {
   type LiveMatchAccess,
 } from "./liveMatchTransport";
 import type { AdmittedMatch } from "./matchAdmission";
-import { isUnconditionalRematchEnd } from "./rematchEndDelivery";
-import type { MoveDelivery } from "./moveDelivery";
+import type { SessionRecovery } from "./moveRecovery";
 import type { WagerClient } from "./wagerClient";
 
 export type LiveMatchSeed = Pick<
@@ -48,7 +47,7 @@ type Dependencies = LiveMatchAccess &
     >;
     cache: Map<string, MatchPresentation>;
     profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
-    openDelivery(match: Match | null): MoveDelivery | null;
+    moves: SessionRecovery;
     withConfirmedSurrender(match: Match): Match;
     reconcile(
       invite: InviteMetadataSnapshot,
@@ -100,10 +99,9 @@ export class LiveMatchSession {
       round: () => this.round().boardState,
       invite: () => this.invite,
       profile: deps.profile,
-      end: deps.end,
       observeCompletion: (snapshot, phase) =>
         this.commands?.observeCompletion(snapshot, phase),
-      openDelivery: deps.openDelivery,
+      moves: deps.moves,
       hasPendingEnd: () => this.hasPendingEnd,
       hasPendingSurrender: () => this.commands?.hasPendingSurrender ?? false,
       withConfirmedSurrender: deps.withConfirmedSurrender,
@@ -155,11 +153,8 @@ export class LiveMatchSession {
     if (!this.context.canWrite) return false;
     if (this.pendingRematchProposal || this.commands?.hasPendingSurrender)
       return true;
-    const pending = this.deps.end.pending;
-    return (
-      pending?.matchId === this.context.matchId &&
-      pending.actorUid === this.context.actorUid
-    );
+    const { matchId, actorUid } = this.context;
+    return !!this.deps.end.closeFor(matchId, actorUid);
   }
 
   dispose(verifiedReconnect = false) {
@@ -494,14 +489,8 @@ export class LiveMatchSession {
         paired,
       );
       if (!active()) return;
-      const end = this.deps.end;
-      if (end.pending) {
-        if (isUnconditionalRematchEnd(end.pending))
-          services.didReceiveRematchesSeriesEndIndicator();
-        if (!active()) return;
-        end.refresh();
-        if (!active()) return;
-      }
+      this.board.resumeEnd(active);
+      if (!active()) return;
       if (hasPendingProposal) {
         services.didDiscoverExistingRematchProposalWaitingForResponse();
         observe();

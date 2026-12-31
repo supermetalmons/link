@@ -1,3 +1,4 @@
+import { canDispatch } from "./moveRecovery";
 import { resolveSurrenderOrTimer } from "@mons/shared/match-protocol";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
@@ -125,9 +126,11 @@ export function createLiveMatchCommands(
       : undefined;
   }
 
-  function prepareRoundEnd(): { surrender?: PendingSurrender } | null {
-    if (!board.prepareEnd()) return null;
-    if (board.progress?.final) return {};
+  function prepareRoundEnd(
+    action: "close" | "propose",
+  ): { surrender?: PendingSurrender } | null {
+    if (!board.prepareEnd(action)) return null;
+    if (board.verifiedResult) return {};
     const surrender = pendingSurrender();
     if (surrender) return { surrender };
     return board.own?.status === "surrendered" &&
@@ -137,7 +140,8 @@ export function createLiveMatchCommands(
   }
 
   function endSeries(cancelPending: boolean) {
-    const ready = cancelPending ? {} : prepareRoundEnd();
+    if (cancelPending) deps.end.attach(session.invite);
+    const ready = cancelPending ? {} : prepareRoundEnd("close");
     if (!ready) return false;
     const opponentUid = session.opponentId(actorUid);
     return deps.end.accept(
@@ -154,7 +158,6 @@ export function createLiveMatchCommands(
         operationId: crypto.randomUUID(),
       },
       ready.surrender?.outcome,
-      ready.surrender && journals.find(scope),
     );
   }
 
@@ -220,13 +223,13 @@ export function createLiveMatchCommands(
       token,
     );
     token.assertCurrentUser();
-    const players = [snapshot.hostPlayerId, snapshot.guestPlayerId];
+    const host = context.role === "host";
     if (
       snapshot.inviteId !== inviteId ||
       snapshot.matchId !== matchId ||
       !opponentId ||
-      !players.includes(actorUid) ||
-      !players.includes(opponentId)
+      snapshot.hostPlayerId !== (host ? actorUid : opponentId) ||
+      snapshot.guestPlayerId !== (host ? opponentId : actorUid)
     )
       return null;
     return snapshot;
@@ -234,15 +237,23 @@ export function createLiveMatchCommands(
 
   async function afterMoves<T>(
     token: TokenProvider,
-    { check, surrender }: { check?: () => void; surrender?: PendingSurrender },
+    command: "timer" | { surrender?: PendingSurrender },
     send: (options: MatchCommandOptions) => Promise<T>,
   ) {
     const assertCanSend = () => {
       if (!isActive()) throw new StaleMatchCommand();
-      check?.();
+      const ready =
+        command === "timer"
+          ? board.canSend(matchId)
+          : canDispatch("propose", journals.find(scope), board.state, deps.end);
+      if (!ready) throw new StaleMatchCommand();
     };
     await flushMoves(journals.find(scope));
-    if (surrender && (await surrender.outcome) !== "ended")
+    if (
+      command !== "timer" &&
+      command.surrender &&
+      (await command.surrender.outcome) !== "ended"
+    )
       throw new StaleMatchCommand();
     assertCanSend();
     token.assertCurrentUser();
@@ -262,6 +273,7 @@ export function createLiveMatchCommands(
       const user = services.sessionAuth.currentUser;
       const opponentId = session.opponentId(actorUid);
       await deps.ensureAuthenticated();
+      board.refreshRecovery();
       if (
         !isActive() ||
         board.resultPendingOrApplied ||
@@ -269,19 +281,12 @@ export function createLiveMatchCommands(
       )
         return { ok: false };
       const token = tokenProvider();
-      return await afterMoves(
-        token,
-        {
-          check() {
-            if (board.resultPendingOrApplied) throw new StaleMatchCommand();
-          },
-        },
-        (options) =>
-          send(
-            { playerId: actorUid, opponentId, matchId, inviteId },
-            token,
-            options,
-          ),
+      return await afterMoves(token, "timer", (options) =>
+        send(
+          { playerId: actorUid, opponentId, matchId, inviteId },
+          token,
+          options,
+        ),
       );
     } catch (error) {
       if (!(error instanceof StaleMatchCommand))
@@ -375,7 +380,7 @@ export function createLiveMatchCommands(
   }
 
   function surrender() {
-    if (!board.own || !board.prepareSurrender(matchId)) return false;
+    if (!board.prepareSurrender(matchId) || !board.own) return false;
     const moves = journals.find(scope);
     let token: TokenProvider;
     try {
@@ -409,7 +414,10 @@ export function createLiveMatchCommands(
           token,
           {
             assertCanSend() {
-              if (pendingSurrenders.get(key) !== attempt)
+              if (
+                pendingSurrenders.get(key) !== attempt ||
+                !journals.matchesSurrender(scope, players)
+              )
                 throw new StaleMatchCommand();
             },
           },
@@ -428,36 +436,39 @@ export function createLiveMatchCommands(
           throw error;
         }
         token.assertCurrentUser();
-        const state = journals.applyReadback(scope, snapshot) ?? round;
+        const live = journals.applyReadback(scope, snapshot);
         if (pendingSurrenders.get(key) !== attempt) return false;
+        const state = live?.boardState ?? round;
         const actor =
           snapshot.hostPlayerId === actorUid
             ? snapshot.hostMatch
             : snapshot.guestMatch;
-        const { phase } = state.replay.inspect(snapshot);
-        const decision = reconcileRound(snapshot, state, moves, "result");
-        if (phase !== "completed" || !actor) {
-          if (decision.kind === "play" && decision.game) attempt.cancelEnd?.();
-          else {
-            deps.end.recordIncompleteRead(
-              snapshot,
-              actorUid,
-              decision.kind === "wait" ? decision.recovery : null,
-            );
-            attempt.settle({ unverified: null });
-          }
-          throw error;
+        const latest = live?.currentBoard()?.snapshot;
+        const evidence =
+          latest && latest.revision > snapshot.revision ? latest : snapshot;
+        const decision = reconcileRound(evidence, state, moves, "result");
+        const verified = evidence === snapshot && decision.kind === "finish";
+        if (decision.kind === "play" && decision.game) attempt.cancelEnd?.();
+        else if (!verified) {
+          deps.end.recordIncomplete(
+            evidence,
+            actorUid,
+            moves,
+            state,
+            decision.kind === "wait" ? decision.recovery : null,
+          );
+          attempt.settle({ unverified: null });
         }
-        const verified =
-          snapshot.hostPlayerId === players.hostId &&
-          snapshot.guestPlayerId === players.guestId &&
-          decision.kind === "finish";
-        if (actor.status !== "surrendered") {
+        if (
+          actor &&
+          actor.status !== "surrendered" &&
+          state.replay.inspect(snapshot).phase === "completed"
+        ) {
           if (verified) attempt.settle("ended");
           journals.recover(scope, players);
           return false;
         }
-        if (state.progress && !verified) throw error;
+        if (!verified) throw error;
       }
       if (pendingSurrenders.get(key) !== attempt) return false;
       token.assertCurrentUser();
@@ -497,7 +508,7 @@ export function createLiveMatchCommands(
           return attempt.settle({ unverified });
         }
         attempt.settle("cancelled");
-        if (!isActive() || board.progress?.final) return;
+        if (!isActive() || board.verifiedResult) return;
         deps.logContextEvent("ctx.write.fail", {
           ...log,
           error: error instanceof Error ? error.message : String(error),

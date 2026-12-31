@@ -11,6 +11,220 @@ import {
 } from "./fixtures/inviteSession.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import { whiteOpening } from "./support/matchScenarios.ts";
+import { orders } from "./support/recoveryOrders.ts";
+
+/** @param {ReturnType<typeof harness>} h */
+function hideJournalStorage(h) {
+  const { window } = h.instance["services"];
+  const storage = window.sessionStorage;
+  let available = false;
+  Object.defineProperty(window, "sessionStorage", {
+    get: () => (available ? storage : undefined),
+  });
+  return () => {
+    available = true;
+  };
+}
+
+const first = "l10,5;l9,4";
+const opening = whiteOpening([first]);
+
+/** @param {string} guestId @param {number} revision */
+async function savedOpening(guestId, revision) {
+  const h = harness({ initial: response(snapshot({ guestId, revision })) });
+  Object.assign(h.instance["services"].navigator, { onLine: false });
+  await h.connect();
+  h.instance.sendMove(first, opening.fen, "invite");
+  const records = new Map(h.records);
+  h.authChange(null);
+  h.instance.detachFromMatchSession();
+  return records;
+}
+
+/** @param {ReturnType<typeof harness>} h @param {string} inviteId @param {number} revision */
+async function settleOpening(h, inviteId, revision) {
+  h.instance.connectToGame("login", inviteId, false);
+  await settle();
+  h.instance.sendMove(first, opening.fen, inviteId);
+  await settle();
+  const channel = required(h.events.matches.at(-1)).options;
+  const pair = required(channel.initialSnapshot);
+  channel.onSnapshot({
+    ...pair,
+    revision,
+    guestMatch: { ...required(pair.guestMatch), status: "surrendered" },
+  });
+  await settle();
+  assert.equal(h.instance["live"]?.board.verifiedResult?.revision, revision);
+  h.instance.detachFromMatchSession();
+  await settle();
+}
+
+for (const leave of [false, true]) {
+  for (const events of orders(["rejection", "storage", "replacement"])) {
+    test(`a rejection against an earlier guest preserves the replacement guest's saved opening on ${leave ? "return" : "reconnect"} (${events.join(", ")})`, async (t) => {
+      const saved = await savedOpening("replacement", 9);
+      const records = new Map(saved);
+      const h = harness({
+        initial: response(snapshot({ revision: 2 })),
+        records,
+        submitMove: async ({ inviteId, matchId, playerId }) => ({
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        }),
+      });
+      const restore = hideJournalStorage(h);
+      t.after(() => {
+        h.authChange(null);
+        h.instance.detachFromMatchSession();
+      });
+      const submit = t.mock.method(h.instance["services"], "submitMoveViaApi");
+      const reply = Promise.withResolvers();
+      submit.mock.mockImplementationOnce(async () => {
+        await reply.promise;
+        throw Object.assign(new Error("match-invalid"), {
+          code: "failed-precondition",
+        });
+      });
+      h.instance.connectToGame("login", "invite", false);
+      await settle();
+      h.instance.sendMove(first, opening.fen, "invite");
+      await settle();
+      assert.equal(submit.mock.callCount(), 1);
+      let readable = false;
+      let replaced = false;
+      for (const event of events) {
+        if (event === "rejection") reply.resolve(undefined);
+        if (event === "storage") {
+          readable = true;
+          restore();
+          h.wake();
+        }
+        if (event === "replacement") {
+          if (leave) {
+            h.instance.detachFromMatchSession();
+            await settle();
+          }
+          replaced = true;
+          h.setResponse(
+            response(snapshot({ guestId: "replacement", revision: 10 })),
+          );
+          h.instance.connectToGame("login", "invite", false);
+        }
+        await settle();
+        assert.equal(
+          submit.mock.callCount(),
+          readable && replaced ? 2 : 1,
+          event,
+        );
+        if (!readable || !replaced) assert.deepEqual(records, saved, event);
+      }
+      h.wake();
+      await settle();
+      assert.equal(submit.mock.callCount(), 2);
+      assert.equal(h.currentMatch()?.flatMovesString, first);
+      assert.equal(
+        [...records.keys()].some((key) => key.endsWith(":conflict")),
+        false,
+      );
+    });
+  }
+}
+
+for (const outage of ["unreadable storage", "write quota"]) {
+  test(`settled games release their deliveries during ${outage} and save recent finishes on wake`, async (t) => {
+    const h = harness({
+      wagers: {},
+      submitMove: async () => new Promise(() => {}),
+    });
+    const storage = h.instance["services"].window.sessionStorage;
+    const { setItem } = storage;
+    if (outage === "write quota")
+      storage.setItem = () => {
+        throw new Error("quota exceeded");
+      };
+    const restore =
+      outage === "unreadable storage"
+        ? hideJournalStorage(h)
+        : () => {
+            storage.setItem = setItem;
+          };
+    t.after(() => {
+      h.authChange(null);
+      h.instance.detachFromMatchSession();
+    });
+    const journals = h.instance["journals"];
+    const submit = t.mock.method(h.instance["services"], "submitMoveViaApi");
+    const read = t.mock.method(h.instance["services"], "readMatchSyncViaApi");
+    for (let i = 0; i < 100; i++) {
+      const inviteId =
+        "game" + String.fromCharCode(97 + Math.floor(i / 26), 97 + (i % 26));
+      h.setResponse(response(snapshot({ inviteId })));
+      await settleOpening(h, inviteId, 2);
+      assert.equal(journals["deliveries"].size, 0);
+      assert.ok(journals["recent"].size <= 8);
+    }
+    const scope = required(h.events.deliveries.at(-1)).scope;
+    const deliveries = h.events.deliveries.length;
+    h.wake();
+    await settle();
+    assert.equal(h.events.deliveries.length, deliveries);
+    restore();
+    const writes = t.mock.method(storage, "setItem");
+    h.wake();
+    await settle();
+    const count = writes.mock.callCount();
+    assert.ok(count <= 16);
+    h.wake();
+    await settle();
+    assert.equal(writes.mock.callCount(), count);
+    const record = JSON.parse(
+      required(h.records.get(moveDeliveryStorageKey(scope))),
+    );
+    assert.equal(record.finished, true);
+    assert.deepEqual(record.pending, []);
+    assert.equal(journals["deliveries"].size, 0);
+    assert.equal(submit.mock.callCount(), 100);
+    assert.equal(read.mock.callCount(), 0);
+  });
+}
+
+for (const source of ["earlier", "newer", "replacement guest"]) {
+  test(`saving a detached finish respects the ${source} move journal`, async (t) => {
+    const records = await savedOpening(
+      source === "replacement guest" ? "replacement" : "guest",
+      source === "newer" ? 12 : 1,
+    );
+    const h = harness({
+      records: new Map(records),
+      submitMove: async () => new Promise(() => {}),
+    });
+    const restore = hideJournalStorage(h);
+    t.after(() => {
+      h.authChange(null);
+      h.instance.detachFromMatchSession();
+    });
+    await settleOpening(h, "invite", 10);
+    restore();
+    h.wake();
+    await settle();
+    if (source !== "earlier") {
+      assert.deepEqual(h.records, records);
+      return;
+    }
+    const key = moveDeliveryStorageKey(required(h.events.deliveries[0]).scope);
+    const stored = JSON.parse(required(h.records.get(key)));
+    assert.equal(stored.finished, true);
+    assert.deepEqual(stored.pending, []);
+    assert.equal(
+      JSON.parse(required(h.records.get(key + ":result"))).revision,
+      10,
+    );
+  });
+}
 
 test("reconnect only suspends the live journal after a long rematch series", async () => {
   const h = harness({ wagers: {} });

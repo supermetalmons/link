@@ -42,6 +42,12 @@ export type MoveDeliveryState = {
   flatMovesString: string;
 };
 
+export type RejectedMove = {
+  players: Pick<ResultCheckpoint, "hostPlayerId" | "guestPlayerId">;
+  base: MoveDeliveryState;
+  target: MoveDeliveryState;
+};
+
 export type PendingMove = { moveFen: string; fen: string };
 export type StoredMoves = {
   version: 1;
@@ -58,6 +64,25 @@ export type MoveDeliveryStorage = Pick<
   Storage,
   "getItem" | "setItem" | "removeItem"
 >;
+
+export function matchStorage(
+  window: Pick<Window, "sessionStorage"> | undefined,
+) {
+  try {
+    return window?.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export const INVITE_NOT_FOUND = "invite-not-found";
+export const MOVE_CONFLICT = "move-delivery-conflict";
+export const MOVE_FINISHED = "match-move-finished";
+export const MOVE_AUTH_CHANGED = "move-authentication-changed";
+export const SNAPSHOT_UNAVAILABLE = "move-snapshot-unavailable";
+export const BASELINE_CONFLICT = "move-delivery-baseline-conflict";
+const INVALID_JOURNAL = "invalid-stored-moves";
+const INVALID_CHECKPOINT = "invalid-stored-move-result";
 
 export class MoveDeliveryError extends Error {
   readonly code: string;
@@ -124,7 +149,7 @@ function readRecovery(
     value.verifyAfter <= revision
   )
     return { verifyAfter: value.verifyAfter };
-  throw new MoveDeliveryError("invalid-stored-move-result");
+  throw new MoveDeliveryError(INVALID_CHECKPOINT);
 }
 
 export function readRoundCheckpoint(
@@ -136,7 +161,7 @@ export function readRoundCheckpoint(
 
 export function inlineCheckpoint(value: unknown, scope: MoveDeliveryScope) {
   if (!isRecord(value) || "scope" in value || "version" in value)
-    throw new MoveDeliveryError("invalid-stored-moves");
+    throw new MoveDeliveryError(INVALID_JOURNAL);
   return parseRoundCheckpoint(
     { ...value, version: 1, scope },
     moveDeliveryStorageKey(scope),
@@ -193,6 +218,7 @@ function persistedJournal(record: StoredMoves, checkpoint: SavedCheckpoint) {
 }
 
 export class MoveJournalStore {
+  rejectedTargets: RejectedMove[] | undefined;
   private readonly key: string;
   private readonly report: (error: unknown) => void;
   private storage: MoveDeliveryStorage | null = null;
@@ -225,6 +251,7 @@ export class MoveJournalStore {
   }
 
   bind({ storage, stored, checkpoint }: JournalRead) {
+    this.rejectedTargets = undefined;
     this.storage = storage;
     this.persisted =
       storage && stored ? persistedJournal(stored, checkpoint) : null;
@@ -341,7 +368,7 @@ function parseRoundCheckpoint(
     !Number.isSafeInteger(value.revision) ||
     value.revision < 0
   )
-    throw new MoveDeliveryError("invalid-stored-move-result");
+    throw new MoveDeliveryError(INVALID_CHECKPOINT);
   const { hostPlayerId, guestPlayerId, revision } = value;
   const recovery = readRecovery(
     "recovery" in value ? value.recovery : "finish",
@@ -353,7 +380,7 @@ function parseRoundCheckpoint(
     !isMatchHistoryWithinLimits(hostMoves) ||
     !isMatchHistoryWithinLimits(guestMoves)
   )
-    throw new MoveDeliveryError("invalid-stored-move-result");
+    throw new MoveDeliveryError(INVALID_CHECKPOINT);
   return {
     hostPlayerId,
     guestPlayerId,
@@ -438,16 +465,23 @@ export function coversMovePosition(
 
 type MoveQueue = Pick<StoredMoves, "confirmed" | "pending">;
 
+export function pendingCountAt(queue: MoveQueue, target: MoveDeliveryState) {
+  if (!queue.pending.length) return 0;
+  const count =
+    countMoveHistory(target.flatMovesString) -
+    countMoveHistory(queue.confirmed.flatMovesString);
+  if (count <= 0 || count > queue.pending.length) return 0;
+  const prefix = positionAfter(queue.confirmed, queue.pending.slice(0, count));
+  return sameState(prefix, target) ? count : 0;
+}
+
 function movesAfter(queue: MoveQueue, confirmed: MoveDeliveryState) {
   if (sameState(queue.confirmed, confirmed)) return queue.pending;
   if (!extendsHistory(confirmed, queue.confirmed)) return null;
-  const count =
-    countMoveHistory(confirmed.flatMovesString) -
-    countMoveHistory(queue.confirmed.flatMovesString);
-  const prefix = positionAfter(queue.confirmed, queue.pending.slice(0, count));
-  return coversMovePosition(confirmed, prefix)
-    ? queue.pending.slice(count)
-    : null;
+  const count = pendingCountAt(queue, confirmed);
+  if (count) return queue.pending.slice(count);
+  const last = positionAfter(queue.confirmed, queue.pending);
+  return extendsHistory(confirmed, last) ? [] : null;
 }
 
 export function mergeMoveQueues(
@@ -502,10 +536,10 @@ function parseStoredMoves(text: string, key: string): StoredMoves {
         value.finished ||
         value.pending.length !== 0))
   ) {
-    throw new MoveDeliveryError("invalid-stored-moves");
+    throw new MoveDeliveryError(INVALID_JOURNAL);
   }
   if (!validState(positionAfter(value.confirmed, value.pending)))
-    throw new MoveDeliveryError("invalid-stored-moves");
+    throw new MoveDeliveryError(INVALID_JOURNAL);
   if (Object.hasOwn(value, "checkpoint"))
     value.checkpoint = inlineCheckpoint(value.checkpoint, value.scope);
   return value as StoredMoves;

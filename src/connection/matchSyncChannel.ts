@@ -29,6 +29,7 @@ type MatchSyncChannelDependencies = SnapshotChannelContext<MatchSyncUpdate> & {
   matchId: string;
   requiredPlayerIds: () => Iterable<string>;
   needsBoardRepair?: () => boolean;
+  needsLocalRetry?: () => boolean;
   awaitingCorrection?: () => boolean;
   onRepairStalled?: (stalled: boolean) => void;
   initialSnapshot?: MatchSyncSnapshot;
@@ -58,6 +59,7 @@ class MatchSyncState {
   accept(
     update: MatchSyncSnapshot | MatchSyncDelta | MatchSyncRevision,
     read?: MatchRead,
+    retryLocal?: () => boolean,
   ): MatchSyncSnapshot | null {
     // Pin a reachable revision if even the replay buffer falls behind live play.
     if (read && this.needsRepair) this.repairCheckpoint ??= this.target;
@@ -76,7 +78,7 @@ class MatchSyncState {
       const fillsGap =
         (!previous.hostMatch && update.hostMatch) ||
         (!previous.guestMatch && update.guestMatch);
-      if (read !== "refresh" && !fillsGap) return null;
+      if (read !== "refresh" && !fillsGap && !retryLocal?.()) return null;
       if (fillsGap)
         this.latest = {
           ...previous,
@@ -132,13 +134,17 @@ export class MatchSyncChannel extends SnapshotChannel<
     readRevision: number,
   ) => void;
   readonly retryRepair: () => void;
+  private stalled = false;
+
+  get repairStalled() {
+    return this.stalled;
+  }
 
   constructor(dependencies: MatchSyncChannelDependencies) {
     const state = new MatchSyncState(dependencies.initialSnapshot);
     const now = dependencies.now ?? (() => performance.now());
     let repeats = 0;
     let retryAt = 0;
-    let stalled = false;
     let retrying = false;
     const missingPlayer = () => {
       const snapshot = state.latest;
@@ -158,8 +164,8 @@ export class MatchSyncChannel extends SnapshotChannel<
       !!state.latest?.guestPlayerId &&
       dependencies.awaitingCorrection?.() === true;
     const setStalled = (next: boolean) => {
-      if (stalled === next) return;
-      stalled = next;
+      if (this.stalled === next) return;
+      this.stalled = next;
       dependencies.onRepairStalled?.(next);
     };
     const reset = () => {
@@ -195,7 +201,7 @@ export class MatchSyncChannel extends SnapshotChannel<
           : update;
       if (!matches(value)) return;
       const previous = state.latest;
-      const snapshot = state.accept(value, read);
+      const snapshot = state.accept(value, read, dependencies.needsLocalRetry);
       const unchanged = snapshot !== null && snapshot === previous;
       const retry = read === "refresh" && retrying;
       if (snapshot)
@@ -274,7 +280,7 @@ export class MatchSyncChannel extends SnapshotChannel<
       if (
         !this.isActive() ||
         !dependencies.isOnline() ||
-        !stalled ||
+        !this.stalled ||
         !waitingForCorrection()
       )
         return;

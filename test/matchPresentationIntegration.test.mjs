@@ -299,7 +299,8 @@ for (const change of ["none", "reconnect", "rematch", "new login"]) {
   });
 }
 
-function surrenderHarness() {
+/** @param {"host" | "guest"} [openingRole] */
+function surrenderHarness(openingRole) {
   /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").SurrenderMatchResponse>} */
   const pendingSurrender = deferred();
   /** @type {string[]} */
@@ -312,8 +313,8 @@ function surrenderHarness() {
     inviteId: "invite",
     matchId: "invite",
     revision: 1,
-    hostPlayerId: "actor",
-    guestPlayerId: "opponent",
+    hostPlayerId: openingRole === "guest" ? "opponent" : "actor",
+    guestPlayerId: openingRole === "guest" ? "actor" : "opponent",
     hostMatch: canonicalMatch(),
     guestMatch: canonicalMatch({ color: "black" }),
   };
@@ -367,18 +368,20 @@ function surrenderHarness() {
       ...patch,
     };
     return activateTestMatch(connection, context, {
-      hostId: "actor",
-      guestId: "opponent",
+      hostId: canonicalSnapshot.hostPlayerId,
+      guestId: canonicalSnapshot.guestPlayerId,
       eventId: "event",
-      myMatch: canonicalMatch({
-        fen: "current-fen",
-        flatMovesString: "current-moves",
-        emojiId: 7,
-        aura: "rainbow",
-      }),
+      myMatch: openingRole
+        ? canonicalMatch({ color: openingRole === "host" ? "white" : "black" })
+        : canonicalMatch({
+            fen: "current-fen",
+            flatMovesString: "current-moves",
+            emojiId: 7,
+            aura: "rainbow",
+          }),
     });
   }
-  replace();
+  replace(openingRole ? { role: openingRole } : {});
   connection["eventClient"].refreshAfterMatch = (eventId) => {
     eventRefreshes.push(eventId);
   };
@@ -493,14 +496,12 @@ test("unconfirmed or malformed score snapshots cannot settle a failed surrender"
 });
 
 test("a lost surrender response refreshes the event only after the actor's canonical surrender is confirmed", async () => {
-  for (const role of ["host", "guest"]) {
-    const h = surrenderHarness();
+  for (const role of /** @type {const} */ (["host", "guest"])) {
+    const h = surrenderHarness(role);
     /** @type {PromiseWithResolvers<import("@mons/shared/match-sync").ReadMatchSyncResponse>} */
     const read = deferred();
     h.recovery.read = () => read.promise;
     if (role === "guest") {
-      h.canonicalSnapshot.hostPlayerId = "opponent";
-      h.canonicalSnapshot.guestPlayerId = "actor";
       h.canonicalSnapshot.guestMatch = canonicalMatch({
         color: "black",
         status: "surrendered",
@@ -529,8 +530,38 @@ test("a lost surrender response refreshes the event only after the actor's canon
   }
 });
 
+for (const mismatch of ["missing history", "swapped seats"]) {
+  test(`a surrender readback with ${mismatch} cannot confirm an unobserved round`, async () => {
+    const swapped = mismatch === "swapped seats";
+    const h = surrenderHarness(swapped ? "host" : undefined);
+    if (swapped) {
+      h.canonicalSnapshot.hostPlayerId = "opponent";
+      h.canonicalSnapshot.guestPlayerId = "actor";
+    }
+    const actor = swapped
+      ? h.canonicalSnapshot.guestMatch
+      : h.canonicalSnapshot.hostMatch;
+    required(actor).status = "surrendered";
+    assert.equal(h.connection.surrender(), true);
+    assert.equal(h.connection.sendEndMatchIndicator(), true);
+    const end = h.connection["getRematchEndDelivery"]("login-alias", "invite");
+    const completion = h.connection.finishMatch();
+    await flush();
+    h.pendingSurrender.reject(new Error("lost-response"));
+    await assert.rejects(completion, /lost-response/);
+    end.pause();
+    assert.equal(end.needsResult, true);
+    assert.equal(
+      end.pending?.checkpoint?.hostPlayerId,
+      swapped ? undefined : "actor",
+    );
+    assert.equal(h.connection["journals"]["confirmedSurrenders"].size, 0);
+    assert.deepEqual(h.eventRefreshes, []);
+  });
+}
+
 test("another confirmed ending recovers the match without confirming a rejected surrender", async () => {
-  for (const actorRole of ["host", "guest"]) {
+  for (const actorRole of /** @type {const} */ (["host", "guest"])) {
     for (const terminal of [
       "host-timer",
       "guest-timer",
@@ -538,11 +569,7 @@ test("another confirmed ending recovers the match without confirming a rejected 
       "white-host-score",
       "black-host-score",
     ]) {
-      const h = surrenderHarness();
-      if (actorRole === "guest") {
-        h.canonicalSnapshot.hostPlayerId = "opponent";
-        h.canonicalSnapshot.guestPlayerId = "actor";
-      }
+      const h = surrenderHarness(actorRole);
       if (terminal === "white-host-score" || terminal === "black-host-score")
         Object.assign(
           h.canonicalSnapshot,

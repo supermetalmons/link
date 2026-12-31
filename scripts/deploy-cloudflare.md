@@ -215,7 +215,9 @@ Rematches reject seats routed to the archive or another room before reserving th
 
 Keep the current rematch selector and pending-action readers in a frontend rollback build. Earlier readers skip End Match records with unfamiliar fields, including `afterSurrender`, `checkpoint` and `queuedThrough`. Older builds also skip records with `opponentUid` and `inviteRevision` and cannot restore move journals containing `rejected` or an inline `checkpoint`. Preserve tab storage for a compatible build. For irregular one-sided histories, an outdated tab may need to reload after the frontend promotion. A current browser retries a recognized older pending-round response once with `selection=approved`.
 
-When a finished journal lacks a readable result checkpoint, the browser requests `?checkResult=1`. The room and the current D1 invite must agree on the latest approved round and both players before the browser can reopen play. If an older API rejects the query or its preflight, the browser tries a plain snapshot once. That snapshot can supply a result but cannot reopen the round.
+If the browser cannot read a finished journal’s result checkpoint, it waits for storage to recover. If the lookup succeeds and the journal has no valid checkpoint, the browser requests `?checkResult=1`. The room and the current D1 invite must agree on the latest approved round and both players before the browser can reopen play. If an older API rejects the query or its preflight, the browser tries a plain snapshot once. That snapshot can supply a result but cannot reopen the round.
+
+An API rollback that returns `unsealed: true` must preserve the D1 check. Exclude the intermediate build at `37875dc00`, which accepted the same query using only the room’s view of the invite.
 
 Once rooms have accepted moves with the [ordered log](../cloud/README.md#ordered-moves), use an API rollback build that still validates moves and maintains both columns. An older writer could advance the player records without extending the log. For snapshot-only delivery use a compatible `v2-snapshots` build. Keep the log, checkpoints and layout marker intact.
 

@@ -2,7 +2,11 @@ import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { TrustedMatchPairGame } from "./connectionModels";
 import { hasVerifiedMatchPositions } from "../game/historicalMatchModels.ts";
-import { inspectMatchResult, type RoundReplay } from "./matchCompletion.ts";
+import {
+  sameReplayPair,
+  inspectMatchResult,
+  type RoundReplay,
+} from "./matchCompletion.ts";
 import {
   coversMovePosition,
   positionOf,
@@ -55,7 +59,7 @@ export type AcceptedRound =
     }
   | { kind: "finish"; progress: Progress; game: TrustedMatchPairGame };
 
-type Decision =
+export type Decision =
   { kind: "stale" } | { kind: "wait"; recovery: RoundRecovery } | AcceptedRound;
 
 type Players = Pick<RoundCheckpoint, "hostPlayerId" | "guestPlayerId">;
@@ -101,6 +105,48 @@ export function preservesHistories(history: Histories, next: Histories) {
     isMoveHistoryPrefix(history.hostMoves, next.hostMoves) &&
     isMoveHistoryPrefix(history.guestMoves, next.guestMoves)
   );
+}
+
+type Checkpoint = Histories & { revision: number };
+
+export function coversCheckpoint(next: Checkpoint, prior: Checkpoint) {
+  return next.revision >= prior.revision && preservesHistories(prior, next);
+}
+
+// These are constraints on a real snapshot, never a position to display or replay.
+export function mergeCheckpoint<T extends RoundCheckpoint>(
+  prior: RoundCheckpoint | null | undefined,
+  next: T,
+): T {
+  if (!prior || !sameRoundPlayers(prior, next)) return next;
+  const longer = (a: string, b: string) => (isMoveHistoryPrefix(a, b) ? b : a);
+  const hostMoves = longer(prior.hostMoves, next.hostMoves);
+  const guestMoves = longer(prior.guestMoves, next.guestMoves);
+  const revision = Math.max(prior.revision, next.revision);
+  const recovery = strongestRecovery(prior.recovery, next.recovery);
+  if (
+    revision === next.revision &&
+    recovery === next.recovery &&
+    hostMoves === next.hostMoves &&
+    guestMoves === next.guestMoves
+  )
+    return next;
+  return { ...next, revision, recovery, hostMoves, guestMoves };
+}
+
+export function retainEvidence(
+  state: RoundState,
+  point: RoundCheckpoint | undefined,
+) {
+  if (!point) return;
+  const previous = state.retained;
+  if (
+    previous &&
+    !sameRoundPlayers(previous, point) &&
+    previous.revision >= point.revision
+  )
+    return;
+  state.retained = mergeCheckpoint(previous, point);
 }
 
 export function strongestRecovery(
@@ -209,22 +255,16 @@ export function reconcileJournal(
     }
     if (current && !sameRoundPlayers(current, point)) return "wait";
     const { awaitingHistory, ...prior } = point;
-    if (!current) checkpoint = prior;
-    else {
-      const covered = preservesHistories(prior, current);
-      if (!covered && !preservesHistories(current, prior)) return "wait";
-      if (
-        !covered ||
-        prior.revision > current.revision ||
-        prior.recovery ||
-        awaitingHistory
-      )
-        checkpoint = {
-          ...(covered ? current : prior),
-          revision: Math.max(prior.revision, current.revision),
-          recovery: strongestRecovery(current.recovery, prior.recovery),
-        };
-    }
+    if (
+      current &&
+      !preservesHistories(prior, current) &&
+      !preservesHistories(current, prior)
+    )
+      return "wait";
+    checkpoint =
+      current && !awaitingHistory && !prior.recovery
+        ? mergeCheckpoint(prior, current)
+        : mergeCheckpoint(current, prior);
   }
   let queue = live ? mergeMoveQueues(live, saved) : saved;
   const finished = !!(saved.finished || live?.finished);
@@ -274,13 +314,8 @@ export function reconcileRound(
   const { hostMatch, guestMatch, revision } = snapshot;
   const previous = state?.progress;
   const verifying = purpose === "result";
-  const checkpoint =
-    journal?.resultCheckpoint ??
-    (verifying || journal?.isFinished ? journal?.lastProgress : null);
-  if (verifying && checkpoint && !sameRoundPlayers(snapshot, checkpoint))
-    return { kind: "stale" };
   let retained =
-    !previous && state?.retained?.hostPlayerId === snapshot.hostPlayerId
+    state?.retained?.hostPlayerId === snapshot.hostPlayerId
       ? state.retained
       : undefined;
   if (
@@ -290,6 +325,12 @@ export function reconcileRound(
     if (!verifiesReplacementPair(snapshot, retained)) return { kind: "stale" };
     retained = undefined;
   }
+  const checkHistory = verifying || (!!retained && !previous);
+  const checkpoint =
+    journal?.resultCheckpoint ??
+    (checkHistory || journal?.isFinished ? journal?.lastProgress : null);
+  if (verifying && checkpoint && !sameRoundPlayers(snapshot, checkpoint))
+    return { kind: "stale" };
   const result =
     state?.replay?.inspect(snapshot) ?? inspectMatchResult(snapshot);
   const floor = Math.max(
@@ -331,7 +372,7 @@ export function reconcileRound(
         checkpoint.guestMoves !== previous.guestMoves) &&
       !preservesHistories(checkpoint, progress)) ||
     (journal &&
-      (verifying ||
+      (checkHistory ||
         recovery ||
         journal.hasPendingMoves ||
         result.phase === "completed") &&
@@ -345,7 +386,14 @@ export function reconcileRound(
 
   if (result.phase === "completed" && !behind)
     return { kind: "finish", progress, game: result.game };
-  if (previous?.final) return { kind: "stale" };
+  if (previous?.final) {
+    if (
+      (checkpoint && !coversCheckpoint(previous, checkpoint)) ||
+      (retained && !coversCheckpoint(previous, retained))
+    )
+      return { kind: "wait", recovery: "finish" };
+    return { kind: "stale" };
+  }
   if (
     recovery === "finish" ||
     result.phase === "pending" ||
@@ -404,5 +452,106 @@ export function reconcileRound(
     kind: "play",
     progress,
     game: result.phase === "ongoing" ? result.game : null,
+  };
+}
+
+type RoundDelivery = Journal & {
+  readonly storageBlock: "moves" | "end" | "finish" | null;
+  readonly resultRevision: number | null;
+  readonly isConflicted: boolean;
+  readonly needsResultCheck: boolean;
+  preparePair(
+    snapshot: MatchSyncSnapshot,
+    revision: number,
+    recovering: boolean,
+  ): boolean;
+  clearLegacyFinish(snapshot: MatchSyncSnapshot): boolean;
+};
+
+// An incomplete copy of an accepted final does not establish a newer position.
+function observedPair(
+  snapshot: MatchSyncSnapshot,
+  final?: MatchSyncSnapshot | null,
+) {
+  if (!final || (snapshot.hostMatch && snapshot.guestMatch)) return snapshot;
+  return sameReplayPair(snapshot, {
+    ...final,
+    hostMatch: snapshot.hostMatch && final.hostMatch,
+    guestMatch: snapshot.guestMatch && final.guestMatch,
+  })
+    ? final
+    : snapshot;
+}
+
+export function resolveRound(
+  incoming: MatchSyncSnapshot,
+  state: RoundState | undefined,
+  delivery: RoundDelivery | null | undefined,
+  source: "live" | "admission" | "detached" | "final",
+  unsealed?: MatchSyncSnapshot,
+) {
+  const pair = observedPair(incoming, state?.progress?.final);
+  const retained = state?.retained;
+  const revision = Math.max(
+    state?.observedRevision ?? 0,
+    delivery?.resultRevision ?? 0,
+    retained && sameRoundPlayers(pair, retained) ? retained.revision : 0,
+  );
+  const conflicted = delivery?.isConflicted;
+  const ready =
+    delivery !== undefined &&
+    delivery?.preparePair(
+      pair,
+      revision,
+      source === "admission" || source === "detached",
+    ) !== false;
+  const observedRevision = Math.max(revision, pair.revision);
+  if (source === "live" && state) state.observedRevision = observedRevision;
+  const restored =
+    ready &&
+    unsealed &&
+    state?.replay &&
+    !state.progress?.final &&
+    delivery?.needsResultCheck &&
+    pair.revision >= revision &&
+    pair.revision === unsealed.revision &&
+    sameReplayPair(pair, unsealed) &&
+    state.replay.inspect(pair).phase === "ongoing" &&
+    delivery.clearLegacyFinish(pair);
+  if (restored) delete state.retained;
+  const storage = delivery === undefined ? "moves" : delivery?.storageBlock;
+  let decision = ready
+    ? reconcileRound(
+        pair,
+        restored ? { ...state, recovery: null } : state,
+        delivery,
+      )
+    : null;
+  // Reads can prevent applying this snapshot, never observing its revision or result.
+  if (storage && source === "live" && state) {
+    const result = reconcileRound(pair, state);
+    if (result.kind === "wait") decision = result;
+    if (result.kind === "finish") {
+      const final = state.progress?.final;
+      if (storage === "end" && final && sameReplayPair(pair, final))
+        state.progress = result.progress;
+      else decision = { kind: "wait", recovery: "finish" };
+    }
+    if ((result.kind === "play" || result.kind === "finish") && result.game)
+      retainEvidence(state, {
+        hostPlayerId: pair.hostPlayerId,
+        guestPlayerId: pair.guestPlayerId,
+        revision: pair.revision,
+        hostMoves: result.progress.hostMoves,
+        guestMoves: result.progress.guestMoves,
+        recovery: decision?.kind === "wait" ? decision.recovery : null,
+      });
+  }
+  return {
+    storage,
+    pair,
+    observedRevision,
+    restoredConflict: !conflicted && !!delivery?.isConflicted,
+    decision,
   };
 }

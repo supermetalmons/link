@@ -1,6 +1,16 @@
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import { createTestSession, showTestArchive } from "./fixtures/gameSession.mjs";
+import {
+  harness as inviteSession,
+  response,
+  settle,
+  snapshot,
+} from "./fixtures/inviteSession.ts";
+import {
+  MoveJournalStore,
+  moveDeliveryStorageKey,
+} from "../src/connection/moveJournal.ts";
 import { resignationOutcome } from "../src/game/roundResult.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
@@ -238,6 +248,7 @@ function harness({
   };
   const control = Object.assign(api, {
     session,
+    didReceiveMatchUpdates: updates.didReceiveMatchUpdates,
     cancelledClaims: () => cancelledClaims,
     repair: (/** @type {Pair} */ pair) =>
       updates.didReceiveMatchUpdates(
@@ -1448,6 +1459,80 @@ test("restoring a scored game sets its result without replaying the winning move
       assert.deepEqual(h.rendered, []);
     }
   }
+});
+
+test("one local Retry restores a verified scoring win without replay or a server refresh", async (t) => {
+  const pair = {
+    inviteId: "invite",
+    matchId: "invite",
+    hostPlayerId: "host",
+    guestPlayerId: "guest",
+    revision: 10,
+    ...canonicalScoreMatchPair({ hostColor: "black" }),
+  };
+  const ui = harness({
+    connected: false,
+    isWatchOnly: false,
+    trustedGame: required(getTrustedGameFromMatchPair(pair)),
+  });
+  ui.invalidate(pair.matchId);
+  const h = inviteSession({
+    initial: response(
+      snapshot({ hostColor: "black", revision: pair.revision }),
+    ),
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  const api = h.instance["services"];
+  const bootstrap = api.readGameBootstrapViaApi;
+  api.readGameBootstrapViaApi = async (...args) => ({
+    ...(await bootstrap(...args)),
+    match: pair,
+  });
+  api.didReceiveMatchUpdates = ui.didReceiveMatchUpdates;
+  api.didDeferMatchResult = () => ui.session.deferResult();
+  api.setMatchRepairStalled = (value) =>
+    ui.session.setMatchRepairStalled(value);
+  const read = t.mock.method(api, "readMatchSyncViaApi");
+
+  const storage = api.window.sessionStorage;
+  Object.assign(api.window, { sessionStorage: undefined });
+  h.instance.connectToGame("login", pair.inviteId, false);
+  await settle();
+  const result = ui.session.roundResult;
+  assert.equal(result.kind, "finished");
+  assert.deepEqual(result.outcome, { reason: "score", winner: Color.Black });
+
+  const { scope, latest, lastProgress } = required(h.events.deliveries.at(-1));
+  const journal = new MoveJournalStore(
+    moveDeliveryStorageKey(scope),
+    (error) => {
+      throw error;
+    },
+  );
+  journal.bind({ storage });
+  journal.save(
+    { version: 1, scope, confirmed: latest, pending: [], finished: true },
+    required(lastProgress),
+    "full",
+  );
+  Object.assign(api.window, { sessionStorage: storage });
+  const { getItem } = storage;
+  storage.getItem = (key) => {
+    if (key.endsWith(":result")) throw new Error("storage-unavailable");
+    return getItem(key);
+  };
+  assert.equal(h.instance.sendEndMatchIndicator(), false);
+  await settle();
+  assert.equal(ui.session.roundResult.kind, "verifying");
+  assert.equal(ui.session.roundResult.stalled, true);
+
+  storage.getItem = getItem;
+  h.instance.retryMatchResult();
+  await settle();
+  assert.deepEqual(ui.session.roundResult, result);
+  assert.deepEqual(ui.rendered, []);
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal(required(h.events.matches.at(-1)).scheduledRefreshes, 0);
 });
 
 test("trusted hydration initializes both sides even when their histories are empty", () => {

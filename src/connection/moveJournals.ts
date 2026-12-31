@@ -4,23 +4,48 @@ import type { LiveMatchRound } from "./liveMatchRound";
 import type { LiveMatchTransport } from "./liveMatchTransport";
 import { classifyGameReadFailure } from "./matchAdmission";
 import type { MatchRuntimeContext } from "./matchRuntimeContext";
-import { includeConfirmed, type ResultCheckpoint } from "./moveJournal";
-import type { RoundState } from "./roundReconciliation";
+import {
+  MOVE_FINISHED,
+  INVITE_NOT_FOUND,
+  includeConfirmed,
+  type ResultCheckpoint,
+  type StoredMoves,
+  type RejectedMove,
+  MoveJournalStore,
+  matchStorage,
+  coversMovePosition,
+} from "./moveJournal";
+
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import {
   moveDeliveryStorageKey,
   type MoveDelivery,
   type MoveDeliveryScope,
-  type MoveDeliveryStorage,
 } from "./moveDelivery";
 import type { AdmittedMatch } from "./matchAdmission";
 import type { LiveMatchBoard } from "./liveMatchBoard";
-import { resolveRound, beginMoveRecovery } from "./moveRecovery";
+import { beginMoveRecovery, SessionRecovery } from "./moveRecovery";
+import {
+  type RoundState,
+  sameRoundPlayers,
+  coversCheckpoint,
+  resolveRound,
+  retainEvidence,
+  mergeCheckpoint,
+} from "./roundReconciliation";
+import type { RematchEndDelivery } from "./rematchEndDelivery";
 import type { AuthTokenProvider } from "../services/authApi";
 
 type JournalSeed = Pick<Match, "fen" | "flatMovesString" | "gameVariant">;
 const MAX_RECENT_RECEIPTS = 8;
+type Receipt = {
+  moves: string;
+  finished: boolean;
+  checkpoint: ResultCheckpoint | null;
+  rejectedTargets?: RejectedMove[] | undefined;
+  deferred?: StoredMoves | undefined;
+};
 
 type Players = Pick<InviteMetadataSnapshot, "hostId" | "guestId">;
 
@@ -57,15 +82,17 @@ type Dependencies = {
     | "readMatchSnapshotViaApi"
   >;
   live(): MoveJournalSession | null;
-  endCheckpoint(scope: MoveDeliveryScope): ResultCheckpoint | undefined;
+  endDelivery(scope: MoveDeliveryScope): RematchEndDelivery;
   onConfirmed(delivery: MoveDelivery, final?: MatchSyncSnapshot): void;
   onDetachedDrain(): void;
-  onRejected(scope: MoveDeliveryScope): void;
+  cancelSurrender(scope: MoveDeliveryScope): void;
   tokenProvider(uid: string): AuthTokenProvider & { assertCurrentUser(): void };
 };
 
 export function moveScope(
-  context: MatchRuntimeContext & { actorUid: string },
+  context: Pick<MatchRuntimeContext, "loginUid" | "inviteId" | "matchId"> & {
+    actorUid: string;
+  },
 ): MoveDeliveryScope {
   const { loginUid, inviteId, matchId, actorUid } = context;
   return { loginUid, inviteId, matchId, playerId: actorUid };
@@ -78,7 +105,7 @@ export async function flushMoves(
   try {
     await delivery?.flush(options);
   } catch (error) {
-    if (!(error instanceof Error) || error.message !== "match-move-finished")
+    if (!(error instanceof Error) || error.message !== MOVE_FINISHED)
       throw error;
   }
 }
@@ -87,10 +114,7 @@ export class MoveJournals {
   private readonly deps: Dependencies;
   private readonly deliveries = new Map<string, MoveDelivery>();
   private readonly confirmedSurrenders = new Map<string, Players>();
-  private readonly recent = new Map<
-    string,
-    { moves: string; finished: boolean; checkpoint: ResultCheckpoint | null }
-  >();
+  private readonly recent = new Map<string, Receipt>();
   private recoveredBeforeStartup: Set<string> | null = new Set();
 
   constructor(deps: Dependencies) {
@@ -117,7 +141,7 @@ export class MoveJournals {
   applyReadback(scope: MoveDeliveryScope, snapshot: MatchSyncSnapshot) {
     const round = this.currentRound(scope, roundPlayers(snapshot));
     round?.currentBoard()?.captureRecovery()?.(snapshot);
-    return round?.boardState;
+    return round;
   }
 
   private socketFor(scope: MoveDeliveryScope) {
@@ -179,6 +203,23 @@ export class MoveJournals {
     });
   }
 
+  forSession(scope: MoveDeliveryScope | null, end: RematchEndDelivery) {
+    return new SessionRecovery(
+      scope,
+      end,
+      (match) => scope && this.open(scope, match),
+    );
+  }
+
+  private restoreClose(
+    scope: MoveDeliveryScope,
+    invite?: InviteMetadataSnapshot,
+  ) {
+    const end = this.deps.endDelivery(scope);
+    end.attach(invite);
+    return end.closeFor(scope.matchId, scope.playerId);
+  }
+
   recoverAdmission(
     admitted: AdmittedMatch,
     loginUid: string,
@@ -192,7 +233,8 @@ export class MoveJournals {
       return { admitted, own, verified: false };
     const { inviteId, matchId } = match;
     const scope = { inviteId, matchId, loginUid, playerId: actorUid };
-    const delivery = this.open(scope, null);
+    const close = this.restoreClose(scope, admitted.invite);
+    let delivery = this.open(scope, null);
     const readRevision = delivery ? moves.hold(delivery) : undefined;
     const latest = reconnect?.board.snapshot;
     if (
@@ -207,12 +249,20 @@ export class MoveJournals {
       if (actor) admitted = { ...admitted, match: latest, myMatch: actor };
     }
     this.restoreProgress(scope, admitted.match, state);
-    const { decision } = resolveRound(
-      admitted.match,
-      state,
-      delivery,
-      "admission",
-    );
+    retainEvidence(state, close?.checkpoint);
+    const inspect = () =>
+      resolveRound(
+        admitted.match,
+        state,
+        close ? delivery : (delivery ?? null),
+        "admission",
+      ).decision;
+    let decision = inspect();
+    if (!delivery && decision?.kind === "play") {
+      delivery = this.open(scope, admitted.myMatch);
+      moves.hold(delivery);
+      if (delivery.hasStoredJournal) decision = inspect();
+    }
     if (decision?.kind === "play") {
       if (decision.game && delivery?.needsPair)
         delivery.recordProgress(admitted.match, decision.progress);
@@ -257,22 +307,54 @@ export class MoveJournals {
         delivery.scope.inviteId === inviteId &&
         delivery.hasPendingMoves
       )
-        delivery.pause("invite-not-found");
+        delivery.pause(INVITE_NOT_FOUND);
     }
   }
 
   refresh() {
     const uid = this.deps.services.sessionAuth.currentUser?.uid;
+    for (const [key, receipt] of this.recent) {
+      if (receipt.deferred?.scope.loginUid === uid && !this.deliveries.has(key))
+        this.saveDeferred(key, receipt);
+    }
     for (const delivery of this.deliveries.values()) {
       if (delivery.scope.loginUid !== uid) delivery.pause();
       else delivery.wake(this.current(delivery.scope)?.round().boardState);
     }
   }
 
-  private receipt(key: string, delivery: MoveDelivery) {
+  private saveDeferred(key: string, receipt: Receipt) {
+    const record = receipt.deferred;
+    if (!record) return;
+    const storage = matchStorage(this.deps.services.window);
+    if (!storage) return;
+    const store = new MoveJournalStore(key, () => {});
+    const read = store.read({ storage });
+    if (!read?.storage) return;
+    const { checkpoint, ...primary } = record;
+    if (
+      read.stored &&
+      (!checkpoint ||
+        !read.checkpoint ||
+        !sameRoundPlayers(checkpoint, read.checkpoint) ||
+        !coversCheckpoint(checkpoint, read.checkpoint) ||
+        !coversMovePosition(record.confirmed, read.stored.confirmed))
+    ) {
+      delete receipt.deferred;
+      return;
+    }
+    store.bind(read);
+    if (read.stored?.pending.length) store.archive("finished", read.stored);
+    store.save(primary, checkpoint, "full");
+    if (!store.dirty) delete receipt.deferred;
+  }
+
+  private receipt(key: string, delivery: MoveDelivery): Receipt | undefined {
     const moves = delivery.confirmedMoves;
     const checkpoint = delivery.lastProgress;
+    const { rejectedTargets, deferredFinish: deferred } = delivery;
     if (!checkpoint) {
+      if (delivery.awaitingCorrection) return;
       const previous = this.recent.get(key);
       if (previous?.finished && previous.moves === moves) return previous;
     }
@@ -282,7 +364,14 @@ export class MoveJournals {
         key,
         checkpoint ? roundPlayers(checkpoint) : undefined,
       );
-    if (moves || finished || checkpoint) return { moves, finished, checkpoint };
+    if (moves || finished || checkpoint || rejectedTargets || deferred)
+      return {
+        moves,
+        finished: finished || !!deferred,
+        checkpoint,
+        rejectedTargets,
+        deferred,
+      };
   }
 
   prune(retained: ReadonlySet<string>) {
@@ -312,24 +401,32 @@ export class MoveJournals {
   ) {
     const key = moveDeliveryStorageKey(scope);
     this.reconcileSurrender(key, roundPlayers(snapshot));
-    const end = this.deps.endCheckpoint(scope);
-    if (end) state.retained = end;
-    if (state.progress || state.retained) return;
+    if (state.progress) return;
     const delivery = this.deliveries.get(key);
-    if (delivery?.hasPendingMoves) return;
-    const receipt =
-      (delivery && this.receipt(key, delivery)) ?? this.recent.get(key);
-    if (!receipt) return;
-    const { moves, finished, checkpoint } = receipt;
-    const retained = {
-      hostPlayerId: checkpoint?.hostPlayerId ?? snapshot.hostPlayerId,
-      guestPlayerId: checkpoint?.guestPlayerId ?? snapshot.guestPlayerId,
-      hostMoves: checkpoint?.hostMoves ?? "",
-      guestMoves: checkpoint?.guestMoves ?? "",
-      revision: checkpoint?.revision ?? 0,
-      recovery: finished ? ("finish" as const) : null,
+    const remember = (receipt?: Receipt) => {
+      if (!receipt) return;
+      const { moves, finished, checkpoint } = receipt;
+      retainEvidence(
+        state,
+        includeConfirmed(
+          {
+            hostPlayerId: checkpoint?.hostPlayerId ?? snapshot.hostPlayerId,
+            guestPlayerId: checkpoint?.guestPlayerId ?? snapshot.guestPlayerId,
+            hostMoves: checkpoint?.hostMoves ?? "",
+            guestMoves: checkpoint?.guestMoves ?? "",
+            revision: checkpoint?.revision ?? 0,
+            recovery: finished
+              ? ("finish" as const)
+              : (checkpoint?.recovery ?? null),
+          },
+          scope.playerId,
+          moves,
+        ),
+      );
     };
-    state.retained = includeConfirmed(retained, scope.playerId, moves);
+    remember(this.recent.get(key));
+    if (delivery && !delivery.hasPendingMoves)
+      remember(this.receipt(key, delivery));
   }
 
   find(scope: MoveDeliveryScope) {
@@ -340,20 +437,28 @@ export class MoveJournals {
   open(
     scope: MoveDeliveryScope,
     match: JournalSeed | null,
-  ): MoveDelivery | null;
+  ): MoveDelivery | null | undefined;
   open(scope: MoveDeliveryScope, match: JournalSeed | null) {
     const key = moveDeliveryStorageKey(scope);
     const existing = this.deliveries.get(key);
     if (existing) return existing;
-    const { services } = this.deps;
+    const { services, endDelivery } = this.deps;
     const recoverBoard = () => this.recover(scope);
+    const recent = this.recent.get(key);
+    if (recent?.deferred) this.saveDeferred(key, recent);
     const options: ConstructorParameters<typeof MoveDelivery>[2] = {
-      get storage(): MoveDeliveryStorage | null {
-        try {
-          return services.window?.sessionStorage ?? null;
-        } catch {
-          return null;
-        }
+      get rejectedTargets() {
+        return recent?.rejectedTargets;
+      },
+      get storage() {
+        return matchStorage(services.window);
+      },
+      get endStorage() {
+        const end = endDelivery(scope);
+        if (!end.storageReady) return "unread";
+        return end.closeFor(scope.matchId, scope.playerId)
+          ? "closing"
+          : "ready";
       },
       isAuthorized: () =>
         services.sessionAuth.currentUser?.uid === scope.loginUid,
@@ -386,7 +491,11 @@ export class MoveJournals {
             { signal },
           );
           provider.assertCurrentUser();
-          const retained = this.deps.endCheckpoint(scope);
+          const checkpoint = this.restoreClose(scope)?.checkpoint;
+          const recent = this.recent.get(key)?.checkpoint;
+          const retained = checkpoint
+            ? mergeCheckpoint(recent, checkpoint)
+            : (recent ?? undefined);
           return { kind: "snapshot", snapshot, retained };
         } catch (error) {
           provider.assertCurrentUser();
@@ -397,15 +506,25 @@ export class MoveJournals {
         services.console.error("Move delivery:", kind, error);
         if (kind === "conflict") recoverBoard();
       },
-      onRejected: () => this.deps.onRejected(scope),
+      onRejected: (source) => {
+        if (source === "live") this.deps.cancelSurrender(scope);
+        endDelivery(scope).rejectMoves(scope.matchId, scope.playerId, source);
+      },
       onRemoteAdvance: recoverBoard,
+      onStorageBlocked: (block) =>
+        this.current(scope)?.board.waitForStorage(block),
       onConfirmed: this.deps.onConfirmed,
       onDetachedDrain: this.deps.onDetachedDrain,
     };
     const delivery = match
       ? new services.MoveDelivery(scope, match, options)
       : services.MoveDelivery.restore(scope, options);
-    if (delivery) this.deliveries.set(key, delivery);
+    if (delivery) {
+      if (recent) delete recent.rejectedTargets;
+      this.deliveries.set(key, delivery);
+      if (delivery.hasPendingMoves)
+        this.current(scope)?.board.attachPendingMoves(delivery);
+    }
     return delivery;
   }
 }

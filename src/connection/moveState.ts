@@ -1,9 +1,10 @@
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
-import { countMoveHistory } from "@mons/shared/game-sessions";
 import {
+  MOVE_CONFLICT,
   appendHistory,
   coversMovePosition,
   MoveDeliveryError,
+  pendingCountAt,
   positionAfter,
   positionOf,
   sameState,
@@ -98,18 +99,8 @@ export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
       if (coversMovePosition(confirmed, event.position)) return state;
       if (sameState(state.latest, event.position))
         return initialMoves(state.latest, state.variant, checkpoint);
-      const count =
-        countMoveHistory(event.position.flatMovesString) -
-        countMoveHistory(confirmed.flatMovesString);
-      if (
-        count <= 0 ||
-        count > pending.length ||
-        !sameState(
-          positionAfter(confirmed, pending.slice(0, count)),
-          event.position,
-        )
-      )
-        throw new MoveDeliveryError("move-delivery-conflict");
+      const count = pendingCountAt(state, event.position);
+      if (!count) throw new MoveDeliveryError(MOVE_CONFLICT);
       return {
         ...state,
         confirmed: positionOf(event.position),
@@ -212,7 +203,7 @@ export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
           : {
               kind: "conflict",
               reason: rejected,
-              error: new MoveDeliveryError("move-delivery-conflict"),
+              error: new MoveDeliveryError(MOVE_CONFLICT),
             };
       return {
         confirmed,
