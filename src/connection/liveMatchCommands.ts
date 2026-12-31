@@ -1,4 +1,4 @@
-import { canDispatch } from "./moveRecovery";
+import { canDispatch, type SessionRecovery } from "./moveRecovery";
 import { resolveSurrenderOrTimer } from "@mons/shared/match-protocol";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
@@ -6,40 +6,16 @@ import type {
   ClaimMatchVictoryByTimerResponse,
   StartMatchTimerRequest,
 } from "@mons/shared/timers";
-import {
-  GameplayApiError,
-  type MatchCommandOptions,
-} from "../services/gameplayApi";
+import type { MatchCommandOptions } from "../services/gameplayApi";
+import { StaleMatchCommand } from "./liveMatchTransport";
+import type { PendingSurrender, SurrenderRequest } from "./surrenderDelivery";
 import type { PlayerProfile } from "./connectionModels";
-import type {
-  RematchEndDelivery,
-  SurrenderOutcome,
-} from "./rematchEndDelivery";
 import type { LiveMatchRound } from "./liveMatchRound";
 import { inspectMatchResult } from "./matchCompletion";
-import { reconcileRound } from "./roundReconciliation";
-import type {
-  MatchRuntimeContext,
-  WritableMatchRuntimeContext,
-} from "./matchRuntimeContext";
-import { moveDeliveryStorageKey, type MoveDeliveryScope } from "./moveDelivery";
-import {
-  flushMoves,
-  moveScope,
-  samePlayers,
-  type MoveJournals,
-  type MoveJournalSession,
-} from "./moveJournals";
+import type { WritableMatchRuntimeContext } from "./matchRuntimeContext";
+import type { MoveDelivery } from "./moveDelivery";
+import { flushMoves, type MoveJournalSession } from "./moveJournals";
 import type { WagerClient } from "./wagerClient";
-
-export type PendingSurrender = {
-  promise: Promise<boolean>;
-  outcome: Promise<SurrenderOutcome>;
-  settle(outcome: SurrenderOutcome): void;
-  scope: MoveDeliveryScope;
-  invite: InviteMetadataSnapshot;
-  cancelEnd?: () => void;
-};
 
 function captureClaimRecovery(round: LiveMatchRound) {
   const original = round.currentBoard();
@@ -67,18 +43,16 @@ function captureClaimRecovery(round: LiveMatchRound) {
 }
 
 export type LiveMatchCommandDependencies = {
-  end: RematchEndDelivery;
-  journals: Pick<
-    MoveJournals,
-    | "find"
-    | "applyReadback"
-    | "recover"
-    | "matchesSurrender"
-    | "confirmSurrender"
-    | "hasConfirmedSurrender"
-  >;
-  pendingSurrenders: Map<string, PendingSurrender>;
-  onSurrenderSettled(): void;
+  moves: SessionRecovery;
+  writes: {
+    context: WritableMatchRuntimeContext;
+    findMoves(): MoveDelivery | undefined;
+    hasConfirmedSurrender(): boolean;
+    pendingSurrender(
+      invite: InviteMetadataSnapshot,
+    ): PendingSurrender | undefined;
+    surrender(request: SurrenderRequest): void;
+  } | null;
   wagers: Pick<WagerClient, "trackMatchEnd" | "cancelProvisionalEnd">;
   ensureAuthenticated(): Promise<void>;
   isProfileActor(): boolean;
@@ -91,18 +65,6 @@ type TokenProvider = ReturnType<
   MoveJournalSession["transport"]["tokenProvider"]
 >;
 
-export class StaleMatchCommand extends GameplayApiError {
-  constructor() {
-    super("aborted", "request-aborted");
-  }
-}
-
-function writable(
-  context: MatchRuntimeContext,
-): context is WritableMatchRuntimeContext {
-  return context.canWrite && !!context.actorUid;
-}
-
 export function createLiveMatchCommands(
   session: MoveJournalSession & {
     readonly invite: InviteMetadataSnapshot;
@@ -110,20 +72,20 @@ export function createLiveMatchCommands(
   },
   deps: LiveMatchCommandDependencies,
 ) {
-  if (!writable(session.context)) return null;
-  const { context, transport, board } = session;
+  if (!deps.writes) return null;
+  const { context } = deps.writes;
+  const { transport, board } = session;
   const { services, isActive, tokenProvider } = transport;
   const { actorUid, inviteId, matchId, contextId, sessionEpoch } = context;
-  const { journals, pendingSurrenders, wagers } = deps;
-  const scope = moveScope(context);
-  const key = moveDeliveryStorageKey(scope);
+  const {
+    writes,
+    wagers,
+    moves: { end },
+  } = deps;
   let checkedCompletionRevision = -1;
 
   function pendingSurrender() {
-    const pending = pendingSurrenders.get(key);
-    return pending && samePlayers(pending.invite, session.invite)
-      ? pending
-      : undefined;
+    return writes.pendingSurrender(session.invite);
   }
 
   function prepareRoundEnd(
@@ -134,17 +96,17 @@ export function createLiveMatchCommands(
     const surrender = pendingSurrender();
     if (surrender) return { surrender };
     return board.own?.status === "surrendered" &&
-      !journals.hasConfirmedSurrender(scope)
+      !writes.hasConfirmedSurrender()
       ? null
       : {};
   }
 
   function endSeries(cancelPending: boolean) {
-    if (cancelPending) deps.end.attach(session.invite);
+    if (cancelPending) end.attach(session.invite);
     const ready = cancelPending ? {} : prepareRoundEnd("close");
     if (!ready) return false;
     const opponentUid = session.opponentId(actorUid);
-    return deps.end.accept(
+    return end.accept(
       {
         loginUid: context.loginUid,
         inviteId,
@@ -206,7 +168,7 @@ export function createLiveMatchCommands(
       local.timer.state !== "finished" &&
       actor.fen === local.fen &&
       actor.flatMovesString === local.flatMovesString &&
-      !journals.find(scope)?.hasPendingMoves &&
+      !writes.findMoves()?.hasPendingMoves &&
       !pendingSurrender()
     )
       wagers.cancelProvisionalEnd(context);
@@ -245,10 +207,10 @@ export function createLiveMatchCommands(
       const ready =
         command === "timer"
           ? board.canSend(matchId)
-          : canDispatch("propose", journals.find(scope), board.state, deps.end);
+          : canDispatch("propose", writes.findMoves(), board.state, end);
       if (!ready) throw new StaleMatchCommand();
     };
-    await flushMoves(journals.find(scope));
+    await flushMoves(writes.findMoves());
     if (
       command !== "timer" &&
       command.surrender &&
@@ -381,7 +343,6 @@ export function createLiveMatchCommands(
 
   function surrender() {
     if (!board.prepareSurrender(matchId) || !board.own) return false;
-    const moves = journals.find(scope);
     let token: TokenProvider;
     try {
       token = tokenProvider();
@@ -392,7 +353,6 @@ export function createLiveMatchCommands(
     const opponentId = session.opponentId(actorUid);
     const invite = session.invite;
     const round = session.round().boardState;
-    const players = { hostId: invite.hostId, guestId: invite.guestId };
     const log = {
       reason: "surrender",
       inviteId,
@@ -403,111 +363,14 @@ export function createLiveMatchCommands(
     };
     board.own.status = "surrendered";
 
-    async function submit(): Promise<boolean> {
-      await flushMoves(journals.find(scope), { waitForReadmission: true });
-      if (pendingSurrenders.get(key) !== attempt) return false;
-      token.assertCurrentUser();
-      if (!journals.matchesSurrender(scope, players)) return false;
-      try {
-        await services.surrenderMatchViaApi(
-          { inviteId, matchId, playerId: actorUid },
-          token,
-          {
-            assertCanSend() {
-              if (
-                pendingSurrenders.get(key) !== attempt ||
-                !journals.matchesSurrender(scope, players)
-              )
-                throw new StaleMatchCommand();
-            },
-          },
-        );
-      } catch (error) {
-        if (pendingSurrenders.get(key) !== attempt) return false;
-        const snapshot = await readMatchEndAfterError(opponentId, token).catch(
-          (failure: unknown) => {
-            attempt.settle({ unverified: failure });
-            throw failure;
-          },
-        );
-        if (pendingSurrenders.get(key) !== attempt) return false;
-        if (!snapshot) {
-          attempt.settle({ unverified: null });
-          throw error;
-        }
-        token.assertCurrentUser();
-        const live = journals.applyReadback(scope, snapshot);
-        if (pendingSurrenders.get(key) !== attempt) return false;
-        const state = live?.boardState ?? round;
-        const actor =
-          snapshot.hostPlayerId === actorUid
-            ? snapshot.hostMatch
-            : snapshot.guestMatch;
-        const latest = live?.currentBoard()?.snapshot;
-        const evidence =
-          latest && latest.revision > snapshot.revision ? latest : snapshot;
-        const decision = reconcileRound(evidence, state, moves, "result");
-        const verified = evidence === snapshot && decision.kind === "finish";
-        if (decision.kind === "play" && decision.game) attempt.cancelEnd?.();
-        else if (!verified) {
-          deps.end.recordIncomplete(
-            evidence,
-            actorUid,
-            moves,
-            state,
-            decision.kind === "wait" ? decision.recovery : null,
-          );
-          attempt.settle({ unverified: null });
-        }
-        if (
-          actor &&
-          actor.status !== "surrendered" &&
-          state.replay.inspect(snapshot).phase === "completed"
-        ) {
-          if (verified) attempt.settle("ended");
-          journals.recover(scope, players);
-          return false;
-        }
-        if (!verified) throw error;
-      }
-      if (pendingSurrenders.get(key) !== attempt) return false;
-      token.assertCurrentUser();
-      if (!journals.confirmSurrender(scope, players)) return false;
-      if (!isActive()) {
-        attempt.settle("ended");
-        journals.recover(scope, players);
-        return false;
-      }
-      deps.logContextEvent("ctx.write.success", log);
-      return true;
-    }
-
-    let resolveEnd!: (outcome: SurrenderOutcome) => void;
-    const outcome = new Promise<SurrenderOutcome>((resolve) => {
-      resolveEnd = resolve;
-    });
-    const attempt: PendingSurrender = {
-      scope,
+    writes.surrender({
       invite,
-      promise: submit(),
-      outcome,
-      settle(result) {
-        if (pendingSurrenders.get(key) !== attempt) return;
-        pendingSurrenders.delete(key);
-        resolveEnd(result);
-        deps.onSurrenderSettled();
-      },
-    };
-    pendingSurrenders.set(key, attempt);
-    void attempt.promise.then(
-      (ended) => attempt.settle(ended ? "ended" : "cancelled"),
-      (error) => {
-        try {
-          token.assertCurrentUser();
-        } catch (unverified) {
-          return attempt.settle({ unverified });
-        }
-        attempt.settle("cancelled");
+      round,
+      transport,
+      token,
+      readBack: () => readMatchEndAfterError(opponentId, token),
+      onSuccess: () => deps.logContextEvent("ctx.write.success", log),
+      onFailure: (error) => {
         if (!isActive() || board.verifiedResult) return;
         deps.logContextEvent("ctx.write.fail", {
           ...log,
@@ -515,14 +378,14 @@ export function createLiveMatchCommands(
         });
         session.recover();
       },
-    );
+    });
     return true;
   }
 
   async function finishMatch() {
     board.markLocalFinish();
     const pending = pendingSurrender();
-    const write = pending?.promise ?? flushMoves(journals.find(scope));
+    const write = pending?.promise ?? flushMoves(writes.findMoves());
     const cancelEnd = wagers.trackMatchEnd(context, write);
     if (pending && cancelEnd) pending.cancelEnd = cancelEnd;
     const token = tokenProvider();

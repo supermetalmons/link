@@ -153,9 +153,10 @@ export function createTestConnectionHarness(overrides = {}) {
 
 /** @param {InstanceType<typeof Connection>} connection */
 function writeControls(connection) {
-  const journals = connection["journals"];
-  const ends = connection["rematchEndDeliveries"];
-  const surrenders = connection["pendingSurrenders"];
+  const delivery = connection["delivery"];
+  const journals = delivery["journals"];
+  const ends = delivery["rematchEndDeliveries"];
+  const surrenders = delivery["surrenders"]["pending"];
   return {
     journals,
     counts: () => ({
@@ -167,7 +168,7 @@ function writeControls(connection) {
     }),
     /** @param {string} loginUid @param {string} inviteId */
     end: (loginUid, inviteId) =>
-      connection["getRematchEndDelivery"](loginUid, inviteId),
+      delivery["getRematchEndDelivery"](loginUid, inviteId),
     /** @param {string} loginUid @param {string} inviteId */
     pendingEnd: (loginUid, inviteId) =>
       ends.get(rematchEndDeliveryStorageKey({ loginUid, inviteId }))?.pending ??

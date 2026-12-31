@@ -24,7 +24,6 @@ import {
   type LiveMatchAccess,
 } from "./liveMatchTransport";
 import type { AdmittedMatch } from "./matchAdmission";
-import type { SessionRecovery } from "./moveRecovery";
 import type { WagerClient } from "./wagerClient";
 
 export type LiveMatchSeed = Pick<
@@ -47,7 +46,6 @@ type Dependencies = LiveMatchAccess &
     >;
     cache: Map<string, MatchPresentation>;
     profile(uid: string, active: () => boolean): Promise<PlayerProfile | null>;
-    moves: SessionRecovery;
     withConfirmedSurrender(match: Match): Match;
     reconcile(
       invite: InviteMetadataSnapshot,
@@ -149,12 +147,15 @@ export class LiveMatchSession {
       : this.invite.hostId;
   }
 
+  get hasPendingRematchEnd() {
+    return !!this.deps.moves.end.pending;
+  }
+
   get hasPendingEnd() {
     if (!this.context.canWrite) return false;
     if (this.pendingRematchProposal || this.commands?.hasPendingSurrender)
       return true;
-    const { matchId, actorUid } = this.context;
-    return !!this.deps.end.closeFor(matchId, actorUid);
+    return !!this.deps.moves.close;
   }
 
   dispose(verifiedReconnect = false) {

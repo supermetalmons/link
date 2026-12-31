@@ -1,3 +1,4 @@
+import { GameplayApiError } from "../services/gameplayApi";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { AuthTokenProvider } from "../services/authApi";
 import { createGameSocketProtocols } from "../services/matchSyncApi";
@@ -5,6 +6,12 @@ import type { SessionUser } from "../session/sessionAuth";
 import type { ConnectionServices } from "./browserConnectionServices";
 import { GameSocket } from "./gameSocket";
 import type { MatchRuntimeContext } from "./matchRuntimeContext";
+
+export class StaleMatchCommand extends GameplayApiError {
+  constructor() {
+    super("aborted", "request-aborted");
+  }
+}
 
 export type LiveMatchAccess = {
   services: ConnectionServices;

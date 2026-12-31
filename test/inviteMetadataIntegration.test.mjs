@@ -20,7 +20,10 @@ import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { moveBatchHistory } from "@mons/shared/game-sessions";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
-import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
+import {
+  readPendingRematchEnd,
+  rematchEndDeliveryStorageKey,
+} from "../src/connection/rematchEndDelivery.ts";
 import { INVITE_METADATA_REFRESH_MS } from "../cloud/runtime/shared/invite-metadata.js";
 
 registerTypeScriptTestHooks();
@@ -4598,6 +4601,101 @@ test("accepted end survives navigation without finishing the replacement invite"
   assert.equal(required(h.channel()).refreshes, 0);
   h.instance.detachFromMatchSession();
 });
+
+for (const first of ["detached", "live"]) {
+  test(`two invites with the same match ID deliver surrender and End Match independently (${first} invite first)`, async (t) => {
+    const rematches = { state: /** @type {const} */ ("open"), indices: [1] };
+    const original = response(
+      snapshot({ hostRematches: rematches, guestRematches: rematches }),
+    );
+    const move = deferred();
+    const receipt = deferred();
+    const h = harness({
+      initial: original,
+      read: (_, _signal, inviteId) =>
+        inviteId === "invite" ? original : response(snapshot({ inviteId })),
+      submitMove: async ({ inviteId, matchId, playerId }) => {
+        await move.promise;
+        return {
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        };
+      },
+      surrender: async ({ inviteId }) => {
+        if (inviteId === "invite1") await receipt.promise;
+        return {};
+      },
+      end: ({ inviteId }) => ({
+        ok: true,
+        inviteId,
+        actorUid: "host",
+        rematches: {
+          state: "ended",
+          indices: inviteId === "invite" ? [1] : [],
+        },
+      }),
+    });
+    t.after(() => {
+      move.resolve();
+      receipt.resolve();
+      h.instance.detachFromMatchSession();
+    });
+    const ends = t.mock.method(h.services, "endRematchViaApi");
+    await h.connect();
+    assert.equal(h.context()?.matchId, "invite1");
+    h.instance.sendMove(firstMove, confirmed.fen, "invite1");
+    assert.equal(h.instance.surrender(), true);
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    const originalEnd = required(h.pendingEnd());
+    h.instance.connectToGame("login", "invite1", false);
+    await settle();
+    assert.equal(h.context()?.inviteId, "invite1");
+    assert.equal(h.context()?.matchId, "invite1");
+    assert.equal(h.currentMatch()?.flatMovesString, "");
+    assert.equal(h.instance.surrender(), true);
+    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    const replacementEnd = required(
+      readPendingRematchEnd(
+        { loginUid: "login", inviteId: "invite1" },
+        h.storage,
+      ),
+    );
+    await settle();
+    assert.deepEqual(
+      h.events.surrenders.map((s) => s.inviteId),
+      ["invite1"],
+    );
+    assert.equal(ends.mock.callCount(), 0);
+    const order =
+      first === "detached"
+        ? [originalEnd, replacementEnd]
+        : [replacementEnd, originalEnd];
+    for (const [index, record] of order.entries()) {
+      const { inviteId, operationId } = record;
+      if (inviteId === "invite") move.resolve();
+      else receipt.resolve();
+      await settle();
+      assert.equal(ends.mock.callCount(), index + 1);
+      assert.deepEqual(required(ends.mock.calls[index]).arguments[0], {
+        inviteId,
+        operationId,
+        approvedMatchId: "invite1",
+      });
+      assert.equal(readPendingRematchEnd(record, h.storage), null);
+      const next = order[index + 1];
+      if (next) assert.deepEqual(readPendingRematchEnd(next, h.storage), next);
+    }
+    assert.deepEqual(
+      h.events.surrenders.map((s) => s.inviteId),
+      ["invite1", "invite"],
+    );
+    assert.equal(h.records.size, 0);
+    assert.deepEqual(h.events.errors, []);
+  });
+}
 
 for (const [gap, guestId] of /** @type {const} */ ([
   ["guest", "guest"],

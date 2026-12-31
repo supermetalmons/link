@@ -84,7 +84,9 @@ A live round keeps both players’ confirmed histories, the final snapshot, outs
 
 The browser derives the board controls from the session phase, player role, turn, result and current view. When a spectator becomes a player or an approved rematch loads, move history stays available while play and wager controls wait for both players’ records. A filled invitation no longer offers Join Game. The Timer cooldown uses elapsed time as well as the device clock so a backward clock correction cannot extend the wait, even across remounts and history views. The match timer controller checks the server deadline for claiming victory.
 
-Each writable live match owns its commands. Timer starts, victory claims and rematch proposals capture their match before waiting for authentication or queued moves. Switching matches cancels unsent commands. The connection retains move journals, pending surrenders and rematch endings so accepted writes can finish for the original match after navigation.
+Timer starts, victory claims and rematch proposals capture their match before waiting for authentication or queued moves. Switching matches cancels these commands if they have yet to be sent.
+
+One [delivery service](src/connection/matchCommandDelivery.ts) per connection keeps move journals, [queued surrenders](src/connection/surrenderDelivery.ts) and End Match requests alive across navigation. It scopes moves and surrenders to the login, invite, match and player. An End Match request belongs to the login and invite and records its target round. Only a writable session for the matching player can resume moves that require readmission.
 
 ### End Match
 
