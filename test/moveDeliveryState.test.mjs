@@ -746,6 +746,52 @@ test("storage failures report once while the in-memory journal remains deliverab
   assert.equal(h.outbox.retireIfIdle(), true);
 });
 
+test("a detached acknowledgement saves an offline move after a quota failure", async (t) => {
+  const h = harness();
+  t.after(() => h.outbox.pause());
+  h.outbox.enqueue("a", "a-fen");
+  h.setOnline(false);
+  t.mock.method(
+    h.records,
+    "set",
+    () => {
+      throw new Error("storage-quota-exceeded");
+    },
+    { times: 1 },
+  );
+  const latest = h.outbox.enqueue("b", "b-fen");
+  h.setCurrentBoard(false);
+  h.acknowledge(0);
+  await settle();
+  const reload = harness({ online: false, records: h.records });
+  assert.deepEqual(reload.outbox.latest, latest);
+  assert.equal(reload.outbox.confirmedMoves, "a");
+});
+
+test("a detached wake saves an offline move before the history read completes", (t) => {
+  const { playing, scored, last } = terminalSnapshots();
+  const h = harness({
+    start: playing.guestMatch,
+    online: false,
+    readDetachedMatch: () => new Promise(() => {}),
+  });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(playing);
+  const writes = t.mock.method(h.records, "set", () => {
+    throw new Error("storage-quota-exceeded");
+  });
+  const latest = h.outbox.enqueue(last, scored.guestMatch.fen);
+  writes.mock.restore();
+  assert.equal(h.records.has(h.key), false);
+  h.setCurrentBoard(false);
+  h.setOnline(true);
+  h.outbox.wake();
+
+  const reload = harness({ online: false, records: new Map(h.records) });
+  assert.deepEqual(reload.outbox.latest, latest);
+  assert.equal(reload.outbox.needsPair, true);
+});
+
 test("authentication pause retains pending actions and dispatch resumes only for the original login", async (t) => {
   const h = harness();
   t.after(() => h.outbox.pause());
@@ -1158,6 +1204,33 @@ test("a flush barrier waits only for actions accepted before that barrier", asyn
   assert.equal(later.state, "fulfilled");
 });
 
+test("a detached partial acknowledgement preserves flush targets and the pending read's Retry-After", async (t) => {
+  const pair = Promise.withResolvers();
+  const read = t.mock.fn(async () => {
+    await pair.promise;
+    return { kind: /** @type {const} */ ("retry"), retryAfterMs: 60_000 };
+  });
+  const h = harness({ readDetachedMatch: read });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(terminalSnapshots().playing);
+  h.outbox.enqueue("a", "a-fen");
+  const first = observe(h.outbox.flush());
+  h.outbox.enqueue("b", "b-fen");
+  const both = observe(h.outbox.flush());
+  h.setCurrentBoard(false);
+  h.outbox.wake();
+  h.acknowledge(0);
+  await settle();
+  assert.equal(first.state, "fulfilled");
+  assert.equal(both.state, "pending");
+  pair.resolve(undefined);
+  await settle();
+  await h.clock.advance(59_999);
+  assert.equal(read.mock.callCount(), 1);
+  await h.clock.advance(1);
+  assert.equal(read.mock.callCount(), 2);
+});
+
 test("hydration suspension keeps barriers and pending actions while blocking new dispatch", async (t) => {
   const h = harness({ online: false });
   t.after(() => h.outbox.pause());
@@ -1534,6 +1607,89 @@ test("an active checkpoint follows verified progress without holding delivery", 
   h.acknowledge(0);
   await h.outbox.flush();
   assert.equal(h.records.size, 0);
+});
+
+test("a failed journal read cannot drop a detached surrender on reload", (t) => {
+  const { playing, scored, surrendered, last } = terminalSnapshots();
+  const h = harness({ start: playing.guestMatch, online: false });
+  h.outbox.recordProgress(playing);
+  h.outbox.enqueue(last, scored.guestMatch.fen);
+  h.setCurrentBoard(false);
+  t.mock.method(h.records, "get", () => {
+    throw new Error("storage-unavailable");
+  });
+  h.outbox.waitForResult({ ...surrendered, hostMatch: null });
+
+  const reload = harness({ records: new Map(h.records) });
+  assert.equal(reload.outbox.resultRevision, surrendered.revision);
+  assert.equal(reload.outbox.waitingForResult, true);
+  assert.equal(reload.outbox.canEnqueue, false);
+});
+
+test("a partial acknowledgement saves newer history after a failed checkpoint write", async (t) => {
+  const { playing } = terminalSnapshots();
+  const h = harness();
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(playing);
+  h.outbox.enqueue("a", "a-fen");
+  h.outbox.enqueue("b", "b-fen");
+  h.setCurrentBoard(false);
+  const writes = t.mock.method(h.records, "set", () => {
+    throw new Error("storage-quota-exceeded");
+  });
+  h.outbox.waitForHistory({ ...playing, guestMatch: null, revision: 5 });
+  writes.mock.restore();
+  h.acknowledge(0);
+  await settle();
+
+  const reload = harness({ records: new Map(h.records) });
+  assert.equal(reload.outbox.confirmedMoves, "a");
+  assert.equal(reload.outbox.resultRevision, 5);
+  assert.equal(reload.outbox.needsPair, true);
+});
+
+test("an acknowledgement saves an offline move after a failed result checkpoint update", async (t) => {
+  const { hostMatch, guestMatch } = manaTurn(5);
+  const first = manaTurn(4).hostMatch;
+  const second = manaTurn(3).hostMatch;
+  const pair = {
+    inviteId: scope.inviteId,
+    matchId: scope.matchId,
+    hostPlayerId: scope.playerId,
+    guestPlayerId: "opponent",
+    revision: 1,
+    hostMatch,
+    guestMatch,
+  };
+  const progress = {
+    hostMoves: hostMatch.flatMovesString,
+    guestMoves: guestMatch.flatMovesString,
+  };
+  const h = harness({ start: hostMatch });
+  t.after(() => h.outbox.pause());
+  h.outbox.recordProgress(pair, progress);
+  h.outbox.enqueue(first.flatMovesString, first.fen);
+  h.outbox.waitForResult(pair, { verifyAfter: pair.revision });
+  await settle();
+  const writes = t.mock.method(h.records, "set", () => {
+    throw new Error("storage-quota-exceeded");
+  });
+  h.outbox.recordProgress({ ...pair, revision: 2 }, progress);
+  h.outbox.resumeVerifiedMoves(hostMatch);
+  h.setOnline(false);
+  h.outbox.enqueue(
+    required(second.flatMovesString.split("-").at(-1)),
+    second.fen,
+  );
+  writes.mock.restore();
+  h.setCurrentBoard(false);
+  h.acknowledge(h.requests.length - 1);
+  await settle();
+
+  const reload = harness({ records: new Map(h.records), online: false });
+  assert.equal(reload.outbox.confirmedMoves, first.flatMovesString);
+  assert.equal(reload.outbox.latest.flatMovesString, second.flatMovesString);
+  assert.equal(reload.outbox.waitingForResult, false);
 });
 
 test("restored result waits retain the ordered players and revision without rewriting queued moves", async () => {

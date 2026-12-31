@@ -3797,9 +3797,16 @@ for (const landed of [false, true]) {
   }
 }
 
-for (const blocked of [false, true]) {
+for (const [reply, blocked] of /** @type {const} */ ([
+  ["rejection", false],
+  ["rejection", true],
+  ["acknowledgement", false],
+  ["acknowledgement", true],
+  ["acknowledgement during wake", false],
+  ["acknowledgement after a stale wake", false],
+])) {
   test(
-    `a late rejection cannot erase a queued win and close against a replacement guest (${blocked ? "unreadable" : "readable"} journal)`,
+    `a late ${reply} cannot erase a queued win and close against a replacement guest (${blocked ? "unreadable" : "readable"} journal)`,
     { expectFailure: /lost the replacement guest's winning move/ },
     async (t) => {
       const { original, before, final, ack } = await liveWinningEnd(false);
@@ -3829,8 +3836,21 @@ for (const blocked of [false, true]) {
       const saved = saveCloseAndLeave(other);
       assert.equal(saved.opponentUid, "replacement");
       if (blocked) failNextRead(original.storage, "pending-moves:", 2);
+      if (reply.endsWith("wake")) {
+        t.after(original.pauseEnds);
+        original.services.readMatchSyncViaApi = () =>
+          reply === "acknowledgement during wake"
+            ? new Promise(() => {})
+            : Promise.resolve({
+                ok: true,
+                snapshot: initialPair(original).pair,
+              });
+        original.wake();
+        await settle();
+      }
 
-      ack.reject(revisionChangedError());
+      if (reply === "rejection") ack.reject(revisionChangedError());
+      else ack.resolve(undefined);
       await settle();
       const { submit, end } = await reloadPendingMove(
         t,
@@ -3856,37 +3876,96 @@ for (const blocked of [false, true]) {
   );
 }
 
-test(
-  "a prefix acknowledgement before wake preserves another page's queued winning move and close",
-  { expectFailure: /closed before the winning move/ },
-  async (t) => {
+test("a detached unpaired reply still requires both seats after reload", async (t) => {
+  const { original, pair, ack } = await pendingOpening(false);
+  t.after(original.pauseEnds);
+  original.instance.detachFromMatchSession();
+  ack.reject(
+    Object.assign(new Error("match-move-unpaired"), {
+      code: "failed-precondition",
+    }),
+  );
+  await settle();
+  const { h, channel, submit } = await reloadPendingMove(
+    t,
+    new Map(original.records),
+    {
+      ...pair,
+      guestMatch: null,
+    },
+  );
+  assert.equal(submit.mock.callCount(), 0);
+  assert.equal(h.instance.canSendMove("invite"), false);
+  channel.onSnapshot({ ...pair, revision: 2 });
+  await settle();
+  assert.equal(submit.mock.callCount(), 1);
+});
+
+test("a transient journal read failure cannot stall a detached win or leave it queued for replay", async (t) => {
+  const { original: h, ack } = await liveWinningEnd();
+  const snapshot = initialPair(h).pair;
+  h.services.readMatchSyncViaApi = async () => ({ ok: true, snapshot });
+  const end = t.mock.method(h.services, "endRematchViaApi");
+  h.instance.detachFromMatchSession();
+  await settle();
+  failNextRead(h.storage, "pending-moves:");
+  ack.resolve(undefined);
+  await settle();
+  assert.equal(end.mock.callCount(), 1);
+  assert.equal(h.records.size, 0);
+});
+
+for (const timing of [
+  "before wake",
+  "during wake",
+  "during wake with two failed journal reads",
+  "after a failed journal read",
+  "with two moves in flight",
+]) {
+  const failedRead = timing === "after a failed journal read";
+  const expectFailure = failedRead
+    ? /closed before the winning move after recovery/
+    : /closed before the winning move on wake/;
+  const name = `a prefix acknowledgement ${timing} preserves another page's queued winning move and close`;
+  test(name, { expectFailure }, async (t) => {
     const initial = response(snapshot({ hostColor: "black" }));
     const before = {
       ...players,
       ...canonicalScoreMatchPair({ hostColor: "black", completed: false }),
       revision: 10,
     };
-    const { hostMatch: win } = canonicalScoreMatchPair({ hostColor: "black" });
+    const { hostMatch: win } = canonicalScoreMatchPair({
+      hostColor: "black",
+    });
     const actions = win.flatMovesString.split("-");
     const prefix = actions.at(-2);
     const last = actions.at(-1);
-    const fen =
-      getTrustedGameFromMatchPair(before)?.gameModel.trackingEntries.at(
-        -2,
-      )?.fen;
+    const history =
+      getTrustedGameFromMatchPair(before)?.gameModel.trackingEntries;
+    const overlap = timing === "with two moves in flight";
+    const start = overlap ? -3 : -2;
+    const fen = history?.at(start)?.fen;
     assert.ok(prefix && last && fen);
     const old = {
       ...before,
-      revision: 9,
+      revision: overlap ? 8 : 9,
       hostMatch: {
         ...before.hostMatch,
-        flatMovesString: actions.slice(0, -2).join("-"),
+        flatMovesString: actions.slice(0, start).join("-"),
         fen,
       },
     };
     const { original: h, ack } = pendingMoveSession(initial);
     h.setBootstrapMatch(old);
     await h.connect();
+    let latest = ack;
+    if (overlap) {
+      const earlier = actions.at(-3);
+      const position = history?.at(-2);
+      assert.ok(earlier && position);
+      h.instance.sendMove(earlier, position.fen, "invite");
+      latest = holdNextMove(t, h).ack;
+    }
     h.instance.sendMove(prefix, before.hostMatch.fen, "invite");
     h.instance.detachFromMatchSession();
     await settle();
@@ -3909,8 +3988,25 @@ test(
 
     const winning = holdNextMove(t, h);
     const end = t.mock.method(h.services, "endRematchViaApi");
-    h.services.readMatchSyncViaApi = async () => ({ ok: true, snapshot: old });
-    ack.resolve(undefined);
+    if (timing.startsWith("during wake")) {
+      h.services.readMatchSyncViaApi = () => new Promise(() => {});
+      h.wake();
+      await settle();
+    }
+    h.services.readMatchSyncViaApi = async () => ({
+      ok: true,
+      snapshot: old,
+    });
+    if (failedRead) failNextRead(h.storage, "pending-moves:");
+    if (timing === "during wake with two failed journal reads")
+      failNextRead(h.storage, "pending-moves:", 2);
+    if (overlap) {
+      ack.resolve(undefined);
+      await settle();
+      h.wake();
+      await settle();
+    }
+    latest.resolve(undefined);
     await settle();
     h.wake();
     await settle();
@@ -3918,7 +4014,7 @@ test(
     assert.equal(
       end.mock.callCount(),
       0,
-      "series closed before the winning move",
+      "series closed before the winning move on wake",
     );
     assert.equal(h.pendingEnd()?.operationId, saved.operationId);
     h.services.readMatchSyncViaApi = async () => ({
@@ -3927,7 +4023,11 @@ test(
     });
     h.wake();
     await settle();
-    assert.equal(end.mock.callCount(), 0);
+    assert.equal(
+      end.mock.callCount(),
+      0,
+      "series closed before the winning move after recovery",
+    );
     assert.equal(winning.submit.mock.callCount(), 1);
     assert.equal(
       winning.submit.mock.calls[0]?.arguments[0].previousFlatMovesString,
@@ -3945,8 +4045,8 @@ test(
       saved.operationId,
     );
     assert.equal(h.pendingEnd(), null);
-  },
-);
+  });
+}
 
 for (const blocked of [false, true]) {
   test(
