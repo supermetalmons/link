@@ -26,6 +26,7 @@ import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
+import { moveBatchHistory } from "@mons/shared/game-sessions";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { MATCH_TIMER_DURATION_MS } from "@mons/shared/timers";
 registerTypeScriptTestHooks();
@@ -342,7 +343,9 @@ test("move readiness follows the active board and preserves input during a norma
   assert.equal(ready(), true);
   await settle();
   assert.equal(h.calls.length, 1);
-  assert.equal(required(h.calls[0]).request.flatMovesString, "first-second");
+  const { confirmed, actions } = required(h.calls[0]).request;
+  assert.deepEqual(confirmed, { fen: "base-fen", flatMovesString: "first" });
+  assert.deepEqual(actions, [["second", "second-fen"]]);
   h.acknowledge(0);
   await settle();
   assert.equal(h.reconnects.length, 0);
@@ -385,14 +388,14 @@ test("rapid actions keep one journal and retain both predecessors while authenti
   await settle();
   assert.equal(h.calls.length, 2);
   assert.deepEqual(
-    h.calls.map(({ request }) => request.flatMovesString),
+    h.calls.map(({ request }) => moveBatchHistory(request)),
     ["first-second", "first-second-z"],
   );
   h.acknowledge(1);
   await settle();
   assert.equal(h.calls.length, 3);
   assert.equal(
-    required(h.calls[2]).request.flatMovesString,
+    moveBatchHistory(required(h.calls[2]).request),
     "first-second-z-third",
   );
   h.acknowledge(2);
@@ -496,7 +499,7 @@ for (const status of [403, 404, 409]) {
     delivery.resume();
     await settle();
     assert.equal(
-      required(h.calls[0]).request.flatMovesString,
+      moveBatchHistory(required(h.calls[0]).request),
       detachedActor.flatMovesString,
     );
     h.acknowledge(0);
@@ -700,7 +703,9 @@ test("match completion waits for the final move and refreshes navigation without
   const navigation = t.mock.fn();
   h.onNavigationRefresh(navigation);
   h.send();
+  assert.equal(h.live().board.resultPendingOrApplied, false);
   const done = h.instance.finishMatch();
+  assert.equal(h.live().board.resultPendingOrApplied, true);
   await settle();
   assert.equal(navigation.mock.callCount(), 0);
   assert.equal(h.terminal.length, 0);

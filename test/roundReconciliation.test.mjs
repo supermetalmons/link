@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Game } from "mons-rules";
+import { moveBatchHistory } from "@mons/shared/game-sessions";
 import {
   moveDeliveryStorageKey,
   readMoveJournal,
@@ -13,6 +14,7 @@ import {
   canonicalScoreMatchPair,
   manaTurn,
 } from "./fixtures/completedMatchPair.mjs";
+import { required } from "./fixtures/canonicalData.mjs";
 import {
   harness,
   response,
@@ -171,9 +173,9 @@ async function checkOfflineUndo(t, h, pair) {
     initial,
   );
   assert.equal(submit.mock.callCount(), 1);
-  const request = submit.mock.calls[0]?.arguments[0];
-  assert.equal(request?.previousFlatMovesString, firstMove);
-  assert.equal(request?.flatMovesString, firstMove + "-z");
+  const request = required(submit.mock.calls[0]).arguments[0];
+  assert.equal(request.confirmed.flatMovesString, firstMove);
+  assert.deepEqual(request.actions, [["z", startFen]]);
 }
 
 /** @param {TestContext} t @param {Map<string,string>} records */
@@ -382,7 +384,7 @@ test("an offline takeback queued before storage returns cannot overwrite a saved
   await settle();
   assert.equal(submit.mock.callCount(), 1);
   assert.equal(
-    submit.mock.calls[0]?.arguments[0].flatMovesString,
+    moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
     firstMove + "-z",
   );
   ack.resolve(undefined);
@@ -705,7 +707,7 @@ test("a saved pending undo survives a rejection and holds End Match until acknow
   assert.ok(h.pendingEnd());
   assert.equal(submit.mock.callCount(), 1);
   assert.equal(
-    submit.mock.calls[0]?.arguments[0].flatMovesString,
+    moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
     firstMove + "-z",
   );
   ack.resolve(undefined);
@@ -793,8 +795,8 @@ test("a deliberate retry made before storage returns survives removal of the old
   h.setOnline(true);
   await h.open();
   assert.deepEqual(
-    retry.submit.mock.calls.map(
-      ({ arguments: [call] }) => call.flatMovesString,
+    retry.submit.mock.calls.map(({ arguments: [call] }) =>
+      moveBatchHistory(call),
     ),
     [firstMove],
   );
@@ -867,7 +869,7 @@ for (const saved of ["opening", "empty", "finish"]) {
     ack.resolve(undefined);
     await settle();
     assert.deepEqual(
-      submit.mock.calls.map((call) => call.arguments[0].flatMovesString),
+      submit.mock.calls.map((call) => moveBatchHistory(call.arguments[0])),
       saved === "opening" ? [firstMove] : [],
     );
     assert.equal(h.writes.counts().moves, 0);
@@ -1563,8 +1565,9 @@ test("takeback preparation during a transient checkpoint failure preserves the o
     t,
     {
       records,
-      submitMove: async ({ inviteId, matchId, playerId, flatMovesString }) => {
-        submitted.push(flatMovesString);
+      submitMove: async (request) => {
+        const { inviteId, matchId, playerId } = request;
+        submitted.push(moveBatchHistory(request));
         if (submitted.length === 1) throw new Error("network-unavailable");
         return {
           ok: true,
@@ -1998,7 +2001,10 @@ for (const saved of [false, true]) {
     h.wake();
     await settle();
     const target = firstMove + "-z";
-    assert.equal(submit.mock.calls[0]?.arguments[0].flatMovesString, target);
+    assert.equal(
+      moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
+      target,
+    );
     const reload = await reloadPendingMove(
       t,
       new Map(records),
@@ -2006,7 +2012,7 @@ for (const saved of [false, true]) {
     );
     assert.equal(reload.submit.mock.callCount(), 1);
     assert.equal(
-      reload.submit.mock.calls[0]?.arguments[0].flatMovesString,
+      moveBatchHistory(required(reload.submit.mock.calls[0]).arguments[0]),
       target,
     );
     ack.resolve(undefined);
@@ -2058,7 +2064,7 @@ for (const ending of ["complete", "partial", "none"]) {
     if (ending === "none") {
       assert.equal(submit.mock.callCount(), 1);
       assert.equal(
-        submit.mock.calls[0]?.arguments[0].flatMovesString,
+        moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
         firstMove + "-z",
       );
       ack.resolve(undefined);
@@ -2393,7 +2399,7 @@ for (const partialFirst of [false, true]) {
     }
     assert.equal(submit.mock.callCount(), 1);
     assert.equal(
-      submit.mock.calls[0]?.arguments[0].flatMovesString,
+      moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
       otherOpening.flatMovesString + "-z",
     );
     assert.equal(end.mock.callCount(), 0);
@@ -2458,7 +2464,7 @@ test("a second storage outage cannot unblock a conflicting opening during readmi
   await settle();
   assert.equal(submit.mock.callCount(), 1);
   assert.equal(
-    submit.mock.calls[0]?.arguments[0].flatMovesString,
+    moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
     otherOpening.flatMovesString + "-z",
   );
   ack.resolve(undefined);
@@ -2662,10 +2668,10 @@ for (const stage of ["new", "queued", "rejected", "corrected"]) {
       await settle();
     }
     assert.equal(submit.mock.callCount(), 1);
-    const request = submit.mock.calls[0]?.arguments[0];
-    assert.equal(request?.gameVariant, game.variant);
-    assert.equal(request?.previousStates[0]?.fen, host.fen);
-    assert.equal(request?.fen, game.toFen());
+    const request = required(submit.mock.calls[0]).arguments[0];
+    assert.equal(request.gameVariant, game.variant);
+    assert.equal(request.confirmed.fen, host.fen);
+    assert.deepEqual(request.actions, [[firstMove, game.toFen()]]);
     ack.resolve(undefined);
     await settle();
     assert.equal(h.events.deliveries.at(-1)?.hasPendingMoves, false);
@@ -2695,9 +2701,9 @@ test("a rejected Classic opening in memory cannot block a saved move on the corr
   const { submit, ack } = holdNextMove(t, h);
   await h.connect();
   assert.equal(submit.mock.callCount(), 1);
-  const request = submit.mock.calls[0]?.arguments[0];
-  assert.equal(request?.gameVariant, game.variant);
-  assert.equal(request?.fen, game.toFen());
+  const request = required(submit.mock.calls[0]).arguments[0];
+  assert.equal(request.gameVariant, game.variant);
+  assert.deepEqual(request.actions, [[firstMove, game.toFen()]]);
   ack.resolve(undefined);
   await settle();
 });
@@ -2731,10 +2737,10 @@ for (const gameVariant of ["SwappedManaRows", "Classic"]) {
     h.wake();
     await settle();
     assert.equal(submit.mock.callCount(), 1);
-    const request = submit.mock.calls[0]?.arguments[0];
-    assert.equal(request?.flatMovesString, host.flatMovesString + "-z");
+    const request = required(submit.mock.calls[0]).arguments[0];
+    assert.equal(moveBatchHistory(request), host.flatMovesString + "-z");
     assert.equal(h.currentMatch()?.gameVariant, gameVariant);
-    assert.equal(request?.gameVariant, game.variant);
+    assert.equal(request.gameVariant, game.variant);
     ack.resolve(undefined);
     await settle();
   });
@@ -2776,12 +2782,12 @@ for (const first of ["snapshot", "takeback"]) {
     h.instance.sendMove("z", startFen, "invite");
     await settle();
     assert.equal(submit.mock.callCount(), 1);
-    const request = submit.mock.calls[0]?.arguments[0];
+    const request = required(submit.mock.calls[0]).arguments[0];
     assert.equal(
-      request?.previousFlatMovesString,
+      request.confirmed.flatMovesString,
       otherOpening.flatMovesString,
     );
-    assert.equal(request?.flatMovesString, otherOpening.flatMovesString + "-z");
+    assert.deepEqual(request.actions, [["z", startFen]]);
     ack.resolve(undefined);
     await settle();
     assert.equal(h.events.deliveries.at(-1)?.hasPendingMoves, false);
@@ -2838,14 +2844,9 @@ for (const trigger of ["snapshot", "wake"]) {
     await settle();
     assert.equal(h.currentMatch()?.flatMovesString, firstMove + "-z");
     assert.equal(submit.mock.callCount(), 1);
-    assert.equal(
-      submit.mock.calls[0]?.arguments[0].previousFlatMovesString,
-      firstMove,
-    );
-    assert.equal(
-      submit.mock.calls[0]?.arguments[0].flatMovesString,
-      firstMove + "-z",
-    );
+    const request = required(submit.mock.calls[0]).arguments[0];
+    assert.equal(request.confirmed.flatMovesString, firstMove);
+    assert.deepEqual(request.actions, [["z", startFen]]);
     ack.resolve(undefined);
     await settle();
     assert.equal(h.events.deliveries.at(-1)?.hasPendingMoves, false);
@@ -2882,7 +2883,10 @@ for (const queuedOpening of [false, true]) {
     h.wake();
     await settle();
     assert.equal(submit.mock.callCount(), 1);
-    assert.equal(submit.mock.calls[0]?.arguments[0].flatMovesString, target);
+    assert.equal(
+      moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
+      target,
+    );
     assert.equal(h.events.surrenders.length, 0);
     ack.resolve(undefined);
     await settle();
@@ -3076,13 +3080,13 @@ for (const { kind, missing, shorter, split, acknowledged, detached } of [
     const original = harness({
       initial: response(snapshot({ revision: 10 })),
       readMatch: () => (delayedEcho ? earlier : before),
-      submitMove: async ({ inviteId, matchId, playerId, flatMovesString }) =>
-        flatMovesString === before.flatMovesString
+      submitMove: async (request) =>
+        moveBatchHistory(request) === before.flatMovesString
           ? {
               ok: true,
-              inviteId,
-              matchId,
-              actorUid: playerId,
+              inviteId: request.inviteId,
+              matchId: request.matchId,
+              actorUid: request.playerId,
               outcome: "applied",
             }
           : new Promise(() => {}),
@@ -3103,8 +3107,9 @@ for (const { kind, missing, shorter, split, acknowledged, detached } of [
     const sent = [];
     const h = harness({
       records,
-      submitMove: async ({ inviteId, matchId, playerId, flatMovesString }) => {
-        sent.push(flatMovesString);
+      submitMove: async (request) => {
+        const { inviteId, matchId, playerId } = request;
+        sent.push(moveBatchHistory(request));
         return {
           ok: true,
           inviteId,
@@ -3864,7 +3869,7 @@ for (const [reply, blocked] of /** @type {const} */ ([
         "lost the replacement guest's winning move",
       );
       assert.equal(
-        submit.mock.calls[0]?.arguments[0].flatMovesString,
+        moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
         final.hostMatch.flatMovesString,
       );
       assert.equal(end.mock.callCount(), 1);
@@ -4029,14 +4034,12 @@ for (const timing of [
       "series closed before the winning move after recovery",
     );
     assert.equal(winning.submit.mock.callCount(), 1);
+    const request = required(winning.submit.mock.calls[0]).arguments[0];
     assert.equal(
-      winning.submit.mock.calls[0]?.arguments[0].previousFlatMovesString,
+      request.confirmed.flatMovesString,
       before.hostMatch.flatMovesString,
     );
-    assert.equal(
-      winning.submit.mock.calls[0]?.arguments[0].flatMovesString,
-      win.flatMovesString,
-    );
+    assert.equal(moveBatchHistory(request), win.flatMovesString);
     winning.ack.resolve(undefined);
     await settle();
     assert.equal(end.mock.callCount(), 1);
@@ -4094,7 +4097,7 @@ for (const blocked of [false, true]) {
         "wake missed the saved winning move",
       );
       assert.equal(
-        submit.mock.calls[0]?.arguments[0].flatMovesString,
+        moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
         final.hostMatch.flatMovesString,
       );
       assert.equal(h.pendingEnd()?.operationId, saved.operationId);
@@ -4149,7 +4152,7 @@ for (const trigger of [
     assert.equal(end.mock.callCount(), 0);
     assert.equal(submit.mock.callCount(), 1);
     assert.equal(
-      submit.mock.calls[0]?.arguments[0].flatMovesString,
+      moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
       final.hostMatch.flatMovesString,
     );
     ack.resolve(undefined);

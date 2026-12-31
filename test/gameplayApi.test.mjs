@@ -1964,17 +1964,32 @@ test("sends exact structural game-session mutations with stable operation IDs", 
   assert.equal(isEnsureMatchRequest({ ...ensureRequest, aura: null }), false);
 });
 
-/** @type {Parameters<typeof submitMoveViaApi>[0]} */
-const submitMoveRequest = {
-  previousStates: [{ moveCount: 1, fen: "base-fen" }],
+const moveScope = {
   inviteId: "abcdefghijk",
   matchId: "abcdefghijk1",
   playerId: "original-player",
-  previousFlatMovesString: "first",
-  flatMovesString: "first-second",
-  fen: "next-fen",
   gameVariant: "Classic",
 };
+/** @type {Parameters<typeof submitMoveViaApi>[0]} */
+const submitMoveRequest = {
+  ...moveScope,
+  confirmed: { flatMovesString: "first", fen: "base-fen" },
+  actions: [
+    ["second", "next-fen"],
+    ["z", "base-fen"],
+  ],
+};
+const legacyRequest = {
+  ...moveScope,
+  previousFlatMovesString: "first",
+  previousStates: [
+    { moveCount: 1, fen: "base-fen" },
+    { moveCount: 2, fen: "next-fen" },
+  ],
+  flatMovesString: "first-second-z",
+  fen: "base-fen",
+};
+const expectedMoveCommand = await compactMove(legacyRequest, "base-fen");
 const submitMoveResponse = {
   ok: true,
   inviteId: submitMoveRequest.inviteId,
@@ -2005,35 +2020,49 @@ test("submits authenticated move fields and accepts applied and replay acknowled
     assert.equal(required(init).cache, "default");
     assert.deepEqual(
       JSON.parse(String(required(init).body)),
-      await compactMove(submitMoveRequest, "base-fen"),
+      expectedMoveCommand,
     );
     assert.equal(headers.get(WAGER_STORAGE_VERSION_HEADER), null);
   }
 });
 
 test("invalid move requests and deadlines fail before authentication or transport", async () => {
+  globalThis.fetch = async () => assert.fail("unexpected move transport");
   let authenticated = false;
   const token = async () => {
     authenticated = true;
     return "token";
   };
-  const { previousStates, ...noCheckpoints } = submitMoveRequest;
+  const { confirmed, ...withoutConfirmed } = submitMoveRequest;
   for (const request of [
-    noCheckpoints,
-    { ...submitMoveRequest, previousStates: [] },
-    { ...submitMoveRequest, previousStates: [{ moveCount: 1, fen: "   " }] },
+    legacyRequest,
+    withoutConfirmed,
+    { ...submitMoveRequest, confirmed: { ...confirmed, fen: "   " } },
     {
       ...submitMoveRequest,
-      previousStates: [...previousStates, { moveCount: 2, fen: "\t" }],
-      flatMovesString: "first-second-third",
+      confirmed: { ...confirmed, flatMovesString: "a--b" },
+    },
+    {
+      ...submitMoveRequest,
+      confirmed: {
+        ...confirmed,
+        flatMovesString: "é".repeat(MAX_MATCH_HISTORY_BYTES / 2),
+      },
     },
     { ...submitMoveRequest, status: "surrendered" },
     { ...submitMoveRequest, timer: { state: "idle" } },
     { ...submitMoveRequest, playerId: "" },
-    { ...submitMoveRequest, fen: "" },
-    { ...submitMoveRequest, fen: " \n" },
-    { ...submitMoveRequest, flatMovesString: "first" },
-    { ...submitMoveRequest, flatMovesString: "unrelated-second" },
+    { ...submitMoveRequest, actions: [] },
+    { ...submitMoveRequest, actions: [["second"]] },
+    { ...submitMoveRequest, actions: [["second", ""]] },
+    {
+      ...submitMoveRequest,
+      actions: [
+        ["second", "\t"],
+        ["z", "base-fen"],
+      ],
+    },
+    { ...submitMoveRequest, actions: [["second-third", "next-fen"]] },
   ]) {
     await assert.rejects(
       Reflect.apply(submitMoveViaApi, undefined, [request, token]),
@@ -2052,7 +2081,7 @@ test("invalid move requests and deadlines fail before authentication or transpor
 });
 
 test("move authentication refresh retains a snapshot of the original append", async () => {
-  const body = { ...submitMoveRequest };
+  const body = structuredClone(submitMoveRequest);
   /** @type {unknown[]} */
   const calls = [];
   /** @type {(boolean)[]} */
@@ -2060,7 +2089,7 @@ test("move authentication refresh retains a snapshot of the original append", as
   globalThis.fetch = async (_input, init) => {
     assert.equal(required(init).cache, "default");
     calls.push(JSON.parse(String(required(init).body)));
-    body.fen = "mutated";
+    required(body.actions[0])[1] = "mutated";
     body.playerId = "changed";
     return calls.length === 1
       ? jsonResponse({ error: "unauthenticated" }, 401)
@@ -2074,11 +2103,10 @@ test("move authentication refresh retains a snapshot of the original append", as
     submitMoveResponse,
   );
   assert.deepEqual(refreshes, [false, true]);
-  const command = await compactMove(submitMoveRequest, "base-fen");
-  assert.deepEqual(calls, [command, command]);
+  assert.deepEqual(calls, [expectedMoveCommand, expectedMoveCommand]);
 });
 
-test("move checkpoints are copied before pending authentication can mutate the caller's array", async () => {
+test("move preparation captures the confirmed position and action tuples before awaiting authentication", async () => {
   const request = structuredClone(submitMoveRequest);
 
   /** @type {PromiseWithResolvers<string>} */
@@ -2089,13 +2117,14 @@ test("move checkpoints are copied before pending authentication can mutate the c
     calls.push(JSON.parse(String(required(init).body)));
     return jsonResponse(submitMoveResponse);
   };
-  const expected = await compactMove(request, "base-fen");
   const submitted = submitMoveViaApi(request, () => token);
-  request.previousStates[0].fen = "changed-checkpoint";
-  request.previousStates.push({ moveCount: 2, fen: "extra" });
+  request.confirmed.fen = "changed-checkpoint";
+  request.confirmed.flatMovesString = "different";
+  required(request.actions[0])[0] = "changed";
+  request.actions.push(["extra", "extra-fen"]);
   required(resolveToken)("token");
   await submitted;
-  assert.deepEqual(calls[0], expected);
+  assert.deepEqual(calls[0], expectedMoveCommand);
 });
 
 test("superseded acknowledgements require a strict complete history extension", async () => {
@@ -2104,7 +2133,7 @@ test("superseded acknowledgements require a strict complete history extension", 
     ...submitMoveResponse,
     outcome: "superseded",
     fen: "newer-fen",
-    flatMovesString: "first-second-third",
+    flatMovesString: "first-second-z-third",
   };
   globalThis.fetch = async () => jsonResponse(superseded);
   assert.deepEqual(
@@ -2112,9 +2141,11 @@ test("superseded acknowledgements require a strict complete history extension", 
     superseded,
   );
   for (const history of [
+    "first-second-z",
     "first-second",
     "first",
-    "first-secondish",
+    "first-second-zish",
+    "first-second-third",
     "unrelated-third",
   ]) {
     globalThis.fetch = async () =>
@@ -3967,7 +3998,6 @@ test("applies one deadline to token acquisition and response reading", async (t)
 
 test("ready sockets confirm the captured move without an HTTP request and recheck the login", async () => {
   const signal = new AbortController().signal;
-  const expected = await compactMove(submitMoveRequest, "base-fen");
   /** @type {string[]} */
   const order = [];
   const user = {
@@ -3986,7 +4016,7 @@ test("ready sockets confirm the captured move without an HTTP request and rechec
       signal,
       socket: {
         async submitMove(command, currentSignal) {
-          assert.deepEqual(command, expected);
+          assert.deepEqual(command, expectedMoveCommand);
           assert.equal(currentSignal.aborted, false);
           order.push("send");
           if (response !== "applied") current = { ...user };
@@ -4076,12 +4106,14 @@ test("a cancelled or expired session check cannot later dispatch a socket move o
 
 test("a lost socket reply retries the exact compact command over HTTP, while rejections are final", async () => {
   const signal = new AbortController().signal;
-  const expected = await compactMove(submitMoveRequest, "base-fen");
   let calls = 0;
   const replay = { ...submitMoveResponse, outcome: "already-applied" };
   globalThis.fetch = async (_url, init) => {
     calls++;
-    assert.deepEqual(JSON.parse(String(required(init).body)), expected);
+    assert.deepEqual(
+      JSON.parse(String(required(init).body)),
+      expectedMoveCommand,
+    );
     return jsonResponse(replay);
   };
   for (const error of [
@@ -4094,7 +4126,7 @@ test("a lost socket reply retries the exact compact command over HTTP, while rej
       signal,
       socket: {
         async submitMove(command) {
-          assert.deepEqual(command, expected);
+          assert.deepEqual(command, expectedMoveCommand);
           return error ? { ok: false, error, message: error } : null;
         },
       },

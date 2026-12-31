@@ -8,7 +8,9 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
   countMoveHistory,
-  isSubmitMoveRequest,
+  isMoveCommand,
+  moveBatchHistory,
+  prepareMoveBatch,
   MAX_MATCH_MOVE_PREVIOUS_STATES,
   MAX_MATCH_MOVE_REQUEST_BYTES,
 } from "@mons/shared/game-sessions";
@@ -168,7 +170,7 @@ function harness({
       isOnline: () => online,
       submit: (request, options) => {
         assert.equal(loginUid, scope.loginUid);
-        assert.ok(isSubmitMoveRequest(request));
+        assert.ok(prepareMoveBatch(request));
         return pending(requests, { request, authorizedUid: loginUid }, options);
       },
       read: (options) => pending(reads, {}, options),
@@ -261,7 +263,7 @@ test("two in-flight attempts coalesce later inputs and cancel the confirmed pred
   const completed = observe(h.outbox.flush());
   assert.equal(h.requests.length, 2);
   assert.deepEqual(
-    h.requests.map(({ request }) => request.flatMovesString),
+    h.requests.map(({ request }) => moveBatchHistory(request)),
     ["a", "a-b"],
   );
   h.acknowledge(1);
@@ -270,11 +272,15 @@ test("two in-flight attempts coalesce later inputs and cancel the confirmed pred
   assert.equal(required(h.requests[0]).signal.aborted, true);
   assert.equal(required(h.requests[0]).active, false);
   assert.equal(required(h.requests[1]).signal.aborted, false);
-  assert.equal(required(h.requests[2]).request.previousFlatMovesString, "a-b");
-  assert.equal(required(h.requests[2]).request.flatMovesString, "a-b-z-c");
-  assert.deepEqual(required(h.requests[2]).request.previousStates, [
-    { moveCount: 2, fen: "b-fen" },
-    { moveCount: 3, fen: "a-fen" },
+  assert.equal(
+    required(h.requests[2]).request.confirmed.flatMovesString,
+    "a-b",
+  );
+  assert.equal(moveBatchHistory(required(h.requests[2]).request), "a-b-z-c");
+  assert.equal(required(h.requests[2]).request.confirmed.fen, "b-fen");
+  assert.deepEqual(required(h.requests[2]).request.actions, [
+    ["z", "a-fen"],
+    ["c", "c-fen"],
   ]);
   h.acknowledge(2);
   await completed.done;
@@ -304,7 +310,7 @@ test("a cumulative acknowledgement frees both slots even if an obsolete request 
   const latest = h.outbox.enqueue("d", "d-fen");
   const later = observe(h.outbox.flush());
   assert.deepEqual(
-    h.requests.slice(2).map(({ request }) => request.flatMovesString),
+    h.requests.slice(2).map(({ request }) => moveBatchHistory(request)),
     ["a-b-c", "a-b-c-d"],
   );
   const revision = h.outbox.confirmationVersion;
@@ -386,7 +392,7 @@ test("live echoes preserve pending moves until an authorized extension covers th
   h.acknowledge(1);
   await settle();
   assert.equal(
-    required(h.requests[2]).request.previousFlatMovesString,
+    required(h.requests[2]).request.confirmed.flatMovesString,
     "a-b-z",
   );
   assert.equal(required(h.requests[2]).signal.aborted, false);
@@ -475,8 +481,8 @@ test("snapshots release only covered attempts and send the queued suffix immedia
   assert.deepEqual(h.outbox.reconcile(first), latest);
   assert.equal(required(h.requests[0]).signal.aborted, true);
   assert.equal(required(h.requests[1]).signal.aborted, false);
-  assert.equal(required(h.requests[2]).request.previousFlatMovesString, "a");
-  assert.equal(required(h.requests[2]).request.flatMovesString, "a-b-c");
+  assert.equal(required(h.requests[2]).request.confirmed.flatMovesString, "a");
+  assert.equal(moveBatchHistory(required(h.requests[2]).request), "a-b-c");
   await earlier.done;
   assert.equal(earlier.state, "fulfilled");
   assert.equal(later.state, "pending");
@@ -491,7 +497,7 @@ test("snapshots release only covered attempts and send the queued suffix immedia
   h.outbox.enqueue("e", "e-fen");
   assert.equal(h.requests.length, 5);
   assert.equal(
-    required(h.requests[4]).request.previousFlatMovesString,
+    required(h.requests[4]).request.confirmed.flatMovesString,
     "a-b-c",
   );
   h.acknowledge(0);
@@ -506,7 +512,7 @@ test("snapshots release only covered attempts and send the queued suffix immedia
   assert.deepEqual(h.errors, []);
 });
 
-test("offline journals split at 64 checkpoints and drain the remaining suffix", async (t) => {
+test("offline journals split at 64 actions and drain the remaining suffix", async (t) => {
   const h = harness({ online: false });
   t.after(() => h.outbox.pause());
   for (let index = 0; index < 70; index++)
@@ -517,20 +523,23 @@ test("offline journals split at 64 checkpoints and drain the remaining suffix", 
   h.setOnline(true);
   h.outbox.resume();
   assert.equal(
-    required(h.requests[0]).request.previousStates.length,
+    required(h.requests[0]).request.actions.length,
     MAX_MATCH_MOVE_PREVIOUS_STATES,
   );
   assert.equal(
-    countMoveHistory(required(h.requests[0]).request.flatMovesString),
+    countMoveHistory(moveBatchHistory(required(h.requests[0]).request)),
     64,
   );
   h.acknowledge(0);
   await settle();
   assert.equal(h.requests.length, 2);
-  assert.equal(required(h.requests[1]).request.previousStates.length, 6);
-  assert.equal(required(h.requests[1]).request.previousStates[0].moveCount, 64);
+  assert.equal(required(h.requests[1]).request.actions.length, 6);
   assert.equal(
-    countMoveHistory(required(h.requests[1]).request.flatMovesString),
+    countMoveHistory(required(h.requests[1]).request.confirmed.flatMovesString),
+    64,
+  );
+  assert.equal(
+    countMoveHistory(moveBatchHistory(required(h.requests[1]).request)),
     70,
   );
   assert.equal(completed.state, "pending");
@@ -541,7 +550,7 @@ test("offline journals split at 64 checkpoints and drain the remaining suffix", 
   assert.equal(h.records.size, 0);
 });
 
-test("large escaped FEN checkpoints split below the complete 1 MiB envelope", async (t) => {
+test("large escaped FENs split at the v2 wire limit without counting the confirmed FEN", async (t) => {
   const largeFen = "\u0000".repeat(MAX_MATCH_FEN_BYTES);
   const h = harness({
     online: false,
@@ -556,18 +565,19 @@ test("large escaped FEN checkpoints split below the complete 1 MiB envelope", as
   for (let index = 0; h.outbox.hasPendingMoves; index++) {
     assert.ok(index < 20);
     const { request } = required(h.requests[index]);
-    assert.ok(request.previousStates.length < 20);
+    const command = await required(prepareMoveBatch(request)).command();
+    assert.equal(command.actions.length, 10);
     assert.ok(
-      Buffer.byteLength(JSON.stringify(request)) <=
+      Buffer.byteLength(JSON.stringify(command)) <=
         MAX_MATCH_MOVE_REQUEST_BYTES,
     );
-    assert.ok(isSubmitMoveRequest(request));
+    assert.ok(isMoveCommand(command));
     h.acknowledge(index);
     await settle();
   }
   await completed.done;
   assert.equal(completed.state, "fulfilled");
-  assert.ok(h.requests.length > 1);
+  assert.equal(h.requests.length, 2);
   assert.equal(countMoveHistory(h.outbox.latest.flatMovesString), 20);
   assert.deepEqual(h.errors, []);
 });
@@ -855,7 +865,7 @@ test("partial same-match recovery retains the optimistic suffix and disregards a
   restored.setOnline(true);
   restored.outbox.resume();
   assert.equal(
-    required(restored.requests[0]).request.previousFlatMovesString,
+    required(restored.requests[0]).request.confirmed.flatMovesString,
     "a",
   );
   restored.acknowledge(0);
@@ -946,8 +956,11 @@ for (const [code, snapshot] of Object.entries({
     await settle();
     assert.equal(h.outbox.canEnqueue, true);
     assert.equal(h.requests.length, 1);
-    assert.equal(required(h.requests[0]).request.previousFlatMovesString, "a");
-    assert.equal(required(h.requests[0]).request.flatMovesString, "a-b");
+    assert.equal(
+      required(h.requests[0]).request.confirmed.flatMovesString,
+      "a",
+    );
+    assert.equal(moveBatchHistory(required(h.requests[0]).request), "a-b");
     h.acknowledge(0);
     await Promise.all([earlier.done, later.done]);
     assert.equal(earlier.state, "fulfilled");
@@ -990,7 +1003,7 @@ for (const phase of ["before", "during", "after"]) {
     assert.equal(h.outbox.canEnqueue, true);
     assert.equal(h.records.has(`${h.key}:conflict`), false);
     assert.deepEqual(h.outbox.latest, latest);
-    assert.equal(required(h.requests[0]).request.flatMovesString, "a-b");
+    assert.equal(moveBatchHistory(required(h.requests[0]).request), "a-b");
     assert.equal(required(h.requests[0]).signal.aborted, false);
     h.acknowledge(0);
     await completed.done;
@@ -1022,7 +1035,7 @@ test("a detached board stops polling unless it still has pending moves", async (
       await h.clock.advance(15_000);
       required(h.reads[1]).resolve(base);
       await settle();
-      assert.equal(required(h.requests[0]).request.flatMovesString, "a-b");
+      assert.equal(moveBatchHistory(required(h.requests[0]).request), "a-b");
       h.acknowledge(0);
       await h.outbox.flush();
     }
@@ -1048,7 +1061,7 @@ test("admission cancels an in-flight verification without losing queued moves", 
   read.resolve({ fen: "other-fen", flatMovesString: "other" });
   await settle();
   assert.equal(completed.state, "pending");
-  assert.equal(required(h.requests[1]).request.flatMovesString, "a");
+  assert.equal(moveBatchHistory(required(h.requests[1]).request), "a");
   h.acknowledge(1);
   await completed.done;
   assert.equal(completed.state, "fulfilled");
@@ -1117,7 +1130,10 @@ test("a late acknowledgement during a stale refresh keeps recovery scheduled", a
   await h.clock.advance(15_000);
   required(h.reads[1]).resolve(accepted);
   await settle();
-  assert.equal(required(h.requests[1]).request.previousFlatMovesString, "a-b");
+  assert.equal(
+    required(h.requests[1]).request.confirmed.flatMovesString,
+    "a-b",
+  );
   h.acknowledge(1);
   await h.outbox.flush();
 });
@@ -1246,7 +1262,7 @@ test("hydration suspension keeps barriers and pending actions while blocking new
   h.outbox.reconcile(initial);
   h.outbox.resume();
   assert.equal(h.requests.length, 1);
-  assert.equal(required(h.requests[0]).request.flatMovesString, "a-b");
+  assert.equal(moveBatchHistory(required(h.requests[0]).request), "a-b");
   h.acknowledge(0);
   await completed.done;
   assert.equal(completed.state, "fulfilled");
@@ -1366,8 +1382,8 @@ test("partial verification progress resumes the unacknowledged suffix without en
   required(h.reads[0]).resolve({ fen: "a-fen", flatMovesString: "a" });
   await settle();
   assert.equal(h.requests.length, 3);
-  assert.equal(required(h.requests[2]).request.previousFlatMovesString, "a");
-  assert.equal(required(h.requests[2]).request.flatMovesString, "a-b");
+  assert.equal(required(h.requests[2]).request.confirmed.flatMovesString, "a");
+  assert.equal(moveBatchHistory(required(h.requests[2]).request), "a-b");
   assert.deepEqual(h.errors, []);
   assert.equal(completed.state, "pending");
   h.acknowledge(2);
@@ -1498,7 +1514,7 @@ test("a late acknowledgement leaves the detached pair retry scheduled for the re
   await settle();
   assert.equal(h.requests.length, 3);
   assert.equal(
-    h.requests[2]?.request.previousFlatMovesString,
+    h.requests[2]?.request.confirmed.flatMovesString,
     hostMatch.flatMovesString,
   );
   h.acknowledge(2);
@@ -1901,11 +1917,11 @@ test("detached verification at the retry limit submits only the unconfirmed suff
   assert.equal(checks, 1);
   assert.equal(h.requests.length, 3);
   assert.equal(
-    required(h.requests[2]).request.previousFlatMovesString,
+    required(h.requests[2]).request.confirmed.flatMovesString,
     hostMatch.flatMovesString,
   );
   assert.equal(
-    required(h.requests[2]).request.flatMovesString,
+    moveBatchHistory(required(h.requests[2]).request),
     next.flatMovesString,
   );
   assert.deepEqual(h.errors, []);
@@ -2445,7 +2461,7 @@ for (const reason of [
     );
     h.outbox.enqueue("replacement", "replacement-fen");
     assert.equal(
-      required(h.requests[3]).request.flatMovesString,
+      moveBatchHistory(required(h.requests[3]).request),
       "a-replacement",
     );
     assert.equal(
@@ -2527,7 +2543,7 @@ test("seeded overlapping replies and retries preserve the exact takeback suffix"
           failures++;
           reply.reject(new Error("unavailable"));
         } else {
-          const target = countMoveHistory(reply.request.flatMovesString);
+          const target = countMoveHistory(moveBatchHistory(reply.request));
           assert.ok(target > confirmed, trace);
           confirmed = target;
           h.acknowledge(index, random() < 0.5 ? "applied" : "already-applied");
@@ -2539,11 +2555,11 @@ test("seeded overlapping replies and retries preserve the exact takeback suffix"
       const pending = actions.slice(confirmed, queued);
       for (const { request } of h.requests.slice(before)) {
         assert.equal(
-          request.previousFlatMovesString,
+          request.confirmed.flatMovesString,
           base.flatMovesString,
           trace,
         );
-        assert.equal(request.flatMovesString, latest.flatMovesString, trace);
+        assert.equal(moveBatchHistory(request), latest.flatMovesString, trace);
       }
       assert.ok(h.requests.length <= queued + failures, trace);
       assert.ok(

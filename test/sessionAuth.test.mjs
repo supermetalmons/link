@@ -1145,10 +1145,8 @@ test("a live move checks persistent session changes even without a tab notificat
           inviteId: "invite",
           matchId: "invite",
           playerId: user.uid,
-          previousFlatMovesString: "",
-          flatMovesString: "a",
-          fen: "after",
-          previousStates: [{ moveCount: 0, fen: "initial" }],
+          confirmed: { flatMovesString: "", fen: "initial" },
+          actions: [["a", "after"]],
         },
         provider,
         {

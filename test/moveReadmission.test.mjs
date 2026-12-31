@@ -127,7 +127,9 @@ for (const source of ["bootstrap 404", "detached 404", "detached 409"]) {
       readmission.resolve(undefined);
       await settle();
       assert.equal(submit.mock.callCount(), 1);
-      assert.equal(submit.mock.calls[0]?.arguments[0].flatMovesString, input);
+      const request = required(submit.mock.calls[0]).arguments[0];
+      assert.equal(request.confirmed.flatMovesString, "");
+      assert.deepEqual(request.actions, [[input, opening.fen]]);
       assert.equal(delivery.hasPendingMoves, false);
       assert.equal(h.currentMatch()?.flatMovesString, input);
       assert.equal(records.size, 0);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { moveBatchHistory } from "@mons/shared/game-sessions";
 import {
   harness,
   match,
@@ -294,9 +295,10 @@ for (const events of orders(["close", "ACK", "journal"])) {
       initial: response(snapshot({ hostColor: "black", revision: 9 })),
       records,
       readMatch: () => old.hostMatch,
-      submitMove: async ({ inviteId, matchId, playerId, flatMovesString }) => {
+      submitMove: async (request) => {
+        const { inviteId, matchId, playerId } = request;
         await (
-          flatMovesString === before.hostMatch.flatMovesString
+          moveBatchHistory(request) === before.hostMatch.flatMovesString
             ? acknowledged
             : winning
         ).promise;
@@ -348,7 +350,7 @@ for (const events of orders(["close", "ACK", "journal"])) {
     winning.resolve(undefined);
     await settle();
     assert.deepEqual(
-      submit.mock.calls.map((x) => x.arguments[0].flatMovesString),
+      submit.mock.calls.map((x) => moveBatchHistory(x.arguments[0])),
       [before.hostMatch.flatMovesString, final.hostMatch.flatMovesString],
     );
     assert.equal(close.mock.callCount(), 1);
@@ -439,7 +441,7 @@ for (const [claim, finished] of [
     }
     assert.equal(submit.mock.callCount(), 1);
     assert.equal(
-      submit.mock.calls[0]?.arguments[0].flatMovesString,
+      moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
       black.flatMovesString,
     );
     assert.equal(h.events.deliveries.at(-1)?.hasPendingMoves, false);
@@ -888,7 +890,7 @@ for (const action of ["End Match", "Play Again"]) {
         h.instance.sendMove(next, expected.fen, "invite");
         await settle();
         assert.equal(
-          submit.mock.calls[0]?.arguments[0]?.flatMovesString,
+          moveBatchHistory(required(submit.mock.calls[0]?.arguments[0])),
           expected.flatMovesString,
         );
       });

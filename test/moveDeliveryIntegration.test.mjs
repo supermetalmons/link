@@ -2,7 +2,7 @@ import {
   advanceRound,
   restoreRound,
 } from "../cloud/workers/api/src/matchRound.ts";
-import { compactMove } from "@mons/shared/game-sessions";
+import { countMoveHistory, prepareMoveBatch } from "@mons/shared/game-sessions";
 import { inviteDocumentFixture } from "../cloud/workers/api/test/inviteDocumentFixture.ts";
 import { canonicalMatch, required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
@@ -95,11 +95,11 @@ function harness() {
       throw new Error("Unexpected linked identity lookup");
     },
   };
-  /** @param {import("../src/connection/moveDelivery.ts").MoveDeliveryRequest} request */
+  /** @param {import("@mons/shared/game-sessions").MoveBatch} request */
   const service = async (request) =>
     submitMove(
       { uid: scope.loginUid },
-      await compactMove(request, request.previousStates[0].fen),
+      await required(prepareMoveBatch(request)).command(),
       repository,
       {
         submitCanonical: async (input) => {
@@ -134,7 +134,7 @@ function harness() {
       },
     );
   function delivery() {
-    /** @type {Array<{request: import("../src/connection/moveDelivery.ts").MoveDeliveryRequest, resolve: (value: Awaited<ReturnType<typeof submitMove>>) => void, reject: (error: Error) => void}>} */
+    /** @type {Array<{request: import("@mons/shared/game-sessions").MoveBatch, resolve: (value: Awaited<ReturnType<typeof submitMove>>) => void, reject: (error: Error) => void}>} */
     const requests = [];
     /** @type {Array<{error: Error, kind: "storage" | "paused" | "conflict"}>} */
     const failures = [];
@@ -273,7 +273,7 @@ test("a second tab's takeback reaches a board that cancelled its first request",
   enqueueSequence(a.outbox, h.outputs.slice(3));
   const next = required(a.requests[2]);
   assert.equal(
-    next.request.previousFlatMovesString,
+    next.request.confirmed.flatMovesString,
     h.stored().flatMovesString,
   );
   next.resolve(await h.service(next.request));
@@ -302,7 +302,10 @@ test("reload after a committed response is lost resumes the remaining move and t
     await settled();
     assert.equal(secondClient.requests.length, 1);
     const resumed = required(secondClient.requests[0]);
-    assert.equal(resumed.request.previousStates[0].moveCount, 2);
+    assert.equal(
+      countMoveHistory(resumed.request.confirmed.flatMovesString),
+      2,
+    );
     resumed.resolve(await h.service(resumed.request));
     await completed;
     assert.equal(secondClient.failures.length, 0);

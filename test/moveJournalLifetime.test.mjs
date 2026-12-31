@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Game } from "mons-rules";
+import { moveBatchHistory } from "@mons/shared/game-sessions";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import {
   harness,
@@ -530,14 +531,14 @@ for (const reason of rejectionReasons)
     const opening = whiteOpening([first]);
     const rejected = Promise.withResolvers();
     const h = harness({
-      submitMove: async ({ flatMovesString, inviteId, matchId, playerId }) =>
-        flatMovesString === first
+      submitMove: async (request) =>
+        moveBatchHistory(request) === first
           ? {
               ok: true,
               outcome: "applied",
-              inviteId,
-              matchId,
-              actorUid: playerId,
+              inviteId: request.inviteId,
+              matchId: request.matchId,
+              actorUid: request.playerId,
             }
           : rejected.promise,
     });
@@ -579,7 +580,9 @@ for (const replacement of [false, true]) {
     const attempts = /** @type {string[]} */ ([]);
     const original = harness({
       initial: response(snapshot({ revision: 4 })),
-      submitMove: async ({ flatMovesString, inviteId, matchId, playerId }) => {
+      submitMove: async (request) => {
+        const { inviteId, matchId, playerId } = request;
+        const flatMovesString = moveBatchHistory(request);
         attempts.push(flatMovesString);
         if (flatMovesString !== first)
           throw Object.assign(new Error("match-move-illegal"), {
@@ -1074,7 +1077,10 @@ test("an unreadable detached rejection blocks replay on reload but allows a deli
   const submit = t.mock.method(retry.services, "submitMoveViaApi");
   await retry.connect();
   assert.equal(submit.mock.callCount(), 1);
-  assert.equal(submit.mock.calls[0]?.arguments[0].flatMovesString, first);
+  assert.equal(
+    moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
+    first,
+  );
 });
 
 /** @param {import("node:test").TestContext} t @param {Map<string, string>} records */
@@ -1283,15 +1289,9 @@ test("a temporary unpaired room keeps the queued opening through a partial read 
   const opening = whiteOpening([input]);
   let calls = 0;
   const h = harness({
-    submitMove: async ({
-      inviteId,
-      matchId,
-      playerId,
-      flatMovesString,
-      fen,
-    }) => {
-      assert.equal(flatMovesString, input);
-      assert.equal(fen, opening.fen);
+    submitMove: async ({ inviteId, matchId, playerId, confirmed, actions }) => {
+      assert.equal(confirmed.flatMovesString, "");
+      assert.deepEqual(actions, [[input, opening.fen]]);
       if (++calls === 1)
         throw Object.assign(new Error("match-move-unpaired"), {
           code: "failed-precondition",

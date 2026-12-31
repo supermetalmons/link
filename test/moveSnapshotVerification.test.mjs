@@ -354,7 +354,7 @@ test("a stale verification read cannot replace or pause a reset delivery generat
   });
   assert.equal(h.submissions.length, 2);
   assert.equal(
-    required(h.submissions[1]).request.previousFlatMovesString,
+    required(h.submissions[1]).request.confirmed.flatMovesString,
     branch.flatMovesString,
   );
 });

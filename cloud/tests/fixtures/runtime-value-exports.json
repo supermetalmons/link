@@ -585,8 +585,11 @@
     "isSubmitMoveResponse",
     "isSurrenderMatchRequest",
     "isSurrenderMatchResponse",
+    "moveBatchFits",
+    "moveBatchHistory",
     "normalizeHistoricalMatchRecord",
-    "normalizeMatchSnapshot"
+    "normalizeMatchSnapshot",
+    "prepareMoveBatch"
   ],
   "shared/game-socket.js": [
     "GAME_SOCKET_LEGACY_PROTOCOL",

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { moveBatchHistory } from "@mons/shared/game-sessions";
 import { required } from "./fixtures/canonicalData.mjs";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import {
@@ -435,8 +436,8 @@ test(
     const action = "l10,5;l9,4";
     const actions = [action, "z"];
     const h = harness({
-      submitMove: async ({ flatMovesString }) =>
-        flatMovesString === action ? opening.promise : undo.promise,
+      submitMove: async (request) =>
+        moveBatchHistory(request) === action ? opening.promise : undo.promise,
     });
     const move = t.mock.method(h.services, "submitMoveViaApi");
     const close = t.mock.method(h.services, "endRematchViaApi");

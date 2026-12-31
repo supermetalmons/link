@@ -35,9 +35,9 @@ import {
   countMoveHistory,
   isMoveHistoryPrefix,
   MAX_MATCH_MOVE_PREVIOUS_STATES,
-  MAX_MATCH_MOVE_REQUEST_BYTES,
-  type MovePreviousState,
-  type SubmitMoveRequest,
+  moveBatchFits,
+  moveBatchHistory,
+  type MoveBatch,
   type SubmitMoveResponse,
 } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
@@ -61,10 +61,6 @@ export {
   type MoveDeliveryScope,
   type MoveDeliveryState,
   type MoveDeliveryStorage,
-};
-
-export type MoveDeliveryRequest = Omit<SubmitMoveRequest, "previousStates"> & {
-  previousStates: [MovePreviousState, ...MovePreviousState[]];
 };
 
 type Timer = ReturnType<typeof setTimeout> | number;
@@ -92,7 +88,7 @@ type MoveDeliveryDependencies = {
   isCurrentBoard?: () => boolean;
   isOnline: () => boolean;
   submit: (
-    request: MoveDeliveryRequest,
+    request: MoveBatch,
     options: { signal: AbortSignal; timeoutMs: number },
   ) => Promise<SubmitMoveResponse>;
   read: (options: {
@@ -118,7 +114,7 @@ type MoveDeliveryDependencies = {
 type Attempt = {
   players: RejectedMove["players"] | null;
   count: number;
-  request: MoveDeliveryRequest;
+  request: MoveBatch;
   target: MoveDeliveryState;
   controller: AbortController;
   generation: number;
@@ -1042,40 +1038,31 @@ export class MoveDelivery {
       this.dependencies.onDetachedDrain?.();
   }
 
-  private buildRequest(): MoveDeliveryRequest {
+  private buildRequest() {
     const { confirmed, pending, latest, variant } = this.moves;
     const { inviteId, matchId, playerId } = this.scope;
     const base = countMoveHistory(confirmed.flatMovesString);
-    let count = Math.min(pending.length, MAX_MATCH_MOVE_PREVIOUS_STATES);
-    while (count) {
-      const target =
-        count === pending.length
-          ? latest
-          : positionAfter(confirmed, pending.slice(0, count));
-      const request: MoveDeliveryRequest = {
-        inviteId,
-        matchId,
-        playerId,
-        ...target,
-        previousFlatMovesString: confirmed.flatMovesString,
-        previousStates: [{ moveCount: base, fen: confirmed.fen }],
-        ...(variant && { gameVariant: variant }),
-      };
-      for (let i = 1; i < count; i++)
-        request.previousStates.push({
-          moveCount: base + i,
-          fen: pending[i - 1]!.fen,
-        });
-      // One bounded action always fits. The transport validates every request before sending.
-      if (
-        count === 1 ||
-        new TextEncoder().encode(JSON.stringify(request)).length <=
-          MAX_MATCH_MOVE_REQUEST_BYTES
-      )
-        return request;
-      count = Math.floor(count / 2);
-    }
-    throw new MoveDeliveryError("move-batch-too-large");
+    const request: MoveBatch = {
+      inviteId,
+      matchId,
+      playerId,
+      confirmed,
+      actions: pending
+        .slice(0, MAX_MATCH_MOVE_PREVIOUS_STATES)
+        .map(({ moveFen, fen }) => [moveFen, fen]),
+      ...(variant && { gameVariant: variant }),
+    };
+    const { actions } = request;
+    while (!moveBatchFits(request, base))
+      actions.length = Math.floor(actions.length / 2);
+    const target =
+      actions.length === pending.length
+        ? latest
+        : {
+            fen: actions.at(-1)![1],
+            flatMovesString: moveBatchHistory(request),
+          };
+    return { request, target, count: base + actions.length };
   }
 
   private pump(detachedPairVerified = false): void {
@@ -1110,15 +1097,7 @@ export class MoveDelivery {
       else void this.reconcileFromServer("verify");
       return;
     }
-    let request: MoveDeliveryRequest;
-    try {
-      request = this.buildRequest();
-    } catch (error) {
-      this.stop(error as Error, true);
-      return;
-    }
-    const count =
-      request.previousStates[0].moveCount + request.previousStates.length;
+    const { request, target, count } = this.buildRequest();
     for (const attempt of this.attempts) if (attempt.count >= count) return;
     if (this.retryAt > this.now() && count <= this.lastAttemptCount) {
       this.schedule(Math.min(this.retryAt - this.now(), remaining), () =>
@@ -1140,7 +1119,7 @@ export class MoveDelivery {
       players: this.moves.checkpoint,
       count,
       request,
-      target: { fen: request.fen, flatMovesString: request.flatMovesString },
+      target,
       controller: new AbortController(),
       generation: this.generation,
     };
@@ -1241,10 +1220,7 @@ export class MoveDelivery {
   private rememberRejection({ players, request, target }: Attempt) {
     if (this.store.bound || !players) return;
     const { hostPlayerId, guestPlayerId } = players;
-    const base = {
-      fen: request.previousStates[0].fen,
-      flatMovesString: request.previousFlatMovesString,
-    };
+    const base = request.confirmed;
     const rejected = (this.store.rejectedTargets ??= []);
     if (
       rejected.some(

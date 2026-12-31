@@ -2416,10 +2416,7 @@ export class Connection {
   }
 
   public async finishMatch(): Promise<void> {
-    const commands = this.requireMatchCommands("finishMatch");
-    if (!commands) return;
-    this.live?.board.markLocalFinish();
-    return commands.finishMatch();
+    return this.requireMatchCommands("finishMatch")?.finishMatch();
   }
 
   public updateEmoji(

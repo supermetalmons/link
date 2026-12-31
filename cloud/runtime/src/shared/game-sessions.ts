@@ -432,6 +432,19 @@ export type MoveCommand = SurrenderMatchRequest & {
   gameVariant?: string;
 };
 
+export type MoveBatch = Omit<MoveCommand, "v" | "base" | "proof"> & {
+  confirmed: Pick<GameSessionMatch, "fen" | "flatMovesString">;
+};
+
+function appendActions(history: string, actions: MoveCommand["actions"]) {
+  const suffix = actions.map(([move]) => move).join("-");
+  return history ? `${history}-${suffix}` : suffix;
+}
+
+export function moveBatchHistory({ confirmed, actions }: MoveBatch): string {
+  return appendActions(confirmed.flatMovesString, actions);
+}
+
 export type MoveInput = SubmitMoveRequest | MoveCommand;
 export type SocketMoveCommand = {
   type: "move";
@@ -445,17 +458,13 @@ export type SocketMoveReply = {
 };
 export const MOVE_SOCKET_MAX_BYTES = MAX_MATCH_MOVE_REQUEST_BYTES + 256;
 
-export function isMoveCommand(value: unknown): value is MoveCommand {
-  if (!isRecord(value) || value.v !== 2) return false;
-  const keys = [
-    "v",
-    "inviteId",
-    "matchId",
-    "playerId",
-    "base",
-    "proof",
-    "actions",
-  ];
+function validMoveFields(
+  value: Record<string, unknown>,
+  extraKeys: readonly string[],
+  base: number,
+  history = "",
+) {
+  const keys = ["inviteId", "matchId", "playerId", "actions", ...extraKeys];
   if (Object.hasOwn(value, "gameVariant")) {
     if (
       !isBoundedString(
@@ -474,18 +483,13 @@ export function isMoveCommand(value: unknown): value is MoveCommand {
       matchId: value.matchId,
       playerId: value.playerId,
     }) ||
-    typeof value.base !== "number" ||
-    !Number.isSafeInteger(value.base) ||
-    value.base < 0 ||
-    typeof value.proof !== "string" ||
-    !/^[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(value.proof) ||
     !Array.isArray(value.actions) ||
     value.actions.length < 1 ||
     value.actions.length > MAX_MATCH_MOVE_PREVIOUS_STATES ||
-    value.base + value.actions.length > MAX_MATCH_HISTORY_ENTRIES
+    base + value.actions.length > MAX_MATCH_HISTORY_ENTRIES
   )
     return false;
-  let length = 0;
+  let length = history.length;
   for (const action of value.actions) {
     if (
       !Array.isArray(action) ||
@@ -500,7 +504,25 @@ export function isMoveCommand(value: unknown): value is MoveCommand {
     if (length > MAX_MATCH_HISTORY_BYTES) return false;
   }
   return (
-    isMatchHistoryWithinLimits(value.actions.map(([move]) => move).join("-")) &&
+    length * 3 <= MAX_MATCH_HISTORY_BYTES ||
+    isBoundedString(
+      appendActions(history, value.actions),
+      MAX_MATCH_HISTORY_BYTES,
+    )
+  );
+}
+
+export function isMoveCommand(value: unknown): value is MoveCommand {
+  if (!isRecord(value)) return false;
+  const { v, base, proof } = value;
+  return (
+    v === 2 &&
+    typeof base === "number" &&
+    Number.isSafeInteger(base) &&
+    base >= 0 &&
+    typeof proof === "string" &&
+    /^[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(proof) &&
+    validMoveFields(value, ["v", "base", "proof"], base) &&
     isBoundedString(JSON.stringify(value), MAX_MATCH_MOVE_REQUEST_BYTES)
   );
 }
@@ -554,6 +576,73 @@ async function moveDigest(value: string): Promise<string> {
     .slice(0, -1);
 }
 
+export function moveBatchFits(batch: MoveBatch, base: number) {
+  // One bounded action always fits. The two base64url digests and dot take 87 bytes.
+  if (batch.actions.length === 1) return true;
+  const { confirmed, ...fields } = batch;
+  return isBoundedString(
+    JSON.stringify({ v: 2, base, proof: "", ...fields }),
+    MAX_MATCH_MOVE_REQUEST_BYTES - 87,
+  );
+}
+
+export function prepareMoveBatch(batch: MoveBatch) {
+  if (!isRecord(batch) || !isRecord(batch.confirmed)) return null;
+  const { confirmed, inviteId, matchId, playerId, gameVariant } = batch;
+  const { fen, flatMovesString: history } = confirmed;
+  if (
+    !hasExactKeys(confirmed, ["fen", "flatMovesString"]) ||
+    !isMoveFen(fen) ||
+    typeof history !== "string" ||
+    history.length > MAX_MATCH_HISTORY_BYTES ||
+    history.startsWith("-") ||
+    history.endsWith("-") ||
+    history.includes("--")
+  )
+    return null;
+  const base = countMoveHistory(history);
+  if (
+    !validMoveFields(batch, ["confirmed"], base, history) ||
+    !moveBatchFits(batch, base)
+  )
+    return null;
+  const actions: MoveCommand["actions"] = batch.actions.map(
+    ([move, position]) => [move, position],
+  );
+  return {
+    async command(): Promise<MoveCommand> {
+      const proof = (
+        await Promise.all([moveDigest(history), moveDigest(fen)])
+      ).join(".");
+      return {
+        v: 2,
+        inviteId,
+        matchId,
+        playerId,
+        base,
+        proof,
+        actions,
+        ...(gameVariant && { gameVariant }),
+      };
+    },
+    accepts(value: unknown): value is SubmitMoveResponse {
+      if (
+        !isSubmitMoveResponse(value) ||
+        value.inviteId !== inviteId ||
+        value.matchId !== matchId ||
+        value.actorUid !== playerId
+      )
+        return false;
+      if (value.outcome !== "superseded") return true;
+      const target = appendActions(history, actions);
+      return (
+        value.flatMovesString !== target &&
+        isMoveHistoryPrefix(target, value.flatMovesString)
+      );
+    },
+  };
+}
+
 export async function compactMove(
   request: SubmitMoveRequest,
   baseFen: string,
@@ -580,21 +669,16 @@ export async function compactMove(
     move,
     previousStates?.[i + 1]?.fen ?? request.fen,
   ]);
-  const proof = (
-    await Promise.all([moveDigest(history), moveDigest(baseFen)])
-  ).join(".");
-  const command: MoveCommand = {
-    v: 2,
+  const batch = prepareMoveBatch({
     inviteId,
     matchId,
     playerId,
-    base: countMoveHistory(history),
-    proof,
+    confirmed: { flatMovesString: history, fen: baseFen },
     actions,
     ...(gameVariant && { gameVariant }),
-  };
-  if (!isMoveCommand(command)) throw new TypeError("invalid-move-command");
-  return command;
+  });
+  if (!batch) throw new TypeError("invalid-move-command");
+  return batch.command();
 }
 
 const MATCH_RECORD_KEYS = [

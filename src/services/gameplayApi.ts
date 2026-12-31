@@ -5,7 +5,6 @@ import {
 } from "@mons/shared/ratings";
 import type { GameSocket } from "../connection/gameSocket";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
-import type { MoveDeliveryRequest } from "../connection/moveDelivery";
 import type {
   ApiQuery,
   ApiHttpUrl,
@@ -36,10 +35,8 @@ import {
   isResolveInviteRoleResponse,
   isSurrenderMatchRequest,
   isSurrenderMatchResponse,
-  compactMove,
-  isSubmitMoveRequest,
-  isSubmitMoveResponse,
-  isMoveHistoryPrefix,
+  prepareMoveBatch,
+  type MoveBatch,
   type CreateInviteRequest,
   type CreateInviteResponse,
   type TargetedEndRematchRequest,
@@ -587,7 +584,7 @@ export function ensureMatchViaApi(
 }
 
 export async function submitMoveViaApi(
-  request: MoveDeliveryRequest,
+  request: MoveBatch,
   tokenProvider: AuthTokenProvider,
   options: {
     signal?: AbortSignal;
@@ -596,30 +593,15 @@ export async function submitMoveViaApi(
   } = {},
 ): Promise<SubmitMoveResponse> {
   const timeoutMs = options.timeoutMs ?? GAMEPLAY_API_TIMEOUT_MS;
-  if (
-    !isSubmitMoveRequest(request) ||
-    !request.previousStates?.[0] ||
-    !Number.isFinite(timeoutMs) ||
-    timeoutMs <= 0
-  ) {
+  const batch = prepareMoveBatch(request);
+  if (!batch || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new GameplayApiError("invalid-argument", "invalid-move-request");
   }
-  const body = { ...request };
-  const validate = (value: unknown): value is SubmitMoveResponse =>
-    isSubmitMoveResponse(value) &&
-    value.inviteId === body.inviteId &&
-    value.matchId === body.matchId &&
-    value.actorUid === body.playerId &&
-    (value.outcome !== "superseded" ||
-      (value.flatMovesString !== body.flatMovesString &&
-        isMoveHistoryPrefix(body.flatMovesString, value.flatMovesString)));
-
-  const { fen: baseFen } = request.previousStates[0];
   const { socket } = options;
   return gameplayMutation(
     MATCH_MOVE_PATH,
     async () => {
-      const command = await compactMove(body, baseFen);
+      const command = await batch.command();
       if (!socket) return { body: command };
       return {
         body: command,
@@ -637,7 +619,7 @@ export async function submitMoveViaApi(
       };
     },
     tokenProvider,
-    validate,
+    batch.accepts,
     timeoutMs,
     options,
   );

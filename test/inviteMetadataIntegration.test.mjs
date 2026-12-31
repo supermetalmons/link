@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 import { whiteOpening } from "./support/matchScenarios.ts";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
+import { moveBatchHistory } from "@mons/shared/game-sessions";
 import { moveDeliveryStorageKey } from "../src/connection/moveDelivery.ts";
 import { rematchEndDeliveryStorageKey } from "../src/connection/rematchEndDelivery.ts";
 import { INVITE_METADATA_REFRESH_MS } from "../cloud/runtime/shared/invite-metadata.js";
@@ -2481,7 +2482,7 @@ test("a confirmed missing invite stops polling and rejects flush until explicit 
     readMatch: (attempt) =>
       attempt === 2 ? match : attempt === 3 ? null : confirmed,
     async submitMove(request, _provider, options) {
-      submitted.push(request.flatMovesString);
+      submitted.push(moveBatchHistory(request));
       if (submitted.length === 1) {
         await new Promise((_, reject) =>
           required(options?.signal).addEventListener(
@@ -2616,7 +2617,7 @@ for (const conflict of ["snapshot-behind", "baseline-conflict"]) {
     const h = harness({
       readMatch: (attempt) => (attempt === 2 ? invalid : confirmed),
       submitMove: async (request) => {
-        submitted.push(request.flatMovesString);
+        submitted.push(moveBatchHistory(request));
         return {
           ok: true,
           inviteId: "invite",

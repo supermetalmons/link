@@ -30,12 +30,14 @@ profileRequest("/profiles/lookup", { kind: "login", id: "login" }, endpointToken
   "src/services/gameplayApi.ts": `
 declare const endpointToken: AuthTokenProvider;
 declare const endpointMove: import("@mons/shared/game-sessions").SubmitMoveRequest;
+declare const endpointBatch: import("@mons/shared/game-sessions").MoveBatch;
+declare const isSubmitMoveResponse: typeof import("@mons/shared/game-sessions").isSubmitMoveResponse;
 declare const endpointCreate: CreateEventRequest;
-submitMoveViaApi({ ...endpointMove, previousStates: [{ moveCount: 0, fen: "initial" }] }, endpointToken);
+submitMoveViaApi(endpointBatch, endpointToken);
 // @ts-expect-error Browser submissions require the confirmed starting position.
 submitMoveViaApi(endpointMove, endpointToken);
-// @ts-expect-error An empty checkpoint list cannot identify the starting position.
-submitMoveViaApi({ ...endpointMove, previousStates: [] }, endpointToken);
+// @ts-expect-error Each action requires the resulting FEN.
+submitMoveViaApi({ ...endpointBatch, actions: [["a"]] }, endpointToken);
 gameplayMutation("/matches/move", endpointMove, endpointToken, isSubmitMoveResponse);
 gameplayMutation("/matches/move?existing=1", endpointMove, endpointToken, isSubmitMoveResponse);
 retryGameSessionMutation("/matches/move?existing=1", endpointMove, endpointToken, isSubmitMoveResponse, false);

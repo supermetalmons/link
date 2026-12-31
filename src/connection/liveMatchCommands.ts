@@ -520,6 +520,7 @@ export function createLiveMatchCommands(
   }
 
   async function finishMatch() {
+    board.markLocalFinish();
     const pending = pendingSurrender();
     const write = pending?.promise ?? flushMoves(journals.find(scope));
     const cancelEnd = wagers.trackMatchEnd(context, write);
