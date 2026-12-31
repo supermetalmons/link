@@ -1431,6 +1431,40 @@ test("regular acknowledgements keep a continuously nonempty journal healthy beyo
   assert.equal(h.maximumActive(), 2);
 });
 
+for (const verificationWindowMs of [3500, 200]) {
+  for (const alreadyQueued of [false, true]) {
+    const move = alreadyQueued ? "a pending suffix" : "a new move";
+    test(`confirmation between probes releases ${move} without cooldown (${verificationWindowMs} ms window)`, async (t) => {
+      const h = harness({ retryWindowMs: 1000, verificationWindowMs });
+      t.after(() => h.outbox.pause());
+      const first = h.outbox.enqueue("a", "a-fen");
+      if (alreadyQueued) h.outbox.enqueue("b", "b-fen");
+      const sent = h.requests.length;
+      await h.clock.advance(1000);
+      for (const request of h.requests)
+        request.reject(new Error("unavailable"));
+      await settle();
+      required(h.reads[0]).resolve(initial);
+      await settle();
+      await h.clock.advance(100);
+      h.outbox.resumeVerifiedMoves(first);
+      if (!alreadyQueued) h.outbox.enqueue("b", "b-fen");
+
+      await h.clock.advance(350);
+      assert.equal(h.reads.length, 1);
+      assert.deepEqual(h.errors, []);
+      assert.equal(h.requests.length, sent + 1);
+      const { request } = required(h.requests[sent]);
+      assert.deepEqual(request.confirmed, first);
+      assert.deepEqual(request.actions, [["b", "b-fen"]]);
+      h.acknowledge(sent);
+      await settle();
+      assert.equal(h.outbox.hasPendingMoves, false);
+      assert.equal(h.clock.timers.size, 0);
+    });
+  }
+}
+
 test("partial verification progress resumes the unacknowledged suffix without entering cooldown", async (t) => {
   const h = harness({
     retryWindowMs: 20,

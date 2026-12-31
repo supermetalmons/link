@@ -215,6 +215,7 @@ export function createMoveReader(io: MoveReadDependencies, owner: Owner) {
       if (delay > 0) await waitForProbe(io, delay, signal);
       if (!current()) return;
       if (requirePair()) return read("retry");
+      if (revision !== owner.state().confirmationVersion) return;
       if (!owner.state().moves.pending.length) return;
     } while (now() < plan.deadline);
     owner.transition({ type: "verificationExpired" });
