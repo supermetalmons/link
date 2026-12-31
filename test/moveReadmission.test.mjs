@@ -17,7 +17,7 @@ const opening = whiteOpening([input]);
 
 async function savedOpening() {
   const h = harness();
-  Object.assign(h.instance["services"].navigator, { onLine: false });
+  h.setOnline(false);
   await h.connect();
   h.instance.sendMove(input, opening.fen, "invite");
   const records = new Map(h.records);
@@ -61,13 +61,9 @@ for (const source of ["bootstrap 404", "detached 404", "detached 409"]) {
           };
         },
       });
-      const api = h.instance["services"];
-      const storage = api.window.sessionStorage;
-      let available = false;
-      Object.defineProperty(api.window, "sessionStorage", {
-        get: () => (available ? storage : undefined),
-      });
-      Object.assign(api.navigator, { onLine: false });
+      const api = h.services;
+      const restoreStorage = h.blockStorage("missing");
+      h.setOnline(false);
       const submit = t.mock.method(api, "submitMoveViaApi");
       const pair = t.mock.method(api, "readMatchSyncViaApi");
       h.instance.connectToGame("login", "invite", false);
@@ -81,7 +77,7 @@ for (const source of ["bootstrap 404", "detached 404", "detached 409"]) {
       h.instance.sendMove(input, opening.fen, "invite");
       assert.equal(delivery.hasPendingMoves, true);
       if (missingInvite) {
-        Object.assign(api.navigator, { onLine: true });
+        h.setOnline(true);
         h.instance.connectToGame("login", "invite", false);
         await settle();
         assert.equal(h.events.ui.at(-1), "not-found");
@@ -91,7 +87,7 @@ for (const source of ["bootstrap 404", "detached 404", "detached 409"]) {
         });
         h.instance.detachFromMatchSession();
         await settle();
-        Object.assign(api.navigator, { onLine: true });
+        h.setOnline(true);
         h.wake();
         await settle();
         assert.equal(pair.mock.callCount(), 1);
@@ -105,7 +101,7 @@ for (const source of ["bootstrap 404", "detached 404", "detached 409"]) {
       const before = reads();
       for (const action of order.split(" ")) {
         if (action === "restore") {
-          available = true;
+          restoreStorage();
           delivery.attach();
           assert.equal(delivery.canEnqueue, false);
         }

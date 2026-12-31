@@ -298,10 +298,7 @@ test("cached replay still checks revision floors and both journal histories", ()
 test("only verified terminal updates mark a result confirmed", async (t) => {
   const h = harness({ readMatch: () => opening.hostMatch });
   t.after(() => h.instance.detachFromMatchSession());
-  const updates = t.mock.method(
-    h.instance["services"],
-    "didReceiveMatchUpdates",
-  );
+  const updates = t.mock.method(h.services, "didReceiveMatchUpdates");
   const latest = () => required(updates.mock.calls.at(-1)).arguments[0];
   await h.connect();
   const channel = required(h.events.matches[0]).options;

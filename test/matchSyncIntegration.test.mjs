@@ -1,6 +1,7 @@
 import {
   activateTestMatch,
   createTestConnection,
+  createTestConnectionHarness,
   createTestSessionAuth,
   createTestSessionUser,
 } from "./fixtures/connection.mjs";
@@ -19,10 +20,7 @@ import assert from "node:assert/strict";
 import { Game } from "mons-rules";
 import test from "node:test";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
-import {
-  MoveDelivery,
-  moveDeliveryStorageKey,
-} from "../src/connection/moveDelivery.ts";
+import { MoveDelivery } from "../src/connection/moveDelivery.ts";
 
 registerTypeScriptTestHooks();
 
@@ -160,32 +158,32 @@ function harness({
     playerId: context.actorUid ?? "host",
   };
   const initial = initialOwn ?? match(role === "guest" ? "black" : "white");
-  const journal = new MoveDelivery(scope, initial, {
-    storage: { getItem: () => null, setItem: noop, removeItem: noop },
-    isAuthorized: () => true,
-    isOnline: () => false,
-    submit: async () => assert.fail("unexpected submission"),
-    read: async () => assert.fail("unexpected read"),
-    onError: (error, kind) => {
-      assert.equal(kind, "paused");
-      assert.match(String(error), /move-authentication-changed/);
-    },
-    onRemoteAdvance: () => assert.fail("unexpected reconnect"),
-  });
-  if (!initialOwn) {
-    const first =
-      role === "guest" ? manaTurn(4).hostMatch : whiteOpening([firstWhiteMove]);
-    journal.enqueue(first.flatMovesString, first.fen);
+  class OfflineDelivery extends MoveDelivery {
+    /** @param {ConstructorParameters<typeof MoveDelivery>} args */
+    constructor(...args) {
+      super(args[0], args[1], {
+        storage: { getItem: () => null, setItem: noop, removeItem: noop },
+        isAuthorized: () => true,
+        isOnline: () => false,
+        submit: async () => assert.fail("unexpected submission"),
+        read: async () => assert.fail("unexpected read"),
+        onError: (error, kind) => {
+          assert.equal(kind, "paused");
+          assert.match(String(error), /move-authentication-changed/);
+        },
+        onRemoteAdvance: () => assert.fail("unexpected reconnect"),
+      });
+    }
   }
-  const journalKey = moveDeliveryStorageKey(scope);
   class PassiveChannel {
     usingSharedSocket = true;
     stop() {}
   }
   const { wagerStore, materialStore, api } =
     createWagerClientHarness().dependencies;
-  connection = createTestConnection({
+  const fixture = createTestConnectionHarness({
     ...dependencies,
+    MoveDelivery: OfflineDelivery,
     InviteReactionChannel: PassiveChannel,
     InviteMetadataChannel: PassiveChannel,
     wager: {
@@ -195,13 +193,19 @@ function harness({
       createWagerChannel: () => ({ stop: noop, requestRefresh: noop }),
     },
   });
+  connection = fixture.instance;
   connection["getPlayerProfileWithRetry"] = (uid, isCurrent) => {
     profileReads.push({ uid, isCurrent });
     return profile
       ? profile(uid)
       : Promise.resolve(canonicalProfile({ id: uid }));
   };
-  connection["journals"]["deliveries"].set(journalKey, journal);
+  const journal = fixture.writes.journals.open(scope, initial);
+  if (!initialOwn) {
+    const first =
+      role === "guest" ? manaTurn(4).hostMatch : whiteOpening([firstWhiteMove]);
+    journal.enqueue(first.flatMovesString, first.fen);
+  }
   const live = activateTestMatch(connection, context, {
     guestId: paired ? "guest" : null,
     hostRematches: { state: "open", indices: [1] },
@@ -210,6 +214,9 @@ function harness({
   });
   return {
     connection,
+    services: fixture.services,
+    writes: fixture.writes,
+    currentBoard: fixture.board,
     live,
     board: live.board,
     context,
@@ -459,7 +466,7 @@ for (const result of ["surrender", "scoring win"]) {
         : canonicalScoreMatchPair()),
     });
     const h = harness({ role: "host", initialOwn: required(ended.hostMatch) });
-    h.connection["services"].didReceiveMatchUpdates = () => true;
+    h.services.didReceiveMatchUpdates = () => true;
     h.board.observe(["guest"], ended);
     const progress = required(h.board.progress);
     h.board.stop();
@@ -487,7 +494,7 @@ for (const when of ["before", "after"]) {
     channel.emit(snapshot({ revision: 2, hostMatch: null, guestMatch }));
     assert.equal(h.board.awaitingResult, true);
     if (when === "before") h.emitAuth("login");
-    h.connection["services"].didReceiveMatchUpdates = () => true;
+    h.services.didReceiveMatchUpdates = () => true;
     channel.emit(snapshot({ revision: 3, guestMatch }));
     if (when === "after") h.emitAuth("login");
     assert.equal(h.board.awaitingResult, false);
@@ -589,7 +596,7 @@ test("participant pair delivery only observes the opponent and preserves optimis
     required(required(h.deliveries[0]).cached).hostMatch,
     optimistic,
   );
-  assert.equal(h.connection["journals"].find(h.journal.scope), h.journal);
+  assert.equal(h.writes.journals.find(h.journal.scope), h.journal);
   assert.equal(h.journal.hasPendingMoves, true);
 });
 
@@ -668,7 +675,7 @@ test("actor recovery preserves a local surrender without changing the remote rec
 
 test("a pending result blocks writes until replay accepts the server pair and stays scoped to its subscription", (t) => {
   const h = harness({ role: "host" });
-  const services = h.connection["services"];
+  const services = h.services;
   const deferred = t.mock.method(services, "didDeferMatchResult");
   h.board.observe(["guest"], snapshot());
   const channel = required(h.channels[0]);
@@ -725,7 +732,7 @@ for (const role of /** @type {const} */ (["host", "guest", "watch"])) {
       hostMatch: ended,
       guestMatch: playing.guestMatch,
     });
-    h.connection["services"].didReceiveMatchUpdates = ({ snapshot }) => {
+    h.services.didReceiveMatchUpdates = ({ snapshot }) => {
       assert.deepEqual(snapshot, correction);
       return true;
     };
@@ -743,7 +750,7 @@ for (const role of /** @type {const} */ (["guest", "watch"])) {
       status: "surrendered",
     });
     const h = harness({ role, initialOwn: disputed });
-    const services = h.connection["services"];
+    const services = h.services;
     const deferred = t.mock.method(services, "didDeferMatchResult");
     /** @type {Snapshot[]} */
     const received = [];
@@ -771,7 +778,7 @@ for (const role of /** @type {const} */ (["guest", "watch"])) {
 
 test("manual repair redelivers a stalled pair once and cannot outlive its board", () => {
   const h = harness({ role: "host" });
-  const services = h.connection["services"];
+  const services = h.services;
   /** @type {boolean[]} */
   const stalled = [];
   services.setMatchRepairStalled = (value) => stalled.push(value);
@@ -848,7 +855,7 @@ test("timer and surrender echoes preserve pending moves until the board accepts 
     assert.equal(h.journal.hasPendingMoves, true);
     assert.equal(h.journal.confirmationVersion, 0);
     assert.equal(h.journal.latest.flatMovesString, local.flatMovesString);
-    h.connection["services"].didReceiveMatchUpdates = () => true;
+    h.services.didReceiveMatchUpdates = () => true;
     channel.emit(snapshot({ ...ended, revision: 6 }));
     assert.deepEqual(h.board.own, final);
     assert.equal(h.journal.hasPendingMoves, false);
@@ -947,7 +954,7 @@ test("spectator rematch navigation replaces the channel and ignores all old matc
   const previous = h.channels[0];
   required(previous).emit(snapshot());
   assert.equal(h.connection.tryNavigateWatchOnlyToLatestApprovedMatch(), true);
-  const rematchBoard = required(h.connection["live"]).board;
+  const rematchBoard = required(h.currentBoard());
   assert.notEqual(rematchBoard, h.board);
   assert.equal(required(previous).stops, 1);
   assert.equal(required(previous).signal.aborted, true);
@@ -1044,7 +1051,7 @@ test("authentication replacement stops the channel and prevents late profile or 
   await flush();
   assert.equal(h.profiles.length, 0);
   assert.equal(h.deliveries.length, 0);
-  assert.equal(h.connection["journals"].find(h.journal.scope), h.journal);
+  assert.equal(h.writes.journals.find(h.journal.scope), h.journal);
   unsubscribe();
 });
 

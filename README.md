@@ -187,6 +187,16 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 `check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`).
 
+## Client test fixtures
+
+The [invite session fixture](test/fixtures/inviteSession.ts) provides a connection, simulated channels, storage and API doubles. `setOnline(false)` changes the browser’s online flag. Channels stay open and API calls can still succeed. Simulate transport failures separately. Use `setOnline(true)` followed by `wake()` to signal a return online.
+
+Use `blockStorage()` or `blockStorage("missing")` to simulate an inaccessible or missing store. Each returns a restore function. Use `setBootstrapMatch` to supply a snapshot or transform the pair returned by the next and subsequent board loads.
+
+For more specific failures, configure the fixture’s injected `services`. Prefer assertions on outgoing requests, saved records and the current board. The [write lifetime tests](test/matchWrites.test.mjs) also use `writes.counts()` to check that detached work is released.
+
+The multiplayer regression tests use `expectFailure` for known bugs. `npm run test:client:core` runs these cases and reports `EXPECTED FAILURE` when the designated assertion fails. A different error or an unexpected pass fails the run. Remove the expectation when fixing the bug.
+
 ## Browser tests
 
 Game tests live in feature suites under `test/`. To run only the profile reconnect cases, use `node --test test/profileReconnect.browser.mjs` after generating the runtime. Each game suite shares a server and Chromium process. Each call to [`fixture`](test/support/gameFixture.ts) creates a fresh browser context and [simulated game room](test/support/gameRoom.ts). Open additional tabs in that context when a test needs shared storage.

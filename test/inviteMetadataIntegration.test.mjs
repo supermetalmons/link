@@ -673,12 +673,11 @@ for (const scenario of [
       h.authChange({ uid: "login", generation: "refreshed" });
       t.mock.timers.tick(1_000);
     } else if (scenario === "offline") {
-      const { navigator } = h.instance["services"];
-      Object.assign(navigator, { onLine: false });
+      h.setOnline(false);
       t.mock.timers.tick(30_000);
       await settle();
       assert.equal(h.events.bootstrapReads.length, 2);
-      Object.assign(navigator, { onLine: true });
+      h.setOnline(true);
       h.wake();
     } else if (scenario === "rate limit") {
       h.wake();
@@ -969,7 +968,7 @@ for (const command of ["end", "surrender"]) {
       await token.promise;
       return "fixture-token";
     });
-    const services = h.instance["services"];
+    const services = h.services;
     services.surrenderMatchViaApi = (request, _provider, options) =>
       surrenderMatchViaApi(request, getToken, options);
     services.endRematchViaApi = (request, _provider, options) =>
@@ -1034,7 +1033,7 @@ for (const staleRevision of [1, 3, 4]) {
     required(h.channel()).emit(current.snapshot);
     h.instance.detachFromMatchSession();
     await h.connect();
-    assert.equal(h.instance["pendingSurrenders"].size, 1);
+    assert.equal(h.writes.counts().surrenders, 1);
     assert.equal(h.context(), null);
     fresh.resolve();
     ack.resolve();
@@ -1151,7 +1150,7 @@ for (const sent of [false, true]) {
     ack.resolve();
     await settle();
     assert.equal(h.events.surrenders.length, Number(sent));
-    assert.equal(h.instance["journals"]["confirmedSurrenders"].size, 0);
+    assert.equal(h.writes.counts().confirmedSurrenders, 0);
     gate.resolve();
     await settle();
     assert.equal(h.currentMatch()?.status, "active");
@@ -1190,8 +1189,8 @@ for (const timing of ["during admission", "after admission", "after detach"]) {
     await settle();
     read.resolve();
     await settle();
-    assert.equal(h.instance["pendingSurrenders"].size, 0);
-    assert.equal(h.instance["journals"]["confirmedSurrenders"].size, 0);
+    assert.equal(h.writes.counts().surrenders, 0);
+    assert.equal(h.writes.counts().confirmedSurrenders, 0);
     assert.equal(h.events.bootstrapReads.length, 2);
     if (timing === "after detach") await h.connect();
     assert.equal(h.currentMatch()?.status, "active");
@@ -1238,10 +1237,7 @@ for (const same of [false, true]) {
     assert.equal(h.currentMatch()?.status, same ? "surrendered" : "active");
     assert.equal(h.currentMatch()?.flatMovesString, "");
     assert.equal(h.instance.canSendMove("invite"), !same);
-    assert.equal(
-      h.instance["journals"]["confirmedSurrenders"].size,
-      same ? 1 : 0,
-    );
+    assert.equal(h.writes.counts().confirmedSurrenders, same ? 1 : 0);
     assert.deepEqual(h.events.errors, []);
     h.instance.detachFromMatchSession();
   });
@@ -1296,7 +1292,7 @@ for (const echo of [false, true]) {
     assert.equal(required(h.currentMatch()).fen, confirmed.fen);
     assert.equal(required(h.currentMatch()).flatMovesString, firstMove);
     assert.equal(h.instance.canSendMove("invite"), true);
-    if (echo) assert.equal(h.instance["live"]?.board.progress?.revision, 2);
+    if (echo) assert.equal(h.board()?.progress?.revision, 2);
     h.instance.detachFromMatchSession();
   });
 }
@@ -2273,8 +2269,7 @@ for (const stage of [
         return "login";
       });
     const delayed = stage === "cooldown" || stage === "profile refresh";
-    if (delayed)
-      required(h.instance["live"]).round().nextRecoveryAt = Date.now() + 3_000;
+    if (delayed) required(h.live()).round().nextRecoveryAt = Date.now() + 3_000;
     h.instance.sendMove(firstMove, confirmed.fen, "invite");
     await settle();
     assert.equal(h.currentMatch()?.fen, confirmed.fen);
@@ -2325,7 +2320,7 @@ for (const stage of ["submission", "cooldown", "sign-in", "bootstrap"]) {
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
     if (stage === "cooldown")
-      required(h.instance["live"]).round().nextRecoveryAt = Date.now() + 3_000;
+      required(h.live()).round().nextRecoveryAt = Date.now() + 3_000;
     if (stage === "sign-in")
       t.mock
         .method(h.instance, "signIn")
@@ -2390,7 +2385,7 @@ for (const stage of ["cooldown", "sign-in"]) {
         await previous.promise;
         return "login";
       });
-    const live = required(h.instance["live"]);
+    const live = required(h.live());
     live.round().nextRecoveryAt = Date.now() + 3_000;
     required(h.events.deliveries[0]).reconcile(advanced);
     if (stage === "sign-in") t.mock.timers.tick(3_000);
@@ -2829,20 +2824,20 @@ for (const outcome of ["succeeds", "fails"]) {
     const pending = snapshot({
       hostRematches: { state: "open", indices: [1] },
     });
-    const h = harness({ initial: response(pending) });
-    t.after(() => h.instance.detachFromMatchSession());
     const preview = deferred();
-    const profiles = h.instance["profileClient"]["dependencies"];
-    profiles.wait = async () => {};
     let reads = 0;
-    profiles.api.getProfileByLoginIdViaApi = async (uid) => {
-      if (uid === "guest" && ++reads === 1) {
-        await preview.promise;
-        return canonicalProfile({ id: uid, username: "Preview" });
-      }
-      return canonicalProfile({ id: uid, username: "Live" });
-    };
-    const services = h.instance["services"];
+    const h = harness({
+      initial: response(pending),
+      async getProfileByLoginIdViaApi(uid) {
+        if (uid === "guest" && ++reads === 1) {
+          await preview.promise;
+          return canonicalProfile({ id: uid, username: "Preview" });
+        }
+        return canonicalProfile({ id: uid, username: "Live" });
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    const services = h.services;
     services.didGetPlayerProfile = (profile, uid) => {
       services.profilesForUids[uid] = profile;
     };
@@ -4055,10 +4050,7 @@ for (const stage of [
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
     const original = h.context();
-    const read = t.mock.method(
-      h.instance["services"],
-      "readInviteMetadataViaApi",
-    );
+    const read = t.mock.method(h.services, "readInviteMetadataViaApi");
     assert.equal(
       h.instance.sendRematchProposal(() => h.events.ui.push("waiting")),
       true,
@@ -4645,7 +4637,7 @@ for (const [gap, guestId] of /** @type {const} */ ([
     assert.equal(h.events.reads.length, 3);
     assert.deepEqual(posts, guestId === "guest" ? [operationId] : []);
     assert.equal(h.pendingEnd(), null);
-    assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+    assert.equal(h.writes.counts().ends, 0);
     assert.deepEqual(h.events.errors, []);
   });
 }
@@ -5804,7 +5796,7 @@ test("a deferred result blocks all wager mutations including a submission awaiti
   t.after(() => h.instance.detachFromProfileSession());
   await h.connect();
   const requested = h.instance.sendWagerProposal("dust", 1);
-  required(h.instance["live"]).board.confirmTimerClaim();
+  required(h.board()).confirmTimerClaim();
   const results = await Promise.all([
     requested,
     h.instance.sendWagerProposal("dust", 1),
@@ -6035,7 +6027,7 @@ for (const [kind, update] of Object.entries({
       required(h.events.matches[0]).options.initialSnapshot,
     );
     const pending = deferred();
-    const services = h.instance["services"];
+    const services = h.services;
     const bootstrap = services.readGameBootstrapViaApi;
     services.readGameBootstrapViaApi = async (...args) => {
       const value = await bootstrap(...args);

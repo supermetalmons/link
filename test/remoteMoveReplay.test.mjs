@@ -1482,7 +1482,7 @@ test("one local Retry restores a verified scoring win without replay or a server
     ),
   });
   t.after(() => h.instance.detachFromMatchSession());
-  const api = h.instance["services"];
+  const api = h.services;
   const bootstrap = api.readGameBootstrapViaApi;
   api.readGameBootstrapViaApi = async (...args) => ({
     ...(await bootstrap(...args)),
@@ -1494,8 +1494,8 @@ test("one local Retry restores a verified scoring win without replay or a server
     ui.session.setMatchRepairStalled(value);
   const read = t.mock.method(api, "readMatchSyncViaApi");
 
-  const storage = api.window.sessionStorage;
-  Object.assign(api.window, { sessionStorage: undefined });
+  const { storage } = h;
+  const restoreStorage = h.blockStorage("missing");
   h.instance.connectToGame("login", pair.inviteId, false);
   await settle();
   const result = ui.session.roundResult;
@@ -1515,7 +1515,7 @@ test("one local Retry restores a verified scoring win without replay or a server
     required(lastProgress),
     "full",
   );
-  Object.assign(api.window, { sessionStorage: storage });
+  restoreStorage();
   const { getItem } = storage;
   storage.getItem = (key) => {
     if (key.endsWith(":result")) throw new Error("storage-unavailable");

@@ -14,7 +14,7 @@ import {
 } from "./fixtures/canonicalData.mjs";
 import {
   activateTestMatch,
-  createTestConnection,
+  createTestConnectionHarness,
   createTestSessionAuth,
   createTestSessionUser,
 } from "./fixtures/connection.mjs";
@@ -34,9 +34,14 @@ const flush = () => new Promise(setImmediate);
  * @param {test.TestContext} t
  * @param {string} [inviteId]
  * @param {string} [matchId]
- * @param {import("./fixtures/connection.mjs").TestConnectionServices} [services]
+ * @param {import("./fixtures/connection.mjs").TestConnectionServices} [overrides]
  */
-function harness(t, inviteId = "auto_game", matchId = inviteId, services = {}) {
+function harness(
+  t,
+  inviteId = "auto_game",
+  matchId = inviteId,
+  overrides = {},
+) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.after(resetPlayerMetadataCaches);
   const actor = canonicalProfile({ nonce: 13, username: "My profile" });
@@ -58,7 +63,11 @@ function harness(t, inviteId = "auto_game", matchId = inviteId, services = {}) {
   let profileId = actor.id;
   /** @type {Required<import("@mons/shared/ratings").MatchRatingStats> | null} */
   let ratingSnapshot = null;
-  const connection = createTestConnection({
+  const {
+    instance: connection,
+    services,
+    trackWagerEnd,
+  } = createTestConnectionHarness({
     console: { log() {} },
     profilesForUids: profiles,
     sessionAuth,
@@ -106,10 +115,10 @@ function harness(t, inviteId = "auto_game", matchId = inviteId, services = {}) {
       await pendingWrite.promise;
       return { ok: true, actorUid: "actor", inviteId, matchId };
     },
-    ...services,
+    ...overrides,
   });
   connection.onVerifiedProfileApplied("login", actor);
-  t.mock.method(connection["wagerClient"], "trackMatchEnd", () => undefined);
+  trackWagerEnd(t, () => undefined);
   const live = activateTestMatch(
     connection,
     {
@@ -133,6 +142,7 @@ function harness(t, inviteId = "auto_game", matchId = inviteId, services = {}) {
   t.after(() => connection.detachFromMatchSession());
   return {
     connection,
+    services,
     sessionAuth,
     profiles,
     server,
@@ -141,6 +151,15 @@ function harness(t, inviteId = "auto_game", matchId = inviteId, services = {}) {
     reads,
     refresh,
     pendingWrite,
+    beforeNextRatingReply(/** @type {() => unknown} */ action) {
+      const read = services.readMatchRatingsViaApi;
+      services.readMatchRatingsViaApi = async (...args) => {
+        services.readMatchRatingsViaApi = read;
+        const result = await read(...args);
+        await action();
+        return result;
+      };
+    },
     board: live.board,
     commands: required(live.commands),
     changeProfile: () => {
@@ -213,13 +232,9 @@ test("a first opponent profile arriving during the last ratings request cannot d
   h.server.pending = false;
   h.server.actor = canonicalProfile({ rating: 1611, nonce: 13, win: true });
   h.server.opponent = canonicalProfile({ id: "other", rating: 1389, nonce: 8 });
-  const services = h.connection["services"];
-  const read = services.readMatchRatingsViaApi;
-  services.readMatchRatingsViaApi = async (request, token) => {
-    const result = await read(request, token);
+  h.beforeNextRatingReply(() => {
     h.profiles.opponent = delayed;
-    return result;
-  };
+  });
   await h.tick();
   assert.equal(h.reads.length, 3);
   assert.equal(h.profiles.actor.rating, 1611);
@@ -237,7 +252,6 @@ for (const [nonce, totalManaPoints, newer] of /** @type {const} */ ([
 ])) {
   test(`late hydration during the final poll accepts only newer counters (nonce ${nonce}, mana ${totalManaPoints})`, async (t) => {
     const lookup = Promise.withResolvers();
-    const settlement = Promise.withResolvers();
     const delayed = canonicalProfile({
       id: "other",
       username: "Bob",
@@ -260,20 +274,14 @@ for (const [nonce, totalManaPoints, newer] of /** @type {const} */ ([
     h.server.pending = false;
     h.server.actor = canonicalProfile({ rating: 1590, nonce: 14, win: true });
     h.server.opponent = { ...delayed, rating: 1410, nonce, totalManaPoints };
-    const services = h.connection["services"];
-    const read = services.readMatchRatingsViaApi;
-    services.readMatchRatingsViaApi = async (request, token) => {
-      const result = await read(request, token);
-      await settlement.promise;
-      return result;
-    };
+    const release = holdNextRatingRead(h);
     t.mock.timers.tick(4000);
     await flush();
     assert.equal(h.reads.length, 3);
     lookup.resolve(undefined);
     await flush();
     assert.equal(h.profiles.opponent, delayed);
-    settlement.resolve(undefined);
+    release();
     await flush();
     await h.tick();
     assert.equal(h.reads.length, 3);
@@ -288,13 +296,9 @@ test("a newer opponent game count triggers a fresh pair read without rolling bac
   h.server.actor = canonicalProfile({ rating: 1590, nonce: 14, win: true });
   h.server.opponent = canonicalProfile({ id: "other", rating: 1410, nonce: 9 });
   const newer = canonicalProfile({ id: "other", rating: 1490, nonce: 10 });
-  const services = h.connection["services"];
-  const read = services.readMatchRatingsViaApi;
-  services.readMatchRatingsViaApi = async (request, token) => {
-    const result = await read(request, token);
-    if (h.reads.length === 1) h.profiles.opponent = newer;
-    return result;
-  };
+  h.beforeNextRatingReply(() => {
+    h.profiles.opponent = newer;
+  });
   await h.connection.finishMatch();
   await h.tick();
   assert.equal(h.profiles.actor.rating, 1500);
@@ -352,7 +356,7 @@ for (const replacement of [
   test(`delayed stats cannot overwrite a replacement ${replacement}`, async (t) => {
     const h = harness(t);
     const gate = Promise.withResolvers();
-    h.connection["services"].readMatchRatingsViaApi = async (request) => {
+    h.services.readMatchRatingsViaApi = async (request) => {
       h.reads.push(request);
       await gate.promise;
       return {
@@ -401,13 +405,7 @@ test("an unresolved automatch stops polling after three attempts", async (t) => 
 /** @param {ReturnType<typeof harness>} h */
 function holdNextRatingRead(h) {
   const gate = Promise.withResolvers();
-  const services = h.connection["services"];
-  const read = services.readMatchRatingsViaApi;
-  services.readMatchRatingsViaApi = async (request, token) => {
-    const result = await read(request, token);
-    await gate.promise;
-    return result;
-  };
+  h.beforeNextRatingReply(() => gate.promise);
   return () => gate.resolve(undefined);
 }
 
@@ -442,7 +440,7 @@ for (const scenario of [
     const host = { ...h.server.actor, ...player };
     const guest = { ...h.server.opponent, ...opponent };
     const ranking = () => Response.json({ ok: true, profiles: [host, guest] });
-    const storage = h.connection["services"].storage;
+    const storage = h.services.storage;
     const setSnapshot = storage.setPlayerRatingSnapshot;
     const save = t.mock.method(storage, "setPlayerRatingSnapshot");
     if (scenario.startsWith("cached")) {
@@ -466,7 +464,7 @@ for (const scenario of [
       const failed = t.mock.method(globalThis, "fetch", async () =>
         Response.json({ ok: false, error: "unavailable" }, { status: 503 }),
       );
-      h.connection["services"].readMatchRatingsViaApi = (request, token) => {
+      h.services.readMatchRatingsViaApi = (request, token) => {
         h.reads.push(request);
         return readMatchRatingsViaApi(request, token);
       };
@@ -572,15 +570,7 @@ for (const when of ["before", "during"]) {
     };
     await h.connection.finishMatch();
     if (when === "before") hydrate();
-    else {
-      const services = h.connection["services"];
-      const read = services.readMatchRatingsViaApi;
-      services.readMatchRatingsViaApi = async (request, token) => {
-        const result = await read(request, token);
-        hydrate();
-        return result;
-      };
-    }
+    else h.beforeNextRatingReply(hydrate);
     await h.tick();
     await h.tick();
     assert.equal(h.reads.length, 1);
@@ -616,7 +606,11 @@ function profileLookupHarness(t, lookup, pendingMine) {
     updateProfileDisplayName() {},
     updateEmojiAndAuraIfNeeded() {},
   });
-  return h;
+  return {
+    ...h,
+    hydrateActor: (reuseInitialIdentity = false) =>
+      h.connection["hydrateSameProfilePlayer"]("actor", reuseInitialIdentity),
+  };
 }
 
 for (const [login, saved, scenario] of /** @type {const} */ ([
@@ -636,8 +630,8 @@ for (const [login, saved, scenario] of /** @type {const} */ ([
     };
     const actor = { ...canonicalProfile({ username: "Alice" }), ...stats };
     const h = profileLookupHarness(t, async () => actor);
-    const { storage } = h.connection["services"];
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    const { storage } = h.services;
+    h.hydrateActor();
     await flush();
     assert.deepEqual(h.profiles.actor, actor);
     const alias = { ...h.profiles.login, ...stats };
@@ -679,10 +673,10 @@ test("a reconnect lookup during the last pending poll also refreshes the linked 
   await h.tick();
   await h.tick();
   const release = holdNextRatingRead(h);
-  const services = h.connection["services"];
+  const { services } = h;
   const save = t.mock.method(services.storage, "setPlayerRatingSnapshot");
   await h.tick();
-  h.connection["hydrateSameProfilePlayer"]("actor");
+  h.hydrateActor();
   await flush();
   assert.deepEqual(h.profiles.actor, actor);
   release();
@@ -708,15 +702,11 @@ for (const scenario of ["before", "during", "expired", "navigation"]) {
       return merged;
     });
     if (scenario === "during") {
-      const services = h.connection["services"];
-      const read = services.readMatchRatingsViaApi;
-      services.readMatchRatingsViaApi = async (request, token) => {
-        const result = await read(request, token);
-        if (h.reads.length === 1) h.profiles.actor = retired;
-        return result;
-      };
+      h.beforeNextRatingReply(() => {
+        h.profiles.actor = retired;
+      });
     } else h.profiles.actor = retired;
-    h.connection["hydrateSameProfilePlayer"]("actor", true);
+    h.hydrateActor(true);
     await flush();
     h.server.actor = { ...merged, rating: 1611, win: true };
     h.server.opponent = { ...h.profiles.opponent, rating: 1389 };
@@ -818,7 +808,7 @@ for (const scenario of [
       if (scenario === "unavailable") throw new Error("still unavailable");
       return confirmed;
     });
-    t.mock.method(h.connection["services"].console, "error", () => {});
+    t.mock.method(h.services.console, "error", () => {});
     Reflect.deleteProperty(h.profiles, "opponent");
     h.board.observe(["opponent"]);
     await flush();
@@ -871,7 +861,7 @@ for (const outcome of ["early", "late", "newer correction"]) {
       if (attempts === 3 && outcome === "newer correction") return newer;
       throw new Error("corrective lookup unavailable");
     });
-    t.mock.method(h.connection["services"].console, "error", () => {});
+    t.mock.method(h.services.console, "error", () => {});
     h.board.observe(["opponent"]);
     await flush();
     h.server.opponent = confirmed;
@@ -932,7 +922,6 @@ for (const prior of ["uncached", "old ID", "merged ID"]) {
 for (const when of ["during", "after"]) {
   test(`older rematch profiles arriving ${when} settlement keep fresh ratings and hydrate other fields`, async (t) => {
     const lookup = Promise.withResolvers();
-    const settlement = Promise.withResolvers();
     const actor = canonicalProfile({ nonce: 13, username: "Alice" });
     const opponent = canonicalProfile({
       id: "other",
@@ -948,14 +937,8 @@ for (const when of ["during", "after"]) {
       await lookup.promise;
       return uid === "actor" ? actor : opponent;
     });
-    const services = h.connection["services"];
-    const read = services.readMatchRatingsViaApi;
-    services.readMatchRatingsViaApi = async (request, token) => {
-      const response = await read(request, token);
-      await settlement.promise;
-      return response;
-    };
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    const release = holdNextRatingRead(h);
+    h.hydrateActor();
     h.board.observe(["opponent"]);
     await flush();
     assert.deepEqual(requested.sort(), ["actor", "opponent"]);
@@ -975,7 +958,7 @@ for (const when of ["during", "after"]) {
       assert.equal(h.profiles.actor.username, "Alice");
       assert.equal(h.profiles.opponent.username, "Bob");
     }
-    settlement.resolve(undefined);
+    release();
     await flush();
     if (when === "after") {
       assert.equal(h.profiles.actor.rating, 1660);
@@ -1016,7 +999,7 @@ test("a retry and a lookup deferred by mining keep ratings read after settlement
     },
     mine.promise,
   );
-  h.connection["hydrateSameProfilePlayer"]("actor");
+  h.hydrateActor();
   h.board.observe(["opponent"]);
   await flush();
   assert.deepEqual(requested, ["opponent"]);
@@ -1075,7 +1058,7 @@ test("a newer rollback leaderboard updates both linked logins while the match ra
     nonce: 8,
     win: false,
   };
-  h.connection["services"].readMatchRatingsViaApi = async (request) => {
+  h.services.readMatchRatingsViaApi = async (request) => {
     h.reads.push(request);
     await gate.promise;
     return { ok: true, state: "settled", player, opponent };
@@ -1171,7 +1154,7 @@ for (const [hostSource, guestSource] of /** @type {const} */ ([
     t.mock.method(globalThis, "fetch", async () =>
       Response.json({ ok: true, profiles: ranked }),
     );
-    h.connection["services"].readMatchRatingsViaApi = async (request) => {
+    h.services.readMatchRatingsViaApi = async (request) => {
       h.reads.push(request);
       await gate.promise;
       return { ok: true, state: "settled", player: host, opponent: guest };
@@ -1180,7 +1163,7 @@ for (const [hostSource, guestSource] of /** @type {const} */ ([
     await h.tick();
     assert.equal(h.reads.length, 1);
     assert.deepEqual(await h.connection.getLeaderboard("rating"), ranked);
-    const storage = h.connection["services"].storage;
+    const storage = h.services.storage;
     const saved = {
       ...host,
       rating: 1710,
@@ -1280,7 +1263,7 @@ for (const scenario of [
         profileRevision: 6,
       };
       Object.assign(h.local, saved);
-      h.connection["services"].storage.setPlayerRatingSnapshot(saved);
+      h.services.storage.setPlayerRatingSnapshot(saved);
       h.sessionAuth.emit(createTestSessionUser("login"));
     }
     if (scenario === "profile") h.changeProfile();
@@ -1370,7 +1353,7 @@ for (const revision of [6, 8]) {
 
 test("a delayed settlement cannot supply the missing win for a newer verified revision", async (t) => {
   const h = harness(t);
-  const { storage, profilesForUids } = h.connection["services"];
+  const { storage, profilesForUids } = h.services;
   const release = holdNextRatingRead(h);
   const delayed = { ...h.server.actor, rating: 1410, profileRevision: 5 };
   h.server.actor = delayed;
@@ -1439,7 +1422,7 @@ for (const outcome of ["omitted", "conflicting"]) {
       username: "Linked",
       ...(outcome === "conflicting" && { win: true }),
     });
-    h.connection["services"].profilesForUids.actor = verified;
+    h.services.profilesForUids.actor = verified;
     h.connection.onVerifiedProfileApplied("login", verified);
     release();
     await h.tick();
@@ -1468,7 +1451,7 @@ for (const scenario of [
 ]) {
   test(`the first settled rating read respects same-owner verification (${scenario})`, async (t) => {
     const h = harness(t);
-    const { storage } = h.connection["services"];
+    const { storage } = h.services;
     const startVerification = () =>
       captureIdentityHydration({
         getLoginId: () => "login",
@@ -1490,7 +1473,7 @@ for (const scenario of [
       win: false,
     };
     const gate = Promise.withResolvers();
-    h.connection["services"].readMatchRatingsViaApi = async (request) => {
+    h.services.readMatchRatingsViaApi = async (request) => {
       h.reads.push(request);
       await gate.promise;
       return { ok: true, state: "settled", player, opponent };
@@ -1589,9 +1572,9 @@ for (const [order, profileRevision] of /** @type {const} */ ([
       await lookup.promise;
       return { ...canonicalProfile(), ...stats };
     });
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    h.hydrateActor();
     await flush();
-    const { storage, didGetPlayerProfile } = h.connection["services"];
+    const { storage, didGetPlayerProfile } = h.services;
     const verify = captureIdentityHydration({
       getLoginId: () => "login",
       getPlayerRatingSnapshot: storage.getPlayerRatingSnapshot,
@@ -1669,7 +1652,7 @@ test("an overlapping reconnect keeps the settlement lookup's mining data and new
     () => true,
   );
   await flush();
-  h.connection["hydrateSameProfilePlayer"]("actor");
+  h.hydrateActor();
   await flush();
   assert.equal(h.profiles.actor.username, "After");
   gate.resolve(undefined);
@@ -1694,9 +1677,9 @@ for (const last of ["verification", "settlement"]) {
       await release.promise;
       return { ...old, profileRevision: 5 };
     });
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    h.hydrateActor();
     await flush();
-    const { storage } = h.connection["services"];
+    const { storage } = h.services;
     const verify = () => {
       const hydrate = captureIdentityHydration({
         getLoginId: () => "login",
@@ -1726,7 +1709,7 @@ for (const last of ["verification", "settlement"]) {
     assert.equal(h.profiles.actor.rating, expected);
     assert.equal(h.profiles.login.rating, expected);
     assert.equal(
-      h.connection["services"].profilesForUids.actor?.profileRevision,
+      h.services.profilesForUids.actor?.profileRevision,
       last === "verification" ? undefined : settled.profileRevision,
     );
     assert.equal(h.profiles.actor.username, "Linked");
@@ -1747,7 +1730,7 @@ for (const revision of [6, 8]) {
       await gate.promise;
       return lookup;
     });
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    h.hydrateActor();
     await flush();
     const verified = captureIdentityHydration()(
       "login",
@@ -1785,12 +1768,12 @@ for (const cachedId of ["", "unrelated"]) {
         profileRevision: 8,
       };
     });
-    const { storage, didGetPlayerProfile } = h.connection["services"];
-    h.connection["services"].ownProfileStore.reset();
+    const { storage, didGetPlayerProfile } = h.services;
+    h.services.ownProfileStore.reset();
     Reflect.deleteProperty(h.profiles, "actor");
     Reflect.deleteProperty(h.profiles, "login");
     storage.getProfileId = () => cachedId;
-    h.connection["hydrateSameProfilePlayer"]("actor", true);
+    h.hydrateActor(true);
     await flush();
     const verified = captureIdentityHydration()(
       "login",
@@ -1821,7 +1804,7 @@ for (const cachedId of ["", "unrelated"]) {
 test("a fresh lookup can discover a different canonical owner before verification catches up", async (t) => {
   const merged = { ...canonicalProfile({ id: "merged" }), profileRevision: 2 };
   const h = profileLookupHarness(t, async () => merged);
-  h.connection["hydrateSameProfilePlayer"]("actor");
+  h.hydrateActor();
   await flush();
   assert.deepEqual(h.profiles.actor, merged);
 });
@@ -1836,7 +1819,7 @@ test("a pre-merge reconnect reply cannot replace the verified player or prevent 
     };
   });
   const h = profileLookupHarness(t, lookup);
-  h.connection["hydrateSameProfilePlayer"]("actor");
+  h.hydrateActor();
   await flush();
   assert.equal(lookup.mock.callCount(), 1);
   const verified = captureIdentityHydration()(
@@ -1845,7 +1828,7 @@ test("a pre-merge reconnect reply cannot replace the verified player or prevent 
   );
   h.changeProfile();
   Object.assign(h.local, verified);
-  h.connection["services"].didGetPlayerProfile(verified, "actor", true);
+  h.services.didGetPlayerProfile(verified, "actor", true);
   h.connection.onVerifiedProfileApplied("login", verified);
   release.resolve(undefined);
   await flush();
@@ -1868,7 +1851,7 @@ test("an earlier leaderboard saved by a settled match still predates the verifie
   const h = await settledProfileLookupHarness(t, async () =>
     canonicalProfile(),
   );
-  const { storage } = h.connection["services"];
+  const { storage } = h.services;
   const response = Promise.withResolvers();
   const ranked = { ...h.profiles.actor, rating: 1777, profileRevision: 6 };
   t.mock.method(globalThis, "fetch", () => response.promise);
@@ -1942,20 +1925,17 @@ for (const source of ["profile lookup", "another tab"]) {
         : null;
       await flush();
       if (source === "profile lookup") {
-        h.connection["hydrateSameProfilePlayer"]("actor");
+        h.hydrateActor();
         await flush();
         assert.equal(h.profiles.actor.rating, 1510);
         if (h.stored.includes(stats.rating)) Object.assign(h.local, stats);
       } else {
         Object.assign(h.local, stats);
-        h.connection["services"].storage.setPlayerRatingSnapshot(intermediate);
+        h.services.storage.setPlayerRatingSnapshot(intermediate);
       }
       h.stored.length = 0;
       h.refresh.mock.resetCalls();
-      const save = t.mock.method(
-        h.connection["services"].storage,
-        "setPlayerRatingSnapshot",
-      );
+      const save = t.mock.method(h.services.storage, "setPlayerRatingSnapshot");
       request ??= h.connection.getLeaderboard("rating");
       await flush();
       gate.resolve(undefined);
@@ -1973,7 +1953,7 @@ for (const source of ["profile lookup", "another tab"]) {
       } else {
         assert.equal(h.profiles.actor.rating, stats.rating);
         assert.equal(h.profiles.login.rating, stats.rating);
-        const profiles = h.connection["services"].profilesForUids;
+        const profiles = h.services.profilesForUids;
         assert.equal(profiles.actor?.profileRevision, 5);
         assert.equal(profiles.login?.profileRevision, 5);
         assert.deepEqual(h.stored, []);
@@ -2014,10 +1994,10 @@ for (const profileRevision of [4, 6]) {
     const alias = h.profiles.login;
     const opponent = h.profiles.opponent;
 
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    h.hydrateActor();
     await flush();
     assert.equal(lookup.mock.callCount(), 1);
-    const { storage } = h.connection["services"];
+    const { storage } = h.services;
     Object.assign(h.local, saved);
     storage.setPlayerRatingSnapshot(saved);
     const save = t.mock.method(storage, "setPlayerRatingSnapshot");
@@ -2080,7 +2060,7 @@ for (const [scenario, keepSaved] of /** @type {const} */ ([
       return profile;
     });
     const h = await settledProfileLookupHarness(t, lookup);
-    const { storage } = h.connection["services"];
+    const { storage } = h.services;
     const save = () => {
       Object.assign(h.local, saved);
       storage.setPlayerRatingSnapshot(saved);
@@ -2088,7 +2068,7 @@ for (const [scenario, keepSaved] of /** @type {const} */ ([
     const before =
       scenario === "unchanged storage" || scenario.startsWith("higher stored");
     if (before) save();
-    h.connection["hydrateSameProfilePlayer"]("actor");
+    h.hydrateActor();
     await flush();
     assert.equal(lookup.mock.callCount(), 1);
     if (!before) save();
@@ -2151,7 +2131,7 @@ for (const method of /** @type {const} */ ([
     const pending = read();
     await flush();
     Object.assign(h.local, saved);
-    const { storage } = h.connection["services"];
+    const { storage } = h.services;
     storage.setPlayerRatingSnapshot(saved);
     const save = t.mock.method(storage, "setPlayerRatingSnapshot");
     release.resolve(undefined);
@@ -2185,7 +2165,7 @@ test("profile ID lookups use saved ratings only for the verified canonical owner
     profileRevision: 5,
   };
   Object.assign(h.local, saved);
-  h.connection["services"].storage.setPlayerRatingSnapshot(saved);
+  h.services.storage.setPlayerRatingSnapshot(saved);
   const owner = { ...h.profiles.actor, profileRevision: 4 };
   const other = { ...h.profiles.opponent, profileRevision: 4 };
   const responses = [owner, other, owner];
@@ -2204,7 +2184,7 @@ test("profile ID lookups use saved ratings only for the verified canonical owner
 /** @param {test.TestContext} t */
 async function settledReconnectHarness(t) {
   const h = await reconnectHarness(t);
-  const services = h.instance["services"];
+  const { services } = h;
   const refresh = t.mock.fn();
   services.refreshPlayerRatings = refresh;
   const host = { ...h.profiles.host, rating: 1380, profileRevision: 4 };
@@ -2216,7 +2196,7 @@ async function settledReconnectHarness(t) {
   await h.tick();
   assert.equal(h.profiles.host.rating, 1380);
   services.storage.getPlayerRating = () => host.rating;
-  return { ...h, services, refresh, host, guest };
+  return { ...h, refresh, host, guest };
 }
 
 test("same-match reconnect retains exactly one leaderboard subscription after settlement", async (t) => {
@@ -2243,9 +2223,9 @@ for (const id of ["other", "merged"]) {
   test(`same-match reconnect follows the opponent's current profile after settlement (${id})`, async (t) => {
     const h = await settledReconnectHarness(t);
     const guest = { ...h.guest, id, rating: 1700, profileRevision: 9 };
-    const { api } = h.instance["profileClient"]["dependencies"];
-    api.getProfileByLoginIdViaApi = async (uid) =>
-      uid === "guest" ? guest : h.host;
+    h.lookup.mock.mockImplementation(async (uid) =>
+      uid === "guest" ? guest : h.host,
+    );
     h.services.didGetPlayerProfile = (profile, uid) => {
       h.services.profilesForUids[uid] = profile;
     };
@@ -2272,18 +2252,11 @@ test("another tab synchronizing storage during the request still lets the board 
     totalManaPoints: 4,
   });
   h.server.opponent = canonicalProfile({ id: "other", rating: 1389, nonce: 9 });
-  const gate = Promise.withResolvers();
-  const services = h.connection["services"];
-  const read = services.readMatchRatingsViaApi;
-  services.readMatchRatingsViaApi = async (request, token) => {
-    const result = await read(request, token);
-    await gate.promise;
-    return result;
-  };
+  const release = holdNextRatingRead(h);
   await h.connection.finishMatch();
   await h.tick();
   Object.assign(h.local, h.server.actor);
-  gate.resolve(undefined);
+  release();
   await h.tick();
   assert.deepEqual(h.stored, []);
   assert.equal(h.profiles.login.rating, 1611);
@@ -2296,13 +2269,9 @@ test("another tab finishing the previous round cannot block a fresh read when bo
   const h = harness(t, "auto_game", "auto_game1");
   h.server.actor = canonicalProfile({ rating: 1640, nonce: 13, win: true });
   h.server.opponent = canonicalProfile({ id: "other", rating: 1360, nonce: 8 });
-  const services = h.connection["services"];
-  const read = services.readMatchRatingsViaApi;
-  services.readMatchRatingsViaApi = async (request, token) => {
-    const result = await read(request, token);
-    if (h.reads.length === 1) h.local.rating = 1520;
-    return result;
-  };
+  h.beforeNextRatingReply(() => {
+    h.local.rating = 1520;
+  });
   await h.connection.finishMatch();
   await h.tick();
   assert.equal(h.profiles.actor.rating, 1500);
@@ -2323,13 +2292,9 @@ test("another tab finishing the previous round cannot block a fresh read when bo
 test("a conflicting stored rating waits for a fresh read before updating the board", async (t) => {
   const h = harness(t);
   h.server.actor = canonicalProfile({ rating: 1580, nonce: 13 });
-  const services = h.connection["services"];
-  const read = services.readMatchRatingsViaApi;
-  services.readMatchRatingsViaApi = async (request, token) => {
-    const response = await read(request, token);
+  h.beforeNextRatingReply(() => {
     h.local.rating = 1600;
-    return response;
-  };
+  });
   await h.connection.finishMatch();
   await h.tick();
   assert.equal(h.profiles.actor.rating, 1500);
@@ -2347,7 +2312,11 @@ async function reconnectHarness(t, ending = "live", verified = true) {
   t.after(resetPlayerMetadataCaches);
   const inviteId = "auto_game";
   let finished = ending === "cold";
+  const lookup = t.mock.fn(async (/** @type {string} */ uid) =>
+    canonicalProfile({ id: uid }),
+  );
   const h = inviteSession({
+    getProfileByLoginIdViaApi: lookup,
     initial: response(
       snapshot({
         inviteId,
@@ -2368,7 +2337,7 @@ async function reconnectHarness(t, ending = "live", verified = true) {
     h.instance.detachFromMatchSession();
     assert.equal(h.counters.get("connectionObservers"), 0);
   });
-  const services = h.instance["services"];
+  const { services } = h;
   const profiles = {
     host: canonicalProfile(),
     guest: canonicalProfile({ id: "other" }),
@@ -2416,6 +2385,7 @@ async function reconnectHarness(t, ending = "live", verified = true) {
   h.setResponse(response(snapshot({ inviteId, revision: 2 })));
   return {
     ...h,
+    lookup,
     profiles,
     stored,
     server,
@@ -2457,18 +2427,16 @@ for (const timing of ["during", "after"]) {
       required(h.events.matches.at(-1)).options.initialSnapshot?.guestPlayerId,
       null,
     );
-    const services = h.instance["services"];
-    const bootstrap = services.readGameBootstrapViaApi;
+    const { services } = h;
     const guestMatch = canonicalMatch({
       color: "black",
       status: "surrendered",
     });
-    services.readGameBootstrapViaApi = async (...args) => {
-      const result = await bootstrap(...args);
-      result.match.hostMatch = canonicalMatch();
-      if (timing === "during") result.match.guestMatch = guestMatch;
-      return result;
-    };
+    h.setBootstrapMatch((original) => ({
+      ...original,
+      hostMatch: canonicalMatch(),
+      ...(timing === "during" && { guestMatch }),
+    }));
     services.readMatchRatingsViaApi = async ({ opponentId }) => {
       h.reads.push(opponentId);
       return {
@@ -2499,7 +2467,7 @@ for (const timing of ["during", "after"]) {
 for (const state of /** @type {const} */ (["live", "reconnect"])) {
   test(`a different known opponent starts a clean round after ${state}`, async (t) => {
     const h = await reconnectHarness(t, state);
-    const live = required(h.instance["live"]);
+    const live = required(h.live());
     const round = live.round();
     const match = required(live.board.snapshot);
     const next = round.readmit(
@@ -2528,7 +2496,7 @@ test("a newly accepted rematch refreshes ratings when the first snapshot already
     snapshot({ inviteId, revision: 2, guestRematches: rematches }),
   );
   const hostMatch = canonicalMatch({ color: "black" });
-  const services = h.instance["services"];
+  const { services } = h;
   services.proposeRematchViaApi = async () => ({
     ok: true,
     inviteId,
@@ -2585,16 +2553,16 @@ for (const recovery of [
     });
     h.setResponse(response(offered));
     required(h.channel()).emit(offered);
-    const services = h.instance["services"];
-    const bootstrap = services.readGameBootstrapViaApi;
-    services.readGameBootstrapViaApi = async (...args) => {
-      const result = await bootstrap(...args);
-      if (result.match.matchId !== inviteId) {
-        result.match.hostMatch = canonicalMatch({ color: "black" });
-        result.match.guestMatch = canonicalMatch({ status: "surrendered" });
-      }
-      return result;
-    };
+    const { services } = h;
+    h.setBootstrapMatch((original) =>
+      original.matchId === inviteId
+        ? original
+        : {
+            ...original,
+            hostMatch: canonicalMatch({ color: "black" }),
+            guestMatch: canonicalMatch({ status: "surrendered" }),
+          },
+    );
     const lost = Promise.withResolvers();
     services.proposeRematchViaApi = () => lost.promise;
     assert.equal(h.instance.sendRematchProposal(), true);
@@ -2665,7 +2633,7 @@ for (const replacement of [
 ]) {
   test(`a rating read waiting for verified identity stays scoped to the original player and match (${replacement})`, async (t) => {
     const h = await reconnectHarness(t, "reconnect", false);
-    const storage = h.instance["services"].storage;
+    const storage = h.services.storage;
     storage.getProfileId = () =>
       replacement === "merged" ? "previous-profile" : "";
     assert.equal(h.instance.surrender(), true);
@@ -2766,7 +2734,7 @@ test("same-match re-admission preserves the remaining delay before a rating retr
 test("a replacement session releases the old round's rating observer on the same transport", async (t) => {
   const h = await reconnectHarness(t);
   const release = await h.holdRead();
-  const live = required(h.instance["live"]);
+  const live = required(h.live());
   const original = live.round();
   const observers = required(h.counters.get("connectionObservers"));
   h.authChange({ uid: "login", generation: "new" });
@@ -2783,18 +2751,18 @@ test("a replacement session releases the old round's rating observer on the same
 
 for (const first of ["stale", "current"]) {
   test(`a same-round reconnect only displays the current profile when the ${first} read finishes first`, async (t) => {
-    const h = inviteSession();
-    t.after(() => h.instance.detachFromMatchSession());
     const stale = Promise.withResolvers();
     const current = Promise.withResolvers();
     const applied = t.mock.fn();
-    const { api } = h.instance["profileClient"]["dependencies"];
     let reads = 0;
-    api.getProfileByLoginIdViaApi = async (uid) => {
-      if (uid !== "host") return canonicalProfile({ id: uid });
-      return ++reads === 1 ? stale.promise : current.promise;
-    };
-    h.instance["services"].didGetPlayerProfile = (profile, _, own) => {
+    const h = inviteSession({
+      getProfileByLoginIdViaApi: async (uid) => {
+        if (uid !== "host") return canonicalProfile({ id: uid });
+        return ++reads === 1 ? stale.promise : current.promise;
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    h.services.didGetPlayerProfile = (profile, _, own) => {
       if (own) applied(profile.username);
     };
     await h.connect();
@@ -2858,7 +2826,7 @@ for (const replacement of ["round", "session", "profile", "actor"]) {
     if (replacement === "session")
       h.authChange({ uid: "login", sessionId: "other-session" });
     else if (replacement === "profile")
-      h.instance["services"].storage.getProfileId = () => "replacement";
+      h.services.storage.getProfileId = () => "replacement";
     else if (replacement === "actor")
       h.setResponse(
         response(snapshot({ inviteId: "auto_game", revision: 2 }), {
@@ -2907,7 +2875,7 @@ test("a transient rating read failure retries without applying partial stats", a
   const h = harness(t);
   h.server.actor = canonicalProfile({ rating: 1450, nonce: 13 });
   h.server.opponent = canonicalProfile({ id: "other", rating: 1550, nonce: 8 });
-  const services = h.connection["services"];
+  const { services } = h;
   const read = services.readMatchRatingsViaApi;
   services.readMatchRatingsViaApi = async () => {
     throw new Error("lookup failed");

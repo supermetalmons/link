@@ -28,12 +28,12 @@ import {
   required,
 } from "./canonicalData.mjs";
 import {
-  createTestConnection,
+  createTestConnectionHarness,
   createTestSessionAuth,
   type TestConnectionServices,
 } from "./connection.mjs";
 
-type Connection = ReturnType<typeof createTestConnection>;
+type Connection = ReturnType<typeof createTestConnectionHarness>["instance"];
 type WagerApi = WagerClientDependencies["api"];
 type WagerChannelOptions = Parameters<
   NonNullable<WagerClientDependencies["createWagerChannel"]>
@@ -51,6 +51,7 @@ type Override<T extends (...args: never[]) => Promise<unknown>> = ApiHandler<
   Partial<Awaited<ReturnType<T>>>
 >;
 type SnapshotRead = ConnectionServices["readMatchSnapshotViaApi"];
+type BootstrapMatch = (original: MatchSyncSnapshot) => MatchSyncSnapshot;
 type HarnessOptions = {
   sessionAuth?: ReturnType<typeof createTestSessionAuth>;
   navigation?: Pick<
@@ -58,12 +59,15 @@ type HarnessOptions = {
     "getCurrentRouteState" | "readInviteRoleViaApi" | "transition"
   >;
   submitMove?: ConnectionServices["submitMoveViaApi"];
+  getProfileByLoginIdViaApi?: ConnectionServices["getProfileByLoginIdViaApi"];
+  materialStore?: WagerClientDependencies["materialStore"];
   initial?: MetadataResponse;
   loginUid?: string;
   wagers?: WagerSnapshot["wagers"];
   read?: (
     attempt: number,
     signal: AbortSignal | undefined,
+    inviteId: string,
   ) => MaybeAsync<MetadataResponse>;
   join?: Override<ConnectionServices["joinInviteViaApi"]>;
   propose?: ApiHandler<ConnectionServices["proposeRematchViaApi"]>;
@@ -172,6 +176,8 @@ export function harness({
   navigation,
   wagers = { invite: wagerRecord() },
   submitMove = unexpected,
+  getProfileByLoginIdViaApi = async (uid) => canonicalProfile({ id: uid }),
+  materialStore,
   read,
   join,
   propose,
@@ -351,9 +357,12 @@ export function harness({
   const counters = new Map<string, number>();
   const operations = new Map<string, PendingAutomatchOperation>();
   let currentResponse = initial;
+  let bootstrapMatch: BootstrapMatch = (original) => original;
   let publishedWagerState: MatchWagerState | null = null;
   let frozen = { ...emptyMaterials };
   const windowEvents = new EventTarget();
+  const navigator = { onLine: true, clipboard: { writeText: async () => {} } };
+  let storageBlock: "blocked" | "missing" | undefined;
   const sessionStorage: Storage = {
     clear: () => records.clear(),
     getItem: (key) => records.get(key) ?? null,
@@ -370,7 +379,9 @@ export function harness({
     options,
   ) => {
     events.reads.push({ inviteId, signal: options?.signal });
-    return read ? read(events.reads.length, options?.signal) : currentResponse;
+    return read
+      ? read(events.reads.length, options?.signal, inviteId)
+      : currentResponse;
   };
   const readSnapshot: SnapshotRead = async (input, options = {}) => {
     const attempt = events.matchReads.push({ ...input, ...options });
@@ -382,10 +393,13 @@ export function harness({
   };
   const dependencies: TestConnectionServices = {
     sessionAuth,
-    navigator: { onLine: true, clipboard: { writeText: async () => {} } },
+    navigator,
     window: {
       location: { origin: "https://fixture.test" },
-      sessionStorage,
+      get sessionStorage() {
+        if (storageBlock === "blocked") throw new Error("storage-unavailable");
+        return storageBlock === "missing" ? undefined : sessionStorage;
+      },
       addEventListener: (type, callback) =>
         windowEvents.addEventListener(type, callback),
       removeEventListener: (type, callback) =>
@@ -403,7 +417,7 @@ export function harness({
       await createInvite;
       return { ok: true, inviteId, matchId: inviteId, hostId: loginUid };
     },
-    getProfileByLoginIdViaApi: async (uid) => canonicalProfile({ id: uid }),
+    getProfileByLoginIdViaApi,
     didGetPlayerProfile: noop,
     didRecoverInviteReactions: () => events.ui.push("reaction-recovery"),
     setupPlayerId: noop,
@@ -438,6 +452,7 @@ export function harness({
     InviteMetadataChannel: metadataChannel ?? InviteMetadataChannel,
     readInviteMetadataViaApi: readMetadata,
     readGameBootstrapViaApi: async (inviteId, provider, options) => {
+      const selectMatch = bootstrapMatch;
       const attempt = events.bootstrapReads.push({
         inviteId,
         loginUid: sessionAuth.currentUser?.uid,
@@ -467,7 +482,7 @@ export function harness({
         metadata: metadata.snapshot,
         viewer: metadata.viewer,
         hasPendingProposal: selected.hasPendingProposal,
-        match: {
+        match: selectMatch({
           inviteId,
           matchId: bootstrapMatchId(attempt, selected.matchId),
           revision: metadata.snapshot.revision,
@@ -482,7 +497,7 @@ export function harness({
               ? actorMatch
               : { ...match, color: "black" }
             : null,
-        },
+        }),
       };
     },
     joinInviteViaApi: async (...args) => {
@@ -618,7 +633,7 @@ export function harness({
         setWagerState: publishWager,
         syncCurrentWagerMatchState: publishWager,
       },
-      materialStore: {
+      materialStore: materialStore ?? {
         onInventoryOpen: () => noop,
         computeAvailableMaterials,
         getFrozenMaterials: () => frozen,
@@ -659,11 +674,23 @@ export function harness({
     publishedWagerState = state;
     events.wagerStates.push({ matchId, state });
   }
-  const instance = createTestConnection(dependencies);
+  const connection = createTestConnectionHarness(dependencies);
+  const { instance } = connection;
   instance.listenForReconnects();
   const wake = () => windowEvents.dispatchEvent(new Event("online"));
   return {
-    instance,
+    ...connection,
+    storage: sessionStorage,
+    setOnline(online: boolean) {
+      navigator.onLine = online;
+    },
+    blockStorage(mode: "blocked" | "missing" = "blocked") {
+      const previous = storageBlock;
+      storageBlock = mode;
+      return () => {
+        storageBlock = previous;
+      };
+    },
     sessionAuth,
     records,
     wake,
@@ -683,6 +710,9 @@ export function harness({
     operations,
     setResponse: (value: MetadataResponse) => {
       currentResponse = value;
+    },
+    setBootstrapMatch(value: MatchSyncSnapshot | BootstrapMatch) {
+      bootstrapMatch = typeof value === "function" ? value : () => value;
     },
     async connect(autojoin = false) {
       const previous = events.errors.length;

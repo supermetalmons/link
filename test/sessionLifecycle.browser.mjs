@@ -781,10 +781,12 @@ test(
             await import("/src/lifecycle/lifecycleDiagnostics.ts");
           const { transitionToHome } =
             await import("/src/session/AppSessionManager.ts");
+          const { browserServices } =
+            await import("/src/connection/browserConnectionServices.ts");
           /** @type {PromiseWithResolvers<{ok: true}>} */
           const claim = Promise.withResolvers();
           let claims = 0;
-          connection["services"].claimMatchVictoryByTimerViaApi = (
+          browserServices.claimMatchVictoryByTimerViaApi = (
             _request,
             _token,
             options,

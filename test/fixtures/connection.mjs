@@ -5,6 +5,10 @@ registerTypeScriptTestHooks();
 const { InviteMetadataState } =
   await import("../../src/connection/inviteMetadataState.ts");
 const { MoveDelivery } = await import("../../src/connection/moveDelivery.ts");
+const { moveDeliveryStorageKey } =
+  await import("../../src/connection/moveJournal.ts");
+const { rematchEndDeliveryStorageKey } =
+  await import("../../src/connection/rematchEndRecord.ts");
 const { OwnProfileStore } =
   await import("../../src/connection/ownProfileStore.ts");
 const { Connection } =
@@ -24,7 +28,7 @@ const { Connection } =
  *   rocksMiningService: Partial<ConnectionServices["rocksMiningService"]> | import("../../src/connection/wagerClient.ts").WagerClientDependencies["mining"],
  *   storage: Partial<ConnectionServices["storage"]>,
  *   console: Partial<ConnectionServices["console"]>,
- *   window: EventSource & {sessionStorage?: Storage, location?: Partial<Location>},
+ *   window: EventSource & {sessionStorage?: Storage | undefined, location?: Partial<Location>},
  *   navigator: {onLine?: boolean, clipboard?: Pick<Clipboard, "writeText">},
  *   document: EventSource & {visibilityState?: DocumentVisibilityState, createElement?(tag: "textarea"): TextArea, body?: {appendChild(child: TextArea): void; removeChild(child: TextArea): void}, execCommand?: Document["execCommand"]},
  *   createSocket: import("../../src/connection/socketChannel.ts").SocketChannelDependencies["createSocket"]
@@ -81,8 +85,13 @@ function testWagerServices() {
 
 /** @param {TestConnectionServices} [overrides] */
 export function createTestConnection(overrides = {}) {
+  return createTestConnectionHarness(overrides).instance;
+}
+
+/** @param {TestConnectionServices} [overrides] */
+export function createTestConnectionHarness(overrides = {}) {
   /** @satisfies {TestConnectionServices} */
-  const services = {
+  const doubles = {
     MoveDelivery,
     getCurrentRouteState: () => ({
       mode: "home",
@@ -108,7 +117,67 @@ export function createTestConnection(overrides = {}) {
     sessionAuth: overrides.sessionAuth ?? createTestSessionAuth(),
     console: { ...console, ...overrides.console },
   };
-  return new Connection(/** @type {ConnectionServices} */ (services));
+  const services = /** @type {ConnectionServices} */ (doubles);
+  const instance = new Connection(services);
+  const live = () => instance["live"];
+  return {
+    instance,
+    services,
+    live,
+    board: () => live()?.board,
+    writes: writeControls(instance),
+    /** @param {() => void} refresh */
+    onNavigationRefresh(refresh) {
+      instance["navigationGamesRefreshListeners"].add(refresh);
+      return () => instance["navigationGamesRefreshListeners"].delete(refresh);
+    },
+    /**
+     * @param {import("node:test").TestContext} t
+     * @param {import("../../src/connection/wagerClient.ts").WagerClient["trackMatchEnd"]} [handle]
+     */
+    trackWagerEnd(t, handle) {
+      const wagers = instance["wagerClient"];
+      return handle
+        ? t.mock.method(wagers, "trackMatchEnd", handle)
+        : t.mock.method(wagers, "trackMatchEnd");
+    },
+    /** @param {import("node:test").TestContext} t */
+    observeResets(t) {
+      return {
+        resetEvents: t.mock.method(instance["eventClient"], "reset"),
+        resetWagers: t.mock.method(instance["wagerClient"], "resetMatch"),
+      };
+    },
+  };
+}
+
+/** @param {InstanceType<typeof Connection>} connection */
+function writeControls(connection) {
+  const journals = connection["journals"];
+  const ends = connection["rematchEndDeliveries"];
+  const surrenders = connection["pendingSurrenders"];
+  return {
+    journals,
+    counts: () => ({
+      moves: journals["deliveries"].size,
+      recent: journals["recent"].size,
+      confirmedSurrenders: journals["confirmedSurrenders"].size,
+      surrenders: surrenders.size,
+      ends: ends.size,
+    }),
+    /** @param {string} loginUid @param {string} inviteId */
+    end: (loginUid, inviteId) =>
+      connection["getRematchEndDelivery"](loginUid, inviteId),
+    /** @param {string} loginUid @param {string} inviteId */
+    pendingEnd: (loginUid, inviteId) =>
+      ends.get(rematchEndDeliveryStorageKey({ loginUid, inviteId }))?.pending ??
+      null,
+    /** @param {import("../../src/connection/moveJournal.ts").MoveDeliveryScope} scope */
+    surrender: (scope) => surrenders.get(moveDeliveryStorageKey(scope)),
+    pauseEnds() {
+      for (const end of ends.values()) end.pause();
+    },
+  };
 }
 
 /**

@@ -13,26 +13,13 @@ import { required } from "./fixtures/canonicalData.mjs";
 import { whiteOpening } from "./support/matchScenarios.ts";
 import { orders } from "./support/recoveryOrders.ts";
 
-/** @param {ReturnType<typeof harness>} h */
-function hideJournalStorage(h) {
-  const { window } = h.instance["services"];
-  const storage = window.sessionStorage;
-  let available = false;
-  Object.defineProperty(window, "sessionStorage", {
-    get: () => (available ? storage : undefined),
-  });
-  return () => {
-    available = true;
-  };
-}
-
 const first = "l10,5;l9,4";
 const opening = whiteOpening([first]);
 
 /** @param {string} guestId @param {number} revision */
 async function savedOpening(guestId, revision) {
   const h = harness({ initial: response(snapshot({ guestId, revision })) });
-  Object.assign(h.instance["services"].navigator, { onLine: false });
+  h.setOnline(false);
   await h.connect();
   h.instance.sendMove(first, opening.fen, "invite");
   const records = new Map(h.records);
@@ -55,7 +42,7 @@ async function settleOpening(h, inviteId, revision) {
     guestMatch: { ...required(pair.guestMatch), status: "surrendered" },
   });
   await settle();
-  assert.equal(h.instance["live"]?.board.verifiedResult?.revision, revision);
+  assert.equal(h.board()?.verifiedResult?.revision, revision);
   h.instance.detachFromMatchSession();
   await settle();
 }
@@ -76,12 +63,12 @@ for (const leave of [false, true]) {
           outcome: "applied",
         }),
       });
-      const restore = hideJournalStorage(h);
+      const restore = h.blockStorage("missing");
       t.after(() => {
         h.authChange(null);
         h.instance.detachFromMatchSession();
       });
-      const submit = t.mock.method(h.instance["services"], "submitMoveViaApi");
+      const submit = t.mock.method(h.services, "submitMoveViaApi");
       const reply = Promise.withResolvers();
       submit.mock.mockImplementationOnce(async () => {
         await reply.promise;
@@ -140,7 +127,7 @@ for (const outage of ["unreadable storage", "write quota"]) {
       wagers: {},
       submitMove: async () => new Promise(() => {}),
     });
-    const storage = h.instance["services"].window.sessionStorage;
+    const storage = h.storage;
     const { setItem } = storage;
     if (outage === "write quota")
       storage.setItem = () => {
@@ -148,7 +135,7 @@ for (const outage of ["unreadable storage", "write quota"]) {
       };
     const restore =
       outage === "unreadable storage"
-        ? hideJournalStorage(h)
+        ? h.blockStorage("missing")
         : () => {
             storage.setItem = setItem;
           };
@@ -156,16 +143,15 @@ for (const outage of ["unreadable storage", "write quota"]) {
       h.authChange(null);
       h.instance.detachFromMatchSession();
     });
-    const journals = h.instance["journals"];
-    const submit = t.mock.method(h.instance["services"], "submitMoveViaApi");
-    const read = t.mock.method(h.instance["services"], "readMatchSyncViaApi");
+    const submit = t.mock.method(h.services, "submitMoveViaApi");
+    const read = t.mock.method(h.services, "readMatchSyncViaApi");
     for (let i = 0; i < 100; i++) {
       const inviteId =
         "game" + String.fromCharCode(97 + Math.floor(i / 26), 97 + (i % 26));
       h.setResponse(response(snapshot({ inviteId })));
       await settleOpening(h, inviteId, 2);
-      assert.equal(journals["deliveries"].size, 0);
-      assert.ok(journals["recent"].size <= 8);
+      assert.equal(h.writes.counts().moves, 0);
+      assert.ok(h.writes.counts().recent <= 8);
     }
     const scope = required(h.events.deliveries.at(-1)).scope;
     const deliveries = h.events.deliveries.length;
@@ -186,7 +172,7 @@ for (const outage of ["unreadable storage", "write quota"]) {
     );
     assert.equal(record.finished, true);
     assert.deepEqual(record.pending, []);
-    assert.equal(journals["deliveries"].size, 0);
+    assert.equal(h.writes.counts().moves, 0);
     assert.equal(submit.mock.callCount(), 100);
     assert.equal(read.mock.callCount(), 0);
   });
@@ -202,7 +188,7 @@ for (const source of ["earlier", "newer", "replacement guest"]) {
       records: new Map(records),
       submitMove: async () => new Promise(() => {}),
     });
-    const restore = hideJournalStorage(h);
+    const restore = h.blockStorage("missing");
     t.after(() => {
       h.authChange(null);
       h.instance.detachFromMatchSession();
@@ -228,7 +214,6 @@ for (const source of ["earlier", "newer", "replacement guest"]) {
 
 test("reconnect only suspends the live journal after a long rematch series", async () => {
   const h = harness({ wagers: {} });
-  const journals = h.instance["journals"];
   for (let round = 0; round <= 100; round++) {
     const series = {
       state: /** @type {const} */ ("open"),
@@ -245,13 +230,13 @@ test("reconnect only suspends the live journal after a long rematch series", asy
     );
     await h.connect();
     assert.equal(h.context()?.matchId, `invite${round || ""}`);
-    assert.equal(journals["deliveries"].size, 1);
-    assert.ok(journals["recent"].size <= 8);
-    assert.equal(journals["confirmedSurrenders"].size, 0);
+    assert.equal(h.writes.counts().moves, 1);
+    assert.ok(h.writes.counts().recent <= 8);
+    assert.equal(h.writes.counts().confirmedSurrenders, 0);
     if (round < 100) {
       assert.equal(h.instance.surrender(), true);
       await settle();
-      assert.equal(journals["confirmedSurrenders"].size, 1);
+      assert.equal(h.writes.counts().confirmedSurrenders, 1);
     }
   }
   const before = h.events.deliveries.map((delivery) => delivery.suspensions);
@@ -263,8 +248,8 @@ test("reconnect only suspends the live journal after a long rematch series", asy
   );
   h.instance.detachFromMatchSession();
   await settle();
-  assert.equal(journals["deliveries"].size, 0);
-  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+  assert.equal(h.writes.counts().moves, 0);
+  assert.equal(h.writes.counts().ends, 0);
 });
 
 test("an in-flight round drains after detach and releases its delivery without another navigation", async () => {
@@ -281,19 +266,18 @@ test("an in-flight round drains after detach and releases its delivery without a
       };
     },
   });
-  const journals = h.instance["journals"];
   await h.connect();
   const move = "l10,5;l9,4";
   h.instance.sendMove(move, whiteOpening([move]).fen, "invite");
   const delivery = required(h.events.deliveries[0]);
   h.instance.detachFromMatchSession();
   await settle();
-  assert.equal(journals.find(delivery.scope), delivery);
+  assert.equal(h.writes.journals.find(delivery.scope), delivery);
   assert.ok(delivery.hasPendingMoves);
   ack.resolve(undefined);
   await settle();
   assert.equal(delivery.confirmedMoves, move);
-  assert.equal(journals.find(delivery.scope), undefined);
+  assert.equal(h.writes.journals.find(delivery.scope), undefined);
   assert.equal(h.records.size, 0);
 });
 
@@ -323,7 +307,7 @@ for (const recovery of ["before wake", "after wake", "after reload"]) {
     h.instance.sendMove("z", match.fen, "invite");
     h.instance.detachFromMatchSession();
     await settle();
-    const storage = h.instance["services"].window.sessionStorage;
+    const storage = h.storage;
     const { removeItem } = storage;
     storage.removeItem = () => {
       throw new Error("storage-unavailable");
@@ -377,7 +361,6 @@ for (const action of ["surrender", "end"]) {
       },
     });
     await h.connect();
-    const journals = h.instance["journals"];
     assert.equal(
       action === "surrender"
         ? h.instance.surrender()
@@ -386,12 +369,12 @@ for (const action of ["surrender", "end"]) {
     );
     h.instance.detachFromMatchSession();
     await settle();
-    assert.equal(journals["deliveries"].size, 1);
+    assert.equal(h.writes.counts().moves, 1);
     ack.resolve(undefined);
     await settle();
-    assert.equal(journals["deliveries"].size, 0);
-    assert.equal(journals["confirmedSurrenders"].size, 0);
-    assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+    assert.equal(h.writes.counts().moves, 0);
+    assert.equal(h.writes.counts().confirmedSurrenders, 0);
+    assert.equal(h.writes.counts().ends, 0);
     assert.equal(h.records.size, 0);
     assert.deepEqual(h.events.errors, []);
   });
@@ -422,13 +405,13 @@ test("a metadata confirmation cannot retire a detached rematch operation before 
   assert.equal(h.pendingEnd(), null);
   h.instance.detachFromMatchSession();
   await settle();
-  assert.equal(h.instance["rematchEndDeliveries"].size, 1);
+  assert.equal(h.writes.counts().ends, 1);
   h.wake();
   pending.resolve(undefined);
   await settle();
   assert.equal(requests, 1);
-  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
-  assert.equal(h.instance["journals"]["deliveries"].size, 0);
+  assert.equal(h.writes.counts().ends, 0);
+  assert.equal(h.writes.counts().moves, 0);
 });
 
 const rejectionReasons = [
@@ -457,7 +440,7 @@ for (const reason of rejectionReasons) {
     });
     await h.connect();
     const gate = Promise.withResolvers();
-    const services = h.instance["services"];
+    const services = h.services;
     const bootstrap = services.readGameBootstrapViaApi;
     services.readGameBootstrapViaApi = async (...args) => {
       await gate.promise;
@@ -515,12 +498,7 @@ for (const terminal of [true, false]) {
     const initial = required(
       required(h.events.matches[0]).options.initialSnapshot,
     );
-    const services = h.instance["services"];
-    const bootstrap = services.readGameBootstrapViaApi;
-    services.readGameBootstrapViaApi = async (...args) => {
-      const result = await bootstrap(...args);
-      return { ...result, match: { ...result.match, guestMatch: null } };
-    };
+    h.setBootstrapMatch((pair) => ({ ...pair, guestMatch: null }));
     h.instance.sendMove("z", opening.fen, "invite");
     await settle();
     const channel = required(h.events.matches.at(-1)).options;
@@ -630,7 +608,7 @@ for (const replacement of [false, true]) {
         snapshot({ revision: 3, guestId: replacement ? "other" : "guest" }),
       ),
       records,
-      submitMove: original.instance["services"].submitMoveViaApi,
+      submitMove: original.services.submitMoveViaApi,
     });
     await reload.connect();
     reload.wake();
@@ -683,7 +661,7 @@ async function rejectedUndoWithIncompleteEnding(inline = false) {
     status: /** @type {const} */ ("surrendered"),
   };
   if (inline) {
-    const storage = original.instance["services"].window.sessionStorage;
+    const storage = original.storage;
     const { setItem } = storage;
     storage.setItem = (key, text) => {
       if (key.endsWith(":result")) throw new Error("storage full");
@@ -735,8 +713,7 @@ for (const inline of [false, true]) {
         await rejectedUndoWithIncompleteEnding(inline);
       const stale = harness({ records, readMatch: () => opening });
       t.after(() => stale.instance.detachFromMatchSession());
-      const services = stale.instance["services"];
-      const storage = services.window.sessionStorage;
+      const storage = stale.storage;
       if (mode === "read-only")
         storage.setItem = () => {
           throw new Error("storage-quota-exceeded");
@@ -749,19 +726,14 @@ for (const inline of [false, true]) {
           storage.getItem = getItem;
           throw new Error("storage-unavailable");
         };
-      let available = mode === "failed read on startup";
-      Object.defineProperty(services.window, "sessionStorage", {
-        get() {
-          if (!available) throw new Error("storage-unavailable");
-          return storage;
-        },
-      });
+      const restore =
+        mode === "failed read on startup" ? undefined : stale.blockStorage();
       stale.instance.connectToGame("login", "invite", false);
       await settle();
-      if (!available) {
+      if (restore) {
         assert.equal(stale.instance.canSendMove("invite"), true);
-        Object.assign(services.navigator, { onLine: false });
-        available = mode !== "on reattach";
+        stale.setOnline(false);
+        if (mode !== "on reattach") restore();
         stale.instance.sendMove("z", whiteOpening([]).fen, "invite");
         await settle();
       }
@@ -769,9 +741,9 @@ for (const inline of [false, true]) {
         assert.equal(storage.getItem, getItem);
         const channel = required(stale.events.matches.at(-1)).options;
         channel.onSnapshot({ ...current, revision: 2 });
-      } else if (!available) {
+      } else if (mode === "on reattach") {
         stale.instance.detachFromMatchSession();
-        available = true;
+        required(restore)();
         await stale.connect();
       }
       assert.equal(stale.instance.isAwaitingMatchResult(), true);
@@ -781,7 +753,7 @@ for (const inline of [false, true]) {
         readMatch: () => opening,
       });
       t.after(() => reload.instance.detachFromMatchSession());
-      Object.assign(reload.instance["services"].navigator, { onLine: false });
+      reload.setOnline(false);
       await reload.connect();
       const channel = required(reload.events.matches.at(-1)).options;
       assert.equal(reload.instance.isAwaitingMatchResult(), true);
@@ -824,16 +796,13 @@ for (const stage of ["readmission", "live repair", "reload"]) {
       },
     });
     await h.connect();
-    const services = h.instance["services"];
-    const bootstrap = services.readGameBootstrapViaApi;
+    const services = h.services;
     if (immediate)
-      services.readGameBootstrapViaApi = async (...args) => {
-        const result = await bootstrap(...args);
-        return {
-          ...result,
-          match: { ...result.match, hostMatch: opening, guestMatch: guest },
-        };
-      };
+      h.setBootstrapMatch((pair) => ({
+        ...pair,
+        hostMatch: opening,
+        guestMatch: guest,
+      }));
     h.instance.sendMove(input, whiteOpening([input]).fen, "invite");
     await settle();
     if (stage === "reload") {
@@ -920,25 +889,13 @@ for (const [correction, queued] of /** @type {const} */ ([
       h.authChange(null);
       h.instance.detachFromMatchSession();
     });
-    const api = h.instance["services"];
-    const storage = api.window.sessionStorage;
-    const bootstrap = api.readGameBootstrapViaApi;
-    api.readGameBootstrapViaApi = async (...args) => {
-      const result = await bootstrap(...args);
-      return {
-        ...result,
-        match: {
-          ...result.match,
-          hostMatch: opening,
-          guestMatch: { ...opening, color: "black" },
-        },
-      };
-    };
-    let available = false;
-    Object.defineProperty(api.window, "sessionStorage", {
-      get: () => (available ? storage : undefined),
-    });
-    Object.assign(api.navigator, { onLine: false });
+    h.setBootstrapMatch((pair) => ({
+      ...pair,
+      hostMatch: opening,
+      guestMatch: { ...opening, color: "black" },
+    }));
+    const restore = h.blockStorage("missing");
+    h.setOnline(false);
     h.instance.connectToGame("login", "invite", false);
     await settle();
     const channel = required(h.events.matches.at(-1)).options;
@@ -946,8 +903,8 @@ for (const [correction, queued] of /** @type {const} */ ([
     assert.equal(h.currentMatch()?.fen, opening.fen);
     assert.equal(game.playFen(input).kind, "complete");
     if (queued) h.instance.sendMove(input, game.toFen(), "invite");
-    available = true;
-    Object.assign(api.navigator, { onLine: true });
+    restore();
+    h.setOnline(true);
     channel.onSnapshot({ ...required(channel.initialSnapshot), revision: 3 });
     await settle();
     if (!queued) {
@@ -981,7 +938,7 @@ for (const [reason, canRemove] of /** @type {const} */ ([
     h.instance.detachFromMatchSession();
     await settle();
     const delivery = required(h.events.deliveries[0]);
-    const storage = h.instance["services"].window.sessionStorage;
+    const storage = h.storage;
     const { setItem, removeItem } = storage;
     const fail = () => {
       throw new Error("storage-unavailable");
@@ -996,13 +953,13 @@ for (const [reason, canRemove] of /** @type {const} */ ([
     await settle();
     storage.setItem = setItem;
     storage.removeItem = removeItem;
-    assert.equal(h.instance["journals"].find(delivery.scope), delivery);
+    assert.equal(h.writes.journals.find(delivery.scope), delivery);
     if (canRemove)
       assert.ok([...h.records.keys()].every((key) => key.endsWith(":result")));
     if (!canRemove && reason !== "match-move-finished") {
       h.wake();
       await settle();
-      assert.equal(h.instance["journals"].find(delivery.scope), undefined);
+      assert.equal(h.writes.journals.find(delivery.scope), undefined);
       const entry = required(
         [...h.records].find(([key]) => !key.endsWith(":result")),
       );
@@ -1031,7 +988,7 @@ for (const [reason, canRemove] of /** @type {const} */ ([
     }
     h.instance.detachFromMatchSession();
     await settle();
-    assert.equal(h.instance["journals"].find(delivery.scope), undefined);
+    assert.equal(h.writes.journals.find(delivery.scope), undefined);
   });
 }
 
@@ -1065,12 +1022,172 @@ for (const reason of rejectionReasons) {
     await reload.connect();
     await settle();
     assert.equal(attempts, 1);
-    assert.equal(h.instance["journals"]["deliveries"].size, 0);
+    assert.equal(h.writes.counts().moves, 0);
     assert.equal(reload.currentMatch()?.flatMovesString, "");
     assert.equal(reload.instance.canSendMove("invite"), true);
     reload.instance.detachFromMatchSession();
   });
 }
+
+test("an unreadable detached rejection blocks replay on reload but allows a deliberate retry", async (t) => {
+  const reply = Promise.withResolvers();
+  const h = harness({ submitMove: async () => reply.promise });
+  await h.connect();
+  h.instance.sendMove(first, opening.fen, "invite");
+  h.instance.detachFromMatchSession();
+  await settle();
+  const { getItem } = h.storage;
+  h.storage.getItem = (key) => {
+    if (key.includes("pending-moves:")) throw new Error("storage-unavailable");
+    return getItem(key);
+  };
+  reply.reject(
+    Object.assign(new Error("match-state-revision-changed"), {
+      code: "failed-precondition",
+    }),
+  );
+  await settle();
+  const reload = harness({ records: new Map(h.records) });
+  t.after(() => reload.instance.detachFromMatchSession());
+  const resend = t.mock.method(
+    reload.services,
+    "submitMoveViaApi",
+    () => new Promise(() => {}),
+  );
+  await reload.connect();
+  assert.equal(resend.mock.callCount(), 0);
+  assert.equal(reload.currentMatch()?.flatMovesString, "");
+  assert.equal(reload.instance.canSendMove("invite"), true);
+  reload.setOnline(false);
+  reload.instance.sendMove(first, opening.fen, "invite");
+  const retry = harness({
+    records: new Map(reload.records),
+    submitMove: async ({ inviteId, matchId, playerId }) => ({
+      ok: true,
+      inviteId,
+      matchId,
+      actorUid: playerId,
+      outcome: "applied",
+    }),
+  });
+  t.after(() => retry.instance.detachFromMatchSession());
+  const submit = t.mock.method(retry.services, "submitMoveViaApi");
+  await retry.connect();
+  assert.equal(submit.mock.callCount(), 1);
+  assert.equal(submit.mock.calls[0]?.arguments[0].flatMovesString, first);
+});
+
+/** @param {import("node:test").TestContext} t @param {Map<string, string>} records */
+async function rejectDetachedOpening(t, records) {
+  const reply = Promise.withResolvers();
+  const h = harness({ records, submitMove: async () => reply.promise });
+  const restore = h.blockStorage("missing");
+  const submit = t.mock.method(h.services, "submitMoveViaApi");
+  h.instance.connectToGame("login", "invite", false);
+  await settle();
+  h.instance.sendMove(first, opening.fen, "invite");
+  h.instance.detachFromMatchSession();
+  await settle();
+  assert.equal(submit.mock.callCount(), 1);
+  restore();
+  reply.reject(
+    Object.assign(new Error("match-state-revision-changed"), {
+      code: "failed-precondition",
+    }),
+  );
+  await settle();
+  return h;
+}
+
+for (const replacement of [false, true]) {
+  test(
+    `a detached rejection ${replacement ? "preserves a replacement guest's" : "cancels its own"} saved End Match before reload without a wake`,
+    { expectFailure: replacement && /lost the replacement guest's close/ },
+    async (t) => {
+      const guestId = replacement ? "replacement" : "guest";
+      const original = harness({
+        initial: response(snapshot({ guestId, revision: 2 })),
+      });
+      original.setOnline(false);
+      await original.connect();
+      original.instance.sendMove(first, opening.fen, "invite");
+      assert.equal(original.instance.sendEndMatchIndicator(), true);
+      const saved = required(original.pendingEnd());
+      const records = new Map(original.records);
+      original.instance.detachFromMatchSession();
+
+      const h = await rejectDetachedOpening(t, records);
+      const reload = harness({
+        records: new Map(records),
+        initial: response(snapshot({ guestId, revision: 3 })),
+        readMatch: () => opening,
+      });
+      t.after(() => reload.instance.detachFromMatchSession());
+      const end = t.mock.method(reload.services, "endRematchViaApi");
+      await reload.connect();
+      assert.equal(
+        end.mock.callCount(),
+        replacement ? 1 : 0,
+        "lost the replacement guest's close on reload",
+      );
+      assert.equal(
+        h.pendingEnd()?.operationId,
+        replacement ? saved.operationId : undefined,
+      );
+      assert.equal(reload.instance.rematchSeriesEndIsIndicated(), replacement);
+      assert.equal(reload.pendingEnd(), null);
+    },
+  );
+}
+
+test(
+  "discarding an earlier guest's rejected opening on wake preserves the replacement guest's End Match",
+  { expectFailure: /lost the replacement guest's close/ },
+  async (t) => {
+    const records = await savedOpening("guest", 2);
+    const initial = response(snapshot({ guestId: "replacement", revision: 3 }));
+    const replacement = harness({ initial, records });
+    replacement.setOnline(false);
+    const fail = () => {
+      throw new Error("storage-unavailable");
+    };
+    const { removeItem, setItem } = replacement.storage;
+    replacement.storage.removeItem = fail;
+    replacement.storage.setItem = fail;
+    replacement.instance.connectToGame("login", "invite", false);
+    await settle();
+    Object.assign(replacement.storage, { removeItem, setItem });
+    assert.equal(replacement.instance.sendEndMatchIndicator(), true);
+    const saved = required(replacement.pendingEnd());
+    replacement.instance.detachFromMatchSession();
+
+    const h = await rejectDetachedOpening(t, new Map(records));
+    t.after(h.pauseEnds);
+    assert.equal(
+      h.pendingEnd()?.operationId,
+      saved.operationId,
+      "lost the replacement guest's close before wake",
+    );
+    h.setResponse(initial);
+    h.wake();
+    await settle();
+    const key = moveDeliveryStorageKey(required(h.events.deliveries[0]).scope);
+    assert.equal(h.records.get(key + ":conflict"), required(records.get(key)));
+    assert.deepEqual(JSON.parse(required(h.records.get(key))).pending, []);
+    assert.equal(h.pendingEnd()?.operationId, saved.operationId);
+
+    const reload = harness({ initial, records: new Map(h.records) });
+    t.after(() => reload.instance.detachFromMatchSession());
+    const end = t.mock.method(reload.services, "endRematchViaApi");
+    await reload.connect();
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(
+      end.mock.calls[0]?.arguments[0].operationId,
+      saved.operationId,
+    );
+    assert.equal(reload.pendingEnd(), null);
+  },
+);
 
 for (const recovery of [
   "readmission",
@@ -1100,7 +1217,7 @@ for (const recovery of [
     channel.options.onSnapshot(confirmed);
     await settle();
     if (recovery === "reload with a failed checkpoint") {
-      const storage = h.instance["services"].window.sessionStorage;
+      const storage = h.storage;
       const { setItem } = storage;
       storage.setItem = (key, text) => {
         if (key.endsWith(":result")) throw new Error("storage full");
@@ -1115,7 +1232,7 @@ for (const recovery of [
       }),
     );
     await settle();
-    assert.equal(h.instance["journals"]["deliveries"].size, 0);
+    assert.equal(h.writes.counts().moves, 0);
     if (recovery !== "readmission")
       h = harness({ ...options, records: new Map(h.records) });
     await h.connect();
@@ -1188,13 +1305,8 @@ test("a temporary unpaired room keeps the queued opening through a partial read 
       };
     },
   });
-  const services = h.instance["services"];
-  const bootstrap = services.readGameBootstrapViaApi;
   await h.connect();
-  services.readGameBootstrapViaApi = async (...args) => {
-    const result = await bootstrap(...args);
-    return { ...result, match: { ...result.match, guestMatch: null } };
-  };
+  h.setBootstrapMatch((pair) => ({ ...pair, guestMatch: null }));
   h.instance.sendMove(input, opening.fen, "invite");
   await settle();
   const delivery = required(h.events.deliveries[0]);
@@ -1260,7 +1372,7 @@ for (const retire of [false, true])
       h.instance.detachFromMatchSession();
       if (retire) {
         await settle();
-        assert.equal(h.instance["journals"]["deliveries"].size, 0);
+        assert.equal(h.writes.counts().moves, 0);
       }
       await h.connect();
       assert.equal(h.instance.canSendMove("invite"), false);
@@ -1294,7 +1406,7 @@ function resultHarness(holdMove = false) {
   const h = harness(
     holdMove ? { submitMove: async () => new Promise(() => {}) } : {},
   );
-  const services = h.instance["services"];
+  const services = h.services;
   const receive = services.didReceiveMatchUpdates;
   services.didReceiveMatchUpdates = (update, current) => {
     receive(update, current);
@@ -1354,7 +1466,7 @@ async function finishPendingUndo(failCheckpoint = false) {
     },
   };
   original.instance.sendMove("z", match.fen, "invite");
-  const storage = original.instance["services"].window.sessionStorage;
+  const storage = original.storage;
   const { setItem } = storage;
   if (failCheckpoint)
     storage.setItem = (key, value) => {
@@ -1397,7 +1509,7 @@ test("a failed result checkpoint cannot roll back the revision of a surrender th
   assert.equal(h.instance.isAwaitingMatchResult(), false);
   h.instance.detachFromMatchSession();
   await settle();
-  assert.equal(h.instance["journals"]["deliveries"].size, 0);
+  assert.equal(h.writes.counts().moves, 0);
 });
 
 test("a verified replacement opening supersedes the prior guest’s in-memory checkpoint", async (t) => {
@@ -1442,7 +1554,7 @@ for (const reload of [false, true]) {
     const { original, opening, terminal } = await finishPendingUndo();
     original.instance.detachFromMatchSession();
     await settle();
-    assert.equal(original.instance["journals"]["deliveries"].size, 0);
+    assert.equal(original.writes.counts().moves, 0);
     if (!reload) {
       for (const key of original.records.keys())
         if (key.endsWith(":result")) original.records.delete(key);
@@ -1534,12 +1646,7 @@ test("an incomplete guest change preserves the original result through reload an
     records: new Map(saved),
     initial: response(snapshot({ guestId: "other", revision: 11 })),
   });
-  const services = partial.instance["services"];
-  const bootstrap = services.readGameBootstrapViaApi;
-  services.readGameBootstrapViaApi = async (...args) => {
-    const result = await bootstrap(...args);
-    return { ...result, match: { ...result.match, guestMatch: null } };
-  };
+  partial.setBootstrapMatch((pair) => ({ ...pair, guestMatch: null }));
   await partial.connect();
   assert.equal(partial.instance.canSendMove("invite"), false);
   assert.deepEqual(partial.records, saved);
@@ -1565,7 +1672,7 @@ test("an incomplete guest change preserves the original result through reload an
 
 test("a terminal pair that confirms a detached move stays final through an intervening older snapshot", async () => {
   const h = resultHarness(true);
-  const services = h.instance["services"];
+  const services = h.services;
   await h.connect();
   const initial = required(
     required(h.events.matches[0]).options.initialSnapshot,
@@ -1588,7 +1695,7 @@ test("a terminal pair that confirms a detached move stays final through an inter
   await settle();
   await delivery.flush();
   await settle();
-  assert.equal(h.instance["journals"]["deliveries"].size, 0);
+  assert.equal(h.writes.counts().moves, 0);
   assert.equal(h.records.size, 0);
   await h.connect();
   const channel = required(h.events.matches.at(-1));
@@ -1685,12 +1792,7 @@ test("a finished journal with a corrupt checkpoint requires room confirmation be
   channel.onSnapshot(current);
   assert.equal(h.instance.canSendMove("invite"), false);
   assert.equal(records.get(key), saved);
-  h.instance["services"].readMatchSyncViaApi = async (
-    _id,
-    _round,
-    _provider,
-    options,
-  ) => {
+  h.services.readMatchSyncViaApi = async (_id, _round, _provider, options) => {
     assert.equal(options?.checkResult, true);
     return { ok: true, snapshot: current, unsealed: true };
   };
@@ -1826,7 +1928,7 @@ for (const [guestId, failCheckpoint] of /** @type {const} */ ([
     });
     await original.connect();
     if (failCheckpoint) {
-      const storage = original.instance["services"].window.sessionStorage;
+      const storage = original.storage;
       const { setItem } = storage;
       storage.setItem = (key, value) => {
         if (key.endsWith(":result")) throw new Error("storage-quota-exceeded");
@@ -1899,13 +2001,7 @@ for (const admission of ["complete", "partial", "awaiting an old result"]) {
     h.setResponse(
       response(snapshot({ revision: 2, guestId: "another-guest" })),
     );
-    const services = h.instance["services"];
-    const bootstrap = services.readGameBootstrapViaApi;
-    if (partial)
-      services.readGameBootstrapViaApi = async (...args) => {
-        const result = await bootstrap(...args);
-        return { ...result, match: { ...result.match, guestMatch: null } };
-      };
+    if (partial) h.setBootstrapMatch((pair) => ({ ...pair, guestMatch: null }));
     await h.connect();
     if (partial) {
       assert.equal(delivery.needsPair, true);
@@ -1986,69 +2082,118 @@ for (const action of ["surrender", "end"]) {
   });
 }
 
-for (const lostReply of [false, true]) {
+for (const { trigger, lostReply, blocked, failedKey, expectFailure } of [
+  { trigger: "an offline wake", lostReply: false },
+  { trigger: "a lost reply", lostReply: true },
+  {
+    trigger: "a lost reply when storage returns without a wake",
+    lostReply: true,
+    blocked: true,
+  },
+  {
+    trigger: "a lost reply and one failed journal read without a wake",
+    lostReply: true,
+    blocked: true,
+    failedKey: "pending-moves:",
+    expectFailure: /move missing before retry/,
+  },
+  {
+    trigger: "a lost reply and one failed End Match read without a wake",
+    lostReply: true,
+    blocked: true,
+    failedKey: "pending-rematch-ends:",
+    expectFailure: { message: /no history read/, actual: 0 },
+  },
+]) {
   for (const state of ["unconfirmed", "committed", "replaced guest"]) {
-    test(`a detached move rechecks both seats once after ${lostReply ? "a lost reply" : "an offline wake"} (${state})`, async (t) => {
-      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
-      const reply = Promise.withResolvers();
-      const input = "l10,5;l9,4";
-      const moved = whiteOpening([input]);
-      let attempts = 0;
-      const h = harness({
-        submitMove: async ({ inviteId, matchId, playerId }) => {
-          attempts++;
-          if (lostReply && attempts === 1) return reply.promise;
-          return {
-            ok: true,
-            outcome: "applied",
-            inviteId,
-            matchId,
-            actorUid: playerId,
-          };
-        },
-      });
-      await h.connect();
-      const delivery = required(h.events.deliveries[0]);
-      t.after(() => delivery.pause());
-      const services = h.instance["services"];
-      const initial = required(
-        required(h.events.matches[0]).options.initialSnapshot,
-      );
-      const pair = t.mock.fn(async () => ({
-        ok: /** @type {const} */ (true),
-        snapshot: {
-          ...initial,
-          revision: 2,
-          hostMatch: state === "committed" ? moved : initial.hostMatch,
-          guestPlayerId:
-            state === "replaced guest"
-              ? "another-guest"
-              : initial.guestPlayerId,
-        },
-      }));
-      services.readMatchSyncViaApi = pair;
-      Object.assign(services.navigator, { onLine: lostReply });
-      h.instance.sendMove(input, moved.fen, "invite");
-      h.instance.detachFromMatchSession();
-      await settle();
-      assert.equal(attempts, Number(lostReply));
-      assert.equal(pair.mock.callCount(), 0);
-      if (lostReply) {
-        reply.reject(new Error("network-error"));
+    test(
+      `a detached move rechecks both seats once after ${trigger} (${state})`,
+      { expectFailure },
+      async (t) => {
+        t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+        const reply = Promise.withResolvers();
+        const input = "l10,5;l9,4";
+        const moved = whiteOpening([input]);
+        let attempts = 0;
+        const h = harness({
+          submitMove: async ({ inviteId, matchId, playerId }) => {
+            attempts++;
+            if (lostReply && attempts === 1) return reply.promise;
+            return {
+              ok: true,
+              outcome: "applied",
+              inviteId,
+              matchId,
+              actorUid: playerId,
+            };
+          },
+        });
+        const restore = blocked ? h.blockStorage() : null;
+        if (restore) {
+          h.instance.connectToGame("login", "invite", false);
+          await settle();
+        } else await h.connect();
+        const delivery = required(h.events.deliveries[0]);
+        t.after(() => delivery.pause());
+        const services = h.services;
+        const initial = required(
+          required(h.events.matches[0]).options.initialSnapshot,
+        );
+        const pair = t.mock.fn(async () => ({
+          ok: /** @type {const} */ (true),
+          snapshot: {
+            ...initial,
+            revision: 2,
+            hostMatch: state === "committed" ? moved : initial.hostMatch,
+            guestPlayerId:
+              state === "replaced guest"
+                ? "another-guest"
+                : initial.guestPlayerId,
+          },
+        }));
+        services.readMatchSyncViaApi = pair;
+        h.setOnline(lostReply);
+        h.instance.sendMove(input, moved.fen, "invite");
+        h.instance.detachFromMatchSession();
         await settle();
-        t.mock.timers.tick(3000);
-      } else {
-        Object.assign(services.navigator, { onLine: true });
-        h.wake();
-      }
-      await settle();
-      assert.equal(
-        attempts,
-        Number(lostReply) + Number(state === "unconfirmed"),
-      );
-      assert.equal(pair.mock.callCount(), 1);
-      assert.equal(h.events.matchReads.length, 1);
-      assert.equal(delivery.hasPendingMoves, state === "replaced guest");
-    });
+        assert.equal(attempts, Number(lostReply));
+        assert.equal(pair.mock.callCount(), 0);
+        let savedBeforeRetry = true;
+        if (lostReply) {
+          restore?.();
+          if (failedKey) {
+            const { getItem } = h.storage;
+            h.storage.getItem = (key) => {
+              if (!key.includes(failedKey)) return getItem(key);
+              h.storage.getItem = getItem;
+              throw new Error("storage-unavailable");
+            };
+          }
+          reply.reject(new Error("network-error"));
+          await settle();
+          if (restore)
+            savedBeforeRetry = h.records.has(
+              moveDeliveryStorageKey(delivery.scope),
+            );
+          t.mock.timers.tick(3000);
+        } else {
+          h.setOnline(true);
+          h.wake();
+        }
+        await settle();
+        assert.equal(
+          pair.mock.callCount(),
+          1,
+          "no history read after the lost reply",
+        );
+        assert.equal(
+          attempts,
+          Number(lostReply) + Number(state === "unconfirmed"),
+        );
+        assert.equal(h.events.matchReads.length, 1);
+        assert.equal(delivery.hasPendingMoves, state === "replaced guest");
+        assert.ok(savedBeforeRetry, "move missing before retry");
+      },
+    );
   }
 }

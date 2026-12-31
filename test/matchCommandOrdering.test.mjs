@@ -24,7 +24,7 @@ const { MatchSyncChannel } =
 function useSocket(h) {
   /** @type {import("../src/connection/socketChannel.ts").SocketFeedListener<import("@mons/shared/match-sync").MatchSyncUpdate> | undefined} */
   let feed;
-  h.instance["services"].MatchSyncChannel = class extends MatchSyncChannel {
+  h.services.MatchSyncChannel = class extends MatchSyncChannel {
     /** @param {ConstructorParameters<typeof MatchSyncChannel>[0]} options */
     constructor(options) {
       super({
@@ -49,31 +49,19 @@ function useSocket(h) {
 /** @param {import("node:test").TestContext} t @param {Parameters<typeof harness>[0]} options */
 async function openWithoutStorage(t, options) {
   const h = harness(options);
-  const api = h.instance["services"];
-  const { sessionStorage } = api.window;
-  let hidden = true;
-  Object.defineProperty(api.window, "sessionStorage", {
-    get: () => (hidden ? undefined : sessionStorage),
-  });
+  const restore = h.blockStorage("missing");
   t.after(() => {
     h.authChange(null);
     h.instance.detachFromMatchSession();
   });
   h.instance.connectToGame("login", "invite", false);
   await settle();
-  return {
-    ...h,
-    api,
-    sessionStorage,
-    restore: () => {
-      hidden = false;
-    },
-  };
+  return { ...h, api: h.services, restore };
 }
 
 /** @param {import("node:test").TestContext} t @param {ReturnType<typeof harness>} h @param {"metadata" | "token"} [stage] */
 function holdCommand(t, h, stage = "token") {
-  const api = h.instance["services"];
+  const api = h.services;
   const gate = Promise.withResolvers();
   const waiting = t.mock.fn(() => gate.promise);
   const sent = t.mock.fn();
@@ -110,7 +98,7 @@ for (const [action, stage] of /** @type {const} */ ([
     test(`${action} rechecks a stronger saved result during the ${stage} wait (${events.join(", ")})`, async (t) => {
       const opening = whiteOpening(["l10,5;l9,4"]);
       const source = harness({ readMatch: () => opening });
-      Object.assign(source.instance["services"].navigator, { onLine: false });
+      source.setOnline(false);
       await source.connect();
       source.instance.sendMove("z", whiteOpening([]).fen, "invite");
       const original = required(source.events.matches[0]).options;
@@ -260,7 +248,7 @@ for (const events of orders(["close", "ACK", "journal"])) {
     const final = canonicalScoreMatchPair({ hostColor: "black" });
     const moves = final.hostMatch.flatMovesString.split("-");
     const source = harness({ initial });
-    Object.assign(source.instance["services"].navigator, { onLine: false });
+    source.setOnline(false);
     const pair = {
       inviteId: "invite",
       matchId: "invite",
@@ -279,12 +267,7 @@ for (const events of orders(["close", "ACK", "journal"])) {
         fen: required(game.trackingEntries.at(-2)).fen,
       },
     };
-    const api = source.instance["services"];
-    const bootstrap = api.readGameBootstrapViaApi;
-    api.readGameBootstrapViaApi = async (...args) => ({
-      ...(await bootstrap(...args)),
-      match: old,
-    });
+    source.setBootstrapMatch(old);
     await source.connect();
     assert.equal(
       source.currentMatch()?.flatMovesString,
@@ -335,8 +318,8 @@ for (const events of orders(["close", "ACK", "journal"])) {
     assert.equal(submit.mock.callCount(), 1);
     h.instance.detachFromMatchSession();
     await settle();
-    const { getItem } = h.sessionStorage;
-    h.sessionStorage.getItem = (k) => {
+    const { getItem } = h.storage;
+    h.storage.getItem = (k) => {
       if (k.includes("pending-moves:")) throw Error("unreadable journal");
       return getItem(k);
     };
@@ -348,7 +331,7 @@ for (const events of orders(["close", "ACK", "journal"])) {
         if (event === "close") h.restore();
         else {
           readable = true;
-          h.sessionStorage.getItem = getItem;
+          h.storage.getItem = getItem;
           h.api.readMatchSyncViaApi = async () => ({
             ok: true,
             snapshot: pair,
@@ -397,7 +380,7 @@ for (const [claim, finished] of [
       readMatch: () => guest,
     };
     const original = harness(options);
-    Object.assign(original.instance["services"].navigator, { onLine: false });
+    original.setOnline(false);
     await original.connect();
     const channel = required(original.events.matches[0]).options;
     const current = {
@@ -432,21 +415,13 @@ for (const [claim, finished] of [
       }),
     });
     t.after(() => h.instance.detachFromMatchSession());
-    const api = h.instance["services"];
-    const storage = api.window.sessionStorage;
-    Object.defineProperty(api.window, "sessionStorage", {
-      configurable: true,
-      value: undefined,
-    });
+    const api = h.services;
+    const restore = h.blockStorage("missing");
     h.instance.connectToGame("login", "invite", false);
     await settle();
-    assert.equal(h.instance["live"]?.board.snapshot?.revision, 1);
-    Object.defineProperty(api.window, "sessionStorage", { value: storage });
-    const bootstrap = api.readGameBootstrapViaApi;
-    api.readGameBootstrapViaApi = async (...args) => ({
-      ...(await bootstrap(...args)),
-      match: current,
-    });
+    assert.equal(h.board()?.snapshot?.revision, 1);
+    restore();
+    h.setBootstrapMatch(current);
     const timer = t.mock.fn(async () => assert.fail("stale timer"));
     api.startMatchTimerViaApi = timer;
     api.claimMatchVictoryByTimerViaApi = timer;
@@ -495,7 +470,7 @@ for (const action of ["End Match", "Play Again"]) {
       receipt.resolve(undefined);
       h.instance.detachFromMatchSession();
     });
-    const api = h.instance["services"];
+    const api = h.services;
     const emit = socket ? useSocket(h) : undefined;
     await h.connect();
     if (replaceSession) {
@@ -508,15 +483,12 @@ for (const action of ["End Match", "Play Again"]) {
       end ? "endRematchViaApi" : "proposeRematchViaApi",
     );
     const accepted = t.mock.fn();
-    const prepare = t.mock.method(
-      required(h.instance["live"]).board,
-      "prepareEnd",
-    );
+    const prepare = t.mock.method(required(h.board()), "prepareEnd");
     assert.equal(h.instance.surrender(), true);
     const completion = h.instance.finishMatch();
     await settle();
     assert.equal(h.events.surrenders.length, 1);
-    if (offline) Object.assign(api.navigator, { onLine: false });
+    if (offline) h.setOnline(false);
     assert.equal(
       end
         ? h.instance.sendEndMatchIndicator()
@@ -541,7 +513,7 @@ for (const action of ["End Match", "Play Again"]) {
       t.after(() => h.instance.detachFromMatchSession());
       const emit = useSocket(h);
       await h.connect();
-      const pair = required(h.instance["live"]?.board.snapshot);
+      const pair = required(h.board()?.snapshot);
       const truncate = () =>
         emit({
           ...pair,
@@ -593,6 +565,75 @@ for (const action of ["End Match", "Play Again"]) {
     assert.deepEqual(h.events.errors, []);
   });
 
+  test(
+    `${action} waits for a verified result when a move reports a finish before resignation`,
+    { expectFailure: /unnecessary surrender/ },
+    async (t) => {
+      const move = Promise.withResolvers();
+      const result = Promise.withResolvers();
+      const h = harness({
+        submitMove: async () => move.promise,
+        surrender: async () => {
+          throw new Error("match-surrender-blocked");
+        },
+      });
+      t.after(() => h.instance.detachFromMatchSession());
+      await h.connect();
+      const pair = required(h.board()?.snapshot);
+      const request = t.mock.method(
+        h.services,
+        end ? "endRematchViaApi" : "proposeRematchViaApi",
+      );
+      const created = t.mock.method(
+        h.services,
+        "didJustCreateRematchProposalSuccessfully",
+      );
+      h.services.readGameBootstrapViaApi = () => new Promise(() => {});
+      h.services.readMatchSyncViaApi = async () => {
+        await result.promise;
+        return {
+          ok: true,
+          snapshot: {
+            ...pair,
+            revision: 2,
+            guestMatch: { ...required(pair.guestMatch), status: "surrendered" },
+          },
+        };
+      };
+      const opening = whiteOpening(["l10,5;l9,4"]);
+      h.instance.sendMove(opening.flatMovesString, opening.fen, "invite");
+      assert.equal(h.instance.surrender(), true);
+      const completion = h.instance.finishMatch();
+      assert.equal(
+        end
+          ? h.instance.sendEndMatchIndicator()
+          : h.instance.sendRematchProposal(),
+        true,
+      );
+      move.reject(new Error("match-move-finished"));
+      await settle();
+      assert.equal(request.mock.callCount(), 0);
+      if (end) assert.equal(h.pendingEnd()?.afterSurrender, true);
+
+      result.resolve(undefined);
+      await completion;
+      await settle();
+      assert.equal(request.mock.callCount(), 1);
+      assert.equal(h.pendingEnd(), null);
+      const previous = end
+        ? h.instance.getCachedHistoricalMatchPair("invite")
+        : created.mock.calls[0]?.arguments[3];
+      assert.equal(previous?.hostMatch?.status, "active");
+      assert.equal(previous?.hostMatch?.flatMovesString, "");
+      assert.equal(previous?.guestMatch?.status, "surrendered");
+      assert.equal(
+        h.events.surrenders.length,
+        0,
+        "unnecessary surrender after match-move-finished",
+      );
+    },
+  );
+
   for (const events of orders(["replacement", "result"])) {
     test(`${action} uses a verified resignation across same-login session replacement (${events.join(", ")})`, async (t) => {
       const h = harness();
@@ -601,12 +642,12 @@ for (const action of ["End Match", "Play Again"]) {
       const emit = useSocket(h);
       await h.connect();
       const verified = {
-        ...required(h.instance["live"]?.board.snapshot),
+        ...required(h.board()?.snapshot),
         revision: 2,
         hostMatch: { ...match, status: /** @type {const} */ ("surrendered") },
       };
       const request = t.mock.method(
-        h.instance["services"],
+        h.services,
         end ? "endRematchViaApi" : "proposeRematchViaApi",
       );
       for (const event of events) {
@@ -731,7 +772,7 @@ for (const action of ["End Match", "Play Again"]) {
   for (const stale of end ? [true, false] : [false]) {
     test(`${action} survives a ${stale ? "stale active" : "same-revision"} readback after a partial socket ending`, async (t) => {
       const h = await queue(t, { socket: true });
-      const pair = required(h.instance["live"]?.board.snapshot);
+      const pair = required(h.board()?.snapshot);
       const final = {
         ...pair,
         revision: 2,
@@ -745,11 +786,7 @@ for (const action of ["End Match", "Play Again"]) {
         await readback.promise;
         return { ok: true, snapshot: stale ? pair : final };
       };
-      const bootstrap = h.api.readGameBootstrapViaApi;
-      h.api.readGameBootstrapViaApi = async (...args) => ({
-        ...(await bootstrap(...args)),
-        match: final,
-      });
+      h.setBootstrapMatch(final);
       h.receipt.reject(new Error("lost-response"));
       await settle();
       required(h.emit)({ ...final, hostMatch: null });
@@ -771,7 +808,7 @@ for (const action of ["End Match", "Play Again"]) {
           const h = await queue(t, { socket: true, replaceSession });
           t.after(h.pauseEnds);
           const id = required(h.pendingEnd()).operationId;
-          const pair = required(h.instance["live"]?.board.snapshot);
+          const pair = required(h.board()?.snapshot);
           const read = Promise.withResolvers();
           h.api.readMatchSyncViaApi = async () => {
             await read.promise;
@@ -792,11 +829,7 @@ for (const action of ["End Match", "Play Again"]) {
               status: /** @type {const} */ ("surrendered"),
             },
           };
-          const bootstrap = h.api.readGameBootstrapViaApi;
-          h.api.readGameBootstrapViaApi = async (...args) => ({
-            ...(await bootstrap(...args)),
-            match: final,
-          });
+          h.setBootstrapMatch(final);
           for (const event of events) {
             if (event === "lost reply")
               h.receipt.reject(new TypeError("lost-response"));
@@ -822,7 +855,7 @@ for (const action of ["End Match", "Play Again"]) {
       test(`resignation readback after reconnect ${stale ? "preserves a newer takeback" : "restores the opening before the next move"}`, async (t) => {
         const h = await queue(t, { socket: true });
         t.after(h.pauseEnds);
-        const pair = required(h.instance["live"]?.board.snapshot);
+        const pair = required(h.board()?.snapshot);
         const opening = "l10,5;l9,4";
         const history = stale ? [opening, "z"] : [opening];
         await h.connect();
@@ -865,7 +898,7 @@ for (const action of ["End Match", "Play Again"]) {
       const h = await queue(t, { socket: true });
       t.after(h.pauseEnds);
       const final = {
-        ...required(h.instance["live"]?.board.snapshot),
+        ...required(h.board()?.snapshot),
         revision: 2,
         hostMatch: { ...match, status: /** @type {const} */ ("surrendered") },
       };
@@ -892,7 +925,7 @@ for (const action of ["End Match", "Play Again"]) {
         const h = await queue(t);
         t.after(h.pauseEnds);
         const operationId = required(h.pendingEnd()).operationId;
-        const pair = required(h.instance["live"]?.board.snapshot);
+        const pair = required(h.board()?.snapshot);
         h.instance.detachFromMatchSession();
         h.api.readMatchSyncViaApi = async () => ({
           ok: true,
@@ -970,7 +1003,7 @@ for (const action of ["End Match", "Play Again"]) {
         const old = await queue(t, guest);
         const operationId = required(old.pendingEnd()).operationId;
         const stale = {
-          ...required(old.instance["live"]?.board.snapshot),
+          ...required(old.board()?.snapshot),
           revision: 2,
           hostMatch: whiteOpening(["l10,5;l9,4"]),
         };
@@ -1000,7 +1033,7 @@ for (const action of ["End Match", "Play Again"]) {
           h.instance.detachFromMatchSession();
         });
         const emit = useSocket(h);
-        const api = h.instance["services"];
+        const api = h.services;
         const end = t.mock.method(api, "endRematchViaApi");
         api.readMatchSyncViaApi = async () => ({
           ok: true,
@@ -1030,7 +1063,7 @@ for (const action of ["End Match", "Play Again"]) {
     for (const partial of [false, true]) {
       test(`a ${partial ? "partial" : "complete"} socket update during resignation protects End Match across reload`, async (t) => {
         const h = await queue(t, { socket: true });
-        const pair = required(h.instance["live"]?.board.snapshot);
+        const pair = required(h.board()?.snapshot);
         const pending = required(h.pendingEnd());
         required(h.emit)({
           ...pair,
@@ -1062,7 +1095,7 @@ for (const action of ["End Match", "Play Again"]) {
         const h = await queue(t);
         t.after(h.instance.subscribeToAuthChanges(() => {}));
         const pending = required(h.pendingEnd());
-        const pair = required(h.instance["live"]?.board.snapshot);
+        const pair = required(h.board()?.snapshot);
         h.api.readMatchSyncViaApi = async () => ({
           ok: true,
           snapshot: {
@@ -1109,7 +1142,7 @@ for (const action of ["End Match", "Play Again"]) {
       await assert.rejects(h.completion, /surrender-unavailable/);
       await settle();
       assert.equal(h.pendingEnd(), null);
-      Object.assign(h.api.navigator, { onLine: true });
+      h.setOnline(true);
       h.wake();
       await settle();
       assert.equal(h.request.mock.callCount(), 0);
@@ -1131,7 +1164,7 @@ for (const action of ["End Match", "Play Again"]) {
         );
         const pending = required(h.pendingEnd());
         h.instance.detachFromMatchSession();
-        Object.assign(h.api.navigator, { onLine: false });
+        h.setOnline(false);
         const read = h.api.readMatchSyncViaApi;
         h.api.readMatchSyncViaApi = async (...args) => {
           if (!h.api.navigator.onLine) throw new TypeError("offline");
@@ -1151,7 +1184,7 @@ for (const action of ["End Match", "Play Again"]) {
         await settle();
         assert.deepEqual(h.pendingEnd(), pending);
         assert.equal(h.request.mock.callCount(), 0);
-        Object.assign(h.api.navigator, { onLine: true });
+        h.setOnline(true);
         if (stale) {
           h.wake();
           await settle();
@@ -1197,7 +1230,7 @@ test("a background read records the first partial ending without an existing che
     ]),
   });
   t.after(h.pauseEnds);
-  const api = h.instance["services"];
+  const api = h.services;
   const end = t.mock.method(api, "endRematchViaApi");
   const { snapshot: pair } = await api.readMatchSyncViaApi("invite", "invite");
   const final = {
@@ -1241,7 +1274,7 @@ test("a missing guest before resignation holds the opening acknowledgement until
   t.after(() => h.instance.detachFromMatchSession());
   const emit = useSocket(h);
   await h.connect();
-  const pair = required(h.instance["live"]?.board.snapshot);
+  const pair = required(h.board()?.snapshot);
   const moved = whiteOpening(["l10,5;l9,4"]);
   h.instance.sendMove(moved.flatMovesString, moved.fen, "invite");
   emit({ ...pair, revision: 2, guestMatch: null });
@@ -1282,11 +1315,7 @@ async function reloadDuringResignation(
   }
   const ack = Promise.withResolvers();
   if (queued) {
-    old.instance["services"].submitMoveViaApi = async ({
-      inviteId,
-      matchId,
-      playerId,
-    }) => {
+    old.services.submitMoveViaApi = async ({ inviteId, matchId, playerId }) => {
       await ack.promise;
       return {
         ok: true,
@@ -1320,7 +1349,7 @@ async function reloadDuringResignation(
     h.pauseEnds();
     h.instance.detachFromMatchSession();
   });
-  const api = h.instance["services"];
+  const api = h.services;
   return { h, api, operationId, end: t.mock.method(api, "endRematchViaApi") };
 }
 
@@ -1382,7 +1411,7 @@ for (const wake of [false, true]) {
     original.instance.sendMove(opening.flatMovesString, opening.fen, "invite");
     assert.equal(original.instance.surrender(), true);
     assert.equal(original.instance.sendEndMatchIndicator(), true);
-    const storage = original.instance["services"].window.sessionStorage;
+    const storage = original.storage;
     const write = storage.setItem;
     storage.setItem = (key, text) => {
       if (key.includes("pending-moves:")) throw new Error("quota");
@@ -1406,7 +1435,7 @@ for (const wake of [false, true]) {
       h.authChange(null);
       h.instance.detachFromMatchSession();
     });
-    const api = h.instance["services"];
+    const api = h.services;
     const submit = t.mock.method(
       api,
       "submitMoveViaApi",
@@ -1467,15 +1496,12 @@ for (const { echo, takeback } of [
         outcome: "already-applied",
       };
     };
-    if (echo === "on admission") {
-      const bootstrap = api.readGameBootstrapViaApi;
-      api.readGameBootstrapViaApi = async (...args) => {
-        const result = await bootstrap(...args);
-        result.match.hostMatch = opening;
-        result.match.revision = 2;
-        return result;
-      };
-    }
+    if (echo === "on admission")
+      h.setBootstrapMatch((pair) => ({
+        ...pair,
+        hostMatch: opening,
+        revision: 2,
+      }));
     const submit = t.mock.method(api, "submitMoveViaApi");
     const read = api.readMatchSyncViaApi;
     const result = Promise.withResolvers();
@@ -1582,9 +1608,9 @@ for (const { source, before, undo, send } of [
       fresh.pauseEnds();
       fresh.instance.detachFromMatchSession();
     });
-    const services = fresh.instance["services"];
+    const services = fresh.services;
     const end = t.mock.method(services, "endRematchViaApi");
-    const pair = required(h.instance["live"]?.board.snapshot);
+    const pair = required(h.board()?.snapshot);
     const final = {
       ...pair,
       revision: 3,
@@ -1594,13 +1620,7 @@ for (const { source, before, undo, send } of [
         status: /** @type {const} */ ("surrendered"),
       },
     };
-    if (source === "final snapshot") {
-      const bootstrap = services.readGameBootstrapViaApi;
-      services.readGameBootstrapViaApi = async (...args) => ({
-        ...(await bootstrap(...args)),
-        match: final,
-      });
-    }
+    if (source === "final snapshot") fresh.setBootstrapMatch(final);
     services.readMatchSyncViaApi = async () => ({ ok: true, snapshot: final });
     await fresh.connect();
     reply.resolve(undefined);
@@ -1631,7 +1651,7 @@ for (const pending of [false, true]) {
       "invite",
     );
     assert.equal(submit.mock.callCount(), 0);
-    const pair = required(h.instance["live"]?.board.snapshot);
+    const pair = required(h.board()?.snapshot);
     for (const incomplete of [
       ...(!pending ? [{ ...pair, revision: 2, hostMatch: confirmed }] : []),
       { ...pair, revision: 3, hostMatch: whiteOpening([]) },
@@ -1717,7 +1737,7 @@ for (const outcome of [
       assert.equal(end.mock.callCount(), 0);
       incomplete = false;
     }
-    const pair = required(h.instance["live"]?.board.snapshot);
+    const pair = required(h.board()?.snapshot);
     if (outcome.includes("move")) {
       assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
       const moved = {

@@ -1482,12 +1482,26 @@ for (const detached of [false, true]) {
   });
 }
 
-/** @param {import("node:test").TestContext} t */
-function liveBalanceHarness(t) {
+/** @param {import("../src/connection/browserConnectionServices.ts").ConnectionServices} services */
+function bindMiningServices(services) {
+  Object.assign(services.rocksMiningService, rocksMiningService);
+  services.storage.getProfileId = () => storage.getProfileId("");
+  services.didGetPlayerProfile = (player, _, own) => {
+    if (own) syncOwnProfileMiningState(player);
+  };
+}
+
+/**
+ * @param {import("node:test").TestContext} t
+ * @param {typeof import("../src/services/profileApi.ts").getProfileByLoginIdViaApi} [getProfileByLoginIdViaApi]
+ */
+function liveBalanceHarness(t, getProfileByLoginIdViaApi) {
   /** @type {Map<ReturnType<typeof setTimeout>, () => void>} */
   const timers = new Map();
   const h = inviteSession({
     wagers: {},
+    materialStore,
+    ...(getProfileByLoginIdViaApi && { getProfileByLoginIdViaApi }),
     createFrozenPoller: (options) =>
       new FrozenMaterialsPoller({
         ...options,
@@ -1510,14 +1524,7 @@ function liveBalanceHarness(t) {
     teardown();
     connection.detachFromProfileSession();
   });
-  const services = connection["services"];
-  Object.assign(services.rocksMiningService, rocksMiningService);
-  services.storage.getProfileId = () => storage.getProfileId("");
-  services.didGetPlayerProfile = (player, _, own) => {
-    if (own) syncOwnProfileMiningState(player);
-  };
-  const deps = connection["wagerClient"]["dependencies"];
-  deps.materialStore = materialStore;
+  bindMiningServices(h.services);
   const tick = async () => {
     const [handle, callback] = required([...timers][0]);
     timers.delete(handle);
@@ -1526,15 +1533,18 @@ function liveBalanceHarness(t) {
     return readAvailableMaterials();
   };
 
-  return { h, connection, teardown, deps, tick };
+  return { h, connection, teardown, api: h.services.wager.api, tick };
 }
 
 test("a delayed rematch profile cannot undo a paired payout that cleared the last hold", async (t) => {
-  const { h, connection, teardown, deps, tick } = liveBalanceHarness(t);
+  const lookup = t.mock.fn(async (/** @type {string} */ uid) =>
+    canonicalProfile({ id: uid }),
+  );
+  const { h, connection, teardown, api, tick } = liveBalanceHarness(t, lookup);
   const balanceGate = deferred();
   const profileGate = deferred();
   let reads = 0;
-  deps.api.readWagerFrozenViaApi = async ({ playerUid }) => {
+  api.readWagerFrozenViaApi = async ({ playerUid }) => {
     const revision = ++reads;
     if (revision > 1) await balanceGate.promise;
     return {
@@ -1554,15 +1564,14 @@ test("a delayed rematch profile cannot undo a paired payout that cleared the las
   assert.equal(reads, 2);
 
   const stale = profile(8);
-  const api = connection["profileClient"]["dependencies"].api;
   let requested = false;
-  api.getProfileByLoginIdViaApi = async (uid) => {
+  lookup.mock.mockImplementation(async (uid) => {
     if (uid !== "host") return canonicalProfile({ id: uid });
     requested = true;
     await profileGate.promise;
     return stale;
-  };
-  const applied = t.mock.method(connection["services"], "didGetPlayerProfile");
+  });
+  const applied = t.mock.method(h.services, "didGetPlayerProfile");
   assert.equal(connection.sendRematchProposal(), true);
   await flush();
   assert.equal(requested, true);
@@ -1584,18 +1593,20 @@ test("a delayed rematch profile cannot undo a paired payout that cleared the las
   assert.equal(storage.getMiningMaterials(materials()).dust, 5);
   assert.equal(reads, 2);
 
-  api.getProfileByLoginIdViaApi = async () => profile(9);
+  lookup.mock.mockImplementation(async () => profile(9));
   syncOwnProfileMiningState(await connection.getProfileByLoginId("host"));
   assert.equal(readAvailableMaterials().availableMaterials.dust, 9);
 });
 
 for (const overlap of [false, true]) {
   test(`rematch hydration keeps the previous holds paired across a loss (poll in flight=${overlap})`, async (t) => {
-    const { h, connection, teardown, deps, tick } = liveBalanceHarness(t);
     let total = 8;
-    connection["getPlayerProfileWithRetry"] = async () => profile(total);
+    const { h, connection, teardown, api, tick } = liveBalanceHarness(
+      t,
+      async () => profile(total),
+    );
     const gate = deferred();
-    deps.api.readWagerFrozenViaApi = async ({ playerUid }) => {
+    api.readWagerFrozenViaApi = async ({ playerUid }) => {
       if (overlap && total === 5) await gate.promise;
       return {
         ok: true,
@@ -1666,7 +1677,7 @@ for (const scenario of [
   "losing a stake while away",
 ]) {
   test(`a balance check survives full route teardown when ${scenario}`, async (t) => {
-    const { h, connection, teardown, deps, tick } = liveBalanceHarness(t);
+    const { h, connection, teardown, api, tick } = liveBalanceHarness(t);
     let held = 3,
       total = 8,
       online = true,
@@ -1675,7 +1686,7 @@ for (const scenario of [
       if (uid === "login") checks++;
       return online ? profile(total) : null;
     };
-    deps.api.readWagerFrozenViaApi = async ({ playerUid }) => ({
+    api.readWagerFrozenViaApi = async ({ playerUid }) => ({
       ok: true,
       playerUid,
       revision: 1,
@@ -2250,21 +2261,17 @@ test("read order is scoped to the profile and a reset retires cached reads for t
 });
 
 test("a reconnect during mining refreshes the linked player after the mine settles", async (t) => {
-  const h = inviteSession();
-  t.after(() => h.instance.detachFromMatchSession());
-  const services = h.instance["services"];
-  Object.assign(services.rocksMiningService, rocksMiningService);
-  services.storage.getProfileId = () => storage.getProfileId("");
-  services.didGetPlayerProfile = (player, _, own) => {
-    if (own) syncOwnProfileMiningState(player);
-  };
   let reads = 0;
   let current = profile(8);
-  h.instance["getPlayerProfileWithRetry"] = async (uid) => {
-    if (uid !== "host") return null;
-    reads++;
-    return current;
-  };
+  const h = inviteSession({
+    getProfileByLoginIdViaApi: async (uid) => {
+      if (uid !== "host") return canonicalProfile({ id: uid });
+      reads++;
+      return current;
+    },
+  });
+  t.after(() => h.instance.detachFromMatchSession());
+  bindMiningServices(h.services);
   await h.connect();
   assert.equal(reads, 1);
   /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */

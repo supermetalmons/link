@@ -1,6 +1,6 @@
 import {
   activateTestMatch,
-  createTestConnection,
+  createTestConnectionHarness,
   createTestSessionAuth,
   createTestSessionUser,
 } from "./fixtures/connection.mjs";
@@ -238,7 +238,7 @@ function harness({
   };
   const { wagerStore, materialStore, api, mining } =
     createWagerClientHarness().dependencies;
-  const instance = createTestConnection({
+  const fixture = createTestConnectionHarness({
     ...dependencies,
     rocksMiningService: mining,
     wager: {
@@ -247,6 +247,7 @@ function harness({
       api,
     },
   });
+  const { instance } = fixture;
   const bindToken = instance["getUserBoundAuthTokenProvider"].bind(instance);
   instance["getUserBoundAuthTokenProvider"] = (uid) => {
     bindings.push(uid);
@@ -275,12 +276,25 @@ function harness({
     role: "host",
     createdAtMs: 0,
   });
-  const live = () => required(instance["live"]);
   return {
-    instance,
+    ...fixture,
     activate,
-    live,
-    journals: instance["journals"],
+    live: () => required(fixture.live()),
+    recovering: () => fixture.live()?.recovering ?? false,
+    /** @param {Partial<typeof otherGame>} [target] */
+    replaceSession(target = {}, myMatch = { ...seed }) {
+      const context = required(instance.getActiveContextSnapshot());
+      instance.beginMatchSessionTeardown();
+      return activate(
+        {
+          ...context,
+          ...target,
+          contextId: context.contextId + 1,
+          sessionEpoch: context.sessionEpoch + 1,
+        },
+        myMatch,
+      );
+    },
     sessionAuth,
     calls,
     terminal,
@@ -309,7 +323,7 @@ function harness({
 test("move readiness follows the active board and preserves input during a normal reconnect", async (t) => {
   const h = harness();
   const ready = () => h.instance.canSendMove(scope.matchId);
-  const delivery = h.journals.open(scope, initialMatch);
+  const delivery = h.writes.journals.open(scope, initialMatch);
   t.after(() => delivery.pause());
   assert.equal(ready(), true);
   assert.equal(h.instance.canSendMove("another-match"), false);
@@ -341,7 +355,7 @@ test("move readiness follows the active board and preserves input during a norma
   assert.deepEqual(h.reconnects, [[scope.loginUid, scope.inviteId, false]]);
   required(h.live().board.own).fen = "second-fen";
   assert.equal(ready(), true);
-  h.instance["sessionEpoch"]++;
+  h.instance.beginMatchSessionTeardown();
   assert.equal(ready(), false);
 });
 
@@ -394,17 +408,8 @@ test("navigation keeps accepted delivery alive without changing the newly displa
   const h = harness();
   h.send();
   await settle();
-  h.instance["sessionEpoch"]++;
   const otherMatch = canonicalMatch({ fen: "other", flatMovesString: "other" });
-  h.activate(
-    {
-      ...h.live().context,
-      contextId: 5,
-      sessionEpoch: h.instance["sessionEpoch"],
-      ...otherGame,
-    },
-    otherMatch,
-  );
+  h.replaceSession(otherGame, otherMatch);
   h.acknowledge(0);
   await settle();
   assert.equal(h.records.has(moveDeliveryStorageKey(scope)), false);
@@ -432,7 +437,7 @@ function detachedMove(t, readMatchSyncViaApi) {
       readMatchSyncViaApi,
     },
   });
-  const delivery = h.journals.open(scope, detachedBase);
+  const delivery = h.writes.journals.open(scope, detachedBase);
   t.after(() => delivery.pause());
   delivery.suspend();
   h.send(
@@ -476,7 +481,7 @@ for (const status of [403, 404, 409]) {
     t.mock.timers.tick(15_000);
     await settle();
     assert.equal(checks, 2);
-    h.journals.refresh();
+    h.writes.journals.refresh();
     t.mock.timers.tick(60_000);
     await settle();
     assert.equal(h.read.mock.callCount(), 2);
@@ -538,7 +543,7 @@ test("incomplete detached snapshots stop after three reads without losing the mo
     t.mock.timers.tick(15_000);
     await settle();
   }
-  h.journals.refresh();
+  h.writes.journals.refresh();
   await settle();
   assert.equal(h.read.mock.callCount(), 1);
   assert.equal(readPair.mock.callCount(), 3);
@@ -562,11 +567,11 @@ for (const error of [
       return detachedSnapshot();
     });
     t.mock.timers.tick(1_000);
-    h.journals.refresh();
+    h.writes.journals.refresh();
     await settle();
     assert.equal(attempts, 1);
     t.mock.timers.tick(1_000);
-    h.journals.refresh();
+    h.writes.journals.refresh();
     await settle();
     t.mock.timers.tick(58_999);
     await settle();
@@ -641,14 +646,14 @@ test("the wrong authenticated account cannot enqueue into the prior board", asyn
 
 /** @param {test.TestContext} t @param {ReturnType<typeof harness>} h @param {boolean} sameInvite */
 function expectEndDelivery(t, h, sameInvite) {
-  const submit = t.mock.fn(h.instance["submitRematchEnd"].bind(h.instance));
-  h.instance["submitRematchEnd"] = submit;
+  const submit = t.mock.method(h.services, "endRematchViaApi");
   t.mock.method(console, "error", (/** @type {unknown[]} */ ...args) =>
     h.errors.push(args),
   );
   t.after(async () => {
     assert.equal(submit.mock.callCount(), 1);
     await required(submit.mock.calls[0]?.result);
+    assert.equal(h.writes.pendingEnd(scope.loginUid, scope.inviteId), null);
     assert.deepEqual(h.errors, []);
     assert.equal(h.endIndicators, sameInvite ? 1 : 0);
     assert.equal(h.instance.rematchSeriesEndIsIndicated(), sameInvite);
@@ -693,7 +698,7 @@ test("match completion waits for the final move and refreshes navigation without
   const h = harness();
   h.instance["sameProfilePlayerUid"] = scope.playerId;
   const navigation = t.mock.fn();
-  h.instance["navigationGamesRefreshListeners"].add(navigation);
+  h.onNavigationRefresh(navigation);
   h.send();
   const done = h.instance.finishMatch();
   await settle();
@@ -713,17 +718,12 @@ for (const result of ["surrender", "timeout", "score", "ongoing"]) {
       h.instance.detachFromMatchSession();
       h.instance.detachFromProfileSession();
     });
-    const tracked = t.mock.method(h.instance["wagerClient"], "trackMatchEnd");
+    const tracked = h.trackWagerEnd(t);
     const finish = t.mock.method(h.instance, "finishMatch");
     const pair = canonicalScoreMatchPair({ completed: result === "score" });
     if (result === "surrender") pair.guestMatch.status = "surrendered";
     if (result === "timeout") pair.hostMatch.timer = { state: "finished" };
-    const services = h.instance["services"];
-    const bootstrap = services.readGameBootstrapViaApi;
-    services.readGameBootstrapViaApi = async (...args) => {
-      const value = await bootstrap(...args);
-      return { ...value, match: { ...value.match, ...pair } };
-    };
+    h.setBootstrapMatch((original) => ({ ...original, ...pair }));
     await h.connect();
     const { options } = required(h.events.matches[0]);
     const initial = required(options.initialSnapshot);
@@ -746,12 +746,7 @@ for (const result of ["surrender", "timeout", "score", "ongoing"]) {
 function hostTimerSession() {
   const h = inviteSession();
   const playing = canonicalScoreMatchPair({ completed: false });
-  const services = h.instance["services"];
-  const bootstrap = services.readGameBootstrapViaApi;
-  services.readGameBootstrapViaApi = async (...args) => {
-    const value = await bootstrap(...args);
-    return { ...value, match: { ...value.match, ...playing } };
-  };
+  h.setBootstrapMatch((original) => ({ ...original, ...playing }));
   const won = structuredClone(playing);
   won.hostMatch.timer = { state: "finished" };
   return { ...h, playing, won };
@@ -771,7 +766,7 @@ for (const arrival of ["before", "after", "partial"]) {
       ...h.won,
     };
     const gate = deferred();
-    h.instance["services"].claimMatchVictoryByTimerViaApi = async () => {
+    h.services.claimMatchVictoryByTimerViaApi = async () => {
       await gate.promise;
       return { ok: true };
     };
@@ -817,7 +812,7 @@ for (const stage of [
     const h = inviteSession();
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
-    h.instance["services"].claimMatchVictoryByTimerViaApi =
+    h.services.claimMatchVictoryByTimerViaApi =
       gameplayApi.claimMatchVictoryByTimerViaApi;
     const gate = deferred();
     let waiting = false;
@@ -897,7 +892,7 @@ for (const lost of [false, true]) {
       revision: initial.revision + 1,
       ...h.won,
     };
-    const services = h.instance["services"];
+    const services = h.services;
     const gate = deferred();
     const send = t.mock.fn(async () => {
       await gate.promise;
@@ -958,19 +953,18 @@ for (const spectator of [false, true]) {
     });
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
-    const first = required(h.instance["live"]);
+    const first = required(h.live());
     const guard = h.instance.createSessionGuard();
     const round = first.round();
     const original = required(h.events.matches[0]);
     const initial = required(original.options.initialSnapshot);
     const observers = h.counters.get("connectionObservers");
-    const resetEvents = t.mock.method(h.instance["eventClient"], "reset");
-    const resetWagers = t.mock.method(h.instance["wagerClient"], "resetMatch");
+    const { resetEvents, resetWagers } = h.observeResets(t);
     const latest = { ...initial, revision: initial.revision + 1 };
     original.options.onSnapshot(latest);
     const confirmed = required(first.board.progress);
     await h.connect();
-    const second = required(h.instance["live"]);
+    const second = required(h.live());
     assert.notEqual(second.transport, first.transport);
     assert.notEqual(second.context.contextId, first.context.contextId);
     assert.equal(first.transport.isActive(), false);
@@ -1001,7 +995,7 @@ test("navigation during transport disposal cancels the reconnect before attachin
   const h = inviteSession();
   t.after(() => h.instance.detachFromMatchSession());
   await h.connect();
-  const first = required(h.instance["live"]);
+  const first = required(h.live());
   const round = first.round();
   const channel = required(h.events.matches[0]);
   const stop = channel.stop.bind(channel);
@@ -1016,7 +1010,7 @@ test("navigation during transport disposal cancels the reconnect before attachin
   assert.equal(round.currentBoard(), null);
   assert.equal(h.counters.get("connectionObservers"), 0);
   await h.connect();
-  assert.notEqual(required(h.instance["live"]).round(), round);
+  assert.notEqual(required(h.live()).round(), round);
 });
 
 for (const change of ["actor", "round", "session", "navigation"]) {
@@ -1024,10 +1018,10 @@ for (const change of ["actor", "round", "session", "navigation"]) {
     const h = inviteSession();
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
-    const round = required(h.instance["live"]).round();
+    const round = required(h.live()).round();
     const guard = h.instance.createSessionGuard();
     const gate = deferred();
-    h.instance["services"].startMatchTimerViaApi = async () => {
+    h.services.startMatchTimerViaApi = async () => {
       await gate.promise;
       return {
         ok: true,
@@ -1035,7 +1029,7 @@ for (const change of ["actor", "round", "session", "navigation"]) {
         duration: MATCH_TIMER_DURATION_MS,
       };
     };
-    h.instance["services"].claimMatchVictoryByTimerViaApi = async (
+    h.services.claimMatchVictoryByTimerViaApi = async (
       _request,
       _token,
       options,
@@ -1064,7 +1058,7 @@ for (const change of ["actor", "round", "session", "navigation"]) {
       h.authChange({ uid: "login", generation: "replacement" });
     if (change === "navigation") h.instance.detachFromMatchSession();
     await h.connect();
-    assert.notEqual(required(h.instance["live"]).round(), round);
+    assert.notEqual(required(h.live()).round(), round);
     assert.equal(round.currentBoard(), null);
     assert.equal(guard(), false);
     gate.resolve();
@@ -1085,10 +1079,9 @@ for (const readBeforeConnect of [false, true]) {
     h.authChange({ uid: "login", generation: "replacement" });
     if (readBeforeConnect) {
       assert.equal(h.instance.isAwaitingMatchResult(), false);
-      assert.equal(required(h.instance["live"]).board.progress, null);
+      assert.equal(required(h.board()).progress, null);
     }
-    const resetWagers = t.mock.method(h.instance["wagerClient"], "resetMatch");
-    const resetEvents = t.mock.method(h.instance["eventClient"], "reset");
+    const { resetEvents, resetWagers } = h.observeResets(t);
     await h.connect();
     assert.equal(guard(), false);
     assert.equal(resetWagers.mock.callCount(), 1);
@@ -1107,7 +1100,7 @@ for (const state of ["in flight", "acknowledged", "superseded"]) {
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
     const gate = deferred();
-    h.instance["services"].claimMatchVictoryByTimerViaApi = async (
+    h.services.claimMatchVictoryByTimerViaApi = async (
       _request,
       _token,
       options,
@@ -1142,7 +1135,7 @@ for (const resolution of ["replay", "readmission"]) {
     const initial = required(options.initialSnapshot);
     const retryRepair = t.mock.fn(() => options.onRepairStalled?.(false));
     Object.assign(channel, { retryRepair });
-    h.instance["services"].claimMatchVictoryByTimerViaApi = async () => ({
+    h.services.claimMatchVictoryByTimerViaApi = async () => ({
       ok: true,
     });
     assert.deepEqual(await h.instance.claimVictoryByTimer(), { ok: true });
@@ -1182,7 +1175,7 @@ test("an acknowledged claim remains pending across a same-round reconnect until 
   const h = hostTimerSession();
   t.after(() => h.instance.detachFromMatchSession());
   await h.connect();
-  const services = h.instance["services"];
+  const services = h.services;
   services.claimMatchVictoryByTimerViaApi = async () => ({ ok: true });
   const original = required(h.events.matches.at(-1));
   const initial = required(original.options.initialSnapshot);
@@ -1213,7 +1206,7 @@ test("a partial update waits for a complete revision before tracking match compl
   const h = hostTimerSession();
   t.after(() => h.instance.detachFromMatchSession());
   await h.connect();
-  const track = t.mock.method(h.instance["wagerClient"], "trackMatchEnd");
+  const track = h.trackWagerEnd(t);
   const { options } = required(h.events.matches[0]);
   const initial = required(options.initialSnapshot);
   const ended = {
@@ -1240,9 +1233,9 @@ for (const missing of ["host", "guest"]) {
       await h.connect();
       const channel = required(h.events.matches[0]);
       const initial = required(channel.options.initialSnapshot);
-      const services = h.instance["services"];
+      const services = h.services;
       const cancel = t.mock.fn();
-      t.mock.method(h.instance["wagerClient"], "trackMatchEnd", () => cancel);
+      h.trackWagerEnd(t, () => cancel);
       services.claimMatchVictoryByTimerViaApi = async () => {
         throw new Error("lost-claim");
       };
@@ -1270,7 +1263,7 @@ for (const missing of ["host", "guest"]) {
       const shouldRepair = evidence === "timer" || evidence === "surrender";
       assert.equal(h.instance.isAwaitingMatchResult(), shouldRepair);
       assert.equal(
-        required(h.instance["live"]).board.snapshot,
+        required(h.board()).snapshot,
         shouldRepair ? snapshot : initial,
       );
       assert.equal(cancel.mock.callCount(), 0);
@@ -1283,8 +1276,8 @@ for (const outcome of ["win", "conflict", "different opponent"]) {
     const h = hostTimerSession();
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
-    const services = h.instance["services"];
-    t.mock.method(h.instance["wagerClient"], "trackMatchEnd", () => undefined);
+    const services = h.services;
+    h.trackWagerEnd(t, () => undefined);
     services.claimMatchVictoryByTimerViaApi = async () => {
       throw new Error("lost-claim");
     };
@@ -1337,7 +1330,7 @@ for (const outcome of [
     const h = hostTimerSession();
     t.after(() => h.instance.detachFromMatchSession());
     await h.connect();
-    const services = h.instance["services"];
+    const services = h.services;
     const initial = required(
       required(h.events.matches[0]).options.initialSnapshot,
     );
@@ -1461,11 +1454,7 @@ for (const action of ["surrender", "timer claim"]) {
       });
       if (guest) h.activate({ ...h.live().context, role: "guest" });
       const cancel = t.mock.fn();
-      const tracked = t.mock.method(
-        h.instance["wagerClient"],
-        "trackMatchEnd",
-        () => cancel,
-      );
+      const tracked = h.trackWagerEnd(t, () => cancel);
       if (action === "surrender") assert.equal(h.instance.surrender(), true);
       const result =
         action === "surrender"
@@ -1478,8 +1467,7 @@ for (const action of ["surrender", "timer claim"]) {
       if (action === "surrender")
         assert.equal(
           tracked.mock.calls[0]?.arguments[1],
-          h.instance["pendingSurrenders"].get(moveDeliveryStorageKey(scope))
-            ?.promise,
+          h.writes.surrender(scope)?.promise,
         );
       h.instance.detachFromMatchSession();
       assert.equal(cancel.mock.callCount(), 0);
@@ -1510,7 +1498,7 @@ for (const method of /** @type {const} */ ([
           ? "startMatchTimerViaApi"
           : "claimMatchVictoryByTimerViaApi";
       if (stage === "before send")
-        h.instance["services"][api] = async (_request, _token, options) => {
+        h.services[api] = async (_request, _token, options) => {
           await gate.promise;
           required(options?.assertCanSend)();
           return assert.fail("unexpected timer request");
@@ -1576,12 +1564,8 @@ for (const [method, api] of /** @type {const} */ ([
       );
       const h = harness({ token, reads: { readMatchSyncViaApi } });
       const cancelEnd = t.mock.fn();
-      t.mock.method(
-        h.instance["wagerClient"],
-        "trackMatchEnd",
-        () => cancelEnd,
-      );
-      t.mock.method(h.instance["services"], api, gameplayApi[api]);
+      h.trackWagerEnd(t, () => cancelEnd);
+      t.mock.method(h.services, api, gameplayApi[api]);
       const { inviteId, matchId, playerId } = scope;
       const fetcher = t.mock.method(globalThis, "fetch", async () =>
         method === "surrender"
@@ -1674,14 +1658,10 @@ test("a late rematch receipt cannot unlock the replacement board's proposal", as
 
 test("a surrender accepted immediately before a switch still finishes the original game", async (t) => {
   const h = harness();
-  const tracked = t.mock.method(
-    h.instance["wagerClient"],
-    "trackMatchEnd",
-    () => undefined,
-  );
+  const tracked = h.trackWagerEnd(t, () => undefined);
   const original = h.live().context;
   const navigation = t.mock.fn();
-  h.instance["navigationGamesRefreshListeners"].add(navigation);
+  h.onNavigationRefresh(navigation);
   assert.equal(h.instance.surrender(), true);
   const done = h.instance.finishMatch();
   h.activate({ ...h.live().context, ...otherGame, contextId: 5 });
@@ -1716,14 +1696,10 @@ test("a disputed bootstrap cannot set the journal baseline on repair or reconnec
   const disputed = canonicalScoreMatchPair();
   const corrected = canonicalScoreMatchPair({ completed: false });
   disputed.guestMatch.status = corrected.guestMatch.status = "surrendered";
-  const services = h.instance["services"];
-  const bootstrap = services.readGameBootstrapViaApi;
+  const services = h.services;
   let pair = disputed;
   let revision = 1;
-  services.readGameBootstrapViaApi = async (...args) => {
-    const value = await bootstrap(...args);
-    return { ...value, match: { ...value.match, ...pair, revision } };
-  };
+  h.setBootstrapMatch((original) => ({ ...original, ...pair, revision }));
   services.didReceiveMatchUpdates = ({ snapshot }) => {
     assert.deepEqual(snapshot.guestMatch, corrected.guestMatch);
     return true;
@@ -1772,14 +1748,10 @@ function blackScoreSession(t, options = {}) {
     h.instance.detachFromMatchSession();
     h.instance.detachFromProfileSession();
   });
-  const services = h.instance["services"];
-  const bootstrap = services.readGameBootstrapViaApi;
+  const services = h.services;
   /** @type {Pick<import("@mons/shared/match-sync").MatchSyncSnapshot, "hostMatch" | "guestMatch" | "revision">} */
   let current = { ...playing, revision: 1 };
-  services.readGameBootstrapViaApi = async (...args) => {
-    const value = await bootstrap(...args);
-    return { ...value, match: { ...value.match, ...current } };
-  };
+  h.setBootstrapMatch((original) => ({ ...original, ...current }));
   services.didReceiveMatchUpdates = ({ snapshot }) => {
     const game = getTrustedGameFromMatchPair(snapshot);
     return (
@@ -1883,13 +1855,10 @@ test("a reconnect cannot settle a pending score from a revision older than the d
   assert.equal(h.instance.isAwaitingMatchResult(), true);
   assert.equal(h.delivery.hasPendingMoves, true);
   assert.equal(h.records.get(h.key), h.pending);
-  assert.equal(required(h.instance["live"]).board.progress?.final, null);
+  assert.equal(required(h.board()).progress?.final, null);
   h.publish(h.scored, 11);
   assert.equal(h.instance.isAwaitingMatchResult(), false);
-  assert.equal(
-    required(h.instance["live"]).board.progress?.final?.revision,
-    11,
-  );
+  assert.equal(required(h.board()).progress?.final?.revision, 11);
   assert.equal(h.delivery.hasPendingMoves, false);
   assert.equal(h.records.has(h.key), false);
   assert.equal(h.records.has(`${h.key}:finished`), false);
@@ -1897,7 +1866,7 @@ test("a reconnect cannot settle a pending score from a revision older than the d
 
 test("waking after a shorter completed bootstrap cannot settle a move from a single player read", async (t) => {
   const h = await pendingBlackScore(t);
-  const services = h.instance["services"];
+  const services = h.services;
   const submit = t.mock.method(services, "submitMoveViaApi");
   const { hostMatch, guestMatch } = manaTurn(3);
   hostMatch.status = "surrendered";
@@ -1943,7 +1912,7 @@ test("a verified result corrects a stale confirmed FEN without changing the play
 test("a lost timer claim defers a disputed readback even when the scoring player's FEN is stale", async (t) => {
   const h = whiteGuestSession(t);
   await h.connect();
-  const services = h.instance["services"];
+  const services = h.services;
   services.claimMatchVictoryByTimerViaApi = async () => {
     throw new Error("lost-claim");
   };
@@ -1966,7 +1935,7 @@ test("a lost timer claim defers a disputed readback even when the scoring player
   assert.equal(h.currentMatch()?.timer.state, "idle");
   h.publish(h.scored, 3);
   assert.equal(h.instance.isAwaitingMatchResult(), false);
-  assert.equal(required(h.instance["live"]).board.progress?.final?.revision, 3);
+  assert.equal(required(h.board()).progress?.final?.revision, 3);
 });
 
 /** @param {test.TestContext} t */
@@ -2019,10 +1988,7 @@ test("reload between the two halves of a correction preserves the disputed score
   assert.equal(h.records.get(h.key), h.pending);
 
   const restored = blackScoreSession(t, { records: new Map(h.records) });
-  const submit = t.mock.method(
-    restored.instance["services"],
-    "submitMoveViaApi",
-  );
+  const submit = t.mock.method(restored.services, "submitMoveViaApi");
   await restored.reconnect({ hostMatch, guestMatch }, 3);
   assert.equal(restored.instance.isAwaitingMatchResult(), false);
   assert.equal(restored.instance.canSendMove("invite"), true);
@@ -2050,7 +2016,7 @@ for (const reload of [true, false]) {
       const h = reload
         ? blackScoreSession(t, { records: new Map(previous.records) })
         : previous;
-      const services = h.instance["services"];
+      const services = h.services;
       const submitEnd = t.mock.method(services, "endRematchViaApi");
       const first = shorter ? previous.stale : corrected;
       let snapshot = previous.snapshot(first, revision);
@@ -2101,7 +2067,7 @@ test("a repeated short surrender cannot erase confirmed moves or release End Mat
   await settle();
   const { stale, corrected, key, pending } = previous;
   const h = blackScoreSession(t, { records: new Map(previous.records) });
-  const submitEnd = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const submitEnd = t.mock.method(h.services, "endRematchViaApi");
   await h.reconnect(
     { hostMatch: canonicalMatch({ color: "black" }), guestMatch: null },
     2,
@@ -2109,7 +2075,7 @@ test("a repeated short surrender cannot erase confirmed moves or release End Mat
   const delivery = required(h.events.deliveries[0]);
   t.after(() => delivery.pause());
   assert.equal(
-    h.instance["live"]?.board.progress?.guestMoves,
+    h.board()?.progress?.guestMoves,
     corrected.guestMatch.flatMovesString,
   );
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -2145,7 +2111,7 @@ test("a result cannot discard the opponent's last confirmed move after reload", 
 
 test("a result cannot discard the opponent's last confirmed move after leaving the board", async (t) => {
   const h = await disputedOpening(t);
-  const services = h.instance["services"];
+  const services = h.services;
   let snapshot = h.snapshot(h.stale, 2);
   services.readMatchSyncViaApi = async () => ({ ok: true, snapshot });
   const submitEnd = t.mock.method(services, "endRematchViaApi");
@@ -2163,7 +2129,7 @@ test("a result cannot discard the opponent's last confirmed move after leaving t
 
 test("readmission releases End Match after detached result retries run out", async (t) => {
   const h = await pendingBlackScore(t);
-  const services = h.instance["services"];
+  const services = h.services;
   const read = t.mock.method(services, "readMatchSyncViaApi", async () => ({
     ok: true,
     snapshot: h.snapshot(
@@ -2196,13 +2162,12 @@ test("a detached match end waits for the corrected pair before confirming a disp
     { hostMatch: h.scored.hostMatch, guestMatch: null },
     3,
   );
-  const read = t.mock.method(
-    h.instance["services"],
-    "readMatchSyncViaApi",
-    async () => ({ ok: true, snapshot }),
-  );
+  const read = t.mock.method(h.services, "readMatchSyncViaApi", async () => ({
+    ok: true,
+    snapshot,
+  }));
   const settled = t.mock.fn();
-  const submitEnd = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const submitEnd = t.mock.method(h.services, "endRematchViaApi");
   const end = h.instance.finishMatch().then(settled);
   assert.equal(h.instance.sendEndMatchIndicator(), true);
   await settle();
@@ -2234,7 +2199,7 @@ test("a fresh session restores the dispute before processing a partial bootstrap
   const { key, pending } = previous;
   const h = blackScoreSession(t, { records: new Map(previous.records) });
   previous.publish(previous.scored, 3);
-  const submit = t.mock.method(h.instance["services"], "submitMoveViaApi");
+  const submit = t.mock.method(h.services, "submitMoveViaApi");
   await h.reconnect({ hostMatch: h.scored.hostMatch, guestMatch: null }, 3);
   h.wake();
   await settle();
@@ -2253,7 +2218,7 @@ for (const result of ["score", "surrender"]) {
     const previous = await pendingBlackScore(t);
     const { key, pending } = previous;
     const h = blackScoreSession(t, { records: new Map(previous.records) });
-    const submit = t.mock.method(h.instance["services"], "submitMoveViaApi");
+    const submit = t.mock.method(h.services, "submitMoveViaApi");
     await h.reconnect(h.disputed, 2);
     assert.equal(h.instance.isAwaitingMatchResult(), true);
     assert.equal(h.records.get(key), pending);
@@ -2336,18 +2301,14 @@ test("a failed surrender with a disputed readback cannot override a corrected sc
     required(h.events.matches[0]).options.initialSnapshot,
   );
   const snapshot = { ...initial, ...h.disputed, revision: 2 };
-  const read = t.mock.method(
-    h.instance["services"],
-    "readMatchSyncViaApi",
-    async () => ({
-      ok: true,
-      snapshot,
-    }),
-  );
+  const read = t.mock.method(h.services, "readMatchSyncViaApi", async () => ({
+    ok: true,
+    snapshot,
+  }));
   assert.equal(h.instance.surrender(), true);
   await settle();
   assert.equal(read.mock.callCount(), 1);
-  assert.equal(h.instance["journals"]["confirmedSurrenders"].size, 0);
+  assert.equal(h.writes.counts().confirmedSurrenders, 0);
   h.publish(h.disputed, 2);
   assert.equal(h.instance.isAwaitingMatchResult(), true);
   h.publish(h.scored, 3);
@@ -2363,16 +2324,11 @@ test("an ongoing readmission only retires a provisional win after its move is re
     h.instance.detachFromMatchSession();
     h.instance.detachFromProfileSession();
   });
-  const services = h.instance["services"];
-  const bootstrap = services.readGameBootstrapViaApi;
   const pair = canonicalScoreMatchPair({
     completed: false,
     hostColor: "black",
   });
-  services.readGameBootstrapViaApi = async (...args) => {
-    const value = await bootstrap(...args);
-    return { ...value, match: { ...value.match, ...pair } };
-  };
+  h.setBootstrapMatch((original) => ({ ...original, ...pair }));
   await h.connect();
   const cancel = t.mock.method(
     h.instance["wagerClient"],
@@ -2456,8 +2412,16 @@ test("a rematch applies earlier payouts after profile hydration, even when retur
     });
     /** @type {{ poll?: () => void }} */
     const timer = {};
+    const readBalance = t.mock.fn(async () => latest);
     const h = inviteSession({
       initial: inviteResponse(inviteSnapshot(approvedRematches())),
+      async getProfileByLoginIdViaApi(uid) {
+        if (uid === "host") {
+          await gate.promise;
+          return prior;
+        }
+        return uid === "login" ? readBalance() : canonicalProfile({ id: uid });
+      },
       createFrozenPoller: (options) =>
         new FrozenMaterialsPoller({
           ...options,
@@ -2487,7 +2451,7 @@ test("a rematch applies earlier payouts after profile hydration, even when retur
       h.instance.detachFromMatchSession();
       h.instance.detachFromProfileSession();
     });
-    const services = h.instance["services"];
+    const services = h.services;
     const apply = t.mock.fn(
       (/** @type {typeof prior.mining | null | undefined} */ _mining) => true,
     );
@@ -2496,21 +2460,12 @@ test("a rematch applies earlier payouts after profile hydration, even when retur
     services.didGetPlayerProfile = (profile, _, own) => {
       if (own) apply(profile.mining);
     };
-    const readBalance = t.mock.fn(async () => latest);
-    h.instance["wagerClient"]["dependencies"].api.readWagerFrozenViaApi =
-      async ({ playerUid }) => ({
-        ok: true,
-        playerUid,
-        revision: 2,
-        frozen: { ...latest.mining.materials, dust: 0 },
-      });
-    h.instance["getPlayerProfileWithRetry"] = async (uid) => {
-      if (uid === "host") {
-        await gate.promise;
-        return prior;
-      }
-      return uid === "login" ? readBalance() : null;
-    };
+    services.wager.api.readWagerFrozenViaApi = async ({ playerUid }) => ({
+      ok: true,
+      playerUid,
+      revision: 2,
+      frozen: { ...latest.mining.materials, dust: 0 },
+    });
     await h.connect();
     assert.equal(h.context()?.matchId, "invite1");
     assert.equal(readBalance.mock.callCount(), 0);
@@ -2533,7 +2488,7 @@ test("server settlement waits for the captured surrender and refreshes only curr
   h.instance.getCurrentInviteEventId = () => "event";
   const events = t.mock.method(h.instance["eventClient"], "refreshAfterMatch");
   const navigation = t.mock.fn();
-  h.instance["navigationGamesRefreshListeners"].add(navigation);
+  h.onNavigationRefresh(navigation);
   assert.equal(h.instance.surrender(), true);
   const done = h.instance.finishMatch();
   await settle();
@@ -2556,9 +2511,9 @@ test("server settlement does not update a rematch or a replacement user", async 
   for (const replacement of ["session", "rematch"]) {
     const h = harness();
     const pending = deferred();
-    required(h.journals.find(scope)).flush = () => pending.promise;
+    required(h.writes.journals.find(scope)).flush = () => pending.promise;
     const navigation = t.mock.fn();
-    h.instance["navigationGamesRefreshListeners"].add(navigation);
+    h.onNavigationRefresh(navigation);
     const done = h.instance.finishMatch();
     if (replacement === "session") h.sessionAuth.emit(user("login"));
     else
@@ -2614,17 +2569,8 @@ for (const [method, kind, expectedRequest] of endingActions) {
       await settle();
       assert.equal(h.terminal.length, 0);
       if (kind === "end") assert.equal(h.endIndicators, 0);
-      h.instance["sessionEpoch"]++;
       const replacement = canonicalMatch({ fen: "replacement" });
-      h.activate(
-        {
-          ...h.live().context,
-          contextId: 5,
-          sessionEpoch: h.instance["sessionEpoch"],
-          ...(change === "navigation" ? otherGame : {}),
-        },
-        replacement,
-      );
+      h.replaceSession(change === "navigation" ? otherGame : {}, replacement);
       h.acknowledge(0);
       await settle();
       assert.equal(h.terminal.length, 1);
@@ -2673,10 +2619,9 @@ for (const [method, kind, expectedRequest] of endingActions) {
       assert.equal(h.reconnects.length, 0);
       if (kind === "end")
         assert.ok(h.records.has(rematchEndDeliveryStorageKey(scope)));
-      h.journals.refresh();
-      h.journals.find(scope)?.pause();
-      for (const delivery of h.instance["rematchEndDeliveries"].values())
-        delivery.pause();
+      h.writes.journals.refresh();
+      h.writes.journals.find(scope)?.pause();
+      h.writes.pauseEnds();
     });
   }
 }
@@ -2695,7 +2640,7 @@ for (const [method, kind] of /** @type {const} */ ([
         ? assert.rejects(result, /request-aborted/)
         : undefined;
     await settle();
-    h.instance["sessionEpoch"]++;
+    h.instance.beginMatchSessionTeardown();
     h.acknowledge(0);
     await rejected;
     await settle();
@@ -2727,13 +2672,8 @@ test("returning to the same game reconciles a surrender only after the server co
   h.send();
   assert.equal(h.instance.surrender(), true);
   await settle();
-  h.instance["sessionEpoch"]++;
-  h.activate({
-    ...h.live().context,
-    contextId: 5,
-    sessionEpoch: h.instance["sessionEpoch"],
-  });
-  const delivery = h.journals.find(scope);
+  h.replaceSession();
+  const delivery = h.writes.journals.find(scope);
   h.live().board.own = { ...initialMatch, ...required(delivery).latest };
   serverMatch = { ...initialMatch, ...required(delivery).latest };
   h.acknowledge(0);
@@ -2742,15 +2682,13 @@ test("returning to the same game reconciles a surrender only after the server co
   assert.equal(serverMatch.status, "active");
   assert.equal(required(h.live().board.own).status, "active");
   assert.equal(recovered.length, 0);
-  assert.equal(h.journals["confirmedSurrenders"].size, 0);
+  assert.equal(h.writes.counts().confirmedSurrenders, 0);
 
   required(pendingSurrender.resolve)();
   await settle();
   assert.equal(required(h.live().board.own).status, "surrendered");
   assert.equal(recovered.length, 1);
-  assert.ok(
-    h.journals["confirmedSurrenders"].has(moveDeliveryStorageKey(scope)),
-  );
+  assert.ok(h.writes.journals.hasConfirmedSurrender(scope));
   assert.equal(h.instance.canSendMove(scope.matchId), false);
   h.send("third", "third-fen");
   await settle();
@@ -2768,13 +2706,9 @@ for (const change of ["another match", "another account"]) {
     h.acknowledge(0);
     await settle();
     assert.equal(h.terminal.length, 1);
-    h.instance["sessionEpoch"]++;
-    h.activate({
-      ...h.live().context,
-      contextId: 5,
-      sessionEpoch: h.instance["sessionEpoch"],
-      ...(change === "another match" ? { matchId: "abcdefghijk2" } : {}),
-    });
+    h.replaceSession(
+      change === "another match" ? { matchId: "abcdefghijk2" } : {},
+    );
     if (change === "another account") {
       h.sessionAuth.emit(user("other", async () => "other-token"));
     }
@@ -2795,12 +2729,7 @@ test("surrender recovery rechecks the displayed match and account after its cool
     h.send();
     h.instance.surrender();
     await settle();
-    h.instance["sessionEpoch"]++;
-    h.activate({
-      ...h.live().context,
-      contextId: 5,
-      sessionEpoch: h.instance["sessionEpoch"],
-    });
+    h.replaceSession();
     h.live().round().nextRecoveryAt = Date.now() + 3000;
     h.acknowledge(0);
     await settle();
@@ -2818,7 +2747,7 @@ test("surrender recovery rechecks the displayed match and account after its cool
     t.mock.timers.tick(3000);
     await settle();
     assert.equal(h.reconnects.length, change === "none" ? 1 : 0);
-    assert.ok(!h.instance["live"]?.recovering);
+    assert.ok(!h.recovering());
   }
 });
 
@@ -2827,7 +2756,7 @@ test("confirmed terminal cancellation releases ending actions without calling th
   h.send();
   const done = h.instance.finishMatch();
   await settle();
-  const delivery = h.journals.find(scope);
+  const delivery = h.writes.journals.find(scope);
   const revision = required(delivery).confirmationVersion;
   required(h.calls[0]).pending.reject(
     new GameplayApiError("failed-precondition", "match-move-finished"),
@@ -2847,7 +2776,7 @@ test("blocked input retries a move conflict once after cooldown and respects nav
     const h = harness();
     h.send();
     await settle();
-    const delivery = required(h.journals.find(scope));
+    const delivery = required(h.writes.journals.find(scope));
     t.after(() => delivery.pause());
     assert.throws(
       () =>
@@ -2872,7 +2801,7 @@ test("blocked input retries a move conflict once after cooldown and respects nav
     t.mock.timers.tick(1);
     await settle();
     assert.equal(h.reconnects.length, navigate ? 1 : 2);
-    assert.ok(!h.instance["live"]?.recovering);
+    assert.ok(!h.recovering());
     assert.equal(h.calls.length, 1);
     h.acknowledge(0);
     await settle();
@@ -2886,7 +2815,7 @@ test("own-state recovery waits out reconnect cooldown and still respects navigat
     h.live().round().nextRecoveryAt = Date.now() + 3000;
     h.send();
     await settle();
-    const delivery = h.journals.find(scope);
+    const delivery = h.writes.journals.find(scope);
     required(delivery).reconcile({
       fen: "remote-next",
       flatMovesString: "first-second-third",
@@ -2897,7 +2826,7 @@ test("own-state recovery waits out reconnect cooldown and still respects navigat
     t.mock.timers.tick(3000);
     await settle();
     assert.equal(h.reconnects.length, navigate ? 0 : 1);
-    assert.ok(!h.instance["live"]?.recovering);
+    assert.ok(!h.recovering());
     h.acknowledge(0);
     await settle();
   }

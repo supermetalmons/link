@@ -277,20 +277,6 @@ const pairedRecord = { ...record, opponentUid: "guest", inviteRevision: 3 };
 const current = { hostId: "host", guestId: "guest", revision: 3 };
 const incomplete = { ...current, guestId: null };
 
-/** @param {ReturnType<typeof game>} h */
-function hideStorage(h) {
-  const { window } = h.instance["services"];
-  const storage = window.sessionStorage;
-  Object.defineProperty(window, "sessionStorage", {
-    configurable: true,
-    get() {
-      throw new Error("storage-unavailable");
-    },
-  });
-  return () =>
-    Object.defineProperty(window, "sessionStorage", { value: storage });
-}
-
 for (const saved of ["empty", "matching checkpoint"]) {
   test(`restoring ${saved} during resignation and End Match keeps the opening in flight`, async (t) => {
     const ack = deferred();
@@ -311,10 +297,10 @@ for (const saved of ["empty", "matching checkpoint"]) {
       h.pauseEnds();
       h.instance.detachFromMatchSession();
     });
-    const api = h.instance["services"];
+    const api = h.services;
     const submit = t.mock.method(api, "submitMoveViaApi");
     const end = t.mock.method(api, "endRematchViaApi");
-    const restore = hideStorage(h);
+    const restore = h.blockStorage();
     h.instance.connectToGame(record.loginUid, record.inviteId, false);
     await settleGame();
     const move = "l10,5;l9,4";
@@ -327,7 +313,7 @@ for (const saved of ["empty", "matching checkpoint"]) {
     assert.equal(submit.mock.callCount(), 1);
     if (saved !== "empty") {
       const pending = required(
-        h.instance["rematchEndDeliveries"].get(key)?.pending,
+        h.writes.pendingEnd(record.loginUid, record.inviteId),
       );
       assert.ok(pending.checkpoint);
       h.records.set(key, JSON.stringify({ version: 1, record: pending }));
@@ -362,11 +348,11 @@ test("Play Again restores a saved End Match before accepting a proposal", async 
     h.pauseEnds();
     h.instance.detachFromMatchSession();
   });
-  const api = h.instance["services"];
-  const restore = hideStorage(h);
+  const api = h.services;
+  const restore = h.blockStorage();
   const send = t.mock.method(api, "endRematchViaApi");
   const accepted = t.mock.fn();
-  Object.assign(api.navigator, { onLine: false });
+  h.setOnline(false);
   h.instance.connectToGame(record.loginUid, record.inviteId, false);
   await settleGame();
   assert.equal(h.currentMatch()?.status, "surrendered");
@@ -377,7 +363,7 @@ test("Play Again restores a saved End Match before accepting a proposal", async 
   assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
   assert.equal(h.events.ui.includes("ended"), true);
   assert.equal(send.mock.callCount(), 0);
-  Object.assign(api.navigator, { onLine: true });
+  h.setOnline(true);
   h.wake();
   await settleGame();
   assert.equal(h.events.ui.includes("proposal-request"), false);
@@ -424,8 +410,8 @@ for (const cancelPending of [true, false]) {
       h.pauseEnds();
       h.instance.detachFromMatchSession();
     });
-    const restore = hideStorage(h);
-    const send = t.mock.method(h.instance["services"], "endRematchViaApi");
+    const restore = h.blockStorage();
+    const send = t.mock.method(h.services, "endRematchViaApi");
     h.instance.connectToGame(record.loginUid, record.inviteId, false);
     await settleGame();
     assert.equal(h.context()?.matchId, record.matchId);
@@ -447,13 +433,13 @@ for (const cancelPending of [true, false]) {
   test(`an offline End Match survives reload when an obsolete ${obsolete} becomes readable after the click`, async (t) => {
     const h = start();
     t.after(() => h.instance.detachFromMatchSession());
-    Object.assign(h.instance["services"].navigator, { onLine: false });
-    const restore = hideStorage(h);
+    h.setOnline(false);
+    const restore = h.blockStorage();
     h.instance.connectToGame(record.loginUid, record.inviteId, false);
     await settleGame();
     assert.equal(h.instance.sendEndMatchIndicator(), true);
     const accepted = required(
-      h.instance["rematchEndDeliveries"].get(key)?.pending,
+      h.writes.pendingEnd(record.loginUid, record.inviteId),
     );
     restore();
     h.wake();
@@ -461,7 +447,7 @@ for (const cancelPending of [true, false]) {
     assert.deepEqual(h.pendingEnd(), accepted);
     const reload = game({ ...options, records: new Map(h.records) });
     t.after(reload.pauseEnds);
-    const send = t.mock.method(reload.instance["services"], "endRematchViaApi");
+    const send = t.mock.method(reload.services, "endRematchViaApi");
     reload.wake();
     await settleGame();
     assert.equal(send.mock.callCount(), 1);
@@ -488,12 +474,9 @@ for (const cancelPending of [false, true]) {
           [key, JSON.stringify({ version: 1, record: saved })],
         ]),
       });
-      Object.assign(h.instance["services"].navigator, { onLine: false });
-      const restore = hideStorage(h);
-      const delivery = h.instance["getRematchEndDelivery"](
-        record.loginUid,
-        record.inviteId,
-      );
+      h.setOnline(false);
+      const restore = h.blockStorage();
+      const delivery = h.writes.end(record.loginUid, record.inviteId);
       assert.ok(
         delivery.accept({
           ...nextRecord,
@@ -541,7 +524,7 @@ for (const { legacy, next, send } of [
       readMatch: () => ({ ...match, status: "surrendered" }),
     });
     t.after(() => h.pauseEnds());
-    const end = t.mock.method(h.instance["services"], "endRematchViaApi");
+    const end = t.mock.method(h.services, "endRematchViaApi");
     h.wake();
     await settleGame();
     assert.equal(h.pendingEnd(), null);
@@ -620,7 +603,7 @@ test("an obsolete cancellation retires only when the player has advanced past it
     h.pauseEnds();
     h.instance.detachFromMatchSession();
   });
-  const send = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const send = t.mock.method(h.services, "endRematchViaApi");
   await h.connect();
   assert.deepEqual(h.pendingEnd(), pending);
   const advanced = snapshot({
@@ -668,8 +651,7 @@ for (const { scenario, legacy, approveFirst, full } of [
       records: new Map([[key, JSON.stringify({ version: 1, record: saved })]]),
     });
     t.after(() => h.instance.detachFromMatchSession());
-    const api = h.instance["services"];
-    const storage = api.window.sessionStorage;
+    const storage = h.storage;
     const { getItem, setItem } = storage;
     if (full)
       storage.setItem = (name, value) => {
@@ -677,7 +659,7 @@ for (const { scenario, legacy, approveFirst, full } of [
         setItem(name, value);
       };
     const restore = approveFirst
-      ? hideStorage(h)
+      ? h.blockStorage()
       : () => {
           storage.getItem = getItem;
         };
@@ -689,10 +671,10 @@ for (const { scenario, legacy, approveFirst, full } of [
     h.instance.connectToGame(record.loginUid, record.inviteId, false);
     await settleGame();
     assert.equal(h.context()?.matchId, legacy ? record.matchId : "invite2");
-    Object.assign(api.navigator, { onLine: false });
+    h.setOnline(false);
     assert.equal(h.instance.sendEndMatchIndicator(true), true);
     const accepted = required(
-      h.instance["rematchEndDeliveries"].get(key)?.pending,
+      h.writes.pendingEnd(record.loginUid, record.inviteId),
     );
     const latest = legacy
       ? { ...proposed, revision: 4, guestRematches: proposed.hostRematches }
@@ -714,7 +696,7 @@ for (const { scenario, legacy, approveFirst, full } of [
       if (full) {
         assert.equal(h.pendingEnd(), null);
         assert.equal(
-          h.instance["rematchEndDeliveries"].get(key)?.pending?.cancelPending,
+          h.writes.pendingEnd(record.loginUid, record.inviteId)?.cancelPending,
           true,
         );
       } else {
@@ -730,7 +712,7 @@ for (const { scenario, legacy, approveFirst, full } of [
       readMatch: () => ({ ...match, status: "surrendered" }),
     });
     t.after(reload.pauseEnds);
-    const send = t.mock.method(reload.instance["services"], "endRematchViaApi");
+    const send = t.mock.method(reload.services, "endRematchViaApi");
     reload.wake();
     await settleGame();
     assert.deepEqual(
@@ -764,8 +746,8 @@ for (const full of [false, true]) {
         ]),
       });
       t.after(() => h.instance.detachFromMatchSession());
-      const api = h.instance["services"];
-      const storage = api.window.sessionStorage;
+      const api = h.services;
+      const storage = h.storage;
       const { getItem, setItem } = storage;
       storage.getItem = (name) => {
         if (name === key) throw new Error("storage-unavailable");
@@ -777,7 +759,7 @@ for (const full of [false, true]) {
             throw new DOMException("full", "QuotaExceededError");
           setItem(name, value);
         };
-      Object.assign(api.navigator, { onLine: false });
+      h.setOnline(false);
       h.instance.connectToGame(record.loginUid, record.inviteId, false);
       await settleGame();
       assert.equal(h.instance.sendEndMatchIndicator(true), true);
@@ -818,10 +800,7 @@ for (const full of [false, true]) {
         readMatch: () => ({ ...match, status: "surrendered" }),
       });
       t.after(reload.pauseEnds);
-      const end = t.mock.method(
-        reload.instance["services"],
-        "endRematchViaApi",
-      );
+      const end = t.mock.method(reload.services, "endRematchViaApi");
       reload.wake();
       await settleGame();
       assert.equal(end.mock.callCount(), 0);
@@ -833,11 +812,11 @@ for (const full of [false, true]) {
 for (const failure of ["sessionStorage", "getItem", "End Match lookup"]) {
   test(`confirmed proposal cancellations release detached games with unavailable ${failure}`, async () => {
     const h = game({ wagers: {} });
-    const api = h.instance["services"];
-    if (failure === "sessionStorage") hideStorage(h);
+    const api = h.services;
+    if (failure === "sessionStorage") h.blockStorage();
     else {
-      const { getItem } = api.window.sessionStorage;
-      api.window.sessionStorage.getItem = (key) => {
+      const { getItem } = h.storage;
+      h.storage.getItem = (key) => {
         if (failure === "getItem" || key.includes("pending-rematch-ends:"))
           throw new Error("storage-unavailable");
         return getItem(key);
@@ -865,8 +844,8 @@ for (const failure of ["sessionStorage", "getItem", "End Match lookup"]) {
       h.instance.detachFromMatchSession();
       await settleGame();
     }
-    assert.equal(h.instance["rematchEndDeliveries"].size, 0);
-    assert.equal(h.instance["journals"]["deliveries"].size, 0);
+    assert.equal(h.writes.counts().ends, 0);
+    assert.equal(h.writes.counts().moves, 0);
   });
 }
 
@@ -882,10 +861,10 @@ test("approvals during a storage outage release detached games and retire only t
       );
     },
   });
-  const storage = h.instance["services"].window.sessionStorage;
+  const storage = h.storage;
   const get = t.mock.method(storage, "getItem");
-  const restore = hideStorage(h);
-  const end = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const restore = h.blockStorage();
+  const end = t.mock.method(h.services, "endRematchViaApi");
   for (const inviteId of ["gamea", "gameb", "gamec"]) {
     if (inviteId !== "gamec") {
       const legacy = { ...record, inviteId, matchId: inviteId + "1" };
@@ -906,7 +885,7 @@ test("approvals during a storage outage release detached games and retire only t
     h.instance.detachFromMatchSession();
     await settleGame();
   }
-  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+  assert.equal(h.writes.counts().ends, 0);
   restore();
   h.wake();
   await settleGame();
@@ -919,7 +898,7 @@ test("approvals during a storage outage release detached games and retire only t
   h.wake();
   await settleGame();
   assert.equal(get.mock.callCount(), count);
-  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+  assert.equal(h.writes.counts().ends, 0);
 });
 
 test("a detached stale close clears its journal without retrying against the new round", async (t) => {
@@ -942,7 +921,7 @@ test("a detached stale close clears its journal without retrying against the new
     },
   });
   t.after(h.pauseEnds);
-  const send = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const send = t.mock.method(h.services, "endRematchViaApi");
   h.wake();
   await settleGame();
   assert.equal(h.pendingEnd(), null);
@@ -958,7 +937,7 @@ test("a detached stale close clears its journal without retrying against the new
       },
     ],
   );
-  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+  assert.equal(h.writes.counts().ends, 0);
   assert.deepEqual(h.events.errors, []);
 });
 
@@ -976,8 +955,8 @@ test("approval during a detached cancellation still retires the hidden legacy re
       );
     },
   });
-  const restore = hideStorage(h);
-  const end = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const restore = h.blockStorage();
+  const end = t.mock.method(h.services, "endRematchViaApi");
   h.instance.connectToGame(record.loginUid, record.inviteId, false);
   await settleGame();
   assert.equal(h.instance.sendEndMatchIndicator(true), true);
@@ -1000,7 +979,7 @@ test("approval during a detached cancellation still retires the hidden legacy re
   await settleGame();
   assert.equal(end.mock.callCount(), 1);
   assert.equal(h.pendingEnd(), null);
-  assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+  assert.equal(h.writes.counts().ends, 0);
 });
 
 for (const trigger of ["on click", "after reload", "on storage recovery"]) {
@@ -1026,13 +1005,13 @@ for (const trigger of ["on click", "after reload", "on storage recovery"]) {
     });
     if (trigger === "on click") await h.connect();
     if (trigger === "on storage recovery") {
-      const restore = hideStorage(h);
+      const restore = h.blockStorage();
       h.instance.connectToGame(record.loginUid, record.inviteId, false);
       await settleGame();
       restore();
     }
-    const api = h.instance["services"];
-    const open = t.mock.method(h.instance["journals"], "open");
+    const api = h.services;
+    const open = t.mock.method(h.writes.journals, "open");
     const single = t.mock.method(api, "readMatchSnapshotViaApi");
     const pair = t.mock.method(api, "readMatchSyncViaApi");
     const metadata = t.mock.method(api, "readInviteMetadataViaApi");
@@ -1104,7 +1083,7 @@ for (const cancelPending of [false, true]) {
       },
     });
     t.after(() => h.pauseEnds());
-    const end = t.mock.method(h.instance["services"], "endRematchViaApi");
+    const end = t.mock.method(h.services, "endRematchViaApi");
     h.wake();
     await settleGame();
     await checkRetryDelays(
@@ -1331,7 +1310,7 @@ function restorePendingEnd(t) {
     records: new Map([[key, saved]]),
   });
   t.after(() => h.pauseEnds());
-  const api = h.instance["services"];
+  const api = h.services;
   const read = api.readMatchSyncViaApi;
   api.readMatchSyncViaApi = async (...args) => {
     const result = await read(...args);
@@ -1356,15 +1335,13 @@ test("a delayed End Match read preserves the newer disputed score across reload"
   };
   h.wake();
   await settleGame();
-  const bootstrap = api.readGameBootstrapViaApi;
-  api.readGameBootstrapViaApi = async (...args) => {
-    const result = await bootstrap(...args);
-    result.match.guestMatch = {
-      ...required(result.match.guestMatch),
+  h.setBootstrapMatch((pair) => ({
+    ...pair,
+    guestMatch: {
+      ...required(pair.guestMatch),
       fen: canonicalScoreMatchPair().guestMatch.fen,
-    };
-    return result;
-  };
+    },
+  }));
   await h.connect();
   assert.equal(h.instance.isAwaitingMatchResult(), true);
   assert.equal(h.pendingEnd()?.checkpoint?.revision, 3);
@@ -1382,7 +1359,7 @@ test("late End Match restoration uses the verified board after same-login replac
   const { h, api, pending } = restorePendingEnd(t);
   t.after(() => h.instance.detachFromMatchSession());
   t.after(h.instance.subscribeToAuthChanges(() => {}));
-  const restore = hideStorage(h);
+  const restore = h.blockStorage();
   const verify = t.mock.method(api, "readMatchSyncViaApi", async () => {
     throw new TypeError("snapshot-unavailable");
   });
@@ -1464,11 +1441,11 @@ test("a newer socket result releases a restored End Match after verification ret
     h.pauseEnds();
     h.instance.detachFromMatchSession();
   });
-  const restore = hideStorage(h);
-  const send = t.mock.method(h.instance["services"], "endRematchViaApi");
+  const restore = h.blockStorage();
+  const send = t.mock.method(h.services, "endRematchViaApi");
   h.instance.connectToGame(record.loginUid, record.inviteId, false);
   await settleGame();
-  const live = required(h.instance["live"]);
+  const live = required(h.live());
   const complete = t.mock.method(required(live.commands), "observeCompletion");
   const channel = required(h.events.matches.at(-1)).options;
   const final = required(live.board.verifiedResult);
@@ -1531,7 +1508,7 @@ test("a reload after a lost End Match reply keeps the ready request and its oper
     initial: response(snapshot(current)),
   });
   t.after(() => restored.pauseEnds());
-  const services = restored.instance["services"];
+  const services = restored.services;
   const read = t.mock.method(services, "readMatchSyncViaApi");
   const send = t.mock.method(services, "endRematchViaApi");
   restored.wake();
@@ -1601,15 +1578,15 @@ test("only the queued round can resolve a lost resignation and its cooldown stil
   const request = { ...pairedRecord, cancelPending: false };
   h.delivery.accept(request, Promise.resolve({ unverified }));
   await settle();
-  const { instance } = game();
-  const { snapshot: final } = await instance["services"].readMatchSyncViaApi(
+  const { services, writes } = game();
+  const { snapshot: final } = await services.readMatchSyncViaApi(
     request.inviteId,
     request.matchId,
   );
   const host = required(final.hostMatch);
   const guest = required(final.guestMatch);
   const scope = { ...h.delivery.scope, matchId: request.matchId };
-  const journals = instance["journals"];
+  const { journals } = writes;
   const moves = journals.open({ ...scope, playerId: "host" }, host);
   const other = journals.open({ ...scope, playerId: "guest" }, guest);
   final.hostMatch = { ...host, status: "surrendered" };
@@ -2064,7 +2041,7 @@ for (const [failure, recovery] of [
         return assert.fail("expected rejection");
       },
     });
-    const send = t.mock.method(h.instance["services"], "endRematchViaApi");
+    const send = t.mock.method(h.services, "endRematchViaApi");
     await h.connect();
     const input = "l10,5;l9,4";
     h.instance.sendMove(input, whiteOpening([input]).fen, "invite");
@@ -2072,8 +2049,8 @@ for (const [failure, recovery] of [
     await settleGame();
     const pending = required(h.pendingEnd());
     const endKey = rematchEndDeliveryStorageKey(pending);
-    const storage = h.instance["services"].window.sessionStorage;
-    const restore = failure === "sessionStorage" ? hideStorage(h) : undefined;
+    const storage = h.storage;
+    const restore = failure === "sessionStorage" ? h.blockStorage() : undefined;
     const { getItem, removeItem } = storage;
     let unavailable = true;
     const guard = (/** @type {string} */ key) => {
@@ -2120,10 +2097,7 @@ for (const [failure, recovery] of [
     if (restore) {
       const reload = game({ records: new Map(h.records) });
       t.after(reload.pauseEnds);
-      const replay = t.mock.method(
-        reload.instance["services"],
-        "endRematchViaApi",
-      );
+      const replay = t.mock.method(reload.services, "endRematchViaApi");
       reload.wake();
       await settleGame();
       assert.equal(replay.mock.callCount(), 0);
@@ -2133,6 +2107,6 @@ for (const [failure, recovery] of [
       h.instance.detachFromMatchSession();
       await settleGame();
     }
-    assert.equal(h.instance["rematchEndDeliveries"].size, 0);
+    assert.equal(h.writes.counts().ends, 0);
   });
 }
