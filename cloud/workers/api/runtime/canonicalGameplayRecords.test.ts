@@ -1,3 +1,4 @@
+import { planSessionWrite } from "../src/gameSessionCodec.ts";
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
@@ -166,9 +167,11 @@ describe("canonical gameplay record boundaries", () => {
       const expected = { ...change.value, timestamp: 3000 };
       expect(parseAutomatchRecord("automatch", expected)?.rating).toBe(rating);
       const current = store();
-      expect(await current.commit(await current.prepareChanges([change]))).toBe(
-        true,
-      );
+      expect(
+        await current.commit(
+          await current.prepareChanges(planSessionWrite([change]).records),
+        ),
+      ).toBe(true);
       expect((await current.read("automatch", change.inviteId)).value).toEqual(
         expected,
       );
@@ -207,18 +210,20 @@ describe("canonical gameplay record boundaries", () => {
   it("writes exact canonical queue records and preserves FIFO without old source reads or writes", async () => {
     const current = store();
     await current.commit(
-      await current.prepareChanges([
-        {
-          kind: "automatch-entry",
-          inviteId: "auto_newer",
-          value: entry("newer", 2000),
-        },
-        {
-          kind: "automatch-entry",
-          inviteId: "auto_older",
-          value: entry("older", 1000),
-        },
-      ]),
+      await current.prepareChanges(
+        planSessionWrite([
+          {
+            kind: "automatch-entry",
+            inviteId: "auto_newer",
+            value: entry("newer", 2000),
+          },
+          {
+            kind: "automatch-entry",
+            inviteId: "auto_older",
+            value: entry("older", 1000),
+          },
+        ]).records,
+      ),
     );
     expect((await readAutomatchQueueHead(db))?.inviteId).toBe("auto_older");
     expect(
@@ -337,16 +342,18 @@ describe("canonical gameplay record boundaries", () => {
       },
     ]);
     await current.commit(
-      await current.prepareChanges([
-        {
-          kind: "profile-outbox-merge",
-          inviteId: "invite",
-          value: profilePending("fresh"),
-          historicalMatches: {
-            next: { ...descriptor, retryNotBeforeMs: null },
+      await current.prepareChanges(
+        planSessionWrite([
+          {
+            kind: "profile-outbox-merge",
+            inviteId: "invite",
+            value: profilePending("fresh"),
+            historicalMatches: {
+              next: { ...descriptor, retryNotBeforeMs: null },
+            },
           },
-        },
-      ]),
+        ]).records,
+      ),
     );
     const fresh = (
       await current.read("profileGameProjectionOutbox/automatch", "invite")
@@ -368,16 +375,18 @@ describe("canonical gameplay record boundaries", () => {
       },
     ]);
     await current.commit(
-      await current.prepareChanges([
-        {
-          kind: "profile-outbox-merge",
-          inviteId: "invite",
-          value: profilePending("live"),
-          historicalMatches: {
-            next: { ...descriptor, retryNotBeforeMs: null },
+      await current.prepareChanges(
+        planSessionWrite([
+          {
+            kind: "profile-outbox-merge",
+            inviteId: "invite",
+            value: profilePending("live"),
+            historicalMatches: {
+              next: { ...descriptor, retryNotBeforeMs: null },
+            },
           },
-        },
-      ]),
+        ]).records,
+      ),
     );
     expect(
       (await current.read("profileGameProjectionOutbox/automatch", "invite"))

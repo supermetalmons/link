@@ -15,11 +15,10 @@ import {
 } from "./automatchD1.ts";
 import type { ExistingRematchApproval } from "./matchStateTypes.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
-import type { GameSessionChange } from "./gameSessionContracts.ts";
 import {
   digest,
   readField,
-  sessionLayout,
+  type SessionTransitionPlan,
   decodeSessionMatchCreation,
   encodeSessionMatchCreations,
   GameSessionTransitionFailure,
@@ -598,44 +597,22 @@ export function createGameSessionTransitions({
   }
 
   async function prepareAndCommit(
-    changes: readonly GameSessionChange[],
+    plan: SessionTransitionPlan,
     leases: readonly GameSessionLeaseProof[],
     operation: InviteOperation,
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
     leases.forEach(validateLease);
-    const split = sessionLayout(changes);
-    if (!leases.some((proof) => proof.lockId === split.inviteId))
+    const { inviteId, inviteUpdates, matchUpdates } = plan;
+    if (!leases.some((proof) => proof.lockId === inviteId))
       fail("invite-lease-required");
     if (new Set(leases.map((proof) => proof.lockId)).size !== leases.length)
       fail("duplicate-lease");
-    const inviteChanges = changes.flatMap((change) => {
-      switch (change.kind) {
-        case "invite-merge":
-        case "invite-fields":
-          return [{ inviteId: change.inviteId, value: change.value }];
-        case "invite-operation":
-          return [
-            {
-              inviteId: change.inviteId,
-              value: {},
-              operationIds: { [change.loginUid]: change.operationId },
-            },
-          ];
-        case "invite-rematches":
-          return [
-            {
-              inviteId: change.inviteId,
-              value: { [`${change.role}Rematches`]: change.value },
-            },
-          ];
-        default:
-          return [];
-      }
-    });
-    if (!inviteChanges.length)
-      inviteChanges.push({ inviteId: split.inviteId, value: {} });
+    const staticResources = [
+      ...leases.map((proof) => proof.lockId),
+      ...plan.resources,
+    ];
     const createdAtMs = now();
     const transitionId = createId();
     if (
@@ -647,14 +624,11 @@ export function createGameSessionTransitions({
     for (let attempt = 0; attempt < MAX_PREPARATION_ATTEMPTS; attempt++) {
       signal?.throwIfAborted();
       const prepared = await inviteStore.prepareChanges(
-        inviteChanges,
+        plan.inviteChanges,
         createdAtMs,
         signal,
       );
-      if (
-        prepared.length !== 1 ||
-        prepared[0]!.current.inviteId !== split.inviteId
-      )
+      if (prepared.length !== 1 || prepared[0]!.current.inviteId !== inviteId)
         fail("invalid-invite-source-mutation");
       const mutation = prepared[0]!;
       // Version 1 recovery publishes the staged receipt without rereading an existing seat.
@@ -663,68 +637,53 @@ export function createGameSessionTransitions({
           ? [
               {
                 ...mutation,
-                rematchClockVersion: split.matchUpdates.length ? 1 : 2,
+                rematchClockVersion: matchUpdates.length ? 1 : 2,
               },
             ]
           : prepared;
       const currentInvite = mutation.current.value;
       if (
         isEventOwnedInviteSource(currentInvite) ||
-        isEventOwnedInviteSource(split.inviteUpdates) ||
+        isEventOwnedInviteSource(inviteUpdates) ||
         inviteMutations.some(({ value }) => isEventOwnedInviteSource(value))
       )
         fail("event-owned-invite");
-      if (!currentInvite && !split.inviteUpdates.hostId) fail("invite-missing");
+      if (!currentInvite && !inviteUpdates.hostId) fail("invite-missing");
       const mutations = await store.prepareChanges(
-        changes,
+        plan.records,
         createdAtMs,
         signal,
       );
       const resources = [
-        ...new Set([
-          ...leases.map((proof) => proof.lockId),
-          ...split.operationResources,
-          ...loginResources(mutations),
-        ]),
+        ...new Set([...staticResources, ...loginResources(mutations)]),
       ].sort();
-      const inviteUpdates = Object.fromEntries(
-        Object.entries(split.inviteUpdates).map(([field, value]) => [
-          field,
-          structuredClone(value),
-        ]),
-      );
       const expectedFields = Object.fromEntries(
-        [
-          ...new Set([
-            "hostId",
-            "guestId",
-            "eventOwned",
-            "eventId",
-            ...Object.keys(inviteUpdates),
-          ]),
-        ].map((field) => [field, readField(currentInvite, field)]),
+        plan.expectedFields.map((field) => [
+          field,
+          readField(currentInvite, field),
+        ]),
       );
       const contentDigest = await digest({
         transitionId,
-        inviteId: split.inviteId,
+        inviteId,
         mutations,
         inviteUpdates,
         expectedFields,
         expectedMarker: null,
-        matchUpdates: split.matchUpdates,
+        matchUpdates,
         resources,
         createdAtMs,
         inviteSourceEpoch: operation.control.epoch,
         inviteMutations,
       });
       const creations = await encodeSessionMatchCreations(
-        split.matchUpdates,
+        matchUpdates,
         transitionId,
         contentDigest,
         createdAtMs,
       );
       const payload: GameSessionIntentWrite = {
-        inviteId: split.inviteId,
+        inviteId,
         transitionId,
         operationDigest: contentDigest,
         resources,
@@ -737,6 +696,7 @@ export function createGameSessionTransitions({
       };
       signal?.throwIfAborted();
       const leaseCheckMs = now();
+      const serialized = serializeGameSessionIntent(payload);
       const statements = [
         ...(await writeGuards()),
         ...inviteGuards(operation),
@@ -761,13 +721,7 @@ export function createGameSessionTransitions({
           .prepare(
             "INSERT INTO game_session_transitions_canonical (transition_id, invite_id, payload_json, status, created_at_ms, updated_at_ms) VALUES (?, ?, ?, 'pending', ?, ?)",
           )
-          .bind(
-            transitionId,
-            split.inviteId,
-            serializeGameSessionIntent(payload),
-            createdAtMs,
-            createdAtMs,
-          ),
+          .bind(transitionId, inviteId, serialized, createdAtMs, createdAtMs),
         ...resources.map((key) =>
           db
             .prepare(
@@ -790,8 +744,7 @@ export function createGameSessionTransitions({
           }
           throw error;
         }
-        if (existing.payload_json !== serializeGameSessionIntent(payload))
-          throw error;
+        if (existing.payload_json !== serialized) throw error;
       }
       const row = await read(transitionId);
       if (!row) fail("intent-missing");
@@ -838,12 +791,12 @@ export function createGameSessionTransitions({
   }
 
   const commit = (
-    changes: readonly GameSessionChange[],
+    plan: SessionTransitionPlan,
     leases: readonly GameSessionLeaseProof[],
     signal?: AbortSignal,
   ) =>
     withInviteOperation("session-transition-commit", (operation) =>
-      prepareAndCommit(changes, leases, operation, signal),
+      prepareAndCommit(plan, leases, operation, signal),
     );
 
   const sweep = (limit = GAME_SESSION_TRANSITION_SWEEP_LIMIT) =>

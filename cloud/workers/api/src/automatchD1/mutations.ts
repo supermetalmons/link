@@ -1,9 +1,13 @@
+import type { ProfileProjectionRequest } from "../../../../runtime/gameSessionChanges.js";
 import type { AutomatchD1StoreOptions } from "./options.ts";
 import {
   parseAutomatchRecord,
   type AutomatchRecordMap,
 } from "../../../../runtime/automatchRecords.js";
-import type { GameSessionChange } from "../gameSessionContracts.ts";
+import type {
+  SessionRecordChange,
+  SessionWritePlan,
+} from "../gameSessionCodec.ts";
 import type {
   TransactionDecision,
   TransactionResult,
@@ -28,8 +32,6 @@ import {
 } from "../sessionValueOperations.ts";
 import type { createAutomatchReads } from "./reads.ts";
 
-type MutationEvidence = AutomatchRecordMutation;
-
 export const EXPIRED_RECEIPT_KEYS_SQL = `SELECT receipt.record_key FROM game_session_mutation_receipts_canonical AS receipt
 WHERE expiration_json IS NOT NULL
   AND json_type(expiration_json, '$.completedAtMs') IN ('integer', 'real')
@@ -47,6 +49,116 @@ export function assertReceiptExpiration(cutoffMs: number, limit: number): void {
     limit > 1000
   ) {
     throw new TypeError("invalid-automatch-receipt-expiration");
+  }
+}
+
+function profileProjection(value: ProfileProjectionRequest, nowMs: number) {
+  return {
+    ...value,
+    sourceUpdatedAtMs: resolveSessionTimestamp(value.sourceUpdatedAtMs, nowMs),
+    lastQueuedAtMs: resolveSessionTimestamp(value.lastQueuedAtMs, nowMs),
+  };
+}
+
+function applyChange(
+  change: SessionRecordChange,
+  baseline: unknown,
+  value: unknown,
+  nowMs: number,
+): unknown {
+  switch (change.kind) {
+    case "mutation-receipt":
+      return {
+        ...change.value,
+        completedAtMs: resolveSessionTimestamp(
+          change.value.completedAtMs,
+          nowMs,
+        ),
+      };
+    case "automatch-entry":
+      return (
+        change.value && {
+          ...change.value,
+          timestamp: resolveSessionTimestamp(change.value.timestamp, nowMs),
+        }
+      );
+    case "telegram-source":
+      return {
+        ...change.value,
+        createdAtMs: resolveSessionTimestamp(change.value.createdAtMs, nowMs),
+        updatedAtMs: resolveSessionTimestamp(change.value.updatedAtMs, nowMs),
+      };
+    case "telegram-source-merge": {
+      const previous = parseAutomatchRecord("telegramAutomatches", value);
+      const { updatedAtMs, generation } = change.value;
+      return {
+        ...previous,
+        ...change.value,
+        ...(updatedAtMs !== undefined && {
+          updatedAtMs: resolveSessionTimestamp(updatedAtMs, nowMs),
+        }),
+        ...(generation !== undefined && {
+          generation: resolveSessionCounter(
+            generation,
+            parseAutomatchRecord("telegramAutomatches", baseline)?.generation,
+          ),
+        }),
+      };
+    }
+    case "telegram-outbox":
+      return (
+        change.value && {
+          ...change.value,
+          updatedAtMs: resolveSessionTimestamp(change.value.updatedAtMs, nowMs),
+        }
+      );
+    case "profile-outbox":
+      return change.value && profileProjection(change.value, nowMs);
+    case "profile-outbox-merge": {
+      const previous = parseAutomatchRecord(
+        "profileGameProjectionOutbox/automatch",
+        value,
+      );
+      const metadata = parseAutomatchRecord(
+        "profileGameProjectionOutbox/automatch",
+        profileProjection(change.value, nowMs),
+      );
+      if (metadata?.status !== "pending")
+        throw new TypeError("invalid-profile-projection-request");
+      const pending = previous?.status === "pending" ? previous : null;
+      const historicalMatches = {
+        ...pending?.historicalMatches,
+        ...change.value.historicalMatches,
+        ...change.historicalMatches,
+      };
+      for (const [matchId, descriptor] of Object.entries(historicalMatches)) {
+        const existing = pending?.historicalMatches[matchId];
+        if (
+          existing &&
+          existing.hostPlayerId === descriptor.hostPlayerId &&
+          existing.guestPlayerId === descriptor.guestPlayerId &&
+          existing.finalizedAtMs === descriptor.finalizedAtMs &&
+          existing.source === descriptor.source &&
+          existing.retryNotBeforeMs !== null &&
+          descriptor.retryNotBeforeMs === null
+        )
+          historicalMatches[matchId] = {
+            ...descriptor,
+            retryNotBeforeMs: existing.retryNotBeforeMs,
+          };
+      }
+      return {
+        ...metadata,
+        historicalMatches,
+        archiveRetry:
+          pending?.requestId === change.value.requestId
+            ? pending.archiveRetry
+            : null,
+      };
+    }
+    default:
+      change satisfies never;
+      throw new TypeError("invalid-session-record-change");
   }
 }
 
@@ -75,8 +187,8 @@ export function createAutomatchMutations(
     return [...writeGuards(), backendGuard()];
   }
 
-  function revisionGuards(
-    mutations: readonly MutationEvidence[],
+  function buildRevisionGuardStatements(
+    mutations: readonly AutomatchRecordMutation[],
   ): D1PreparedStatement[] {
     const keys = new Set<string>();
     return mutations.map(({ current, value }) => {
@@ -103,15 +215,15 @@ export function createAutomatchMutations(
     });
   }
 
-  function commitStatements(
-    mutations: readonly MutationEvidence[],
+  function buildCommitStatements(
+    mutations: readonly AutomatchRecordMutation[],
     nowMs = now(),
   ): D1PreparedStatement[] {
     timestamp(nowMs);
     return [
       ...(writeGuards?.() || []),
       backendGuard(),
-      ...revisionGuards(mutations),
+      ...buildRevisionGuardStatements(mutations),
       ...mutations.map(({ current, value }) => {
         const { table, valueColumn, revisionColumn } = requireRoot(
           current.root,
@@ -125,19 +237,6 @@ export function createAutomatchMutations(
           .bind(current.key, encodeValue(value), current.revision + 1, nowMs);
       }),
     ];
-  }
-
-  function buildRevisionGuardStatements(
-    mutations: readonly AutomatchRecordMutation[],
-  ) {
-    return revisionGuards(mutations);
-  }
-
-  function buildCommitStatements(
-    mutations: readonly AutomatchRecordMutation[],
-    nowMs = now(),
-  ) {
-    return commitStatements(mutations, nowMs);
   }
 
   async function commit(
@@ -157,193 +256,17 @@ export function createAutomatchMutations(
   }
 
   async function prepareChanges(
-    changes: readonly GameSessionChange[],
+    entries: SessionWritePlan["records"],
     nowMs = now(),
     signal?: AbortSignal,
   ): Promise<AutomatchRecordMutation[]> {
     timestamp(nowMs);
-    const groups = new Map<
-      string,
-      { root: AutomatchRoot; key: string; changes: GameSessionChange[] }
-    >();
-    const add = (
-      root: AutomatchRoot,
-      key: string,
-      change: GameSessionChange,
-    ) => {
-      requireKey(key);
-      const identity = `${root}/${key}`;
-      const group = groups.get(identity) || { root, key, changes: [] };
-      group.changes.push(change);
-      groups.set(identity, group);
-    };
-    for (const change of changes) {
-      switch (change.kind) {
-        case "automatch-entry":
-          add("automatch", change.inviteId, change);
-          break;
-        case "telegram-source":
-        case "telegram-source-merge":
-          add("telegramAutomatches", change.inviteId, change);
-          break;
-        case "telegram-outbox":
-          add("telegramProjectionOutbox/automatch", change.inviteId, change);
-          break;
-        case "profile-outbox":
-        case "profile-outbox-merge":
-          add("profileGameProjectionOutbox/automatch", change.inviteId, change);
-          break;
-        case "mutation-receipt":
-          add("gameplayMutationReceipts", change.operationId, change);
-          add("gameplayMutationReceiptExpirations", change.operationId, change);
-      }
-    }
-    const entries = [...groups.values()];
     const snapshots = await readMutationRecords(entries, signal);
-    return entries.map(({ root, changes }, index) => {
+    return entries.map(({ changes }, index) => {
       const current = snapshots[index]!;
       let value: unknown = current.value;
-      for (const planned of changes) {
-        const change = structuredClone(planned);
-        if (change.kind === "mutation-receipt") {
-          const receipt =
-            root === "gameplayMutationReceipts"
-              ? change.value
-              : change.expiration;
-          value = {
-            ...receipt,
-            completedAtMs: resolveSessionTimestamp(
-              receipt.completedAtMs,
-              nowMs,
-            ),
-          };
-        } else if (change.kind === "profile-outbox-merge") {
-          const previous = parseAutomatchRecord(
-            "profileGameProjectionOutbox/automatch",
-            value,
-          );
-          const metadata = parseAutomatchRecord(
-            "profileGameProjectionOutbox/automatch",
-            {
-              ...change.value,
-              sourceUpdatedAtMs: resolveSessionTimestamp(
-                change.value.sourceUpdatedAtMs,
-                nowMs,
-              ),
-              lastQueuedAtMs: resolveSessionTimestamp(
-                change.value.lastQueuedAtMs,
-                nowMs,
-              ),
-            },
-          );
-          if (metadata?.status !== "pending")
-            throw new TypeError("invalid-profile-projection-request");
-          const pending = previous?.status === "pending" ? previous : null;
-          const historicalMatches = {
-            ...pending?.historicalMatches,
-            ...change.value.historicalMatches,
-            ...change.historicalMatches,
-          };
-          for (const [matchId, descriptor] of Object.entries(
-            historicalMatches,
-          )) {
-            const existing = pending?.historicalMatches[matchId];
-            if (
-              existing &&
-              existing.hostPlayerId === descriptor.hostPlayerId &&
-              existing.guestPlayerId === descriptor.guestPlayerId &&
-              existing.finalizedAtMs === descriptor.finalizedAtMs &&
-              existing.source === descriptor.source &&
-              existing.retryNotBeforeMs !== null &&
-              descriptor.retryNotBeforeMs === null
-            )
-              historicalMatches[matchId] = {
-                ...descriptor,
-                retryNotBeforeMs: existing.retryNotBeforeMs,
-              };
-          }
-          value = {
-            ...metadata,
-            historicalMatches,
-            archiveRetry:
-              pending?.requestId === change.value.requestId
-                ? pending.archiveRetry
-                : null,
-          };
-        } else if (change.kind === "telegram-source-merge") {
-          const previous = parseAutomatchRecord("telegramAutomatches", value);
-          value = {
-            ...previous,
-            ...change.value,
-            ...(change.value.updatedAtMs === undefined
-              ? {}
-              : {
-                  updatedAtMs: resolveSessionTimestamp(
-                    change.value.updatedAtMs,
-                    nowMs,
-                  ),
-                }),
-            ...(change.value.generation === undefined
-              ? {}
-              : {
-                  generation: resolveSessionCounter(
-                    change.value.generation,
-                    parseAutomatchRecord("telegramAutomatches", current.value)
-                      ?.generation,
-                  ),
-                }),
-          };
-        } else if (change.kind === "automatch-entry") {
-          value =
-            change.value === null
-              ? null
-              : {
-                  ...change.value,
-                  timestamp: resolveSessionTimestamp(
-                    change.value.timestamp,
-                    nowMs,
-                  ),
-                };
-        } else if (change.kind === "telegram-source") {
-          value = {
-            ...change.value,
-            createdAtMs: resolveSessionTimestamp(
-              change.value.createdAtMs,
-              nowMs,
-            ),
-            updatedAtMs: resolveSessionTimestamp(
-              change.value.updatedAtMs,
-              nowMs,
-            ),
-          };
-        } else if (change.kind === "telegram-outbox") {
-          value =
-            change.value === null
-              ? null
-              : {
-                  ...change.value,
-                  updatedAtMs: resolveSessionTimestamp(
-                    change.value.updatedAtMs,
-                    nowMs,
-                  ),
-                };
-        } else if (change.kind === "profile-outbox") {
-          value =
-            change.value === null
-              ? null
-              : {
-                  ...change.value,
-                  sourceUpdatedAtMs: resolveSessionTimestamp(
-                    change.value.sourceUpdatedAtMs,
-                    nowMs,
-                  ),
-                  lastQueuedAtMs: resolveSessionTimestamp(
-                    change.value.lastQueuedAtMs,
-                    nowMs,
-                  ),
-                };
-        }
-      }
+      for (const change of changes)
+        value = applyChange(change, current.value, value, nowMs);
       return createAutomatchMutation(current, value);
     });
   }

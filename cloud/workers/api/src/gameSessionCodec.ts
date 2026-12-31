@@ -7,6 +7,11 @@ import { isGameSessionMatch } from "@mons/shared/game-sessions";
 import { readMatchCreationInput } from "./matchRecordCodec.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import { canonicalJson, sha256Hex } from "./canonicalJson.ts";
+import type { AutomatchRoot } from "./automatchD1/types.ts";
+import {
+  InviteSourceFailure,
+  type InviteSourcePersistenceChange,
+} from "./inviteSourceD1.ts";
 import type { MatchStateCreation } from "./matchStateTypes.ts";
 import type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
 export {
@@ -39,75 +44,6 @@ export type EncodedSessionChangeValue =
   | ReceiptChange["expiration"]
   | NonNullable<HistoryChanges["historicalMatches"]>[string]
   | string;
-
-export function encodeSessionChanges(
-  changes: readonly GameSessionChange[],
-): Record<string, EncodedSessionChangeValue> {
-  const updates: Record<string, EncodedSessionChangeValue> = {};
-  for (const change of changes) {
-    switch (change.kind) {
-      case "invite-merge":
-        updates[`invites/${change.inviteId}`] = change.value;
-        break;
-      case "invite-fields":
-        for (const [field, value] of Object.entries(change.value))
-          updates[`invites/${change.inviteId}/${field}`] = value;
-        break;
-      case "invite-operation":
-        updates[
-          `invites/${change.inviteId}/automatchOperationIds/${change.loginUid}`
-        ] = change.operationId;
-        break;
-      case "invite-rematches":
-        updates[`invites/${change.inviteId}/${change.role}Rematches`] =
-          change.value;
-        break;
-      case "match-create":
-        updates[`players/${change.playerId}/matches/${change.matchId}`] =
-          change.value;
-        break;
-      case "automatch-entry":
-        updates[`automatch/${change.inviteId}`] = change.value;
-        break;
-      case "telegram-source":
-        updates[`telegramAutomatches/${change.inviteId}`] = change.value;
-        break;
-      case "telegram-source-merge":
-        for (const [field, value] of Object.entries(change.value))
-          updates[`telegramAutomatches/${change.inviteId}/${field}`] = value;
-        break;
-      case "telegram-outbox":
-        updates[`telegramProjectionOutbox/automatch/${change.inviteId}`] =
-          change.value;
-        break;
-      case "profile-outbox":
-        updates[`profileGameProjectionOutbox/automatch/${change.inviteId}`] =
-          change.value;
-        break;
-      case "profile-outbox-merge":
-        for (const [field, value] of Object.entries(change.value)) {
-          if (field === "historicalMatches") continue;
-          updates[
-            `profileGameProjectionOutbox/automatch/${change.inviteId}/${field}`
-          ] = value;
-        }
-        for (const [matchId, value] of Object.entries(
-          change.historicalMatches || {},
-        ))
-          updates[
-            `profileGameProjectionOutbox/automatch/${change.inviteId}/historicalMatches/${matchId}`
-          ] = value;
-        break;
-      case "mutation-receipt":
-        updates[`gameplayMutationReceipts/${change.operationId}`] =
-          change.value;
-        updates[`gameplayMutationReceiptExpirations/${change.operationId}`] =
-          change.expiration;
-        break;
-    }
-  }
-  return updates;
-}
 
 const GAME_SESSION_CREATION_FIELD = "sessionCreation";
 const GAME_SESSION_TRANSITION_FIELD = "sessionTransition";
@@ -148,42 +84,116 @@ export function gameSessionOperationResource(operationId: string): string {
   return `gameplay-operation:${operationId}`;
 }
 
-export function sessionLayout(changes: readonly GameSessionChange[]): {
+export type SessionRecordChange =
+  | Exclude<
+      GameSessionChange,
+      { kind: `invite-${string}` | "match-create" | "mutation-receipt" }
+    >
+  | {
+      kind: "mutation-receipt";
+      value: ReceiptChange["value"] | ReceiptChange["expiration"];
+    };
+type RecordGroup = {
+  root: AutomatchRoot;
+  key: string;
+  changes: SessionRecordChange[];
+};
+type MatchUpdate = { path: string; value: MatchCreationRecord };
+type RecordPlan = {
+  records: readonly RecordGroup[];
+  resources: readonly string[];
+};
+export type SessionTransitionPlan = RecordPlan & {
+  kind: "transition";
   inviteId: string;
+  inviteChanges: readonly InviteSourcePersistenceChange[];
   inviteUpdates: JsonRecord;
-  matchUpdates: { path: string; value: MatchCreationRecord }[];
-  operationResources: string[];
-} {
+  matchUpdates: readonly MatchUpdate[];
+  expectedFields: readonly string[];
+};
+export type SessionWritePlan =
+  (RecordPlan & { kind: "direct" }) | SessionTransitionPlan;
+
+type SessionUpdates = Record<string, EncodedSessionChangeValue>;
+
+function encodeRecord(
+  updates: SessionUpdates,
+  path: string,
+  change: SessionRecordChange,
+) {
+  if (change.kind === "profile-outbox-merge") {
+    for (const [field, value] of Object.entries(change.value))
+      if (field !== "historicalMatches") updates[`${path}/${field}`] = value;
+    for (const [id, value] of Object.entries(change.historicalMatches ?? {}))
+      updates[`${path}/historicalMatches/${id}`] = value;
+  } else if (change.kind === "telegram-source-merge") {
+    for (const [field, value] of Object.entries(change.value))
+      updates[`${path}/${field}`] = value;
+  } else updates[path] = change.value;
+}
+
+function collectSessionChanges(
+  changes: readonly GameSessionChange[],
+  legacy?: SessionUpdates,
+) {
+  const updates: SessionUpdates = legacy ?? {};
+  const groups = new Map<string, RecordGroup>();
   const inviteIds = new Set<string>();
+  const resources = new Set<string>();
+  const inviteChanges: InviteSourcePersistenceChange[] = [];
   const inviteUpdates: JsonRecord = {};
-  const matchUpdates: { path: string; value: MatchCreationRecord }[] = [];
-  const operationResources: string[] = [];
-  let canonicalChanges = 0;
-  const paths = Object.keys(encodeSessionChanges(changes));
-  for (const path of paths) {
-    pathParts(path);
-    if (paths.some((other) => other !== path && path.startsWith(`${other}/`)))
-      fail("overlapping-updates");
+  const matchUpdates: MatchUpdate[] = [];
+  const matchIds: string[] = [];
+
+  function add(root: AutomatchRoot, key: string, change: SessionRecordChange) {
+    const path = `${root}/${key}`;
+    const group = groups.get(path);
+    if (group) group.changes.push(change);
+    else groups.set(path, { root, key, changes: [change] });
+    if (legacy) encodeRecord(legacy, path, change);
   }
+
   for (const change of changes) {
-    if ("inviteId" in change) inviteIds.add(change.inviteId);
+    if ("inviteId" in change) {
+      inviteIds.add(change.inviteId);
+      resources.add(change.inviteId);
+    }
     switch (change.kind) {
       case "invite-merge":
       case "invite-fields":
         if (!record(change.value)) fail("invalid-invite-write");
+        if (change.kind === "invite-merge")
+          updates[`invites/${change.inviteId}`] = change.value;
         for (const [field, value] of Object.entries(change.value)) {
           if (!isSafeRecordKey(field)) fail("invalid-invite-field");
           inviteUpdates[field] = value;
+          if (change.kind === "invite-fields")
+            updates[`invites/${change.inviteId}/${field}`] = value;
         }
+        inviteChanges.push({ inviteId: change.inviteId, value: change.value });
         break;
-      case "invite-operation":
-        inviteUpdates[`automatchOperationIds/${change.loginUid}`] =
-          change.operationId;
+      case "invite-operation": {
+        const field = `automatchOperationIds/${change.loginUid}`;
+        updates[`invites/${change.inviteId}/${field}`] = change.operationId;
+        inviteUpdates[field] = change.operationId;
+        inviteChanges.push({
+          inviteId: change.inviteId,
+          value: {},
+          operationIds: { [change.loginUid]: change.operationId },
+        });
         break;
-      case "invite-rematches":
-        inviteUpdates[`${change.role}Rematches`] = change.value;
+      }
+      case "invite-rematches": {
+        const field = `${change.role}Rematches`;
+        updates[`invites/${change.inviteId}/${field}`] = change.value;
+        inviteUpdates[field] = change.value;
+        inviteChanges.push({
+          inviteId: change.inviteId,
+          value: { [field]: change.value },
+        });
         break;
-      case "match-create":
+      }
+      case "match-create": {
         if (
           !record(change.value) ||
           typeof change.value.fen !== "string" ||
@@ -191,41 +201,77 @@ export function sessionLayout(changes: readonly GameSessionChange[]): {
           Object.hasOwn(change.value, GAME_SESSION_CREATION_FIELD)
         )
           fail("unsupported-effect");
-        matchUpdates.push({
-          path: `players/${change.playerId}/matches/${change.matchId}`,
-          value: change.value,
-        });
-        break;
-      case "mutation-receipt": {
-        operationResources.push(
-          gameSessionOperationResource(change.operationId),
-        );
-        const receipt = change.value;
-        if (record(receipt)) {
-          if (typeof receipt.inviteId === "string")
-            inviteIds.add(receipt.inviteId);
-          else if (
-            record(receipt.response) &&
-            typeof receipt.response.inviteId === "string"
-          )
-            inviteIds.add(receipt.response.inviteId);
-        }
-        canonicalChanges++;
+        const path = `players/${change.playerId}/matches/${change.matchId}`;
+        updates[path] = change.value;
+        matchIds.push(change.matchId);
+        matchUpdates.push({ path, value: change.value });
         break;
       }
       case "automatch-entry":
+        add("automatch", change.inviteId, change);
+        break;
       case "telegram-source":
       case "telegram-source-merge":
+        add("telegramAutomatches", change.inviteId, change);
+        break;
       case "telegram-outbox":
+        add("telegramProjectionOutbox/automatch", change.inviteId, change);
+        break;
       case "profile-outbox":
       case "profile-outbox-merge":
-        canonicalChanges++;
+        add("profileGameProjectionOutbox/automatch", change.inviteId, change);
         break;
+      case "mutation-receipt": {
+        const { kind, operationId, value, expiration } = change;
+        add("gameplayMutationReceipts", operationId, { kind, value });
+        add("gameplayMutationReceiptExpirations", operationId, {
+          kind,
+          value: expiration,
+        });
+        resources.add(gameSessionOperationResource(operationId));
+        const id = value.inviteId ?? value.response?.inviteId;
+        if (typeof id === "string") inviteIds.add(id);
+        break;
+      }
       default:
+        change satisfies never;
         fail("unsupported-effect");
     }
   }
-  if (inviteIds.size !== 1 || !canonicalChanges) fail("invalid-scope");
+  return {
+    groups,
+    updates,
+    resources: [...resources],
+    inviteIds,
+    inviteChanges,
+    inviteUpdates,
+    matchIds,
+    matchUpdates,
+  };
+}
+
+export function encodeSessionChanges(changes: readonly GameSessionChange[]) {
+  const updates: SessionUpdates = {};
+  collectSessionChanges(changes, updates);
+  return updates;
+}
+
+function validateTransition({
+  groups,
+  updates,
+  inviteIds,
+  inviteUpdates,
+  matchIds,
+}: ReturnType<typeof collectSessionChanges>) {
+  for (const [path, group] of groups)
+    for (const change of group.changes) encodeRecord(updates, path, change);
+  for (const path of Object.keys(updates)) {
+    pathParts(path);
+    for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
+      if (Object.hasOwn(updates, path.slice(0, i))) fail("overlapping-updates");
+    }
+  }
+  if (inviteIds.size !== 1 || !groups.size) fail("invalid-scope");
   const inviteId = [...inviteIds][0]!;
   if (!isSafeRecordKey(inviteId)) fail("invalid-invite");
   for (const field of Object.keys(inviteUpdates)) {
@@ -244,25 +290,56 @@ export function sessionLayout(changes: readonly GameSessionChange[]): {
     )
       fail("reserved-invite-field");
   }
-  for (const change of changes) {
-    if (change.kind !== "match-create") continue;
+  for (const matchId of matchIds) {
     if (
-      change.matchId !== inviteId &&
+      matchId !== inviteId &&
       !(
-        change.matchId.startsWith(inviteId) &&
-        /^[1-9]\d*$/.test(change.matchId.slice(inviteId.length))
+        matchId.startsWith(inviteId) &&
+        /^[1-9]\d*$/.test(matchId.slice(inviteId.length))
       )
     )
       fail("match-outside-invite");
   }
-  return { inviteId, inviteUpdates, matchUpdates, operationResources };
+  return inviteId;
+}
+
+export function planSessionWrite(
+  changes: readonly GameSessionChange[],
+): SessionWritePlan {
+  const batch = collectSessionChanges(structuredClone(changes));
+  const { inviteChanges, inviteUpdates, matchUpdates, resources } = batch;
+  const records = [...batch.groups.values()];
+  if (!inviteChanges.length && !matchUpdates.length)
+    return { kind: "direct", records, resources };
+  if (inviteChanges.length && !records.length)
+    throw new InviteSourceFailure("invite-source-transition-required");
+  const inviteId = validateTransition(batch);
+  if (!inviteChanges.length) inviteChanges.push({ inviteId, value: {} });
+  const expectedFields = [
+    ...new Set([
+      "hostId",
+      "guestId",
+      "eventOwned",
+      "eventId",
+      ...Object.keys(inviteUpdates),
+    ]),
+  ];
+  return {
+    kind: "transition",
+    records,
+    inviteId,
+    inviteChanges,
+    inviteUpdates,
+    matchUpdates,
+    resources,
+    expectedFields,
+  };
 }
 
 export function decodeSessionMatchCreation(
   creation: StoredSessionMatchCreation,
 ): MatchStateCreation {
-  const evidence = creation;
-  const [root, playerId, matches, matchId, extra] = pathParts(evidence.path);
+  const [root, playerId, matches, matchId, extra] = pathParts(creation.path);
   if (
     root !== "players" ||
     !playerId ||
@@ -274,13 +351,13 @@ export function decodeSessionMatchCreation(
   return {
     playerId,
     matchId,
-    value: readMatchCreationInput(evidence.value),
-    marker: evidence.marker,
+    value: readMatchCreationInput(creation.value),
+    marker: creation.marker,
   };
 }
 
 export async function encodeSessionMatchCreations(
-  updates: readonly { path: string; value: MatchCreationRecord }[],
+  updates: readonly MatchUpdate[],
   transitionId: string,
   contentDigest: string,
   createdAtMs: number,
@@ -292,7 +369,7 @@ export async function encodeSessionMatchCreations(
       if (!isGameSessionMatch(value)) fail("invalid-match-creation");
       return {
         path,
-        value: structuredClone(value),
+        value,
         marker: await digest({ transitionId, path, digest: contentDigest }),
       };
     }),

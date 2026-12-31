@@ -34,7 +34,10 @@ import type {
 import type { MatchStatePort } from "../src/repositoryContracts.ts";
 import type { StateRepository } from "../test/stateRepositoryTestTypes.ts";
 import { createTypedGameSessionPort } from "../src/gameSessionRecordAdapter.ts";
-import { encodeSessionChanges } from "../src/gameSessionCodec.ts";
+import {
+  encodeSessionChanges,
+  planSessionWrite,
+} from "../src/gameSessionCodec.ts";
 import {
   decideAutomatchProfileOutboxCompletion,
   parseAutomatchProfileGameProjectionOutbox,
@@ -42,6 +45,15 @@ import {
 import { parseAutomatchTelegramProjectionOutbox } from "../src/telegramProjectionOutbox.ts";
 import { recoveryRecordPageFixture } from "./recoveryScanPageFixture.ts";
 import { sessionValueOperationFixture } from "./sessionValueOperationFixture.ts";
+
+export function sessionTransitionFixture(
+  changes: readonly GameSessionChange[],
+) {
+  const plan = planSessionWrite(changes);
+  if (plan.kind !== "transition")
+    throw new Error("expected-session-transition");
+  return plan;
+}
 
 export function legacySessionChanges(
   updates: Record<string, unknown>,

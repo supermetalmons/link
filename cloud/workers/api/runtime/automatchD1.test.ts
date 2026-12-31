@@ -1,3 +1,4 @@
+import { planSessionWrite } from "../src/gameSessionCodec.ts";
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import {
@@ -408,7 +409,7 @@ describe("D1 automatch state", () => {
       },
     });
     const prepared = await store.prepareChanges(
-      [
+      planSessionWrite([
         {
           kind: "telegram-source-merge",
           inviteId: "invite",
@@ -440,7 +441,7 @@ describe("D1 automatch state", () => {
             },
           },
         },
-      ],
+      ]).records,
       500,
     );
     expect(await store.commit(prepared)).toBe(true);
@@ -472,11 +473,13 @@ describe("D1 automatch state", () => {
     const { store } = await writableStore();
     await store.patchRoot({ "telegramAutomatches/invite": { generation: 5 } });
     const prepared = await store.prepareChanges(
-      [2, 4].map((increment) => ({
-        kind: "telegram-source-merge" as const,
-        inviteId: "invite",
-        value: { generation: { kind: "increment", delta: increment } },
-      })),
+      planSessionWrite(
+        [2, 4].map((increment) => ({
+          kind: "telegram-source-merge" as const,
+          inviteId: "invite",
+          value: { generation: { kind: "increment", delta: increment } },
+        })),
+      ).records,
       500,
     );
     expect(prepared).toHaveLength(1);
@@ -491,18 +494,20 @@ describe("D1 automatch state", () => {
   it("preloads each physical record once in one primary batch and preserves mutation order", async () => {
     const observed = observeMutationReads();
     const prepared = await observed.store.prepareChanges(
-      legacySessionChanges({
-        "telegramAutomatches/shared": { generation: 2 },
-        "gameplayMutationReceipts/shared": {
-          completedAtMs: { kind: "timestamp" },
-        },
-        "gameplayMutationReceiptExpirations/shared": {
-          completedAtMs: { kind: "timestamp" },
-        },
-        "automatch/shared": { uid: "host" },
-        "telegramAutomatches/shared/lifecycle": "pending",
-        "telegramAutomatches/shared/updatedAtMs": { kind: "timestamp" },
-      }),
+      planSessionWrite(
+        legacySessionChanges({
+          "telegramAutomatches/shared": { generation: 2 },
+          "gameplayMutationReceipts/shared": {
+            completedAtMs: { kind: "timestamp" },
+          },
+          "gameplayMutationReceiptExpirations/shared": {
+            completedAtMs: { kind: "timestamp" },
+          },
+          "automatch/shared": { uid: "host" },
+          "telegramAutomatches/shared/lifecycle": "pending",
+          "telegramAutomatches/shared/updatedAtMs": { kind: "timestamp" },
+        }),
+      ).records,
       500,
     );
     expect(observed.sessions).toEqual(["first-primary"]);
@@ -564,10 +569,12 @@ describe("D1 automatch state", () => {
     });
     await store.patchRoot({ "gameplayMutationReceipts/operation": null });
     const prepared = await store.prepareChanges(
-      legacySessionChanges({
-        "gameplayMutationReceipts/operation": { completedAtMs: 20 },
-        "gameplayMutationReceiptExpirations/operation": { completedAtMs: 20 },
-      }),
+      planSessionWrite(
+        legacySessionChanges({
+          "gameplayMutationReceipts/operation": { completedAtMs: 20 },
+          "gameplayMutationReceiptExpirations/operation": { completedAtMs: 20 },
+        }),
+      ).records,
     );
     expect(prepared.map(({ current }) => current)).toEqual([
       {
@@ -610,11 +617,15 @@ describe("D1 automatch state", () => {
         "gameplayMutationReceiptExpirations/operation": { completedAtMs: 10 },
       });
       const prepared = await store.prepareChanges(
-        legacySessionChanges({
-          "automatch/invite": { uid: "host" },
-          "gameplayMutationReceipts/operation": { completedAtMs: 20 },
-          "gameplayMutationReceiptExpirations/operation": { completedAtMs: 20 },
-        }),
+        planSessionWrite(
+          legacySessionChanges({
+            "automatch/invite": { uid: "host" },
+            "gameplayMutationReceipts/operation": { completedAtMs: 20 },
+            "gameplayMutationReceiptExpirations/operation": {
+              completedAtMs: 20,
+            },
+          }),
+        ).records,
       );
       await store.patchRoot({ [`${root}/operation`]: { completedAtMs: 30 } });
       expect(await store.commit(prepared)).toBe(false);
@@ -636,13 +647,17 @@ describe("D1 automatch state", () => {
 
   it("does no database work for an empty preload or a canceled mutation", async () => {
     const observed = observeMutationReads();
-    expect(await observed.store.prepareChanges([])).toEqual([]);
+    expect(
+      await observed.store.prepareChanges(planSessionWrite([]).records),
+    ).toEqual([]);
     const controller = new AbortController();
     const reason = new Error("mutation-canceled");
     controller.abort(reason);
     await expect(
       observed.store.prepareChanges(
-        [{ kind: "automatch-entry", inviteId: "invite", value: null }],
+        planSessionWrite([
+          { kind: "automatch-entry", inviteId: "invite", value: null },
+        ]).records,
         nowMs,
         controller.signal,
       ),
@@ -658,7 +673,9 @@ describe("D1 automatch state", () => {
     const observed = observeMutationReads(() => controller.abort(reason));
     await expect(
       observed.store.prepareChanges(
-        legacySessionChanges({ "automatch/invite": { uid: "host" } }),
+        planSessionWrite(
+          legacySessionChanges({ "automatch/invite": { uid: "host" } }),
+        ).records,
         nowMs,
         controller.signal,
       ),

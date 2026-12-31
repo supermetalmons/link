@@ -186,6 +186,35 @@ describe("automatch persistence integration", () => {
     ).toBe(0);
   });
 
+  it("allows direct writes across invites but rejects the same batch in an invite transition", async () => {
+    const { client } = persistence(memoryState().client);
+    const other = `${fixtureInviteId}-other`;
+    const changes = legacySessionChanges({
+      [`automatch/${fixtureInviteId}`]: { uid: "host" },
+      [`automatch/${other}`]: { uid: "other" },
+    });
+    await expect(
+      client.commitSessionChanges([
+        ...changes,
+        {
+          kind: "invite-merge",
+          inviteId: fixtureInviteId,
+          value: inviteDocumentFixture({ hostId: "host" }),
+        },
+      ]),
+    ).rejects.toThrow("invalid-scope");
+    expect(await client.readAutomatchEntry(fixtureInviteId)).toBeNull();
+    expect(await client.readAutomatchEntry(other)).toBeNull();
+
+    await client.commitSessionChanges(changes);
+    expect(await client.readAutomatchEntry(fixtureInviteId)).toMatchObject({
+      uid: "host",
+    });
+    expect(await client.readAutomatchEntry(other)).toMatchObject({
+      uid: "other",
+    });
+  });
+
   it("releases the invite before waiting for a slow notification", async () => {
     const notificationStarted = Promise.withResolvers<void>();
     const finishNotification = Promise.withResolvers<void>();
@@ -372,6 +401,26 @@ describe("automatch persistence integration", () => {
     ).rejects.toThrow("connection-lost");
     await locks.release(lock, "owner");
     expect(notifications).toEqual([]);
+    const other = `${fixtureInviteId}-other`;
+    for (const reserved of [
+      { [`automatch/${fixtureInviteId}`]: null },
+      {
+        [`gameplayMutationReceipts/${lock.operationId}`]: {
+          inviteId: other,
+          operationId: lock.operationId,
+        },
+      },
+    ]) {
+      await expect(
+        runtime.client.commitSessionChanges(
+          legacySessionChanges({
+            [`automatch/${other}`]: { uid: "other" },
+            ...reserved,
+          }),
+        ),
+      ).rejects.toThrow("CHECK constraint failed");
+      expect(await runtime.client.readAutomatchEntry(other)).toBeNull();
+    }
     const match = raw.values.get(
       `players/host/matches/${fixtureInviteId}`,
     ) as Record<string, unknown>;

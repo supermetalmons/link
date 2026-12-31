@@ -7,6 +7,7 @@ import { canonicalAutomatchFixture } from "../test/automatchRecordFixture.ts";
 import { createLegacyInviteSourceD1Store as createInviteSourceD1Store } from "../test/legacyInviteSourceFixture.ts";
 import {
   legacySessionChanges,
+  sessionTransitionFixture,
   matchTestPort,
 } from "../test/gameSessionTestPorts.ts";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -48,6 +49,14 @@ let MATCH_PATH = `players/${HOST}/matches/${INVITE}`;
 let INVITE_PATH = `invites/${INVITE}`;
 let fixtureIndex = 0;
 const SERVER_TIMESTAMP = { ".sv": "timestamp" };
+
+function setFixtureIds(id: string) {
+  INVITE = `auto-transition-${id}`;
+  HOST = `host-transition-${id}`;
+  OPERATION = `operation-transition-${id}`;
+  MATCH_PATH = `players/${HOST}/matches/${INVITE}`;
+  INVITE_PATH = `invites/${INVITE}`;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -202,11 +211,16 @@ function coordinator(
   });
   return {
     ...transitions,
-    commit: (
+    commit: async (
       updates: Record<string, unknown>,
       leases: readonly GameSessionLeaseProof[],
       signal?: AbortSignal,
-    ) => transitions.commit(legacySessionChanges(updates), leases, signal),
+    ) =>
+      transitions.commit(
+        sessionTransitionFixture(legacySessionChanges(updates)),
+        leases,
+        signal,
+      ),
   };
 }
 
@@ -284,12 +298,7 @@ describe("recoverable D1 game-session transitions", () => {
   });
 
   beforeEach(async () => {
-    fixtureIndex++;
-    INVITE = `auto-transition-${fixtureIndex}`;
-    HOST = `host-transition-${fixtureIndex}`;
-    OPERATION = `operation-transition-${fixtureIndex}`;
-    MATCH_PATH = `players/${HOST}/matches/${INVITE}`;
-    INVITE_PATH = `invites/${INVITE}`;
+    setFixtureIds(String(++fixtureIndex));
     await resetMatchPresentationTestState(
       db,
       testEnv.TEST_D1_MIGRATIONS,
@@ -321,6 +330,7 @@ describe("recoverable D1 game-session transitions", () => {
 
   describe("D1 invite source", () => {
     it("persists the exact canonical transition identity and creation marker", async () => {
+      setFixtureIds("canonical");
       const state = new MemoryStateRepository();
       await activateInviteSource(state);
       await coordinator(state, {
@@ -333,7 +343,12 @@ describe("recoverable D1 game-session transitions", () => {
       const payload = JSON.parse(raw!);
       expect(payload.version).toBe(3);
       expect(payload.inviteId).toBe(INVITE);
-      expect(payload.operationDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(payload.operationDigest).toBe(
+        "a68db02d531da28d11667a471a6908ea648347833ae27c7930a84fc460fd1d40",
+      );
+      expect(payload.creations[0]!.marker).toBe(
+        "88602ca61611e213e4ef7b40939d1719d1e3984a665976f9897b954858ea0077",
+      );
       expect(payload.creations[0]!.marker).toBe(
         ((await state.getPath(MATCH_PATH)) as Record<string, unknown>)
           .sessionCreation,
@@ -1203,11 +1218,14 @@ describe("recoverable D1 game-session transitions", () => {
     const state = new MemoryStateRepository();
     const store = createAutomatchD1Store(db, { writeGuards: () => [] });
     const outboxPath = `profileGameProjectionOutbox/automatch/${INVITE}`;
-    await store.patchRoot({ [outboxPath]: { requestId: "older" } });
+    const entryPath = `automatch/${INVITE}`;
+    await store.patchRoot({
+      [outboxPath]: { requestId: "older" },
+      [entryPath]: { uid: "initial-owner" },
+    });
     let nowMs = NOW;
     let preparations = 0;
     let ids = 0;
-    let inviteReads = 0;
     const notifications: string[] = [];
     await coordinator(state, {
       now: () => nowMs,
@@ -1219,6 +1237,7 @@ describe("recoverable D1 game-session transitions", () => {
       store: interleavePreparations(store, async (attempt) => {
         preparations = attempt;
         if (attempt !== 1) return;
+        await store.patchRoot({ [entryPath]: { uid: "new-owner" } });
         await store.transactPath(outboxPath, () => ({
           value: null,
           decision: "cleared",
@@ -1228,7 +1247,6 @@ describe("recoverable D1 game-session transitions", () => {
     }).commit(createUpdates(), await leases());
     expect(preparations).toBe(2);
     expect(ids).toBe(1);
-    expect(inviteReads).toBe(0);
     expect(notifications).toEqual([INVITE]);
     const payloadJson = await db
       .prepare(
@@ -1237,6 +1255,9 @@ describe("recoverable D1 game-session transitions", () => {
       .first<string>("payload_json");
     const payload = JSON.parse(payloadJson!);
     expect(payload.createdAtMs).toBe(NOW);
+    expect(payload.resources).toContain("automatch-login:new-owner");
+    expect(payload.resources).toContain(`automatch-login:${HOST}`);
+    expect(payload.resources).not.toContain("automatch-login:initial-owner");
     expect(payload.mutations).toContainEqual({
       current: {
         root: "profileGameProjectionOutbox/automatch",

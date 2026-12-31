@@ -26,6 +26,7 @@ import {
 } from "./gameSessionTransitions.ts";
 import type { GameSessionMutationLockStore } from "./gameplayCoordinationD1.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
+import { planSessionWrite } from "./gameSessionCodec.ts";
 import type { RawGameSessionPort } from "./gameSessionContracts.ts";
 import { createTypedGameSessionPort } from "./gameSessionRecordAdapter.ts";
 import {
@@ -181,6 +182,23 @@ export function createAutomatchPersistence(
     }
   };
 
+  const transitions = (
+    admission: AutomatchWriteAdmission,
+    inviteAdmission: InviteSourceAdmission,
+  ) =>
+    createGameSessionTransitions({
+      db,
+      state: raw,
+      store,
+      now,
+      onCommitted: notifyCommitted,
+      ...(prepareMatchPresentations === undefined
+        ? {}
+        : { prepareMatchPresentations }),
+      writeGuards: () => automatchAdmissionGuardStatements(db, admission),
+      inviteAdmission,
+    });
+
   const recoverResources = async (
     keys: readonly string[],
     signal?: AbortSignal,
@@ -207,20 +225,9 @@ export function createAutomatchPersistence(
     return write(
       "session-transition-recovery",
       async (admission, inviteAdmission) => {
-        const transitions = createGameSessionTransitions({
-          db,
-          state: raw,
-          store,
-          now,
-          onCommitted: notifyCommitted,
-          ...(prepareMatchPresentations === undefined
-            ? {}
-            : { prepareMatchPresentations }),
-          writeGuards: () => automatchAdmissionGuardStatements(db, admission),
-          inviteAdmission,
-        });
+        const coordinator = transitions(admission, inviteAdmission);
         for (const { resource_key } of pending!.results) {
-          await transitions.recoverResource(resource_key, signal);
+          await coordinator.recoverResource(resource_key, signal);
         }
         return true;
       },
@@ -257,20 +264,24 @@ export function createAutomatchPersistence(
       return snapshot.value;
     }
   };
+  const guardedStore = (
+    admission: AutomatchWriteAdmission,
+    resources: readonly string[],
+  ) =>
+    createAutomatchD1Store(db, {
+      now,
+      writeGuards: () => [
+        ...automatchAdmissionGuardStatements(db, admission),
+        ...gameSessionResourceGuardStatements(db, resources),
+      ],
+    });
   const withProjectionWrite = <T>(
     inviteId: string,
     operation: (guarded: AutomatchD1Store) => Promise<T>,
   ): Promise<T> =>
-    write("automatch-persistence-transaction", async (admission) => {
-      const guarded = createAutomatchD1Store(db, {
-        now,
-        writeGuards: () => [
-          ...automatchAdmissionGuardStatements(db, admission),
-          ...gameSessionResourceGuardStatements(db, [inviteId]),
-        ],
-      });
-      return operation(guarded);
-    });
+    write("automatch-persistence-transaction", (admission) =>
+      operation(guardedStore(admission, [inviteId])),
+    );
   const rawClient: RawGameSessionPort = {
     claimAutomatchProfileOutbox: (
       inviteId,
@@ -399,59 +410,23 @@ export function createAutomatchPersistence(
       write(
         "automatch-persistence-patch",
         async (admission, inviteAdmission) => {
-          const guards = () => automatchAdmissionGuardStatements(db, admission);
-          if (
-            changes.some((change) => change.kind.startsWith("invite-")) &&
-            !changes.some(
-              (change) =>
-                !change.kind.startsWith("invite-") &&
-                change.kind !== "match-create",
-            )
-          )
-            throw new InviteSourceFailure("invite-source-transition-required");
-          if (
-            changes.some(
-              (change) =>
-                change.kind.startsWith("invite-") ||
-                change.kind === "match-create",
-            )
-          ) {
-            return createGameSessionTransitions({
-              db,
-              state: raw,
-              store,
-              now,
-              onCommitted: notifyCommitted,
-              ...(prepareMatchPresentations === undefined
-                ? {}
-                : { prepareMatchPresentations }),
-              writeGuards: guards,
-              inviteAdmission,
-            }).commit(changes, [...held.values()], signal);
-          }
-          const resources = changes.map((change) =>
-            change.kind === "mutation-receipt"
-              ? `gameplay-operation:${change.operationId}`
-              : "inviteId" in change
-                ? change.inviteId
-                : "",
-          );
-          const guarded = createAutomatchD1Store(db, {
-            now,
-            writeGuards: () => [
-              ...guards(),
-              ...gameSessionResourceGuardStatements(db, resources),
-            ],
-          });
+          signal?.throwIfAborted();
+          const plan = planSessionWrite(changes);
+          if (plan.kind === "transition")
+            return transitions(admission, inviteAdmission).commit(
+              plan,
+              [...held.values()],
+              signal,
+            );
+          const guarded = guardedStore(admission, plan.resources);
           const nowMs = now();
           for (let attempt = 0; attempt < 25; attempt++) {
-            if (
-              await guarded.commit(
-                await guarded.prepareChanges(changes, nowMs, signal),
-                signal,
-              )
-            )
-              return;
+            const mutations = await guarded.prepareChanges(
+              plan.records,
+              nowMs,
+              signal,
+            );
+            if (await guarded.commit(mutations, signal)) return;
           }
           throw new Error("automatch-patch-contention");
         },
@@ -512,18 +487,7 @@ export function createAutomatchPersistence(
       );
       if (!due) return { recovered: 0, failed: 0 };
       return write("session-transition-sweep", (admission, inviteAdmission) =>
-        createGameSessionTransitions({
-          db,
-          state: raw,
-          store,
-          now,
-          onCommitted: notifyCommitted,
-          ...(prepareMatchPresentations === undefined
-            ? {}
-            : { prepareMatchPresentations }),
-          writeGuards: () => automatchAdmissionGuardStatements(db, admission),
-          inviteAdmission,
-        }).sweep(limit),
+        transitions(admission, inviteAdmission).sweep(limit),
       );
     },
     decorateLocks(

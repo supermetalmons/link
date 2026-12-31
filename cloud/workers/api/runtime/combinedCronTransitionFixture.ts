@@ -1,3 +1,4 @@
+import { sessionTransitionFixture } from "../test/gameSessionTestPorts.ts";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import { eventDraftFixture } from "../test/transitionIntentFixture.ts";
@@ -163,7 +164,7 @@ async function seedGameSessionTransitions(env: Env, nowMs: number) {
       });
       await expect(
         transitions.commit(
-          [
+          sessionTransitionFixture([
             {
               kind: "invite-rematches",
               inviteId,
@@ -192,7 +193,7 @@ async function seedGameSessionTransitions(env: Env, nowMs: number) {
               },
               expiration: { schemaVersion: 1, completedAtMs: createdAtMs },
             },
-          ],
+          ]),
           [{ lockId: inviteId, ownerId: "cron-transition-owner", operationId }],
         ),
       ).rejects.toThrow("cron-transition-fixture-interrupted");
