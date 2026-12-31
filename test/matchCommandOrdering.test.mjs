@@ -448,6 +448,22 @@ for (const [claim, finished] of [
   });
 }
 
+test("an unsupported saved close cannot prevent resignation", async (t) => {
+  const h = harness();
+  t.after(() => h.instance.detachFromMatchSession());
+  await h.connect();
+  const key = rematchEndDeliveryStorageKey({
+    loginUid: "login",
+    inviteId: "invite",
+  });
+  const value = JSON.stringify({ version: 2, record: {} });
+  h.records.set(key, value);
+  assert.equal(h.instance.surrender(), true);
+  await settle();
+  assert.equal(h.events.surrenders.length, 1);
+  assert.equal(h.records.get(key), value);
+});
+
 for (const action of ["End Match", "Play Again"]) {
   const end = action === "End Match";
   /** @param {import("node:test").TestContext} t @param {Parameters<typeof harness>[0] & {offline?: boolean, socket?: boolean, replaceSession?: boolean}} [options] */
@@ -567,74 +583,94 @@ for (const action of ["End Match", "Play Again"]) {
     assert.deepEqual(h.events.errors, []);
   });
 
-  test(
-    `${action} waits for a verified result when a move reports a finish before resignation`,
-    { expectFailure: /unnecessary surrender/ },
-    async (t) => {
-      const move = Promise.withResolvers();
-      const result = Promise.withResolvers();
-      const h = harness({
-        submitMove: async () => move.promise,
-        surrender: async () => {
-          throw new Error("match-surrender-blocked");
-        },
-      });
-      t.after(() => h.instance.detachFromMatchSession());
-      await h.connect();
-      const pair = required(h.board()?.snapshot);
-      const request = t.mock.method(
-        h.services,
-        end ? "endRematchViaApi" : "proposeRematchViaApi",
-      );
-      const created = t.mock.method(
-        h.services,
-        "didJustCreateRematchProposalSuccessfully",
-      );
-      h.services.readGameBootstrapViaApi = () => new Promise(() => {});
-      h.services.readMatchSyncViaApi = async () => {
-        await result.promise;
-        return {
-          ok: true,
-          snapshot: {
-            ...pair,
-            revision: 2,
-            guestMatch: { ...required(pair.guestMatch), status: "surrendered" },
-          },
-        };
+  if (end)
+    test("a failed close lookup after a successful resignation preserves the End Match request", async (t) => {
+      const h = await queue(t);
+      const { operationId } = required(h.pendingEnd());
+      const { getItem } = h.storage;
+      h.storage.getItem = (key) => {
+        if (!key.includes("pending-rematch-ends:")) return getItem(key);
+        h.storage.getItem = getItem;
+        throw new Error("storage-unavailable");
       };
-      const opening = whiteOpening(["l10,5;l9,4"]);
-      h.instance.sendMove(opening.flatMovesString, opening.fen, "invite");
-      assert.equal(h.instance.surrender(), true);
-      const completion = h.instance.finishMatch();
+      h.receipt.resolve(undefined);
+      await h.completion;
+      await settle();
+      h.wake();
+      await settle();
+      assert.equal(h.events.surrenders.length, 1);
+      assert.equal(h.request.mock.callCount(), 1);
       assert.equal(
-        end
-          ? h.instance.sendEndMatchIndicator()
-          : h.instance.sendRematchProposal(),
-        true,
+        h.request.mock.calls[0]?.arguments[0].operationId,
+        operationId,
       );
-      move.reject(new Error("match-move-finished"));
-      await settle();
-      assert.equal(request.mock.callCount(), 0);
-      if (end) assert.equal(h.pendingEnd()?.afterSurrender, true);
-
-      result.resolve(undefined);
-      await completion;
-      await settle();
-      assert.equal(request.mock.callCount(), 1);
       assert.equal(h.pendingEnd(), null);
-      const previous = end
-        ? h.instance.getCachedHistoricalMatchPair("invite")
-        : created.mock.calls[0]?.arguments[3];
-      assert.equal(previous?.hostMatch?.status, "active");
-      assert.equal(previous?.hostMatch?.flatMovesString, "");
-      assert.equal(previous?.guestMatch?.status, "surrendered");
-      assert.equal(
-        h.events.surrenders.length,
-        0,
-        "unnecessary surrender after match-move-finished",
-      );
-    },
-  );
+    });
+
+  test(`${action} waits for a verified result when a move reports a finish before resignation`, async (t) => {
+    const move = Promise.withResolvers();
+    const result = Promise.withResolvers();
+    const h = harness({
+      submitMove: async () => move.promise,
+      surrender: async () => {
+        throw new Error("match-surrender-blocked");
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    await h.connect();
+    const pair = required(h.board()?.snapshot);
+    const request = t.mock.method(
+      h.services,
+      end ? "endRematchViaApi" : "proposeRematchViaApi",
+    );
+    const created = t.mock.method(
+      h.services,
+      "didJustCreateRematchProposalSuccessfully",
+    );
+    h.services.readGameBootstrapViaApi = () => new Promise(() => {});
+    h.services.readMatchSyncViaApi = async () => {
+      await result.promise;
+      return {
+        ok: true,
+        snapshot: {
+          ...pair,
+          revision: 2,
+          guestMatch: { ...required(pair.guestMatch), status: "surrendered" },
+        },
+      };
+    };
+    const opening = whiteOpening(["l10,5;l9,4"]);
+    h.instance.sendMove(opening.flatMovesString, opening.fen, "invite");
+    assert.equal(h.instance.surrender(), true);
+    const completion = h.instance.finishMatch();
+    assert.equal(
+      end
+        ? h.instance.sendEndMatchIndicator()
+        : h.instance.sendRematchProposal(),
+      true,
+    );
+    move.reject(new Error("match-move-finished"));
+    await settle();
+    assert.equal(request.mock.callCount(), 0);
+    if (end) assert.equal(h.pendingEnd()?.afterSurrender, true);
+
+    result.resolve(undefined);
+    await completion;
+    await settle();
+    assert.equal(request.mock.callCount(), 1);
+    assert.equal(h.pendingEnd(), null);
+    const previous = end
+      ? h.instance.getCachedHistoricalMatchPair("invite")
+      : created.mock.calls[0]?.arguments[3];
+    assert.equal(previous?.hostMatch?.status, "active");
+    assert.equal(previous?.hostMatch?.flatMovesString, "");
+    assert.equal(previous?.guestMatch?.status, "surrendered");
+    assert.equal(
+      h.events.surrenders.length,
+      0,
+      "unnecessary surrender after match-move-finished",
+    );
+  });
 
   for (const events of orders(["replacement", "result"])) {
     test(`${action} uses a verified resignation across same-login session replacement (${events.join(", ")})`, async (t) => {

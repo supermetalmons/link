@@ -1032,56 +1032,86 @@ for (const reason of rejectionReasons) {
   });
 }
 
-test("an unreadable detached rejection blocks replay on reload but allows a deliberate retry", async (t) => {
-  const reply = Promise.withResolvers();
-  const h = harness({ submitMove: async () => reply.promise });
-  await h.connect();
-  h.instance.sendMove(first, opening.fen, "invite");
-  h.instance.detachFromMatchSession();
-  await settle();
-  const { getItem } = h.storage;
-  h.storage.getItem = (key) => {
-    if (key.includes("pending-moves:")) throw new Error("storage-unavailable");
-    return getItem(key);
-  };
-  reply.reject(
-    Object.assign(new Error("match-state-revision-changed"), {
-      code: "failed-precondition",
-    }),
+for (const finished of [true, false]) {
+  test(
+    finished
+      ? "an unreadable detached finish blocks replay until the game result arrives"
+      : "an unreadable detached rejection blocks replay on reload but allows a deliberate retry",
+    async (t) => {
+      const reply = Promise.withResolvers();
+      const h = harness({ submitMove: async () => reply.promise });
+      await h.connect();
+      h.instance.sendMove(first, opening.fen, "invite");
+      h.instance.detachFromMatchSession();
+      await settle();
+      const { getItem } = h.storage;
+      h.storage.getItem = (key) => {
+        if (key.includes("pending-moves:"))
+          throw new Error("storage-unavailable");
+        return getItem(key);
+      };
+      reply.reject(
+        Object.assign(
+          new Error(
+            finished ? "match-move-finished" : "match-state-revision-changed",
+          ),
+          {
+            code: "failed-precondition",
+          },
+        ),
+      );
+      await settle();
+      const reload = harness({ records: new Map(h.records) });
+      t.after(() => reload.instance.detachFromMatchSession());
+      const resend = t.mock.method(
+        reload.services,
+        "submitMoveViaApi",
+        () => new Promise(() => {}),
+      );
+      await reload.connect();
+      assert.equal(resend.mock.callCount(), 0);
+      assert.ok(
+        [...reload.records.keys()].every((key) => !key.endsWith(":outcome")),
+      );
+      if (finished) {
+        assert.equal(reload.instance.canSendMove("invite"), false);
+        assert.equal(reload.instance.isAwaitingMatchResult(), true);
+        const channel = required(reload.events.matches.at(-1)).options;
+        const pair = required(channel.initialSnapshot);
+        channel.onSnapshot({
+          ...pair,
+          revision: 2,
+          guestMatch: { ...required(pair.guestMatch), status: "surrendered" },
+        });
+        assert.equal(reload.instance.isAwaitingMatchResult(), false);
+        assert.equal(resend.mock.callCount(), 0);
+        return;
+      }
+      assert.equal(reload.currentMatch()?.flatMovesString, "");
+      assert.equal(reload.instance.canSendMove("invite"), true);
+      reload.setOnline(false);
+      reload.instance.sendMove(first, opening.fen, "invite");
+      const retry = harness({
+        records: new Map(reload.records),
+        submitMove: async ({ inviteId, matchId, playerId }) => ({
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        }),
+      });
+      t.after(() => retry.instance.detachFromMatchSession());
+      const submit = t.mock.method(retry.services, "submitMoveViaApi");
+      await retry.connect();
+      assert.equal(submit.mock.callCount(), 1);
+      assert.equal(
+        moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
+        first,
+      );
+    },
   );
-  await settle();
-  const reload = harness({ records: new Map(h.records) });
-  t.after(() => reload.instance.detachFromMatchSession());
-  const resend = t.mock.method(
-    reload.services,
-    "submitMoveViaApi",
-    () => new Promise(() => {}),
-  );
-  await reload.connect();
-  assert.equal(resend.mock.callCount(), 0);
-  assert.equal(reload.currentMatch()?.flatMovesString, "");
-  assert.equal(reload.instance.canSendMove("invite"), true);
-  reload.setOnline(false);
-  reload.instance.sendMove(first, opening.fen, "invite");
-  const retry = harness({
-    records: new Map(reload.records),
-    submitMove: async ({ inviteId, matchId, playerId }) => ({
-      ok: true,
-      inviteId,
-      matchId,
-      actorUid: playerId,
-      outcome: "applied",
-    }),
-  });
-  t.after(() => retry.instance.detachFromMatchSession());
-  const submit = t.mock.method(retry.services, "submitMoveViaApi");
-  await retry.connect();
-  assert.equal(submit.mock.callCount(), 1);
-  assert.equal(
-    moveBatchHistory(required(submit.mock.calls[0]).arguments[0]),
-    first,
-  );
-});
+}
 
 /** @param {import("node:test").TestContext} t @param {Map<string, string>} records */
 async function rejectDetachedOpening(t, records) {
@@ -1106,94 +1136,83 @@ async function rejectDetachedOpening(t, records) {
 }
 
 for (const replacement of [false, true]) {
-  test(
-    `a detached rejection ${replacement ? "preserves a replacement guest's" : "cancels its own"} saved End Match before reload without a wake`,
-    { expectFailure: replacement && /lost the replacement guest's close/ },
-    async (t) => {
-      const guestId = replacement ? "replacement" : "guest";
-      const original = harness({
-        initial: response(snapshot({ guestId, revision: 2 })),
-      });
-      original.setOnline(false);
-      await original.connect();
-      original.instance.sendMove(first, opening.fen, "invite");
-      assert.equal(original.instance.sendEndMatchIndicator(), true);
-      const saved = required(original.pendingEnd());
-      const records = new Map(original.records);
-      original.instance.detachFromMatchSession();
+  test(`a detached rejection ${replacement ? "preserves a replacement guest's" : "cancels its own"} saved End Match before reload without a wake`, async (t) => {
+    const guestId = replacement ? "replacement" : "guest";
+    const original = harness({
+      initial: response(snapshot({ guestId, revision: 2 })),
+    });
+    original.setOnline(false);
+    await original.connect();
+    original.instance.sendMove(first, opening.fen, "invite");
+    assert.equal(original.instance.sendEndMatchIndicator(), true);
+    const saved = required(original.pendingEnd());
+    const records = new Map(original.records);
+    original.instance.detachFromMatchSession();
 
-      const h = await rejectDetachedOpening(t, records);
-      const reload = harness({
-        records: new Map(records),
-        initial: response(snapshot({ guestId, revision: 3 })),
-        readMatch: () => opening,
-      });
-      t.after(() => reload.instance.detachFromMatchSession());
-      const end = t.mock.method(reload.services, "endRematchViaApi");
-      await reload.connect();
-      assert.equal(
-        end.mock.callCount(),
-        replacement ? 1 : 0,
-        "lost the replacement guest's close on reload",
-      );
-      assert.equal(
-        h.pendingEnd()?.operationId,
-        replacement ? saved.operationId : undefined,
-      );
-      assert.equal(reload.instance.rematchSeriesEndIsIndicated(), replacement);
-      assert.equal(reload.pendingEnd(), null);
-    },
-  );
-}
-
-test(
-  "discarding an earlier guest's rejected opening on wake preserves the replacement guest's End Match",
-  { expectFailure: /lost the replacement guest's close/ },
-  async (t) => {
-    const records = await savedOpening("guest", 2);
-    const initial = response(snapshot({ guestId: "replacement", revision: 3 }));
-    const replacement = harness({ initial, records });
-    replacement.setOnline(false);
-    const fail = () => {
-      throw new Error("storage-unavailable");
-    };
-    const { removeItem, setItem } = replacement.storage;
-    replacement.storage.removeItem = fail;
-    replacement.storage.setItem = fail;
-    replacement.instance.connectToGame("login", "invite", false);
-    await settle();
-    Object.assign(replacement.storage, { removeItem, setItem });
-    assert.equal(replacement.instance.sendEndMatchIndicator(), true);
-    const saved = required(replacement.pendingEnd());
-    replacement.instance.detachFromMatchSession();
-
-    const h = await rejectDetachedOpening(t, new Map(records));
-    t.after(h.pauseEnds);
-    assert.equal(
-      h.pendingEnd()?.operationId,
-      saved.operationId,
-      "lost the replacement guest's close before wake",
-    );
-    h.setResponse(initial);
-    h.wake();
-    await settle();
-    const key = moveDeliveryStorageKey(required(h.events.deliveries[0]).scope);
-    assert.equal(h.records.get(key + ":conflict"), required(records.get(key)));
-    assert.deepEqual(JSON.parse(required(h.records.get(key))).pending, []);
-    assert.equal(h.pendingEnd()?.operationId, saved.operationId);
-
-    const reload = harness({ initial, records: new Map(h.records) });
+    const h = await rejectDetachedOpening(t, records);
+    const reload = harness({
+      records: new Map(records),
+      initial: response(snapshot({ guestId, revision: 3 })),
+      readMatch: () => opening,
+    });
     t.after(() => reload.instance.detachFromMatchSession());
     const end = t.mock.method(reload.services, "endRematchViaApi");
     await reload.connect();
-    assert.equal(end.mock.callCount(), 1);
     assert.equal(
-      end.mock.calls[0]?.arguments[0].operationId,
-      saved.operationId,
+      end.mock.callCount(),
+      replacement ? 1 : 0,
+      "lost the replacement guest's close on reload",
     );
+    assert.equal(
+      h.pendingEnd()?.operationId,
+      replacement ? saved.operationId : undefined,
+    );
+    assert.equal(reload.instance.rematchSeriesEndIsIndicated(), replacement);
     assert.equal(reload.pendingEnd(), null);
-  },
-);
+  });
+}
+
+test("discarding an earlier guest's rejected opening on wake preserves the replacement guest's End Match", async (t) => {
+  const records = await savedOpening("guest", 2);
+  const initial = response(snapshot({ guestId: "replacement", revision: 3 }));
+  const replacement = harness({ initial, records });
+  replacement.setOnline(false);
+  const fail = () => {
+    throw new Error("storage-unavailable");
+  };
+  const { removeItem, setItem } = replacement.storage;
+  replacement.storage.removeItem = fail;
+  replacement.storage.setItem = fail;
+  replacement.instance.connectToGame("login", "invite", false);
+  await settle();
+  Object.assign(replacement.storage, { removeItem, setItem });
+  assert.equal(replacement.instance.sendEndMatchIndicator(), true);
+  const saved = required(replacement.pendingEnd());
+  replacement.instance.detachFromMatchSession();
+
+  const h = await rejectDetachedOpening(t, new Map(records));
+  t.after(h.pauseEnds);
+  assert.equal(
+    h.pendingEnd()?.operationId,
+    saved.operationId,
+    "lost the replacement guest's close before wake",
+  );
+  h.setResponse(initial);
+  h.wake();
+  await settle();
+  const key = moveDeliveryStorageKey(required(h.events.deliveries[0]).scope);
+  assert.equal(h.records.get(key + ":conflict"), required(records.get(key)));
+  assert.deepEqual(JSON.parse(required(h.records.get(key))).pending, []);
+  assert.equal(h.pendingEnd()?.operationId, saved.operationId);
+
+  const reload = harness({ initial, records: new Map(h.records) });
+  t.after(() => reload.instance.detachFromMatchSession());
+  const end = t.mock.method(reload.services, "endRematchViaApi");
+  await reload.connect();
+  assert.equal(end.mock.callCount(), 1);
+  assert.equal(end.mock.calls[0]?.arguments[0].operationId, saved.operationId);
+  assert.equal(reload.pendingEnd(), null);
+});
 
 for (const recovery of [
   "readmission",
@@ -2082,7 +2101,7 @@ for (const action of ["surrender", "end"]) {
   });
 }
 
-for (const { trigger, lostReply, blocked, failedKey, expectFailure } of [
+for (const { trigger, lostReply, blocked, failedKey } of [
   { trigger: "an offline wake", lostReply: false },
   { trigger: "a lost reply", lostReply: true },
   {
@@ -2095,105 +2114,99 @@ for (const { trigger, lostReply, blocked, failedKey, expectFailure } of [
     lostReply: true,
     blocked: true,
     failedKey: "pending-moves:",
-    expectFailure: /move missing before retry/,
   },
   {
     trigger: "a lost reply and one failed End Match read without a wake",
     lostReply: true,
     blocked: true,
     failedKey: "pending-rematch-ends:",
-    expectFailure: { message: /no history read/, actual: 0 },
   },
 ]) {
   for (const state of ["unconfirmed", "committed", "replaced guest"]) {
-    test(
-      `a detached move rechecks both seats once after ${trigger} (${state})`,
-      { expectFailure },
-      async (t) => {
-        t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
-        const reply = Promise.withResolvers();
-        const input = "l10,5;l9,4";
-        const moved = whiteOpening([input]);
-        let attempts = 0;
-        const h = harness({
-          submitMove: async ({ inviteId, matchId, playerId }) => {
-            attempts++;
-            if (lostReply && attempts === 1) return reply.promise;
-            return {
-              ok: true,
-              outcome: "applied",
-              inviteId,
-              matchId,
-              actorUid: playerId,
-            };
-          },
-        });
-        const restore = blocked ? h.blockStorage() : null;
-        if (restore) {
-          h.instance.connectToGame("login", "invite", false);
-          await settle();
-        } else await h.connect();
-        const delivery = required(h.events.deliveries[0]);
-        t.after(() => delivery.pause());
-        const services = h.services;
-        const initial = required(
-          required(h.events.matches[0]).options.initialSnapshot,
-        );
-        const pair = t.mock.fn(async () => ({
-          ok: /** @type {const} */ (true),
-          snapshot: {
-            ...initial,
-            revision: 2,
-            hostMatch: state === "committed" ? moved : initial.hostMatch,
-            guestPlayerId:
-              state === "replaced guest"
-                ? "another-guest"
-                : initial.guestPlayerId,
-          },
-        }));
-        services.readMatchSyncViaApi = pair;
-        h.setOnline(lostReply);
-        h.instance.sendMove(input, moved.fen, "invite");
-        h.instance.detachFromMatchSession();
+    test(`a detached move rechecks both seats once after ${trigger} (${state})`, async (t) => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+      const reply = Promise.withResolvers();
+      const input = "l10,5;l9,4";
+      const moved = whiteOpening([input]);
+      let attempts = 0;
+      const h = harness({
+        submitMove: async ({ inviteId, matchId, playerId }) => {
+          attempts++;
+          if (lostReply && attempts === 1) return reply.promise;
+          return {
+            ok: true,
+            outcome: "applied",
+            inviteId,
+            matchId,
+            actorUid: playerId,
+          };
+        },
+      });
+      const restore = blocked ? h.blockStorage() : null;
+      if (restore) {
+        h.instance.connectToGame("login", "invite", false);
         await settle();
-        assert.equal(attempts, Number(lostReply));
-        assert.equal(pair.mock.callCount(), 0);
-        let savedBeforeRetry = true;
-        if (lostReply) {
-          restore?.();
-          if (failedKey) {
-            const { getItem } = h.storage;
-            h.storage.getItem = (key) => {
-              if (!key.includes(failedKey)) return getItem(key);
-              h.storage.getItem = getItem;
-              throw new Error("storage-unavailable");
-            };
-          }
-          reply.reject(new Error("network-error"));
-          await settle();
-          if (restore)
-            savedBeforeRetry = h.records.has(
-              moveDeliveryStorageKey(delivery.scope),
-            );
-          t.mock.timers.tick(3000);
-        } else {
-          h.setOnline(true);
-          h.wake();
+      } else await h.connect();
+      const delivery = required(h.events.deliveries[0]);
+      t.after(() => delivery.pause());
+      const services = h.services;
+      const initial = required(
+        required(h.events.matches[0]).options.initialSnapshot,
+      );
+      const pair = t.mock.fn(async () => ({
+        ok: /** @type {const} */ (true),
+        snapshot: {
+          ...initial,
+          revision: 2,
+          hostMatch: state === "committed" ? moved : initial.hostMatch,
+          guestPlayerId:
+            state === "replaced guest"
+              ? "another-guest"
+              : initial.guestPlayerId,
+        },
+      }));
+      services.readMatchSyncViaApi = pair;
+      h.setOnline(lostReply);
+      h.instance.sendMove(input, moved.fen, "invite");
+      h.instance.detachFromMatchSession();
+      await settle();
+      assert.equal(attempts, Number(lostReply));
+      assert.equal(pair.mock.callCount(), 0);
+      let savedBeforeRetry = true;
+      if (lostReply) {
+        restore?.();
+        if (failedKey) {
+          const { getItem } = h.storage;
+          h.storage.getItem = (key) => {
+            if (!key.includes(failedKey)) return getItem(key);
+            h.storage.getItem = getItem;
+            throw new Error("storage-unavailable");
+          };
         }
+        reply.reject(new Error("network-error"));
         await settle();
-        assert.equal(
-          pair.mock.callCount(),
-          1,
-          "no history read after the lost reply",
-        );
-        assert.equal(
-          attempts,
-          Number(lostReply) + Number(state === "unconfirmed"),
-        );
-        assert.equal(h.events.matchReads.length, 1);
-        assert.equal(delivery.hasPendingMoves, state === "replaced guest");
-        assert.ok(savedBeforeRetry, "move missing before retry");
-      },
-    );
+        if (restore)
+          savedBeforeRetry = h.records.has(
+            moveDeliveryStorageKey(delivery.scope),
+          );
+        t.mock.timers.tick(3000);
+      } else {
+        h.setOnline(true);
+        h.wake();
+      }
+      await settle();
+      assert.equal(
+        pair.mock.callCount(),
+        1,
+        "no history read after the lost reply",
+      );
+      assert.equal(
+        attempts,
+        Number(lostReply) + Number(state === "unconfirmed"),
+      );
+      assert.equal(h.events.matchReads.length, 1);
+      assert.equal(delivery.hasPendingMoves, state === "replaced guest");
+      assert.ok(savedBeforeRetry, "move missing before retry");
+    });
   }
 }

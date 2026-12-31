@@ -1378,6 +1378,153 @@ async function assertRematchEndSuperseded(page) {
   );
 }
 
+function savedSeriesClose() {
+  const key = rematchEndDeliveryStorageKey({
+    loginUid: hostId,
+    inviteId,
+  });
+  const saved = {
+    loginUid: hostId,
+    inviteId,
+    matchId: inviteId,
+    actorUid: hostId,
+    opponentUid: guestId,
+    inviteRevision: 1,
+    operationId: crypto.randomUUID(),
+    cancelPending: false,
+  };
+  return { key, saved };
+}
+
+test(
+  "a rejected win keeps the game playable after a failed End Match lookup",
+  { smoke: true, skip: benchmark, timeout: 30_000 },
+  async () => {
+    await fixture(
+      async ({ page, requests, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        const resign = page.getByRole("button", {
+          name: "Resign",
+          exact: true,
+        });
+        const close = savedSeriesClose();
+        await resign.waitFor();
+        await page.route("**/matches/move", async (route) => {
+          if (route.request().method() !== "POST") return route.fallback();
+          await page.evaluate(({ key, saved }) => {
+            sessionStorage.setItem(
+              key,
+              JSON.stringify({ version: 1, record: saved }),
+            );
+            const read = Storage.prototype.getItem;
+            Storage.prototype.getItem = function (name) {
+              if (name !== key) return read.call(this, name);
+              Storage.prototype.getItem = read;
+              throw new Error("storage-unavailable");
+            };
+          }, close);
+          await route.fulfill({
+            status: 409,
+            json: {
+              ok: false,
+              error: "failed-precondition",
+              message: "match-state-revision-changed",
+            },
+          });
+        });
+        const piece = page.locator('.board-rect[x="100"][y="900"]');
+        await piece.click();
+        const [rejected] = await Promise.all([
+          page.waitForResponse("**/matches/move"),
+          page.locator('.board-rect[x="0"][y="1000"]').click(),
+        ]);
+        assert.equal(rejected.status(), 409);
+        await resign.waitFor();
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await page.waitForFunction(
+          (key) => sessionStorage.getItem(key) === null,
+          close.key,
+        );
+        await piece.click();
+        await page
+          .locator("#highlightsLayer > *")
+          .first()
+          .waitFor({ state: "attached" });
+        assert.equal(
+          requests.some(({ path }) => path === "/rematches/end"),
+          false,
+        );
+        assert.equal(
+          await page.getByRole("button", { name: "Finished" }).count(),
+          0,
+        );
+      },
+      {
+        healthyCoreSockets: true,
+        holdExtras: false,
+        sessionMode: "restored",
+        initialMetadata: { hostColor: "black" },
+        initialMatch: canonicalScoreMatchPair({
+          hostColor: "black",
+          completed: false,
+        }),
+      },
+    );
+  },
+);
+
+test(
+  "returning to a finished board sends the close saved by another page exactly once",
+  { smoke: true, skip: benchmark, timeout: 60_000 },
+  async () => {
+    await fixture(
+      async ({ page, requests, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        await page.getByRole("button", { name: "End Match" }).waitFor();
+        const { key, saved } = savedSeriesClose();
+        const [receipt] = await Promise.all([
+          page.waitForResponse(
+            (res) =>
+              res.url().endsWith("/rematches/end") &&
+              res.request().method() === "POST",
+          ),
+          page.evaluate(
+            ({ key, saved }) => {
+              sessionStorage.setItem(
+                key,
+                JSON.stringify({ version: 1, record: saved }),
+              );
+              window.dispatchEvent(
+                new PageTransitionEvent("pageshow", { persisted: true }),
+              );
+              window.dispatchEvent(new Event("online"));
+            },
+            { key, saved },
+          ),
+        ]);
+        assert.equal(receipt.status(), 200);
+        assert.deepEqual(receipt.request().postDataJSON(), {
+          inviteId,
+          approvedMatchId: inviteId,
+          operationId: saved.operationId,
+        });
+        await page.getByRole("button", { name: "Finished" }).waitFor();
+        await page.waitForFunction((key) => !sessionStorage.getItem(key), key);
+        assert.equal(
+          requests.filter(({ path }) => path === "/rematches/end").length,
+          1,
+        );
+      },
+      {
+        healthyCoreSockets: true,
+        holdExtras: false,
+        sessionMode: "restored",
+        initialMatch: canonicalScoreMatchPair(),
+      },
+    );
+  },
+);
+
 test(
   "End Match recovers the playable rematch approved after the metadata check without a socket update",
   { smoke: true, skip: benchmark, timeout: 60_000 },

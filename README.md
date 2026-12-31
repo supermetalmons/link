@@ -88,6 +88,12 @@ Timer starts, victory claims and rematch proposals capture their match before wa
 
 One [delivery service](src/connection/matchCommandDelivery.ts) per connection keeps move journals, [queued surrenders](src/connection/surrenderDelivery.ts) and End Match requests alive across navigation. It scopes moves and surrenders to the login, invite, match and player. An End Match request belongs to the login and invite and records its target round. Only a writable session for the matching player can resume moves that require readmission.
 
+Before applying a snapshot, sending a command or handling a late reply, the browser checks the saved move queue and both players’ histories. If another page in the tab changed them, the browser reconciles the two versions first. An acknowledgement confirms only its own moves. Later moves and takebacks stay queued. A replacement guest’s moves belong to a separate game even if the opening is identical.
+
+If the browser can write to tab storage but cannot read it, it can save a rejection or game-over reply separately under `:outcome`. Recovery applies that reply only to the exact saved queue and checkpoint, then clears it when the journal is updated. A deferred acknowledgement advances the checkpoint while End Match waits for both players’ histories.
+
+A queued resignation rechecks the players, moves and result after authentication. If the game already ended, the browser verifies the result. Once the server confirms a resignation, a failed storage lookup cannot cancel the player’s queued End Match.
+
 ### End Match
 
 [RematchEndDelivery](src/connection/rematchEndDelivery.ts) owns one request per login and invite. The browser updates the controls immediately. It keeps the original players, round, invite revision and operation ID in [tab storage](src/connection/rematchEndRecord.ts).

@@ -222,54 +222,48 @@ async function saveCloseFromAnotherPage(t, h, detach = true) {
   return other;
 }
 
-for (const detach of [false, true]) {
-  test(
-    `another page's close waits for an in-flight move without resending it (${detach ? "detached" : "live"})`,
-    { expectFailure: !detach && /missed the saved close/ },
-    async (t) => {
-      const reply = Promise.withResolvers();
-      const h = harness({
-        submitMove: async ({ inviteId, matchId, playerId }) => {
-          await reply.promise;
-          return {
-            ok: true,
-            inviteId,
-            matchId,
-            actorUid: playerId,
-            outcome: "applied",
-          };
-        },
-      });
-      t.after(() => h.instance.detachFromMatchSession());
-      const move = t.mock.method(h.services, "submitMoveViaApi");
-      const end = t.mock.method(h.services, "endRematchViaApi");
-      await saveCloseFromAnotherPage(t, h, detach);
-      const { operationId } = required(h.pendingEnd());
-      h.wake();
-      h.wake();
-      await settle();
-      assert.equal(end.mock.callCount(), 0);
-      assert.equal(move.mock.callCount(), 1);
-      assert.equal(move.mock.calls[0]?.arguments[2]?.signal?.aborted, false);
-      reply.resolve(undefined);
-      await settle();
-      assert.equal(
-        end.mock.callCount(),
-        1,
-        "live board missed the saved close",
-      );
-      assert.equal(end.mock.calls[0]?.arguments[0].operationId, operationId);
-      assert.equal(move.mock.callCount(), 1);
-      assert.equal(h.records.size, 0);
-    },
-  );
+for (const page of ["live", "detached", "live after the other page left"]) {
+  test(`another page's close waits for an in-flight move without resending it (${page})`, async (t) => {
+    const reply = Promise.withResolvers();
+    const h = harness({
+      submitMove: async ({ inviteId, matchId, playerId }) => {
+        await reply.promise;
+        return {
+          ok: true,
+          inviteId,
+          matchId,
+          actorUid: playerId,
+          outcome: "applied",
+        };
+      },
+    });
+    t.after(() => h.instance.detachFromMatchSession());
+    const move = t.mock.method(h.services, "submitMoveViaApi");
+    const end = t.mock.method(h.services, "endRematchViaApi");
+    const other = await saveCloseFromAnotherPage(t, h, page === "detached");
+    if (page === "live after the other page left")
+      other.instance.detachFromMatchSession();
+    const { operationId } = required(h.pendingEnd());
+    h.wake();
+    h.wake();
+    await settle();
+    assert.equal(end.mock.callCount(), 0);
+    assert.equal(move.mock.callCount(), 1);
+    assert.equal(move.mock.calls[0]?.arguments[2]?.signal?.aborted, false);
+    reply.resolve(undefined);
+    await settle();
+    assert.equal(end.mock.callCount(), 1, "live board missed the saved close");
+    assert.equal(end.mock.calls[0]?.arguments[0].operationId, operationId);
+    assert.equal(move.mock.callCount(), 1);
+    assert.equal(h.records.size, 0);
+  });
 }
 
 /** @param {ReturnType<typeof harness>} h */
-function blockJournalReads(h, remaining = Infinity) {
+function blockJournalReads(h, remaining = Infinity, prefix = "pending-moves:") {
   const { getItem } = h.storage;
   h.storage.getItem = (key) => {
-    if (key.includes("pending-moves:") && remaining-- > 0)
+    if (key.includes(prefix) && remaining-- > 0)
       throw new Error("unreadable journal");
     return getItem(key);
   };
@@ -284,10 +278,14 @@ function moveRejected() {
   });
 }
 
-test(
-  "a live winning move rejected before wake cancels the close saved by another page",
-  { expectFailure: /dependent close survived/ },
-  async (t) => {
+for (const failures of [0, 1, Infinity]) {
+  const outage =
+    failures === Infinity
+      ? " until wake"
+      : failures
+        ? " after one failed lookup"
+        : "";
+  test(`a live winning move rejected before wake cancels the close saved by another page${outage}`, async (t) => {
     const initial = response(snapshot({ hostColor: "black" }));
     const before = canonicalScoreMatchPair({
       hostColor: "black",
@@ -315,15 +313,18 @@ test(
     );
     await queueClose(t, other);
     assert.equal(other.currentMatch()?.flatMovesString, win.flatMovesString);
+    const restore = blockJournalReads(h, failures, "pending-rematch-ends:");
     reply.reject(moveRejected());
     await settle();
+    assert.equal(end.mock.callCount(), 0);
+    restore();
     h.wake();
     await settle();
     assert.equal(end.mock.callCount(), 0);
     assert.equal(h.pendingEnd(), null, "dependent close survived rejection");
     assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
-  },
-);
+  });
+}
 
 const appliedMove = {
   ok: true,
@@ -332,6 +333,76 @@ const appliedMove = {
   actorUid: "host",
   outcome: "applied",
 };
+
+test("a transient lookup failure still lets an unchanged detached move drain", async () => {
+  const reply = Promise.withResolvers();
+  const h = harness({ submitMove: async () => reply.promise });
+  await h.connect();
+  const action = "l10,5;l9,4";
+  h.instance.sendMove(action, whiteOpening([action]).fen, "invite");
+  h.instance.detachFromMatchSession();
+  await settle();
+  blockJournalReads(h, 1);
+  reply.resolve(appliedMove);
+  await settle();
+  assert.equal(h.records.size, 0);
+  assert.equal(h.writes.counts().moves, 0);
+});
+
+for (const detach of [false, true]) {
+  for (const failures of [0, 1, Infinity]) {
+    const outage =
+      failures === Infinity
+        ? ", blocked storage"
+        : failures
+          ? ", failed read"
+          : "";
+    test(`a late acknowledgement preserves an undo queued on another page without End Match (${detach ? "detached" : "live"}${outage})`, async (t) => {
+      const action = "l10,5;l9,4";
+      const opening = whiteOpening([action]);
+      const reply = Promise.withResolvers();
+      const h = harness({ submitMove: async () => reply.promise });
+      t.after(() => {
+        h.setOnline(false);
+        h.pauseEnds();
+        h.instance.detachFromMatchSession();
+      });
+      await h.connect();
+      h.instance.sendMove(action, opening.fen, "invite");
+      if (detach) h.instance.detachFromMatchSession();
+      await settle();
+
+      const other = harness({ records: h.records });
+      other.setOnline(false);
+      await other.connect();
+      other.instance.sendMove("z", whiteOpening([]).fen, "invite");
+      assert.equal(other.currentMatch()?.flatMovesString, action + "-z");
+      other.instance.detachFromMatchSession();
+      if (failures) blockJournalReads(h, failures);
+      reply.resolve(appliedMove);
+      await settle();
+
+      const reload = harness({
+        records: new Map(h.records),
+        readMatch: () => opening,
+        submitMove: async () => reply.promise,
+      });
+      t.after(() => reload.instance.detachFromMatchSession());
+      const resend = t.mock.method(reload.services, "submitMoveViaApi");
+      reload.setOnline(false);
+      await reload.connect();
+      assert.equal(reload.currentMatch()?.flatMovesString, action + "-z");
+      reload.setOnline(true);
+      reload.wake();
+      await settle();
+      assert.equal(resend.mock.callCount(), 1);
+      assert.deepEqual(resend.mock.calls[0]?.arguments[0].actions, [
+        ["z", whiteOpening([]).fen],
+      ]);
+      assert.equal(reload.records.size, 0);
+    });
+  }
+}
 
 for (const failures of [1, 2]) {
   test(`a live move echo releases resignation and End Match on acknowledgement (${failures} journal read failures)`, async (t) => {
@@ -387,20 +458,29 @@ function holdDetachedPair(t, h, actions = ["l10,5;l9,4"]) {
   return { snapshot, current, read, verify };
 }
 
-test(
-  "a deferred acknowledgement survives reload on a stale bootstrap",
-  { expectFailure: /close missing on reload/ },
-  async (t) => {
+for (const timing of ["detached", "during an outage", "live before wake"]) {
+  test(`a deferred acknowledgement survives reload on a stale bootstrap (${timing})`, async (t) => {
     const reply = Promise.withResolvers();
     const h = harness({ submitMove: async () => reply.promise });
-    await saveCloseFromAnotherPage(t, h);
+    const live = timing === "live before wake";
+    const outage = timing === "during an outage";
+    const other = await saveCloseFromAnotherPage(t, h, !live);
+    if (live) t.after(() => h.instance.detachFromMatchSession());
+    if (live || outage) other.instance.detachFromMatchSession();
+    const restore = outage ? blockJournalReads(h) : null;
     const { operationId } = required(h.pendingEnd());
     const { current, read } = holdDetachedPair(t, h);
-    h.wake();
+    if (!live) h.wake();
     await settle();
-    assert.equal(read.mock.callCount(), 1);
+    assert.equal(read.mock.callCount(), outage || live ? 0 : 1);
     reply.resolve(appliedMove);
     await settle();
+    if (restore) {
+      restore();
+      h.wake();
+      await settle();
+      assert.equal(read.mock.callCount(), 1);
+    }
 
     const reload = harness({
       records: new Map(h.records),
@@ -424,60 +504,56 @@ test(
     assert.equal(close.mock.callCount(), 1);
     assert.equal(close.mock.calls[0]?.arguments[0].operationId, operationId);
     assert.equal(reload.records.size, 0);
-  },
-);
+  });
+}
 
-test(
-  "a cumulative acknowledgement protects the close from an older rejection while awaiting both histories",
-  { expectFailure: /closed before verification/ },
-  async (t) => {
-    const opening = Promise.withResolvers();
-    const undo = Promise.withResolvers();
-    const action = "l10,5;l9,4";
-    const actions = [action, "z"];
-    const h = harness({
-      submitMove: async (request) =>
-        moveBatchHistory(request) === action ? opening.promise : undo.promise,
-    });
-    const move = t.mock.method(h.services, "submitMoveViaApi");
-    const close = t.mock.method(h.services, "endRematchViaApi");
-    await h.connect();
-    h.instance.sendMove(action, whiteOpening([action]).fen, "invite");
-    h.instance.sendMove("z", whiteOpening(actions).fen, "invite");
-    h.instance.detachFromMatchSession();
-    await settle();
-    const operationId = await queueClose(t, harness({ records: h.records }));
-    const { verify, read } = holdDetachedPair(t, h, actions);
-    h.wake();
-    await settle();
-    assert.equal(read.mock.callCount(), 1);
-    assert.equal(move.mock.callCount(), 2);
-    undo.resolve(appliedMove);
-    await settle();
-    opening.reject(moveRejected());
-    await settle();
-    assert.equal(
-      close.mock.callCount(),
-      0,
-      "series closed before verification",
-    );
-    assert.equal(h.pendingEnd()?.operationId, operationId);
+test("a cumulative acknowledgement protects the close from an older rejection while awaiting both histories", async (t) => {
+  const opening = Promise.withResolvers();
+  const undo = Promise.withResolvers();
+  const action = "l10,5;l9,4";
+  const actions = [action, "z"];
+  const h = harness({
+    submitMove: async (request) =>
+      moveBatchHistory(request) === action ? opening.promise : undo.promise,
+  });
+  const move = t.mock.method(h.services, "submitMoveViaApi");
+  const close = t.mock.method(h.services, "endRematchViaApi");
+  await h.connect();
+  h.instance.sendMove(action, whiteOpening([action]).fen, "invite");
+  h.instance.sendMove("z", whiteOpening(actions).fen, "invite");
+  h.instance.detachFromMatchSession();
+  await settle();
+  const operationId = await queueClose(t, harness({ records: h.records }));
+  const { verify, read } = holdDetachedPair(t, h, actions);
+  h.wake();
+  await settle();
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(move.mock.callCount(), 2);
+  undo.resolve(appliedMove);
+  await settle();
+  opening.reject(moveRejected());
+  await settle();
+  assert.equal(close.mock.callCount(), 0, "series closed before verification");
+  assert.equal(h.pendingEnd()?.operationId, operationId);
 
-    verify.resolve(undefined);
-    await settle();
-    assert.equal(close.mock.callCount(), 1);
-    h.wake();
-    await settle();
-    assert.equal(close.mock.callCount(), 1);
-    assert.equal(close.mock.calls[0]?.arguments[0].operationId, operationId);
-    assert.equal(move.mock.callCount(), 2);
-    assert.equal(h.records.size, 0);
-  },
-);
+  verify.resolve(undefined);
+  await settle();
+  assert.equal(close.mock.callCount(), 1);
+  h.wake();
+  await settle();
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(close.mock.calls[0]?.arguments[0].operationId, operationId);
+  assert.equal(move.mock.callCount(), 2);
+  assert.equal(h.records.size, 0);
+});
 
-for (const { name, leave, unreadable, stale, beforeWake } of [
+for (const { name, leave, unreadable, stale, beforeWake, hiddenClose } of [
   {
     name: "a detached acknowledgement waits for both histories while the other page is open",
+  },
+  {
+    name: "a detached acknowledgement before wake verifies the close while the other page is open",
+    beforeWake: true,
   },
   {
     name: "leaving with a saved close requires both players' histories even if the original move replies",
@@ -487,6 +563,17 @@ for (const { name, leave, unreadable, stale, beforeWake } of [
     name: "a reply before wake respects the other page's request to verify both histories",
     leave: true,
     beforeWake: true,
+  },
+  {
+    name: "a detached acknowledgement waits for both histories when the close is unreadable until wake",
+    beforeWake: true,
+    hiddenClose: true,
+  },
+  {
+    name: "a detached acknowledgement resumes after the closing page left during a storage outage",
+    leave: true,
+    beforeWake: true,
+    hiddenClose: true,
   },
   {
     name: "a move acknowledged after a failed journal read waits for both histories and closes once",
@@ -500,7 +587,7 @@ for (const { name, leave, unreadable, stale, beforeWake } of [
     stale: true,
   },
 ]) {
-  test(name, { expectFailure: /closed before verification/ }, async (t) => {
+  test(name, async (t) => {
     const reply = Promise.withResolvers();
     const h = harness({ submitMove: async () => reply.promise });
     const move = t.mock.method(h.services, "submitMoveViaApi");
@@ -511,8 +598,10 @@ for (const { name, leave, unreadable, stale, beforeWake } of [
     if (leave) other.instance.detachFromMatchSession();
     const restore = unreadable ? blockJournalReads(h) : undefined;
     if (beforeWake) {
+      const restoreEnd = hiddenClose ? h.blockStorage() : undefined;
       reply.resolve(appliedMove);
       await settle();
+      restoreEnd?.();
     }
     h.wake();
     await settle();
@@ -548,6 +637,39 @@ for (const { name, leave, unreadable, stale, beforeWake } of [
     assert.equal(end.mock.callCount(), 1);
     assert.equal(move.mock.callCount(), 1);
     assert.equal(h.records.size, 0);
+  });
+}
+
+for (const failure of [
+  "finished",
+  "rejected with an unreadable checkpoint",
+  "rejected with an unreadable close",
+]) {
+  test(`a detached move reported as ${failure} stays retired across an immediate reload`, async (t) => {
+    const reply = Promise.withResolvers();
+    const h = harness({ submitMove: () => reply.promise });
+    const other = await saveCloseFromAnotherPage(t, h);
+    other.instance.detachFromMatchSession();
+    await settle();
+    if (failure.endsWith("checkpoint")) blockJournalReads(h, 1, ":result");
+    if (failure.endsWith("close"))
+      blockJournalReads(h, Infinity, "pending-rematch-ends:");
+    reply.reject(
+      failure === "finished"
+        ? new Error("match-move-finished")
+        : moveRejected(),
+    );
+    await settle();
+    const reload = harness({ records: new Map(h.records) });
+    t.after(() => reload.instance.detachFromMatchSession());
+    const move = t.mock.method(reload.services, "submitMoveViaApi");
+    const close = t.mock.method(reload.services, "endRematchViaApi");
+    await reload.connect();
+    assert.equal(move.mock.callCount(), 0);
+    assert.equal(close.mock.callCount(), 0);
+    if (failure === "finished")
+      assert.equal(reload.instance.isAwaitingMatchResult(), true);
+    else assert.equal(reload.pendingEnd(), null);
   });
 }
 
@@ -589,34 +711,30 @@ for (const unreadable of [false, true]) {
 }
 
 for (const detach of [true, false]) {
-  test(
-    `direct readmission selects the approved round when another page saved a close (${detach ? "detached" : "live"})`,
-    { expectFailure: !detach && /missed the approved round/ },
-    async (t) => {
-      const h = harness();
-      t.after(() => h.instance.detachFromMatchSession());
-      h.setOnline(false);
-      const other = await saveCloseFromAnotherPage(t, h, detach);
-      other.instance.detachFromMatchSession();
-      h.setResponse(
-        response(
-          snapshot({
-            revision: 4,
-            hostRematches: { state: "open", indices: [1] },
-          }),
-        ),
-      );
-      await h.connect();
-      assert.deepEqual(
-        h.events.bootstrapReads.map((read) => read.selection),
-        ["current", "approved"],
-        "readmission missed the approved round",
-      );
-      assert.equal(h.context()?.matchId, "invite");
-      assert.equal(h.events.ui.includes("pending-rematch"), false);
-      assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
-    },
-  );
+  test(`direct readmission selects the approved round when another page saved a close (${detach ? "detached" : "live"})`, async (t) => {
+    const h = harness();
+    t.after(() => h.instance.detachFromMatchSession());
+    h.setOnline(false);
+    const other = await saveCloseFromAnotherPage(t, h, detach);
+    other.instance.detachFromMatchSession();
+    h.setResponse(
+      response(
+        snapshot({
+          revision: 4,
+          hostRematches: { state: "open", indices: [1] },
+        }),
+      ),
+    );
+    await h.connect();
+    assert.deepEqual(
+      h.events.bootstrapReads.map((read) => read.selection),
+      ["current", "approved"],
+      "readmission missed the approved round",
+    );
+    assert.equal(h.context()?.matchId, "invite");
+    assert.equal(h.events.ui.includes("pending-rematch"), false);
+    assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+  });
 }
 
 test("a detached close restored during move recovery drains on the same wake", async (t) => {

@@ -168,11 +168,18 @@ export function inlineCheckpoint(value: unknown, scope: MoveDeliveryScope) {
   );
 }
 
+export type MoveOutcome = NonNullable<StoredMoves["rejected"]> | "finished";
 export type JournalRead = {
   storage: MoveDeliveryStorage | null;
   stored?: StoredMoves;
   checkpoint?: StoredMoves["checkpoint"];
+  persisted?: ReturnType<typeof persistedJournal>;
+  outcome?: MoveOutcome | undefined;
 };
+
+function isRejection(value: unknown) {
+  return value === "move" || value === "invalid" || value === "variant";
+}
 
 export function readMoveJournal(
   source: { storage: MoveDeliveryStorage | null },
@@ -191,27 +198,52 @@ export function readMoveJournal(
       report(error);
       return { storage };
     }
-    const text = stored.checkpoint ? null : storage.getItem(`${key}:result`);
+    const marker = stored.checkpoint ? null : storage.getItem(`${key}:result`);
+    const receipt = stored.pending.length
+      ? storage.getItem(`${key}:outcome`)
+      : null;
+    let checkpoint = stored.checkpoint;
+    let outcome: MoveOutcome | undefined;
     try {
-      const checkpoint = text
-        ? readRoundCheckpoint(text, key)
-        : stored.checkpoint;
-      return { storage, stored, checkpoint };
+      if (marker) checkpoint = readRoundCheckpoint(marker, key);
+      const saved: unknown = receipt && JSON.parse(receipt);
+      if (
+        isRecord(saved) &&
+        saved.data === data &&
+        saved.marker === marker &&
+        (saved.outcome === "finished" || isRejection(saved.outcome))
+      )
+        outcome = saved.outcome;
     } catch (error) {
       report(error);
-      return { storage, stored };
     }
+    return {
+      storage,
+      stored,
+      checkpoint,
+      outcome,
+      persisted: persistedJournal(stored, checkpoint, data, marker, receipt),
+    };
   } catch (error) {
     report(error);
-    // A failed second read leaves a known journal whose outcome is still unknown.
+    // The queue alone cannot tell us whether replay is safe.
     return stored ? { storage: null, stored } : null;
   }
 }
 
 type SavedCheckpoint = StoredMoves["checkpoint"] | null;
 
-function persistedJournal(record: StoredMoves, checkpoint: SavedCheckpoint) {
+function persistedJournal(
+  record: StoredMoves,
+  checkpoint: SavedCheckpoint,
+  data: string,
+  marker: string | null,
+  receipt: string | null = null,
+) {
   return {
+    data,
+    marker,
+    receipt,
     inline: !!record.checkpoint,
     replayable: record.pending.length > 0 && checkpoint?.recovery !== "finish",
   };
@@ -234,6 +266,50 @@ export class MoveJournalStore {
     return !!this.storage;
   }
 
+  unbind() {
+    this.storage = null;
+    this.persisted = null;
+  }
+
+  private attempt<T>(operation: (storage: MoveDeliveryStorage) => T) {
+    try {
+      if (this.storage) return operation(this.storage);
+    } catch (error) {
+      this.report(error);
+    }
+  }
+
+  revalidate(outcome?: MoveOutcome) {
+    if (!this.storage) return true;
+    const saved = this.persisted;
+    const matches = (storage: MoveDeliveryStorage) => {
+      const data = storage.getItem(this.key);
+      if (data === null) {
+        this.persisted = null;
+        return true;
+      }
+      return (
+        data === saved?.data &&
+        (saved.inline ||
+          storage.getItem(`${this.key}:result`) === saved.marker) &&
+        (!saved.replayable ||
+          storage.getItem(`${this.key}:outcome`) === saved.receipt)
+      );
+    };
+    const current = this.attempt(matches) ?? this.attempt(matches);
+    if (current === undefined && outcome && saved?.replayable) {
+      // Reads can fail while writes work. Never overwrite an unknown queue.
+      const { data, marker } = saved;
+      this.attempt((storage) =>
+        storage.setItem(
+          `${this.key}:outcome`,
+          JSON.stringify({ data, marker, outcome }),
+        ),
+      );
+    }
+    return !!current;
+  }
+
   get hasRecord() {
     return !!this.persisted;
   }
@@ -250,42 +326,52 @@ export class MoveJournalStore {
     return readMoveJournal(source, this.key, this.report);
   }
 
-  bind({ storage, stored, checkpoint }: JournalRead) {
+  bind({ storage, persisted }: JournalRead) {
     this.rejectedTargets = undefined;
     this.storage = storage;
-    this.persisted =
-      storage && stored ? persistedJournal(stored, checkpoint) : null;
+    this.persisted = persisted ?? null;
   }
 
   archive(
     reason: "finished" | "conflict",
     record: StoredMoves | StoredMoves[],
   ) {
-    try {
-      this.storage?.setItem(`${this.key}:${reason}`, JSON.stringify(record));
-    } catch (error) {
-      this.report(error);
-    }
+    this.attempt((storage) =>
+      storage.setItem(`${this.key}:${reason}`, JSON.stringify(record)),
+    );
   }
 
   private writeCheckpoint(
-    storage: MoveDeliveryStorage,
     scope: MoveDeliveryScope,
     checkpoint: NonNullable<SavedCheckpoint>,
   ) {
-    if (this.inline) return false;
-    try {
-      storage.setItem(
-        `${this.key}:result`,
-        JSON.stringify({ version: 1, scope, ...checkpoint }),
-      );
-      if (this.persisted && checkpoint.recovery === "finish")
-        this.persisted.replayable = false;
-      return true;
-    } catch (error) {
-      this.report(error);
-      return false;
-    }
+    if (this.inline) return null;
+    return this.attempt((storage) => {
+      const marker = JSON.stringify({ version: 1, scope, ...checkpoint });
+      storage.setItem(`${this.key}:result`, marker);
+      if (this.persisted) {
+        this.persisted.marker = marker;
+        if (checkpoint.recovery === "finish") this.persisted.replayable = false;
+      }
+      return marker;
+    });
+  }
+
+  private commit(persisted: typeof this.persisted) {
+    if (this.persisted?.receipt)
+      this.attempt((storage) => storage.removeItem(`${this.key}:outcome`));
+    this.persisted = persisted;
+  }
+
+  private writeRecord(
+    storage: MoveDeliveryStorage,
+    record: StoredMoves,
+    checkpoint: SavedCheckpoint,
+    marker = this.persisted?.marker ?? null,
+  ) {
+    const data = JSON.stringify(record);
+    storage.setItem(this.key, data);
+    this.commit(persistedJournal(record, checkpoint, data, marker));
   }
 
   save(
@@ -303,19 +389,19 @@ export class MoveJournalStore {
       if (!record.pending.length && !outcome) {
         if (!this.persisted && !checkpoint) return;
         storage.removeItem(this.key);
-        this.persisted = null;
+        this.commit(null);
         this.unsaved = false;
         storage.removeItem(`${this.key}:result`);
         return;
       }
-      const split =
-        checkpoint && this.writeCheckpoint(storage, record.scope, checkpoint);
-      if (split && mode === "checkpoint" && this.persisted) return;
+      const marker =
+        checkpoint && this.writeCheckpoint(record.scope, checkpoint);
+      if (marker && mode === "checkpoint" && this.persisted) return;
       // Until verification only the checkpoint may change on the original record.
       const primary = held ?? record;
-      const value = checkpoint && !split ? { ...primary, checkpoint } : primary;
-      storage.setItem(this.key, JSON.stringify(value));
-      this.persisted = persistedJournal(value, checkpoint);
+      const value =
+        checkpoint && !marker ? { ...primary, checkpoint } : primary;
+      this.writeRecord(storage, value, checkpoint, marker ?? null);
       if (!held) this.unsaved = false;
     } catch (error) {
       if (mode === "checkpoint") {
@@ -325,12 +411,12 @@ export class MoveJournalStore {
         try {
           if (outcome && this.persisted?.replayable) {
             storage.removeItem(this.key);
-            this.persisted = null;
+            this.commit(null);
           } else if (!outcome && this.hasRecord) {
             // If deletion fails, an empty queue still prevents stale replay.
             const value =
               this.inline && checkpoint ? { ...record, checkpoint } : record;
-            storage.setItem(this.key, JSON.stringify(value));
+            this.writeRecord(storage, value, checkpoint);
           }
         } catch {}
       }
@@ -530,9 +616,7 @@ function parseStoredMoves(text: string, key: string): StoredMoves {
       typeof value.gameVariant !== "string") ||
     (Object.hasOwn(value, "finished") && value.finished !== true) ||
     (Object.hasOwn(value, "rejected") &&
-      ((value.rejected !== "move" &&
-        value.rejected !== "variant" &&
-        value.rejected !== "invalid") ||
+      (!isRejection(value.rejected) ||
         value.finished ||
         value.pending.length !== 0))
   ) {

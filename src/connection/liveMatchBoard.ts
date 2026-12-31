@@ -246,8 +246,14 @@ export class LiveMatchBoard {
     const { moves, transport } = this.deps;
     if (matchId !== transport.context.matchId || !transport.isActive()) return;
     const restored = moves.restore(this.state, this.deps.invite());
-    if (!restored && !(moves.waitingForStorage && moves.end.storageReady))
+    if (!restored && !moves.waitingForStorage) {
+      if (moves.delivery?.needsPair && !this.historyBehind) {
+        this.historyBehind = true;
+        this.subscription?.channel.scheduleRefresh();
+      }
       return;
+    }
+    if (!moves.end.storageReady) return;
     const subscription = this.subscription;
     if (!subscription?.snapshot) return;
     const { snapshot, players, channel } = subscription;
@@ -333,7 +339,7 @@ export class LiveMatchBoard {
   }
 
   send(moveFen: string, fen: string, matchId: string) {
-    if (!this.prepareMove(matchId)) return;
+    if (!this.canSend(matchId) && !this.prepareMove(matchId)) return;
     const { transport } = this.deps;
     const { delivery } = this;
     const local = this.own;

@@ -1,4 +1,4 @@
-import type { MoveDelivery } from "./moveDelivery.ts";
+import type { MoveDelivery, RejectedQueue } from "./moveDelivery.ts";
 import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
@@ -115,23 +115,33 @@ function resumedPlay(
   );
 }
 
+type RoundPlayers = Pick<MatchSyncSnapshot, "hostPlayerId" | "guestPlayerId">;
+
+function matchesPlayers(
+  record: PendingRematchEnd,
+  { hostPlayerId: hostId, guestPlayerId: guestId }: RoundPlayers,
+) {
+  return (
+    !record.opponentUid ||
+    inviteMatchesPlayers(
+      { hostId, guestId },
+      record.actorUid,
+      record.opponentUid,
+    )
+  );
+}
+
 function matchesRound(
   record: PendingRematchEnd,
   snapshot: MatchSyncSnapshot,
   actorUid: string,
 ) {
-  const { hostPlayerId: hostId, guestPlayerId: guestId } = snapshot;
   const prior = record.checkpoint;
   return (
     record.inviteId === snapshot.inviteId &&
     record.matchId === snapshot.matchId &&
     record.actorUid === actorUid &&
-    (!record.opponentUid ||
-      inviteMatchesPlayers(
-        { hostId, guestId },
-        actorUid,
-        record.opponentUid,
-      )) &&
+    matchesPlayers(record, snapshot) &&
     (!prior ||
       (sameRoundPlayers(snapshot, prior) &&
         snapshot.revision >= prior.revision))
@@ -250,6 +260,8 @@ export class RematchEndDelivery {
       else if (saved) {
         this.record = saved;
         this.storageState = "restored";
+        if (!saved.cancelPending)
+          this.dependencies.findMoves(saved)?.verifyBeforeClose();
       }
       if (text === "") this.pendingRemoval = "";
     } catch (error) {
@@ -307,18 +319,51 @@ export class RematchEndDelivery {
     return this.storageState !== "unread";
   }
 
+  invalidateEmpty() {
+    if (!this.retained) this.storageState = "unread";
+  }
+
+  recheck() {
+    this.invalidateEmpty();
+    this.attach();
+  }
+
   get pending(): Readonly<PendingRematchEnd> | null {
     return this.record;
+  }
+
+  allowsSurrender(
+    matchId: string,
+    actorUid: string,
+    invite: InviteMetadataSnapshot,
+  ) {
+    const replaced = (record: PendingRematchEnd) =>
+      rematchEndDeliveryStorageKey(record) === this.key &&
+      record.matchId === matchId &&
+      record.actorUid === actorUid &&
+      !!record.opponentUid &&
+      (record.inviteRevision ?? 0) > invite.revision &&
+      !inviteMatchesPlayers(invite, actorUid, record.opponentUid);
+    if (this.record && replaced(this.record)) return false;
+    try {
+      const text = this.dependencies.storage?.getItem(this.key);
+      return !text || !storedRematchEndOperationId(text, replaced);
+    } catch (error) {
+      this.report(error);
+      return false;
+    }
   }
 
   closeFor(
     matchId: string,
     actorUid: string | null,
+    players?: RoundPlayers | null,
   ): Readonly<PendingRematchEnd> | null {
     const record = this.record;
     return record?.matchId === matchId &&
       record.actorUid === actorUid &&
-      !record.cancelPending
+      !record.cancelPending &&
+      (!players || matchesPlayers(record, players))
       ? record
       : null;
   }
@@ -331,9 +376,15 @@ export class RematchEndDelivery {
     return this.record?.afterSurrender === true;
   }
 
-  rejectMoves(matchId: string, actorUid: string, source: "live" | "stored") {
+  rejectMoves(
+    matchId: string,
+    actorUid: string,
+    source: RejectedQueue,
+    players: RoundPlayers | null,
+  ) {
     if (source === "stored" && this.storageState !== "restored") return;
-    if (isUnconditionalRematchEnd(this.closeFor(matchId, actorUid)))
+    if (source === "local" && this.storageState === "restored") return;
+    if (isUnconditionalRematchEnd(this.closeFor(matchId, actorUid, players)))
       this.confirm();
   }
 
@@ -389,11 +440,7 @@ export class RematchEndDelivery {
       !point ||
       !record.opponentUid ||
       !matchesMoves(record, moves) ||
-      !inviteMatchesPlayers(
-        { hostId: point.hostPlayerId, guestId: point.guestPlayerId },
-        record.actorUid,
-        record.opponentUid,
-      )
+      !matchesPlayers(record, point)
     )
       return;
     const next = includeConfirmed(point, record.actorUid, moves.confirmedMoves);

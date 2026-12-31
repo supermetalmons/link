@@ -115,6 +115,10 @@ export class MatchCommandDelivery {
 
   beginAdmission(loginUid: string, inviteId: string) {
     if (!this.deps.live()) this.flushPruning();
+    const end = this.rematchEndDeliveries.get(
+      rematchEndDeliveryStorageKey({ loginUid, inviteId }),
+    );
+    if (end?.storageReady) end.recheck();
     const moves = this.journals.beginRecovery(loginUid, inviteId);
     return {
       moves,
@@ -309,7 +313,7 @@ export class MatchCommandDelivery {
         loginUid,
         this.rematchEndRemovals,
       ))
-        this.getRematchEndDelivery(loginUid, id);
+        this.getRematchEndDelivery(loginUid, id).invalidateEmpty();
     }
     for (const delivery of this.rematchEndDeliveries.values()) {
       const { loginUid: owner, inviteId } = delivery.scope;
@@ -352,7 +356,6 @@ export class MatchCommandDelivery {
           if (!match) return { unverified: null };
           moves = this.journals.open(scope, match);
         }
-        if (moves.needsPair) moves.requirePairForEnd();
         await flushMoves(moves);
         if (!current()) return;
       }

@@ -98,12 +98,9 @@ export function moveScope(
   return { loginUid, inviteId, matchId, playerId: actorUid };
 }
 
-export async function flushMoves(
-  delivery: MoveDelivery | undefined,
-  options?: { waitForReadmission: boolean },
-) {
+export async function flushMoves(delivery: MoveDelivery | undefined) {
   try {
-    await delivery?.flush(options);
+    await delivery?.flush();
   } catch (error) {
     if (!(error instanceof Error) || error.message !== MOVE_FINISHED)
       throw error;
@@ -457,10 +454,11 @@ export class MoveJournals {
       get storage() {
         return matchStorage(services.window);
       },
-      get endStorage() {
+      endStorage: (mode, players) => {
         const end = endDelivery(scope);
+        if (mode === "refresh") end.recheck();
         if (!end.storageReady) return "unread";
-        return end.closeFor(scope.matchId, scope.playerId)
+        return end.closeFor(scope.matchId, scope.playerId, players)
           ? "closing"
           : "ready";
       },
@@ -510,9 +508,14 @@ export class MoveJournals {
         services.console.error("Move delivery:", kind, error);
         if (kind === "conflict") recoverBoard();
       },
-      onRejected: (source) => {
-        if (source === "live") this.deps.cancelSurrender(scope);
-        endDelivery(scope).rejectMoves(scope.matchId, scope.playerId, source);
+      onRejected: (source, players) => {
+        if (source !== "stored") this.deps.cancelSurrender(scope);
+        endDelivery(scope).rejectMoves(
+          scope.matchId,
+          scope.playerId,
+          source,
+          players,
+        );
       },
       onRemoteAdvance: recoverBoard,
       onStorageBlocked: (block) =>

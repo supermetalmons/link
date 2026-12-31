@@ -6,7 +6,8 @@ import {
   type LiveMatchTransport,
 } from "./liveMatchTransport";
 import { moveDeliveryStorageKey, type MoveDeliveryScope } from "./moveDelivery";
-import { flushMoves, samePlayers, type MoveJournals } from "./moveJournals";
+import { MOVE_FINISHED } from "./moveJournal";
+import { samePlayers, type MoveJournals } from "./moveJournals";
 import type {
   RematchEndDelivery,
   SurrenderOutcome,
@@ -121,24 +122,41 @@ export class SurrenderDelivery {
     const current = () => pending.get(key) === attempt;
     const players = { hostId: invite.hostId, guestId: invite.guestId };
     const moves = journals.find(scope);
-
-    async function send(): Promise<boolean> {
-      await flushMoves(moves, { waitForReadmission: true });
+    const canSend = () => {
       if (!current()) return false;
       token.assertCurrentUser();
       if (!journals.matchesSurrender(scope, players)) return false;
+      if (
+        end.allowsSurrender(matchId, actorUid, attempt.invite) &&
+        (!moves || moves.readyForSurrender())
+      )
+        return true;
+      this.cancel(scope);
+      journals.recover(scope, players);
+      return false;
+    };
+
+    async function send(): Promise<boolean> {
+      let submitted = false;
       try {
+        await moves?.flushPrepared({ waitForReadmission: true });
+        if (!canSend()) return false;
+        submitted = true;
         await services.surrenderMatchViaApi(
           { inviteId, matchId, playerId: actorUid },
           token,
           {
             assertCanSend() {
-              if (!current() || !journals.matchesSurrender(scope, players))
-                throw new StaleMatchCommand();
+              if (!canSend()) throw new StaleMatchCommand();
             },
           },
         );
       } catch (error) {
+        if (
+          !submitted &&
+          !(error instanceof Error && error.message === MOVE_FINISHED)
+        )
+          throw error;
         if (!current()) return false;
         const snapshot = await readBack().catch((failure: unknown) => {
           attempt.settle({ unverified: failure });

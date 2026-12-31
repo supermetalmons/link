@@ -3,6 +3,7 @@ import {
   MOVE_CONFLICT,
   appendHistory,
   coversMovePosition,
+  includeConfirmed,
   MoveDeliveryError,
   pendingCountAt,
   positionAfter,
@@ -69,6 +70,7 @@ export type MoveEvent =
   | { type: "finish"; position?: Position; undelivered: boolean }
   | { type: "reject"; error: Error; reason?: Rejection }
   | { type: "verify"; stored?: StoredMoves }
+  | { type: "deferAck"; playerId: string; moves: string }
   | {
       type: "progress";
       snapshot: MatchSyncSnapshot;
@@ -129,6 +131,13 @@ export function reduceMoves(state: MoveState, event: MoveEvent): MoveState {
         ? initialMoves(confirmed, state.variant, checkpoint, conflict)
         : { ...state, requirement: conflict };
     }
+    case "deferAck":
+      if (!checkpoint || !pending.length) return state;
+      return {
+        ...state,
+        checkpoint: includeConfirmed(checkpoint, event.playerId, event.moves),
+        requirement: requirement ?? { kind: "pair" },
+      };
     case "verify": {
       if (
         !pending.length ||
