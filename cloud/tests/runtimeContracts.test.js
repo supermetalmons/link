@@ -20,44 +20,48 @@ function jsonObject(source) {
 }
 
 const runtimeDirectory = path.resolve(__dirname, "../runtime");
-const sharedDirectory = path.join(runtimeDirectory, "shared");
-
-const expectedSharedExports = {
-  "./api-errors": "./api-errors.js",
-  "./appearance": "./appearance.js",
-  "./data-contract": "./data-contract.js",
-  "./api-contracts": "./api-contracts.js",
-  "./auth": "./auth.js",
-  "./event-prizes": "./event-prizes.js",
-  "./events": "./events.js",
-  "./game-bootstrap": "./game-bootstrap.js",
-  "./game-sessions": "./game-sessions.js",
-  "./game-socket": "./game-socket.js",
-  "./game-variants": "./game-variants.js",
-  "./ids": "./ids.js",
-  "./invite-metadata": "./invite-metadata.js",
-  "./invite-records": "./invite-records.js",
-  "./invite-wagers": "./invite-wagers.js",
-  "./match-protocol": "./match-protocol.js",
-  "./match-presentation": "./match-presentation.js",
-  "./match-replay": "./match-replay.js",
-  "./match-sync": "./match-sync.js",
-  "./mining": "./mining.js",
-  "./navigation": "./navigation.js",
-  "./nfts": "./nfts.js",
-  "./profile-game-projections": "./profile-game-projections.js",
-  "./profiles": "./profiles.js",
-  "./ratings": "./ratings.js",
-  "./reactions": "./reactions.js",
-  "./rematches": "./rematches.js",
-  "./session-auth": "./session-auth.js",
-  "./session-bootstrap": "./session-bootstrap.js",
-  "./solana": "./solana.js",
-  "./timers": "./timers.js",
-  "./usernames": "./usernames.js",
-  "./wagers": "./wagers.js",
-  "./x-redirect": "./x-redirect.js",
-};
+const sharedDirectory = path.resolve(__dirname, "../shared");
+const expectedSharedExports = Object.fromEntries(
+  [
+    "api-errors",
+    "appearance",
+    "data-contract",
+    "api-contracts",
+    "auth",
+    "event-prizes",
+    "events",
+    "game-bootstrap",
+    "game-sessions",
+    "game-socket",
+    "game-variants",
+    "ids",
+    "invite-metadata",
+    "invite-records",
+    "invite-wagers",
+    "match-protocol",
+    "match-presentation",
+    "match-replay",
+    "match-sync",
+    "mining",
+    "navigation",
+    "nfts",
+    "profile-game-projections",
+    "profiles",
+    "ratings",
+    "reactions",
+    "rematches",
+    "session-auth",
+    "session-bootstrap",
+    "solana",
+    "timers",
+    "usernames",
+    "wagers",
+    "x-redirect",
+  ].map((name) => [
+    "./" + name,
+    { module: "./src/" + name + ".ts", default: "./dist/" + name + ".js" },
+  ]),
+);
 
 test("preserves the @mons/shared subpath export map and declarations", () => {
   const packageJson = jsonObject(
@@ -68,7 +72,7 @@ test("preserves the @mons/shared subpath export map and declarations", () => {
   assert.deepEqual(packageJson.exports, expectedSharedExports);
 
   for (const target of Object.values(expectedSharedExports)) {
-    const implementationPath = path.join(sharedDirectory, target);
+    const implementationPath = path.join(sharedDirectory, target.default);
     const declarationPath = implementationPath.replace(/\.js$/, ".d.ts");
     assert.equal(fs.existsSync(implementationPath), true, implementationPath);
     assert.equal(fs.existsSync(declarationPath), true, declarationPath);
@@ -77,7 +81,7 @@ test("preserves the @mons/shared subpath export map and declarations", () => {
 
 test("keeps standard-specific Solana SDKs out of portable module loading", () => {
   const script = `
-    require(${JSON.stringify(path.join(runtimeDirectory, "eventPrizes/solana.js"))});
+    require(${JSON.stringify(require.resolve("@mons/runtime/eventPrizes/solana"))});
     const forbidden = [
       "/node_modules/@metaplex-foundation/mpl-core/",
       "/node_modules/@metaplex-foundation/mpl-bubblegum/",
@@ -103,28 +107,40 @@ test("preserves every portable runtime and shared value export", () => {
       "utf8",
     ),
   );
-  const generatedModules = fs
-    .readdirSync(path.join(runtimeDirectory, "src"), {
-      recursive: true,
-      encoding: "utf8",
-    })
-    .filter((file) => file.endsWith(".ts") && !file.endsWith(".d.ts"))
-    .map((file) => file.replace(/\.ts$/, ".js").split(path.sep).join("/"))
-    .sort();
-  /** @param {string} directory @param {string} [prefix] @returns {string[]} */
-  const generatedFiles = (directory, prefix = "") =>
-    fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-      if (entry.name === "node_modules" || entry.name === "src") return [];
-      const relative = `${prefix}${entry.name}`;
-      if (entry.isDirectory())
-        return generatedFiles(path.join(directory, entry.name), `${relative}/`);
-      return entry.isFile() && entry.name.endsWith(".js") ? [relative] : [];
-    });
-  assert.deepEqual(Object.keys(expected).sort(), generatedModules);
-  assert.deepEqual(generatedFiles(runtimeDirectory).sort(), generatedModules);
+  /** @param {string} directory @param {string} extension */
+  const modules = (directory, extension) =>
+    [
+      { root: runtimeDirectory, prefix: "" },
+      { root: sharedDirectory, prefix: "shared/" },
+    ]
+      .flatMap(({ root, prefix }) =>
+        fs
+          .readdirSync(path.join(root, directory), {
+            recursive: true,
+            encoding: "utf8",
+          })
+          .filter((file) => file.endsWith(extension) && !file.endsWith(".d.ts"))
+          .map(
+            (file) =>
+              prefix +
+              file.slice(0, -extension.length).split(path.sep).join("/") +
+              ".js",
+          ),
+      )
+      .sort();
+  assert.deepEqual(modules("src", ".ts"), Object.keys(expected).sort());
+  assert.deepEqual(modules("dist", ".js"), Object.keys(expected).sort());
   for (const [modulePath, exports] of Object.entries(expected)) {
     const actual = /** @type {unknown} */ (
-      require(path.join(runtimeDirectory, modulePath))
+      require(
+        modulePath.startsWith("shared/")
+          ? path.join(
+              sharedDirectory,
+              "dist",
+              modulePath.slice("shared/".length),
+            )
+          : path.join(runtimeDirectory, "dist", modulePath),
+      )
     );
     assert.ok(
       actual !== null &&
@@ -146,7 +162,7 @@ test("preserves event command identities, replacement order, and serialized plan
     eventField,
     getEventField,
     mergeEventPlans,
-  } = require("../runtime/eventCommands");
+  } = require("@mons/runtime/eventCommands");
   const eventPlan = fixture.eventPlan;
   assert.ok(Array.isArray(eventPlan));
   assert.deepEqual(
@@ -181,7 +197,7 @@ test("preserves Telegram business hashes while versioning fresh task identities"
   const {
     buildTelegramDeliveryTaskId,
     normalizeTaskPayload,
-  } = require("../runtime/telegram/taskIdentity");
+  } = require("@mons/runtime/telegram/taskIdentity");
   assert.ok(Array.isArray(fixture.telegramTasks));
   const tasks = fixture.telegramTasks.map((/** @type {unknown} */ value) => {
     const row = object(value);
@@ -234,7 +250,7 @@ assert.deepEqual(manifest.exports, expected);
 assert.equal(fs.existsSync(path.join(packageDirectory, "src")), false);
 for (const [subpath, target] of Object.entries(expected)) {
   const name = "@mons/shared/" + subpath.slice(2);
-  assert.equal(require.resolve(name), path.resolve(packageDirectory, target));
+  assert.equal(require.resolve(name), path.resolve(packageDirectory, target.default));
   assert.equal(typeof require(name), "object", name);
 }
 const ids = require("@mons/shared/ids");

@@ -3,7 +3,7 @@ export type {
   EventJsonRecord,
   EventPrizeAssignmentRecord,
   ProfileEventPrizeSnapshot,
-} from "../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 export {
   type EventD1Connection,
   type ConditionalSnapshot,

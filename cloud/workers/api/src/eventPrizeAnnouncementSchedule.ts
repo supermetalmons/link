@@ -2,11 +2,11 @@ import {
   readPlainEventDocument,
   copyEventDocument,
   patchEventDocument,
-} from "../../../runtime/events/documents.js";
+} from "@mons/runtime/events/documents";
 import type {
   EventCommand,
   EventCommitPlan,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import {
   EVENT_ANNOUNCEMENT_KINDS,
   EVENT_ANNOUNCEMENT_SPECS,

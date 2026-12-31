@@ -3,12 +3,12 @@ import {
   retainProjectionProfile,
   type ProfileGameProjectionDocument,
   type ProjectionProfileDocument,
-} from "../../../runtime/profileGameProjectionRecords.js";
+} from "@mons/runtime/profileGameProjectionRecords";
 import {
   retainEventProjectionOutbox,
   type EventProjectionOutboxDocument,
   type EventProjectionOutboxKind,
-} from "../../../runtime/eventProjectionOutboxRecords.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
 import {
   parseVerifyOperationMetadata,
   parseAuthOperationReceipt,

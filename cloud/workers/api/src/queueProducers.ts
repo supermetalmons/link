@@ -4,7 +4,7 @@ import type {
   ProfileGameProjectionTask,
 } from "./profileGameProjectionTasks.ts";
 import type { TelegramProjectionTask } from "./telegramProjectionTasks.ts";
-import type { TelegramTaskPayload } from "../../../runtime/telegram/taskIdentity.js";
+import type { TelegramTaskPayload } from "@mons/runtime/telegram/taskIdentity";
 import type { WagerSettlementRetryTask } from "./wagerOutcome.ts";
 import { queueEnvelope } from "./queueEnvelope.ts";
 

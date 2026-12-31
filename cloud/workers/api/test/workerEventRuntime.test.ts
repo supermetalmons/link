@@ -5,8 +5,8 @@ import test from "node:test";
 import type {
   EventCommand,
   EventRuntimeStore,
-} from "../../../runtime/eventCommands.js";
-import type { EventLeaseRecord } from "../../../runtime/eventLeases.js";
+} from "@mons/runtime/eventCommands";
+import type { EventLeaseRecord } from "@mons/runtime/eventLeases";
 import { createWorkflowEventRuntime } from "../src/eventProgressWorkflowRunner.ts";
 import type { EventGameplayRepository } from "../src/eventRepository.ts";
 import {

@@ -1,12 +1,10 @@
+import { matchApiPath, isApiRequest } from "./apiRoutes.ts";
 import type {
   ApiTransport,
-  ApiRequestValidator,
+  ApiRequest,
   ApiParameters,
 } from "@mons/shared/api-contracts";
-import {
-  PRESENTATION_MAX_REQUEST_BYTES,
-  isUpdateMatchPresentationRequest,
-} from "@mons/shared/match-presentation";
+import { PRESENTATION_MAX_REQUEST_BYTES } from "@mons/shared/match-presentation";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import {
   authJsonResponse,
@@ -39,9 +37,6 @@ type MatchPresentationConflictResponse = Extract<
   { kind: "json"; status: 409; body: { error: "presentation-conflict" } }
 >["body"];
 
-const PRESENTATION_ROUTE_PATTERN =
-  /^\/invites\/([^/]+)\/matches\/([^/]+)\/presentation$/;
-
 export type MatchPresentationRouteDependencies =
   MatchPresentationReadDependencies & {
     repository?: InviteReadRepository;
@@ -54,18 +49,14 @@ export type MatchPresentationRouteDependencies =
     logFailure?: () => void;
   };
 
-export function isMatchPresentationPath(pathname: string): boolean {
-  return PRESENTATION_ROUTE_PATTERN.test(pathname);
-}
-
 function readRoute(
   request: Request,
 ): ApiParameters<"GET /invites/:inviteId/matches/:matchId/presentation"> {
   const url = new URL(request.url);
-  const parts = url.pathname.match(PRESENTATION_ROUTE_PATTERN);
+  const parts = matchApiPath(url.pathname, "presentation");
   try {
-    const inviteId = decodeURIComponent(parts?.[1] || "");
-    const matchId = decodeURIComponent(parts?.[2] || "");
+    const inviteId = decodeURIComponent(parts?.params.inviteId || "");
+    const matchId = decodeURIComponent(parts?.params.matchId || "");
     if (
       url.search ||
       inviteId.trim() !== inviteId ||
@@ -143,10 +134,13 @@ export async function handleMatchPresentationRoute(
     } else if (!invite.guestId && actorUid !== invite.hostId) {
       requirePresentationPair(invite);
     }
-    let update: unknown;
+    let update:
+      | ApiRequest<"POST /invites/:inviteId/matches/:matchId/presentation">
+      | undefined;
     if (request.method === "POST") {
+      let body: unknown;
       try {
-        update = await readBoundedJson(request, PRESENTATION_MAX_REQUEST_BYTES);
+        body = await readBoundedJson(request, PRESENTATION_MAX_REQUEST_BYTES);
       } catch {
         throw new AuthApiFailure(
           400,
@@ -155,15 +149,17 @@ export async function handleMatchPresentationRoute(
         );
       }
       if (
-        !(
-          isUpdateMatchPresentationRequest satisfies ApiRequestValidator<"POST /invites/:inviteId/matches/:matchId/presentation">
-        )(update)
+        !isApiRequest(
+          "POST /invites/:inviteId/matches/:matchId/presentation",
+          body,
+        )
       )
         throw new AuthApiFailure(
           400,
           "invalid-argument",
           "invalid-presentation",
         );
+      update = body;
     }
     const room = dependencies.room || env.INVITE_REACTIONS.getByName(inviteId);
     const snapshot = await readMatchPresentationSnapshot(
@@ -183,12 +179,7 @@ export async function handleMatchPresentationRoute(
         "GET /invites/:inviteId/matches/:matchId/presentation",
         200
       >({ ok: true, presentation: snapshot }, 200, corsHeaders);
-    if (
-      !actorUid ||
-      !(
-        isUpdateMatchPresentationRequest satisfies ApiRequestValidator<"POST /invites/:inviteId/matches/:matchId/presentation">
-      )(update)
-    )
+    if (!actorUid || !update)
       throw new TypeError("invalid-presentation-update");
     const result = await room.updatePresentation(actorUid, matchId, update);
     return result.status === "conflict"

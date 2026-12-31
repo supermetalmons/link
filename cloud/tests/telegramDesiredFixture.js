@@ -6,9 +6,9 @@ const {
   buildTelegramEditDesired,
   buildTelegramDeleteDesired,
   resolveTelegramDestination,
-} = require("../runtime/telegram/desiredStateCore");
+} = require("@mons/runtime/telegram/desiredStateCore");
 /**
- * @template {import("../runtime/telegram/desiredStateCore").TelegramDesired} Desired
+ * @template {import("@mons/runtime/telegram/desiredStateCore").TelegramDesired} Desired
  * @param {unknown} messageKey
  * @param {Desired} desired
  * @returns {Record<string, Desired>}
@@ -18,15 +18,15 @@ const buildDesiredUpdates = (messageKey, desired) => ({
     desired,
 });
 
-/** @param {import("../runtime/telegram/desiredStateCore").TelegramSendDesiredInput & {messageKey: string}} input */
+/** @param {import("@mons/runtime/telegram/desiredStateCore").TelegramSendDesiredInput & {messageKey: string}} input */
 const buildTelegramSendUpdates = ({ messageKey, ...desiredInput }) =>
   buildDesiredUpdates(messageKey, buildTelegramSendDesired(desiredInput));
 
-/** @param {import("../runtime/telegram/desiredStateCore").TelegramEditDesiredInput & {messageKey: string}} input */
+/** @param {import("@mons/runtime/telegram/desiredStateCore").TelegramEditDesiredInput & {messageKey: string}} input */
 const buildTelegramEditUpdates = ({ messageKey, ...desiredInput }) =>
   buildDesiredUpdates(messageKey, buildTelegramEditDesired(desiredInput));
 
-/** @param {import("../runtime/telegram/desiredStateCore").TelegramDeleteDesiredInput & {messageKey: string}} input */
+/** @param {import("@mons/runtime/telegram/desiredStateCore").TelegramDeleteDesiredInput & {messageKey: string}} input */
 const buildTelegramDeleteUpdates = ({ messageKey, ...desiredInput }) =>
   buildDesiredUpdates(messageKey, buildTelegramDeleteDesired(desiredInput));
 

@@ -10,7 +10,7 @@ import type {
   GameSessionMutationResponseMap,
   GameSessionMutationReceiptWrite,
   GameSessionResponse,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import { AuthApiFailure } from "./authErrors.ts";
 import { enforceRateLimit } from "./rateLimit.ts";
 import type { AutomatchPersistence } from "./automatchPersistence.ts";

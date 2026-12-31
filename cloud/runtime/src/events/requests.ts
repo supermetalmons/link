@@ -1,7 +1,7 @@
 import {
   resolveEventTelegramAnnouncements,
   isEventAnnouncements,
-} from "../shared/events.js";
+} from "@mons/shared/events";
 
 function fields(value: unknown): Record<string, unknown> {
   return value && typeof value === "object"

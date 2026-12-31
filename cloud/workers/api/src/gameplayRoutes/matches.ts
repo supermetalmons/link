@@ -1,13 +1,7 @@
 import {
   MATCH_MOVE_PATH,
   MAX_MATCH_MOVE_REQUEST_BYTES,
-  isSurrenderMatchRequest,
-  isMoveInput,
 } from "@mons/shared/game-sessions";
-import {
-  isClaimMatchVictoryByTimerRequest,
-  isStartMatchTimerRequest,
-} from "@mons/shared/timers";
 import { enforceGameSessionMutationRateLimit } from "../gameSessionMutationRunner.ts";
 import {
   enforceMatchMoveRateLimit,
@@ -21,7 +15,7 @@ import {
   enforceMatchTimerRateLimit,
   startMatchTimer,
 } from "../matchTimer.ts";
-import { defineGameplayRoute, validateBody } from "./definition.ts";
+import { defineGameplayRoute } from "./definition.ts";
 import { canonicalMatchOperations } from "../matchStateClient.ts";
 import {
   gameplayMutationGuard,
@@ -43,10 +37,8 @@ async function createMatchRuntime(context: GameplayRequestContext) {
 export const matchRoutes = [
   defineGameplayRoute({
     path: MATCH_MOVE_PATH,
-    readOnly: false,
     maxBodyBytes: MAX_MATCH_MOVE_REQUEST_BYTES,
     runtime: createMatchRuntime,
-    parse: (body) => validateBody(body, isMoveInput),
     handle: async (body, runtime) => {
       const { canonical, dependencies, measureMove } = runtime;
       await enforceMatchMoveRateLimit(
@@ -68,9 +60,7 @@ export const matchRoutes = [
   }),
   defineGameplayRoute({
     path: "/matches/surrender",
-    readOnly: false,
     runtime: createMatchRuntime,
-    parse: (body) => validateBody(body, isSurrenderMatchRequest),
     handle: async (body, runtime) => {
       const { canonical, dependencies } = runtime;
       await enforceGameSessionMutationRateLimit(
@@ -88,10 +78,8 @@ export const matchRoutes = [
   }),
   defineGameplayRoute({
     path: "/matches/timer/start",
-    readOnly: false,
     runtime: createMatchRuntime,
-    parse: (body) => {
-      const value = validateBody(body, isStartMatchTimerRequest);
+    normalize(value) {
       return {
         playerId: value.playerId.trim(),
         opponentId: value.opponentId.trim(),
@@ -115,10 +103,8 @@ export const matchRoutes = [
   }),
   defineGameplayRoute({
     path: "/matches/timer/claim",
-    readOnly: false,
     runtime: createMatchRuntime,
-    parse: (body) => {
-      const value = validateBody(body, isClaimMatchVictoryByTimerRequest);
+    normalize(value) {
       return {
         playerId: value.playerId.trim(),
         opponentId: value.opponentId.trim(),

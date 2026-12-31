@@ -8,7 +8,7 @@ import { readAutomatchQueueHead } from "../src/automatchQueueD1.ts";
 import { buildAutomatchReplayTasks } from "../src/automatch/receipts.ts";
 import { buildPendingAutomatchPlan } from "../src/automatch/plans.ts";
 import { createStoredPlayerProfile } from "../src/profileCanonical/contracts.ts";
-import { createDefaultProfileAppearance } from "../../../runtime/shared/appearance.js";
+import { createDefaultProfileAppearance } from "@mons/shared/appearance";
 import {
   createAutomatchProjectionCommands,
   readAutomatchProfileRecoveryEntries,
@@ -24,8 +24,8 @@ import {
   type AutomatchEntryRecord,
   type AutomatchProfileOutboxRecord,
   type AutomatchReceiptView,
-} from "../../../runtime/automatchRecords.js";
-import type { GameProjectionWrite } from "../../../runtime/profileGameProjectionRecords.js";
+} from "@mons/runtime/automatchRecords";
+import type { GameProjectionWrite } from "@mons/runtime/profileGameProjectionRecords";
 
 const db = env.PROFILE_GAMES_DB;
 const migrations = (env as Env & { TEST_D1_MIGRATIONS: D1Migration[] })

@@ -9,7 +9,7 @@ import { applicationStorageKey } from "../src/session/applicationDataStorage.ts"
 
 const sharedManifest = JSON.parse(
   readFileSync(
-    new URL("../cloud/runtime/shared/package.json", import.meta.url),
+    new URL("../cloud/shared/package.json", import.meta.url),
     "utf8",
   ),
 );

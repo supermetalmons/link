@@ -2,8 +2,8 @@ import {
   readEventProgressPending,
   type EventProgressPendingRecord,
   type EventProgressWorkflowParams,
-} from "../../../runtime/eventProgressRecords.js";
-export type { EventProgressWorkflowParams } from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
+export type { EventProgressWorkflowParams } from "@mons/runtime/eventProgressRecords";
 export type EventProgressPlan = {
   outbox: EventProgressPendingRecord;
   outboxId: string;

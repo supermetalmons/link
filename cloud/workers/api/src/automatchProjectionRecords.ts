@@ -4,7 +4,7 @@ import {
   type AutomatchProfileOutboxRecord,
   type AutomatchTelegramOutboxRecord,
   type AutomatchTelegramSourceRecord,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type { AutomatchOutboxClaimSnapshot } from "./automatchD1/types.ts";
 import type { AutomatchTelegramProjectionTask } from "./telegramProjectionTasks.ts";
 import type { AutomatchProfileGameProjectionTask } from "./profileGameProjectionTasks.ts";
@@ -16,7 +16,7 @@ import {
   buildAutomatchTelegramProjection,
   mergeRatingResultFragment,
   type AutomatchTelegramProjection,
-} from "../../../runtime/telegram/projectionCore.js";
+} from "@mons/runtime/telegram/projectionCore";
 import type { RawGameSessionPort } from "./gameSessionContracts.ts";
 import type { HistoricalMatchDescriptor } from "./historicalMatches.ts";
 import { parseAutomatchProfileGameProjectionOutbox } from "./profileGameProjectionOutbox.ts";

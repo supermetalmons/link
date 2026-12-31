@@ -3,8 +3,8 @@ import test from "node:test";
 import {
   retainEventProjectionOutbox,
   isEventProjectionPending,
-} from "../../../runtime/eventProjectionOutboxRecords.js";
-import { parseEventMutation } from "../../../runtime/eventCommandCodec.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
+import { parseEventMutation } from "@mons/runtime/eventCommandCodec";
 import {
   repairEventProfileProjectionRecord,
   markInvalidEventTelegramProjectionRecord,

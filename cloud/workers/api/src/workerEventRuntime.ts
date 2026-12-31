@@ -1,7 +1,7 @@
-import type { EventRuntimeStore } from "../../../runtime/eventCommands.js";
-import type { EventLeaseStore } from "../../../runtime/eventLeases.js";
-import { createEventRuntime } from "../../../runtime/events.js";
-import { createEventLockManagerCore } from "../../../runtime/events/lockManagerCore.js";
+import type { EventRuntimeStore } from "@mons/runtime/eventCommands";
+import type { EventLeaseStore } from "@mons/runtime/eventLeases";
+import { createEventRuntime } from "@mons/runtime/events";
+import { createEventLockManagerCore } from "@mons/runtime/events/lockManagerCore";
 import { createD1EventPrizeWithdrawalReader } from "./eventPrizeWithdrawalD1.ts";
 import {
   readGameplayMatchPair,

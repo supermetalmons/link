@@ -5,20 +5,18 @@ const {
   GAME_SOCKET_MAX_MESSAGE_BYTES,
   GameSocketHandshake,
   isGameSocketMessage,
-} = require("../runtime/shared/game-socket");
-const {
-  MATCH_SYNC_MAX_MESSAGE_BYTES,
-} = require("../runtime/shared/match-sync");
+} = require("@mons/shared/game-socket");
+const { MATCH_SYNC_MAX_MESSAGE_BYTES } = require("@mons/shared/match-sync");
 const {
   INVITE_METADATA_MAX_MESSAGE_BYTES,
-} = require("../runtime/shared/invite-metadata");
+} = require("@mons/shared/invite-metadata");
 const {
   INVITE_WAGERS_MAX_MESSAGE_BYTES,
   isInviteWagersMessage,
-} = require("../runtime/shared/invite-wagers");
+} = require("@mons/shared/invite-wagers");
 const {
   PRESENTATION_MAX_MESSAGE_BYTES,
-} = require("../runtime/shared/match-presentation");
+} = require("@mons/shared/match-presentation");
 
 const snapshot = { schemaVersion: 1, type: "snapshot" };
 const invite = { inviteId: "invite", revision: 1 };

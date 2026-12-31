@@ -11,7 +11,7 @@ import type {
 export type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 
 export type MatchStatePort = {
   readMatchRecord(

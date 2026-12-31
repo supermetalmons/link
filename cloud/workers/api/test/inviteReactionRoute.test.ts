@@ -1,3 +1,4 @@
+import { matchApiPath } from "../src/apiRoutes.ts";
 import { applicationRequest } from "./testEnv.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import {
@@ -11,7 +12,6 @@ import { AuthApiFailure } from "../src/authErrors.ts";
 import { createGameplayRepository } from "../src/gameplayRepository.ts";
 import {
   handleInviteReactionRoute,
-  isInviteReactionPath,
   type InviteReactionRouteDependencies,
 } from "../src/inviteReactionRoute.ts";
 import type { ProfileOwnershipSnapshot } from "../src/profileOwnership.ts";
@@ -186,9 +186,15 @@ function setup(
 }
 
 test("routes reaction endpoints and preflights before authentication or storage", async () => {
-  assert.equal(isInviteReactionPath("/invites/a/reactions"), true);
-  assert.equal(isInviteReactionPath("/invites/a/reactions/socket"), true);
-  assert.equal(isInviteReactionPath("/invites/a/reactions/other"), false);
+  assert.equal(!!matchApiPath("/invites/a/reactions", "reactions"), true);
+  assert.equal(
+    !!matchApiPath("/invites/a/reactions/socket", "reactions"),
+    true,
+  );
+  assert.equal(
+    !!matchApiPath("/invites/a/reactions/other", "reactions"),
+    false,
+  );
   const state = setup();
   const response = await handleRequest(
     request(false, { method: "OPTIONS" }),

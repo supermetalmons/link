@@ -1,7 +1,7 @@
 import type {
   SessionTimestamp,
   ProfileProjectionRequest,
-} from "../../../runtime/gameSessionChanges.js";
+} from "@mons/runtime/gameSessionChanges";
 import type { GameSessionChange } from "./gameSessionContracts.ts";
 import type { HistoricalMatchDescriptor } from "./historicalMatches.ts";
 import { AUTOMATCH_PROFILE_GAME_PROJECTION_SCHEMA_VERSION } from "./profileGameProjectionTasks.ts";

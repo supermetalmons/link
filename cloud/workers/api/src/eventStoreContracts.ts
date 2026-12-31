@@ -1,17 +1,17 @@
-import type { EventProgressOutboxRecord } from "../../../runtime/events.js";
-import type { EventProgressDocument } from "../../../runtime/eventProgressRecords.js";
-import type { EventProjectionOutboxDocument } from "../../../runtime/eventProjectionOutboxRecords.js";
-import type { EventCommitPlan } from "../../../runtime/eventCommands.js";
-import type { EventTelegramProjectionStateDocument } from "../../../runtime/telegram/eventProjectionRecords.js";
+import type { EventProgressOutboxRecord } from "@mons/runtime/events";
+import type { EventProgressDocument } from "@mons/runtime/eventProgressRecords";
+import type { EventProjectionOutboxDocument } from "@mons/runtime/eventProjectionOutboxRecords";
+import type { EventCommitPlan } from "@mons/runtime/eventCommands";
+import type { EventTelegramProjectionStateDocument } from "@mons/runtime/telegram/eventProjectionRecords";
 import type {
   EventReads,
   EventPrizeAssignmentRecord,
-} from "../../../runtime/eventReads.js";
-import type { EventLeaseStore } from "../../../runtime/eventLeases.js";
+} from "@mons/runtime/eventReads";
+import type { EventLeaseStore } from "@mons/runtime/eventLeases";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 import type { EventOutboxReads } from "./eventOutboxReadRepository.ts";
 import type { EventSyncThrottleRecord } from "./eventD1.ts";
 type EventLockGuard = {

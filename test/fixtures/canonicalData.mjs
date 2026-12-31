@@ -7,7 +7,7 @@ import { isNavigationItem } from "@mons/shared/navigation";
 import {
   createEmptyEventTelegramProjectionDocument,
   readEventTelegramProjectionDocument,
-} from "../../cloud/runtime/telegram/eventProjectionRecords.js";
+} from "@mons/runtime/telegram/eventProjectionRecords";
 
 /** @template T @param {T} value @returns {NonNullable<T>} */
 export function required(value) {
@@ -21,8 +21,8 @@ export function required(value) {
  * @typedef {import("@mons/shared/events").EventRecordFields} EventFields
  * @typedef {Omit<import("@mons/shared/events").EventRoundFields, "matches"> & { matches: Record<string, MatchFields> }} RoundFields
  * @typedef {Partial<Omit<EventFields, "participants" | "rounds" | "thirdPlaceMatch">> & { participants?: Record<string, Partial<ParticipantFields>>, rounds?: Record<string, RoundFields>, thirdPlaceMatch?: MatchFields | null }} EventPatch
- * @typedef {import("../../cloud/runtime/telegram/eventProjectionRecords.js").EventTelegramProjectionStateDocument} TelegramProjection
- * @typedef {import("../../cloud/runtime/telegram/eventProjectionRecords.js").EventTelegramProjectionGuard} TelegramGuard
+ * @typedef {import("@mons/runtime/telegram/eventProjectionRecords").EventTelegramProjectionStateDocument} TelegramProjection
+ * @typedef {import("@mons/runtime/telegram/eventProjectionRecords").EventTelegramProjectionGuard} TelegramGuard
  */
 
 /** @param {Partial<Omit<TelegramProjection, "eventTelegramProjectionGuard">> & { eventTelegramProjectionGuard?: TelegramGuard | null }} [overrides] */

@@ -6,7 +6,7 @@ import type {
   RatingProfilePatch,
   RatingCompletionPatch,
 } from "./ratingStateContracts.ts";
-import type { EventProgressOutboxRecord } from "../../../runtime/events.js";
+import type { EventProgressOutboxRecord } from "@mons/runtime/events";
 import type { GameSessionPort } from "./gameSessionContracts.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
 import type { RecoveryRowObservation } from "./recoveryObservation.ts";

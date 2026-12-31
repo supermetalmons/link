@@ -8,14 +8,22 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import ts from "typescript";
 
-const defaultRuntimeDirectory = fileURLToPath(
-  new URL("../cloud/runtime/", import.meta.url),
-);
+const runtimePackage = resolve(import.meta.dirname, "../cloud/runtime");
+const sharedPackage = resolve(import.meta.dirname, "../cloud/shared");
 const generatedPrefix = "// Generated from src/";
 
 export type RuntimeGenerationResult = {
@@ -35,17 +43,21 @@ function portable(path: string): string {
   return path.split(sep).join("/");
 }
 
+function generatedHeader(file: string): string {
+  const source = file.replace(/\.(?:d\.ts|js)$/, ".ts");
+  return `${generatedPrefix}${source}. Run npm run generate:runtime.`;
+}
+
 async function filesIn(
   directory: string,
-  excluded: Set<string>,
-  excludedPaths: ReadonlySet<string> = new Set(),
+  excluded: ReadonlySet<string>,
+  excludedAtRoot?: ReadonlySet<string>,
 ): Promise<string[]> {
   const files: string[] = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
-    if (excluded.has(entry.name) || excludedPaths.has(path)) continue;
-    if (entry.isDirectory())
-      files.push(...(await filesIn(path, excluded, excludedPaths)));
+    if (excluded.has(entry.name) || excludedAtRoot?.has(entry.name)) continue;
+    if (entry.isDirectory()) files.push(...(await filesIn(path, excluded)));
     else if (entry.isFile()) files.push(path);
   }
   return files.sort();
@@ -71,7 +83,7 @@ async function readExisting(path: string): Promise<string | null> {
   }
 }
 
-async function compileRuntime(runtimeDirectory: string) {
+async function compileRuntime(runtimeDirectory: string, roots: string[]) {
   const sourceDirectory = join(runtimeDirectory, "src");
   const configPath = join(runtimeDirectory, "tsconfig.json");
   const config = ts.readConfigFile(configPath, ts.sys.readFile);
@@ -134,13 +146,14 @@ async function compileRuntime(runtimeDirectory: string) {
       `Runtime configuration must cover every authored source. Omitted: ${omitted.join(", ")}; outside src: ${outside.join(", ")}`,
     );
 
+  const outDir = join(runtimeDirectory, "dist");
   const emitOptions: ts.CompilerOptions = {
     ...parsed.options,
     noEmit: false,
     noEmitOnError: true,
     declaration: true,
     emitDeclarationOnly: false,
-    outDir: runtimeDirectory,
+    outDir,
     sourceMap: false,
     inlineSourceMap: false,
     declarationMap: false,
@@ -154,13 +167,13 @@ async function compileRuntime(runtimeDirectory: string) {
   const dependencyPaths = await Promise.all(
     program.getSourceFiles().map((file) => realpath(file.fileName)),
   );
-  const generatedDependencies = dependencyPaths.filter(
-    (file) =>
-      inside(runtimeDirectory, file) &&
-      !inside(sourceDirectory, file) &&
-      !portable(relative(runtimeDirectory, file))
-        .split("/")
-        .includes("node_modules"),
+  const generatedDependencies = dependencyPaths.filter((file) =>
+    roots.some(
+      (root) =>
+        inside(root, file) &&
+        !inside(join(root, "src"), file) &&
+        !relative(root, file).split(sep).includes("node_modules"),
+    ),
   );
   if (generatedDependencies.length)
     throw new Error(
@@ -170,12 +183,8 @@ async function compileRuntime(runtimeDirectory: string) {
   if (diagnostics.length) reportDiagnostics(diagnostics);
   const output = new Map<string, string>();
   const emitted = program.emit(undefined, (file, contents) => {
-    const path = portable(relative(runtimeDirectory, file));
-    const source = path.replace(/\.(?:d\.ts|js)$/, ".ts");
-    output.set(
-      path,
-      `${generatedPrefix}${source}. Run npm run generate:runtime.\n${contents}`,
-    );
+    const path = portable(relative(outDir, file));
+    output.set(path, `${generatedHeader(path)}\n${contents}`);
   });
   if (emitted.emitSkipped || emitted.diagnostics.length)
     reportDiagnostics(emitted.diagnostics);
@@ -202,14 +211,11 @@ async function validateArtifactPaths(
   directory: string,
   files: Iterable<string>,
 ): Promise<void> {
-  const sourceDirectory = join(directory, "src");
   const checked = new Set<string>();
   for (const file of files) {
     const destination = resolve(directory, file);
     if (!inside(directory, destination))
       throw new Error(`Runtime artifact is outside its directory: ${file}`);
-    if (inside(sourceDirectory, destination))
-      throw new Error(`Runtime artifact overlaps authored source: ${file}`);
     const segments = relative(directory, destination).split(sep);
     let current = directory;
     for (const [index, segment] of segments.entries()) {
@@ -220,8 +226,6 @@ async function validateArtifactPaths(
         const entry = await lstat(current);
         if (entry.isSymbolicLink())
           throw new Error(`Runtime artifact path contains a symlink: ${file}`);
-        if (inside(sourceDirectory, await realpath(current)))
-          throw new Error(`Runtime artifact overlaps authored source: ${file}`);
         const valid =
           index === segments.length - 1 ? entry.isFile() : entry.isDirectory();
         if (!valid)
@@ -253,33 +257,47 @@ async function prepareOutputDirectory(
   }
 }
 
-export async function generateRuntime({
-  runtimeDirectory = defaultRuntimeDirectory,
-  write = false,
-}: {
-  runtimeDirectory?: string;
-  write?: boolean;
-} = {}): Promise<RuntimeGenerationResult> {
-  runtimeDirectory = await realpath(resolve(runtimeDirectory));
-  const { authored, output } = await compileRuntime(runtimeDirectory);
-  const existingFiles = await filesIn(
-    runtimeDirectory,
+async function legacyRuntimeOutputs(root: string): Promise<string[]> {
+  const dist = join(root, "dist");
+  const excludedAtRoot = new Set(["src", "dist"]);
+  if (lstatSync(dist, { throwIfNoEntry: false }))
+    excludedAtRoot.add(basename(await realpath(dist)));
+  const files = await filesIn(
+    root,
     new Set(["node_modules", ".cache", ".wrangler", ".cloudflare", ".git"]),
-    new Set([join(runtimeDirectory, "src")]),
+    excludedAtRoot,
   );
+  const legacy: string[] = [];
+  for (const file of files) {
+    if (!/\.(?:d\.ts|js)$/.test(file)) continue;
+    const name = portable(relative(root, file));
+    const contents = await readExisting(file);
+    if (contents?.split(/\r?\n/, 1)[0] === generatedHeader(name))
+      legacy.push(name);
+  }
+  await validateArtifactPaths(root, legacy);
+  return legacy;
+}
+
+async function planPackage(root: string, roots: string[]) {
+  const { authored, output } = await compileRuntime(root, roots);
+  const directory = join(root, "dist");
+  const existing = lstatSync(directory, { throwIfNoEntry: false });
+  if (existing?.isSymbolicLink())
+    throw new Error("Runtime artifact path contains a symlink: dist");
+  if (existing && !existing.isDirectory())
+    throw new Error("Runtime artifact path has an incompatible entry: dist");
+  const existingFiles = existing ? await filesIn(directory, new Set()) : [];
   const artifacts = existingFiles.filter((file) =>
     /\.[cm]?[jt]sx?$/.test(file),
   );
   const artifactPaths = new Set(
-    artifacts.map((file) => portable(relative(runtimeDirectory, file))),
+    artifacts.map((file) => portable(relative(directory, file))),
   );
   const orphaned = [...artifactPaths].filter((file) => !output.has(file));
-  await validateArtifactPaths(runtimeDirectory, [
-    ...output.keys(),
-    ...orphaned,
-  ]);
+  await validateArtifactPaths(directory, [...output.keys(), ...orphaned]);
   for (const file of orphaned) {
-    const contents = await readFile(join(runtimeDirectory, file), "utf8");
+    const contents = await readFile(join(directory, file), "utf8");
     if (!contents.startsWith(generatedPrefix))
       throw new Error(
         `Handwritten runtime artifact has no authored source: ${file}`,
@@ -288,7 +306,7 @@ export async function generateRuntime({
   const changed: string[] = [];
   const missing: string[] = [];
   for (const [file, contents] of output) {
-    const current = await readExisting(join(runtimeDirectory, file));
+    const current = await readExisting(join(directory, file));
     if (current === null) missing.push(file);
     else if (current !== contents || !artifactPaths.has(file))
       changed.push(file);
@@ -300,6 +318,49 @@ export async function generateRuntime({
     missing,
     orphaned,
   };
+  return { root, directory, output, result };
+}
+
+export async function generateRuntime({
+  runtimeDirectory,
+  write = false,
+}: {
+  runtimeDirectory?: string;
+  write?: boolean;
+} = {}): Promise<RuntimeGenerationResult> {
+  const runtimeRoot = await realpath(runtimeDirectory ?? runtimePackage);
+  const roots = runtimeDirectory
+    ? [runtimeRoot]
+    : [await realpath(sharedPackage), runtimeRoot];
+  const plans = await Promise.all(
+    roots.map((root) => planPackage(root, roots)),
+  );
+  const legacy = await legacyRuntimeOutputs(runtimeRoot);
+  const result: RuntimeGenerationResult = {
+    sources: 0,
+    outputs: 0,
+    changed: [],
+    missing: [],
+    orphaned: legacy.map((file) =>
+      runtimeDirectory
+        ? file
+        : portable(relative(process.cwd(), join(runtimeRoot, file))),
+    ),
+  };
+  for (const plan of plans) {
+    result.sources += plan.result.sources;
+    result.outputs += plan.result.outputs;
+    for (const key of ["changed", "missing", "orphaned"] as const) {
+      result[key].push(
+        ...plan.result[key].map((file) =>
+          runtimeDirectory
+            ? file
+            : portable(relative(process.cwd(), join(plan.directory, file))),
+        ),
+      );
+    }
+  }
+  const { changed, missing, orphaned } = result;
   if (!write && (changed.length || missing.length || orphaned.length))
     throw new Error(
       `Runtime artifacts are stale. Run npm run generate:runtime.\n${[
@@ -309,18 +370,22 @@ export async function generateRuntime({
       ].join("\n")}`,
     );
   if (write) {
-    for (const file of orphaned) await rm(join(runtimeDirectory, file));
-    for (const file of [...changed, ...missing]) {
-      const destination = join(runtimeDirectory, file);
-      const temporary = `${destination}.${randomUUID()}.tmp`;
-      await prepareOutputDirectory(runtimeDirectory, dirname(destination));
-      try {
-        await writeFile(temporary, output.get(file)!, "utf8");
-        await rename(temporary, destination);
-      } finally {
-        await rm(temporary, { force: true });
+    for (const { root, directory, output, result } of plans) {
+      for (const file of result.orphaned) await rm(join(directory, file));
+      for (const file of [...result.changed, ...result.missing]) {
+        const destination = join(directory, file);
+        const temporary = `${destination}.${randomUUID()}.tmp`;
+        await prepareOutputDirectory(root, dirname(destination));
+        try {
+          await writeFile(temporary, output.get(file)!, "utf8");
+          await rename(temporary, destination);
+        } finally {
+          await rm(temporary, { force: true });
+        }
       }
     }
+    for (const file of legacy)
+      await rm(join(runtimeRoot, file), { force: true });
   }
   return result;
 }
@@ -328,7 +393,7 @@ export async function generateRuntime({
 function printResult(result: RuntimeGenerationResult, write: boolean): void {
   const changes =
     result.changed.length + result.missing.length + result.orphaned.length;
-  console.info(
+  console.error(
     `Runtime: ${result.sources} checked sources, ${result.outputs} generated artifacts${write ? `, ${changes} updated` : ", current"}.`,
   );
 }

@@ -6,7 +6,7 @@ import { setImmediate } from "node:timers/promises";
 import type {
   EventCommand,
   EventCommitPlan,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import { encodeEventUpdates } from "./eventLegacyFixtureCodec.ts";
 import {
   commitPreparedEventMutation,

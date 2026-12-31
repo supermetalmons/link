@@ -1,11 +1,11 @@
-import type { EventProgressDocument } from "../../../../runtime/eventProgressRecords.js";
-import type { EventProjectionOutboxDocument } from "../../../../runtime/eventProjectionOutboxRecords.js";
-import type { EventTelegramProjectionStateDocument } from "../../../../runtime/telegram/eventProjectionRecords.js";
+import type { EventProgressDocument } from "@mons/runtime/eventProgressRecords";
+import type { EventProjectionOutboxDocument } from "@mons/runtime/eventProjectionOutboxRecords";
+import type { EventTelegramProjectionStateDocument } from "@mons/runtime/telegram/eventProjectionRecords";
 import type {
   EventJsonRecord,
   EventPrizeAssignmentRecord,
   EventSnapshot as DomainEventSnapshot,
-} from "../../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 import type { EventRecordFields } from "@mons/shared/events";
 
 export const MAX_EVENT_TRANSACTION_ATTEMPTS = 12;
@@ -40,7 +40,7 @@ export type {
   EventIntentEffects,
   EventInviteSourceMutation,
   EventTransitionIntent,
-} from "../../../../runtime/eventTransitionRecords.js";
+} from "@mons/runtime/eventTransitionRecords";
 
 export class EventD1Failure extends Error {
   constructor(message = "event-d1-unavailable", options?: ErrorOptions) {

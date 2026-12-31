@@ -7,8 +7,8 @@ const {
   isInviteReactionForInvite,
   isInviteRoomMessage,
   isSendInviteReactionResponse,
-} = require("../runtime/shared/reactions");
-const { VALID_REACTION_IDS } = require("../runtime/shared/nfts");
+} = require("@mons/shared/reactions");
+const { VALID_REACTION_IDS } = require("@mons/shared/nfts");
 
 const reaction = {
   uuid: "12345678-1234-4123-8123-123456789012",

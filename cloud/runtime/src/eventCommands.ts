@@ -8,13 +8,13 @@ import type {
   EventProfileGameProjectionRequest,
   EventTelegramProjectionRequest,
 } from "./eventProjectionOutboxRecords.js";
-import type { InviteDocument } from "./shared/invite-records.js";
+import type { InviteDocument } from "@mons/shared/invite-records";
 import type { EventTelegramProjectionStateDocument } from "./telegram/eventProjectionRecords.js";
-import type { MatchCreationRecord } from "./shared/match-protocol.js";
+import type { MatchCreationRecord } from "@mons/shared/match-protocol";
 import type {
   ClaimedTimerWrite,
   MATCH_TIMER_TERMINAL,
-} from "./shared/timers.js";
+} from "@mons/shared/timers";
 import type {
   EventDocument,
   EventParticipantsDocument,
@@ -23,7 +23,7 @@ import type {
   EventRoundDocument,
   EventParticipantDocument,
 } from "./events/documents.js";
-import type { EventMatchStatus } from "./shared/events.js";
+import type { EventMatchStatus } from "@mons/shared/events";
 import type { EventPrizeAssignmentRecord } from "./eventReads.js";
 export type EventFieldValues = {
   createdAtMs: number;

@@ -1,14 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { sendTelegramCommand } from "../runtime/telegram/queueBridge.js";
-import type { TelegramFetch } from "../runtime/telegram/client.js";
+import { sendTelegramCommand } from "@mons/runtime/telegram/queueBridge";
+import type { TelegramFetch } from "@mons/runtime/telegram/client";
 import type {
   TelegramCommandRequest,
   TelegramCommandResponse,
   TelegramRecoveryAction,
   TelegramCommandReadResponse,
   TelegramCommandAcceptedResponse,
-} from "../runtime/shared/api-contracts.js";
+} from "@mons/shared/api-contracts";
 
 const MAX_BRIDGE_SECRET_BYTES = 8 * 1024;
 export type TelegramCommandSender = (

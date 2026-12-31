@@ -20,7 +20,7 @@ import {
   runGuardedOperatorMaintenance,
   type MaintenanceTransport,
 } from "../../../../scripts/operator/guardedMaintenance.ts";
-import { parseAutomatchRecord } from "../../../runtime/automatchRecords.js";
+import { parseAutomatchRecord } from "@mons/runtime/automatchRecords";
 import {
   applicationWriteBatch,
   applicationWriteFenceSql,

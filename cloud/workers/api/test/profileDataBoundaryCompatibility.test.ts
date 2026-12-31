@@ -6,8 +6,8 @@ import {
   copyProjectionOwner,
   projectionLastFingerprint,
   projectionTime,
-} from "../../../runtime/profileGameProjectionRecords.js";
-import { retainEventProjectionOutbox } from "../../../runtime/eventProjectionOutboxRecords.js";
+} from "@mons/runtime/profileGameProjectionRecords";
+import { retainEventProjectionOutbox } from "@mons/runtime/eventProjectionOutboxRecords";
 import {
   parseVerifyOperationMetadata,
   parseAuthOperationReceipt,

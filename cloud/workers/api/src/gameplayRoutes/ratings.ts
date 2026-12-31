@@ -2,7 +2,7 @@ import { isAutoInviteId } from "@mons/shared/ids";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { authorizeMatchPlayer } from "../matchAdmission.ts";
 import { readMatchRatings } from "../ratingCompletionD1.ts";
-import { isRatingUpdateRequest } from "@mons/shared/ratings";
+import type { RatingUpdateRequest } from "@mons/shared/ratings";
 import { withD1OperationTelemetry } from "../d1Telemetry.ts";
 import { isSafeRecordKey } from "../recordKeys.ts";
 import { isSafeOperationId } from "../operationIds.ts";
@@ -14,11 +14,7 @@ import {
 } from "../ratingUpdate.ts";
 import { ensureEventProgressWorkflow } from "../eventProgressDispatch.ts";
 import type { EventProgressPlan } from "../eventProgressCodec.ts";
-import {
-  defineGameplayRoute,
-  invalidRequest,
-  validateBody,
-} from "./definition.ts";
+import { defineGameplayRoute, invalidRequest } from "./definition.ts";
 import {
   createGameplayProjectionDispatch,
   gameplayMutationGuard,
@@ -56,8 +52,7 @@ function createRatingRuntime(context: GameplayRequestContext) {
   return { ...context, ratingDependencies };
 }
 
-function parseRatingRequest(body: Record<string, unknown>) {
-  const value = validateBody(body, isRatingUpdateRequest);
+function parseRatingRequest(value: RatingUpdateRequest) {
   const playerId = value.playerId.trim();
   const opponentId = value.opponentId.trim();
   const inviteId = value.inviteId.trim();
@@ -77,9 +72,8 @@ function parseRatingRequest(body: Record<string, unknown>) {
 export const ratingRoutes = [
   defineGameplayRoute({
     path: "/ratings/read",
-    readOnly: true,
     runtime: (context) => context,
-    parse(body) {
+    normalize(body) {
       const request = parseRatingRequest(body);
       if (
         request.playerId === request.opponentId ||
@@ -99,11 +93,10 @@ export const ratingRoutes = [
   }),
   defineGameplayRoute({
     path: "/ratings/update",
-    readOnly: false,
     observePost: (env, next) =>
       withD1OperationTelemetry("ratings.update", env, next),
     runtime: createRatingRuntime,
-    parse: parseRatingRequest,
+    normalize: parseRatingRequest,
     handle: (
       body,
       { identity, dependencies, env, repository, ratingDependencies },

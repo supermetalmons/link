@@ -1,7 +1,7 @@
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 import type {
   EventD1Connection,
   EventTransactionOptions,

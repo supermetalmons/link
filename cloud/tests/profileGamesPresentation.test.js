@@ -2,10 +2,10 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { decodeAutomatchEntry } = require("../runtime/automatchRecords");
+const { decodeAutomatchEntry } = require("@mons/runtime/automatchRecords");
 const {
   createProfileGamesProjectionCore,
-} = require("../runtime/profileGamesProjectionCore");
+} = require("@mons/runtime/profileGamesProjectionCore");
 
 const { invite, profile } = require("./fixtures/canonicalProfileGames");
 
@@ -13,11 +13,11 @@ const inviteId = "presentation-invite";
 const guestMatchPath = `players/guest-login/matches/${inviteId}`;
 
 /**
- * @typedef {import("../runtime/profileGamesProjectionCore").ProfileGamesProjectionRepository} Repository
- * @typedef {import("../runtime/profileGamesProjectionCore").ProjectionRecord} ProjectionRecord
- * @typedef {import("../runtime/profileGamesProjectionCore").ProjectionWrite} ProjectionWrite
+ * @typedef {import("@mons/runtime/profileGamesProjectionCore").ProfileGamesProjectionRepository} Repository
+ * @typedef {import("@mons/runtime/profileGamesProjectionCore").ProjectionRecord} ProjectionRecord
+ * @typedef {import("@mons/runtime/profileGamesProjectionCore").ProjectionWrite} ProjectionWrite
  */
-/** @param {string} matchId @param {Record<string, number>} emojis @returns {import("../runtime/shared/match-presentation").MatchPresentationSnapshot} */
+/** @param {string} matchId @param {Record<string, number>} emojis @returns {import("@mons/shared/match-presentation").MatchPresentationSnapshot} */
 function matchPresentation(matchId, emojis) {
   return {
     matchId,
@@ -30,7 +30,7 @@ function matchPresentation(matchId, emojis) {
   };
 }
 
-/** @param {{readMatchPresentation: NonNullable<Repository["readMatchPresentation"]>, hostProfile?: Parameters<typeof profile>[0], guestProfile?: Parameters<typeof profile>[0] | null, rematches?: import("../runtime/shared/rematches").RematchSeries, beforeCommit?: Repository["commitProjectionWrites"]}} input */
+/** @param {{readMatchPresentation: NonNullable<Repository["readMatchPresentation"]>, hostProfile?: Parameters<typeof profile>[0], guestProfile?: Parameters<typeof profile>[0] | null, rematches?: import("@mons/shared/rematches").RematchSeries, beforeCommit?: Repository["commitProjectionWrites"]}} input */
 function fixture({
   readMatchPresentation,
   hostProfile = { username: "host", emoji: 2 },
@@ -126,7 +126,7 @@ function fixture({
     reads,
     presentationReads,
     writes,
-    /** @param {import("../runtime/profileGamesProjectionCore").RecomputeInviteProjectionOptions} [options] */
+    /** @param {import("@mons/runtime/profileGamesProjectionCore").RecomputeInviteProjectionOptions} [options] */
     recompute: (options = {}) =>
       core.recomputeInviteProjection(inviteId, "rating-completed", {
         eventTimestampMs: 100,

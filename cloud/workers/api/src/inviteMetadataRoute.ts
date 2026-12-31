@@ -9,7 +9,6 @@ import type { WorkerExecutionContext } from "./sessionAuth.ts";
 import type { InviteReactions } from "./inviteReactions.ts";
 import {
   handleInviteReadRoute,
-  isInviteReadPath,
   readInviteRoute,
   resolveInviteReadRole,
   type InviteReadRouteDependencies,
@@ -20,10 +19,6 @@ type ReadInviteMetadataResponse =
 export type InviteMetadataRouteDependencies = InviteReadRouteDependencies & {
   room?: Pick<InviteReactions, "readMetadata" | "fetch">;
 };
-
-export function isInviteMetadataPath(pathname: string): boolean {
-  return isInviteReadPath(pathname, "metadata");
-}
 
 export async function handleInviteMetadataRoute(
   request: Request,

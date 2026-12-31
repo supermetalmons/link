@@ -5,7 +5,7 @@ import {
   eventRequestStartsInMinutes,
   eventCreateOptions,
 } from "./events/requests.js";
-import type { EventSyncSkipReason } from "./shared/events.js";
+import type { EventSyncSkipReason } from "@mons/shared/events";
 import type { WithdrawalDocument } from "./eventPrizes/records.js";
 import {
   eventState,

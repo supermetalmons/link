@@ -6,7 +6,7 @@ import {
 } from "@mons/shared/events";
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EventLockManager } from "../../../runtime/events/lockManagerCore.js";
+import type { EventLockManager } from "@mons/runtime/events/lockManagerCore";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import {
   decodeEventCompatibilityPlanFixture,

@@ -9,7 +9,7 @@ import {
   isMatchSyncSnapshot,
   isReadMatchSyncResponse,
   MATCH_SYNC_MAX_MESSAGE_BYTES,
-} from "../../../runtime/shared/match-sync.js";
+} from "@mons/shared/match-sync";
 import {
   createMatchSyncDelta,
   createMatchSyncSnapshot,

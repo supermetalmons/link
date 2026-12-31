@@ -1,15 +1,15 @@
-import { projectAutomatchMessage } from "../../../../runtime/telegram/messageProjectionRecords.js";
+import { projectAutomatchMessage } from "@mons/runtime/telegram/messageProjectionRecords";
 import type { InviteDocument } from "@mons/shared/invite-records";
-import {} from "../../../../runtime/telegram/automatchSource.js";
+import {} from "@mons/runtime/telegram/automatchSource";
 import {
   buildTelegramEditDesired,
   buildTelegramSendDesired,
-} from "../../../../runtime/telegram/desiredStateCore.js";
+} from "@mons/runtime/telegram/desiredStateCore";
 import {
   shouldProjectRatingTelegramUpdate,
   type AutomatchTelegramProjection,
-} from "../../../../runtime/telegram/projectionCore.js";
-import type { TelegramRepository } from "../../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/projectionCore";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import type { AutomatchTelegramSourceSnapshot } from "../automatchProjectionRecords.ts";
 import type { GameSessionPort } from "../gameSessionContracts.ts";
 import type { RatingProjectionRepository } from "../ratingContracts.ts";

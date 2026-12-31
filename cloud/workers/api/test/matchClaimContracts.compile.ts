@@ -1,5 +1,5 @@
 import type { ClaimedTimerWrite } from "@mons/shared/timers";
-import type { EventEffect } from "../../../runtime/eventCommands.js";
+import type { EventEffect } from "@mons/runtime/eventCommands";
 import type {
   TimerClaimDocument,
   RetainedTimerClaim,

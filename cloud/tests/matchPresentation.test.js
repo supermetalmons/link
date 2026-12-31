@@ -8,8 +8,8 @@ const {
   isReadMatchPresentationResponse,
   isUpdateMatchPresentationResponse,
   isMatchPresentationConflictResponse,
-} = require("../runtime/shared/match-presentation");
-const { isInviteRoomMessage } = require("../runtime/shared/reactions");
+} = require("@mons/shared/match-presentation");
+const { isInviteRoomMessage } = require("@mons/shared/reactions");
 
 const presentation = {
   matchId: "invite-one",

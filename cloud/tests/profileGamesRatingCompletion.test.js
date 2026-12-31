@@ -2,18 +2,18 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { decodeAutomatchEntry } = require("../runtime/automatchRecords");
+const { decodeAutomatchEntry } = require("@mons/runtime/automatchRecords");
 const {
   createProfileGamesProjectionCore,
-} = require("../runtime/profileGamesProjectionCore");
+} = require("@mons/runtime/profileGamesProjectionCore");
 
 const { invite, profile } = require("./fixtures/canonicalProfileGames");
-const { readInviteDocument } = require("../runtime/shared/invite-records");
+const { readInviteDocument } = require("@mons/shared/invite-records");
 
 const inviteId = "rating-event-invite";
 
 /**
- * @typedef {import("../runtime/profileGamesProjectionCore").ProfileGamesProjectionRepository} Repository
+ * @typedef {import("@mons/runtime/profileGamesProjectionCore").ProfileGamesProjectionRepository} Repository
  */
 /** @param {{inviteFields?: Parameters<typeof invite>[0], readCompletion?: Repository["hasCompletedRatingUpdate"], readMetadata?: Repository["readInviteMetadata"]}} [input] */
 const fixture = ({
@@ -21,7 +21,7 @@ const fixture = ({
   readCompletion = async () => false,
   readMetadata,
 } = {}) => {
-  /** @type {import("../runtime/profileGamesProjectionCore").ProjectionWrite[]} */
+  /** @type {import("@mons/runtime/profileGamesProjectionCore").ProjectionWrite[]} */
   const writes = [];
   /** @type {[string, string][]} */
   const completionReads = [];
@@ -75,7 +75,7 @@ const fixture = ({
   return {
     completionReads,
     metadataReads,
-    /** @param {import("../runtime/profileGamesProjectionCore").RecomputeInviteProjectionOptions} [options] */
+    /** @param {import("@mons/runtime/profileGamesProjectionCore").RecomputeInviteProjectionOptions} [options] */
     recompute: (options = {}) =>
       core.recomputeInviteProjection(inviteId, "rating-completed", {
         eventTimestampMs: 100,

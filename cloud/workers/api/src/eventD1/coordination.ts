@@ -14,7 +14,7 @@ import { safeInteger, exactKey, isRecord, cloneJson } from "./validation.ts";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 import {
   eventWriteAdmissionGuard,
   rethrowEventBatchFailure,

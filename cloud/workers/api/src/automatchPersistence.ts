@@ -32,7 +32,7 @@ import { createTypedGameSessionPort } from "./gameSessionRecordAdapter.ts";
 import {
   decodeAutomatchEntry,
   type AutomatchEntryRead,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type { PrepareMatchPresentations } from "./matchPresentationRegistry.ts";
 import {
   InviteSourceFailure,

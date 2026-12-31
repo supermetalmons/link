@@ -5,7 +5,7 @@ import {
   type ApplicationDataControl,
   type ApplicationWriteContext,
 } from "./applicationDataRecords.ts";
-export { applicationWriteFenceSql } from "../../../runtime/application-fence.js";
+export { applicationWriteFenceSql } from "@mons/runtime/application-fence";
 export * from "./applicationDataRecords.ts";
 
 export const SIMPLE_MIGRATION_ID = `(migration_id IS NULL OR (

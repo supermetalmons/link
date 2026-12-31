@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import {
   readEventProgressPending,
   type EventProgressDeadLetter,
-} from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import { eventProjectionOutboxFixture } from "../test/profileDataBoundaryFixture.ts";
 import { eventIntentFixture } from "../test/transitionIntentFixture.ts";
 import {
@@ -15,7 +15,7 @@ import { commitEventMutationsInternal } from "../src/eventD1/commit.ts";
 import { readProfilePrizeMutationSnapshots } from "../src/eventD1/reads.ts";
 import { decodeEventUpdates } from "../test/eventLegacyFixtureCodec.ts";
 import { buildEventProgressPlan } from "../src/eventProgressCodec.ts";
-import type { EventMutation } from "../../../runtime/eventCommands.js";
+import type { EventMutation } from "@mons/runtime/eventCommands";
 import { classifyD1Failure } from "../src/d1Failure.ts";
 import { observeD1FailureDatabase } from "./d1FailureTestUtils.ts";
 import {

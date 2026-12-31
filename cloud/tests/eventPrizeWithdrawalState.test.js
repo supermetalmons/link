@@ -6,7 +6,7 @@ const test = require("node:test");
 const { canonicalWithdrawalFixture } = require("./withdrawalFixture");
 const bs58 = require("bs58");
 const requireRuntimeDependency = createRequire(
-  require.resolve("../runtime/package.json"),
+  require.resolve("@mons/runtime/eventPrizes/solana"),
 );
 const {
   createSignerFromKeypair,
@@ -55,42 +55,44 @@ const {
   isCompletedEventPrizeWithdrawal,
   isMatchingProfileEventPrizeAssignment,
   normalizeSolanaAddress,
-} = require("../runtime/eventPrizeWithdrawalState");
-const eventPrizeProjectionState = require("../runtime/eventPrizeProjectionState");
-const { EventPrizeWithdrawalError } = require("../runtime/eventPrizes/errors");
+} = require("@mons/runtime/eventPrizeWithdrawalState");
+const eventPrizeProjectionState = require("@mons/runtime/eventPrizeProjectionState");
+const {
+  EventPrizeWithdrawalError,
+} = require("@mons/runtime/eventPrizes/errors");
 const {
   buildCompressedTransferBuilder,
   loadPrizeAssetState,
   validateCompressedPrizeAsset,
-} = require("../runtime/eventPrizes/assets");
+} = require("@mons/runtime/eventPrizes/assets");
 const {
   reconcileCompletedWithdrawalProjections,
-} = require("../runtime/eventPrizes/projectionReconciliation");
+} = require("@mons/runtime/eventPrizes/projectionReconciliation");
 const {
   inspectSubmittedWithdrawal,
   reconcileSubmittedAssetState,
   recoverSubmittedWithdrawal,
-} = require("../runtime/eventPrizes/submissionRecovery");
+} = require("@mons/runtime/eventPrizes/submissionRecovery");
 const {
   buildSubmittedTransaction,
   deserializePersistedSubmittedTransaction,
   isDefinitiveSubmittedTransactionFailure,
   sendAndConfirmSubmittedTransaction,
   waitForSubmittedTransactionStatus,
-} = require("../runtime/eventPrizes/submittedTransactions");
+} = require("@mons/runtime/eventPrizes/submittedTransactions");
 const {
   handleWithdrawEventPrize,
   validatePrizeAssignment,
-} = require("../runtime/eventPrizes/withdrawalOrchestrator");
+} = require("@mons/runtime/eventPrizes/withdrawalOrchestrator");
 const {
   createWithdrawalRecordCommands,
   acquireWithdrawalClaim,
   discardDefinitiveSubmittedTransaction,
   persistSubmittedTransaction,
-} = require("../runtime/eventPrizes/withdrawalRepository");
+} = require("@mons/runtime/eventPrizes/withdrawalRepository");
 const {
   resolveProfileMergeTargetPath,
-} = require("../runtime/profileMergeTargets");
+} = require("@mons/runtime/profileMergeTargets");
 
 const eventId = "NN3eRzoZo80";
 const prizeId = "1092";
@@ -98,7 +100,7 @@ const assetAddress = getEventPrizeAssetAddress(eventId, prizeId);
 const profileId = "profile";
 const recipientAddress = "11111111111111111111111111111111";
 /**
- * @typedef {import("../runtime/eventPrizes/records").WithdrawalDocument} WithdrawalDocument
+ * @typedef {import("@mons/runtime/eventPrizes/records").WithdrawalDocument} WithdrawalDocument
  * @typedef {{read?(): Promise<WithdrawalDocument | null>, transaction(update: (current: WithdrawalDocument | null) => WithdrawalDocument | null): Promise<{committed: boolean, value: WithdrawalDocument | null}>}} WithdrawalReference
  * @typedef {{transaction(update: (current: unknown) => unknown): Promise<{committed: boolean, value?: unknown}>}} AssignmentReference
  */
@@ -125,7 +127,7 @@ const typedWithdrawalRecord = (reference) =>
   createWithdrawalRecordCommands({
     read: async () => reference.read?.() ?? null,
     async transaction(update) {
-      /** @type {{decision?: import("../runtime/transactions").TransactionDecision<WithdrawalDocument>}} */
+      /** @type {{decision?: import("@mons/runtime/transactions").TransactionDecision<WithdrawalDocument>}} */
       const state = {};
       const result = await reference.transaction((current) => {
         const decision = update(current);
@@ -180,7 +182,7 @@ const createProjectionDependencies = ({
 });
 
 test("re-exports the shared event-prize projection policy", () => {
-  const withdrawalState = require("../runtime/eventPrizeWithdrawalState");
+  const withdrawalState = require("@mons/runtime/eventPrizeWithdrawalState");
   for (const name of /** @type {const} */ ([
     "filterProjectableEventPrizeAssignments",
     "getCompletedEventPrizeProjectionCleanupRequest",
@@ -397,7 +399,7 @@ const createSubmittedTransaction = (transactionSignature, overrides = {}) => ({
   ...overrides,
 });
 
-/** @param {{submitted: ReturnType<typeof createSubmittedTransaction>, rpc?: Record<string, unknown>, assetOwner?: string, blocked?: boolean, status?: import("../runtime/eventPrizes/types").SubmittedTransactionStatus}} input */
+/** @param {{submitted: ReturnType<typeof createSubmittedTransaction>, rpc?: Record<string, unknown>, assetOwner?: string, blocked?: boolean, status?: import("@mons/runtime/eventPrizes/types").SubmittedTransactionStatus}} input */
 const reconcileTestSubmission = ({
   submitted,
   rpc = {},

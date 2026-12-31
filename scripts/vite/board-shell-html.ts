@@ -1,6 +1,5 @@
 import { fileURLToPath } from "node:url";
 import { normalizePath, runnerImport, type Plugin } from "vite";
-import { runtimeSource } from "./runtime-source.ts";
 
 const renderer = fileURLToPath(
   new URL("../board-shell-renderer.ts", import.meta.url),
@@ -10,8 +9,11 @@ async function renderShell() {
   const { module: shell, dependencies } = await runnerImport<
     typeof import("../board-shell-renderer.ts")
   >(renderer, {
-    plugins: [runtimeSource()],
-    resolve: { noExternal: ["@mons/shared"] },
+    environments: {
+      inline: {
+        resolve: { noExternal: ["@mons/shared"], conditions: ["module"] },
+      },
+    },
   });
   return {
     head: shell.renderBoardShellHead(),

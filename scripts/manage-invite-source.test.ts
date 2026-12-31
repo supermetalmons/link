@@ -1,7 +1,7 @@
 import { activateStrictLocalSchemaFixture } from "./test-fixtures/strict-local-schema.ts";
 import { canonicalEvent as eventDocumentFixture } from "../test/fixtures/canonicalData.mjs";
 import { inviteDocumentFixture } from "../cloud/workers/api/test/inviteDocumentFixture.ts";
-import { applicationWriteFenceSql } from "../cloud/runtime/application-fence.js";
+import { applicationWriteFenceSql } from "@mons/runtime/application-fence";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,

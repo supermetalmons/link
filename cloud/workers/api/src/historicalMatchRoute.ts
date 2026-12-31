@@ -16,8 +16,7 @@ import {
 type HistoricalEndpoint = "GET /matches/history" | "GET /matches/scores";
 type ReadHistoricalMatchResponse = ApiResponse<"GET /matches/history">;
 
-export const HISTORICAL_MATCH_PATH = "/matches/history";
-export const MATCH_SCORES_PATH = "/matches/scores";
+const MATCH_SCORES_PATH = "/matches/scores";
 
 type HistoricalMatchRouteDependencies = {
   db?: D1Database;

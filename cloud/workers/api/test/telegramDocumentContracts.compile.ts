@@ -1,10 +1,10 @@
-import type * as Client from "../../../runtime/telegram/client.js";
-import type * as Records from "../../../runtime/telegram/records.js";
-import type * as Desired from "../../../runtime/telegram/desiredStateCore.js";
-import type * as EventProjection from "../../../runtime/telegram/eventProjectionRecords.js";
-import type { TelegramTaskPayload } from "../../../runtime/telegram/taskIdentity.js";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryTypes.js";
-import type { TelegramStorage } from "../../../runtime/telegram/repositoryCore.js";
+import type * as Client from "@mons/runtime/telegram/client";
+import type * as Records from "@mons/runtime/telegram/records";
+import type * as Desired from "@mons/runtime/telegram/desiredStateCore";
+import type * as EventProjection from "@mons/runtime/telegram/eventProjectionRecords";
+import type { TelegramTaskPayload } from "@mons/runtime/telegram/taskIdentity";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryTypes";
+import type { TelegramStorage } from "@mons/runtime/telegram/repositoryCore";
 import type * as Announcements from "../src/telegramAnnouncementRecords.ts";
 import type { TelegramAnnouncementRepository } from "../src/telegramD1.ts";
 

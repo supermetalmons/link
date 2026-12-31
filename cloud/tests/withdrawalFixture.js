@@ -1,9 +1,9 @@
 "use strict";
-const { getEventPrizeDefinition } = require("../runtime/shared/event-prizes");
-const { readWithdrawalDocument } = require("../runtime/eventPrizes/records");
+const { getEventPrizeDefinition } = require("@mons/shared/event-prizes");
+const { readWithdrawalDocument } = require("@mons/runtime/eventPrizes/records");
 
 /**
- * @typedef {import("../runtime/eventPrizes/records").WithdrawalDocument} WithdrawalDocument
+ * @typedef {import("@mons/runtime/eventPrizes/records").WithdrawalDocument} WithdrawalDocument
  * @typedef {Partial<Omit<WithdrawalDocument, "schemaVersion">> & {schemaVersion?: never}} WithdrawalPatch
  */
 /**

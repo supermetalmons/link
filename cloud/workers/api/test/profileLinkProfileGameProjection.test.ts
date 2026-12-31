@@ -5,7 +5,7 @@ import test from "node:test";
 import {
   matchDiscoverySortKey,
   type MatchDiscoveryEntry,
-} from "../../../runtime/shared/login-match-discovery.js";
+} from "@mons/runtime/login-match-discovery";
 import { createProfileLinkProjectionRuntime } from "../src/profileLinkProfileGameProjection.ts";
 import { TELEGRAM_TEST_ENV } from "./testEnv.ts";
 

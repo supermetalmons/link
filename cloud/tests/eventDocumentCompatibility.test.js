@@ -11,12 +11,12 @@ const {
   cloneEventDocument,
   copyEventParticipant,
   copyEventParticipantToMatchSlot,
-} = require("../runtime/events/documents");
+} = require("@mons/runtime/events/documents");
 const {
   applyMatchResolution,
   assignWinnerToNextRound,
   recomputeRoundStatuses,
-} = require("../runtime/events/startTransitionCore");
+} = require("@mons/runtime/events/startTransitionCore");
 const {
   event,
   participant,

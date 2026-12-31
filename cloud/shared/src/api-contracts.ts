@@ -1,26 +1,29 @@
-import type * as Auth from "./auth.js";
-import type { ApplicationReleaseStatus } from "./data-contract.js";
+import * as Auth from "./auth.js";
+import {
+  APPLICATION_RELEASE_PATH,
+  type ApplicationReleaseStatus,
+} from "./data-contract.js";
 import type { ApiErrorDetails } from "./api-errors.js";
-import type * as EventPrizes from "./event-prizes.js";
-import type * as Events from "./events.js";
+import * as EventPrizes from "./event-prizes.js";
+import * as Events from "./events.js";
 import type * as Bootstrap from "./game-bootstrap.js";
-import type * as Sessions from "./game-sessions.js";
+import * as Sessions from "./game-sessions.js";
 import type { GameSocketMessage } from "./game-socket.js";
 import type * as Metadata from "./invite-metadata.js";
 import type * as WagersRead from "./invite-wagers.js";
-import type * as Presentation from "./match-presentation.js";
+import * as Presentation from "./match-presentation.js";
 import type * as Sync from "./match-sync.js";
 import type * as Mining from "./mining.js";
-import type * as Navigation from "./navigation.js";
+import * as Navigation from "./navigation.js";
 import type * as Nfts from "./nfts.js";
-import type * as Profiles from "./profiles.js";
-import type * as Ratings from "./ratings.js";
+import * as Profiles from "./profiles.js";
+import * as Ratings from "./ratings.js";
 import type * as Reactions from "./reactions.js";
-import type * as SessionAuth from "./session-auth.js";
+import * as SessionAuth from "./session-auth.js";
 import type * as SessionBootstrap from "./session-bootstrap.js";
-import type * as Timers from "./timers.js";
-import type * as Usernames from "./usernames.js";
-import type * as Wagers from "./wagers.js";
+import * as Timers from "./timers.js";
+import * as Usernames from "./usernames.js";
+import * as Wagers from "./wagers.js";
 import type * as XRedirect from "./x-redirect.js";
 export type ApiShortError = { ok: false; error: string };
 export type ApiAuthError = ApiShortError & {
@@ -158,376 +161,449 @@ type Endpoint<
   Request,
   Response,
   Transport = ApiJson<Response>,
-  Parameters = undefined,
   Query = undefined,
   Failure = ApiFailure,
 > = {
   request: Request;
   response: Response;
   transport: Transport | Failure;
-  parameters: Parameters;
   query: Query;
 };
-type InviteParameters = { inviteId: string };
-type MatchParameters = InviteParameters & { matchId: string };
+type ParameterNames<Path extends string> =
+  Path extends `${string}:${infer Name}/${infer Rest}`
+    ? Name | ParameterNames<Rest>
+    : Path extends `${string}:${infer Name}`
+      ? Name
+      : never;
+type ParametersFor<Key extends string> = [ParameterNames<Key>] extends [never]
+  ? undefined
+  : Record<ParameterNames<Key>, string>;
 
-export type ApiEndpoints = {
-  "GET /release": Endpoint<undefined, ApplicationReleaseStatus>;
-  "GET /matches/snapshot": Endpoint<
+type Admission = "read" | "operation" | "move" | "release";
+type Validation<Request, Transport> = [Request] extends [undefined]
+  ? [Extract<Transport, { kind: "websocket" }>] extends [never]
+    ? "none"
+    : "socket"
+  : "handler" | ((value: unknown) => value is Request);
+
+function endpoint<
+  Request,
+  Response,
+  Transport = ApiJson<Response>,
+  Query = undefined,
+  Failure = ApiFailure,
+>() {
+  return <
+    const Group extends string,
+    const Access extends Admission,
+    const Validate extends Validation<Request, Transport>,
+  >(
+    group: Group,
+    admission: Access,
+    validate: Validate,
+  ): {
+    readonly group: Group;
+    readonly admission: Access;
+    readonly validate: Validate;
+    readonly contract?: Endpoint<Request, Response, Transport, Query, Failure>;
+  } => ({ group, admission, validate });
+}
+
+function isEmptyCommand(
+  value: unknown,
+): value is Navigation.CancelAutomatchRequest {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 0
+  );
+}
+
+function isCanonicalIdRequest(
+  value: unknown,
+): value is
+  Profiles.ResolveProfileIdRequest | Profiles.ResolveProfileIdsRequest {
+  return (
+    Profiles.isResolveProfileIdRequest(value) ||
+    Profiles.isResolveProfileIdsRequest(value)
+  );
+}
+
+export const apiEndpoints = {
+  [`GET ${APPLICATION_RELEASE_PATH}`]: endpoint<
+    undefined,
+    ApplicationReleaseStatus
+  >()("release", "release", "none"),
+  [`GET ${Sessions.MATCH_SNAPSHOT_PATH}`]: endpoint<
     undefined,
     Sessions.ReadMatchSnapshotResponse,
     ApiJson<Sessions.ReadMatchSnapshotResponse>,
-    undefined,
     Sessions.ReadMatchSnapshotRequest
-  >;
-  "GET /matches/history": Endpoint<
+  >()("snapshot", "operation", "none"),
+  "GET /matches/history": endpoint<
     undefined,
     Sessions.ReadHistoricalMatchResponse,
     ApiJson<Sessions.ReadHistoricalMatchResponse>,
-    undefined,
     Sessions.ReadHistoricalMatchRequest
-  >;
-  "GET /matches/scores": Endpoint<
+  >()("history", "read", "none"),
+  "GET /matches/scores": endpoint<
     undefined,
     Sessions.ReadMatchScoresResponse,
     ApiJson<Sessions.ReadMatchScoresResponse>,
-    undefined,
     Sessions.ReadMatchScoresRequest
-  >;
-  "POST /internal/telegram/command": Endpoint<
+  >()("history", "read", "none"),
+  "POST /internal/telegram/command": endpoint<
     TelegramCommandRequest,
     TelegramCommandResponse,
     | ApiJson<TelegramCommandReadResponse, 200>
     | ApiJson<TelegramCommandAcceptedResponse, 202>
-  >;
-  "POST /auth/session/anonymous": Endpoint<
+  >()("telegram", "operation", "handler"),
+  [`POST ${SessionAuth.SESSION_ANONYMOUS_PATH}`]: endpoint<
     SessionAuth.SessionCreateRequest,
     SessionTokenWireResponse,
     ApiJson<SessionTokenWireResponse>,
-    undefined,
     SessionBootstrapQuery
-  >;
-  "POST /auth/session/refresh": Endpoint<
+  >()("session", "operation", SessionAuth.isSessionCreateRequest),
+  [`POST ${SessionAuth.SESSION_REFRESH_PATH}`]: endpoint<
     undefined,
     SessionTokenWireResponse,
     ApiJson<SessionTokenWireResponse>,
-    undefined,
     SessionBootstrapQuery
-  >;
-  "POST /auth/session/logout": Endpoint<undefined, never, ApiEmpty<204>>;
-  "GET /invites/:inviteId/bootstrap": Endpoint<
+  >()("session", "operation", "none"),
+  [`POST ${SessionAuth.SESSION_LOGOUT_PATH}`]: endpoint<
+    undefined,
+    never,
+    ApiEmpty<204>
+  >()("session", "operation", "none"),
+  "GET /invites/:inviteId/bootstrap": endpoint<
     undefined,
     Bootstrap.ReadGameBootstrapResponse,
     ApiJson<Bootstrap.ReadGameBootstrapResponse>,
-    InviteParameters,
     { selection?: "current" | "approved" }
-  >;
-  "GET /invites/:inviteId/matches/:matchId/snapshot": Endpoint<
+  >()("gameBootstrap", "operation", "none"),
+  "GET /invites/:inviteId/matches/:matchId/snapshot": endpoint<
     undefined,
     Sync.ReadMatchSyncResponse,
     ApiJson<Sync.ReadMatchSyncResponse>,
-    MatchParameters,
     { checkResult?: "1" }
-  >;
-  "GET /invites/:inviteId/matches/:matchId/socket": Endpoint<
+  >()("matchSync", "operation", "none"),
+  "GET /invites/:inviteId/matches/:matchId/socket": endpoint<
     undefined,
     never,
-    ApiSocket<Sync.MatchSyncUpdate>,
-    MatchParameters
-  >;
-  "GET /invites/:inviteId/matches/:matchId/live": Endpoint<
+    ApiSocket<Sync.MatchSyncUpdate>
+  >()("matchSync", "operation", "socket"),
+  "GET /invites/:inviteId/matches/:matchId/live": endpoint<
     undefined,
     never,
-    ApiSocket<GameSocketMessage | Sessions.SocketMoveReply>,
-    MatchParameters
-  >;
-  "GET /invites/:inviteId/wagers": Endpoint<
+    ApiSocket<GameSocketMessage | Sessions.SocketMoveReply>
+  >()("gameSocket", "operation", "socket"),
+  "GET /invites/:inviteId/wagers": endpoint<
     undefined,
-    WagersRead.ReadInviteWagersResponse,
-    ApiJson<WagersRead.ReadInviteWagersResponse>,
-    InviteParameters
-  >;
-  "GET /invites/:inviteId/wagers/socket": Endpoint<
+    WagersRead.ReadInviteWagersResponse
+  >()("wagers", "operation", "none"),
+  "GET /invites/:inviteId/wagers/socket": endpoint<
     undefined,
     never,
-    ApiSocket<WagersRead.InviteWagersMessage>,
-    InviteParameters
-  >;
-  "GET /invites/:inviteId/metadata": Endpoint<
+    ApiSocket<WagersRead.InviteWagersMessage>
+  >()("wagers", "operation", "socket"),
+  "GET /invites/:inviteId/metadata": endpoint<
     undefined,
-    Metadata.ReadInviteMetadataResponse,
-    ApiJson<Metadata.ReadInviteMetadataResponse>,
-    InviteParameters
-  >;
-  "GET /invites/:inviteId/metadata/socket": Endpoint<
+    Metadata.ReadInviteMetadataResponse
+  >()("metadata", "operation", "none"),
+  "GET /invites/:inviteId/metadata/socket": endpoint<
     undefined,
     never,
-    ApiSocket<Metadata.InviteMetadataMessage>,
-    InviteParameters
-  >;
-  "GET /invites/:inviteId/matches/:matchId/presentation": Endpoint<
+    ApiSocket<Metadata.InviteMetadataMessage>
+  >()("metadata", "operation", "socket"),
+  "GET /invites/:inviteId/matches/:matchId/presentation": endpoint<
     undefined,
-    Presentation.ReadMatchPresentationResponse,
-    ApiJson<Presentation.ReadMatchPresentationResponse>,
-    MatchParameters
-  >;
-  "POST /invites/:inviteId/matches/:matchId/presentation": Endpoint<
+    Presentation.ReadMatchPresentationResponse
+  >()("presentation", "operation", "none"),
+  "POST /invites/:inviteId/matches/:matchId/presentation": endpoint<
     Presentation.UpdateMatchPresentationRequest,
     Presentation.UpdateMatchPresentationResponse,
     | ApiJson<Presentation.UpdateMatchPresentationResponse>
-    | ApiJson<Presentation.MatchPresentationConflictResponse, 409>,
-    MatchParameters
-  >;
-  "POST /invites/:inviteId/reactions": Endpoint<
+    | ApiJson<Presentation.MatchPresentationConflictResponse, 409>
+  >()(
+    "presentation",
+    "operation",
+    Presentation.isUpdateMatchPresentationRequest,
+  ),
+  "POST /invites/:inviteId/reactions": endpoint<
     Reactions.InviteReaction,
-    Reactions.SendInviteReactionResponse,
-    ApiJson<Reactions.SendInviteReactionResponse>,
-    InviteParameters
-  >;
-  "GET /invites/:inviteId/reactions/socket": Endpoint<
+    Reactions.SendInviteReactionResponse
+  >()("reactions", "operation", "handler"),
+  "GET /invites/:inviteId/reactions/socket": endpoint<
     undefined,
     never,
     ApiSocket<Reactions.InviteRoomMessage>,
-    InviteParameters,
     { matchId: string }
-  >;
-  "GET /events/snapshot": Endpoint<
+  >()("reactions", "operation", "socket"),
+  "GET /events/snapshot": endpoint<
     undefined,
     Events.EventSnapshotResponse,
     ApiConditional<Events.EventSnapshotResponse>,
-    undefined,
     { eventId: string }
-  >;
-  "GET /events/:eventId/socket": Endpoint<
+  >()("eventRead", "read", "none"),
+  "GET /events/:eventId/socket": endpoint<
     undefined,
     never,
-    ApiSocket<Events.EventUpdateMessage>,
-    { eventId: string }
-  >;
-  "GET /events/prizes": Endpoint<
+    ApiSocket<Events.EventUpdateMessage>
+  >()("eventUpdates", "operation", "socket"),
+  "GET /events/prizes": endpoint<
     undefined,
     EventPrizes.ProfileEventPrizesPageResponse,
     ApiConditional<EventPrizes.ProfileEventPrizesPageResponse>,
-    undefined,
     { cursor?: string }
-  >;
-  "GET /auth/x/callback": Endpoint<
+  >()("eventRead", "read", "none"),
+  "GET /auth/x/callback": endpoint<
     undefined,
     never,
     ApiEmpty<302> | ApiText<400 | 405 | 503>,
-    undefined,
     { state?: string; code?: string; error?: string },
     never
-  >;
-  "GET /auth/identity": Endpoint<undefined, Profiles.ProfileLookupWireResponse>;
-  "POST /auth/intents": Endpoint<
+  >()("xCallback", "operation", "none"),
+  "GET /auth/identity": endpoint<
+    undefined,
+    Profiles.ProfileLookupWireResponse
+  >()("auth", "read", "none"),
+  "POST /auth/intents": endpoint<
     Auth.AuthIntentRequest,
     Auth.AuthIntentResponse
-  >;
-  "POST /auth/methods/apple/verify": Endpoint<
+  >()("auth", "operation", "handler"),
+  "POST /auth/methods/apple/verify": endpoint<
     Auth.AppleAuthVerificationRequest,
     Auth.AuthVerificationResponse
-  >;
-  "POST /auth/methods/eth/verify": Endpoint<
+  >()("auth", "operation", Auth.isAppleAuthVerificationRequest),
+  "POST /auth/methods/eth/verify": endpoint<
     Auth.EthereumAuthVerificationRequest,
     Auth.AuthVerificationResponse
-  >;
-  "GET /auth/methods": Endpoint<undefined, Auth.LinkedAuthMethodsResponse>;
-  "POST /auth/methods/sol/verify": Endpoint<
+  >()("auth", "operation", Auth.isEthereumAuthVerificationRequest),
+  "GET /auth/methods": endpoint<undefined, Auth.LinkedAuthMethodsResponse>()(
+    "auth",
+    "read",
+    "none",
+  ),
+  "POST /auth/methods/sol/verify": endpoint<
     Auth.SolanaAuthVerificationRequest,
     Auth.AuthVerificationResponse
-  >;
-  "POST /auth/methods/unlink": Endpoint<
+  >()("auth", "operation", Auth.isSolanaAuthVerificationRequest),
+  "POST /auth/methods/unlink": endpoint<
     Auth.AuthMethodUnlinkRequest,
     Auth.LinkedAuthMethodsResponse
-  >;
-  "POST /auth/profile/sync": Endpoint<
+  >()("auth", "operation", Auth.isAuthMethodUnlinkRequest),
+  "POST /auth/profile/sync": endpoint<
     Record<string, never>,
     Auth.LinkedAuthMethodsResponse
-  >;
-  "POST /auth/x/flows": Endpoint<
+  >()("auth", "operation", "handler"),
+  "POST /auth/x/flows": endpoint<
     XRedirect.XRedirectStartRequest,
     XRedirect.XRedirectStartResponse
-  >;
-  "POST /auth/x/flows/complete": Endpoint<
+  >()("auth", "operation", "handler"),
+  "POST /auth/x/flows/complete": endpoint<
     Auth.XAuthCompletionRequest,
     Auth.AuthVerificationResponse
-  >;
-  "POST /automatch/cancel": Endpoint<
+  >()("auth", "operation", Auth.isXAuthCompletionRequest),
+  "POST /automatch/cancel": endpoint<
     Navigation.CancelAutomatchRequest,
     Navigation.CancelAutomatchResponse
-  >;
-  "POST /automatch/start": Endpoint<
+  >()("gameplay", "operation", isEmptyCommand),
+  "POST /automatch/start": endpoint<
     Navigation.StartAutomatchRequest,
     Navigation.StartAutomatchApiResponse,
     ApiJson<Navigation.StartAutomatchApiResponse>,
-    undefined,
     { operationId: string; bootstrap?: "1" }
-  >;
-  "POST /invites/create": Endpoint<
+  >()("gameplay", "operation", Navigation.isStartAutomatchRequest),
+  "POST /invites/create": endpoint<
     Sessions.CreateInviteRequest,
     Sessions.CreateInviteResponse
-  >;
-  "POST /invites/join": Endpoint<
+  >()("gameplay", "operation", Sessions.isCreateInviteRequest),
+  "POST /invites/join": endpoint<
     Sessions.JoinInviteRequest,
     Sessions.JoinInviteResponse
-  >;
-  "POST /invites/role/read": Endpoint<
+  >()("gameplay", "operation", Sessions.isJoinInviteRequest),
+  "POST /invites/role/read": endpoint<
     Sessions.ResolveInviteRoleRequest,
     Sessions.ResolveInviteRoleResponse
-  >;
-  "POST /matches/ensure": Endpoint<
+  >()("gameplay", "read", Sessions.isResolveInviteRoleRequest),
+  "POST /matches/ensure": endpoint<
     Sessions.EnsureMatchRequest,
     Sessions.EnsureMatchResponse
-  >;
-  "POST /rematches/propose": Endpoint<
+  >()("gameplay", "operation", Sessions.isEnsureMatchRequest),
+  "POST /rematches/propose": endpoint<
     Sessions.ProposeRematchRequest,
     Sessions.ProposeRematchResponse
-  >;
-  "POST /rematches/end": Endpoint<
+  >()("gameplay", "operation", Sessions.isProposeRematchRequest),
+  "POST /rematches/end": endpoint<
     Sessions.EndRematchRequest,
     Sessions.EndRematchResponse
-  >;
-  "POST /matches/move": Endpoint<
+  >()("gameplay", "operation", Sessions.isEndRematchRequest),
+  [`POST ${Sessions.MATCH_MOVE_PATH}`]: endpoint<
     Sessions.MoveInput,
     Sessions.SubmitMoveResponse
-  >;
-  "POST /matches/surrender": Endpoint<
+  >()("gameplay", "move", Sessions.isMoveInput),
+  "POST /matches/surrender": endpoint<
     Sessions.SurrenderMatchRequest,
     Sessions.SurrenderMatchResponse
-  >;
-  "POST /matches/timer/start": Endpoint<
+  >()("gameplay", "operation", Sessions.isSurrenderMatchRequest),
+  "POST /matches/timer/start": endpoint<
     Timers.StartMatchTimerRequest,
     Timers.StartMatchTimerResponse
-  >;
-  "POST /matches/timer/claim": Endpoint<
+  >()("gameplay", "operation", Timers.isStartMatchTimerRequest),
+  "POST /matches/timer/claim": endpoint<
     Timers.ClaimMatchVictoryByTimerRequest,
     Timers.ClaimMatchVictoryByTimerResponse
-  >;
-  "POST /navigation/games/read": Endpoint<
+  >()("gameplay", "operation", Timers.isClaimMatchVictoryByTimerRequest),
+  "POST /navigation/games/read": endpoint<
     Navigation.ReadNavigationGamesRequest,
     Navigation.ReadNavigationGamesResponse
-  >;
-  "POST /navigation/games/remove": Endpoint<
+  >()("gameplay", "read", Navigation.isReadNavigationGamesRequest),
+  "POST /navigation/games/remove": endpoint<
     Navigation.RemoveNavigationGameRequest,
     Navigation.RemoveNavigationGameResponse
-  >;
-  "POST /ratings/read": Endpoint<
+  >()("gameplay", "operation", Navigation.isRemoveNavigationGameRequest),
+  "POST /ratings/read": endpoint<
     Ratings.RatingUpdateRequest,
     Ratings.MatchRatingsWireResponse
-  >;
-  "POST /ratings/update": Endpoint<
+  >()("gameplay", "read", Ratings.isRatingUpdateRequest),
+  "POST /ratings/update": endpoint<
     Ratings.RatingUpdateRequest,
     Ratings.RatingUpdateResponse
-  >;
-  "POST /wagers/frozen/read": Endpoint<
+  >()("gameplay", "operation", Ratings.isRatingUpdateRequest),
+  [`POST ${Wagers.WAGER_FROZEN_READ_PATH}`]: endpoint<
     Wagers.WagerFrozenReadRequest,
     Wagers.WagerFrozenReadResponse
-  >;
-  "POST /wagers/proposals/send": Endpoint<
+  >()("gameplay", "read", Wagers.isWagerFrozenReadRequest),
+  "POST /wagers/proposals/send": endpoint<
     Wagers.WagerProposalSendRequest,
     Wagers.WagerProposalSendResponse
-  >;
-  "POST /wagers/proposals/accept": Endpoint<
+  >()("gameplay", "operation", Wagers.isWagerProposalSendRequest),
+  "POST /wagers/proposals/accept": endpoint<
     Wagers.WagerProposalAcceptRequest,
     Wagers.WagerProposalAcceptResponse
-  >;
-  "POST /wagers/proposals/cancel": Endpoint<
+  >()("gameplay", "operation", Wagers.isWagerProposalAcceptRequest),
+  "POST /wagers/proposals/cancel": endpoint<
     Wagers.WagerProposalRemovalRequest,
     Wagers.WagerProposalRemovalResponse
-  >;
-  "POST /wagers/proposals/decline": Endpoint<
+  >()("gameplay", "operation", Wagers.isWagerProposalRemovalRequest),
+  "POST /wagers/proposals/decline": endpoint<
     Wagers.WagerProposalRemovalRequest,
     Wagers.WagerProposalRemovalResponse
-  >;
-  "POST /wagers/outcomes/resolve": Endpoint<
+  >()("gameplay", "operation", Wagers.isWagerProposalRemovalRequest),
+  "POST /wagers/outcomes/resolve": endpoint<
     Wagers.WagerOutcomeResolveRequest,
     Wagers.WagerOutcomeResolveResponse
-  >;
-  "POST /leaderboards/read": Endpoint<
+  >()("gameplay", "operation", Wagers.isWagerOutcomeResolveRequest),
+  "POST /leaderboards/read": endpoint<
     Profiles.LeaderboardReadRequest,
     Profiles.LeaderboardReadResponse
-  >;
-  "POST /profiles/custom": Endpoint<
+  >()("profile", "read", Profiles.isLeaderboardReadRequest),
+  "POST /profiles/custom": endpoint<
     Profiles.ProfileCustomizationUpdateRequest,
     Profiles.ProfileCustomizationUpdateResponse
-  >;
-  "POST /profiles/lookup": Endpoint<
+  >()("profile", "operation", Profiles.isProfileCustomizationUpdateRequest),
+  "POST /profiles/lookup": endpoint<
     Profiles.ProfileLookupRequest,
     Profiles.ProfileLookupWireResponse
-  >;
-  "POST /profiles/canonical-id": Endpoint<
+  >()("profile", "read", Profiles.isProfileLookupRequest),
+  "POST /profiles/canonical-id": endpoint<
     Profiles.ResolveProfileIdRequest | Profiles.ResolveProfileIdsRequest,
     Profiles.ResolveProfileIdResponse | Profiles.ResolveProfileIdsResponse
-  >;
-  "POST /profiles/username": Endpoint<
+  >()("profile", "read", isCanonicalIdRequest),
+  "POST /profiles/username": endpoint<
     Usernames.UsernameEditRequest,
     Usernames.UsernameEditResponse
-  >;
-  "POST /events/create": Endpoint<
+  >()("profile", "operation", Usernames.isUsernameEditRequest),
+  "POST /events/create": endpoint<
     Events.CreateEventRequest,
     EventMutationWireResponse<Events.CreateEventResponse>,
     ApiJson<EventMutationWireResponse<Events.CreateEventResponse>>,
-    undefined,
     { eventSnapshot?: "v1" }
-  >;
-  "POST /events/matches/winners/disqualify": Endpoint<
+  >()("eventControl", "operation", Events.isCreateEventRequest),
+  "POST /events/matches/winners/disqualify": endpoint<
     Events.DisqualifyEventMatchWinnersRequest,
     EventMutationWireResponse<Events.DisqualifyEventMatchWinnersResponse>,
     ApiJson<
       EventMutationWireResponse<Events.DisqualifyEventMatchWinnersResponse>
     >,
-    undefined,
     { eventSnapshot?: "v1" }
-  >;
-  "POST /events/participants/join": Endpoint<
+  >()("eventControl", "operation", Events.isDisqualifyEventMatchWinnersRequest),
+  "POST /events/participants/join": endpoint<
     Events.JoinEventRequest,
     Events.JoinEventResponse
-  >;
-  "POST /events/participants/leave": Endpoint<
+  >()("eventParticipation", "operation", Events.isJoinEventRequest),
+  "POST /events/participants/leave": endpoint<
     Events.LeaveEventRequest,
     Events.LeaveEventResponse
-  >;
-  "POST /events/participants/remove": Endpoint<
+  >()("eventParticipation", "operation", Events.isLeaveEventRequest),
+  "POST /events/participants/remove": endpoint<
     Events.RemoveEventParticipantRequest,
     Events.RemoveEventParticipantResponse
-  >;
-  "POST /events/prize-selections/toggle": Endpoint<
+  >()(
+    "eventParticipation",
+    "operation",
+    Events.isRemoveEventParticipantRequest,
+  ),
+  "POST /events/prize-selections/toggle": endpoint<
     EventPrizes.ToggleEventPrizeSelectionRequest,
     EventPrizes.ToggleEventPrizeSelectionResponse
-  >;
-  "POST /events/start/postpone": Endpoint<
+  >()(
+    "eventParticipation",
+    "operation",
+    EventPrizes.isToggleEventPrizeSelectionRequest,
+  ),
+  "POST /events/start/postpone": endpoint<
     Events.PostponeEventStartRequest,
     EventMutationWireResponse<Events.PostponeEventStartResponse>,
     ApiJson<EventMutationWireResponse<Events.PostponeEventStartResponse>>,
-    undefined,
     { eventSnapshot?: "v1" }
-  >;
-  "POST /events/state/sync": Endpoint<
+  >()("eventControl", "operation", Events.isPostponeEventStartRequest),
+  "POST /events/state/sync": endpoint<
     Events.SyncEventStateRequest,
     EventMutationWireResponse<Events.SyncEventStateResponse>,
     ApiJson<EventMutationWireResponse<Events.SyncEventStateResponse>>,
-    undefined,
     { eventSnapshot?: "v1" }
-  >;
-  "POST /events/prizes/withdrawals": Endpoint<
+  >()("eventControl", "operation", Events.isSyncEventStateRequest),
+  "POST /events/prizes/withdrawals": endpoint<
     EventPrizeWithdrawalWireRequest,
     EventPrizes.EventPrizeWithdrawalResponse,
     | ApiJson<EventPrizes.EventPrizeWithdrawalCompletedResponse, 200>
     | ApiJson<EventPrizes.EventPrizeWithdrawalProcessingResponse, 202>
-  >;
-  "POST /events/prizes/withdrawals/status": Endpoint<
+  >()("withdrawal", "operation", EventPrizes.isEventPrizeWithdrawalRequest),
+  "POST /events/prizes/withdrawals/status": endpoint<
     EventPrizes.EventPrizeWithdrawalStatusRequest,
     EventPrizes.EventPrizeWithdrawalResponse,
     | ApiJson<EventPrizes.EventPrizeWithdrawalCompletedResponse, 200>
     | ApiJson<EventPrizes.EventPrizeWithdrawalProcessingResponse, 202>
-  >;
-  "POST /mining/rock": Endpoint<
+  >()(
+    "withdrawal",
+    "operation",
+    EventPrizes.isEventPrizeWithdrawalStatusRequest,
+  ),
+  "POST /mining/rock": endpoint<
     Mining.MineRockRequest,
     Mining.MineRockResponse
-  >;
-  "POST /nfts": Endpoint<Nfts.NftApiRequest, Nfts.NftApiResponse>;
+  >()("mining", "operation", "handler"),
+  "POST /nfts": endpoint<Nfts.NftApiRequest, Nfts.NftApiResponse>()(
+    "nft",
+    "operation",
+    "handler",
+  ),
+} as const satisfies Record<`${"GET" | "POST"} /${string}`, unknown>;
+type Registry = typeof apiEndpoints;
+type Contracts = {
+  [Key in keyof Registry]: NonNullable<Registry[Key]["contract"]>;
 };
+export type ApiEndpoints = {
+  [Key in keyof Contracts]: Contracts[Key] & { parameters: ParametersFor<Key> };
+};
+export type ApiRouteGroup = Registry[keyof Registry]["group"];
+export type ApiGroupEndpoint<Group extends ApiRouteGroup> = {
+  [Key in keyof Registry]: Registry[Key]["group"] extends Group ? Key : never;
+}[keyof Registry];
+type GroupPaths<Group extends ApiRouteGroup> =
+  ApiGroupEndpoint<Group> extends `POST ${infer Path}` ? Path : never;
 export type ApiEndpoint = keyof ApiEndpoints;
 export type ApiMethod = ApiEndpoint extends `${infer Method} ${string}`
   ? Method
@@ -540,14 +616,12 @@ export type ApiKey<
   Method extends ApiMethod,
   Path extends ApiPath<Method>,
 > = Extract<`${Method} ${Path}`, ApiEndpoint>;
-export type ApiRequest<Key extends ApiEndpoint> = ApiEndpoints[Key]["request"];
-export type ApiResponse<Key extends ApiEndpoint> =
-  ApiEndpoints[Key]["response"];
-export type ApiTransport<Key extends ApiEndpoint> =
-  ApiEndpoints[Key]["transport"];
+export type ApiRequest<Key extends ApiEndpoint> = Contracts[Key]["request"];
+export type ApiResponse<Key extends ApiEndpoint> = Contracts[Key]["response"];
+export type ApiTransport<Key extends ApiEndpoint> = Contracts[Key]["transport"];
 export type ApiParameters<Key extends ApiEndpoint> =
   ApiEndpoints[Key]["parameters"];
-export type ApiQuery<Key extends ApiEndpoint> = ApiEndpoints[Key]["query"];
+export type ApiQuery<Key extends ApiEndpoint> = Contracts[Key]["query"];
 type ExpandedPath<Path extends string> =
   Path extends `${infer Before}:${string}/${infer After}`
     ? `${Before}${string}/${ExpandedPath<After>}`
@@ -566,39 +640,9 @@ export type ApiPathResponse<
   Method extends ApiMethod,
   Path extends ApiPath<Method>,
 > = ApiResponse<ApiKey<Method, Path>>;
-export type GameplayPath =
-  | "/automatch/cancel"
-  | "/automatch/start"
-  | "/invites/create"
-  | "/invites/join"
-  | "/invites/role/read"
-  | "/matches/ensure"
-  | "/rematches/propose"
-  | "/rematches/end"
-  | "/matches/move"
-  | "/matches/surrender"
-  | "/matches/timer/start"
-  | "/matches/timer/claim"
-  | "/navigation/games/read"
-  | "/navigation/games/remove"
-  | "/ratings/read"
-  | "/ratings/update"
-  | "/wagers/frozen/read"
-  | "/wagers/proposals/send"
-  | "/wagers/proposals/accept"
-  | "/wagers/proposals/cancel"
-  | "/wagers/proposals/decline"
-  | "/wagers/outcomes/resolve";
-export type EventControlPath =
-  | "/events/create"
-  | "/events/matches/winners/disqualify"
-  | "/events/start/postpone"
-  | "/events/state/sync";
-export type EventParticipationPath =
-  | "/events/participants/join"
-  | "/events/participants/leave"
-  | "/events/participants/remove"
-  | "/events/prize-selections/toggle";
+export type GameplayPath = GroupPaths<"gameplay">;
+export type EventControlPath = GroupPaths<"eventControl">;
+export type EventParticipationPath = GroupPaths<"eventParticipation">;
 export type EventPath = EventControlPath | EventParticipationPath;
 
 export type ApiJsonStatus<Key extends ApiEndpoint> = Extract<

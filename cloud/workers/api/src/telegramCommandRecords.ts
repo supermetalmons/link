@@ -1,10 +1,10 @@
-import type { TransactionDecision } from "../../../runtime/transactions.js";
+import type { TransactionDecision } from "@mons/runtime/transactions";
 import {
   messageDocument,
   updateTelegramMessage,
   type TelegramManualRecoveryWrite,
   type TelegramMessageDocument,
-} from "../../../runtime/telegram/records.js";
+} from "@mons/runtime/telegram/records";
 
 type WithoutRequestId<Value> = Value extends unknown
   ? Omit<Value, "requestId">

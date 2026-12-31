@@ -1,7 +1,7 @@
 import type {
   AutomatchRecordMap,
   AutomatchRecordRoot,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type {
   TransactionDecision,
   TransactionResult,

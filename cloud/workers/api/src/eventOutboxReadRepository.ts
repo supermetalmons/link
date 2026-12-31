@@ -1,5 +1,5 @@
-import type { EventProgressDocument } from "../../../runtime/eventProgressRecords.js";
-import type { EventProjectionOutboxDocument } from "../../../runtime/eventProjectionOutboxRecords.js";
+import type { EventProgressDocument } from "@mons/runtime/eventProgressRecords";
+import type { EventProjectionOutboxDocument } from "@mons/runtime/eventProjectionOutboxRecords";
 import {
   listDueEventProgressOutboxes,
   listDueEventProfileGameProjectionOutboxes,

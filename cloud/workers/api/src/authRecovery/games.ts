@@ -1,7 +1,7 @@
 import {
   projectionMergeFreshness,
   copyProjectionOwner,
-} from "../../../../runtime/profileGameProjectionRecords.js";
+} from "@mons/runtime/profileGameProjectionRecords";
 import {
   commitProfileGameProjectionWrites,
   getProfileGameProjections,

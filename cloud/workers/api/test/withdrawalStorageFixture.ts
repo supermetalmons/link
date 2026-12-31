@@ -2,11 +2,11 @@ import { createD1EventPrizeWithdrawalStorage } from "../src/eventPrizeWithdrawal
 import {
   readWithdrawalDocument,
   type WithdrawalDocument,
-} from "../../../runtime/eventPrizes/records.js";
+} from "@mons/runtime/eventPrizes/records";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 
 type RawWithdrawal = Record<string, unknown>;
 

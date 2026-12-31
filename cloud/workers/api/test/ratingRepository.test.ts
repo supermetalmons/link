@@ -1,7 +1,7 @@
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EventProgressOutboxRecord } from "../../../runtime/events.js";
+import type { EventProgressOutboxRecord } from "@mons/runtime/events";
 import type { EventProgressOutboxWriter } from "../src/eventStoreContracts.ts";
 import type { RatingGameplayReader } from "../src/ratingContracts.ts";
 import { createRatingRepository } from "../src/ratingRepository.ts";

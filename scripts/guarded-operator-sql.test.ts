@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { applicationWriteFenceSql } from "../cloud/runtime/application-fence.js";
+import { applicationWriteFenceSql } from "@mons/runtime/application-fence";
 import {
   createGuardedOperatorRunner,
   GuardedOperatorSqlFailure,

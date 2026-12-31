@@ -145,19 +145,19 @@ test("actual client endpoint helpers reject cross-paired requests and validators
   assertNoDiagnostics(contractDiagnostics("tsconfig.json", clientChecks));
 });
 
-test("the event route builder binds each existing parser and handler to its literal path", () => {
+test("the event route builder binds normalization and handling to the registered path", () => {
   assertNoDiagnostics(
     contractDiagnostics("cloud/workers/api/tsconfig.json", {
       "cloud/workers/api/src/eventRouteDefinitions.ts": `
-declare const endpointCreate: CreateEventRequest;
+declare const endpointCreate: ApiPathRequest<"POST", "/events/create">;
 declare const endpointResult: import("@mons/shared/api-contracts").ApiResponse<"POST /events/create">;
-defineEventRoute({ path: "/events/create", kind: "control", parse: () => endpointCreate, handle: () => Promise.resolve(endpointResult) });
+defineEventRoute({ path: "/events/create", normalize: () => endpointCreate, handle: () => Promise.resolve(endpointResult) });
 // @ts-expect-error Participation bodies cannot widen the literal create endpoint.
-defineEventRoute({ path: "/events/create", kind: "control", parse: () => ({ eventId: "event" }), handle: () => Promise.resolve(endpointResult) });
+defineEventRoute({ path: "/events/create", normalize: () => ({ eventId: "event" }), handle: () => Promise.resolve(endpointResult) });
 // @ts-expect-error A control path cannot register as a participation route.
-defineEventRoute({ path: "/events/create", kind: "participation", parse: () => endpointCreate, handle: () => Promise.resolve(endpointResult) });
+defineEventRoute({ path: "/events/create", kind: "participation", normalize: () => endpointCreate, handle: () => Promise.resolve(endpointResult) });
 // @ts-expect-error A successful unrelated body cannot become the create response.
-defineEventRoute({ path: "/events/create", kind: "control", parse: () => endpointCreate, handle: () => Promise.resolve({ ok: true, eventId: "event" }) });
+defineEventRoute({ path: "/events/create", normalize: () => endpointCreate, handle: () => Promise.resolve({ ok: true, eventId: "event" }) });
 `,
     }),
   );
@@ -204,4 +204,34 @@ test("query readers reject keys outside their current contracts", () => {
     );
   }
   assert.equal(diagnostics.length, mutations.length);
+});
+
+test("endpoint definitions require a policy and a validator compatible with the declared request", () => {
+  const file = "cloud/shared/src/api-contracts.ts";
+  const invalid = [
+    'endpoint<Sessions.MoveInput, Sessions.SubmitMoveResponse>()("gameplay", "move");',
+    'endpoint<Sessions.MoveInput, Sessions.SubmitMoveResponse>()("gameplay", "read-only", Sessions.isMoveInput);',
+    'endpoint<Sessions.MoveInput, Sessions.SubmitMoveResponse>()("gameplay", "move", Events.isCreateEventRequest);',
+    'endpoint<Sessions.MoveInput, Sessions.SubmitMoveResponse>()("gameplay", "move", "none");',
+    'endpoint<undefined, never, ApiSocket<Sync.MatchSyncUpdate>>()("matchSync", "operation", "none");',
+    'endpoint<undefined, never, ApiEmpty<204>>()("session", "operation", "socket");',
+  ];
+  const source = readFileSync(resolve(root, file), "utf8") + "\n";
+  const diagnostics = contractDiagnostics(
+    "cloud/shared/tsconfig.json",
+    {},
+    {
+      [file]: source + invalid.join("\n"),
+    },
+  );
+  const rejected = diagnostics.map((diagnostic) => {
+    assert.equal(diagnostic.file?.fileName, resolve(root, file));
+    assert.ok(diagnostic.file && diagnostic.start !== undefined);
+    return diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start).line;
+  });
+  const first = source.split("\n").length - 1;
+  assert.deepEqual(
+    rejected,
+    invalid.map((_, index) => first + index),
+  );
 });

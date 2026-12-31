@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createProfileD1Reader, type MpLeaderboardProfile } from "./_d1.ts";
-import { getDisplayNameFromAddress } from "../runtime/telegramDisplay.js";
+import { getDisplayNameFromAddress } from "@mons/runtime/telegramDisplay";
 import {
   createLeaderboardHeading,
   parseLeaderboardLimit,

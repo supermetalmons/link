@@ -9,12 +9,12 @@ const {
   isEventSnapshotSeed,
   isEventUpdateMessage,
   MAX_EVENT_READ_RESPONSE_BYTES,
-} = require("../runtime/shared/events");
+} = require("@mons/shared/events");
 const {
   isSessionEventBootstrapTarget,
   isSessionEventBootstrap,
   SESSION_EVENT_BOOTSTRAP_MAX_RESPONSE_BYTES,
-} = require("../runtime/shared/session-bootstrap");
+} = require("@mons/shared/session-bootstrap");
 
 const epoch = "00000000-0000-4000-8000-000000000001";
 const seed = {

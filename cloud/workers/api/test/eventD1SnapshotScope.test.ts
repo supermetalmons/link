@@ -1,7 +1,7 @@
 import { eventProjectionStateFixture as readEventTelegramProjectionDocument } from "./eventProjectionFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EventMutation } from "../../../runtime/eventCommands.js";
+import type { EventMutation } from "@mons/runtime/eventCommands";
 import { commitEventMutationsInternal } from "../src/eventD1/commit.ts";
 import {
   EventD1Failure,

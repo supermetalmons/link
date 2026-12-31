@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiParameters, ApiResponse } from "@mons/shared/api-contracts";
 import type { InviteDocument } from "@mons/shared/invite-records";
 import {
@@ -47,12 +48,10 @@ type InviteReadTarget = { inviteId: string; socket: boolean };
 
 const channels = {
   metadata: {
-    pattern: /^\/invites\/([^/]+)\/metadata(\/socket)?$/,
     protocol: INVITE_METADATA_SOCKET_PROTOCOL,
     headerPrefix: "X-Mons-Metadata",
   },
   wagers: {
-    pattern: /^\/invites\/([^/]+)\/wagers(\/socket)?$/,
     protocol: INVITE_WAGERS_SOCKET_PROTOCOL,
     headerPrefix: "X-Mons-Wagers",
   },
@@ -112,13 +111,6 @@ type InviteReadRouteOptions<
   ) => Promise<PreparedInviteRead<NoInfer<Channel>>>;
 };
 
-export function isInviteReadPath(
-  pathname: string,
-  channel: Exclude<InviteReadChannel, "matches">,
-): boolean {
-  return channels[channel].pattern.test(pathname);
-}
-
 export function readInviteRoute(
   request: Request,
   channel: Exclude<InviteReadChannel, "matches">,
@@ -126,10 +118,10 @@ export function readInviteRoute(
   socket: boolean;
 } {
   const url = new URL(request.url);
-  const match = channels[channel].pattern.exec(url.pathname);
+  const match = matchApiPath(url.pathname, channel);
   let inviteId: string;
   try {
-    inviteId = match ? decodeURIComponent(match[1]!) : "";
+    inviteId = match ? decodeURIComponent(match.params.inviteId) : "";
   } catch {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-invite-id");
   }
@@ -140,7 +132,7 @@ export function readInviteRoute(
   ) {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-invite-id");
   }
-  return { inviteId, socket: Boolean(match?.[2]) };
+  return { inviteId, socket: Boolean(match?.socket) };
 }
 
 export async function resolveInviteReadRole(

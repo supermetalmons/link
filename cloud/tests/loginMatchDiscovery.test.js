@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   matchDiscoverySortKey,
-} = require("../runtime/shared/login-match-discovery");
+} = require("@mons/runtime/login-match-discovery");
 
 test("discovery sort keys preserve JavaScript ordering for numeric and Unicode IDs", () => {
   const ids = ["a10", "a2", "2", "10", "a", "a😀", "a\ue000", " A ", "é"];

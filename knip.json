@@ -67,11 +67,9 @@
     },
     "cloud/runtime": {
       "entry": [],
-      "project": ["src/**/*.ts!"]
-    },
-    "cloud/runtime/shared": {
-      "entry": [],
-      "project": []
+      "project": ["src/**/*.ts!"],
+      "includeSubpathExports": true,
+      "includeEntryExports": true
     },
     "cloud/admin": {
       "entry": [
@@ -105,6 +103,11 @@
       "vitest": {
         "config": ["vitest.config.ts"]
       }
+    },
+    "cloud/shared": {
+      "entry": [],
+      "project": ["src/**/*.ts!"],
+      "includeSubpathExports": true
     }
   },
   "tags": ["-knipExternal"]

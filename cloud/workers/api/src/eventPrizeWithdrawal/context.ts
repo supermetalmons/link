@@ -1,6 +1,6 @@
-import { resolveProfileMergeTargetPath } from "../../../../runtime/profileMergeTargets.js";
-import { EventPrizeWithdrawalError } from "../../../../runtime/eventPrizes/errors.js";
-import type { WithdrawalDocument } from "../../../../runtime/eventPrizes/records.js";
+import { resolveProfileMergeTargetPath } from "@mons/runtime/profileMergeTargets";
+import { EventPrizeWithdrawalError } from "@mons/runtime/eventPrizes/errors";
+import type { WithdrawalDocument } from "@mons/runtime/eventPrizes/records";
 import {
   createEventPrizeRepository,
   type EventPrizeRepository,

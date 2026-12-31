@@ -1,6 +1,6 @@
 import { requiredFixture } from "../test/requiredFixture.ts";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
-import { retainEventProgressRecord } from "../../../runtime/eventProgressRecords.js";
+import { retainEventProgressRecord } from "@mons/runtime/eventProgressRecords";
 import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";

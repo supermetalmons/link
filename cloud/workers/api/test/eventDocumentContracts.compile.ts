@@ -6,12 +6,12 @@ import type {
   EventWrite,
   EventParticipantPatch,
   EventMatchPatch,
-} from "../../../runtime/events/documents.js";
-import type { EventReads } from "../../../runtime/eventReads.js";
+} from "@mons/runtime/events/documents";
+import type { EventReads } from "@mons/runtime/eventReads";
 import type {
   EventMutation,
   EventFieldValues,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import type {
   EventRecord,
   EventView,

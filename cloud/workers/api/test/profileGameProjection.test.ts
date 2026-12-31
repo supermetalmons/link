@@ -20,8 +20,8 @@ import { profileGameProjectionRecoveryFixture } from "./eventProjectionRecoveryF
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import { Color, Game, GameVariant } from "mons-rules";
-import { createEventProfileGameProjectionCore } from "../../../runtime/eventProfileGameProjectionCore.js";
-import { createEventLockManagerCore } from "../../../runtime/events/lockManagerCore.js";
+import { createEventProfileGameProjectionCore } from "@mons/runtime/eventProfileGameProjectionCore";
+import { createEventLockManagerCore } from "@mons/runtime/events/lockManagerCore";
 import type {
   RatingProfileGameProjectionRepository,
   RatingUpdateData,

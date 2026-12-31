@@ -1,11 +1,7 @@
 import { queueFor } from "../queueProducers.ts";
 import {
   WAGER_FROZEN_READ_PATH,
-  isWagerFrozenReadRequest,
   isWagerFrozenReadResponse,
-  isWagerOutcomeResolveRequest,
-  isWagerProposalAcceptRequest,
-  isWagerProposalSendRequest,
 } from "@mons/shared/wagers";
 import { AuthApiFailure } from "../authErrors.ts";
 import type { WagerWriteRepository } from "../gameplayRepository.ts";
@@ -30,11 +26,7 @@ import {
   createWagerReservationRuntime,
   type WagerReservationRuntime,
 } from "../wagerReservationRuntime.ts";
-import {
-  defineGameplayRoute,
-  invalidRequest,
-  validateBody,
-} from "./definition.ts";
+import { defineGameplayRoute, invalidRequest } from "./definition.ts";
 import {
   createGameplayMutationLocks,
   gameplayMutationGuard,
@@ -93,10 +85,6 @@ function normalizeWagerIds(value: { inviteId: string; matchId: string }) {
   return { inviteId, matchId };
 }
 
-function parseWagerProposalIds(body: Record<string, unknown>) {
-  return normalizeWagerIds(validateBody(body, isWagerProposalAcceptRequest));
-}
-
 function runWager<T>(
   runtime: ReturnType<typeof createWagerRuntime>,
   work: (
@@ -119,12 +107,10 @@ function runWager<T>(
 export const wagerRoutes = [
   defineGameplayRoute({
     path: WAGER_FROZEN_READ_PATH,
-    readOnly: true,
     prepareRequest(context) {
       const prepared = prepareWagerRequest(context);
       return { runtime: () => prepared };
     },
-    parse: (body) => validateBody(body, isWagerFrozenReadRequest),
     handle: async (body, runtime) => {
       const { identity, repository, reservations } = runtime;
       if (body.playerUid !== identity.uid) {
@@ -163,10 +149,8 @@ export const wagerRoutes = [
   }),
   defineGameplayRoute({
     path: "/wagers/proposals/send",
-    readOnly: false,
     prepareRequest: prepareWagerProposalRequest,
-    parse: (body) => {
-      const value = validateBody(body, isWagerProposalSendRequest);
+    normalize(value) {
       return {
         ...normalizeWagerIds(value),
         material: value.material,
@@ -183,9 +167,8 @@ export const wagerRoutes = [
   }),
   defineGameplayRoute({
     path: "/wagers/proposals/accept",
-    readOnly: false,
     prepareRequest: prepareWagerProposalRequest,
-    parse: parseWagerProposalIds,
+    normalize: normalizeWagerIds,
     handle: (body, runtime) =>
       runWager(runtime, (admittedRepository, guard) =>
         acceptWagerProposal(runtime.identity, body, admittedRepository, {
@@ -196,9 +179,8 @@ export const wagerRoutes = [
   }),
   defineGameplayRoute({
     path: "/wagers/proposals/cancel",
-    readOnly: false,
     prepareRequest: prepareWagerProposalRequest,
-    parse: parseWagerProposalIds,
+    normalize: normalizeWagerIds,
     handle: (body, runtime) =>
       runWager(runtime, (admittedRepository, guard) =>
         removeWagerProposal(
@@ -212,9 +194,8 @@ export const wagerRoutes = [
   }),
   defineGameplayRoute({
     path: "/wagers/proposals/decline",
-    readOnly: false,
     prepareRequest: prepareWagerProposalRequest,
-    parse: parseWagerProposalIds,
+    normalize: normalizeWagerIds,
     handle: (body, runtime) =>
       runWager(runtime, (admittedRepository, guard) =>
         removeWagerProposal(
@@ -228,7 +209,6 @@ export const wagerRoutes = [
   }),
   defineGameplayRoute({
     path: "/wagers/outcomes/resolve",
-    readOnly: false,
     prepareRequest(context) {
       const prepared = prepareWagerMutation(context);
       return {
@@ -240,8 +220,7 @@ export const wagerRoutes = [
         runtime: () => createWagerRuntime(prepared),
       };
     },
-    parse: (body) =>
-      normalizeWagerIds(validateBody(body, isWagerOutcomeResolveRequest)),
+    normalize: normalizeWagerIds,
     handle: (body, runtime) =>
       runWager(runtime, (admittedRepository, guard) =>
         resolveWagerOutcome(runtime.identity, body, admittedRepository, {

@@ -12,19 +12,19 @@ const {
   isV2TelegramEvent,
   loadEndedMatchResults,
   renderUpcomingMessage,
-} = require("../runtime/telegram/eventProjectionCore");
+} = require("@mons/runtime/telegram/eventProjectionCore");
 const {
   buildTelegramSendDesired,
   buildTelegramEditDesired,
-} = require("../runtime/telegram/desiredStateCore");
+} = require("@mons/runtime/telegram/desiredStateCore");
 const {
   canonicalEventTelegramProjection,
 } = require("../../test/fixtures/canonicalData.mjs");
 
 /**
- * @typedef {import("../runtime/telegram/eventProjectionCore").EventTelegramProjectionChanges} ProjectionChanges
- * @typedef {import("../runtime/telegram/eventProjectionCore").EventTelegramDesiredChange} DesiredChange
- * @typedef {import("../runtime/telegram/eventProjectionCore").EventTelegramProjectionGuard} ProjectionGuard
+ * @typedef {import("@mons/runtime/telegram/eventProjectionCore").EventTelegramProjectionChanges} ProjectionChanges
+ * @typedef {import("@mons/runtime/telegram/eventProjectionCore").EventTelegramDesiredChange} DesiredChange
+ * @typedef {import("@mons/runtime/telegram/eventProjectionCore").EventTelegramProjectionGuard} ProjectionGuard
  * @typedef {Parameters<typeof canonicalEventTelegramProjection>[0]} ProjectionStatePatch
  * @typedef {Record<string, unknown>} LegacyUpdates
  */
@@ -44,13 +44,13 @@ function messageFixture(value) {
     result.desired =
       desired.operation === "edit"
         ? buildTelegramEditDesired(
-            /** @type {import("../runtime/telegram/desiredStateCore").TelegramEditDesiredInput} */ ({
+            /** @type {import("@mons/runtime/telegram/desiredStateCore").TelegramEditDesiredInput} */ ({
               sourceRevision: "fixture-source",
               ...desired,
             }),
           )
         : buildTelegramSendDesired(
-            /** @type {import("../runtime/telegram/desiredStateCore").TelegramSendDesiredInput} */ ({
+            /** @type {import("@mons/runtime/telegram/desiredStateCore").TelegramSendDesiredInput} */ ({
               sourceRevision: "fixture-source",
               ...desired,
             }),

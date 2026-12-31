@@ -3,7 +3,7 @@ import {
   retainEventProgressRecord,
   type EventProgressDocument,
   type EventProgressDeadLetter,
-} from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import {
   EventD1Failure,
   type EventD1Connection,

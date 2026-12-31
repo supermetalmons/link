@@ -1,4 +1,4 @@
-import { isMatchingProfileEventPrizeAssignment } from "../../../../runtime/eventPrizeWithdrawalState.js";
+import { isMatchingProfileEventPrizeAssignment } from "@mons/runtime/eventPrizeWithdrawalState";
 import { runOptimisticTransaction } from "../optimisticTransaction.ts";
 import { commitEventMutationsInternal } from "./commit.ts";
 import {

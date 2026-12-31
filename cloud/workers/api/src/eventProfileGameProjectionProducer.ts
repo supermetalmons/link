@@ -3,12 +3,12 @@ import {
   readPlainEventDocument,
   plainEventParticipants,
   createEventParticipantsDocument,
-} from "../../../runtime/events/documents.js";
+} from "@mons/runtime/events/documents";
 import type {
   EventCommand,
   EventCommitPlan,
-} from "../../../runtime/eventCommands.js";
-import { getOwnerProfileIds } from "../../../runtime/events/eventProjectionModel.js";
+} from "@mons/runtime/eventCommands";
+import { getOwnerProfileIds } from "@mons/runtime/events/eventProjectionModel";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import type {
   EventMutationReads,

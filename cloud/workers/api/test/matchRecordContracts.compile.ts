@@ -9,8 +9,8 @@ import type {
   MatchStateRpc,
   unwrapMatchStateRpc,
 } from "../src/matchStateRpc.ts";
-import type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
-import type { EventEffect } from "../../../runtime/eventCommands.js";
+import type { GameSessionChange } from "@mons/runtime/gameSessionChanges";
+import type { EventEffect } from "@mons/runtime/eventCommands";
 import type { MatchCreationRecord } from "@mons/shared/match-protocol";
 
 type Assert<T extends true> = T;

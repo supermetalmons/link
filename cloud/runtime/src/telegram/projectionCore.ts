@@ -12,7 +12,7 @@ import type {
   TelegramMessageDocument,
 } from "./records.js";
 import { createHash } from "node:crypto";
-import { parseInviteMatchIndex } from "../shared/rematches.js";
+import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import { TELEGRAM_AUTOMATCH_VERSION } from "./automatchSource.js";
 type AutomatchTelegramSourceDocument = AutomatchTelegramSourceRecord;
 type TelegramRatingProjectionInput = {

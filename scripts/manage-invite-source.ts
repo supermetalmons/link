@@ -15,7 +15,7 @@ import {
 import {
   readInviteDocument,
   type InviteDocument,
-} from "../cloud/runtime/shared/invite-records.js";
+} from "@mons/shared/invite-records";
 import {
   parseApplicationDataControl,
   type ApplicationDataControl,

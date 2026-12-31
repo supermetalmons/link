@@ -1,4 +1,4 @@
-import type { EventReads } from "../../../runtime/eventReads.js";
+import type { EventReads } from "@mons/runtime/eventReads";
 import {
   listProfileEventPrizeAssignments,
   readEvent,

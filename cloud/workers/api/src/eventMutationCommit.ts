@@ -1,7 +1,7 @@
 import type {
   EventCommand,
   EventCommitPlan,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import type { EventGameplayRepository } from "./eventRepository.ts";
 import type { EventCommitOptions } from "./eventStoreContracts.ts";
 

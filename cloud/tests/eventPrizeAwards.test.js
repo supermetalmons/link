@@ -18,9 +18,9 @@ const {
   buildEventPrizeAssignments,
   isEventPrizeId,
   normalizeEventPrizeAssignments,
-} = require("../runtime/eventPrizeAwards");
+} = require("@mons/runtime/eventPrizeAwards");
 
-/** @type {import("../runtime/events/model").EventPlacement[]} */
+/** @type {import("@mons/runtime/events/model").EventPlacement[]} */
 const placements = [
   { place: 1, profileId: "first" },
   { place: 2, profileId: "second" },
@@ -36,7 +36,7 @@ const build = (selections, eventId = "NN3eRzoZo80") =>
     assignedAtMs: 1234,
   });
 
-/** @param {Record<string, import("../runtime/eventReads").EventPrizeAssignmentRecord>} values @param {string | number} place */
+/** @param {Record<string, import("@mons/runtime/eventReads").EventPrizeAssignmentRecord>} values @param {string | number} place */
 function assignment(values, place) {
   const value = values[place];
   assert.ok(value);

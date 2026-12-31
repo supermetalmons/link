@@ -2,7 +2,7 @@ import { runGuardedOperatorSqlSync } from "./operator/guardedSql.ts";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { readStoredWithdrawalDocument } from "../cloud/runtime/eventPrizes/records.js";
+import { readStoredWithdrawalDocument } from "@mons/runtime/eventPrizes/records";
 
 type JsonRecord = Record<string, unknown>;
 type ManagementOperation = "freeze" | "resume" | "status";

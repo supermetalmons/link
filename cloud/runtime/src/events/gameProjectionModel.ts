@@ -1,4 +1,4 @@
-import { isEmojiId } from "../shared/appearance.js";
+import { isEmojiId } from "@mons/shared/appearance";
 import type { NavigationGameStatus } from "@mons/shared/navigation";
 import type { ProjectionProfileDocument } from "../profileGameProjectionRecords.js";
 import {

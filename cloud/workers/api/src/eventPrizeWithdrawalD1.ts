@@ -9,10 +9,10 @@ import {
   storedWithdrawalMatchesIdentity,
   withdrawalStorageUpdatedAtMs,
   type WithdrawalDocument,
-} from "../../../runtime/eventPrizes/records.js";
-import type { WithdrawalStore } from "../../../runtime/eventPrizes/types.js";
-import type { WithdrawalStorage } from "../../../runtime/eventPrizes/storage.js";
-import { createWithdrawalRecordCommands } from "../../../runtime/eventPrizes/withdrawalRepository.js";
+} from "@mons/runtime/eventPrizes/records";
+import type { WithdrawalStore } from "@mons/runtime/eventPrizes/types";
+import type { WithdrawalStorage } from "@mons/runtime/eventPrizes/storage";
+import { createWithdrawalRecordCommands } from "@mons/runtime/eventPrizes/withdrawalRepository";
 const MAX_TRANSACTION_ATTEMPTS = 12;
 
 export type EventPrizeWithdrawalStorageMode = "d1" | "frozen";

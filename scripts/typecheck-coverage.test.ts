@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -182,7 +189,7 @@ test("aggregate and standalone checks generate the runtime once before consuming
         command.startsWith("tsc ") ||
         command.startsWith("knip ") ||
         command.includes(" --test ") ||
-        command === "npm --prefix cloud/runtime test",
+        command === "npm test --workspace @mons/runtime",
     );
     assert.ok(generated < firstConsumer, entry);
   }
@@ -335,4 +342,83 @@ test("authored declarations receive semantic diagnostics even when dependency ch
       (error) => error.file === "types/config.d.ts" && error.code === 2304,
     ),
   );
+});
+
+test("runtime-dependent operator and smoke commands prepare the Node packages", () => {
+  for (const command of [
+    "manage:event-prize-withdrawals",
+    "manage:invite-source",
+    "recover:telegram",
+    "smoke:api",
+    "smoke:reactions",
+    "smoke:wagers",
+    "smoke:invite-lifecycle",
+    "smoke:invite-metadata",
+  ]) {
+    assert.equal(
+      validationCommands(undefined, command)[0],
+      manifest.scripts["generate:runtime"],
+      command,
+    );
+  }
+});
+
+test("the admin prestart build leaves stdout for address counts", (t) => {
+  const root = temporaryRoot(t);
+  const repository = resolve(import.meta.dirname, "..");
+  for (const dir of [
+    "scripts",
+    "cloud/admin",
+    "cloud/shared/src",
+    "cloud/runtime/src",
+  ])
+    mkdirSync(resolve(root, dir), { recursive: true });
+  for (const file of [
+    "package.json",
+    "scripts/runtime-generation.ts",
+    "cloud/tsconfig.portable.json",
+    "cloud/admin/package.json",
+    "cloud/admin/listAddresses.ts",
+    "cloud/shared/tsconfig.json",
+    "cloud/runtime/tsconfig.json",
+  ])
+    copyFileSync(resolve(repository, file), resolve(root, file));
+  symlinkSync(
+    resolve(repository, "node_modules"),
+    resolve(root, "node_modules"),
+    "dir",
+  );
+  for (const workspace of ["shared", "runtime"])
+    writeFileSync(
+      resolve(root, `cloud/${workspace}/src/value.ts`),
+      "export const value = 1;",
+    );
+  writeFileSync(
+    resolve(root, "cloud/admin/_d1.ts"),
+    "export const createProfileD1Reader = () => ({ listAddresses: async () => [] });",
+  );
+  const result = spawnSync(
+    "npm",
+    [
+      "--silent",
+      "--prefix",
+      "cloud/admin",
+      "start",
+      "--",
+      "--out-eth",
+      "empty.txt",
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: root, npm_config_offline: "true" },
+    },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stderr,
+    /Runtime: 2 checked sources, 4 generated artifacts/,
+  );
+  assert.equal(result.stdout, "ETH addresses exported: 0\n");
 });

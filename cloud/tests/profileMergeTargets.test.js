@@ -6,7 +6,7 @@ const {
   getProfileMergeTargetId,
   orderProfileMergeCleanupIds,
   resolveProfileMergeTargetPath,
-} = require("../runtime/profileMergeTargets");
+} = require("@mons/runtime/profileMergeTargets");
 
 /**
  * @param {string} profileId

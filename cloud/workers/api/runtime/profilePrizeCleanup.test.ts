@@ -10,7 +10,7 @@ import {
   it,
   vi,
 } from "vitest";
-import type { EventPrizeAssignmentRecord } from "../../../runtime/eventReads.js";
+import type { EventPrizeAssignmentRecord } from "@mons/runtime/eventReads";
 import { removeMatchingProfileEventPrizeAssignment } from "../src/eventD1/profilePrizeCleanup.ts";
 import {
   acquireEventWriteAdmission,

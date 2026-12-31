@@ -3,7 +3,7 @@ import {
   unexpectedWorkflowSubscription,
 } from "./workflowFixture.ts";
 import { requiredFixture } from "./requiredFixture.ts";
-import { retainEventProgressRecord } from "../../../runtime/eventProgressRecords.js";
+import { retainEventProgressRecord } from "@mons/runtime/eventProgressRecords";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { WorkflowInstanceStatus } from "cloudflare:workers";

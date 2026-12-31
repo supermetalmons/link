@@ -2,13 +2,13 @@ import { createHash } from "node:crypto";
 import type {
   EventTransitionIntent,
   EventTransitionDraftInput,
-} from "../../../runtime/eventTransitionRecords.js";
-import { isEventMutation } from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventTransitionRecords";
+import { isEventMutation } from "@mons/runtime/eventCommands";
 import {
   parseEventEffects,
   parseEventMutations,
   parseEventInvite,
-} from "../../../runtime/eventCommandCodec.js";
+} from "@mons/runtime/eventCommandCodec";
 import {
   canonical,
   createEventTransitionDraft,

@@ -5,7 +5,6 @@ import { defineConfig, loadEnv, normalizePath, type Plugin } from "vite";
 import checker from "vite-plugin-checker";
 import { boardShellHtml } from "./scripts/vite/board-shell-html.ts";
 import { eventSocialMetadata } from "./scripts/vite/event-social-metadata.ts";
-import { runtimeSource } from "./scripts/vite/runtime-source.ts";
 
 const defaultAppTitle = "mons.link • Play Mons";
 
@@ -83,7 +82,6 @@ export default defineConfig(({ command, mode, isPreview }) => {
         },
         enableBuild: false,
       }),
-      runtimeSource(),
       boardShellHtml(),
       preloadBootstrap(),
       eventSocialMetadata(),

@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import type {
   ApiQuery,
   ApiParameters,
@@ -42,7 +43,6 @@ import {
   type WorkerExecutionContext,
 } from "./sessionAuth.ts";
 import { socketSessionHeaders } from "./socketSession.ts";
-const REACTION_ROUTE_PATTERN = /^\/invites\/([^/]+)\/reactions(\/socket)?$/;
 
 function readSocketToken(request: Request): string | null {
   const protocolHeader = request.headers.get("Sec-WebSocket-Protocol");
@@ -119,10 +119,6 @@ export type InviteReactionRouteDependencies =
     logFailure?: () => void;
   };
 
-export function isInviteReactionPath(pathname: string): boolean {
-  return REACTION_ROUTE_PATTERN.test(pathname);
-}
-
 function readRoute(
   request: Request,
 ): ApiParameters<"GET /invites/:inviteId/reactions/socket"> & {
@@ -131,10 +127,10 @@ function readRoute(
     ApiQuery<"GET /invites/:inviteId/reactions/socket">["matchId"] | null;
 } {
   const url = new URL(request.url);
-  const match = url.pathname.match(REACTION_ROUTE_PATTERN);
+  const match = matchApiPath(url.pathname, "reactions");
   let inviteId: string;
   try {
-    inviteId = match ? decodeURIComponent(match[1]!) : "";
+    inviteId = match ? decodeURIComponent(match.params.inviteId) : "";
   } catch {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-invite-id");
   }
@@ -142,7 +138,7 @@ function readRoute(
     !isSafeRecordKey(inviteId) ||
     inviteId.trim() !== inviteId ||
     (url.search &&
-      (!match?.[2] ||
+      (!match?.socket ||
         url.searchParams.size !== 1 ||
         !url.searchParams.has(
           "matchId" satisfies keyof ApiQuery<"GET /invites/:inviteId/reactions/socket">,
@@ -155,7 +151,7 @@ function readRoute(
   );
   if (matchId !== null && !isPresentationMatchId(inviteId, matchId))
     throw new AuthApiFailure(400, "invalid-argument", "invalid-match-id");
-  return { inviteId, socket: Boolean(match?.[2]), matchId };
+  return { inviteId, socket: Boolean(match?.socket), matchId };
 }
 
 export async function handleInviteReactionRoute(

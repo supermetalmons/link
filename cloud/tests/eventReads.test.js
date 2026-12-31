@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { event: eventFixture } = require("./fixtures/canonicalEvents");
-const { createEventRuntime } = require("../runtime/events");
+const { createEventRuntime } = require("@mons/runtime/events");
 
 const {
   encodeEventUpdates,
@@ -12,9 +12,9 @@ const eventId = "NN3eRzoZo80";
 
 /**
  * @typedef {Parameters<typeof createEventRuntime>[0]} Dependencies
- * @typedef {import("../runtime/shared/events").EventRecord} EventRecord
+ * @typedef {import("@mons/shared/events").EventRecord} EventRecord
  * @typedef {import("./fixtures/canonicalEvents").EventPatch} EventPatch
- * @typedef {import("../runtime/eventReads").EventPrizeAssignmentRecord} Assignment
+ * @typedef {import("@mons/runtime/eventReads").EventPrizeAssignmentRecord} Assignment
  */
 /** @param {{lockedEvent: EventPatch, prizeSelections?: Record<string, string>, lockOwned?: boolean | ((checks: number) => boolean), trackLeaseChecks?: boolean, readMatchPairs?: Dependencies["readMatchPairs"], readProfileOwnershipSnapshot?: Dependencies["readProfileOwnershipSnapshot"], readEventPrizeWithdrawals?: NonNullable<Dependencies["readEventPrizeWithdrawals"]>, projectedPrizes?: Record<string, Assignment | null>}} input */
 function createRuntime({
@@ -33,10 +33,10 @@ function createRuntime({
   let event = eventFixture({ eventId, startAtMs: 10_000 });
   /** @type {Record<string, unknown>[]} */
   const patches = [];
-  /** @type {(readonly import("../runtime/eventCommands").EventCommand[])[]} */
+  /** @type {(readonly import("@mons/runtime/eventCommands").EventCommand[])[]} */
   const plans = [];
   let leaseChecks = 0;
-  /** @type {import("../runtime/eventCommands").EventRuntimeStore & {read(): never, readEventPrizeSelections(): never}} */
+  /** @type {import("@mons/runtime/eventCommands").EventRuntimeStore & {read(): never, readEventPrizeSelections(): never}} */
   const state = {
     read: () => assert.fail("unexpected generic event read"),
     transactEventSyncThrottle: () => assert.fail("unexpected sync throttle"),
@@ -303,7 +303,7 @@ function prizeRuntime(lockedEvent, options = {}) {
   });
 }
 
-/** @param {import("../runtime/events").EventRuntime} runtime */
+/** @param {import("@mons/runtime/events").EventRuntime} runtime */
 const synchronize = (runtime) =>
   runtime.runEventSyncState({
     eventId,

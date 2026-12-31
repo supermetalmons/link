@@ -1,13 +1,13 @@
 import type {
   EventProgressDocument,
   EventProgressRecordKind,
-} from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 import * as eventD1 from "./eventD1.ts";
-import type { EventLeaseKey } from "../../../runtime/eventLeases.js";
+import type { EventLeaseKey } from "@mons/runtime/eventLeases";
 import type {
   EventProgressOutboxWriter,
   EventStore,

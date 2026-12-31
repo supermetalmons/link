@@ -13,7 +13,7 @@ import {
 import type {
   AutomatchReceiptView,
   GameSessionMutationReceiptView,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 
 const automatchReceipt: AutomatchReceiptView = {
   schemaVersion: 2,

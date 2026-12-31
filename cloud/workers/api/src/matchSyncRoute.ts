@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiParameters, ApiResponse } from "@mons/shared/api-contracts";
 import { selectInviteMatch } from "@mons/shared/rematches";
 import {
@@ -21,9 +22,6 @@ import {
 type ReadMatchSyncResponse =
   ApiResponse<"GET /invites/:inviteId/matches/:matchId/snapshot">;
 
-const MATCH_SYNC_ROUTE_PATTERN =
-  /^\/invites\/([^/]+)\/matches\/([^/]+)\/(snapshot|socket)$/;
-
 export type MatchSyncRouteDependencies = InviteReadRouteDependencies & {
   room?: {
     readMatches(
@@ -35,10 +33,6 @@ export type MatchSyncRouteDependencies = InviteReadRouteDependencies & {
   };
 };
 
-export function isMatchSyncPath(pathname: string): boolean {
-  return MATCH_SYNC_ROUTE_PATTERN.test(pathname);
-}
-
 function readRoute(
   request: Request,
 ): ApiParameters<"GET /invites/:inviteId/matches/:matchId/snapshot"> & {
@@ -46,17 +40,17 @@ function readRoute(
   checkResult: boolean;
 } {
   const url = new URL(request.url);
-  const match = MATCH_SYNC_ROUTE_PATTERN.exec(url.pathname);
+  const match = matchApiPath(url.pathname, "matchSync");
   let inviteId: string;
   let matchId: string;
   try {
-    inviteId = match ? decodeURIComponent(match[1]!) : "";
-    matchId = match ? decodeURIComponent(match[2]!) : "";
+    inviteId = match ? decodeURIComponent(match.params.inviteId) : "";
+    matchId = match ? decodeURIComponent(match.params.matchId) : "";
   } catch {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-match-id");
   }
   const checkResult =
-    match?.[3] === "snapshot" && url.search === "?checkResult=1";
+    match?.socket === false && url.search === "?checkResult=1";
   if (
     !isSafeRecordKey(inviteId) ||
     !isSafeRecordKey(matchId) ||
@@ -66,7 +60,7 @@ function readRoute(
   ) {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-match-id");
   }
-  return { inviteId, matchId, socket: match?.[3] === "socket", checkResult };
+  return { inviteId, matchId, socket: !!match?.socket, checkResult };
 }
 
 export async function handleMatchSyncRoute(

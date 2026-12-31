@@ -20,7 +20,7 @@ import {
 } from "@mons/shared/ratings";
 import { readMatchDocument } from "./matchRecordCodec.ts";
 import { Color, Game, resolveMatch } from "mons-rules";
-import { TELEGRAM_AUTOMATCH_VERSION } from "../../../runtime/telegram/automatchSource.js";
+import { TELEGRAM_AUTOMATCH_VERSION } from "@mons/runtime/telegram/automatchSource";
 import { AuthApiFailure } from "./authErrors.ts";
 import { CompletionReviewRequired } from "./matchCompletionReview.ts";
 import { HISTORICAL_MATCH_ARCHIVE_VERSION } from "./historicalMatches.ts";

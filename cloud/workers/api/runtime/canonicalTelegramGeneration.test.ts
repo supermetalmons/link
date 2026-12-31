@@ -9,11 +9,11 @@ import {
 import {
   buildTelegramSendDesired,
   createTelegramDeliveryEngine,
-} from "../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/deliveryEngine";
 import {
   messageDocument,
   updateTelegramMessage,
-} from "../../../runtime/telegram/records.js";
+} from "@mons/runtime/telegram/records";
 const testEnv = env as Env & { TEST_TELEGRAM_D1_MIGRATIONS: D1Migration[] };
 const db = testEnv.TELEGRAM_DB;
 

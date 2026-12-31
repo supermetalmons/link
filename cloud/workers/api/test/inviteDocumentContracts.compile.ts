@@ -8,15 +8,15 @@ import type {
 } from "@mons/shared/invite-records";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { GameSessionPort } from "../src/gameSessionContracts.ts";
-import type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
-import type { EventEffect } from "../../../runtime/eventCommands.js";
+import type { GameSessionChange } from "@mons/runtime/gameSessionChanges";
+import type { EventEffect } from "@mons/runtime/eventCommands";
 import type {
   InviteSourceSnapshot,
   InviteSourceMutation,
 } from "../src/inviteSourceD1.ts";
 import type { InviteWagerDocument } from "../src/inviteWagerSource.ts";
 import type { canonicalMatchOperations } from "../src/matchStateClient.ts";
-import type { ProfileGamesProjectionRepository } from "../../../runtime/profileGamesProjectionCore.js";
+import type { ProfileGamesProjectionRepository } from "@mons/runtime/profileGamesProjectionCore";
 
 type Assert<Value extends true> = Value;
 type Equal<Left, Right> =

@@ -2,7 +2,7 @@ import {
   createProfileLinkProjectionCore,
   type ProfileLinkProjectionRepository,
   type ProfileLinkProjectionSummary as CoreProfileLinkProjectionSummary,
-} from "../../../runtime/profileLinkProjectionCore.js";
+} from "@mons/runtime/profileLinkProjectionCore";
 import {
   createGameplayRepository,
   type GameplayRepository,

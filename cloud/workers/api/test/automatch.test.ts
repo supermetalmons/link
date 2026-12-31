@@ -11,7 +11,7 @@ import test from "node:test";
 import {
   decodeAutomatchEntries as parseAutomatchEntries,
   decodeAutomatchEntry as parseAutomatchEntry,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import { createAutomatchProfileOutboxSnapshot } from "../src/automatchProjectionRecords.ts";
 import {

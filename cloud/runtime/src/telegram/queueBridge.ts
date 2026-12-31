@@ -1,4 +1,4 @@
-import type { ApiRequest } from "../shared/api-contracts.js";
+import type { ApiRequest } from "@mons/shared/api-contracts";
 import { readProperty } from "./values.js";
 import type { TelegramFetch } from "./client.js";
 import { createHmac } from "node:crypto";

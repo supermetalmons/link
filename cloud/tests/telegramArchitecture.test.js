@@ -71,25 +71,6 @@ const listDomainSourceFiles = (directory) =>
     return entry.isFile() && /\.(?:js|ts)$/.test(entry.name) ? [entryPath] : [];
   });
 
-/** @param {string} filePath */
-const isRuntimeOutput = (filePath) => {
-  const relativePath = path.relative(runtimeRoot, filePath);
-  if (
-    relativePath.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relativePath) ||
-    relativePath.startsWith(`src${path.sep}`) ||
-    !/(?:\.js|\.d\.ts)$/.test(relativePath)
-  ) {
-    return false;
-  }
-  return fs.existsSync(
-    path.join(
-      runtimeSourceRoot,
-      relativePath.replace(/(?:\.js|\.d\.ts)$/, ".ts"),
-    ),
-  );
-};
-
 /** @param {string} directory @returns {string[]} */
 const listRepositorySourceFiles = (directory) =>
   fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -101,7 +82,6 @@ const listRepositorySourceFiles = (directory) =>
     }
     return entry.isFile() &&
       !entry.name.includes(".test.") &&
-      !isRuntimeOutput(entryPath) &&
       sourceExtensions.has(path.extname(entry.name))
       ? [entryPath]
       : [];
@@ -136,6 +116,7 @@ test("legacy Telegram transport helpers stay removed", () => {
   const violations = [];
   for (const filePath of [
     ...listDomainSourceFiles(runtimeSourceRoot),
+    ...listDomainSourceFiles(path.join(cloudRoot, "shared", "src")),
     ...listDomainSourceFiles(adminRoot),
   ]) {
     const source = fs.readFileSync(filePath, "utf8");

@@ -2,7 +2,7 @@ import type {
   AutomatchEntryRead,
   AutomatchReceiptView,
   GameSessionMutationReceiptView,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type {
   AutomatchProfileOutboxSnapshot,
   AutomatchProjectionCommands,
@@ -12,7 +12,7 @@ import type {
 import type { ReceiptRead } from "./gameSessionReceiptRecords.ts";
 import type { RawGameSessionPort } from "./rawGameSessionPort.ts";
 
-export type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
+export type { GameSessionChange } from "@mons/runtime/gameSessionChanges";
 export type { RawGameSessionPort } from "./rawGameSessionPort.ts";
 
 type AutomatchRecordMethod =

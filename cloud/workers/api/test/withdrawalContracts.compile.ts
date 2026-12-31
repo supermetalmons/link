@@ -12,11 +12,11 @@ import type {
   writeProcessingWithdrawal,
   writeReacquiredSubmittedWithdrawal,
   writeSubmittedWithdrawal,
-} from "../../../runtime/eventPrizes/records.js";
+} from "@mons/runtime/eventPrizes/records";
 import type {
   WithdrawalRecord,
   WithdrawalStore,
-} from "../../../runtime/eventPrizes/types.js";
+} from "@mons/runtime/eventPrizes/types";
 
 type Assert<T extends true> = T;
 type Rejects<Value, Contract> = [Value] extends [Contract] ? false : true;

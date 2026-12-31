@@ -4,7 +4,7 @@ import type { WagerAgreement } from "@mons/shared/wagers";
 import {
   getDisplayNameFromAddress,
   getTelegramEmojiTag,
-} from "../../../runtime/telegramDisplay.js";
+} from "@mons/runtime/telegramDisplay";
 import type { RatingProfile } from "./ratingContracts.ts";
 
 const materialTelegramEmojiIds: Record<string, string> = {

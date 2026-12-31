@@ -2,7 +2,7 @@ import { queueFor } from "./queueProducers.ts";
 import type {
   EventCommand,
   EventCommitPlan,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import { STATE_FAILURE_MESSAGES } from "./stateCompatibility.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import type { EventTelegramProjectionTask } from "./telegramProjectionTasks.ts";

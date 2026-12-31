@@ -5,7 +5,7 @@ import type {
 } from "../test/stateRepositoryTestTypes.ts";
 import type { MatchStatePort } from "../src/repositoryContracts.ts";
 import type { EventStore } from "../src/eventStoreContracts.ts";
-import type { TransactionDecision } from "../../../runtime/transactions.js";
+import type { TransactionDecision } from "@mons/runtime/transactions";
 import { matchTestPort } from "../test/gameSessionTestPorts.ts";
 import { MATCH_TIMER_TERMINAL } from "@mons/shared/timers";
 export function eventMatchTestPort(state: StateRepository): MatchStatePort {

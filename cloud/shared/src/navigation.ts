@@ -216,7 +216,7 @@ const compareNavigationItems = <T extends NavigationOrderingItem>(
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
-  (value && typeof value === "object" && !Array.isArray(value)) as boolean;
+  value !== null && typeof value === "object" && !Array.isArray(value);
 
 const exactKeys = (value: object, expected: readonly string[]): boolean => {
   const keys = Object.keys(value);

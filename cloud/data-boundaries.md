@@ -2,7 +2,7 @@
 
 Application data crosses storage, HTTP, RPC, WebSocket, background-message, provider, and browser-persistence boundaries. Raw input belongs in a decoder. Domain operations consume named views and construct typed commands; a JSON dictionary or a type assertion is not a domain contract.
 
-Current HTTP and fresh-write formats use canonical contracts. Retained history, receipts, and recovery records have separate persistence requirements; their compatibility rules do not broaden accepted client input. Shared transport contracts belong in `runtime/src/shared/`; server persistence contracts must not become part of a public client contract accidentally. Author portable sources in `runtime/src/` and regenerate their JavaScript and declarations together.
+Current HTTP and fresh-write formats use canonical contracts. Retained history, receipts, and recovery records have separate persistence requirements; their compatibility rules do not broaden accepted client input. Shared transport contracts belong in `shared/src/`; server persistence contracts must not become part of a public client contract accidentally. Author portable sources in `runtime/src/` and regenerate their JavaScript and declarations together.
 
 ## Retained data rules
 

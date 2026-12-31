@@ -16,7 +16,7 @@ const {
   parseScheduledTimeParts,
   resolveRequestedScheduleTimezone,
   resolveScheduledDateTimeStartAtMs,
-} = require("../runtime/events/scheduling");
+} = require("@mons/runtime/events/scheduling");
 
 test("new event requests reject the retired announcement flag and use explicit canonical preferences", () => {
   const request = { startsInMinutes: MIN_STARTS_IN_MINUTES };

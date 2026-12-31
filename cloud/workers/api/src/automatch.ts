@@ -3,7 +3,7 @@ import {
   inviteProjectionState,
   mergeInviteAutomatchOperation,
 } from "@mons/shared/invite-records";
-import { type AutomatchEntryRead } from "../../../runtime/automatchRecords.js";
+import { type AutomatchEntryRead } from "@mons/runtime/automatchRecords";
 import type { RandomSource } from "@mons/shared/ids";
 import type { StartAutomatchResponse } from "@mons/shared/navigation";
 import {

@@ -1,3 +1,4 @@
+import { matchApiPath } from "../src/apiRoutes.ts";
 import { createDefaultProfileAppearance } from "@mons/shared/appearance";
 import { applicationRequest } from "./testEnv.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
@@ -16,7 +17,6 @@ import type { InviteAccessRepository } from "../src/gameplayContracts.ts";
 import type { InviteWagersReadResult } from "../src/inviteWagers.ts";
 import {
   handleInviteWagersRoute,
-  isInviteWagersPath,
   type InviteWagersRouteDependencies,
 } from "../src/inviteWagersRoute.ts";
 import { handleRequest } from "../src/router.ts";
@@ -193,14 +193,14 @@ test("wager routes and preflight dispatch without touching identity or storage",
     "/invites/invite-one/wagers",
     "/invites/invite-one/wagers/socket",
   ]) {
-    assert.equal(isInviteWagersPath(path), true);
+    assert.equal(!!matchApiPath(path, "wagers"), true);
   }
   for (const path of [
     "/invites/invite-one/metadata",
     "/invites/invite-one/wagers/extra",
     "/wagers/send",
   ]) {
-    assert.equal(isInviteWagersPath(path), false);
+    assert.equal(!!matchApiPath(path, "wagers"), false);
   }
   const h = setup();
   const preflight = await handleRequest(

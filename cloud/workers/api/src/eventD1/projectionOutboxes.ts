@@ -3,7 +3,7 @@ import { parseEventProjectionOutbox } from "../telegramProjectionOutbox.ts";
 import {
   retainEventProjectionOutbox,
   type EventProjectionOutboxDocument,
-} from "../../../../runtime/eventProjectionOutboxRecords.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
 import { runOptimisticTransaction } from "../optimisticTransaction.ts";
 import {
   eventLeaseGuard,

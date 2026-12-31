@@ -4,7 +4,7 @@ import {
 } from "./automatchRecordFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeAutomatchEntry } from "../../../runtime/automatchRecords.js";
+import { decodeAutomatchEntry } from "@mons/runtime/automatchRecords";
 import { createTypedGameSessionPort } from "../src/gameSessionRecordAdapter.ts";
 import { rawGameplayTestPort } from "./gameSessionTestPorts.ts";
 

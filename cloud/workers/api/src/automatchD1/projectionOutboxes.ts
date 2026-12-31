@@ -2,7 +2,7 @@ import {
   parseAutomatchRecord,
   type AutomatchProfileOutboxRecord,
   type AutomatchTelegramOutboxRecord,
-} from "../../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type { AutomatchProjectionPort } from "../gameSessionContracts.ts";
 import { runOptimisticTransaction } from "../optimisticTransaction.ts";
 import {

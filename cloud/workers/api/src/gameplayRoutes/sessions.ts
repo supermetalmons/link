@@ -1,11 +1,3 @@
-import {
-  isCreateInviteRequest,
-  isEndRematchRequest,
-  isEnsureMatchRequest,
-  isJoinInviteRequest,
-  isProposeRematchRequest,
-  isResolveInviteRoleRequest,
-} from "@mons/shared/game-sessions";
 import { isAutoInviteId } from "@mons/shared/ids";
 import {
   createManualInvite,
@@ -17,7 +9,7 @@ import {
 } from "../gameSessionMutations.ts";
 import { enforceGameSessionMutationRateLimit } from "../gameSessionMutationRunner.ts";
 import { resolveInviteRole } from "../inviteAccess.ts";
-import { defineGameplayRoute, validateBody } from "./definition.ts";
+import { defineGameplayRoute } from "./definition.ts";
 import { requireActiveDurableMatchState } from "../matchStateAuthority.ts";
 import {
   createGameplayMutationLocks,
@@ -52,9 +44,7 @@ async function createEnsureMatchRuntime(context: GameplayRequestContext) {
 export const sessionRoutes = [
   defineGameplayRoute({
     path: "/invites/create",
-    readOnly: false,
     runtime: createSessionRuntime,
-    parse: (body) => validateBody(body, isCreateInviteRequest),
     handle: async (body, runtime) => {
       await enforceGameSessionMutationRateLimit(
         runtime.env.AUTH_RATE_LIMITER,
@@ -70,9 +60,7 @@ export const sessionRoutes = [
   }),
   defineGameplayRoute({
     path: "/invites/join",
-    readOnly: false,
     runtime: createSessionRuntime,
-    parse: (body) => validateBody(body, isJoinInviteRequest),
     handle: async (body, runtime) => {
       await enforceGameSessionMutationRateLimit(
         runtime.env.AUTH_RATE_LIMITER,
@@ -96,17 +84,13 @@ export const sessionRoutes = [
   }),
   defineGameplayRoute({
     path: "/invites/role/read",
-    readOnly: true,
     runtime: (context) => context,
-    parse: (body) => validateBody(body, isResolveInviteRoleRequest),
     handle: (body, runtime) =>
       resolveInviteRole(runtime.identity, body, runtime.repository),
   }),
   defineGameplayRoute({
     path: "/matches/ensure",
-    readOnly: false,
     runtime: createEnsureMatchRuntime,
-    parse: (body) => validateBody(body, isEnsureMatchRequest),
     handle: async (body, runtime) => {
       await enforceGameSessionMutationRateLimit(
         runtime.env.AUTH_RATE_LIMITER,
@@ -122,9 +106,7 @@ export const sessionRoutes = [
   }),
   defineGameplayRoute({
     path: "/rematches/propose",
-    readOnly: false,
     runtime: createSessionRuntime,
-    parse: (body) => validateBody(body, isProposeRematchRequest),
     handle: async (body, runtime) => {
       await enforceGameSessionMutationRateLimit(
         runtime.env.AUTH_RATE_LIMITER,
@@ -140,9 +122,7 @@ export const sessionRoutes = [
   }),
   defineGameplayRoute({
     path: "/rematches/end",
-    readOnly: false,
     runtime: createSessionRuntime,
-    parse: (body) => validateBody(body, isEndRematchRequest),
     handle: async (body, runtime) => {
       await enforceGameSessionMutationRateLimit(
         runtime.env.AUTH_RATE_LIMITER,

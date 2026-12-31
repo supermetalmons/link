@@ -1,9 +1,9 @@
-import type { TelegramMessageDocument } from "../../../runtime/telegram/records.js";
-import { requireTelegramMessageDocument } from "../../../runtime/telegram/recordCodec.js";
+import type { TelegramMessageDocument } from "@mons/runtime/telegram/records";
+import { requireTelegramMessageDocument } from "@mons/runtime/telegram/recordCodec";
 import {
   buildTelegramEditDesired,
   buildTelegramSendDesired,
-} from "../../../runtime/telegram/desiredStateCore.js";
+} from "@mons/runtime/telegram/desiredStateCore";
 
 function fields(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))

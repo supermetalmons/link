@@ -4,16 +4,16 @@ import {
   type RetainedTelegramAnnouncementAttempt,
   type TelegramAnnouncementAttempt,
 } from "./telegramAnnouncementRecords.ts";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import {
   createTelegramRepository,
   type TelegramStoredRecord,
-} from "../../../runtime/telegram/repositoryCore.js";
+} from "@mons/runtime/telegram/repositoryCore";
 import type {
   TransactionDecision,
   TransactionResult,
 } from "./repositoryContracts.ts";
-import { validateTelegramMessageKey } from "../../../runtime/telegram/desiredStateCore.js";
+import { validateTelegramMessageKey } from "@mons/runtime/telegram/desiredStateCore";
 import { validateTelegramTransactionDecision } from "./telegramTransaction.ts";
 import { runOptimisticTransaction } from "./optimisticTransaction.ts";
 import { createVersionedJsonRowStore } from "./versionedJsonD1.ts";
@@ -22,7 +22,7 @@ import {
   readTelegramControlDocument,
   readTelegramMessageDocument,
   type TelegramControlDocument,
-} from "../../../runtime/telegram/records.js";
+} from "@mons/runtime/telegram/records";
 import {
   decodeAnnouncement,
   type TelegramAnnouncementRecord,

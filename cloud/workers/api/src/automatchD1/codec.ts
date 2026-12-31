@@ -1,7 +1,7 @@
 import {
   parseAutomatchRecord,
   type AutomatchRecordMap,
-} from "../../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import { isSafeRecordKey } from "../recordKeys.ts";
 import { classifyD1Failure } from "../d1Failure.ts";
 import { validateStoredJson } from "../jsonValidation.ts";

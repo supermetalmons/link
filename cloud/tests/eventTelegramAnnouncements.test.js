@@ -2,7 +2,6 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 const {
   event: eventFixture,
@@ -24,30 +23,30 @@ const {
 } = require("./eventProjectionChangesFixture");
 const {
   buildTelegramEditDesired,
-} = require("../runtime/telegram/desiredStateCore");
+} = require("@mons/runtime/telegram/desiredStateCore");
 const {
   buildSundayMonsReminder,
-} = require("../runtime/telegram/sundayMonsReminder");
+} = require("@mons/runtime/telegram/sundayMonsReminder");
 const {
   EVENT_LOCK_TTL_MS,
   createEventLockManagerCore,
-} = require("../runtime/events/lockManagerCore");
+} = require("@mons/runtime/events/lockManagerCore");
 const {
   EVENT_LOCK_ROOT,
   runStateDecisionTransaction,
 } = require("./legacyStateFixture");
 
-const { readTelegramDesired } = require("../runtime/telegram/recordCodec");
+const { readTelegramDesired } = require("@mons/runtime/telegram/recordCodec");
 const {
   readEventTelegramProjectionDocument,
-} = require("../runtime/telegram/eventProjectionRecords");
+} = require("@mons/runtime/telegram/eventProjectionRecords");
 /**
  * @typedef {import("./fixtures/canonicalEvents").EventPatch} EventPatch
- * @typedef {import("../runtime/telegram/eventProjectionCore").EventTelegramProjection} Projection
- * @typedef {import("../runtime/telegram/eventProjectionCore").EventTelegramProjectionOperation} Operation
+ * @typedef {import("@mons/runtime/telegram/eventProjectionCore").EventTelegramProjection} Projection
+ * @typedef {import("@mons/runtime/telegram/eventProjectionCore").EventTelegramProjectionOperation} Operation
  * @typedef {Record<string, unknown>} RawRecord
- * @typedef {import("../runtime/events/lockManagerCore").EventLockHandle} LockHandle
- * @typedef {import("../runtime/events/lockManagerCore").EventLockManager} LockManager
+ * @typedef {import("@mons/runtime/events/lockManagerCore").EventLockHandle} LockHandle
+ * @typedef {import("@mons/runtime/events/lockManagerCore").EventLockManager} LockManager
  * @typedef {{update(updates: RawRecord): Promise<void>}} RootReference
  * @typedef {{path: string, once(): Promise<ReturnType<typeof createSnapshot>>, transaction(update: (value: unknown) => unknown, ...extra: unknown[]): Promise<{committed: boolean, value: unknown}>}} ValueReference
  */
@@ -206,7 +205,7 @@ const buildEndedEvent = (overrides = {}) =>
     ...overrides,
   });
 
-/** @type {import("../runtime/telegram/eventProjectionRecords").EventTelegramEndedResultsDocument} */
+/** @type {import("@mons/runtime/telegram/eventProjectionRecords").EventTelegramEndedResultsDocument} */
 const ENDED_MATCH_RESULTS = {
   "round:0:0_0": { status: "scored", hostScore: 12, guestScore: 5 },
   "round:0:0_1": { status: "scored", hostScore: 3, guestScore: 8 },
@@ -578,7 +577,7 @@ const createRuntimeDatabase = (initial = {}) => {
   };
 };
 
-/** @param {unknown} value @returns {value is import("../runtime/eventLeases").EventLeaseRecord} */
+/** @param {unknown} value @returns {value is import("@mons/runtime/eventLeases").EventLeaseRecord} */
 function currentLease(value) {
   const row = rawRecord(value);
   return (
@@ -590,7 +589,7 @@ function currentLease(value) {
     typeof row.expiresAtMs === "number"
   );
 }
-/** @param {unknown} value @returns {import("../runtime/transactions").TransactionDecision<import("../runtime/eventLeases").EventLeaseRecord>} */
+/** @param {unknown} value @returns {import("@mons/runtime/transactions").TransactionDecision<import("@mons/runtime/eventLeases").EventLeaseRecord>} */
 function leaseDecision(value) {
   const row = storedFields(value);
   assert.ok(row.decision === undefined || typeof row.decision === "string");
@@ -2076,7 +2075,7 @@ test("the runtime projector does not backfill an unarmed ended event", async () 
 
 test("the shared projection core has no Firebase runtime dependencies", () => {
   const source = fs.readFileSync(
-    path.resolve(__dirname, "../runtime/telegram/eventProjectionCore.js"),
+    require.resolve("@mons/runtime/telegram/eventProjectionCore"),
     "utf8",
   );
   assert.equal(source.includes("firebase-admin"), false);
@@ -2094,7 +2093,7 @@ test("guarded writes reject cross-event and unsupported-channel message keys", a
       expiresAtMs: 10_000,
     },
   });
-  /** @type {import("../runtime/telegram/eventProjectionRecords").EventTelegramProjectionGuard} */
+  /** @type {import("@mons/runtime/telegram/eventProjectionRecords").EventTelegramProjectionGuard} */
   const guard = {
     lockRoot: EVENT_TELEGRAM_PROJECTION_LOCK_ROOT,
     eventId: EVENT_ID,

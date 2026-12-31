@@ -4,8 +4,6 @@ import {
 } from "@mons/shared/invite-records";
 import {
   inferAutomatchStateHint,
-  isReadNavigationGamesRequest,
-  isRemoveNavigationGameRequest,
   type RemoveNavigationGameResponse,
 } from "@mons/shared/navigation";
 import { AuthApiFailure } from "../authErrors.ts";
@@ -14,7 +12,7 @@ import type { RequestIdentity } from "../requestIdentity.ts";
 import type { GameplayRepository } from "../gameplayRepository.ts";
 import { resolveLoginProfileId } from "../profileOwnership.ts";
 import { readProfileGamesPage } from "../profileGamesD1.ts";
-import { defineGameplayRoute, validateBody } from "./definition.ts";
+import { defineGameplayRoute } from "./definition.ts";
 
 function skippedNavigationResponse(
   inviteId: string,
@@ -84,9 +82,7 @@ export async function removeNavigationGame(
 export const navigationRoutes = [
   defineGameplayRoute({
     path: "/navigation/games/read",
-    readOnly: true,
     runtime: (context) => context,
-    parse: (body) => validateBody(body, isReadNavigationGamesRequest),
     async handle(body, { identity, repository, dependencies, env }) {
       const profileId = await resolveLoginProfileId(repository, identity.uid);
       return profileId
@@ -101,10 +97,8 @@ export const navigationRoutes = [
   }),
   defineGameplayRoute({
     path: "/navigation/games/remove",
-    readOnly: false,
     runtime: (context) => context,
-    parse(body) {
-      const value = validateBody(body, isRemoveNavigationGameRequest);
+    normalize(value) {
       const inviteId = value.inviteId.trim();
       if (!isSafeRecordKey(inviteId)) {
         throw new AuthApiFailure(400, "invalid-argument", "invalid-invite-id");

@@ -8,19 +8,19 @@ import {
 import {
   buildEventPrizeAnnouncement,
   EVENT_PRIZE_ANNOUNCEMENT_GRACE_MS,
-} from "../../../runtime/telegram/eventPrizeAnnouncement.js";
+} from "@mons/runtime/telegram/eventPrizeAnnouncement";
 import {
   buildSundayMonsReminder,
   isSundayMonsReminderLeadMs,
-} from "../../../runtime/telegram/sundayMonsReminder.js";
+} from "@mons/runtime/telegram/sundayMonsReminder";
 import {
   sendTelegramMediaGroup,
   sendTelegramMessage,
   TELEGRAM_HTTP_TIMEOUT_MS,
   type TelegramResult,
-} from "../../../runtime/telegram/client.js";
-import { createEventLockManagerCore } from "../../../runtime/events/lockManagerCore.js";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/client";
+import { createEventLockManagerCore } from "@mons/runtime/events/lockManagerCore";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import { readEventRuntimeControl } from "./eventD1.ts";
 import { createEventGameplayRepository } from "./eventRepository.ts";
 import type { EventGameplayRepository } from "./eventRepository.ts";

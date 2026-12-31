@@ -3,9 +3,9 @@ import type {
   AutomatchTelegramSourceRecord,
   AutomatchTelegramOutboxRecord,
   AutomatchProfileOutboxRecord,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type { InviteDocument } from "@mons/shared/invite-records";
-import type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
+import type { GameSessionChange } from "@mons/runtime/gameSessionChanges";
 import type {
   AutomatchOutboxClaimSnapshot,
   AutomatchOutboxRecoveryPage,

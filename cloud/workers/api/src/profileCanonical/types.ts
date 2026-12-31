@@ -5,7 +5,7 @@ import type {
   UnlinkOperationReceipt,
   CanonicalRatingPayload,
 } from "./contracts.ts";
-import { MAX_PROFILE_MERGE_TARGET_HOPS } from "../../../../runtime/profileMergeTargets.js";
+import { MAX_PROFILE_MERGE_TARGET_HOPS } from "@mons/runtime/profileMergeTargets";
 import { type MiningMaterialName } from "@mons/shared/mining";
 import type { EmojiId } from "@mons/shared/appearance";
 import { type AuthMethodKey, type AuthCooldownScope } from "@mons/shared/auth";

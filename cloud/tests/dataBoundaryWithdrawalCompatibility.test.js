@@ -4,12 +4,12 @@ const test = require("node:test");
 const { canonicalWithdrawalFixture } = require("./withdrawalFixture");
 const {
   readStoredWithdrawalDocument,
-} = require("../runtime/eventPrizes/records");
+} = require("@mons/runtime/eventPrizes/records");
 const {
   buildWithdrawalCompletion,
   decideWithdrawalClaim,
-} = require("../runtime/eventPrizeWithdrawalState");
-/** @param {import("../runtime/eventPrizes/records").WithdrawalDocument} current */
+} = require("@mons/runtime/eventPrizeWithdrawalState");
+/** @param {import("@mons/runtime/eventPrizes/records").WithdrawalDocument} current */
 function request(current) {
   return {
     eventId: current.eventId,

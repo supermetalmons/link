@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import { EVENT_UPDATES_SOCKET_PROTOCOL } from "@mons/shared/events";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import {
@@ -15,8 +16,6 @@ import {
 } from "./sessionAuth.ts";
 import { socketSessionHeaders } from "./socketSession.ts";
 
-const EVENT_UPDATES_ROUTE_PATTERN = /^\/events\/([^/]+)\/socket$/;
-
 export type EventUpdatesRouteDependencies = {
   room?: { fetch(request: Request): Promise<Response> };
   verifyIdentity?: (
@@ -25,10 +24,6 @@ export type EventUpdatesRouteDependencies = {
     ctx: WorkerExecutionContext,
   ) => Promise<SessionIdentity>;
 };
-
-export function isEventUpdatesPath(pathname: string): boolean {
-  return EVENT_UPDATES_ROUTE_PATTERN.test(pathname);
-}
 
 export async function handleEventUpdatesRoute(
   request: Request,
@@ -43,10 +38,10 @@ export async function handleEventUpdatesRoute(
     if (request.method !== "GET")
       throw new AuthApiFailure(405, "method-not-allowed", "method-not-allowed");
     const url = new URL(request.url);
-    const match = EVENT_UPDATES_ROUTE_PATTERN.exec(url.pathname);
+    const match = matchApiPath(url.pathname, "eventUpdates");
     let eventId = "";
     try {
-      eventId = match ? decodeURIComponent(match[1]!) : "";
+      eventId = match ? decodeURIComponent(match.params.eventId) : "";
     } catch {}
     if (!isSafeRecordKey(eventId) || eventId !== eventId.trim() || url.search)
       throw new AuthApiFailure(400, "invalid-argument", "invalid-event-id");

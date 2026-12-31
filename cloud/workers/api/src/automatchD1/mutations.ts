@@ -1,9 +1,9 @@
-import type { ProfileProjectionRequest } from "../../../../runtime/gameSessionChanges.js";
+import type { ProfileProjectionRequest } from "@mons/runtime/gameSessionChanges";
 import type { AutomatchD1StoreOptions } from "./options.ts";
 import {
   parseAutomatchRecord,
   type AutomatchRecordMap,
-} from "../../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type {
   SessionRecordChange,
   SessionWritePlan,

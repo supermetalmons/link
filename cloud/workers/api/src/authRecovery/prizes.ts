@@ -1,9 +1,9 @@
-import type { EventPrizeAssignmentRecord } from "../../../../runtime/eventReads.js";
+import type { EventPrizeAssignmentRecord } from "@mons/runtime/eventReads";
 import {
   withdrawalIdentity,
   withdrawalStatus,
   type WithdrawalDocument,
-} from "../../../../runtime/eventPrizes/records.js";
+} from "@mons/runtime/eventPrizes/records";
 import {
   getEventPrizeDefinition,
   isEventPrizeAssignmentWireRecord,
@@ -12,7 +12,7 @@ import {
 import {
   createEventLockManagerCore,
   withEventLease,
-} from "../../../../runtime/events/lockManagerCore.js";
+} from "@mons/runtime/events/lockManagerCore";
 import type { AuthRecoveryPrizeStore } from "../eventRepository.ts";
 import type { EventPrizeWithdrawalStore } from "../eventPrizeWithdrawalD1.ts";
 import { cleanString } from "../authPolicy.ts";

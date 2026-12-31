@@ -76,15 +76,13 @@ Install the Chromium headless shell for the pinned Playwright version on first s
 
 ```sh
 npm ci
-npm ci --prefix cloud/runtime
-npm ci --prefix cloud/admin
 npx playwright install chromium --only-shell
 npm run check:all
 ```
 
 The gate covers the browser, Worker, generated bindings, tooling, portable runtime, and dependency boundaries. It needs no Java or external database emulator. For routine narrow changes, run the relevant checks and reuse successful unchanged validation lanes. A frontend candidate preparation performs its build and client checks, so avoid rebuilding it separately.
 
-Both Worker builds run `npm run check:runtime` to generate local CommonJS modules and declarations from `cloud/runtime/src/` for Node tools and tests. Keep those outputs out of Git. Vite bundles the TypeScript sources for both Workers. The frontend invokes Vite directly because `cf build` rejects the workspace root. The API runs `cf build` from its workspace directory.
+Both Worker builds run `npm run check:runtime` to generate local CommonJS modules and declarations from `cloud/runtime/src/` and `cloud/shared/src/` in their respective `dist/` directories for Node tools and tests. Keep those outputs out of Git. Vite bundles the TypeScript sources for both Workers. The frontend invokes Vite directly because `cf build` rejects the workspace root. The API runs `cf build` from its workspace directory.
 
 When an unchanged artifact has already passed its isolated build and dry-run, use `npm run upload:api -- --prebuilt` or `npm run deploy -- preview --prebuilt` to upload that exact artifact. The wrapper records a private `.cloudflare/release.json` receipt after an isolated build and successful dry-run. The `--prebuilt` check compares every path and byte in the staged Build Output against the receipt. It cannot detect later source edits. If runtime sources change, prepare a fresh candidate for each affected Worker. A plain development build cannot qualify a release artifact. Promotion of an explicit Version ID never runs a build.
 

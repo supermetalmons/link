@@ -1,7 +1,7 @@
+import { indexPostRoutes } from "./apiRoutes.ts";
 import { requireMoveProtocolV2 } from "./moveProtocol.ts";
 import { applicationContractResponse } from "./applicationDataHttp.ts";
 import type { GameplayPath } from "@mons/shared/api-contracts";
-import { MATCH_MOVE_PATH } from "@mons/shared/game-sessions";
 import type { MoveAdmission } from "./applicationAdmissions.ts";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import { authJsonResponse, getAuthCorsHeaders } from "./authHttp.ts";
@@ -38,7 +38,8 @@ export { cancelAutomatch } from "./gameplayRoutes/automatch.ts";
 export { removeNavigationGame } from "./gameplayRoutes/navigation.ts";
 export type { GameplayRouteDependencies } from "./gameplayRoutes/runtime.ts";
 
-const gameplayRoutes: ReadonlyMap<string, GameplayRoute> = new Map(
+const gameplayRoutes = indexPostRoutes<GameplayRoute>(
+  ["gameplay"],
   [
     ...automatchRoutes,
     ...sessionRoutes,
@@ -46,10 +47,8 @@ const gameplayRoutes: ReadonlyMap<string, GameplayRoute> = new Map(
     ...navigationRoutes,
     ...ratingRoutes,
     ...wagerRoutes,
-  ].map((route) => [route.path, route]),
+  ],
 );
-
-export const GAMEPLAY_PATHS = new Set(gameplayRoutes.keys());
 
 export async function handleGameplayRoute(
   request: Request,
@@ -80,14 +79,11 @@ async function handleGameplayRouteInternal(
   move?: MoveAdmission,
 ): Promise<Response> {
   const pathname = new URL(request.url).pathname;
-  if (
-    request.method !== "POST" ||
-    gameplayRoutes.get(pathname)?.readOnly ||
-    !GAMEPLAY_PATHS.has(pathname)
-  )
+  const route = gameplayRoutes.get(pathname);
+  if (request.method !== "POST" || !route || route.admission === "read")
     return handleGameplayRequest(request, env, ctx, dependencies);
   try {
-    const forMove = pathname === MATCH_MOVE_PATH;
+    const forMove = route.admission === "move";
     const timing = forMove
       ? (move?.timing ??
         createRequestTiming({ now: Date.now, repeated: "replace" }))
@@ -204,15 +200,15 @@ async function handleGameplayRequest(
         ...(measureMove && { measureMove }),
         ...(matchControl && { matchControl }),
       });
-      if (pathname === MATCH_MOVE_PATH) {
+      if (route.admission === "move") {
         assertMoveWritesAllowed(matchControl);
-      } else if (!route.readOnly) {
+      } else if (route.admission !== "read") {
         await assertProfileMutationAllowed(env);
       }
       await boundRoute.beforeBody?.();
       const prepared = await prepareGameplayRoute(request, boundRoute);
       if (
-        pathname === MATCH_MOVE_PATH &&
+        route.admission === "move" &&
         requireMoveProtocolV2(env) &&
         !("v" in prepared.body && prepared.body.v === 2)
       )

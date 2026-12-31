@@ -3,7 +3,7 @@ import type {
   EventParticipant,
   EventParticipants,
 } from "./model.js";
-import type { Aura, EmojiId } from "../shared/appearance.js";
+import type { Aura, EmojiId } from "@mons/shared/appearance";
 import {
   eventState,
   eventParticipants,

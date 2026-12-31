@@ -1,10 +1,9 @@
+import { isApiRequest } from "./apiRoutes.ts";
 import type {
   ApiResponse,
-  ApiRequestValidator,
   ApiTransportStatus,
 } from "@mons/shared/api-contracts";
 import {
-  isSessionCreateRequest,
   parseSessionCapability,
   SESSION_ANONYMOUS_PATH,
   SESSION_LOGOUT_PATH,
@@ -218,11 +217,7 @@ export async function handleSessionRoute(
           "invalid-session-request",
         );
       }
-      if (
-        !(
-          isSessionCreateRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-        )(value)
-      )
+      if (!isApiRequest(`POST ${pathname}`, value))
         throw new AuthApiFailure(
           400,
           "invalid-argument",

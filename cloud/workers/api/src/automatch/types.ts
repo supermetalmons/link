@@ -2,7 +2,7 @@ import type { Aura } from "@mons/shared/appearance";
 import type {
   AutomatchEntryFields,
   AutomatchReceiptView,
-} from "../../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type { RandomSource } from "@mons/shared/ids";
 import type {
   StartAutomatchRequest,

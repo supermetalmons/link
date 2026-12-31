@@ -5,12 +5,9 @@ import {
   eventParticipantIsAbsent,
   readPlainEventDocument,
   cloneEventDocument,
-} from "../../../runtime/events/documents.js";
-import {
-  getEventField,
-  mergeEventPlans,
-} from "../../../runtime/eventCommands.js";
-import type { EventCommitPlan } from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/events/documents";
+import { getEventField, mergeEventPlans } from "@mons/runtime/eventCommands";
+import type { EventCommitPlan } from "@mons/runtime/eventCommands";
 import type { EventCommitOptions, EventStore } from "./eventStoreContracts.ts";
 import { createGameVariantHelpers } from "@mons/shared/game-variants";
 import {
@@ -31,19 +28,19 @@ import {
   type RemoveEventParticipantResponse,
 } from "@mons/shared/events";
 import * as monsRules from "mons-rules";
-import type { EventSnapshot } from "../../../runtime/eventReads.js";
+import type { EventSnapshot } from "@mons/runtime/eventReads";
 import {
   createEventLockManagerCore,
   withEventLease,
   type EventLockManager,
-} from "../../../runtime/events/lockManagerCore.js";
-import { buildScheduledEventDueUpdatesCore } from "../../../runtime/events/startTransitionCore.js";
+} from "@mons/runtime/events/lockManagerCore";
+import { buildScheduledEventDueUpdatesCore } from "@mons/runtime/events/startTransitionCore";
 import {
   buildEventOwnershipQuery,
   directParticipantParticipation,
   resolveParticipantParticipation,
   type EventOwnershipSnapshot,
-} from "../../../runtime/events/ownership.js";
+} from "@mons/runtime/events/ownership";
 import { AuthApiFailure } from "./authErrors.ts";
 import { EventNotUpcoming } from "./eventD1.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";

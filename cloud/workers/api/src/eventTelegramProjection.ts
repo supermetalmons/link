@@ -1,17 +1,17 @@
 import type { QueueProducer } from "./queueProducers.ts";
-import { retainEventTelegramEndedResults } from "../../../runtime/telegram/eventProjectionRecords.js";
+import { retainEventTelegramEndedResults } from "@mons/runtime/telegram/eventProjectionRecords";
 import {
   deferEventTelegramProjectionTexts,
   eventTelegramProjectionGeneration,
   eventTelegramProjectionNeedsResults,
   type EventTelegramProjectionStateDocument,
   type EventTelegramTextField,
-} from "../../../runtime/telegram/eventProjectionRecords.js";
+} from "@mons/runtime/telegram/eventProjectionRecords";
 import {
   messageAppliedDocument,
   type TelegramAppliedDocument,
-} from "../../../runtime/telegram/records.js";
-import { projectEventMessage } from "../../../runtime/telegram/messageProjectionRecords.js";
+} from "@mons/runtime/telegram/records";
+import { projectEventMessage } from "@mons/runtime/telegram/messageProjectionRecords";
 import { resolveEventTelegramAnnouncements } from "@mons/shared/events";
 
 import {
@@ -23,11 +23,11 @@ import {
   isV2TelegramEvent,
   loadEndedMatchResults,
   EVENT_TELEGRAM_PROJECTION_LOCK_ROOT,
-} from "../../../runtime/telegram/eventProjectionCore.js";
+} from "@mons/runtime/telegram/eventProjectionCore";
 import {
   createEventLockManagerCore,
   withEventLease,
-} from "../../../runtime/events/lockManagerCore.js";
+} from "@mons/runtime/events/lockManagerCore";
 import type { EventStore } from "./eventStoreContracts.ts";
 import type {
   EventProjectionRecoverySnapshot,
@@ -41,7 +41,7 @@ import type {
   EventTelegramProjectionTask,
   TelegramProjectionTask,
 } from "./telegramProjectionTasks.ts";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import type { InitialTelegramDelivery } from "./telegramDeliveryTasks.ts";
 import { adoptSundayMonsReminderMessage } from "./eventReminderProjection.ts";
 import type { TelegramAnnouncementRepository } from "./telegramD1.ts";

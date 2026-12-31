@@ -10,15 +10,15 @@ const {
   resolvePendingDeleteId,
   writeCleanup,
   writeDelivery,
-} = require("../runtime/telegram/deliveryState");
-const { readTelegramDelivery } = require("../runtime/telegram/recordCodec");
+} = require("@mons/runtime/telegram/deliveryState");
+const { readTelegramDelivery } = require("@mons/runtime/telegram/recordCodec");
 const retry = {
   retryStartedAtMs: 1000,
   retryDeadlineAtMs: 601000,
   retryAtMs: 2000,
   retrySequence: 1,
 };
-/** @type {import("../runtime/telegram/records").TelegramCleanupDocument} */
+/** @type {import("@mons/runtime/telegram/records").TelegramCleanupDocument} */
 const cleanup = {
   status: "processing",
   pendingDeleteId: "cleanup",
@@ -29,7 +29,7 @@ const cleanup = {
   leaseExpiresAtMs: 60000,
 };
 test("delivery views preserve validated lifecycle fields without coercion", () => {
-  /** @type {import("../runtime/telegram/records").TelegramDeliveryDocument} */
+  /** @type {import("@mons/runtime/telegram/records").TelegramDeliveryDocument} */
   const source = {
     status: "processing",
     revision: "revision",
@@ -58,7 +58,7 @@ test("delivery views preserve validated lifecycle fields without coercion", () =
     assert.equal(readTelegramDelivery({ ...source, ...patch }), null);
 });
 test("typed transitions preserve named metadata and remove expired leases", () => {
-  /** @type {import("../runtime/telegram/records").TelegramDeliveryDocument} */
+  /** @type {import("@mons/runtime/telegram/records").TelegramDeliveryDocument} */
   const source = {
     status: "processing",
     revision: "revision",
@@ -93,7 +93,7 @@ test("typed transitions preserve named metadata and remove expired leases", () =
   );
 });
 test("uncertain transitions require complete typed evidence when present", () => {
-  /** @type {import("../runtime/telegram/records").TelegramSendEvidence} */
+  /** @type {import("@mons/runtime/telegram/records").TelegramSendEvidence} */
   const evidence = {
     attemptId: "attempt",
     revision: "revision",

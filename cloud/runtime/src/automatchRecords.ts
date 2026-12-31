@@ -3,8 +3,8 @@ import {
   isEmojiId,
   type Aura,
   type EmojiId,
-} from "./shared/appearance.js";
-import { normalizeRecordKey } from "./shared/ids.js";
+} from "@mons/shared/appearance";
+import { normalizeRecordKey } from "@mons/shared/ids";
 import {
   isCreateInviteResponse,
   isEndRematchResponse,
@@ -16,11 +16,11 @@ import {
   type EnsureMatchResponse,
   type JoinInviteResponse,
   type ProposeRematchResponse,
-} from "./shared/game-sessions.js";
+} from "@mons/shared/game-sessions";
 import {
   isStartAutomatchResponse,
   type StartAutomatchResponse,
-} from "./shared/navigation.js";
+} from "@mons/shared/navigation";
 
 export type AutomatchRecordRoot =
   | "automatch"

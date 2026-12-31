@@ -11,5 +11,9 @@
     "dev": "cf dev",
     "build": "cf build",
     "types": "cf workers types"
+  },
+  "dependencies": {
+    "@mons/runtime": "0.0.0",
+    "@mons/shared": "0.0.0"
   }
 }

@@ -24,7 +24,7 @@ import {
   readPendingRematchEnd,
   rematchEndDeliveryStorageKey,
 } from "../src/connection/rematchEndDelivery.ts";
-import { INVITE_METADATA_REFRESH_MS } from "../cloud/runtime/shared/invite-metadata.js";
+import { INVITE_METADATA_REFRESH_MS } from "@mons/shared/invite-metadata";
 
 registerTypeScriptTestHooks();
 

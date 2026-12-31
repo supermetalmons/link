@@ -1,11 +1,11 @@
 import { queueFor } from "./queueProducers.ts";
 import { confirmedTelegramReminderText } from "./telegramAnnouncementRecords.ts";
-import { adoptTelegramReminder } from "../../../runtime/telegram/messageProjectionRecords.js";
-import type { TelegramMessageDocument } from "../../../runtime/telegram/records.js";
-import { buildTelegramEditDesired } from "../../../runtime/telegram/desiredStateCore.js";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
-import { isV2TelegramEvent } from "../../../runtime/telegram/eventProjectionCore.js";
-import { isSundayMonsReminderEvent } from "../../../runtime/telegram/sundayMonsReminder.js";
+import { adoptTelegramReminder } from "@mons/runtime/telegram/messageProjectionRecords";
+import type { TelegramMessageDocument } from "@mons/runtime/telegram/records";
+import { buildTelegramEditDesired } from "@mons/runtime/telegram/desiredStateCore";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
+import { isV2TelegramEvent } from "@mons/runtime/telegram/eventProjectionCore";
+import { isSundayMonsReminderEvent } from "@mons/runtime/telegram/sundayMonsReminder";
 import { readEventRuntimeControl } from "./eventD1.ts";
 import { createEventGameplayRepository } from "./eventRepository.ts";
 import { buildEventTelegramProjectionOutbox } from "./eventTelegramProjectionProducer.ts";

@@ -5,11 +5,11 @@ const test = require("node:test");
 const {
   decodeAutomatchEntry,
   decodeAutomatchEntries,
-} = require("../runtime/automatchRecords");
-const { getDisplayNameFromAddress } = require("../runtime/telegramDisplay");
+} = require("@mons/runtime/automatchRecords");
+const { getDisplayNameFromAddress } = require("@mons/runtime/telegramDisplay");
 const {
   createProfileGamesProjectionCore,
-} = require("../runtime/profileGamesProjectionCore");
+} = require("@mons/runtime/profileGamesProjectionCore");
 const { invite, profile } = require("./fixtures/canonicalProfileGames");
 
 /** @param {Record<string, unknown>} [patch] @returns {Record<string, unknown>} */
@@ -175,7 +175,7 @@ test("profile projections use canonical queue timestamps and reject malformed en
     {},
     entry({ timestamp: "123" }),
   ]) {
-    /** @type {import("../runtime/profileGamesProjectionCore").ProjectionWrite[]} */
+    /** @type {import("@mons/runtime/profileGamesProjectionCore").ProjectionWrite[]} */
     const writes = [];
     const core = createProfileGamesProjectionCore({
       logger: { error() {} },

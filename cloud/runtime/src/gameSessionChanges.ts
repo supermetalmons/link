@@ -1,9 +1,9 @@
-import type { RematchSeries } from "./shared/rematches.js";
+import type { RematchSeries } from "@mons/shared/rematches";
 import type {
   InviteDocument,
   InviteFieldChanges,
-} from "./shared/invite-records.js";
-import type { MatchCreationRecord } from "./shared/match-protocol.js";
+} from "@mons/shared/invite-records";
+import type { MatchCreationRecord } from "@mons/shared/match-protocol";
 import type {
   AutomatchEntryWrite,
   AutomatchTelegramSourceWrite,

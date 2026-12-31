@@ -1,10 +1,9 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const test = require("node:test");
-const { getRpcUrl } = require("../runtime/eventPrizes/solana");
+const { getRpcUrl } = require("@mons/runtime/eventPrizes/solana");
 
 /** @param {string} source */
 const runModuleLoadingCheck = (source) => {
@@ -29,10 +28,7 @@ test("builds the Helius RPC URL from an injected secret value", () => {
 });
 
 test("shared Solana loading excludes standard-specific SDKs", () => {
-  const solanaPath = path.resolve(
-    __dirname,
-    "../runtime/eventPrizes/solana.js",
-  );
+  const solanaPath = require.resolve("@mons/runtime/eventPrizes/solana");
   runModuleLoadingCheck(`
     const { loadSolanaDependencies } = require(${JSON.stringify(solanaPath)});
     loadSolanaDependencies();
@@ -47,10 +43,7 @@ test("shared Solana loading excludes standard-specific SDKs", () => {
 });
 
 test("Core Solana loading excludes Bubblegum", () => {
-  const solanaPath = path.resolve(
-    __dirname,
-    "../runtime/eventPrizes/solana.js",
-  );
+  const solanaPath = require.resolve("@mons/runtime/eventPrizes/solana");
   runModuleLoadingCheck(`
     const { loadSolanaDependencies } = require(${JSON.stringify(solanaPath)});
     loadSolanaDependencies("core");
@@ -68,10 +61,7 @@ test("Core Solana loading excludes Bubblegum", () => {
 });
 
 test("compressed Solana loading excludes Core", () => {
-  const solanaPath = path.resolve(
-    __dirname,
-    "../runtime/eventPrizes/solana.js",
-  );
+  const solanaPath = require.resolve("@mons/runtime/eventPrizes/solana");
   runModuleLoadingCheck(`
     const { loadSolanaDependencies } = require(${JSON.stringify(solanaPath)});
     loadSolanaDependencies("compressed");

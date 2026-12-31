@@ -2,7 +2,7 @@ import { queueFor } from "./queueProducers.ts";
 import {
   normalizeTaskPayload,
   type TelegramTaskPayload,
-} from "../../../runtime/telegram/taskIdentity.js";
+} from "@mons/runtime/telegram/taskIdentity";
 
 export type InitialTelegramDelivery = {
   generation: string;

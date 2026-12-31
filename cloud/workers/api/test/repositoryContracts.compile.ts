@@ -2,8 +2,8 @@ import type { EncodedSessionChangeValue } from "../src/gameSessionCodec.ts";
 import type {
   EventMutation,
   EventRuntimeStore,
-} from "../../../runtime/eventCommands.js";
-import type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
+} from "@mons/runtime/eventCommands";
+import type { GameSessionChange } from "@mons/runtime/gameSessionChanges";
 import type { EventStore } from "../src/eventStoreContracts.ts";
 import type { GameplayRepository } from "../src/gameplayRepository.ts";
 import type {
@@ -20,7 +20,7 @@ import type {
 import type {
   ProjectionRecord,
   ProjectionWrite,
-} from "../../../runtime/profileGamesProjectionCore.js";
+} from "@mons/runtime/profileGamesProjectionCore";
 import type { ProjectionWrite as D1ProjectionWrite } from "../src/profileGamesD1.ts";
 import type {
   AutomatchRepository,
@@ -29,7 +29,7 @@ import type {
 import type { sweepGameSessionMutationReceipts } from "../src/gameSessionMutations.ts";
 import type { MatchStatePort } from "../src/repositoryContracts.ts";
 import type { WagerKey } from "../src/wagerStateRepository.ts";
-import type { TelegramStorage } from "../../../runtime/telegram/repositoryCore.js";
+import type { TelegramStorage } from "@mons/runtime/telegram/repositoryCore";
 import type {
   AutomatchEntryFields,
   AutomatchEntryRead,
@@ -43,12 +43,12 @@ import type {
   MutationReceiptWrite,
   SessionTimestamp,
   SessionCounter,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type {
   ProfileProjectionRequest,
   TelegramProjectionRequest,
   TelegramSourceChanges,
-} from "../../../runtime/gameSessionChanges.js";
+} from "@mons/runtime/gameSessionChanges";
 import type { GameSessionPort } from "../src/gameSessionContracts.ts";
 import type { ReceiptRead } from "../src/gameSessionReceiptRecords.ts";
 import type {
@@ -71,7 +71,7 @@ import type {
 } from "../src/workerEventRuntime.ts";
 import type { ProfileOwnershipReader } from "../src/profileOwnership.ts";
 import type { EventPrizeRepository } from "../src/eventPrizeRepository.ts";
-import type { WithdrawalRuntimeDependencies } from "../../../runtime/eventPrizes/solanaTypes.js";
+import type { WithdrawalRuntimeDependencies } from "@mons/runtime/eventPrizes/solanaTypes";
 
 type Assert<T extends true> = T;
 type Rejects<Value, Contract> = Value extends Contract ? false : true;

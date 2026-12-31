@@ -1,13 +1,13 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { isInviteDocument } = require("../../runtime/shared/invite-records");
+const { isInviteDocument } = require("@mons/shared/invite-records");
 const {
   retainProjectionProfile,
   retainProfileGameProjection,
-} = require("../../runtime/profileGameProjectionRecords");
+} = require("@mons/runtime/profileGameProjectionRecords");
 
-/** @param {{[Field in keyof import("../../runtime/shared/invite-records").InviteDocument]?: import("../../runtime/shared/invite-records").InviteDocument[Field]}} [patch] */
+/** @param {{[Field in keyof import("@mons/shared/invite-records").InviteDocument]?: import("@mons/shared/invite-records").InviteDocument[Field]}} [patch] */
 function invite(patch = {}) {
   const value = {
     schemaVersion: 1,
@@ -35,7 +35,7 @@ function invite(patch = {}) {
   return value;
 }
 
-/** @param {Partial<import("../../runtime/profileGameProjectionRecords").ProjectionProfileDocument>} [patch] */
+/** @param {Partial<import("@mons/runtime/profileGameProjectionRecords").ProjectionProfileDocument>} [patch] */
 function profile(patch = {}) {
   return retainProjectionProfile({
     eth: "",
@@ -46,7 +46,7 @@ function profile(patch = {}) {
   });
 }
 
-/** @param {Partial<import("../../runtime/shared/profile-game-projections").GameProjectionRecord>} [patch] */
+/** @param {Partial<import("@mons/shared/profile-game-projections").GameProjectionRecord>} [patch] */
 function projection(patch = {}) {
   const status = patch.status ?? "waiting";
   const timestamp = patch.listSortAt ?? 1;

@@ -2,7 +2,7 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createEventBracketRuntime } = require("../runtime/events/bracket");
+const { createEventBracketRuntime } = require("@mons/runtime/events/bracket");
 /**
  * @typedef {ReturnType<typeof createEventBracketRuntime>} BracketRuntime
  * @typedef {Omit<Awaited<ReturnType<BracketRuntime["resolveRoundMatchesWithConcurrency"]>>[number], "matchRecord"> & {matchRecord: unknown}} LegacyRoundResult
@@ -20,7 +20,7 @@ const match = (id, overrides = {}) => ({
 });
 
 test("round resolution reads only valid unresolved pairs in one ordered batch", async () => {
-  /** @type {import("../runtime/events/bracket").EventMatchPairRequest[][]} */
+  /** @type {import("@mons/runtime/events/bracket").EventMatchPairRequest[][]} */
   const reads = [];
   /** @type {[unknown, unknown][]} */
   const winners = [];

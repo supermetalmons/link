@@ -11,7 +11,7 @@ import {
   parseAutomatchRecord,
   type AutomatchRecordMap,
   type AutomatchRecordRoot,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import { canonicalJson } from "./canonicalJson.ts";
 

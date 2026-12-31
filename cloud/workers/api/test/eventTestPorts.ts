@@ -1,20 +1,20 @@
 import type {
   EventProgressDocument,
   EventProgressRecordKind,
-} from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import type { LegacyEventProjectionTransactions } from "./eventProjectionRecoveryFixture.ts";
 import { eventProjectionStateFixture as readEventTelegramProjectionDocument } from "./eventProjectionFixture.ts";
 import type { StateQuery } from "../test/stateRepositoryTestTypes.ts";
 import { encodeEventUpdates } from "./eventLegacyFixtureCodec.ts";
 import type { EventStore } from "../src/eventStoreContracts.ts";
 import type { MatchStatePort } from "../src/repositoryContracts.ts";
-import type { EventLeaseKey } from "../../../runtime/eventLeases.js";
+import type { EventLeaseKey } from "@mons/runtime/eventLeases";
 import { parseEventProfileGameProjectionOutbox } from "../src/profileGameProjectionOutbox.ts";
 import { parseEventProjectionOutbox } from "../src/telegramProjectionOutbox.ts";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 type EventProgressTransaction<Kind extends EventProgressRecordKind> = (
   id: string,
   updater: (

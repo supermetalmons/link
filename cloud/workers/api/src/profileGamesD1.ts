@@ -2,14 +2,14 @@ import { normalizeRecordKey } from "@mons/shared/ids";
 import {
   parseProfileGameProjectionRecord,
   type ProfileGameProjectionDocument,
-} from "../../../runtime/profileGameProjectionRecords.js";
+} from "@mons/runtime/profileGameProjectionRecords";
 import {
   mapProfileGameProjection,
   type NavigationGamesCursor,
   type NavigationItem,
   type ReadNavigationGamesResponse,
 } from "@mons/shared/navigation";
-import type { ProjectionRecord } from "../../../runtime/profileGamesProjectionCore.js";
+import type { ProjectionRecord } from "@mons/runtime/profileGamesProjectionCore";
 
 type ProjectionWrite = {
   profileId: string;

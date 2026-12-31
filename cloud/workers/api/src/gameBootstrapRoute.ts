@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiQuery, ApiParameters } from "@mons/shared/api-contracts";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
 import {
@@ -17,7 +18,6 @@ import {
   type SessionIdentity,
   type WorkerExecutionContext,
 } from "./sessionAuth.ts";
-const GAME_BOOTSTRAP_ROUTE_PATTERN = /^\/invites\/([^/]+)\/bootstrap$/;
 
 export type GameBootstrapRouteDependencies = GameBootstrapDependencies & {
   verifyIdentity?: (
@@ -29,20 +29,16 @@ export type GameBootstrapRouteDependencies = GameBootstrapDependencies & {
   logFailure?: () => void;
 };
 
-export function isGameBootstrapPath(pathname: string): boolean {
-  return GAME_BOOTSTRAP_ROUTE_PATTERN.test(pathname);
-}
-
 function readRoute(
   request: Request,
 ): ApiParameters<"GET /invites/:inviteId/bootstrap"> & {
   preferApproved: boolean;
 } {
   const url = new URL(request.url);
-  const match = GAME_BOOTSTRAP_ROUTE_PATTERN.exec(url.pathname);
+  const match = matchApiPath(url.pathname, "gameBootstrap");
   let inviteId: string;
   try {
-    inviteId = match ? decodeURIComponent(match[1]!) : "";
+    inviteId = match ? decodeURIComponent(match.params.inviteId) : "";
   } catch {
     throw new AuthApiFailure(400, "invalid-argument", "invalid-invite-id");
   }

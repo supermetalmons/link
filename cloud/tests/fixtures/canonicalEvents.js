@@ -11,14 +11,14 @@ const {
   isEventParticipantRecord,
   isEventMatchRecord,
   isEventRoundRecord,
-} = require("../../runtime/shared/events");
+} = require("@mons/shared/events");
 
 /**
- * @typedef {import("../../runtime/shared/event-types").EventParticipantFields} ParticipantFields
- * @typedef {import("../../runtime/shared/event-types").EventParticipantRecord} ParticipantRecord
- * @typedef {import("../../runtime/shared/event-types").EventMatchFields} MatchFields
- * @typedef {Partial<Omit<import("../../runtime/shared/event-types").EventRoundFields, "matches">> & {matches?: Record<string, Partial<MatchFields>>}} RoundPatch
- * @typedef {Partial<Omit<import("../../runtime/shared/event-types").EventRecordFields, "participants" | "rounds" | "thirdPlaceMatch">> & {participants?: Record<string, Partial<ParticipantFields>>, rounds?: Record<string, RoundPatch>, thirdPlaceMatch?: Partial<MatchFields> | null}} EventPatch
+ * @typedef {import("@mons/shared/events").EventParticipantFields} ParticipantFields
+ * @typedef {import("@mons/shared/events").EventParticipantRecord} ParticipantRecord
+ * @typedef {import("@mons/shared/events").EventMatchFields} MatchFields
+ * @typedef {Partial<Omit<import("@mons/shared/events").EventRoundFields, "matches">> & {matches?: Record<string, Partial<MatchFields>>}} RoundPatch
+ * @typedef {Partial<Omit<import("@mons/shared/events").EventRecordFields, "participants" | "rounds" | "thirdPlaceMatch">> & {participants?: Record<string, Partial<ParticipantFields>>, rounds?: Record<string, RoundPatch>, thirdPlaceMatch?: Partial<MatchFields> | null}} EventPatch
  * @typedef {{eventId: string, event?: EventPatch | null, rounds?: Record<string, RoundPatch>, participantsById?: Record<string, Partial<ParticipantFields>>, thirdPlaceMatch?: Partial<MatchFields> | null}} PrizeInput
  */
 

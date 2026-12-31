@@ -13,7 +13,7 @@ import {
   type InviteSourcePersistenceChange,
 } from "./inviteSourceD1.ts";
 import type { MatchStateCreation } from "./matchStateTypes.ts";
-import type { GameSessionChange } from "../../../runtime/gameSessionChanges.js";
+import type { GameSessionChange } from "@mons/runtime/gameSessionChanges";
 export {
   GameSessionTransitionFailure,
   readGameSessionIntent,

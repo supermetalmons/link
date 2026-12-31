@@ -2,23 +2,23 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { decodeAutomatchEntry } = require("../runtime/automatchRecords");
+const { decodeAutomatchEntry } = require("@mons/runtime/automatchRecords");
 const {
   isProfileGameProjectionRecord,
-} = require("../runtime/profileGameProjectionRecords");
+} = require("@mons/runtime/profileGameProjectionRecords");
 const {
   createEventProfileGameProjectionCore,
-} = require("../runtime/eventProfileGameProjectionCore");
+} = require("@mons/runtime/eventProfileGameProjectionCore");
 const {
   buildInviteProjectionOwnerPlan,
   buildResolvedProfile,
   createProfileGamesProjectionCore,
   readExistingProjectionRecords,
-} = require("../runtime/profileGamesProjectionCore");
+} = require("@mons/runtime/profileGamesProjectionCore");
 const {
   createProfileLinkProjectionCore,
   processWithConcurrency,
-} = require("../runtime/profileLinkProjectionCore");
+} = require("@mons/runtime/profileLinkProjectionCore");
 
 const { event: canonicalEvent } = require("./fixtures/canonicalEvents");
 const {
@@ -28,10 +28,10 @@ const {
 } = require("./fixtures/canonicalProfileGames");
 
 /**
- * @typedef {import("../runtime/profileGamesProjectionCore").RecomputeInviteProjectionResult} RecomputeResult
- * @typedef {import("../runtime/profileGamesProjectionCore").ProjectionWrite} ProjectionWrite
- * @typedef {import("../runtime/profileGameProjectionRecords").ProjectionProfileDocument} Profile
- * @typedef {import("../runtime/shared/profile-game-projections").GameProjectionRecord} GameProjection
+ * @typedef {import("@mons/runtime/profileGamesProjectionCore").RecomputeInviteProjectionResult} RecomputeResult
+ * @typedef {import("@mons/runtime/profileGamesProjectionCore").ProjectionWrite} ProjectionWrite
+ * @typedef {import("@mons/runtime/profileGameProjectionRecords").ProjectionProfileDocument} Profile
+ * @typedef {import("@mons/shared/profile-game-projections").GameProjectionRecord} GameProjection
  * @typedef {import("./fixtures/canonicalEvents").EventPatch} EventPatch
  * @typedef {Parameters<typeof createProfileLinkProjectionCore>[0]} LinkDependencies
  * @typedef {{path: string, type: "delete" | "set"}} EventOperation
@@ -79,7 +79,7 @@ const eventOwnership = (
   ),
 });
 
-/** @param {Record<string, unknown>} matches @param {string} afterMatchId @param {number} limit @param {(matchId: string) => Promise<string | null>} [resolveInvite] @returns {ReturnType<import("../runtime/profileLinkProjectionCore").ProfileLinkProjectionRepository["listMatchesPage"]>} */
+/** @param {Record<string, unknown>} matches @param {string} afterMatchId @param {number} limit @param {(matchId: string) => Promise<string | null>} [resolveInvite] @returns {ReturnType<import("@mons/runtime/profileLinkProjectionCore").ProfileLinkProjectionRepository["listMatchesPage"]>} */
 const matchDiscoveryPage = async (
   matches,
   afterMatchId,
@@ -590,7 +590,7 @@ test("event projection retains stale owners for cleanup", async () => {
       "live-profile": { loginUid: "live-login", profileId: "live-profile" },
     },
   });
-  /** @type {import("../runtime/eventProfileGameProjectionCore").EventProjectionWrite[][]} */
+  /** @type {import("@mons/runtime/eventProfileGameProjectionCore").EventProjectionWrite[][]} */
   const commits = [];
   const core = createEventProfileGameProjectionCore({
     repository: {

@@ -1,6 +1,6 @@
 import { timerClaimFixture } from "../test/matchClaimFixture.ts";
 import { eventStatusFixture } from "../test/eventCompatibilityFixture.ts";
-import type { EventTransitionDraftInput } from "../../../runtime/eventTransitionRecords.js";
+import type { EventTransitionDraftInput } from "@mons/runtime/eventTransitionRecords";
 import {
   eventApplicationEnvironment,
   activateEventApplicationFixture,

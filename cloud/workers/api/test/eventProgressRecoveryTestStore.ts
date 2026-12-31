@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { retainEventProgressRecord } from "../../../runtime/eventProgressRecords.js";
+import { retainEventProgressRecord } from "@mons/runtime/eventProgressRecords";
 import type {
   EventProgressRecoverySnapshot,
   EventProgressRecoveryStore,

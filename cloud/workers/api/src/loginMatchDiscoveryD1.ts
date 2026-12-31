@@ -4,7 +4,7 @@ import {
   type MatchDiscoveryEntry,
   type MatchDiscoveryPage,
   type MatchDiscoveryResolution,
-} from "../../../runtime/shared/login-match-discovery.js";
+} from "@mons/runtime/login-match-discovery";
 import { isCanonicalLoginUid, isSafeRecordKey } from "./recordKeys.ts";
 
 const CAPTURE_BATCH_SIZE = 40;

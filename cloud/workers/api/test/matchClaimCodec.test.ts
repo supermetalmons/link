@@ -11,7 +11,7 @@ import {
   timerClaimWireValue,
 } from "../src/matchClaimCodec.ts";
 import { isCommittedMatchStateClaim } from "../src/matchStateLogic.ts";
-import { parseEventEffect } from "../../../runtime/eventCommandCodec.js";
+import { parseEventEffect } from "@mons/runtime/eventCommandCodec";
 
 const committed: ClaimedTimerWrite = {
   schemaVersion: 1,

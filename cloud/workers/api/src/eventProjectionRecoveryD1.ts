@@ -1,5 +1,5 @@
-import type { EventProjectionOutboxDocument } from "../../../runtime/eventProjectionOutboxRecords.js";
-import type { TransactionResult } from "../../../runtime/transactions.js";
+import type { EventProjectionOutboxDocument } from "@mons/runtime/eventProjectionOutboxRecords";
+import type { TransactionResult } from "@mons/runtime/transactions";
 import {
   repairEventProfileProjectionRecord,
   markInvalidEventTelegramProjectionRecord,

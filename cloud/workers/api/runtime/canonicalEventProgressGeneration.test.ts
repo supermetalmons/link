@@ -10,7 +10,7 @@ import {
 } from "../src/eventD1.ts";
 import { buildEventProgressPlan } from "../src/eventProgressCodec.ts";
 import { createEventProgressRecoveryStore } from "../src/eventProgressRecoveryD1.ts";
-import { readEventProgressDeadLetter } from "../../../runtime/eventProgressRecords.js";
+import { readEventProgressDeadLetter } from "@mons/runtime/eventProgressRecords";
 const testEnv = env as Env & { TEST_EVENT_D1_MIGRATIONS: D1Migration[] };
 const db = testEnv.EVENT_DB;
 describe("canonical event progress generation", () => {

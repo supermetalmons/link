@@ -5,8 +5,8 @@ import type {
   PreservedSendEvidence,
   writeCleanup,
   writeDelivery,
-} from "../../../runtime/telegram/deliveryState.js";
-import type { TelegramRetryState } from "../../../runtime/telegram/deliveryRetryTypes.js";
+} from "@mons/runtime/telegram/deliveryState";
+import type { TelegramRetryState } from "@mons/runtime/telegram/deliveryRetryTypes";
 
 type Assert<T extends true> = T;
 type Rejects<Value, Contract> = Value extends Contract ? false : true;

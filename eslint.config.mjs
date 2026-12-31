@@ -21,7 +21,7 @@ const configuration = [
       "vite.config.mts",
       "src/**/*.{ts,tsx}",
       "cloud/workers/api/**/*.ts",
-      "cloud/runtime/src/**/*.ts",
+      "cloud/{runtime,shared}/src/**/*.ts",
       "scripts/**/*.ts",
       "cloud/admin/**/*.ts",
     ],
@@ -131,7 +131,7 @@ const configuration = [
     },
   },
   {
-    files: ["cloud/runtime/src/**/*.ts"],
+    files: ["cloud/{runtime,shared}/src/**/*.ts"],
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/ban-ts-comment": [

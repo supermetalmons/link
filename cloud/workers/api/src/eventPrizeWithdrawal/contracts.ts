@@ -5,9 +5,9 @@ import {
   type EventPrizeId,
   type EventPrizeWithdrawalCompletedResponse,
 } from "@mons/shared/event-prizes";
-import { EVENT_PRIZE_ADMIN_WALLET } from "../../../../runtime/eventPrizeWithdrawalState.js";
-import { EventPrizeWithdrawalError } from "../../../../runtime/eventPrizes/errors.js";
-import type { WithdrawalResponseFields } from "../../../../runtime/eventPrizes/records.js";
+import { EVENT_PRIZE_ADMIN_WALLET } from "@mons/runtime/eventPrizeWithdrawalState";
+import { EventPrizeWithdrawalError } from "@mons/runtime/eventPrizes/errors";
+import type { WithdrawalResponseFields } from "@mons/runtime/eventPrizes/records";
 import { AuthApiFailure, type AuthErrorCode } from "../authErrors.ts";
 
 export type EventPrizeWithdrawalWorkflowParams = {

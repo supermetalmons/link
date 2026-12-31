@@ -12,7 +12,7 @@ import {
   runEventPrizeWithdrawalWorkflow,
   runAdmittedEventPrizeWithdrawalWorkflow,
 } from "../src/eventPrizeWithdrawalWorkflow.ts";
-import { loadSolanaDependencies } from "../../../runtime/eventPrizes/solana.js";
+import { loadSolanaDependencies } from "@mons/runtime/eventPrizes/solana";
 import { withProfileControl } from "../test/testEnv.ts";
 import { applyRetiredProfileMigrations } from "./profileTestMigrations.ts";
 

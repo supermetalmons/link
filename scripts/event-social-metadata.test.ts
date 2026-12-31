@@ -78,10 +78,7 @@ test("frontend development loads shared TypeScript and preserves event metadata"
     "/src/session/applicationDataStorage.ts",
   );
   assert.ok(storage);
-  assert.match(
-    storage.code,
-    /\/cloud\/runtime\/src\/shared\/data-contract\.ts/,
-  );
+  assert.match(storage.code, /\/cloud\/shared\/src\/data-contract\.ts/);
 });
 
 test(

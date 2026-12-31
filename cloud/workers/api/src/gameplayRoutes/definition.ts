@@ -1,7 +1,9 @@
-import type {
-  ApiPathRequest,
-  ApiPathResponse,
-  GameplayPath,
+import { isApiRequest } from "../apiRoutes.ts";
+import {
+  apiEndpoints,
+  type ApiPathRequest,
+  type ApiPathResponse,
+  type GameplayPath,
 } from "@mons/shared/api-contracts";
 import { AuthApiFailure } from "../authErrors.ts";
 import { readBoundedJson } from "../http.ts";
@@ -30,7 +32,7 @@ type GameplayPostObserver = (
 
 export type GameplayRoute<Path extends GameplayPath = GameplayPath> = {
   path: Path;
-  readOnly: boolean;
+  admission: (typeof apiEndpoints)[`POST ${Path}`]["admission"];
   observePost?: GameplayPostObserver;
   bindRequest(
     context: GameplayRequestContext,
@@ -57,26 +59,24 @@ type GameplayRuntimeDefinition<Runtime> =
       ): GameplayRequestRuntime<Runtime>;
     };
 
-export function defineGameplayRoute<
-  const Path extends GameplayPath,
-  Body extends Record<string, unknown> & ApiPathRequest<"POST", NoInfer<Path>>,
-  Runtime,
->(
+export function defineGameplayRoute<const Path extends GameplayPath, Runtime>(
   definition: {
     path: Path;
-    readOnly: boolean;
     maxBodyBytes?: number;
     observePost?: GameplayPostObserver;
-    parse(body: Record<string, unknown>): Body;
+    normalize?(
+      body: ApiPathRequest<"POST", NoInfer<Path>>,
+    ): ApiPathRequest<"POST", NoInfer<Path>>;
     handle(
-      body: Body,
+      body: ApiPathRequest<"POST", NoInfer<Path>>,
       runtime: Runtime,
     ): Promise<ApiPathResponse<"POST", NoInfer<Path>>>;
   } & GameplayRuntimeDefinition<Runtime>,
 ): GameplayRoute<Path> {
+  const key = `POST ${definition.path}` as const;
   return {
     path: definition.path,
-    readOnly: definition.readOnly,
+    admission: apiEndpoints[key].admission,
     ...(definition.observePost === undefined
       ? {}
       : { observePost: definition.observePost }),
@@ -96,7 +96,10 @@ export function defineGameplayRoute<
           ? {}
           : { beforeBody: preparedRequest.beforeBody }),
         prepare(value) {
-          const body = definition.parse(value);
+          if (!isApiRequest(key, value)) throw invalidRequest();
+          const body = definition.normalize
+            ? definition.normalize(value)
+            : value;
           return {
             body,
             async execute() {
@@ -111,14 +114,6 @@ export function defineGameplayRoute<
 
 export function invalidRequest(): AuthApiFailure {
   return new AuthApiFailure(400, "invalid-argument", "invalid-request");
-}
-
-export function validateBody<Body>(
-  body: Record<string, unknown>,
-  validate: (value: unknown) => value is Body,
-): Body & Record<string, unknown> {
-  if (!validate(body)) throw invalidRequest();
-  return body;
 }
 
 function toRecord(value: unknown): Record<string, unknown> | null {

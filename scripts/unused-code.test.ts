@@ -30,62 +30,90 @@ function fixture(t: test.TestContext) {
     name: "mons-unused-code-fixture",
     private: true,
     type: "module",
-    dependencies: { "@mons/shared": "file:cloud/runtime/shared" },
+    workspaces: [
+      "cloud/runtime",
+      "cloud/shared",
+      "cloud/workers/api",
+      "cloud/admin",
+    ],
+    dependencies: { "@mons/shared": "0.0.0", "@mons/runtime": "0.0.0" },
   };
   json("package.json", manifest);
   for (const path of [
     ".gitignore",
     "knip.json",
     "tsconfig.json",
+    "cloud/tsconfig.portable.json",
     "cloud/runtime/tsconfig.json",
-    "cloud/runtime/shared/tsconfig.json",
+    "cloud/shared/tsconfig.json",
   ])
     write(path, readFileSync(resolve(repositoryRoot, path), "utf8"));
+  const outputs = (name: string) => ({
+    module: `./src/${name}.ts`,
+    default: `./dist/${name}.js`,
+  });
   json("cloud/runtime/package.json", {
-    name: "mons-cloud-runtime",
+    name: "@mons/runtime",
+    version: "0.0.0",
     private: true,
     type: "commonjs",
-    dependencies: { "@mons/shared": "file:shared" },
+    dependencies: { "@mons/shared": "0.0.0" },
+    exports: {
+      "./runtimeValue": outputs("runtimeValue"),
+      "./testOnly": outputs("testOnly"),
+    },
   });
-  json("cloud/runtime/shared/package.json", {
+  json("cloud/shared/package.json", {
     name: "@mons/shared",
+    version: "0.0.0",
     private: true,
     type: "commonjs",
-    exports: { "./fixture": "./fixture.js" },
+    exports: { "./fixture": outputs("fixture") },
   });
-  json("cloud/admin/package.json", { private: true, type: "module" });
-  json("cloud/workers/api/package.json", { private: true, type: "module" });
+  json("cloud/admin/package.json", {
+    name: "admin",
+    private: true,
+    type: "module",
+  });
+  json("cloud/workers/api/package.json", {
+    name: "api",
+    private: true,
+    type: "module",
+    dependencies: { "@mons/runtime": "0.0.0" },
+  });
   mkdirSync(resolve(root, "node_modules/@mons"), { recursive: true });
-  symlinkSync(
-    resolve(root, "cloud/runtime/shared"),
-    resolve(root, "node_modules/@mons/shared"),
-    "dir",
-  );
+  for (const workspace of ["shared", "runtime"]) {
+    symlinkSync(
+      resolve(root, "cloud", workspace),
+      resolve(root, "node_modules/@mons", workspace),
+      "dir",
+    );
+  }
   write(
-    "cloud/runtime/src/shared/fixture.ts",
+    "cloud/shared/src/fixture.ts",
     "export type SharedValue = { value: number };\nexport const makeSharedValue = (): SharedValue => ({ value: 1 });\n",
   );
   write(
-    "cloud/runtime/shared/fixture.js",
+    "cloud/shared/dist/fixture.js",
     "exports.makeSharedValue = () => ({ value: 1 });\n",
   );
   write(
-    "cloud/runtime/shared/fixture.d.ts",
+    "cloud/shared/dist/fixture.d.ts",
     "export type SharedValue = { value: number };\nexport declare const makeSharedValue: () => SharedValue;\n",
   );
   write(
     "cloud/runtime/src/runtimeValue.ts",
     'import { makeSharedValue } from "@mons/shared/fixture";\nexport const runtimeValue = makeSharedValue().value + 1;\n',
   );
-  write("cloud/runtime/runtimeValue.js", "exports.runtimeValue = 2;\n");
+  write("cloud/runtime/dist/runtimeValue.js", "exports.runtimeValue = 2;\n");
   write(
-    "cloud/runtime/runtimeValue.d.ts",
+    "cloud/runtime/dist/runtimeValue.d.ts",
     "export declare const runtimeValue = 2;\n",
   );
   write(
     "src/bootstrap.ts",
     `import { makeSharedValue, type SharedValue } from "@mons/shared/fixture";
-import { runtimeValue } from "../cloud/runtime/runtimeValue.js";
+import { runtimeValue } from "@mons/runtime/runtimeValue";
 import { usedValue } from "./used";
 const value: SharedValue = makeSharedValue();
 console.log(value.value + runtimeValue + usedValue);
@@ -111,7 +139,7 @@ export const injectedCommand = () => usedValue;
   write("cloud/admin/listAddresses.ts", "console.log('admin entry');\n");
   write(
     "cloud/workers/api/src/index.ts",
-    `import { runtimeValue } from "../../../runtime/runtimeValue.js";
+    `import { runtimeValue } from "@mons/runtime/runtimeValue";
 export class InviteReactions { fetch() { return new Response(String(runtimeValue)); } }
 export class EventProgressWorkflow { run() { return runtimeValue; } }
 export default { fetch() { return new Response(String(runtimeValue)); } };
@@ -124,15 +152,15 @@ export default { fetch() { return new Response(String(runtimeValue)); } };
   write("test/fixtures/browserHelper.ts", "export const browserValue = 6;\n");
   write("src/testOnly.ts", "export const testOnly = 7;\n");
   write("cloud/runtime/src/testOnly.ts", "export const testOnlyRuntime = 9;\n");
-  write("cloud/runtime/testOnly.js", "exports.testOnlyRuntime = 9;\n");
+  write("cloud/runtime/dist/testOnly.js", "exports.testOnlyRuntime = 9;\n");
   write(
-    "cloud/runtime/testOnly.d.ts",
+    "cloud/runtime/dist/testOnly.d.ts",
     "export declare const testOnlyRuntime = 9;\n",
   );
   write(
     "test/testOnly.test.mjs",
     `import { testOnly } from "../src/testOnly.ts";
-import { testOnlyRuntime } from "../cloud/runtime/testOnly.js";
+import { testOnlyRuntime } from "@mons/runtime/testOnly";
 console.log(testOnly, testOnlyRuntime);
 `,
   );

@@ -1,5 +1,5 @@
 import { isAura, isEmojiId } from "@mons/shared/appearance";
-import type { EventOwnershipSnapshot } from "../../../runtime/events/ownership.js";
+import type { EventOwnershipSnapshot } from "@mons/runtime/events/ownership";
 import type { ProfileOwnershipSnapshot } from "./profileOwnership.ts";
 import { AuthApiFailure } from "./authErrors.ts";
 
@@ -9,7 +9,7 @@ export function eventOwnershipSnapshot(
   const profileById: Map<
     string,
     Readonly<{
-      profile: import("../../../runtime/events/ownership.js").EventOwnershipProfile;
+      profile: import("@mons/runtime/events/ownership").EventOwnershipProfile;
       revision: number;
     }>
   > = new Map();

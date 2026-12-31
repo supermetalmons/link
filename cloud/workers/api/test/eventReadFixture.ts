@@ -1,7 +1,7 @@
 import type {
   EventPrizeAssignmentRecord,
   EventReads,
-} from "../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 import { eventDocumentFixture } from "./eventCompatibilityFixture.ts";
 import type { StateQuery } from "../test/stateRepositoryTestTypes.ts";
 import type { EventOutboxReads } from "../src/eventOutboxReadRepository.ts";

@@ -306,6 +306,7 @@
   ],
   "gameSessionChanges.js": [],
   "gameVariants.js": ["buildRandomGameSeed"],
+  "login-match-discovery.js": ["matchDiscoverySortKey"],
   "matchOutcome.js": ["resolveMatchWinner"],
   "monsRules.js": ["loadMonsRules"],
   "profileGameProjectionRecords.js": [
@@ -342,7 +343,7 @@
     "orderProfileMergeCleanupIds",
     "resolveProfileMergeTargetPath"
   ],
-  "shared/api-contracts.js": [],
+  "shared/api-contracts.js": ["apiEndpoints"],
   "shared/api-errors.js": ["isApiErrorDetails", "parseApiErrorDetails"],
   "shared/appearance.js": [
     "CARD_BACKGROUND_IDS",
@@ -665,7 +666,6 @@
     "isPublicWagerResolution",
     "isReadInviteWagersResponse"
   ],
-  "shared/login-match-discovery.js": ["matchDiscoverySortKey"],
   "shared/match-presentation.js": [
     "PRESENTATION_MAX_MESSAGE_BYTES",
     "PRESENTATION_MAX_REQUEST_BYTES",

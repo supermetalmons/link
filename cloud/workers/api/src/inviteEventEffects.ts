@@ -14,7 +14,7 @@ import { normalizeHistoricalMatchRecord } from "@mons/shared/game-sessions";
 import type {
   EventTransitionDraftInput,
   EventTransitionIntent,
-} from "../../../runtime/eventTransitionRecords.js";
+} from "@mons/runtime/eventTransitionRecords";
 import type { MatchStatePort } from "./repositoryContracts.ts";
 import { requireActiveDurableMatchState } from "./matchStateAuthority.ts";
 import type { MatchStateEventEffectsRequest } from "./matchStateTypes.ts";

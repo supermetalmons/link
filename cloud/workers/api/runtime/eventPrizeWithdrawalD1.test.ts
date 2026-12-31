@@ -12,12 +12,12 @@ import {
   readEventPrizeWithdrawalStorageMode,
 } from "../src/eventPrizeWithdrawalD1.ts";
 import { canonicalWithdrawalFixture } from "../test/canonicalWithdrawalFixture.ts";
-import { buildWithdrawalCompletion } from "../../../runtime/eventPrizeWithdrawalState.js";
+import { buildWithdrawalCompletion } from "@mons/runtime/eventPrizeWithdrawalState";
 import {
   writeSubmittedWithdrawal,
   writeBlockedWithdrawal,
   readWithdrawalDocument,
-} from "../../../runtime/eventPrizes/records.js";
+} from "@mons/runtime/eventPrizes/records";
 import { createEventPrizeContext } from "../src/eventPrizeWithdrawal/context.ts";
 
 const testEnv = env as Env & {

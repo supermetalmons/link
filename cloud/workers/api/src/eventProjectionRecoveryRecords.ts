@@ -1,8 +1,8 @@
 import {
   retainEventProjectionOutbox,
   type EventProjectionOutboxDocument,
-} from "../../../runtime/eventProjectionOutboxRecords.js";
-import type { TransactionDecision } from "../../../runtime/transactions.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
+import type { TransactionDecision } from "@mons/runtime/transactions";
 import { isSafeRecordKey } from "./recordKeys.ts";
 
 export type EventProfileProjectionRepair = {

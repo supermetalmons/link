@@ -1,4 +1,4 @@
-import { isSafeRecordKey } from "../shared/ids.js";
+import { isSafeRecordKey } from "@mons/shared/ids";
 
 export type EventTelegramProjectionGuard = {
   eventId: string;

@@ -1,14 +1,14 @@
 import { readTelegramAnnouncementPayloadDocument } from "../src/telegramAnnouncementRecords.ts";
 import { eventDocumentFixture } from "./eventCompatibilityFixture.ts";
-import type { EventLeaseRecord } from "../../../runtime/eventLeases.js";
+import type { EventLeaseRecord } from "@mons/runtime/eventLeases";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildEventPrizeAnnouncement } from "../../../runtime/telegram/eventPrizeAnnouncement.js";
-import { buildSundayMonsReminder } from "../../../runtime/telegram/sundayMonsReminder.js";
+import { buildEventPrizeAnnouncement } from "@mons/runtime/telegram/eventPrizeAnnouncement";
+import { buildSundayMonsReminder } from "@mons/runtime/telegram/sundayMonsReminder";
 import type {
   TelegramMediaGroupResult,
   TelegramSendResult,
-} from "../../../runtime/telegram/client.js";
+} from "@mons/runtime/telegram/client";
 import {
   deliverEventPrizeAnnouncement,
   type EventPrizeAnnouncementDeliveryDependencies,

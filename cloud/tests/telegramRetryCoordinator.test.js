@@ -4,9 +4,9 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   createTelegramRetryCoordinator,
-} = require("../runtime/telegram/deliveryRetryCoordinator");
+} = require("@mons/runtime/telegram/deliveryRetryCoordinator");
 
-/** @type {import("../runtime/telegram/deliveryRetryTypes").TelegramRetryTarget[]} */
+/** @type {import("@mons/runtime/telegram/deliveryRetryTypes").TelegramRetryTarget[]} */
 const targets = [
   { kind: "desired", safeRejectedAttemptId: "attempt-1" },
   { kind: "desired" },
@@ -21,9 +21,9 @@ function createHarness({
 } = {}) {
   /** @type {{stage: string, value: unknown}[]} */
   const calls = [];
-  /** @type {import("../runtime/telegram/deliveryRetryTypes").TelegramExactRetryInput[]} */
+  /** @type {import("@mons/runtime/telegram/deliveryRetryTypes").TelegramExactRetryInput[]} */
   const tasks = [];
-  /** @type {import("../runtime/telegram/deliveryRetryTypes").TelegramRetryContext[]} */
+  /** @type {import("@mons/runtime/telegram/deliveryRetryTypes").TelegramRetryContext[]} */
   const contexts = [];
   const failure = new Error("injected-failure");
   let nowReads = 0;
@@ -70,7 +70,7 @@ function createHarness({
     contexts,
     failure,
     nowReads: () => nowReads,
-    /** @param {Partial<import("../runtime/telegram/deliveryRetryTypes").TelegramRetryInput>} [input] */
+    /** @param {Partial<import("@mons/runtime/telegram/deliveryRetryTypes").TelegramRetryInput>} [input] */
     finish(input = {}) {
       assert.ok(targets[0]);
       return coordinator.finish({

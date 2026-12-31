@@ -1,4 +1,4 @@
-import { isEmojiId } from "../runtime/shared/appearance.js";
+import { isEmojiId } from "@mons/shared/appearance";
 import {
   DEFAULT_API_CONFIG,
   resolveD1Coordinates,

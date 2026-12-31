@@ -16,7 +16,7 @@ import { requestAutomatchProfileProjection } from "../src/gameSessionProjectionC
 import {
   buildPendingAutomatchTelegramSource,
   buildAutomatchTelegramProjectionChanges,
-} from "../../../runtime/telegram/automatchSource.js";
+} from "@mons/runtime/telegram/automatchSource";
 import {
   SESSION_TIMESTAMP,
   sessionIncrement,

@@ -2,9 +2,7 @@ import type { ApiQuery } from "@mons/shared/api-contracts";
 import { GAME_SESSION_OPERATION_ID_PATTERN } from "@mons/shared/game-sessions";
 import {
   AUTOMATCH_API_MAX_RESPONSE_BYTES,
-  isStartAutomatchRequest,
   parseStartAutomatchApiResponse,
-  type CancelAutomatchRequest,
   type CancelAutomatchResponse,
   type StartAutomatchApiResponse,
   type StartAutomatchResponse,
@@ -24,11 +22,7 @@ import {
   measureAutomatchPhase,
   withAutomatchTelemetry,
 } from "../automatchTelemetry.ts";
-import {
-  defineGameplayRoute,
-  invalidRequest,
-  validateBody,
-} from "./definition.ts";
+import { defineGameplayRoute } from "./definition.ts";
 import {
   createGameplayMutationLocks,
   createGameplayProjectionDispatch,
@@ -161,18 +155,12 @@ export async function enrichAutomatchResponse(
 export const automatchRoutes = [
   defineGameplayRoute({
     path: "/automatch/cancel",
-    readOnly: false,
     runtime: createAutomatchRuntime,
-    parse(body) {
-      if (Object.keys(body).length !== 0) throw invalidRequest();
-      return body as CancelAutomatchRequest;
-    },
     handle: (_body, { identity, repository, automatchDependencies }) =>
       cancelAutomatch(identity, repository, automatchDependencies),
   }),
   defineGameplayRoute({
     path: "/automatch/start",
-    readOnly: false,
     observePost: withAutomatchTelemetry,
     prepareRequest(context) {
       const automatchOperationId = readAutomatchOperationId(context.request);
@@ -183,7 +171,6 @@ export const automatchRoutes = [
         }),
       };
     },
-    parse: (body) => validateBody(body, isStartAutomatchRequest),
     async handle(
       body,
       {

@@ -19,34 +19,34 @@ const {
 const {
   createTelegramDeliveryEngine,
   createTelegramLocalRetryBarrier,
-} = require("../runtime/telegram/deliveryEngine");
+} = require("@mons/runtime/telegram/deliveryEngine");
 const {
   createTelegramDeliveryControl,
-} = require("../runtime/telegram/deliveryControl");
+} = require("@mons/runtime/telegram/deliveryControl");
 const {
   createTelegramDeliveryRecovery,
-} = require("../runtime/telegram/deliveryRecovery");
+} = require("@mons/runtime/telegram/deliveryRecovery");
 const {
   buildTelegramDeliveryTaskId,
-} = require("../runtime/telegram/taskIdentity");
+} = require("@mons/runtime/telegram/taskIdentity");
 
 /**
- * @typedef {import("../runtime/telegram/records").TelegramMessageDocument} Message
- * @typedef {import("../runtime/telegram/records").TelegramDeliveryDocument} Delivery
- * @typedef {import("../runtime/telegram/records").TelegramAppliedDocument} Applied
- * @typedef {import("../runtime/telegram/records").TelegramSendEvidence} SendEvidence
- * @typedef {import("../runtime/telegram/records").TelegramCleanupDocument} Cleanup
+ * @typedef {import("@mons/runtime/telegram/records").TelegramMessageDocument} Message
+ * @typedef {import("@mons/runtime/telegram/records").TelegramDeliveryDocument} Delivery
+ * @typedef {import("@mons/runtime/telegram/records").TelegramAppliedDocument} Applied
+ * @typedef {import("@mons/runtime/telegram/records").TelegramSendEvidence} SendEvidence
+ * @typedef {import("@mons/runtime/telegram/records").TelegramCleanupDocument} Cleanup
  * @typedef {Omit<Cleanup, "instanceKey" | "chatId" | "messageId"> & Partial<Pick<Cleanup, "instanceKey" | "chatId" | "messageId">>} CleanupFixture
  * @typedef {Omit<Cleanup, "instanceKey"> & Partial<Pick<Cleanup, "instanceKey">>} QueuedCleanupFixture
  * @typedef {Omit<Delivery, "sendInFlight" | "pendingDelete" | "pendingDeleteQueue"> & {sendInFlight?: Partial<SendEvidence>, pendingDelete?: CleanupFixture, pendingDeleteQueue?: Record<string, QueuedCleanupFixture>}} DeliveryFixture
  * @typedef {Omit<Partial<Message>, "applied" | "delivery"> & {applied?: Omit<Applied, "appliedAtMs" | "revision"> & Partial<Pick<Applied, "appliedAtMs" | "revision">>, delivery?: DeliveryFixture}} MessageFixture
- * @typedef {import("../runtime/telegram/deliveryTypes").TelegramRepository} Repository
- * @typedef {import("../runtime/telegram/records").TelegramApiGateWrite} ApiGate
- * @typedef {import("../runtime/telegram/deliveryTypes").TelegramRetrySchedule} ScheduledTask
+ * @typedef {import("@mons/runtime/telegram/deliveryTypes").TelegramRepository} Repository
+ * @typedef {import("@mons/runtime/telegram/records").TelegramApiGateWrite} ApiGate
+ * @typedef {import("@mons/runtime/telegram/deliveryTypes").TelegramRetrySchedule} ScheduledTask
  * @typedef {ReturnType<typeof createTelegramDeliveryEngine>} Engine
  * @typedef {boolean | (() => boolean)} FailureSwitch
  * @typedef {{retryNotBeforeMs?: number, apiGate?: ApiGate, rejectCommit?: (input: {messageKey: string, current: Message | null, output: {commit?: false, value?: Message | null, decision?: string}, transactionCount: number}) => unknown, rejectBarrierRead?: FailureSwitch, rejectBarrierWrite?: FailureSwitch, rejectApiGateWrite?: FailureSwitch, rejectApiGateRelease?: FailureSwitch, rejectBarrierProofWrite?: FailureSwitch}} RepositoryOptions
- * @typedef {Repository & {state: Map<string, Message> & {set(key: string, value: MessageFixture | null | undefined): Map<string, Message>}, control: {retryNotBeforeMs: number, apiGate?: ApiGate}, localRetryBarrier: import("../runtime/telegram/deliveryRetryTypes").TelegramLocalRetryBarrier}} TestRepository
+ * @typedef {Repository & {state: Map<string, Message> & {set(key: string, value: MessageFixture | null | undefined): Map<string, Message>}, control: {retryNotBeforeMs: number, apiGate?: ApiGate}, localRetryBarrier: import("@mons/runtime/telegram/deliveryRetryTypes").TelegramLocalRetryBarrier}} TestRepository
  */
 /** @template Value @param {Value} value @returns {Value} */
 const clone = (value) => (value === undefined ? value : structuredClone(value));
@@ -55,7 +55,7 @@ function present(value) {
   assert.ok(value !== null && value !== undefined);
   return value;
 }
-/** @param {import("../runtime/telegram/deliveryTypes").TelegramEngineResult} result */
+/** @param {import("@mons/runtime/telegram/deliveryTypes").TelegramEngineResult} result */
 function cleanupResult(result) {
   const cleanup = result.cleanup;
   assert.ok(cleanup && typeof cleanup === "object");
@@ -64,7 +64,7 @@ function cleanupResult(result) {
 /** @param {unknown} value */
 function desiredFixture(value) {
   const desired =
-    require("../runtime/telegram/recordCodec").readTelegramDesired(value);
+    require("@mons/runtime/telegram/recordCodec").readTelegramDesired(value);
   assert.ok(desired);
   return desired;
 }
@@ -308,15 +308,15 @@ const createRepository = (initial = {}, options = {}) => {
 };
 
 /**
- * @typedef {import("../runtime/telegram/client").TelegramFailure} Failure
+ * @typedef {import("@mons/runtime/telegram/client").TelegramFailure} Failure
  * @typedef {Pick<Failure, "ok" | "classification" | "code"> & Partial<Omit<Failure, "ok" | "classification" | "code">>} FailureFixture
- * @typedef {import("../runtime/telegram/client").TelegramSendSuccess} SendSuccess
- * @typedef {import("../runtime/telegram/client").TelegramEditSuccess} EditSuccess
- * @typedef {import("../runtime/telegram/client").TelegramDeleteSuccess} DeleteSuccess
+ * @typedef {import("@mons/runtime/telegram/client").TelegramSendSuccess} SendSuccess
+ * @typedef {import("@mons/runtime/telegram/client").TelegramEditSuccess} EditSuccess
+ * @typedef {import("@mons/runtime/telegram/client").TelegramDeleteSuccess} DeleteSuccess
  * @typedef {Pick<SendSuccess, "ok" | "messageId"> & Partial<Omit<SendSuccess, "ok" | "messageId">>} SendFixture
  * @typedef {Pick<EditSuccess, "ok"> & Partial<Omit<EditSuccess, "ok">>} EditFixture
  * @typedef {Pick<DeleteSuccess, "ok"> & Partial<Omit<DeleteSuccess, "ok">>} DeleteFixture
- * @typedef {{sendTelegramMessage?: (input: import("../runtime/telegram/client").TelegramSendInput) => Promise<SendFixture | FailureFixture>, editTelegramMessage?: (input: import("../runtime/telegram/client").TelegramEditInput) => Promise<EditFixture | FailureFixture>, deleteTelegramMessage?: (input: import("../runtime/telegram/client").TelegramDeleteInput) => Promise<DeleteFixture | FailureFixture>}} ClientFixture
+ * @typedef {{sendTelegramMessage?: (input: import("@mons/runtime/telegram/client").TelegramSendInput) => Promise<SendFixture | FailureFixture>, editTelegramMessage?: (input: import("@mons/runtime/telegram/client").TelegramEditInput) => Promise<EditFixture | FailureFixture>, deleteTelegramMessage?: (input: import("@mons/runtime/telegram/client").TelegramDeleteInput) => Promise<DeleteFixture | FailureFixture>}} ClientFixture
  */
 /** @param {FailureFixture} result @returns {Failure} */
 function failureResult(result) {
@@ -327,7 +327,7 @@ function failureResult(result) {
     ...result,
   };
 }
-/** @param {ClientFixture} [overrides] @returns {import("../runtime/telegram/client").TelegramClient} */
+/** @param {ClientFixture} [overrides] @returns {import("@mons/runtime/telegram/client").TelegramClient} */
 const createClient = (overrides = {}) => ({
   async sendTelegramMessage(input) {
     const result = overrides.sendTelegramMessage
@@ -355,7 +355,7 @@ const createClient = (overrides = {}) => ({
   },
 });
 
-/** @param {Omit<import("../runtime/telegram/deliveryTypes").TelegramEngineOptions, "repository" | "client"> & {repository: TestRepository, client?: import("../runtime/telegram/client").TelegramClient}} input */
+/** @param {Omit<import("@mons/runtime/telegram/deliveryTypes").TelegramEngineOptions, "repository" | "client"> & {repository: TestRepository, client?: import("@mons/runtime/telegram/client").TelegramClient}} input */
 const createEngine = ({
   repository,
   client,
@@ -435,7 +435,7 @@ const reconcileScheduledTask = (engine, task) => {
   });
 };
 
-/** @param {Partial<import("../runtime/telegram/desiredStateCore").TelegramSendDesiredInput>} [overrides] */
+/** @param {Partial<import("@mons/runtime/telegram/desiredStateCore").TelegramSendDesiredInput>} [overrides] */
 const sendDesired = (overrides = {}) =>
   buildTelegramSendDesired({
     destination: "community",
@@ -447,7 +447,7 @@ const sendDesired = (overrides = {}) =>
     ...overrides,
   });
 
-/** @param {Partial<import("../runtime/telegram/desiredStateCore").TelegramEditDesiredInput>} [overrides] */
+/** @param {Partial<import("@mons/runtime/telegram/desiredStateCore").TelegramEditDesiredInput>} [overrides] */
 const editDesired = (overrides = {}) =>
   buildTelegramEditDesired({
     destination: "community",
@@ -1279,7 +1279,7 @@ test("a cold native retry reconstructs a rate proof after enqueue failure", asyn
   let sends = 0;
   /** @type {ScheduledTask[]} */
   const scheduled = [];
-  /** @type {import("../runtime/telegram/deliveryTypes").TelegramRetryScheduler} */
+  /** @type {import("@mons/runtime/telegram/deliveryTypes").TelegramRetryScheduler} */
   const scheduleRetry = async (task) => {
     if (task.taskKind === "rate-limit-proof" && rejectEnqueue) {
       throw Object.assign(new Error("queue-unavailable"), {
@@ -1362,7 +1362,7 @@ test("a cold deadline wake cannot bypass an unresolved full rate barrier", async
       };
     },
   });
-  /** @type {import("../runtime/telegram/deliveryTypes").TelegramRetryScheduler} */
+  /** @type {import("@mons/runtime/telegram/deliveryTypes").TelegramRetryScheduler} */
   const scheduleRetry = async (task) => {
     scheduled.push(task);
     return { scheduled: true };
@@ -1457,7 +1457,7 @@ test("a pending cleanup rate proof fences a newer desired wake", async () => {
       };
     },
   });
-  /** @type {import("../runtime/telegram/deliveryTypes").TelegramRetryScheduler} */
+  /** @type {import("@mons/runtime/telegram/deliveryTypes").TelegramRetryScheduler} */
   const scheduleRetry = async (task) => {
     scheduled.push(task);
     return { scheduled: true };
@@ -2110,7 +2110,7 @@ test("edits an existing instance and treats not-modified as success", async () =
       },
     },
   });
-  /** @type {{request?: import("../runtime/telegram/client").TelegramEditInput}} */
+  /** @type {{request?: import("@mons/runtime/telegram/client").TelegramEditInput}} */
   const observedEdit = {};
   const result = await createEngine({
     repository,

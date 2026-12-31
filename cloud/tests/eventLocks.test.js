@@ -7,7 +7,7 @@ const {
   EVENT_LOCK_TTL_MS,
   createEventLockManagerCore,
   withEventLease,
-} = require("../runtime/events/lockManagerCore");
+} = require("@mons/runtime/events/lockManagerCore");
 const {
   EVENT_LOCK_ROOT,
   runStateDecisionTransaction,
@@ -19,9 +19,9 @@ const { eventTestLeasePath } = require("../workers/api/test/eventTestPorts.ts");
 const clone = (value) => (value === undefined ? value : structuredClone(value));
 
 /**
- * @typedef {import("../runtime/eventLeases").EventLeaseRecord} CurrentLease
+ * @typedef {import("@mons/runtime/eventLeases").EventLeaseRecord} CurrentLease
  * @typedef {Partial<CurrentLease> & {expiresAtMs: number}} RawLease
- * @typedef {import("../runtime/events/lockManagerCore").EventLockHandle} LockHandle
+ * @typedef {import("@mons/runtime/events/lockManagerCore").EventLockHandle} LockHandle
  */
 /** @param {unknown} value @returns {value is CurrentLease} */
 function isCurrentLease(value) {
@@ -35,7 +35,7 @@ function isCurrentLease(value) {
     typeof row.expiresAtMs === "number"
   );
 }
-/** @param {unknown} output @returns {import("../runtime/transactions").TransactionDecision<CurrentLease>} */
+/** @param {unknown} output @returns {import("@mons/runtime/transactions").TransactionDecision<CurrentLease>} */
 function leaseDecision(output) {
   assert.ok(output && typeof output === "object");
   const row = /** @type {Record<string, unknown>} */ (output);

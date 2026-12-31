@@ -7,7 +7,7 @@ import {
   type AutomatchProfileOutboxRecord,
   type AutomatchTelegramOutboxRecord,
   type AutomatchTelegramSourceRecord,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import {
   createAutomatchProfileOutboxSnapshot,
   createAutomatchProjectionCommands,

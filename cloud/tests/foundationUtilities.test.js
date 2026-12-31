@@ -5,13 +5,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 
-const { resolveMatchWinner } = require("../runtime/matchOutcome");
+const { resolveMatchWinner } = require("@mons/runtime/matchOutcome");
 const {
   getDisplayNameFromAddress,
   getTelegramEmojiTag,
   resolveTelegramEmojiId,
-} = require("../runtime/telegramDisplay");
-const { customTelegramEmojis } = require("../runtime/telegramEmojiData");
+} = require("@mons/runtime/telegramDisplay");
+const { customTelegramEmojis } = require("@mons/runtime/telegramEmojiData");
 
 test("Telegram emoji data preserves the complete configured catalog", () => {
   assert.equal(Object.keys(customTelegramEmojis).length, 622);
@@ -84,7 +84,7 @@ test("match outcome preserves winner and incomplete-state resolution", async () 
     reason: "surrender-or-timer",
   });
   assert.equal(
-    fs.existsSync(path.resolve(__dirname, "../runtime/matchResult.js")),
+    fs.existsSync(path.resolve(__dirname, "../runtime/dist/matchResult.js")),
     false,
   );
 });

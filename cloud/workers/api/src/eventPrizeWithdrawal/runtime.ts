@@ -5,16 +5,16 @@ import {
 import {
   isWithdrawalRecordForPrize,
   normalizeSolanaAddress,
-} from "../../../../runtime/eventPrizeWithdrawalState.js";
-import { EventPrizeWithdrawalError } from "../../../../runtime/eventPrizes/errors.js";
-import { createEventPrizeUmi as createConfiguredEventPrizeUmi } from "../../../../runtime/eventPrizes/solana.js";
-import { handleWithdrawEventPrize } from "../../../../runtime/eventPrizes/withdrawalOrchestrator.js";
+} from "@mons/runtime/eventPrizeWithdrawalState";
+import { EventPrizeWithdrawalError } from "@mons/runtime/eventPrizes/errors";
+import { createEventPrizeUmi as createConfiguredEventPrizeUmi } from "@mons/runtime/eventPrizes/solana";
+import { handleWithdrawEventPrize } from "@mons/runtime/eventPrizes/withdrawalOrchestrator";
 import {
   withdrawalOwnership,
   withdrawalRecipientAddress,
   withdrawalExecutionStatus,
-} from "../../../../runtime/eventPrizes/records.js";
-import type { WithdrawalRuntimeDependencies } from "../../../../runtime/eventPrizes/solanaTypes.js";
+} from "@mons/runtime/eventPrizes/records";
+import type { WithdrawalRuntimeDependencies } from "@mons/runtime/eventPrizes/solanaTypes";
 import {
   getCanonicalProfileId,
   requireProfileOwnershipSnapshot,

@@ -3,9 +3,9 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
-const deliveryPolicy = require("../runtime/telegram/deliveryPolicy");
-const taskIdentity = require("../runtime/telegram/taskIdentity");
-const eventProjectionCore = require("../runtime/telegram/eventProjectionCore");
+const deliveryPolicy = require("@mons/runtime/telegram/deliveryPolicy");
+const taskIdentity = require("@mons/runtime/telegram/taskIdentity");
+const eventProjectionCore = require("@mons/runtime/telegram/eventProjectionCore");
 
 test("event Telegram projection is exposed through the shared core", () => {
   assert.equal(
@@ -38,7 +38,7 @@ test("retry policy preserves deadline clamping and rate-limit proof timing", () 
 });
 
 test("task identities stay deterministic and distinguish pending deletes", () => {
-  /** @type {import("../runtime/telegram/taskIdentity").TelegramTaskPayload} */
+  /** @type {import("@mons/runtime/telegram/taskIdentity").TelegramTaskPayload} */
   const payload = {
     schemaVersion: 1,
     dataEpoch: 1,

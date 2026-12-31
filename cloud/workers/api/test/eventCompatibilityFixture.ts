@@ -5,8 +5,8 @@ import {
   type EventDocument,
   type EventParticipantsDocument,
   type EventRoundDocument,
-} from "../../../runtime/events/documents.js";
-import type { EventCommitPlan } from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/events/documents";
+import type { EventCommitPlan } from "@mons/runtime/eventCommands";
 import { decodeEventUpdates } from "./eventLegacyFixtureCodec.ts";
 import type {
   EventStore,

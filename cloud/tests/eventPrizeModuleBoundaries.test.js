@@ -5,14 +5,10 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const test = require("node:test");
 
-const withdrawalPath = path.resolve(
-  __dirname,
-  "../runtime/eventPrizes/withdrawalOrchestrator.js",
-);
-const assignmentValidationPath = path.resolve(
-  __dirname,
-  "../runtime/eventPrizes/assignmentValidation.js",
-);
+const withdrawalPath =
+  require.resolve("@mons/runtime/eventPrizes/withdrawalOrchestrator");
+const assignmentValidationPath =
+  require.resolve("@mons/runtime/eventPrizes/assignmentValidation");
 
 test("preserves the withdrawal orchestrator prize assignment validator export", () => {
   assert.equal(

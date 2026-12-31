@@ -1,3 +1,4 @@
+import { matchApiPath } from "../src/apiRoutes.ts";
 import { applicationRequest } from "./testEnv.ts";
 import {
   retainedInviteSourceFixture,
@@ -14,7 +15,6 @@ import {
 } from "../src/matchPresentationAccess.ts";
 import {
   handleMatchPresentationRoute,
-  isMatchPresentationPath,
   type MatchPresentationRouteDependencies,
 } from "../src/matchPresentationRoute.ts";
 import type { ProfileOwnershipSnapshot } from "../src/profileOwnership.ts";
@@ -208,11 +208,11 @@ test("presentation invites preserve complete canonical metadata", async () => {
 
 test("presentation routes preflight before authentication or reads", async () => {
   assert.equal(
-    isMatchPresentationPath("/invites/a/matches/a/presentation"),
+    !!matchApiPath("/invites/a/matches/a/presentation", "presentation"),
     true,
   );
   assert.equal(
-    isMatchPresentationPath("/invites/a/matches/a/presentation/other"),
+    !!matchApiPath("/invites/a/matches/a/presentation/other", "presentation"),
     false,
   );
   const state = setup();

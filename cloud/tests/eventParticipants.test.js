@@ -2,11 +2,11 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { getEventParticipantIds } = require("../runtime/events/participants");
-const { buildEventParticipantSnapshot } = require("../runtime/shared/events");
+const { getEventParticipantIds } = require("@mons/runtime/events/participants");
+const { buildEventParticipantSnapshot } = require("@mons/shared/events");
 const {
   readEventParticipantsDocument,
-} = require("../runtime/events/documents");
+} = require("@mons/runtime/events/documents");
 const { event, participant } = require("./fixtures/canonicalEvents");
 
 const loginUid = "a".repeat(28);

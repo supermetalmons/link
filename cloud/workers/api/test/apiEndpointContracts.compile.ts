@@ -226,28 +226,24 @@ export function checkGameplayEndpointDefinition(
 ): void {
   defineGameplayRoute({
     path: "/matches/move",
-    readOnly: false,
     runtime: () => null,
-    parse: () => ({ ...request, parsed: true as const }),
+    normalize: (value) => value,
     handle(body) {
-      const parsed: true = body.parsed;
-      void parsed;
+      const move: typeof request = body;
+      void move;
       return Promise.resolve(response);
     },
   });
   defineGameplayRoute({
     path: "/matches/move",
-    readOnly: false,
     runtime: () => null,
     // @ts-expect-error The literal move path cannot infer a different request body.
-    parse: () => ({ eventId: "event" }),
+    normalize: () => ({ eventId: "event" }),
     handle: () => Promise.resolve(response),
   });
   defineGameplayRoute({
     path: "/matches/move",
-    readOnly: false,
     runtime: () => null,
-    parse: () => request,
     // @ts-expect-error The handler cannot return a different endpoint's result.
     handle: () => Promise.resolve({ ok: true, eventId: "event" }),
   });

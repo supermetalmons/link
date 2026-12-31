@@ -1,5 +1,5 @@
-import type { EventReads } from "../../../../runtime/eventReads.js";
-import type { TelegramRepository } from "../../../../runtime/telegram/deliveryEngine.js";
+import type { EventReads } from "@mons/runtime/eventReads";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import type { EventStore } from "../eventStoreContracts.ts";
 import type {
   GameSessionPort,

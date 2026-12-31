@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import {
   mkdtemp,
   mkdir,
   readFile,
   readdir,
-  realpath,
   rename,
   rm,
   symlink,
@@ -57,9 +57,9 @@ test("runtime generation emits checked CommonJS and declarations deterministical
     assert.equal(first.sources, 1);
     assert.equal(first.outputs, 2);
     assert.deepEqual(first.missing.sort(), ["value.d.ts", "value.js"]);
-    const js = await readFile(join(runtimeDirectory, "value.js"), "utf8");
+    const js = await readFile(join(runtimeDirectory, "dist/value.js"), "utf8");
     const declaration = await readFile(
-      join(runtimeDirectory, "value.d.ts"),
+      join(runtimeDirectory, "dist/value.d.ts"),
       "utf8",
     );
     assert.match(js, /^\/\/ Generated from src\/value\.ts\./);
@@ -71,7 +71,7 @@ test("runtime generation emits checked CommonJS and declarations deterministical
     assert.deepEqual(second.orphaned, []);
     await generateRuntime({ runtimeDirectory });
     assert.equal(
-      await readFile(join(runtimeDirectory, "value.js"), "utf8"),
+      await readFile(join(runtimeDirectory, "dist/value.js"), "utf8"),
       js,
     );
   });
@@ -85,13 +85,13 @@ test("runtime generation preserves outputs through case-only source renames", as
       join(runtimeDirectory, "src/Value.ts"),
     );
     await generateRuntime({ runtimeDirectory, write: true });
-    const files = await readdir(runtimeDirectory);
+    const files = await readdir(join(runtimeDirectory, "dist"));
     assert.ok(files.includes("Value.js"));
     assert.ok(files.includes("Value.d.ts"));
     assert.ok(!files.includes("value.js"));
     assert.ok(!files.includes("value.d.ts"));
     assert.match(
-      await readFile(join(runtimeDirectory, "Value.js"), "utf8"),
+      await readFile(join(runtimeDirectory, "dist/Value.js"), "utf8"),
       /exports\.value = 1/,
     );
     await generateRuntime({ runtimeDirectory });
@@ -102,15 +102,15 @@ test("runtime generation repairs output casing even when contents already match"
   await fixture(async (runtimeDirectory) => {
     await generateRuntime({ runtimeDirectory, write: true });
     await rename(
-      join(runtimeDirectory, "value.js"),
-      join(runtimeDirectory, "Value.js"),
+      join(runtimeDirectory, "dist/value.js"),
+      join(runtimeDirectory, "dist/Value.js"),
     );
     await assert.rejects(
       generateRuntime({ runtimeDirectory }),
       /Runtime artifacts are stale/,
     );
     await generateRuntime({ runtimeDirectory, write: true });
-    const files = await readdir(runtimeDirectory);
+    const files = await readdir(join(runtimeDirectory, "dist"));
     assert.ok(files.includes("value.js"));
     assert.ok(!files.includes("Value.js"));
     await generateRuntime({ runtimeDirectory });
@@ -126,7 +126,7 @@ test("runtime generation handles case-only parent directory renames", async () =
     );
     await generateRuntime({ runtimeDirectory, write: true });
     const unchanged = await readFile(
-      join(runtimeDirectory, "value.js"),
+      join(runtimeDirectory, "dist/value.js"),
       "utf8",
     );
     await rename(
@@ -134,13 +134,15 @@ test("runtime generation handles case-only parent directory renames", async () =
       join(runtimeDirectory, "src/Nested"),
     );
     await generateRuntime({ runtimeDirectory, write: true });
-    assert.ok((await readdir(runtimeDirectory)).includes("Nested"));
+    assert.ok(
+      (await readdir(join(runtimeDirectory, "dist"))).includes("Nested"),
+    );
     assert.match(
-      await readFile(join(runtimeDirectory, "Nested/helper.js"), "utf8"),
+      await readFile(join(runtimeDirectory, "dist/Nested/helper.js"), "utf8"),
       /exports\.helper = 42/,
     );
     assert.equal(
-      await readFile(join(runtimeDirectory, "value.js"), "utf8"),
+      await readFile(join(runtimeDirectory, "dist/value.js"), "utf8"),
       unchanged,
     );
     await generateRuntime({ runtimeDirectory });
@@ -150,10 +152,10 @@ test("runtime generation handles case-only parent directory renames", async () =
 test("runtime checking detects missing, edited, and orphaned output without repairing it", async () => {
   await fixture(async (runtimeDirectory) => {
     await generateRuntime({ runtimeDirectory, write: true });
-    const file = join(runtimeDirectory, "value.js");
+    const file = join(runtimeDirectory, "dist/value.js");
     await writeFile(file, "module.exports = {value: 99};\n");
-    await rm(join(runtimeDirectory, "value.d.ts"));
-    const orphan = join(runtimeDirectory, "retired.js");
+    await rm(join(runtimeDirectory, "dist/value.d.ts"));
+    const orphan = join(runtimeDirectory, "dist/retired.js");
     await writeFile(
       orphan,
       "// Generated from src/retired.ts.\nexports.retired = true;\n",
@@ -181,8 +183,10 @@ test("runtime checking detects missing, edited, and orphaned output without repa
 test("runtime compilation errors leave every existing artifact untouched", async () => {
   await fixture(async (runtimeDirectory) => {
     await generateRuntime({ runtimeDirectory, write: true });
-    const file = join(runtimeDirectory, "value.js");
+    const file = join(runtimeDirectory, "dist/value.js");
     const before = await readFile(file, "utf8");
+    const legacy = join(runtimeDirectory, "value.js");
+    await writeFile(legacy, before);
     await writeFile(
       join(runtimeDirectory, "src/value.ts"),
       'export const value: number = "invalid";\n',
@@ -192,8 +196,9 @@ test("runtime compilation errors leave every existing artifact untouched", async
       /not assignable/,
     );
     assert.equal(await readFile(file, "utf8"), before);
+    assert.equal(await readFile(legacy, "utf8"), before);
     const declaration = await readFile(
-      join(runtimeDirectory, "value.d.ts"),
+      join(runtimeDirectory, "dist/value.d.ts"),
       "utf8",
     );
     assert.match(declaration, /value: number/);
@@ -245,7 +250,8 @@ test("runtime sources cannot typecheck against an old generated declaration", as
 
 test("runtime generation refuses to delete handwritten orphaned modules", async () => {
   await fixture(async (runtimeDirectory) => {
-    const orphan = join(runtimeDirectory, "handwritten.js");
+    await mkdir(join(runtimeDirectory, "dist"));
+    const orphan = join(runtimeDirectory, "dist/handwritten.js");
     const contents = "exports.keep = true;\n";
     await writeFile(orphan, contents);
     await assert.rejects(
@@ -253,7 +259,7 @@ test("runtime generation refuses to delete handwritten orphaned modules", async 
       /Handwritten runtime artifact/,
     );
     assert.equal(await readFile(orphan, "utf8"), contents);
-    await assert.rejects(readFile(join(runtimeDirectory, "value.js")), {
+    await assert.rejects(readFile(join(runtimeDirectory, "dist/value.js")), {
       code: "ENOENT",
     });
   });
@@ -270,11 +276,14 @@ test("runtime generation preserves native dynamic imports and type-only modules"
       "export type Contract = { id: string };\n",
     );
     await generateRuntime({ runtimeDirectory, write: true });
-    const contents = await readFile(join(runtimeDirectory, "value.js"), "utf8");
+    const contents = await readFile(
+      join(runtimeDirectory, "dist/value.js"),
+      "utf8",
+    );
     assert.match(contents, /import\("\.\/contract\.js"\)/);
     assert.doesNotMatch(contents, /require\("\.\/contract\.js"\)/);
     assert.match(
-      await readFile(join(runtimeDirectory, "contract.d.ts"), "utf8"),
+      await readFile(join(runtimeDirectory, "dist/contract.d.ts"), "utf8"),
       /type Contract/,
     );
   });
@@ -283,8 +292,8 @@ test("runtime generation preserves native dynamic imports and type-only modules"
 test("runtime generation rejects unaccounted JSON emission without changing outputs", async () => {
   await fixture(async (runtimeDirectory) => {
     await generateRuntime({ runtimeDirectory, write: true });
-    const jsPath = join(runtimeDirectory, "value.js");
-    const declarationPath = join(runtimeDirectory, "value.d.ts");
+    const jsPath = join(runtimeDirectory, "dist/value.js");
+    const declarationPath = join(runtimeDirectory, "dist/value.d.ts");
     const before = await readFile(jsPath, "utf8");
     const declarationBefore = await readFile(declarationPath, "utf8");
     const configPath = join(runtimeDirectory, "tsconfig.json");
@@ -314,9 +323,9 @@ test("runtime generation rejects unaccounted transitive TypeScript emission", as
     );
     try {
       await generateRuntime({ runtimeDirectory, write: true });
-      const outputPath = join(runtimeDirectory, "value.js");
+      const outputPath = join(runtimeDirectory, "dist/value.js");
       const before = await readFile(outputPath, "utf8");
-      const declarationPath = join(runtimeDirectory, "value.d.ts");
+      const declarationPath = join(runtimeDirectory, "dist/value.d.ts");
       const declarationBefore = await readFile(declarationPath, "utf8");
       const configPath = join(runtimeDirectory, "tsconfig.json");
       const config = JSON.parse(await readFile(configPath, "utf8"));
@@ -370,7 +379,7 @@ test("runtime generation rejects disabled strict checks and redirected emission"
         generateRuntime({ runtimeDirectory, write: true }),
         /disable strict checks|configure outFile|requires Node16/,
       );
-      await assert.rejects(readFile(join(runtimeDirectory, "value.js")), {
+      await assert.rejects(readFile(join(runtimeDirectory, "dist/value.js")), {
         code: "ENOENT",
       });
       await assert.rejects(readFile(join(runtimeDirectory, "escaped.js")), {
@@ -420,7 +429,7 @@ test("runtime coverage follows package symlinks to reject stale declarations", a
       generateRuntime({ runtimeDirectory, write: true }),
       /must not depend on generated artifacts/,
     );
-    await assert.rejects(readFile(join(runtimeDirectory, "value.js")), {
+    await assert.rejects(readFile(join(runtimeDirectory, "dist/value.js")), {
       code: "ENOENT",
     });
   });
@@ -433,24 +442,28 @@ test("runtime generation preflights symlinked files and directories before writi
       try {
         const retained = join(outside, "retained.js");
         await writeFile(retained, "outside contents\n");
+        await mkdir(join(runtimeDirectory, "dist"));
         if (kind === "file") {
-          await symlink(retained, join(runtimeDirectory, "value.js"));
+          await symlink(retained, join(runtimeDirectory, "dist/value.js"));
         } else {
           await mkdir(join(runtimeDirectory, "src/nested"));
           await writeFile(
             join(runtimeDirectory, "src/nested/retained.ts"),
             "export const retained = true;\n",
           );
-          await symlink(outside, join(runtimeDirectory, "nested"), "dir");
+          await symlink(outside, join(runtimeDirectory, "dist/nested"), "dir");
         }
         await assert.rejects(
           generateRuntime({ runtimeDirectory, write: true }),
           /path contains a symlink/,
         );
         assert.equal(await readFile(retained, "utf8"), "outside contents\n");
-        await assert.rejects(readFile(join(runtimeDirectory, "value.d.ts")), {
-          code: "ENOENT",
-        });
+        await assert.rejects(
+          readFile(join(runtimeDirectory, "dist/value.d.ts")),
+          {
+            code: "ENOENT",
+          },
+        );
       } finally {
         await rm(outside, { recursive: true, force: true });
       }
@@ -458,129 +471,160 @@ test("runtime generation preflights symlinked files and directories before writi
   }
 });
 
-test("runtime source-overlapping outputs fail before any artifact mutation", async () => {
+test("runtime outputs cannot redirect dist into the source directory", async () => {
   await fixture(async (runtimeDirectory) => {
-    await generateRuntime({ runtimeDirectory, write: true });
-    const preservedPaths = ["value.js", "value.d.ts", "retired.js"];
-    await writeFile(
-      join(runtimeDirectory, "retired.js"),
-      "// Generated from src/retired.ts.\nexports.retired = true;\n",
+    await symlink(
+      join(runtimeDirectory, "src"),
+      join(runtimeDirectory, "dist"),
+      "dir",
     );
-    const before = await Promise.all(
-      preservedPaths.map((file) =>
-        readFile(join(runtimeDirectory, file), "utf8"),
-      ),
-    );
-    const source = "export const helper = 42;\n";
-    await mkdir(join(runtimeDirectory, "src/src"));
-    await writeFile(join(runtimeDirectory, "src/src/helper.ts"), source);
-
     for (const write of [false, true]) {
       await assert.rejects(
         generateRuntime({ runtimeDirectory, write }),
-        /source.*(?:overlap|artifact)|artifact.*(?:source|author)/i,
+        /path contains a symlink/,
       );
-      assert.deepEqual(
-        await Promise.all(
-          preservedPaths.map((file) =>
-            readFile(join(runtimeDirectory, file), "utf8"),
-          ),
-        ),
-        before,
-      );
-      assert.equal(
-        await readFile(join(runtimeDirectory, "src/src/helper.ts"), "utf8"),
-        source,
-      );
-      assert.equal(
-        await readFile(join(runtimeDirectory, "src/value.ts"), "utf8"),
-        "export const value: number = 1;\n",
-      );
-      for (const extension of ["js", "d.ts"]) {
-        await assert.rejects(
-          readFile(join(runtimeDirectory, `src/helper.${extension}`)),
-          { code: "ENOENT" },
-        );
-      }
+      assert.deepEqual(await readdir(join(runtimeDirectory, "src")), [
+        "value.ts",
+      ]);
     }
   });
 });
 
-test("runtime output overlap checks respect filesystem case aliases", async () => {
+test("generation preserves handwritten files outside dist and supports nested directories named src", async () => {
   await fixture(async (runtimeDirectory) => {
-    await generateRuntime({ runtimeDirectory, write: true });
-    const authorDirectory = await realpath(join(runtimeDirectory, "src"));
-    let aliasesAuthorDirectory = false;
-    try {
-      aliasesAuthorDirectory =
-        (await realpath(join(runtimeDirectory, "Src"))) === authorDirectory;
-    } catch (error) {
-      assert.ok(
-        error instanceof Error && "code" in error && error.code === "ENOENT",
-      );
-    }
-    const preservedPaths = ["value.js", "value.d.ts", "retired.js"];
+    const retained = join(runtimeDirectory, "retained.js");
+    await writeFile(retained, "exports.value = 42;");
+    await mkdir(join(runtimeDirectory, "src/src"));
     await writeFile(
-      join(runtimeDirectory, "retired.js"),
-      "// Generated from src/retired.ts.\nexports.retired = true;\n",
+      join(runtimeDirectory, "src/src/helper.ts"),
+      "export const helper = 42;",
     );
-    const before = await Promise.all(
-      preservedPaths.map((file) =>
-        readFile(join(runtimeDirectory, file), "utf8"),
-      ),
+    await generateRuntime({ runtimeDirectory, write: true });
+    assert.equal(await readFile(retained, "utf8"), "exports.value = 42;");
+    assert.match(
+      await readFile(join(runtimeDirectory, "dist/src/helper.js"), "utf8"),
+      /exports\.helper = 42/,
     );
-    const source = "export const helper = 42;\n";
-    await mkdir(join(runtimeDirectory, "src/Src"));
-    await writeFile(join(runtimeDirectory, "src/Src/helper.ts"), source);
+    assert.deepEqual((await readdir(join(runtimeDirectory, "src"))).sort(), [
+      "src",
+      "value.ts",
+    ]);
+  });
+});
 
-    if (!aliasesAuthorDirectory) {
-      await generateRuntime({ runtimeDirectory, write: true });
-      const directories = await readdir(runtimeDirectory);
-      assert.ok(directories.includes("src"));
-      assert.ok(directories.includes("Src"));
+test("upgrading removes only legacy outputs whose generator header matches their path", async () => {
+  await fixture(async (runtimeDirectory) => {
+    const legacy = [
+      "value.js",
+      "value.d.ts",
+      "shared/ids.js",
+      "shared/ids.d.ts",
+      "telegram/client.js",
+      "telegram/client.d.ts",
+      "domain/src/helper.js",
+      "domain/src/helper.d.ts",
+      "domain/dist/retired.js",
+    ];
+    const header = (source: string) =>
+      `// Generated from src/${source}.ts. Run npm run generate:runtime.\n`;
+    for (const dir of [
+      "shared",
+      "telegram",
+      "node_modules",
+      ".cache",
+      "domain/src/node_modules",
+      "domain/dist",
+    ]) {
+      await mkdir(join(runtimeDirectory, dir), { recursive: true });
+    }
+    for (const file of legacy) {
+      await writeFile(
+        join(runtimeDirectory, file),
+        header(file.replace(/\.(?:js|d\.ts)$/, "")),
+      );
+    }
+    const retained = {
+      "handwritten.js": "exports.keep = true;\n",
+      "shared/other.d.ts": header("shared/ids"),
+      "domain/src/handwritten.js": "exports.keep = true;\n",
+      "domain/src/node_modules/test.js": header("domain/src/node_modules/test"),
+      "telegram/copy.js": "// Generated from src/telegram/copy.ts.\n",
+      "node_modules/test.js": header("node_modules/test"),
+      ".cache/test.js": header(".cache/test"),
+      ".cache/linked.js": header("linked"),
+      ".cache/child.js": header("linked-dir/child"),
+    };
+    for (const [file, contents] of Object.entries(retained)) {
+      await writeFile(join(runtimeDirectory, file), contents);
+    }
+    await symlink(".cache/linked.js", join(runtimeDirectory, "linked.js"));
+    await symlink(".cache", join(runtimeDirectory, "linked-dir"), "dir");
+    await assert.rejects(
+      generateRuntime({ runtimeDirectory }),
+      /orphaned: domain\/src\/helper\.js/,
+    );
+    for (const file of legacy) {
       assert.match(
-        await readFile(join(runtimeDirectory, "Src/helper.js"), "utf8"),
-        /exports\.helper = 42/,
+        await readFile(join(runtimeDirectory, file), "utf8"),
+        /^\/\/ Generated/,
       );
+    }
+    const first = await generateRuntime({ runtimeDirectory, write: true });
+    assert.deepEqual(first.orphaned.sort(), legacy.sort());
+    assert.equal(
+      await readFile(join(runtimeDirectory, "linked.js"), "utf8"),
+      header("linked"),
+    );
+    for (const file of legacy) {
+      await assert.rejects(readFile(join(runtimeDirectory, file)), {
+        code: "ENOENT",
+      });
+    }
+    for (const [file, contents] of Object.entries(retained)) {
       assert.equal(
-        await readFile(join(runtimeDirectory, "src/Src/helper.ts"), "utf8"),
-        source,
+        await readFile(join(runtimeDirectory, file), "utf8"),
+        contents,
       );
-      await generateRuntime({ runtimeDirectory });
-      return;
+    }
+    assert.match(
+      await readFile(join(runtimeDirectory, "dist/value.js"), "utf8"),
+      /exports\.value = 1/,
+    );
+    assert.deepEqual(
+      (await generateRuntime({ runtimeDirectory })).orphaned,
+      [],
+    );
+  });
+});
+
+test("upgrading legacy Dist outputs preserves fresh files when Dist aliases dist", async () => {
+  await fixture(async (runtimeDirectory) => {
+    await mkdir(join(runtimeDirectory, "src/Dist"));
+    await writeFile(
+      join(runtimeDirectory, "src/Dist/value.ts"),
+      "export const nested = 2;\n",
+    );
+    await mkdir(join(runtimeDirectory, "Dist"));
+    const aliasesDist = existsSync(join(runtimeDirectory, "dist"));
+    for (const file of ["value.js", "value.d.ts"]) {
+      await writeFile(
+        join(runtimeDirectory, "Dist", file),
+        "// Generated from src/Dist/value.ts. Run npm run generate:runtime.\n",
+      );
     }
 
-    for (const write of [false, true]) {
-      await assert.rejects(
-        generateRuntime({ runtimeDirectory, write }),
-        /source.*(?:overlap|artifact)|artifact.*(?:source|author)/i,
-      );
-      assert.deepEqual(
-        await Promise.all(
-          preservedPaths.map((file) =>
-            readFile(join(runtimeDirectory, file), "utf8"),
-          ),
-        ),
-        before,
-      );
-      const directories = await readdir(runtimeDirectory);
-      assert.ok(directories.includes("src"));
-      assert.ok(!directories.includes("Src"));
-      assert.equal(
-        await realpath(join(runtimeDirectory, "src")),
-        authorDirectory,
-      );
-      assert.equal(
-        await readFile(join(runtimeDirectory, "src/Src/helper.ts"), "utf8"),
-        source,
-      );
-      for (const extension of ["js", "d.ts"]) {
-        await assert.rejects(
-          readFile(join(runtimeDirectory, `src/helper.${extension}`)),
-          { code: "ENOENT" },
-        );
-      }
-    }
+    await generateRuntime({ runtimeDirectory, write: true });
+    await generateRuntime({ runtimeDirectory });
+    assert.match(
+      await readFile(join(runtimeDirectory, "dist/value.js"), "utf8"),
+      /exports\.value = 1/,
+    );
+    assert.match(
+      await readFile(join(runtimeDirectory, "dist/Dist/value.js"), "utf8"),
+      /exports\.nested = 2/,
+    );
+    if (!aliasesDist)
+      assert.deepEqual(await readdir(join(runtimeDirectory, "Dist")), []);
   });
 });
 
@@ -595,7 +639,10 @@ test("nested source-named output directories are checked and cleaned normally", 
     assert.equal(first.sources, 2);
     assert.equal(first.outputs, 4);
     assert.match(
-      await readFile(join(runtimeDirectory, "domain/src/helper.js"), "utf8"),
+      await readFile(
+        join(runtimeDirectory, "dist/domain/src/helper.js"),
+        "utf8",
+      ),
       /exports\.helper = 42/,
     );
     await generateRuntime({ runtimeDirectory });
@@ -615,7 +662,7 @@ test("nested source-named output directories are checked and cleaned normally", 
       "domain/src/helper.js",
     ]);
     for (const file of cleaned.orphaned) {
-      await assert.rejects(readFile(join(runtimeDirectory, file)), {
+      await assert.rejects(readFile(join(runtimeDirectory, "dist", file)), {
         code: "ENOENT",
       });
     }

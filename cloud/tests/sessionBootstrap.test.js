@@ -10,11 +10,11 @@ const {
   isSessionBootstrap,
   isSessionIdentityBootstrap,
   SESSION_IDENTITY_BOOTSTRAP_MAX_RESPONSE_BYTES,
-} = require("../runtime/shared/session-bootstrap");
+} = require("@mons/shared/session-bootstrap");
 const {
   GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
-} = require("../runtime/shared/game-bootstrap");
-const { isSessionTokenResponse } = require("../runtime/shared/session-auth");
+} = require("@mons/shared/game-bootstrap");
+const { isSessionTokenResponse } = require("@mons/shared/session-auth");
 
 const session = {
   ok: true,

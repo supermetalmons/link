@@ -17,7 +17,7 @@ const typescript: typeof import("typescript") = require("typescript");
 
 const repositoryRoot = resolve(__dirname, "..");
 const sourceRoot = resolve(repositoryRoot, "src");
-const sourceExtensions = [".ts", ".tsx", ".js", ".jsx"];
+const sourceExtensions = [".ts", ".tsx", ".js", ".jsx", ".mjs"];
 type DependencyGraphKind = "runtime-static" | "all-static" | "mixed";
 type DependencyMetadata = {
   runtimeStatic: string[];
@@ -30,7 +30,11 @@ function collectSourceFiles(directory: string): string[] {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
     if (entry.isDirectory()) {
-      if (!entry.name.startsWith(".") && entry.name !== "node_modules")
+      if (
+        !entry.name.startsWith(".") &&
+        entry.name !== "node_modules" &&
+        entry.name !== "dist"
+      )
         files.push(...collectSourceFiles(path));
     } else if (sourceExtensions.includes(extname(entry.name))) {
       files.push(path);
@@ -436,10 +440,41 @@ test("game logic and UI controls keep their view boundaries", () => {
   );
 });
 
+test("imports across the portable package boundaries use public subpaths", () => {
+  const roots = ["cloud/shared", "cloud/runtime"].map(
+    (name) => resolve(repositoryRoot, name) + sep,
+  );
+  for (const area of [
+    "src",
+    "cloud/shared/src",
+    "cloud/runtime/src",
+    "cloud/workers/api",
+    "cloud/tests",
+    "cloud/admin",
+    "scripts",
+    "test",
+  ]) {
+    for (const path of collectSourceFiles(resolve(repositoryRoot, area))) {
+      for (const specifier of dependencySpecifiers(path, "mixed")) {
+        const context = `${displayPath(path)} imports ${specifier}`;
+        if (area === "src" || area === "cloud/shared/src")
+          assert.doesNotMatch(specifier, /^@mons\/runtime(?:\/|$)/, context);
+        if (!specifier.startsWith(".")) continue;
+        const target = resolve(dirname(path), specifier);
+        for (const root of roots) {
+          if (target.startsWith(root))
+            assert.ok(path.startsWith(root), context);
+        }
+      }
+    }
+  }
+});
+
 test("application and operator runtimes have no retired provider dependencies or endpoints", () => {
   const roots = [
     "src",
     "cloud/runtime",
+    "cloud/shared",
     "cloud/workers/api/src",
     "cloud/admin",
     "scripts",

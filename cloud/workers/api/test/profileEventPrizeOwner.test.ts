@@ -1,13 +1,13 @@
 import { canonicalWithdrawalFixture as withdrawalFixture } from "./canonicalWithdrawalFixture.ts";
 import { eventDocumentFixture } from "./eventCompatibilityFixture.ts";
-import type { EventPrizeAssignmentRecord } from "../../../runtime/eventReads.js";
-import type { EventCommitPlan } from "../../../runtime/eventCommands.js";
+import type { EventPrizeAssignmentRecord } from "@mons/runtime/eventReads";
+import type { EventCommitPlan } from "@mons/runtime/eventCommands";
 import { encodeEventUpdates } from "./eventLegacyFixtureCodec.ts";
 import { attachEventTestPorts } from "./eventTestPorts.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createEventBracketRuntime } from "../../../runtime/events/bracket.js";
-import type { EventOwnershipSnapshot } from "../../../runtime/events/ownership.js";
+import { createEventBracketRuntime } from "@mons/runtime/events/bracket";
+import type { EventOwnershipSnapshot } from "@mons/runtime/events/ownership";
 
 function createState(
   values: Map<string, unknown>,

@@ -6,7 +6,7 @@ import {
   resolveMatchOutcome,
   type MatchWinnerResolution,
 } from "@mons/shared/match-protocol";
-import { resolveMatchWinner } from "../../../runtime/matchOutcome.js";
+import { resolveMatchWinner } from "@mons/runtime/matchOutcome";
 import { isCompletedMatchPair } from "../../../../src/connection/matchCompletion.ts";
 import { canonicalScoreMatchPair } from "../../../../test/fixtures/completedMatchPair.mjs";
 import { completionVerdict } from "../src/matchCompletion.ts";

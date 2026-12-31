@@ -11,12 +11,12 @@ import {
 import {
   writeProcessingWithdrawal,
   writeSubmittedWithdrawal,
-} from "../../../runtime/eventPrizes/records.js";
-import { buildWithdrawalCompletion } from "../../../runtime/eventPrizeWithdrawalState.js";
+} from "@mons/runtime/eventPrizes/records";
+import { buildWithdrawalCompletion } from "@mons/runtime/eventPrizeWithdrawalState";
 import {
   LEGACY_CORE_PRIZES_EVENT_ID,
   getEventPrizeDefinitions,
-} from "../../../runtime/shared/event-prizes.js";
+} from "@mons/shared/event-prizes";
 const testEnv = env as Env & {
   TEST_EVENT_PRIZE_WITHDRAWAL_D1_MIGRATIONS: D1Migration[];
 };

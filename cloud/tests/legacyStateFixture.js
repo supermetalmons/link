@@ -38,7 +38,7 @@ const validateDecisionOutput = (input) => {
  * @template Value
  * @overload
  * @param {LegacyReference<Value>} reference
- * @param {(current: Value | null) => import("../runtime/transactions").TransactionDecision<Value>} decide
+ * @param {(current: Value | null) => import("@mons/runtime/transactions").TransactionDecision<Value>} decide
  * @returns {Promise<LegacyTransactionResult<Value, string>>}
  */
 /**

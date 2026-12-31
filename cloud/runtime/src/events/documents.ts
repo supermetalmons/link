@@ -2,7 +2,7 @@ import {
   createEventInviteDocument,
   type InviteDocument,
   type EventInviteWrite,
-} from "../shared/invite-records.js";
+} from "@mons/shared/invite-records";
 import {
   isEventRecord,
   isEventParticipantRecord,
@@ -11,7 +11,7 @@ import {
   isEventParticipants,
   isEventMatches,
   isEventRounds,
-} from "../shared/event-views.js";
+} from "@mons/shared/events";
 import type {
   EventRecord,
   EventRecordFields,
@@ -21,7 +21,7 @@ import type {
   EventMatchFields,
   EventRoundRecord,
   EventRoundFields,
-} from "../shared/event-types.js";
+} from "@mons/shared/events";
 import type { EventPrizeAssignmentRecord } from "../eventReads.js";
 
 export type EventDocument = EventRecord;

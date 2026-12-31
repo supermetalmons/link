@@ -36,19 +36,6 @@ export function isAllowedAuthOrigin(origin: string): boolean {
   }
 }
 
-export const AUTH_PATHS = new Set([
-  "/auth/identity",
-  "/auth/intents",
-  "/auth/methods/apple/verify",
-  "/auth/methods/eth/verify",
-  "/auth/methods",
-  "/auth/methods/sol/verify",
-  "/auth/methods/unlink",
-  "/auth/profile/sync",
-  "/auth/x/flows",
-  "/auth/x/flows/complete",
-]);
-
 export function getAuthCorsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("Origin")?.trim() || "";
   if (origin && !isAllowedAuthOrigin(origin)) {

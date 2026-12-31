@@ -1,7 +1,7 @@
 import { inviteDocumentFixture } from "./inviteDocumentFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EventCommand } from "../../../runtime/eventCommands.js";
+import type { EventCommand } from "@mons/runtime/eventCommands";
 import {
   eventDocumentFixture,
   eventRoundFixture,

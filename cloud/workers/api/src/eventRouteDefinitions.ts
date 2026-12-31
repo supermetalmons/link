@@ -1,29 +1,10 @@
-import type {
-  ApiPathRequest,
-  ApiPathResponse,
-  EventPath,
-  EventControlPath,
+import {
+  apiEndpoints,
+  type ApiPathRequest,
+  type ApiPathResponse,
+  type EventPath,
 } from "@mons/shared/api-contracts";
-import {
-  isToggleEventPrizeSelectionRequest,
-  type ToggleEventPrizeSelectionRequest,
-} from "@mons/shared/event-prizes";
-import {
-  isCreateEventRequest,
-  isDisqualifyEventMatchWinnersRequest,
-  isJoinEventRequest,
-  isLeaveEventRequest,
-  isPostponeEventStartRequest,
-  isRemoveEventParticipantRequest,
-  isSyncEventStateRequest,
-  type CreateEventRequest,
-  type DisqualifyEventMatchWinnersRequest,
-  type JoinEventRequest,
-  type LeaveEventRequest,
-  type PostponeEventStartRequest,
-  type RemoveEventParticipantRequest,
-  type SyncEventStateRequest,
-} from "@mons/shared/events";
+import { indexPostRoutes, isApiRequest } from "./apiRoutes.ts";
 import { normalizeRecordKey } from "@mons/shared/ids";
 import { AuthApiFailure } from "./authErrors.ts";
 import {
@@ -42,15 +23,7 @@ import {
 } from "./eventParticipation.ts";
 import type { EventGameplayRepository } from "./eventRepository.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
-type EventRequestBody =
-  | CreateEventRequest
-  | DisqualifyEventMatchWinnersRequest
-  | JoinEventRequest
-  | LeaveEventRequest
-  | PostponeEventStartRequest
-  | RemoveEventParticipantRequest
-  | SyncEventStateRequest
-  | ToggleEventPrizeSelectionRequest;
+type EventRequestBody = ApiPathRequest<"POST", EventPath>;
 
 type EventRouteContext = {
   env: Env;
@@ -73,23 +46,25 @@ export type EventRoute = {
   prepare(body: unknown): PreparedEventRoute;
 };
 
-function defineEventRoute<
-  const Path extends EventPath,
-  Body extends EventRequestBody & ApiPathRequest<"POST", NoInfer<Path>>,
->(definition: {
+function defineEventRoute<const Path extends EventPath>(definition: {
   path: Path;
-  kind: Path extends EventControlPath ? "control" : "participation";
-  parse(body: unknown): Body;
+  normalize?(
+    body: ApiPathRequest<"POST", NoInfer<Path>>,
+  ): ApiPathRequest<"POST", NoInfer<Path>>;
   handle(
-    body: Body,
+    body: ApiPathRequest<"POST", NoInfer<Path>>,
     context: EventRouteContext,
   ): Promise<ApiPathResponse<"POST", NoInfer<Path>>>;
 }): EventRoute {
+  const key = `POST ${definition.path}` as const;
   return {
     path: definition.path,
-    kind: definition.kind,
+    kind:
+      apiEndpoints[key].group === "eventControl" ? "control" : "participation",
     prepare(value) {
-      const body = definition.parse(value);
+      if (!isApiRequest(key, value))
+        throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
+      const body = definition.normalize ? definition.normalize(value) : value;
       return {
         body,
         execute: (context) => definition.handle(body, context),
@@ -98,36 +73,22 @@ function defineEventRoute<
   };
 }
 
-function validateBody<Body>(
-  body: unknown,
-  validate: (value: unknown) => value is Body,
-): Body {
-  if (!validate(body))
-    throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
-  return body;
-}
-
-export const eventRoutes: ReadonlyMap<string, EventRoute> = new Map(
+export const eventRoutes = indexPostRoutes<EventRoute>(
+  ["eventControl", "eventParticipation"],
   [
     defineEventRoute({
       path: "/events/create",
-      kind: "control",
-      parse: (body) => validateBody(body, isCreateEventRequest),
       handle: (body, { env, identity, control }) =>
         createEvent(env, identity, body, control),
     }),
     defineEventRoute({
       path: "/events/matches/winners/disqualify",
-      kind: "control",
-      parse: (body) => validateBody(body, isDisqualifyEventMatchWinnersRequest),
       handle: (body, { env, identity, control }) =>
         disqualifyEventMatchWinners(env, identity, body, control),
     }),
     defineEventRoute({
       path: "/events/participants/join",
-      kind: "participation",
-      parse(body) {
-        const value = validateBody(body, isJoinEventRequest);
+      normalize(value) {
         return { eventId: normalizeRecordKey(value.eventId) || "" };
       },
       handle: (body, { identity, repository, participation }) =>
@@ -135,9 +96,7 @@ export const eventRoutes: ReadonlyMap<string, EventRoute> = new Map(
     }),
     defineEventRoute({
       path: "/events/participants/leave",
-      kind: "participation",
-      parse(body) {
-        const value = validateBody(body, isLeaveEventRequest);
+      normalize(value) {
         return { eventId: normalizeRecordKey(value.eventId) || "" };
       },
       handle: (body, { identity, repository, participation }) =>
@@ -145,9 +104,7 @@ export const eventRoutes: ReadonlyMap<string, EventRoute> = new Map(
     }),
     defineEventRoute({
       path: "/events/participants/remove",
-      kind: "participation",
-      parse(body) {
-        const value = validateBody(body, isRemoveEventParticipantRequest);
+      normalize(value) {
         return {
           eventId: normalizeRecordKey(value.eventId) || "",
           participantProfileId:
@@ -159,24 +116,18 @@ export const eventRoutes: ReadonlyMap<string, EventRoute> = new Map(
     }),
     defineEventRoute({
       path: "/events/prize-selections/toggle",
-      kind: "participation",
-      parse: (body) => validateBody(body, isToggleEventPrizeSelectionRequest),
       handle: (body, { identity, repository, participation }) =>
         toggleEventPrizeSelection(identity, body, repository, participation),
     }),
     defineEventRoute({
       path: "/events/start/postpone",
-      kind: "control",
-      parse: (body) => validateBody(body, isPostponeEventStartRequest),
       handle: (body, { env, identity, control }) =>
         postponeEventStart(env, identity, body, control),
     }),
     defineEventRoute({
       path: "/events/state/sync",
-      kind: "control",
-      parse: (body) => validateBody(body, isSyncEventStateRequest),
       handle: (body, { env, identity, control }) =>
         syncEventState(env, identity, body, control),
     }),
-  ].map((route) => [route.path, route]),
+  ],
 );

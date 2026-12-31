@@ -34,7 +34,7 @@ import type {
   StateRepository,
   StateQuery,
 } from "../test/stateRepositoryTestTypes.ts";
-import type { EventReads } from "../../../runtime/eventReads.js";
+import type { EventReads } from "@mons/runtime/eventReads";
 import { eventReadFixture } from "../test/eventReadFixture.ts";
 import { applyEventTestMigrations } from "./eventTestMigrations.ts";
 import { applyRetiredProfileMigrations } from "./profileTestMigrations.ts";

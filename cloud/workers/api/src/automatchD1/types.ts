@@ -1,4 +1,4 @@
-import type { AutomatchRecordMap } from "../../../../runtime/automatchRecords.js";
+import type { AutomatchRecordMap } from "@mons/runtime/automatchRecords";
 import type { RecoveryScanPage } from "../recoveryScanPage.ts";
 
 export const AUTOMATCH_RECORD_TABLES = {

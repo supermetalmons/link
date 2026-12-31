@@ -1,12 +1,12 @@
-import { buildTelegramSendDesired } from "../../../runtime/telegram/desiredStateCore.js";
+import { buildTelegramSendDesired } from "@mons/runtime/telegram/desiredStateCore";
 import {
   readTelegramMessageDocument,
   readTelegramControlDocument,
-} from "../../../runtime/telegram/records.js";
-import type { TransactionDecision } from "../../../runtime/transactions.js";
+} from "@mons/runtime/telegram/records";
+import type { TransactionDecision } from "@mons/runtime/transactions";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createTelegramRepository } from "../../../runtime/telegram/repositoryCore.js";
+import { createTelegramRepository } from "@mons/runtime/telegram/repositoryCore";
 import {
   handleTelegramCommand,
   MAX_TELEGRAM_COMMAND_BODY_BYTES,

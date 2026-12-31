@@ -1,8 +1,8 @@
-import { retainEventProjectionOutbox } from "../../../runtime/eventProjectionOutboxRecords.js";
+import { retainEventProjectionOutbox } from "@mons/runtime/eventProjectionOutboxRecords";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 import type { EventStore } from "../src/eventStoreContracts.ts";
 import { recoveryScanIdentityFixture } from "./recoveryScanPageFixture.ts";
 import {

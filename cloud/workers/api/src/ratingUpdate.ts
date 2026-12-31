@@ -13,7 +13,7 @@ import {
   type RatingUpdateResponse,
 } from "@mons/shared/ratings";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
-import { TELEGRAM_AUTOMATCH_VERSION } from "../../../runtime/telegram/automatchSource.js";
+import { TELEGRAM_AUTOMATCH_VERSION } from "@mons/runtime/telegram/automatchSource";
 import { AuthApiFailure } from "./authErrors.ts";
 import { readSettlementMatchPair } from "./gameplayMatchReads.ts";
 import { buildHistoricalMatchPair } from "./historicalMatches.ts";

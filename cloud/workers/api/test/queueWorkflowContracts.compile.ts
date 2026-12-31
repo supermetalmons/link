@@ -8,13 +8,13 @@ import {
   sendQueueTasks,
   claimAndEnqueueProjectionTasks,
 } from "../src/projectionSweep.ts";
-import type { EventCommand } from "../../../runtime/eventCommands.js";
-import type { EventProgressOutboxRecord } from "../../../runtime/events.js";
+import type { EventCommand } from "@mons/runtime/eventCommands";
+import type { EventProgressOutboxRecord } from "@mons/runtime/events";
 import type {
   EventProgressDocument,
   EventProgressDeadLetter,
   RetainedEventProgressParams,
-} from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import type { EventStore } from "../src/eventStoreContracts.ts";
 import {
   buildEventProgressPlan,

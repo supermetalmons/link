@@ -8,17 +8,17 @@ const {
   storedWithdrawalMatchesIdentity,
   withdrawalStatus,
   withdrawalPlace,
-} = require("../runtime/eventPrizes/records");
+} = require("@mons/runtime/eventPrizes/records");
 const {
   createWithdrawalRecordCommands,
   persistSubmittedTransaction,
-} = require("../runtime/eventPrizes/withdrawalRepository");
+} = require("@mons/runtime/eventPrizes/withdrawalRepository");
 const {
   decideWithdrawalClaim,
-} = require("../runtime/eventPrizeWithdrawalState");
+} = require("@mons/runtime/eventPrizeWithdrawalState");
 const {
   deserializePersistedSubmittedTransaction,
-} = require("../runtime/eventPrizes/submittedTransactions");
+} = require("@mons/runtime/eventPrizes/submittedTransactions");
 const address = "11111111111111111111111111111111";
 const evidence = {
   transactionSignature: "signature",
@@ -26,11 +26,11 @@ const evidence = {
   blockhash: address,
   lastValidBlockHeight: 123,
 };
-/** @param {import("../runtime/eventPrizes/records").WithdrawalDocument | null} initial @param {() => number} [now] */
+/** @param {import("@mons/runtime/eventPrizes/records").WithdrawalDocument | null} initial @param {() => number} [now] */
 function fixture(initial, now = Date.now) {
   let current = initial;
   if (current !== null) assert.ok(readWithdrawalDocument(current));
-  /** @type {(import("../runtime/eventPrizes/records").WithdrawalDocument | null)[]} */
+  /** @type {(import("@mons/runtime/eventPrizes/records").WithdrawalDocument | null)[]} */
   const writes = [];
   const record = createWithdrawalRecordCommands(
     {

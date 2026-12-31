@@ -6,8 +6,8 @@ import {
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { EventParticipantSnapshot } from "@mons/shared/events";
-import { eventField, getEventField } from "../../../runtime/eventCommands.js";
-import type { EventOwnershipSnapshot } from "../../../runtime/events/ownership.js";
+import { eventField, getEventField } from "@mons/runtime/eventCommands";
+import type { EventOwnershipSnapshot } from "@mons/runtime/events/ownership";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import {
   assertRemovalAllowed,

@@ -1,8 +1,8 @@
 import {
   isAutomatchProfileOutboxRecord,
   type AutomatchProfileOutboxRecord,
-} from "../../../runtime/automatchRecords.js";
-import { isEventProjectionPending } from "../../../runtime/eventProjectionOutboxRecords.js";
+} from "@mons/runtime/automatchRecords";
+import { isEventProjectionPending } from "@mons/runtime/eventProjectionOutboxRecords";
 import type { HistoricalMatchDescriptor } from "./historicalMatches.ts";
 
 export type AutomatchProfileGameProjectionOutbox = Omit<

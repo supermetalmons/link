@@ -4,7 +4,7 @@ import { encodeEventUpdates } from "./eventLegacyFixtureCodec.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { telegramRepositoryFixture } from "./telegramRepositoryFixture.ts";
-import { buildSundayMonsReminder } from "../../../runtime/telegram/sundayMonsReminder.js";
+import { buildSundayMonsReminder } from "@mons/runtime/telegram/sundayMonsReminder";
 import {
   adoptSundayMonsReminderMessage,
   refreshSundayMonsReminder,

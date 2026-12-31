@@ -4,17 +4,16 @@ mons.link is a browser game backed by Cloudflare sessions, D1, SQLite Durable Ob
 
 ## Project map
 
-| Path                    | Responsibility                                                    | Runtime              |
-| ----------------------- | ----------------------------------------------------------------- | -------------------- |
-| `src/`                  | React UI, game orchestration, sessions, assets, and API clients   | Vite / browser       |
-| `test/`                 | Client behavior and contract tests                                | Node                 |
-| `cloud/runtime/src/`    | TypeScript source for portable logic and shared contracts         | Vite and Node builds |
-| `cloud/runtime/`        | Portable runtime manifest and local compiler output               | Node / CommonJS      |
-| `cloud/runtime/shared/` | `@mons/shared` package manifest and direct subpath exports        | Browser and backend  |
-| `cloud/workers/api/`    | API Worker, Durable Objects, D1 schemas, Queues, and Workflows    | Cloudflare           |
-| `cloud/tests/`          | Portable runtime behavior tests                                   | Node                 |
-| `cloud/admin/`          | Explicit canonical D1 reads and signed operator commands          | Node                 |
-| `scripts/`              | Validation, candidate releases, smokes, and maintenance operators | Node                 |
+| Path                 | Responsibility                                                    | Runtime                  |
+| -------------------- | ----------------------------------------------------------------- | ------------------------ |
+| `src/`               | React UI, game orchestration, sessions, assets, and API clients   | Vite / browser           |
+| `test/`              | Client behavior and contract tests                                | Node                     |
+| `cloud/runtime/`     | `@mons/runtime` portable backend logic                            | Worker and Node          |
+| `cloud/shared/`      | `@mons/shared` browser-safe rules and API contracts               | Browser, Worker and Node |
+| `cloud/workers/api/` | API Worker, Durable Objects, D1 schemas, Queues, and Workflows    | Cloudflare               |
+| `cloud/tests/`       | Portable runtime behavior tests                                   | Node                     |
+| `cloud/admin/`       | Explicit canonical D1 reads and signed operator commands          | Node                     |
+| `scripts/`           | Validation, candidate releases, smokes, and maintenance operators | Node                     |
 
 ## Runtime architecture
 
@@ -52,9 +51,9 @@ The Worker saves both scores and, when verified, the host color with each new or
 
 The [round cache](src/game/rematchHistory.ts) orders overlapping reads by when the browser sent them. A history request waits for a later score batch covering that round. A mismatch in points or player colors triggers a fresh read. A selection makes at most three requests, including retries for a miss and a conflicting score. Local history can stand in while a rematch is pending. When the archive arrives, the board keeps the selected move and orientation or shows the final position if the move no longer exists.
 
-The browser and Worker [replay moves in turn order](cloud/runtime/src/shared/match-replay.ts), including takebacks. Live recovery requires a saved position matching the final replay. If replay reaches a scoring win with moves left over, it accepts the result only when all remaining moves belong to the loser and the winner’s saved position matches the replay. Those extra moves stay in the original record. The Worker also checks that both saved positions occurred during replay before archiving a transition.
+The browser and Worker [replay moves in turn order](cloud/shared/src/match-replay.ts), including takebacks. Live recovery requires a saved position matching the final replay. If replay reaches a scoring win with moves left over, it accepts the result only when all remaining moves belong to the loser and the winner’s saved position matches the replay. Those extra moves stay in the original record. The Worker also checks that both saved positions occurred during replay before archiving a transition.
 
-Live play, recovery, archives and settlement share [outcome checks](cloud/runtime/src/shared/match-protocol.ts). When a win is disputed, the browser hides the provisional result. Play can resume once a newer verified position includes all acknowledged moves. If the turn is unchanged, the timer keeps its elapsed cooldown and observed deadline. An acknowledged timer claim or a surrender still requires a verified ending. If a reconnect drops confirmed moves from a finished round, the browser keeps the verified result visible while requesting a fresh snapshot.
+Live play, recovery, archives and settlement share [outcome checks](cloud/shared/src/match-protocol.ts). When a win is disputed, the browser hides the provisional result. Play can resume once a newer verified position includes all acknowledged moves. If the turn is unchanged, the timer keeps its elapsed cooldown and observed deadline. An acknowledged timer claim or a surrender still requires a verified ending. If a reconnect drops confirmed moves from a finished round, the browser keeps the verified result visible while requesting a fresh snapshot.
 
 ### Round recovery
 
@@ -147,15 +146,14 @@ Use a Node.js version matching `^24.22.0 || ^26.12.0`:
 
 ```sh
 npm ci
-npm ci --prefix cloud/runtime
 npm start
 ```
 
-Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. The API is an npm workspace installed by the root `npm ci`; run `npm run build:api` to build it. The frontend uses Vite directly because `cf build` expects a project inside the workspace. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
+Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. Root `npm ci` installs the API, admin tools, runtime and shared workspaces together. Run `npm run build:api` to build the API. The frontend uses Vite directly because `cf build` expects a project inside the workspace. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
 
-Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/runtime/src/shared/`. The frontend and API Vite servers load these sources directly. One development server per app is enough.
+Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/shared/src/`. The frontend and API Vite servers load these sources directly. One development server per app is enough.
 
-Root `npm ci` builds the local CommonJS modules and declarations used by Node. Git ignores these outputs. The root test and validation commands refresh them automatically. After editing runtime sources or switching branches, run `npm run generate:runtime` before invoking a Node script, admin tool, or browser suite directly.
+Root `npm ci` builds the local CommonJS modules and declarations used by Node. After a successful build, the generator removes legacy outputs under `cloud/runtime/` only when their full generated header matches the file path. The root checks, tests, smoke commands and package-dependent operators refresh both packages automatically. Run `npm run generate:runtime` after source edits if invoking Node directly.
 
 The `tsc` command uses TypeScript 7 through `@typescript/native`. Vite uses the TypeScript 6 compiler API in its checker thread so restarting or closing the dev server also stops the watcher. Runtime generation, linting and tests use the same API through the `typescript` import. Update both aliases together. ESLint 10 uses `@eslint/compat` for the import, React and accessibility plugins until they support its rule API directly.
 
@@ -191,7 +189,9 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 ## Package boundaries
 
-`@mons/shared` is the only local runtime package dependency at the root. Its export map defines the public subpaths for Vite and Node. Packing the shared package rebuilds the browser-safe CommonJS modules and matching declarations. TypeScript and framework declarations are development dependencies. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
+`@mons/shared` contains browser-safe rules and wire contracts. `@mons/runtime` imports those rules and provides portable backend logic to the Worker and Node tools. Import public subpaths such as `@mons/shared/events` and `@mons/runtime/eventCommands`. Add a subpath to its package's export map when another workspace needs it. Vite uses the `module` target in `src/`. Node uses the CommonJS `default` target and adjacent declarations in each workspace's ignored `dist/` directory. Packing either package runs the checked build. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
+
+The [endpoint registry](cloud/shared/src/api-contracts.ts) defines each HTTP method and path with its request, response, route group, admission policy and validation. The [Worker matcher](cloud/workers/api/src/apiRoutes.ts) extracts raw path parameters. Handlers decode them and check query values after dispatch. Choose `read` only for a read-only operation with no background work. Other ordinary requests use `operation`, including reads that can update state. `move` and `release` have dedicated admission paths. Provide a body validator for JSON commands or select `handler` when the handler must parse the body itself. Bind new route groups in the [router](cloud/workers/api/src/router.ts). Gameplay and event handlers receive checked requests and can normalize them before execution.
 
 `check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`).
 

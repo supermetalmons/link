@@ -20,7 +20,8 @@ type PackageManifest = {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   scripts?: Record<string, string>;
-  exports?: Record<string, string>;
+  exports?: Record<string, { module: string; default: string }>;
+  workspaces?: string[];
 };
 
 type WranglerConfig = {
@@ -526,7 +527,7 @@ test("package manifests preserve public scripts and deployment command vectors",
   );
   assert.equal(
     rootPackage.scripts?.["lint:runtime"],
-    'eslint "cloud/runtime/src/**/*.ts"',
+    'eslint "cloud/{runtime,shared}/src/**/*.ts"',
   );
   for (const hook of ["prebuild", "predry-run:api", "preupload:api"]) {
     assert.equal(rootPackage.scripts?.[hook], undefined, hook);
@@ -635,10 +636,14 @@ test("package manifests preserve public scripts and deployment command vectors",
   }
   assert.deepEqual(runtimePackage.scripts, {
     test: "node --experimental-strip-types --test ../tests/*.test.js",
+    prepack: "npm --prefix ../.. run generate:runtime",
   });
   assert.equal(runtimePackage.dependencies?.["firebase-admin"], undefined);
   assert.equal(adminPackage.dependencies?.["firebase-admin"], undefined);
   assert.deepEqual(adminPackage.scripts, {
+    "prerecover:telegram": "npm --prefix ../.. run generate:runtime",
+    prestart: "npm --prefix ../.. run generate:runtime",
+    "preshooting:alert": "npm --prefix ../.. run generate:runtime",
     "recover:telegram":
       "node --experimental-strip-types recoverTelegramDelivery.ts",
     start: "node --experimental-strip-types listAddresses.ts",
@@ -690,8 +695,8 @@ test("local runtime outputs stay outside Git", (t) => {
       "--others",
       "--exclude-standard",
       "--",
-      "cloud/runtime/*.js",
-      "cloud/runtime/*.d.ts",
+      "cloud/runtime/dist",
+      "cloud/shared/dist",
     ],
     { cwd: repositoryRoot, encoding: "utf8" },
   );
@@ -699,75 +704,57 @@ test("local runtime outputs stay outside Git", (t) => {
   assert.equal(files.stdout, "");
 });
 
-test("shared package preserves every direct export subpath", () => {
-  const rootPackage = readJson<PackageManifest>("package.json");
-  const runtimePackage = readJson<PackageManifest>(
-    "cloud/runtime/package.json",
-  );
-  const sharedPackage = readJson<PackageManifest>(
-    "cloud/runtime/shared/package.json",
-  );
-  const expectedExports = {
-    "./api-errors": "./api-errors.js",
-    "./appearance": "./appearance.js",
-    "./data-contract": "./data-contract.js",
-    "./api-contracts": "./api-contracts.js",
-    "./auth": "./auth.js",
-    "./event-prizes": "./event-prizes.js",
-    "./events": "./events.js",
-    "./game-bootstrap": "./game-bootstrap.js",
-    "./game-sessions": "./game-sessions.js",
-    "./game-socket": "./game-socket.js",
-    "./game-variants": "./game-variants.js",
-    "./ids": "./ids.js",
-    "./invite-metadata": "./invite-metadata.js",
-    "./invite-records": "./invite-records.js",
-    "./invite-wagers": "./invite-wagers.js",
-    "./match-protocol": "./match-protocol.js",
-    "./match-presentation": "./match-presentation.js",
-    "./match-replay": "./match-replay.js",
-    "./match-sync": "./match-sync.js",
-    "./mining": "./mining.js",
-    "./navigation": "./navigation.js",
-    "./nfts": "./nfts.js",
-    "./profile-game-projections": "./profile-game-projections.js",
-    "./profiles": "./profiles.js",
-    "./ratings": "./ratings.js",
-    "./reactions": "./reactions.js",
-    "./rematches": "./rematches.js",
-    "./session-auth": "./session-auth.js",
-    "./session-bootstrap": "./session-bootstrap.js",
-    "./solana": "./solana.js",
-    "./timers": "./timers.js",
-    "./usernames": "./usernames.js",
-    "./wagers": "./wagers.js",
-    "./x-redirect": "./x-redirect.js",
-  };
-
-  assert.equal(sharedPackage.name, "@mons/shared");
-  assert.equal(sharedPackage.private, true);
-  assert.equal(sharedPackage.type, "commonjs");
-  assert.equal(
-    sharedPackage.scripts?.prepack,
-    "npm --prefix ../../.. run generate:runtime",
-  );
-  assert.deepEqual(sharedPackage.exports, expectedExports);
-  assert.equal(
-    rootPackage.dependencies?.["@mons/shared"],
-    "file:cloud/runtime/shared",
-  );
-  assert.equal(runtimePackage.dependencies?.["@mons/shared"], "file:shared");
-
-  for (const target of Object.values(expectedExports)) {
-    const implementationPath = resolve(
-      repositoryRoot,
-      "cloud/runtime/shared",
-      target,
+test("portable workspace exports resolve to authored modules and isolated Node outputs", () => {
+  const root = readJson<PackageManifest>("package.json");
+  const { packages } = readJson<{
+    packages: Record<string, { name?: string; resolved?: string }>;
+  }>("package-lock.json");
+  for (const name of ["runtime", "shared"]) {
+    const directory = `cloud/${name}`;
+    const pkg = readJson<PackageManifest>(`${directory}/package.json`);
+    assert.ok(root.workspaces?.includes(directory));
+    assert.equal(pkg.name, `@mons/${name}`);
+    assert.deepEqual(
+      Object.keys(packages).filter((path) => packages[path]?.name === pkg.name),
+      [directory],
     );
-    const declarationPath = implementationPath.replace(/\.js$/, ".d.ts");
-    assert.equal(existsSync(implementationPath), true, implementationPath);
-    assert.equal(existsSync(declarationPath), true, declarationPath);
+    assert.equal(packages[`node_modules/${pkg.name}`]?.resolved, directory);
+    assert.equal(pkg.private, true);
+    assert.equal(pkg.type, "commonjs");
+    assert.equal(
+      pkg.scripts?.prepack,
+      "npm --prefix ../.. run generate:runtime",
+    );
+    assert.ok(pkg.exports && Object.keys(pkg.exports).length);
+    for (const [subpath, entry] of Object.entries(pkg.exports)) {
+      const key = subpath.slice(2);
+      assert.match(subpath, /^\.\/[a-zA-Z0-9/-]+$/);
+      assert.deepEqual(entry, {
+        module: `./src/${key}.ts`,
+        default: `./dist/${key}.js`,
+      });
+      const script = resolve(repositoryRoot, directory, entry.default);
+      assert.equal(require.resolve(`${pkg.name}/${key}`), script);
+      for (const file of [
+        script,
+        script.replace(/\.js$/, ".d.ts"),
+        resolve(repositoryRoot, directory, entry.module),
+      ])
+        assert.ok(existsSync(file), file);
+    }
+    for (const consumer of [
+      root,
+      readJson<PackageManifest>("cloud/workers/api/package.json"),
+      readJson<PackageManifest>("cloud/admin/package.json"),
+    ]) {
+      assert.equal(consumer.dependencies?.[`@mons/${name}`], "0.0.0");
+    }
+    assert.throws(() => require.resolve(`@mons/${name}/src/private`), {
+      code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+    });
   }
+  const runtime = readJson<PackageManifest>("cloud/runtime/package.json");
+  assert.equal(runtime.dependencies?.["@mons/shared"], "0.0.0");
 });
 
 test("API Worker preserves its runtime export surface", () => {

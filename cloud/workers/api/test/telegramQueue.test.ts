@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import {
   handleTelegramQueue,
   handleTelegramQueueMessage,

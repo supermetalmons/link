@@ -1,14 +1,14 @@
-import { isEmojiId, type EmojiId } from "./shared/appearance.js";
+import { isEmojiId, type EmojiId } from "@mons/shared/appearance";
 import {
   parseProfileGameProjectionRecord,
   type GameProjectionRecord,
   type EventProjectionRecord,
   type ProfileGameProjectionRecord,
-} from "./shared/profile-game-projections.js";
+} from "@mons/shared/profile-game-projections";
 export {
   parseProfileGameProjectionRecord,
   isProfileGameProjectionRecord,
-} from "./shared/profile-game-projections.js";
+} from "@mons/shared/profile-game-projections";
 export type ProfileGameProjectionDocument = ProfileGameProjectionRecord;
 export type GameProjectionWrite = GameProjectionRecord;
 export type EventProjectionPayloadWrite = EventProjectionRecord;

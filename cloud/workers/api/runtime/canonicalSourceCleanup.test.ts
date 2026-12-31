@@ -27,11 +27,11 @@ import { createD1EventPrizeWithdrawalStorage } from "../src/eventPrizeWithdrawal
 import { canonicalWithdrawalFixture } from "../test/canonicalWithdrawalFixture.ts";
 import { getEventPrizeDefinitions } from "@mons/shared/event-prizes";
 import { createD1TelegramRepository } from "../src/telegramD1.ts";
-import { buildTelegramSendDesired } from "../../../runtime/telegram/deliveryEngine.js";
+import { buildTelegramSendDesired } from "@mons/runtime/telegram/deliveryEngine";
 import {
   messageDocument,
   updateTelegramMessage,
-} from "../../../runtime/telegram/records.js";
+} from "@mons/runtime/telegram/records";
 
 const migrationEnv = env as Env & {
   TEST_D1_MIGRATIONS: D1Migration[];

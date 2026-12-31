@@ -1,12 +1,12 @@
 import {
   readEventProgressPending,
   type EventProgressDocument,
-} from "../../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import {
   retainEventProjectionOutbox,
   type EventProjectionOutboxDocument,
   type EventProjectionOutboxKind,
-} from "../../../../runtime/eventProjectionOutboxRecords.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
 import {
   EventD1Failure,
   type EventRow,
@@ -16,7 +16,7 @@ import {
 import type {
   EventJsonRecord,
   EventPrizeAssignmentRecord,
-} from "../../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 import {
   isEventPrizeId,
   isEventPrizeAssignmentWireRecord,

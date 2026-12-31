@@ -3,13 +3,11 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { event: eventFixture } = require("./fixtures/canonicalEvents");
-const { createSeededRandom } = require("../runtime/shared/ids");
-const {
-  LEGACY_CORE_PRIZES_EVENT_ID,
-} = require("../runtime/shared/event-prizes");
+const { createSeededRandom } = require("@mons/shared/ids");
+const { LEGACY_CORE_PRIZES_EVENT_ID } = require("@mons/shared/event-prizes");
 const {
   buildScheduledEventDueUpdatesCore: buildTypedScheduledEventDueUpdatesCore,
-} = require("../runtime/events/startTransitionCore");
+} = require("@mons/runtime/events/startTransitionCore");
 
 const {
   encodeEventUpdates,
@@ -20,7 +18,7 @@ const buildScheduledEventDueUpdatesCore = async (input) => {
   return { ...result, updates: encodeEventUpdates(result.updates) };
 };
 
-/** @param {number} index @returns {import("../runtime/shared/events").EventParticipantRecord} */
+/** @param {number} index @returns {import("@mons/shared/events").EventParticipantRecord} */
 const createParticipant = (index) => ({
   profileId: `profile-${index}`,
   loginUid: `login-${index}`,
@@ -51,10 +49,10 @@ const createEvent = (count) =>
   });
 
 /**
- * @typedef {import("../runtime/events/ownership").EventOwnershipSnapshot} OwnershipSnapshot
+ * @typedef {import("@mons/runtime/events/ownership").EventOwnershipSnapshot} OwnershipSnapshot
  * @typedef {{[Field in keyof OwnershipSnapshot]: OwnershipSnapshot[Field] extends ReadonlyMap<infer Key, infer Value> ? Map<Key, Value> : never}} MutableOwnership
  */
-/** @param {import("../runtime/shared/events").EventRecord} event @param {{canonicalProfileIds?: Record<string, string | null>, loginOwners?: Record<string, string | null>}} [options] */
+/** @param {import("@mons/shared/events").EventRecord} event @param {{canonicalProfileIds?: Record<string, string | null>, loginOwners?: Record<string, string | null>}} [options] */
 const ownershipSnapshot = (
   event,
   { canonicalProfileIds = {}, loginOwners = {} } = {},
@@ -130,7 +128,7 @@ const transition = (count) => {
   });
 };
 
-/** @param {import("../runtime/shared/events").EventRecord} event @param {Record<string, string>} prizeSelections @param {OwnershipSnapshot | null} snapshot */
+/** @param {import("@mons/shared/events").EventRecord} event @param {Record<string, string>} prizeSelections @param {OwnershipSnapshot | null} snapshot */
 const prizeTransition = (event, prizeSelections, snapshot) =>
   buildScheduledEventDueUpdatesCore({
     eventId: LEGACY_CORE_PRIZES_EVENT_ID,

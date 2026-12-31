@@ -1,16 +1,315 @@
 {
-  "name": "mons-cloud-runtime",
+  "name": "@mons/runtime",
   "type": "commonjs",
   "description": "portable cloud runtime modules for mons",
   "scripts": {
-    "test": "node --experimental-strip-types --test ../tests/*.test.js"
+    "test": "node --experimental-strip-types --test ../tests/*.test.js",
+    "prepack": "npm --prefix ../.. run generate:runtime"
   },
   "engines": {
     "node": "^22.13.0 || >=24.0.0"
   },
   "dependencies": {
-    "@mons/shared": "file:shared",
+    "@metaplex-foundation/mpl-bubblegum": "^6.0.0",
+    "@metaplex-foundation/mpl-core": "^1.10.0",
+    "@metaplex-foundation/umi": "^1.6.0",
+    "@metaplex-foundation/umi-bundle-defaults": "^1.6.0",
+    "@mons/shared": "0.0.0",
     "mons-rules": "0.4.14"
   },
-  "private": true
+  "private": true,
+  "version": "0.0.0",
+  "devDependencies": {
+    "@metaplex-foundation/digital-asset-standard-api": "2.1.1"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "exports": {
+    "./application-fence": {
+      "module": "./src/application-fence.ts",
+      "default": "./dist/application-fence.js"
+    },
+    "./automatchRecords": {
+      "module": "./src/automatchRecords.ts",
+      "default": "./dist/automatchRecords.js"
+    },
+    "./eventCommandCodec": {
+      "module": "./src/eventCommandCodec.ts",
+      "default": "./dist/eventCommandCodec.js"
+    },
+    "./eventCommands": {
+      "module": "./src/eventCommands.ts",
+      "default": "./dist/eventCommands.js"
+    },
+    "./eventLeases": {
+      "module": "./src/eventLeases.ts",
+      "default": "./dist/eventLeases.js"
+    },
+    "./eventPrizeAwards": {
+      "module": "./src/eventPrizeAwards.ts",
+      "default": "./dist/eventPrizeAwards.js"
+    },
+    "./eventPrizeProjectionState": {
+      "module": "./src/eventPrizeProjectionState.ts",
+      "default": "./dist/eventPrizeProjectionState.js"
+    },
+    "./eventPrizeWithdrawalState": {
+      "module": "./src/eventPrizeWithdrawalState.ts",
+      "default": "./dist/eventPrizeWithdrawalState.js"
+    },
+    "./eventPrizes/assets": {
+      "module": "./src/eventPrizes/assets.ts",
+      "default": "./dist/eventPrizes/assets.js"
+    },
+    "./eventPrizes/assignmentValidation": {
+      "module": "./src/eventPrizes/assignmentValidation.ts",
+      "default": "./dist/eventPrizes/assignmentValidation.js"
+    },
+    "./eventPrizes/errors": {
+      "module": "./src/eventPrizes/errors.ts",
+      "default": "./dist/eventPrizes/errors.js"
+    },
+    "./eventPrizes/projectionReconciliation": {
+      "module": "./src/eventPrizes/projectionReconciliation.ts",
+      "default": "./dist/eventPrizes/projectionReconciliation.js"
+    },
+    "./eventPrizes/records": {
+      "module": "./src/eventPrizes/records.ts",
+      "default": "./dist/eventPrizes/records.js"
+    },
+    "./eventPrizes/solana": {
+      "module": "./src/eventPrizes/solana.ts",
+      "default": "./dist/eventPrizes/solana.js"
+    },
+    "./eventPrizes/solanaTypes": {
+      "module": "./src/eventPrizes/solanaTypes.ts",
+      "default": "./dist/eventPrizes/solanaTypes.js"
+    },
+    "./eventPrizes/storage": {
+      "module": "./src/eventPrizes/storage.ts",
+      "default": "./dist/eventPrizes/storage.js"
+    },
+    "./eventPrizes/submissionRecovery": {
+      "module": "./src/eventPrizes/submissionRecovery.ts",
+      "default": "./dist/eventPrizes/submissionRecovery.js"
+    },
+    "./eventPrizes/submittedTransactions": {
+      "module": "./src/eventPrizes/submittedTransactions.ts",
+      "default": "./dist/eventPrizes/submittedTransactions.js"
+    },
+    "./eventPrizes/types": {
+      "module": "./src/eventPrizes/types.ts",
+      "default": "./dist/eventPrizes/types.js"
+    },
+    "./eventPrizes/withdrawalOrchestrator": {
+      "module": "./src/eventPrizes/withdrawalOrchestrator.ts",
+      "default": "./dist/eventPrizes/withdrawalOrchestrator.js"
+    },
+    "./eventPrizes/withdrawalRepository": {
+      "module": "./src/eventPrizes/withdrawalRepository.ts",
+      "default": "./dist/eventPrizes/withdrawalRepository.js"
+    },
+    "./eventProfileGameProjectionCore": {
+      "module": "./src/eventProfileGameProjectionCore.ts",
+      "default": "./dist/eventProfileGameProjectionCore.js"
+    },
+    "./eventProgressRecords": {
+      "module": "./src/eventProgressRecords.ts",
+      "default": "./dist/eventProgressRecords.js"
+    },
+    "./eventProjectionOutboxRecords": {
+      "module": "./src/eventProjectionOutboxRecords.ts",
+      "default": "./dist/eventProjectionOutboxRecords.js"
+    },
+    "./eventReads": {
+      "module": "./src/eventReads.ts",
+      "default": "./dist/eventReads.js"
+    },
+    "./eventTransitionRecords": {
+      "module": "./src/eventTransitionRecords.ts",
+      "default": "./dist/eventTransitionRecords.js"
+    },
+    "./events": {
+      "module": "./src/events.ts",
+      "default": "./dist/events.js"
+    },
+    "./events/bracket": {
+      "module": "./src/events/bracket.ts",
+      "default": "./dist/events/bracket.js"
+    },
+    "./events/documents": {
+      "module": "./src/events/documents.ts",
+      "default": "./dist/events/documents.js"
+    },
+    "./events/eventProjectionModel": {
+      "module": "./src/events/eventProjectionModel.ts",
+      "default": "./dist/events/eventProjectionModel.js"
+    },
+    "./events/gameProjectionModel": {
+      "module": "./src/events/gameProjectionModel.ts",
+      "default": "./dist/events/gameProjectionModel.js"
+    },
+    "./events/lockManagerCore": {
+      "module": "./src/events/lockManagerCore.ts",
+      "default": "./dist/events/lockManagerCore.js"
+    },
+    "./events/model": {
+      "module": "./src/events/model.ts",
+      "default": "./dist/events/model.js"
+    },
+    "./events/ownership": {
+      "module": "./src/events/ownership.ts",
+      "default": "./dist/events/ownership.js"
+    },
+    "./events/participants": {
+      "module": "./src/events/participants.ts",
+      "default": "./dist/events/participants.js"
+    },
+    "./events/scheduling": {
+      "module": "./src/events/scheduling.ts",
+      "default": "./dist/events/scheduling.js"
+    },
+    "./events/startTransitionCore": {
+      "module": "./src/events/startTransitionCore.ts",
+      "default": "./dist/events/startTransitionCore.js"
+    },
+    "./events/syncTransitions": {
+      "module": "./src/events/syncTransitions.ts",
+      "default": "./dist/events/syncTransitions.js"
+    },
+    "./gameSessionChanges": {
+      "module": "./src/gameSessionChanges.ts",
+      "default": "./dist/gameSessionChanges.js"
+    },
+    "./login-match-discovery": {
+      "module": "./src/login-match-discovery.ts",
+      "default": "./dist/login-match-discovery.js"
+    },
+    "./matchOutcome": {
+      "module": "./src/matchOutcome.ts",
+      "default": "./dist/matchOutcome.js"
+    },
+    "./profileGameProjectionRecords": {
+      "module": "./src/profileGameProjectionRecords.ts",
+      "default": "./dist/profileGameProjectionRecords.js"
+    },
+    "./profileGamesProjectionCore": {
+      "module": "./src/profileGamesProjectionCore.ts",
+      "default": "./dist/profileGamesProjectionCore.js"
+    },
+    "./profileLinkProjectionCore": {
+      "module": "./src/profileLinkProjectionCore.ts",
+      "default": "./dist/profileLinkProjectionCore.js"
+    },
+    "./profileMergeTargets": {
+      "module": "./src/profileMergeTargets.ts",
+      "default": "./dist/profileMergeTargets.js"
+    },
+    "./telegram/automatchSource": {
+      "module": "./src/telegram/automatchSource.ts",
+      "default": "./dist/telegram/automatchSource.js"
+    },
+    "./telegram/client": {
+      "module": "./src/telegram/client.ts",
+      "default": "./dist/telegram/client.js"
+    },
+    "./telegram/deliveryControl": {
+      "module": "./src/telegram/deliveryControl.ts",
+      "default": "./dist/telegram/deliveryControl.js"
+    },
+    "./telegram/deliveryEngine": {
+      "module": "./src/telegram/deliveryEngine.ts",
+      "default": "./dist/telegram/deliveryEngine.js"
+    },
+    "./telegram/deliveryPolicy": {
+      "module": "./src/telegram/deliveryPolicy.ts",
+      "default": "./dist/telegram/deliveryPolicy.js"
+    },
+    "./telegram/deliveryRecovery": {
+      "module": "./src/telegram/deliveryRecovery.ts",
+      "default": "./dist/telegram/deliveryRecovery.js"
+    },
+    "./telegram/deliveryRetryCoordinator": {
+      "module": "./src/telegram/deliveryRetryCoordinator.ts",
+      "default": "./dist/telegram/deliveryRetryCoordinator.js"
+    },
+    "./telegram/deliveryRetryTypes": {
+      "module": "./src/telegram/deliveryRetryTypes.ts",
+      "default": "./dist/telegram/deliveryRetryTypes.js"
+    },
+    "./telegram/deliveryState": {
+      "module": "./src/telegram/deliveryState.ts",
+      "default": "./dist/telegram/deliveryState.js"
+    },
+    "./telegram/deliveryTypes": {
+      "module": "./src/telegram/deliveryTypes.ts",
+      "default": "./dist/telegram/deliveryTypes.js"
+    },
+    "./telegram/desiredStateCore": {
+      "module": "./src/telegram/desiredStateCore.ts",
+      "default": "./dist/telegram/desiredStateCore.js"
+    },
+    "./telegram/eventPrizeAnnouncement": {
+      "module": "./src/telegram/eventPrizeAnnouncement.ts",
+      "default": "./dist/telegram/eventPrizeAnnouncement.js"
+    },
+    "./telegram/eventProjectionCore": {
+      "module": "./src/telegram/eventProjectionCore.ts",
+      "default": "./dist/telegram/eventProjectionCore.js"
+    },
+    "./telegram/eventProjectionRecords": {
+      "module": "./src/telegram/eventProjectionRecords.ts",
+      "default": "./dist/telegram/eventProjectionRecords.js"
+    },
+    "./telegram/messageProjectionRecords": {
+      "module": "./src/telegram/messageProjectionRecords.ts",
+      "default": "./dist/telegram/messageProjectionRecords.js"
+    },
+    "./telegram/projectionCore": {
+      "module": "./src/telegram/projectionCore.ts",
+      "default": "./dist/telegram/projectionCore.js"
+    },
+    "./telegram/queueBridge": {
+      "module": "./src/telegram/queueBridge.ts",
+      "default": "./dist/telegram/queueBridge.js"
+    },
+    "./telegram/recordCodec": {
+      "module": "./src/telegram/recordCodec.ts",
+      "default": "./dist/telegram/recordCodec.js"
+    },
+    "./telegram/records": {
+      "module": "./src/telegram/records.ts",
+      "default": "./dist/telegram/records.js"
+    },
+    "./telegram/repositoryCore": {
+      "module": "./src/telegram/repositoryCore.ts",
+      "default": "./dist/telegram/repositoryCore.js"
+    },
+    "./telegram/retryRecords": {
+      "module": "./src/telegram/retryRecords.ts",
+      "default": "./dist/telegram/retryRecords.js"
+    },
+    "./telegram/sundayMonsReminder": {
+      "module": "./src/telegram/sundayMonsReminder.ts",
+      "default": "./dist/telegram/sundayMonsReminder.js"
+    },
+    "./telegram/taskIdentity": {
+      "module": "./src/telegram/taskIdentity.ts",
+      "default": "./dist/telegram/taskIdentity.js"
+    },
+    "./telegramDisplay": {
+      "module": "./src/telegramDisplay.ts",
+      "default": "./dist/telegramDisplay.js"
+    },
+    "./telegramEmojiData": {
+      "module": "./src/telegramEmojiData.ts",
+      "default": "./dist/telegramEmojiData.js"
+    },
+    "./transactions": {
+      "module": "./src/transactions.ts",
+      "default": "./dist/transactions.js"
+    }
+  }
 }

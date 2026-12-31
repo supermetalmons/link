@@ -170,6 +170,7 @@ test("progress domain command values stay distinct from private raw persistence 
 
 const boundaryDirectories = [
   "cloud/runtime/src",
+  "cloud/shared/src",
   "cloud/workers/api/src",
   "src/connection",
   "src/services",
@@ -283,7 +284,7 @@ test("progress persistence reads use explicit canonical parsers", () => {
       if (
         !node.moduleSpecifier ||
         !ts.isStringLiteral(node.moduleSpecifier) ||
-        !node.moduleSpecifier.text.endsWith("/eventProgressRecords.js")
+        !/\/eventProgressRecords(?:\.js)?$/.test(node.moduleSpecifier.text)
       )
         continue;
       if (ts.isExportDeclaration(node)) {
@@ -316,6 +317,7 @@ test("progress persistence reads use explicit canonical parsers", () => {
       actualImports.push(file);
     }
   }
+  assert.ok(actualImports.includes("cloud/runtime/src/eventCommandCodec.ts"));
   assert.ok(
     actualImports.includes("cloud/workers/api/src/eventProgressRecoveryD1.ts"),
   );

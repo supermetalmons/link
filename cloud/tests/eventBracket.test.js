@@ -18,7 +18,7 @@ const {
   recomputeRoundStatuses,
   setMatchSlotBlocked,
   setMatchSlotParticipant,
-} = require("../runtime/events/bracket");
+} = require("@mons/runtime/events/bracket");
 
 /** @param {string} profileId @param {number} joinedAtMs */
 const participant = (profileId, joinedAtMs) =>
@@ -32,11 +32,11 @@ const participant = (profileId, joinedAtMs) =>
   });
 
 /**
- * @typedef {import("../runtime/events/ownership").EventOwnershipSnapshot} OwnershipSnapshot
+ * @typedef {import("@mons/runtime/events/ownership").EventOwnershipSnapshot} OwnershipSnapshot
  * @typedef {{[Field in keyof OwnershipSnapshot]: OwnershipSnapshot[Field] extends ReadonlyMap<infer Key, infer Value> ? Map<Key, Value> : never}} MutableOwnership
- * @typedef {import("./fixtures/canonicalEvents").PrizeInput & Omit<Parameters<import("../runtime/events/bracket").EventBracketRuntime["resolveEventPrizeAssignments"]>[0], "event" | "rounds" | "participantsById" | "thirdPlaceMatch">} PrizeFixtureInput
+ * @typedef {import("./fixtures/canonicalEvents").PrizeInput & Omit<Parameters<import("@mons/runtime/events/bracket").EventBracketRuntime["resolveEventPrizeAssignments"]>[0], "event" | "rounds" | "participantsById" | "thirdPlaceMatch">} PrizeFixtureInput
  */
-/** @param {Record<string, import("../runtime/shared/events").EventParticipantRecord>} participantsById @param {{canonicalProfileIds?: Record<string, string | null>, loginOwners?: Record<string, string | null>}} [options] */
+/** @param {Record<string, import("@mons/shared/events").EventParticipantRecord>} participantsById @param {{canonicalProfileIds?: Record<string, string | null>, loginOwners?: Record<string, string | null>}} [options] */
 const ownershipSnapshot = (
   participantsById,
   { canonicalProfileIds = {}, loginOwners = {} } = {},
@@ -95,7 +95,7 @@ const ownershipSnapshot = (
   };
 };
 
-/** @param {Record<string, import("../runtime/eventReads").EventPrizeAssignmentRecord>} assignments @param {string} place */
+/** @param {Record<string, import("@mons/runtime/eventReads").EventPrizeAssignmentRecord>} assignments @param {string} place */
 function award(assignments, place) {
   const value = assignments[place];
   assert.ok(value);
@@ -194,7 +194,7 @@ test("round status and participant state derivation preserve elimination order",
     { status: "host", winnerProfileId: "p3", loserProfileId: "p4" },
     nowMs - 1,
   );
-  /** @type {Record<"0" | "1", import("../runtime/shared/events").EventRoundRecord>} */
+  /** @type {Record<"0" | "1", import("@mons/shared/events").EventRoundRecord>} */
   const rounds = {
     0: {
       roundIndex: 0,
@@ -294,7 +294,7 @@ test("rejects a later-round invite when its participants have merged", async () 
   const final = createEmptyEventMatch("1_0");
   setMatchSlotParticipant(final, "host", participantsById.p1);
   setMatchSlotParticipant(final, "guest", participantsById.p2);
-  /** @type {import("../runtime/eventCommands").EventCommitPlan} */
+  /** @type {import("@mons/runtime/eventCommands").EventCommitPlan} */
   const inviteUpdates = [];
   const runtime = createEventBracketRuntime({
     buildRandomGameSeed: async () => ({
@@ -334,7 +334,7 @@ test("rejects a later-round invite when a stored login owns another profile", as
   const final = createEmptyEventMatch("1_0");
   setMatchSlotParticipant(final, "host", participantsById.p1);
   setMatchSlotParticipant(final, "guest", participantsById.p2);
-  /** @type {import("../runtime/eventCommands").EventCommitPlan} */
+  /** @type {import("@mons/runtime/eventCommands").EventCommitPlan} */
   const inviteUpdates = [];
   const runtime = createEventBracketRuntime({
     buildRandomGameSeed: async () => ({
@@ -400,7 +400,7 @@ test("prize placement follows final and third-place results and rejects a disqua
     p3: participant("p3", 3),
     p4: participant("p4", 4),
   };
-  /** @type {Partial<import("../runtime/shared/events").EventMatchFields>} */
+  /** @type {Partial<import("@mons/shared/events").EventMatchFields>} */
   const final = {
     status: "host",
     hostProfileId: "p1",
@@ -614,7 +614,7 @@ test("prize assignment ignores an unplaced participant merged into the winner", 
 
 test("prize projection accepts an unplaced participant merged into the winner", async () => {
   const eventId = "NN3eRzoZo80";
-  /** @type {{path: string, value: import("../runtime/eventReads").EventPrizeAssignmentRecord | null | undefined}[]} */
+  /** @type {{path: string, value: import("@mons/runtime/eventReads").EventPrizeAssignmentRecord | null | undefined}[]} */
   const projected = [];
   const runtime = createEventBracketRuntime({
     state: {

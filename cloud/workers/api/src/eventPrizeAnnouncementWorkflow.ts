@@ -1,6 +1,6 @@
-import type { EventProgressDocument } from "../../../runtime/eventProgressRecords.js";
+import type { EventProgressDocument } from "@mons/runtime/eventProgressRecords";
 import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
-import { EVENT_PRIZE_ANNOUNCEMENT_GRACE_MS } from "../../../runtime/telegram/eventPrizeAnnouncement.js";
+import { EVENT_PRIZE_ANNOUNCEMENT_GRACE_MS } from "@mons/runtime/telegram/eventPrizeAnnouncement";
 import {
   parseEventProgressOutbox,
   parseEventProgressParams,

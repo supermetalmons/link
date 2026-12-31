@@ -29,7 +29,7 @@ test(
       await rm(cacheDir, { recursive: true, force: true });
     });
     const runtimeSource = normalizePath(resolve(root, "../../runtime/src"));
-    const runtimeModule = `${runtimeSource}/shared/data-contract.ts`;
+    const runtimeModule = `${normalizePath(resolve(root, "../../shared/src"))}/data-contract.ts`;
     const workerEntry = normalizePath(resolve(root, "src/index.ts"));
     let releasePath = "/review-before";
     async function startServer() {
@@ -58,10 +58,11 @@ test(
             name: "runtime-reload-fixture",
             enforce: "pre",
             transform(code, id) {
-              if (id.startsWith(`${runtimeSource}/`)) sources.add(id);
+              if (id === runtimeModule || id.startsWith(`${runtimeSource}/`))
+                sources.add(id);
               if (id === workerEntry)
                 return `${code}
-                  import { loadSolanaDependencies } from "../../../runtime/eventPrizes/solana.js";
+                  import { loadSolanaDependencies } from "@mons/runtime/eventPrizes/solana";
                   loadSolanaDependencies("core");
                   loadSolanaDependencies("compressed");`;
               if (id !== runtimeModule) return;

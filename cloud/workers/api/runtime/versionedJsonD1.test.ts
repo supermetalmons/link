@@ -1,6 +1,6 @@
 import { applyCanonicalTestMigrations } from "./canonicalTestMigrations.ts";
 import { canonicalWithdrawalFixture } from "../test/canonicalWithdrawalFixture.ts";
-import { readTelegramMessageDocument } from "../../../runtime/telegram/records.js";
+import { readTelegramMessageDocument } from "@mons/runtime/telegram/records";
 import { createWithdrawalStorageFixture as createD1EventPrizeWithdrawalStore } from "../test/withdrawalStorageFixture.ts";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";

@@ -1,7 +1,7 @@
 import {
   createProjectionProfile,
   type ProjectionProfileDocument,
-} from "../../../runtime/profileGameProjectionRecords.js";
+} from "@mons/runtime/profileGameProjectionRecords";
 import {
   createEventProfileGameProjectionState,
   type EventProfileGameProjectionState,
@@ -14,7 +14,7 @@ import {
   type EventProfileGameProjectionRepository,
   type EventProjectionSourceFence,
   type EventProjectionWrite,
-} from "../../../runtime/eventProfileGameProjectionCore.js";
+} from "@mons/runtime/eventProfileGameProjectionCore";
 import {
   createProfileGamesProjectionCore,
   type ProfileGamesProjectionRepository,
@@ -22,7 +22,7 @@ import {
   type ProjectionWrite,
   type RecomputeInviteProjectionOptions,
   type RecomputeInviteProjectionResult,
-} from "../../../runtime/profileGamesProjectionCore.js";
+} from "@mons/runtime/profileGamesProjectionCore";
 import {
   createGameplayRepository,
   type GameplayRepository,

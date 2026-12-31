@@ -9,18 +9,18 @@ const {
   getSundayMonsReminderLeadMs,
   isSundayMonsReminderEvent,
   isSundayMonsReminderLeadMs,
-} = require("../runtime/telegram/sundayMonsReminder");
+} = require("@mons/runtime/telegram/sundayMonsReminder");
 const {
   buildEventPrizeAnnouncement,
   isEventPrizeAnnouncementEvent,
-} = require("../runtime/telegram/eventPrizeAnnouncement");
+} = require("@mons/runtime/telegram/eventPrizeAnnouncement");
 const {
   AUTOMATCH_WAITING_EMOJI_ID,
   getTelegramEmojiTag,
-} = require("../runtime/telegramDisplay");
+} = require("@mons/runtime/telegramDisplay");
 const {
   renderUpcomingMessage,
-} = require("../runtime/telegram/eventProjectionCore");
+} = require("@mons/runtime/telegram/eventProjectionCore");
 
 const PRIZE_EVENT_ID = "z3oj52Iiime";
 const NO_PRIZES_EVENT_ID = "sunday-no-prizes";

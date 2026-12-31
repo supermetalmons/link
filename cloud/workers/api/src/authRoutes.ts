@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiRequest, ApiResponse } from "@mons/shared/api-contracts";
 import { normalizeAuthMethod } from "@mons/shared/auth";
 import { base64url } from "jose";
@@ -76,12 +77,6 @@ function toRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-function assertMethod(request: Request, expected: string): void {
-  if (request.method !== expected) {
-    throw new AuthApiFailure(405, "method-not-allowed", "method-not-allowed");
-  }
 }
 
 async function parseBody(request: Request): Promise<Record<string, unknown>> {
@@ -271,11 +266,10 @@ export async function handleAuthRoute(
     const origin = corsHeaders["Access-Control-Allow-Origin"];
     if (origin) corsHeaders["Timing-Allow-Origin"] = origin;
     const pathname = new URL(request.url).pathname;
-    const expectedMethod =
-      pathname === "/auth/methods" || pathname === "/auth/identity"
-        ? "GET"
-        : "POST";
-    assertMethod(request, expectedMethod);
+    const route = matchApiPath(pathname, "auth");
+    if (!route) throw new AuthApiFailure(404, "not-found", "not-found");
+    if (!route.methods.has(request.method))
+      throw new AuthApiFailure(405, "method-not-allowed", "method-not-allowed");
     const identity = await (
       dependencies.verifyIdentity || verifySessionRequest
     )(request, env, ctx);

@@ -1,14 +1,14 @@
 import {
   isAutomatchTelegramOutboxRecord,
   type AutomatchTelegramOutboxRecord,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import {
   isEventProjectionPending,
   type EventTelegramProjectionRequest,
-} from "../../../runtime/eventProjectionOutboxRecords.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
 
 export const EVENT_TELEGRAM_PROJECTION_SCHEMA_VERSION = 1;
-export type { EventTelegramProjectionRequest } from "../../../runtime/eventProjectionOutboxRecords.js";
+export type { EventTelegramProjectionRequest } from "@mons/runtime/eventProjectionOutboxRecords";
 
 export function parseAutomatchTelegramProjectionOutbox(
   value: unknown,

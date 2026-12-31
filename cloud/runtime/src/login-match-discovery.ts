@@ -1,4 +1,4 @@
-import { isSafeRecordKey } from "./ids.js";
+import { isSafeRecordKey } from "@mons/shared/ids";
 
 export type MatchDiscoveryResolution = "resolved" | "missing" | "ambiguous";
 

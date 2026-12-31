@@ -7,19 +7,19 @@ const {
   buildTelegramDeleteDesired,
   buildTelegramEditDesired,
   buildTelegramSendDesired,
-} = require("../runtime/telegram/desiredStateCore");
+} = require("@mons/runtime/telegram/desiredStateCore");
 const {
   createTelegramDeliveryEngine,
   createTelegramLocalRetryBarrier,
-} = require("../runtime/telegram/deliveryEngine");
+} = require("@mons/runtime/telegram/deliveryEngine");
 const {
   createTelegramRepository,
-} = require("../runtime/telegram/repositoryCore");
+} = require("@mons/runtime/telegram/repositoryCore");
 const { runStateDecisionTransaction } = require("./legacyStateFixture");
 const {
   readTelegramMessageDocument,
   readTelegramControlDocument,
-} = require("../runtime/telegram/recordCodec");
+} = require("@mons/runtime/telegram/recordCodec");
 /**
  * @template Document
  * @param {unknown} value
@@ -208,7 +208,7 @@ const sendDesired = () =>
     sourceRevision: "waiting-1",
   });
 
-/** @param {{database: ReturnType<typeof createColdDatabase>, client: import("../runtime/telegram/client").TelegramClient, now?: () => number}} input */
+/** @param {{database: ReturnType<typeof createColdDatabase>, client: import("@mons/runtime/telegram/client").TelegramClient, now?: () => number}} input */
 const createEngine = ({ database, client, now = () => 10_000 }) => {
   const repository = createMemoryRepository(database);
   return createTelegramDeliveryEngine({

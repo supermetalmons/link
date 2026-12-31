@@ -6,8 +6,8 @@ import {
 import {
   isEventMutation,
   eventCommandIdentity,
-} from "../../../runtime/eventCommands.js";
-import type { EventCommand } from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
+import type { EventCommand } from "@mons/runtime/eventCommands";
 import type { EventCommitOptions, EventStore } from "./eventStoreContracts.ts";
 import type { MatchStatePort } from "./repositoryContracts.ts";
 import {

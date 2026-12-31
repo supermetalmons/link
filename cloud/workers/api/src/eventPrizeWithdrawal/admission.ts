@@ -6,7 +6,7 @@ import {
   withdrawalLeaseId,
   withdrawalResponseFields,
   type WithdrawalDocument,
-} from "../../../../runtime/eventPrizes/records.js";
+} from "@mons/runtime/eventPrizes/records";
 import {
   getEventPrizeDefinition,
   isEventPrizeStandard,
@@ -24,14 +24,14 @@ import {
   isWithdrawalRecordForPrize,
   isWithdrawalRecordOwnedByRequest,
   normalizeSolanaAddress,
-} from "../../../../runtime/eventPrizeWithdrawalState.js";
-import { EventPrizeWithdrawalError } from "../../../../runtime/eventPrizes/errors.js";
-import { attemptCompletedWithdrawalProjectionReconciliation } from "../../../../runtime/eventPrizes/projectionReconciliation.js";
-import { validatePrizeAssignment } from "../../../../runtime/eventPrizes/assignmentValidation.js";
+} from "@mons/runtime/eventPrizeWithdrawalState";
+import { EventPrizeWithdrawalError } from "@mons/runtime/eventPrizes/errors";
+import { attemptCompletedWithdrawalProjectionReconciliation } from "@mons/runtime/eventPrizes/projectionReconciliation";
+import { validatePrizeAssignment } from "@mons/runtime/eventPrizes/assignmentValidation";
 import {
   acquireWithdrawalClaim,
   releaseProcessingClaim,
-} from "../../../../runtime/eventPrizes/withdrawalRepository.js";
+} from "@mons/runtime/eventPrizes/withdrawalRepository";
 import { AuthApiFailure } from "../authErrors.ts";
 import type { RequestIdentity } from "../requestIdentity.ts";
 import {

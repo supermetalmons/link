@@ -2,23 +2,23 @@ import { telegramMessageFixture } from "./telegramMessageFixture.ts";
 import { eventDocumentFixture } from "./eventCompatibilityFixture.ts";
 import { eventProjectionOutboxFixture } from "./profileDataBoundaryFixture.ts";
 import { readTelegramAnnouncementPayloadDocument } from "../src/telegramAnnouncementRecords.ts";
-import type { TelegramRetryScheduleResult } from "../../../runtime/telegram/deliveryTypes.js";
-import { buildEventTelegramProjection } from "../../../runtime/telegram/eventProjectionCore.js";
+import type { TelegramRetryScheduleResult } from "@mons/runtime/telegram/deliveryTypes";
+import { buildEventTelegramProjection } from "@mons/runtime/telegram/eventProjectionCore";
 import { attachProjectionTestPorts } from "./projectionTestPorts.ts";
 import { eventReadFixture } from "./eventReadFixture.ts";
 import { telegramProjectionRecoveryFixture } from "./eventProjectionRecoveryFixture.ts";
-import type { EventReads } from "../../../runtime/eventReads.js";
+import type { EventReads } from "@mons/runtime/eventReads";
 import type { EventOutboxReads } from "../src/eventOutboxReadRepository.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createTelegramDeliveryEngine,
   createTelegramLocalRetryBarrier,
-} from "../../../runtime/telegram/deliveryEngine.js";
-import { buildTelegramSendDesired } from "../../../runtime/telegram/desiredStateCore.js";
-import { buildSundayMonsReminder } from "../../../runtime/telegram/sundayMonsReminder.js";
-import type { TelegramEditResult } from "../../../runtime/telegram/client.js";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/deliveryEngine";
+import { buildTelegramSendDesired } from "@mons/runtime/telegram/desiredStateCore";
+import { buildSundayMonsReminder } from "@mons/runtime/telegram/sundayMonsReminder";
+import type { TelegramEditResult } from "@mons/runtime/telegram/client";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import type { TelegramAnnouncementRecord } from "../src/telegramD1.ts";
 import eventProjectionFixture from "../../../tests/eventProjectionChangesFixture.js";
 import { telegramRepositoryFixture } from "./telegramRepositoryFixture.ts";

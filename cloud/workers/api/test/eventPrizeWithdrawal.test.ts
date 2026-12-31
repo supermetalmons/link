@@ -19,12 +19,12 @@ import {
 import { handleEventPrizeWithdrawalRoute } from "../src/eventPrizeWithdrawal/route.ts";
 import { createEventPrizeContext } from "../src/eventPrizeWithdrawal/context.ts";
 import type { EventPrizeWithdrawalStore } from "../src/eventPrizeWithdrawalD1.ts";
-import { createWithdrawalRecordCommands } from "../../../runtime/eventPrizes/withdrawalRepository.js";
+import { createWithdrawalRecordCommands } from "@mons/runtime/eventPrizes/withdrawalRepository";
 import { canonicalWithdrawalFixture as withdrawalFixture } from "./canonicalWithdrawalFixture.ts";
 import { withdrawalWorkflowInstanceId } from "../src/eventPrizeWithdrawal/contracts.ts";
 import type { EventPrizeRepository } from "../src/eventPrizeRepository.ts";
-import { isMatchingProfileEventPrizeAssignment } from "../../../runtime/eventPrizeWithdrawalState.js";
-import type { EventPrizeAssignmentRecord } from "../../../runtime/eventReads.js";
+import { isMatchingProfileEventPrizeAssignment } from "@mons/runtime/eventPrizeWithdrawalState";
+import type { EventPrizeAssignmentRecord } from "@mons/runtime/eventReads";
 import type {
   ProfileOwnershipQuery,
   ProfileOwnershipProfileSnapshot,

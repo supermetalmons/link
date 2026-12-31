@@ -2,12 +2,12 @@ import {
   readTelegramMessageDocument,
   readTelegramControlDocument,
   type TelegramControlDocument,
-} from "../../../runtime/telegram/records.js";
-import type { TransactionResult } from "../../../runtime/transactions.js";
+} from "@mons/runtime/telegram/records";
+import type { TransactionResult } from "@mons/runtime/transactions";
 import {
   createTelegramRepository,
   type TelegramTransactionResult,
-} from "../../../runtime/telegram/repositoryCore.js";
+} from "@mons/runtime/telegram/repositoryCore";
 
 export function telegramRepositoryFixture(storage: {
   getPath(path: string): Promise<unknown>;

@@ -1,5 +1,5 @@
 import { activateStrictLocalSchemaFixture } from "./test-fixtures/strict-local-schema.ts";
-import { parseAutomatchRecord } from "../cloud/runtime/automatchRecords.js";
+import { parseAutomatchRecord } from "@mons/runtime/automatchRecords";
 import { inviteDocumentFixture } from "../cloud/workers/api/test/inviteDocumentFixture.ts";
 import { serializeGameSessionIntent } from "../cloud/workers/api/src/gameSessionIntentRecords.ts";
 import assert from "node:assert/strict";

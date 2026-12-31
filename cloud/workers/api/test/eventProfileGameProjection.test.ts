@@ -6,7 +6,7 @@ import {
   type EventProfileGameProjectionRepository,
   type EventProjectionSourceFence,
   type EventProjectionWrite,
-} from "../../../runtime/eventProfileGameProjectionCore.js";
+} from "@mons/runtime/eventProfileGameProjectionCore";
 
 function createRepository(input: {
   canonicalProfileIds?: Record<string, string | null>;

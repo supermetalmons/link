@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const { createHmac } = require("node:crypto");
 const test = require("node:test");
 const { createDispatchers } = require("../admin/telegramQueueCli.ts");
-const { sendTelegramCommand } = require("../runtime/telegram/queueBridge");
+const { sendTelegramCommand } = require("@mons/runtime/telegram/queueBridge");
 
 test("admin commands sign and post the command body to the current endpoint", async () => {
   /** @type {{url: string, init: RequestInit}[]} */

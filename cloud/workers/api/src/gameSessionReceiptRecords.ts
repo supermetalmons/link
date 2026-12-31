@@ -3,7 +3,7 @@ import {
   isGameSessionMutationReceiptRecord,
   type AutomatchReceiptView,
   type GameSessionMutationReceiptView,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 
 export type ReceiptRead<T> =
   { kind: "missing" } | { kind: "invalid" } | { kind: "valid"; value: T };

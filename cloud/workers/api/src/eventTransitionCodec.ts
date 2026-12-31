@@ -16,19 +16,16 @@ import {
   parseEventEffects,
   parseEventInvite,
   parseEventProgressCommandRecord,
-} from "../../../runtime/eventCommandCodec.js";
-import { eventCommandIdentity } from "../../../runtime/eventCommands.js";
-import type {
-  EventEffect,
-  EventMutation,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommandCodec";
+import { eventCommandIdentity } from "@mons/runtime/eventCommands";
+import type { EventEffect, EventMutation } from "@mons/runtime/eventCommands";
 import type {
   EventTransitionIntent,
   EventTransitionDraftInput,
   EventIntentEffects,
   EventIntentUpdates,
   EventInviteSourceMutation,
-} from "../../../runtime/eventTransitionRecords.js";
+} from "@mons/runtime/eventTransitionRecords";
 
 export { record };
 type PreparedEffect = Exclude<EventEffect, { kind: "invite" }>;

@@ -6,7 +6,7 @@ import {
   TELEGRAM_AUTOMATCH_VERSION,
   buildAutomatchTelegramProjectionChanges,
   buildAutomatchTelegramLifecycleChanges,
-} from "../../../../runtime/telegram/automatchSource.js";
+} from "@mons/runtime/telegram/automatchSource";
 import type { AutomatchRepository } from "../gameplayContracts.ts";
 import type { GameSessionChange } from "../gameSessionContracts.ts";
 import { requestAutomatchProfileProjection } from "../gameSessionProjectionChanges.ts";

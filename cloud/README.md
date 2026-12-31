@@ -69,15 +69,13 @@ Install the Chromium headless shell for the pinned Playwright version on first s
 
 ```sh
 npm ci
-npm ci --prefix cloud/runtime
-npm ci --prefix cloud/admin
 npx playwright install chromium --only-shell
 npm run check:all
 ```
 
 The complete gate requires Node.js `^24.22.0 || ^26.12.0` and needs no Java or external database emulator. Release commands use the pinned Cloudflare CLI and Vite builds, isolate developer environment files, and preserve encrypted Cloudflare secrets. The compatibility `cloud/workers/api/release.env` stays empty.
 
-Edit portable runtime code and shared contracts in `cloud/runtime/src/`. Vite loads this TypeScript directly for the frontend and API. Root `npm ci` and `npm run check:runtime` generate the ignored CommonJS modules and declarations for Node. After changing runtime source or switching branches, run `npm run generate:runtime` before using standalone admin or operator commands. Both Worker builds include `check:runtime`.
+Root `npm ci` installs all workspaces. Edit portable backend logic in `cloud/runtime/src/` and shared rules and contracts in `cloud/shared/src/`. Vite loads the TypeScript sources through package exports. Both Worker builds run `npm run check:runtime` to produce CommonJS modules and declarations in the two ignored `dist/` directories. The npm admin commands and operators that import either package refresh these outputs before use. Run `npm run generate:runtime` before calling a Node script directly after source edits.
 
 ## Backend telemetry
 

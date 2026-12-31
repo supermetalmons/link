@@ -1,7 +1,7 @@
 import {
   retainEventProgressRecord,
   type EventProgressDocument,
-} from "../../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import {
   isRecord,
   cloneJson,
@@ -29,7 +29,7 @@ import {
   readEventProfileGameProjectionOutbox,
 } from "./reads.ts";
 import type { EventPersistenceMutation as EventMutation } from "../eventPersistenceCommands.ts";
-import type { EventFieldMutation } from "../../../../runtime/eventCommands.js";
+import type { EventFieldMutation } from "@mons/runtime/eventCommands";
 import type { EventRecordFields } from "@mons/shared/events";
 import {
   readEventMutationSnapshots,

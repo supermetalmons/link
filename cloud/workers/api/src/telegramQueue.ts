@@ -1,24 +1,24 @@
 import { queueFor } from "./queueProducers.ts";
-import { telegramRetryScheduleTime } from "../../../runtime/telegram/retryRecords.js";
+import { telegramRetryScheduleTime } from "@mons/runtime/telegram/retryRecords";
 import {
   createTelegramDeliveryEngine,
   createTelegramLocalRetryBarrier,
   type TelegramEngineResult,
   type TelegramRepository,
   type TelegramRetryScheduler,
-} from "../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/deliveryEngine";
 import {
   buildTelegramDeliveryTaskId,
   normalizeTaskPayload,
   parseTelegramTaskPayload,
   type TelegramTaskPayload,
-} from "../../../runtime/telegram/taskIdentity.js";
+} from "@mons/runtime/telegram/taskIdentity";
 import {
   deleteTelegramMessage,
   editTelegramMessage,
   sendTelegramMessage,
   type TelegramClient,
-} from "../../../runtime/telegram/client.js";
+} from "@mons/runtime/telegram/client";
 import {
   createD1TelegramRepository,
   readTelegramStorageMode,

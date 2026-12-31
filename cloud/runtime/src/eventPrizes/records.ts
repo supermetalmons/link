@@ -1,8 +1,8 @@
 import {
   isEventPrizeStandard,
   type EventPrizeStandard,
-} from "../shared/event-prizes.js";
-import { isValidSolanaAddress } from "../shared/solana.js";
+} from "@mons/shared/event-prizes";
+import { isValidSolanaAddress } from "@mons/shared/solana";
 
 export type WithdrawalStatus =
   "blocked" | "completed" | "processing" | "submitted";

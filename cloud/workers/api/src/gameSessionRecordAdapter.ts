@@ -2,7 +2,7 @@ import { readInviteDocument } from "@mons/shared/invite-records";
 import {
   decodeAutomatchEntries,
   decodeAutomatchEntry,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import {
   createAutomatchProfileOutboxSnapshot,
   createAutomatchProjectionCommands,

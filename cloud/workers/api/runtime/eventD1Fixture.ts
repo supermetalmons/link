@@ -1,8 +1,8 @@
 import * as projectionTransactions from "../src/eventD1/transactions.ts";
 import * as d1 from "../src/eventD1.ts";
 import { decodeEventUpdates } from "../test/eventLegacyFixtureCodec.ts";
-import { isEventMutation } from "../../../runtime/eventCommands.js";
-import type { TransactionDecision } from "../../../runtime/transactions.js";
+import { isEventMutation } from "@mons/runtime/eventCommands";
+import type { TransactionDecision } from "@mons/runtime/transactions";
 export async function patchEventOwnedPaths(
   db: d1.EventD1Connection,
   updates: Record<string, unknown>,

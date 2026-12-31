@@ -2,7 +2,7 @@ import type {
   AutomatchTelegramSourceRecord,
   AutomatchTelegramOutboxRecord,
   AutomatchProfileOutboxRecord,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type { TransactionDecision } from "./repositoryContracts.ts";
 import type { AutomatchD1StoreOptions } from "./automatchD1/options.ts";
 import { createAutomatchReads } from "./automatchD1/reads.ts";

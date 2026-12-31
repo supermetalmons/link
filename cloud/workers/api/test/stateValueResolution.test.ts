@@ -3,7 +3,7 @@ import test from "node:test";
 import type {
   SessionCounter,
   SessionTimestamp,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import {
   SESSION_TIMESTAMP,
   resolveSessionCounter,

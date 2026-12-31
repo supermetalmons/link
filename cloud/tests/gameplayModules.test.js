@@ -6,7 +6,7 @@ const test = require("node:test");
 const {
   resolveMatchOutcome,
   buildOrderedMoveHistory,
-} = require("../runtime/shared/match-protocol");
+} = require("@mons/shared/match-protocol");
 
 test("match reconstruction preserves color ordering and move parsing", () => {
   const player = {

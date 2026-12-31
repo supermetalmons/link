@@ -6,7 +6,7 @@ const prizeCatalog = require("@mons/shared/event-prizes");
 const {
   AUTOMATCH_WAITING_EMOJI_ID,
   getTelegramEmojiTag,
-} = require("../runtime/telegramDisplay");
+} = require("@mons/runtime/telegramDisplay");
 const {
   EVENT_PRIZE_ANNOUNCEMENT_GRACE_MS,
   EVENT_PRIZE_ANNOUNCEMENT_LEAD_MS,
@@ -15,7 +15,7 @@ const {
   TELEGRAM_MEDIA_CAPTION_MAX_LENGTH,
   buildEventPrizeAnnouncement,
   isEventPrizeAnnouncementEvent,
-} = require("../runtime/telegram/eventPrizeAnnouncement");
+} = require("@mons/runtime/telegram/eventPrizeAnnouncement");
 
 const EVENT_ID = "z3oj52Iiime";
 const EVENT_URL = `https://mons.link/event/${EVENT_ID}`;
@@ -29,10 +29,10 @@ const SCHEDULED_EVENT = Object.freeze({
 const CONFIG = prizeCatalog.getEventPrizeConfig(EVENT_ID);
 assert.ok(CONFIG);
 
-/** @param {import("node:test").TestContext} context @param {unknown} config @returns {typeof import("../runtime/telegram/eventPrizeAnnouncement")} */
+/** @param {import("node:test").TestContext} context @param {unknown} config @returns {typeof import("@mons/runtime/telegram/eventPrizeAnnouncement")} */
 const withPrizeConfig = (context, config) => {
   const modulePath =
-    require.resolve("../runtime/telegram/eventPrizeAnnouncement");
+    require.resolve("@mons/runtime/telegram/eventPrizeAnnouncement");
   context.mock.method(prizeCatalog, "getEventPrizeConfig", () => config);
   delete require.cache[modulePath];
   try {

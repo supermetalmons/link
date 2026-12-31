@@ -26,7 +26,7 @@ import {
   isEmojiId,
   type Aura,
   type EmojiId,
-} from "../shared/appearance.js";
+} from "@mons/shared/appearance";
 import type { EventCommitPlan, EventMutation } from "../eventCommands.js";
 import type { EventOwnershipSnapshot } from "./ownership.js";
 import type {

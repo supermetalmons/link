@@ -1,13 +1,10 @@
 import {
   retainEventProgressRecord,
   type EventProgressDocument,
-} from "../../../../runtime/eventProgressRecords.js";
-import type { EventProjectionOutboxDocument } from "../../../../runtime/eventProjectionOutboxRecords.js";
-import type { EventTelegramProjectionStateDocument } from "../../../../runtime/telegram/eventProjectionRecords.js";
-import type {
-  EventField,
-  EventFieldValues,
-} from "../../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventProgressRecords";
+import type { EventProjectionOutboxDocument } from "@mons/runtime/eventProjectionOutboxRecords";
+import type { EventTelegramProjectionStateDocument } from "@mons/runtime/telegram/eventProjectionRecords";
+import type { EventField, EventFieldValues } from "@mons/runtime/eventCommands";
 import {
   type EventD1Connection,
   type EventMutationOptions,
@@ -21,7 +18,7 @@ import {
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../../../../runtime/transactions.js";
+} from "@mons/runtime/transactions";
 import type { EventPersistenceMutation as EventMutation } from "../eventPersistenceCommands.ts";
 import { commitEventMutationsInternal } from "./commit.ts";
 import {
@@ -37,7 +34,7 @@ import {
 import type {
   EventPrizeAssignmentRecord,
   EventJsonRecord,
-} from "../../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 import {
   cloneJson,
   decodeJson,

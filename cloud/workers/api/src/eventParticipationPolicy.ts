@@ -14,7 +14,7 @@ import {
   copyEventDocument,
   cloneEventDocument,
   withEventParticipant,
-} from "../../../runtime/events/documents.js";
+} from "@mons/runtime/events/documents";
 import {
   MAX_EVENT_PARTICIPANTS,
   buildEventParticipantSnapshot,
@@ -25,7 +25,7 @@ import {
   eventField,
   getEventField,
   type EventCommitPlan,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import {
   directParticipantParticipation,
   getCanonicalProfileId,
@@ -34,7 +34,7 @@ import {
   requesterOwnsProfileReference,
   resolveParticipantParticipation,
   type EventOwnershipSnapshot,
-} from "../../../runtime/events/ownership.js";
+} from "@mons/runtime/events/ownership";
 import { AuthApiFailure } from "./authErrors.ts";
 import type { GameplayProfile } from "./gameplayRepository.ts";
 import { isAura, isEmojiId } from "@mons/shared/appearance";

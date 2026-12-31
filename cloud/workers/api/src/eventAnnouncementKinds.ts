@@ -1,11 +1,11 @@
 import {
   EVENT_PRIZE_ANNOUNCEMENT_LEAD_MS,
   isEventPrizeAnnouncementEvent,
-} from "../../../runtime/telegram/eventPrizeAnnouncement.js";
+} from "@mons/runtime/telegram/eventPrizeAnnouncement";
 import {
   SUNDAY_MONS_REMINDER_LEAD_MS,
   isSundayMonsReminderEvent,
-} from "../../../runtime/telegram/sundayMonsReminder.js";
+} from "@mons/runtime/telegram/sundayMonsReminder";
 import { isSafeRecordKey } from "./recordKeys.ts";
 
 export const EVENT_ANNOUNCEMENT_KINDS = ["prizes", "reminder"] as const;

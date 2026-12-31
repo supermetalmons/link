@@ -1,8 +1,8 @@
-import { getEventPrizeDefinition } from "../../../runtime/shared/event-prizes.js";
+import { getEventPrizeDefinition } from "@mons/shared/event-prizes";
 import {
   readWithdrawalDocument,
   type WithdrawalDocument,
-} from "../../../runtime/eventPrizes/records.js";
+} from "@mons/runtime/eventPrizes/records";
 
 export function canonicalWithdrawalFixture(
   fields: Record<string, unknown>,

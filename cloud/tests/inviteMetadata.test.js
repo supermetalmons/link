@@ -4,8 +4,8 @@ const {
   isInviteMetadataSnapshot,
   isReadInviteMetadataResponse,
   isInviteMetadataMessage,
-} = require("../runtime/shared/invite-metadata");
-const { isInviteRoomMessage } = require("../runtime/shared/reactions");
+} = require("@mons/shared/invite-metadata");
+const { isInviteRoomMessage } = require("@mons/shared/reactions");
 
 const snapshot = {
   inviteId: "invite-one",

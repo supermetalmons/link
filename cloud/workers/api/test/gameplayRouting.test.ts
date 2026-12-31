@@ -5,7 +5,7 @@ import { matchDocumentFixture } from "./matchRecordFixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { decodeAutomatchEntry } from "../../../runtime/automatchRecords.js";
+import { decodeAutomatchEntry } from "@mons/runtime/automatchRecords";
 import {
   WAGER_FROZEN_READ_PATH,
   WAGER_STORAGE_VERSION,

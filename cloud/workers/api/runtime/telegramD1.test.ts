@@ -5,7 +5,7 @@ import {
   messageDeliveryDocument,
   updateTelegramMessage,
   messageDocument,
-} from "../../../runtime/telegram/records.js";
+} from "@mons/runtime/telegram/records";
 import {
   retainTelegramAnnouncementAttempt,
   type TelegramAnnouncementAttempt,
@@ -19,13 +19,13 @@ import {
   createTelegramDeliveryEngine,
   createTelegramLocalRetryBarrier,
   type TelegramRetryScheduler,
-} from "../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/deliveryEngine";
 import {
   readDelivery,
   deliveryDocument,
   writeDelivery,
-} from "../../../runtime/telegram/deliveryState.js";
-import { normalizeTaskPayload } from "../../../runtime/telegram/taskIdentity.js";
+} from "@mons/runtime/telegram/deliveryState";
+import { normalizeTaskPayload } from "@mons/runtime/telegram/taskIdentity";
 import {
   createD1TelegramAnnouncementRepository,
   createD1TelegramRepository,

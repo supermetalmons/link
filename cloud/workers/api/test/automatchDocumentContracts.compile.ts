@@ -8,7 +8,7 @@ import type {
   GameSessionMutationResponseMap,
   GameSessionMutationReceiptWrite,
   MutationReceiptExpirationWrite,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 import type {
   AutomatchRecordSnapshot,
   AutomatchRecordMutation,

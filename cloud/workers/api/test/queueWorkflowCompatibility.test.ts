@@ -4,7 +4,7 @@ import test from "node:test";
 import ts from "typescript";
 import { queueFor } from "../src/queueProducers.ts";
 import { parseQueueEnvelope } from "../src/queueEnvelope.ts";
-import { retainEventProgressRecord } from "../../../runtime/eventProgressRecords.js";
+import { retainEventProgressRecord } from "@mons/runtime/eventProgressRecords";
 import { validateEventProgressOutbox } from "../src/eventD1/validation.ts";
 import {
   buildEventProgressPlan,

@@ -1,5 +1,5 @@
 import type { EventAnnouncementKind } from "./eventAnnouncementKinds.ts";
-import { getSundayMonsReminderLeadMs } from "../../../runtime/telegram/sundayMonsReminder.js";
+import { getSundayMonsReminderLeadMs } from "@mons/runtime/telegram/sundayMonsReminder";
 
 export type TelegramAnnouncementPayloadDocument = TelegramAnnouncementPayload;
 export type TelegramAnnouncementOutcomeStatus =

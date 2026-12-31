@@ -5,7 +5,7 @@ const {
   buildPendingAutomatchTelegramSource,
   buildMatchedAutomatchTelegramChanges,
   buildAutomatchTelegramLifecycleChanges,
-} = require("../runtime/telegram/automatchSource");
+} = require("@mons/runtime/telegram/automatchSource");
 const {
   buildAutomatchProjectionGuard,
   buildAutomatchTelegramProjection,
@@ -13,7 +13,7 @@ const {
   resolveAutomatchTelegramLifecycle,
   getAutomatchResultFragments,
   renderMatchedAutomatchTelegramText,
-} = require("../runtime/telegram/projectionCore");
+} = require("@mons/runtime/telegram/projectionCore");
 
 const { invite } = require("./fixtures/canonicalProfileGames");
 
@@ -26,7 +26,7 @@ const canceledText =
   '<i><tg-emoji emoji-id="1">&#11088;</tg-emoji> Alice (1512) canceled an automatch</i>';
 
 /**
- * @typedef {import("../runtime/automatchRecords").AutomatchTelegramSourceRecord} Source
+ * @typedef {import("@mons/runtime/automatchRecords").AutomatchTelegramSourceRecord} Source
  * @typedef {Partial<Omit<Source, "results">> & {results?: Record<string, {text: string, completedAtMs?: number}>}} SourcePatch
  */
 /** @param {SourcePatch} [overrides] @returns {Source} */

@@ -6,9 +6,16 @@
     "node": "^22.13.0 || >=24.0.0"
   },
   "scripts": {
+    "prerecover:telegram": "npm --prefix ../.. run generate:runtime",
     "recover:telegram": "node --experimental-strip-types recoverTelegramDelivery.ts",
+    "prestart": "npm --prefix ../.. run generate:runtime",
     "start": "node --experimental-strip-types listAddresses.ts",
+    "preshooting:alert": "npm --prefix ../.. run generate:runtime",
     "shooting:alert": "node --experimental-strip-types shootingStarAlert.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@mons/runtime": "0.0.0",
+    "@mons/shared": "0.0.0"
   }
 }

@@ -14,12 +14,12 @@ import {
   type TelegramRecoveryPreview,
   type TelegramRecoveryStatus,
 } from "./telegramQueueCli.ts";
-import { validateTelegramMessageKey } from "../runtime/telegram/desiredStateCore.js";
+import { validateTelegramMessageKey } from "@mons/runtime/telegram/desiredStateCore";
 import type {
   TelegramRecoveryAction,
   TelegramRecoveryCommand,
   TelegramRecoveryStatusCommand,
-} from "../runtime/shared/api-contracts.js";
+} from "@mons/shared/api-contracts";
 
 export const RECOVERY_TIMEOUT_MS = 60_000;
 export const POLL_INTERVAL_MS = 1_000;

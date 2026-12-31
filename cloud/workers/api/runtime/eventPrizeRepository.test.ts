@@ -6,7 +6,7 @@ import { createDefaultProfileAppearance } from "@mons/shared/appearance";
 import { createWithdrawalStorageFixture as createD1EventPrizeWithdrawalStore } from "../test/withdrawalStorageFixture.ts";
 import type { D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import type { EventPrizeAssignmentRecord } from "../../../runtime/eventReads.js";
+import type { EventPrizeAssignmentRecord } from "@mons/runtime/eventReads";
 import {
   afterEach,
   beforeAll,

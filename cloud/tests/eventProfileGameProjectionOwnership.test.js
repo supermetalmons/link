@@ -5,7 +5,7 @@ const test = require("node:test");
 const { event: eventFixture } = require("./fixtures/canonicalEvents");
 const {
   createEventProfileGameProjectionCore,
-} = require("../runtime/eventProfileGameProjectionCore");
+} = require("@mons/runtime/eventProfileGameProjectionCore");
 
 /** @param {{canonical?: Record<string, string | null>, logins?: Record<string, string | null>}} [input] */
 const ownershipSnapshot = ({ canonical = {}, logins = {} } = {}) => ({
@@ -29,9 +29,9 @@ const event = (participants) =>
   });
 
 test("event projection resolves and validates every owner in one snapshot", async () => {
-  /** @type {import("../runtime/eventProfileGameProjectionCore").EventProjectionWrite[]} */
+  /** @type {import("@mons/runtime/eventProfileGameProjectionCore").EventProjectionWrite[]} */
   const writes = [];
-  /** @type {Parameters<import("../runtime/eventProfileGameProjectionCore").EventProfileGameProjectionRepository["readProfileOwnershipSnapshot"]>[0][]} */
+  /** @type {Parameters<import("@mons/runtime/eventProfileGameProjectionCore").EventProfileGameProjectionRepository["readProfileOwnershipSnapshot"]>[0][]} */
   const queries = [];
   const core = createEventProfileGameProjectionCore({
     repository: {

@@ -6,18 +6,18 @@ const {
   isEventRecord,
   isEventSnapshotResponse,
   decodeEventView,
-} = require("../runtime/shared/events");
+} = require("@mons/shared/events");
 const {
   isEventPrizeAssignmentWireRecord,
-} = require("../runtime/shared/event-prizes");
-const { parseEventMutations } = require("../runtime/eventCommandCodec");
+} = require("@mons/shared/event-prizes");
+const { parseEventMutations } = require("@mons/runtime/eventCommandCodec");
 const {
   readEventDocument,
   createEventParticipantsDocument,
-} = require("../runtime/events/documents");
+} = require("@mons/runtime/events/documents");
 const {
   buildScheduledEventDueUpdatesCore,
-} = require("../runtime/events/startTransitionCore");
+} = require("@mons/runtime/events/startTransitionCore");
 const {
   canonicalEvent,
   canonicalParticipant,
@@ -98,11 +98,9 @@ test("new event starts produce canonical complete match and round records", asyn
     }),
   };
   for (const player of Object.values(participantRows))
-    assert.ok(
-      require("../runtime/shared/events").isEventParticipantRecord(player),
-    );
+    assert.ok(require("@mons/shared/events").isEventParticipantRecord(player));
   const participants = createEventParticipantsDocument(
-    /** @type {Record<string, import("../runtime/shared/events").EventParticipantRecord>} */ (
+    /** @type {Record<string, import("@mons/shared/events").EventParticipantRecord>} */ (
       participantRows
     ),
   );

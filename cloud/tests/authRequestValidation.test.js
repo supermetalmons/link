@@ -9,7 +9,7 @@ const {
   isSolanaAuthVerificationRequest,
   isXAuthCompletionRequest,
   createAuthPresentation,
-} = require("../runtime/shared/auth");
+} = require("@mons/shared/auth");
 
 const token = "a".repeat(24);
 /** @type {{validate(value: unknown): boolean, request(emoji: unknown, aura: unknown): unknown}[]} */
@@ -111,9 +111,7 @@ test("rejects the retired address key while accepting complete canonical respons
     sol: null,
     linkedMethods: { apple: false, eth: false, sol: false, x: false },
     appleLinked: false,
-    ...require("../runtime/shared/appearance").createDefaultProfileAppearance(
-      1,
-    ),
+    ...require("@mons/shared/appearance").createDefaultProfileAppearance(1),
     opId: "operation-1",
   };
 

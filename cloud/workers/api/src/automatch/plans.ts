@@ -19,12 +19,12 @@ import {
   buildAutomatchTelegramProjectionChanges,
   buildMatchedAutomatchTelegramChanges,
   buildPendingAutomatchTelegramSource,
-} from "../../../../runtime/telegram/automatchSource.js";
+} from "@mons/runtime/telegram/automatchSource";
 import {
   AUTOMATCH_WAITING_EMOJI_ID,
   getDisplayNameFromAddress,
   getTelegramEmojiTag,
-} from "../../../../runtime/telegramDisplay.js";
+} from "@mons/runtime/telegramDisplay";
 import {
   SESSION_TIMESTAMP,
   sessionIncrement,

@@ -1,13 +1,13 @@
-import type * as Projection from "../../../runtime/profileGameProjectionRecords.js";
+import type * as Projection from "@mons/runtime/profileGameProjectionRecords";
 import type {
   ProjectionRecord,
   ProjectionWrite as PortableProjectionWrite,
   ProjectionOwnershipSnapshot,
-} from "../../../runtime/profileGamesProjectionCore.js";
-import type { EventProjectionWrite } from "../../../runtime/eventProfileGameProjectionCore.js";
+} from "@mons/runtime/profileGamesProjectionCore";
+import type { EventProjectionWrite } from "@mons/runtime/eventProfileGameProjectionCore";
 import type { ProjectionWrite } from "../src/profileGamesD1.ts";
-import type * as Outbox from "../../../runtime/eventProjectionOutboxRecords.js";
-import type { EventMutation } from "../../../runtime/eventCommands.js";
+import type * as Outbox from "@mons/runtime/eventProjectionOutboxRecords";
+import type { EventMutation } from "@mons/runtime/eventCommands";
 import type { EventStore } from "../src/eventStoreContracts.ts";
 import type { ProjectionOutboxSnapshot } from "../src/eventD1/reads.ts";
 import type { EventProjectionRecoveryWriter } from "../src/eventProjectionRecoveryD1.ts";

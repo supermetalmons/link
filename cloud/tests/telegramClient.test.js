@@ -7,7 +7,7 @@ const {
   editTelegramMessage,
   sendTelegramMediaGroup,
   sendTelegramMessage,
-} = require("../runtime/telegram/client");
+} = require("@mons/runtime/telegram/client");
 
 /** @param {number} status @param {unknown} data */
 const jsonResponse = (status, data) => ({

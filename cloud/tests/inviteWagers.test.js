@@ -5,11 +5,9 @@ const {
   isInviteWagersSnapshot,
   isReadInviteWagersResponse,
   isInviteWagersMessage,
-} = require("../runtime/shared/invite-wagers");
-const {
-  isInviteMetadataMessage,
-} = require("../runtime/shared/invite-metadata");
-const { isInviteRoomMessage } = require("../runtime/shared/reactions");
+} = require("@mons/shared/invite-wagers");
+const { isInviteMetadataMessage } = require("@mons/shared/invite-metadata");
+const { isInviteRoomMessage } = require("@mons/shared/reactions");
 
 const wager = {
   schemaVersion: 1,

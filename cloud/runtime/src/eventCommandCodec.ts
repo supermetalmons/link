@@ -7,28 +7,28 @@ import {
   isEventRounds,
   isEventPrizeAssignments,
   isEventAnnouncements,
-} from "./shared/events.js";
+} from "@mons/shared/events";
 import {
   isEventPrizeAssignmentWireRecord,
   type EventPrizeAssignmentWireRecord,
-} from "./shared/event-prizes.js";
+} from "@mons/shared/event-prizes";
 import {
   readInviteDocument,
   type EventInviteDocument,
-} from "./shared/invite-records.js";
+} from "@mons/shared/invite-records";
 import {
   CONTROLLER_VERSION,
   isMatchFenWithinLimit,
   type MatchCreationRecord,
-} from "./shared/match-protocol.js";
+} from "@mons/shared/match-protocol";
 import {
   MATCH_TIMER_TERMINAL,
   isMatchTimer,
   isTimerClaim,
   type ClaimedTimerWrite,
-} from "./shared/timers.js";
-import { isCanonicalLoginUid, isSafeRecordKey } from "./shared/ids.js";
-import { isAura, isEmojiId } from "./shared/appearance.js";
+} from "@mons/shared/timers";
+import { isCanonicalLoginUid, isSafeRecordKey } from "@mons/shared/ids";
+import { isAura, isEmojiId } from "@mons/shared/appearance";
 import type {
   EventMutation,
   EventEffect,

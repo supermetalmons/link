@@ -3,7 +3,7 @@ import { applicationRequest } from "./testEnv.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AuthApiFailure } from "../src/authErrors.ts";
-import { AUTH_PATHS } from "../src/authHttp.ts";
+import { matchApiPath } from "../src/apiRoutes.ts";
 import {
   AuthProfileRepositoryFailure,
   type AuthProfileRepository,
@@ -471,7 +471,7 @@ test("returns linked methods using the verified UID", async () => {
 
 for (const syncPath of ["/auth/profile/sync"]) {
   test(`requires authentication and active auth mutations for ${syncPath}`, async () => {
-    assert.ok(AUTH_PATHS.has(syncPath));
+    assert.ok(matchApiPath(syncPath, "auth"));
     let reads = 0;
     const dependencies = {
       repository: repository({
@@ -995,7 +995,7 @@ test("rate limits and dispatches auth mutations after session authentication", a
 });
 
 test("rejects the retired profile claim alias before authentication or mutation", async () => {
-  assert.equal(AUTH_PATHS.has("/auth/profile-claim/sync"), false);
+  assert.equal(matchApiPath("/auth/profile-claim/sync", "auth"), undefined);
   const response = await handleRequest(
     applicationRequest("https://api.mons.link/auth/profile-claim/sync", {
       method: "POST",

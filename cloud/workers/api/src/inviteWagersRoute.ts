@@ -9,7 +9,6 @@ import type { WorkerExecutionContext } from "./sessionAuth.ts";
 import type { InviteReactions } from "./inviteReactions.ts";
 import {
   handleInviteReadRoute,
-  isInviteReadPath,
   readInviteRoute,
   resolveInviteReadRole,
   type InviteReadRouteDependencies,
@@ -19,10 +18,6 @@ type ReadInviteWagersResponse = ApiResponse<"GET /invites/:inviteId/wagers">;
 export type InviteWagersRouteDependencies = InviteReadRouteDependencies & {
   room?: Pick<InviteReactions, "readWagers" | "fetch">;
 };
-
-export function isInviteWagersPath(pathname: string): boolean {
-  return isInviteReadPath(pathname, "wagers");
-}
 
 export async function handleInviteWagersRoute(
   request: Request,

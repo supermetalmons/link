@@ -1,13 +1,6 @@
-import type {
-  ApiRequestValidator,
-  ApiResponse,
-} from "@mons/shared/api-contracts";
+import { isApiRequest } from "./apiRoutes.ts";
+import type { ApiResponse } from "@mons/shared/api-contracts";
 import {
-  isAppleAuthVerificationRequest,
-  isAuthMethodUnlinkRequest,
-  isEthereumAuthVerificationRequest,
-  isSolanaAuthVerificationRequest,
-  isXAuthCompletionRequest,
   type AuthVerificationResponse,
   type AuthProfileResponse,
   type LinkedAuthMethodsResponse,
@@ -158,11 +151,7 @@ async function executeAuthMutation(
       signal: operationSignal,
     });
   if (pathname === "/auth/methods/sol/verify") {
-    if (
-      !(
-        isSolanaAuthVerificationRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-      )(payload)
-    ) {
+    if (!isApiRequest(`POST ${pathname}`, payload)) {
       invalidRequest();
     }
     const opId = `intent:${payload.intentId}`;
@@ -230,11 +219,7 @@ async function executeAuthMutation(
       | Promise<ApiResponse<`POST ${typeof pathname}`>>;
   }
   if (pathname === "/auth/methods/eth/verify") {
-    if (
-      !(
-        isEthereumAuthVerificationRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-      )(payload)
-    ) {
+    if (!isApiRequest(`POST ${pathname}`, payload)) {
       invalidRequest();
     }
     const opId = `intent:${payload.intentId}`;
@@ -324,11 +309,7 @@ async function executeAuthMutation(
       | Promise<ApiResponse<`POST ${typeof pathname}`>>;
   }
   if (pathname === "/auth/methods/apple/verify") {
-    if (
-      !(
-        isAppleAuthVerificationRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-      )(payload)
-    ) {
+    if (!isApiRequest(`POST ${pathname}`, payload)) {
       invalidRequest();
     }
     const opId = `intent:${payload.intentId}`;
@@ -362,11 +343,7 @@ async function executeAuthMutation(
       | Promise<ApiResponse<`POST ${typeof pathname}`>>;
   }
   if (pathname === "/auth/methods/unlink") {
-    if (
-      !(
-        isAuthMethodUnlinkRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-      )(payload)
-    ) {
+    if (!isApiRequest(`POST ${pathname}`, payload)) {
       invalidRequest();
     }
     return service.unlinkMethod(
@@ -380,11 +357,7 @@ async function executeAuthMutation(
   if (pathname !== "/auth/x/flows/complete") {
     throw new AuthApiFailure(404, "not-found", "not-found");
   }
-  if (
-    !(
-      isXAuthCompletionRequest satisfies ApiRequestValidator<"POST /auth/x/flows/complete">
-    )(payload)
-  ) {
+  if (!isApiRequest("POST /auth/x/flows/complete", payload)) {
     invalidRequest();
   }
   const stateRepository =

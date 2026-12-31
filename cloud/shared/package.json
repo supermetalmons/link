@@ -1,0 +1,151 @@
+{
+  "name": "@mons/shared",
+  "version": "0.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "prepack": "npm --prefix ../.. run generate:runtime"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "exports": {
+    "./api-contracts": {
+      "module": "./src/api-contracts.ts",
+      "default": "./dist/api-contracts.js"
+    },
+    "./api-errors": {
+      "module": "./src/api-errors.ts",
+      "default": "./dist/api-errors.js"
+    },
+    "./appearance": {
+      "module": "./src/appearance.ts",
+      "default": "./dist/appearance.js"
+    },
+    "./auth": {
+      "module": "./src/auth.ts",
+      "default": "./dist/auth.js"
+    },
+    "./data-contract": {
+      "module": "./src/data-contract.ts",
+      "default": "./dist/data-contract.js"
+    },
+    "./event-prizes": {
+      "module": "./src/event-prizes.ts",
+      "default": "./dist/event-prizes.js"
+    },
+    "./events": {
+      "module": "./src/events.ts",
+      "default": "./dist/events.js"
+    },
+    "./game-bootstrap": {
+      "module": "./src/game-bootstrap.ts",
+      "default": "./dist/game-bootstrap.js"
+    },
+    "./game-sessions": {
+      "module": "./src/game-sessions.ts",
+      "default": "./dist/game-sessions.js"
+    },
+    "./game-socket": {
+      "module": "./src/game-socket.ts",
+      "default": "./dist/game-socket.js"
+    },
+    "./game-variants": {
+      "module": "./src/game-variants.ts",
+      "default": "./dist/game-variants.js"
+    },
+    "./ids": {
+      "module": "./src/ids.ts",
+      "default": "./dist/ids.js"
+    },
+    "./invite-metadata": {
+      "module": "./src/invite-metadata.ts",
+      "default": "./dist/invite-metadata.js"
+    },
+    "./invite-records": {
+      "module": "./src/invite-records.ts",
+      "default": "./dist/invite-records.js"
+    },
+    "./invite-wagers": {
+      "module": "./src/invite-wagers.ts",
+      "default": "./dist/invite-wagers.js"
+    },
+    "./match-presentation": {
+      "module": "./src/match-presentation.ts",
+      "default": "./dist/match-presentation.js"
+    },
+    "./match-protocol": {
+      "module": "./src/match-protocol.ts",
+      "default": "./dist/match-protocol.js"
+    },
+    "./match-replay": {
+      "module": "./src/match-replay.ts",
+      "default": "./dist/match-replay.js"
+    },
+    "./match-sync": {
+      "module": "./src/match-sync.ts",
+      "default": "./dist/match-sync.js"
+    },
+    "./mining": {
+      "module": "./src/mining.ts",
+      "default": "./dist/mining.js"
+    },
+    "./navigation": {
+      "module": "./src/navigation.ts",
+      "default": "./dist/navigation.js"
+    },
+    "./nfts": {
+      "module": "./src/nfts.ts",
+      "default": "./dist/nfts.js"
+    },
+    "./profile-game-projections": {
+      "module": "./src/profile-game-projections.ts",
+      "default": "./dist/profile-game-projections.js"
+    },
+    "./profiles": {
+      "module": "./src/profiles.ts",
+      "default": "./dist/profiles.js"
+    },
+    "./ratings": {
+      "module": "./src/ratings.ts",
+      "default": "./dist/ratings.js"
+    },
+    "./reactions": {
+      "module": "./src/reactions.ts",
+      "default": "./dist/reactions.js"
+    },
+    "./rematches": {
+      "module": "./src/rematches.ts",
+      "default": "./dist/rematches.js"
+    },
+    "./session-auth": {
+      "module": "./src/session-auth.ts",
+      "default": "./dist/session-auth.js"
+    },
+    "./session-bootstrap": {
+      "module": "./src/session-bootstrap.ts",
+      "default": "./dist/session-bootstrap.js"
+    },
+    "./solana": {
+      "module": "./src/solana.ts",
+      "default": "./dist/solana.js"
+    },
+    "./timers": {
+      "module": "./src/timers.ts",
+      "default": "./dist/timers.js"
+    },
+    "./usernames": {
+      "module": "./src/usernames.ts",
+      "default": "./dist/usernames.js"
+    },
+    "./wagers": {
+      "module": "./src/wagers.ts",
+      "default": "./dist/wagers.js"
+    },
+    "./x-redirect": {
+      "module": "./src/x-redirect.ts",
+      "default": "./dist/x-redirect.js"
+    }
+  }
+}

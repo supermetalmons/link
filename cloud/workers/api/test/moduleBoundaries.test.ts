@@ -659,13 +659,12 @@ test("ownership consumers cannot restore legacy APIs or final fences", () => {
     /\b(?:findProfileId|findProfileIds|listProfileLoginUids|getGameplayProfile|getGameplayProfileOwnership|resolveCanonicalProfileId|resolveCanonicalProfileIds)\b/,
   );
 
-  const eventProjectionCore = readFileSync(
-    resolve(
-      import.meta.dirname,
-      "../../../runtime/eventProfileGameProjectionCore.js",
-    ),
-    "utf8",
+  const core = resolveRuntimeImport(
+    import.meta.filename,
+    "@mons/runtime/eventProfileGameProjectionCore",
   );
+  assert.ok(core);
+  const eventProjectionCore = readFileSync(core, "utf8");
   const eventProjectionRepository = readFileSync(
     resolve(import.meta.dirname, "../src/profileGameProjectionRepository.ts"),
     "utf8",
@@ -755,6 +754,25 @@ function resolveRuntimeImport(
   importer: string,
   specifier: string,
 ): string | null {
+  if (specifier.startsWith("@mons/")) {
+    const resolved = typescript.resolveModuleName(
+      specifier,
+      importer,
+      {
+        moduleResolution: typescript.ModuleResolutionKind.Bundler,
+        customConditions: ["module"],
+      },
+      typescript.sys,
+    ).resolvedModule;
+    assert.ok(
+      resolved &&
+        /\/cloud\/(runtime|shared)\/src\/.+\.ts$/.test(
+          resolved.resolvedFileName,
+        ),
+      specifier,
+    );
+    return resolved.resolvedFileName;
+  }
   if (!specifier.startsWith(".")) return null;
   const unresolved = resolve(dirname(importer), specifier);
   const importedExtension = extname(unresolved);

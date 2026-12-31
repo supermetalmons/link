@@ -1,14 +1,7 @@
-import type {
-  ApiRequestValidator,
-  ApiResponse,
-} from "@mons/shared/api-contracts";
+import { isApiRequest, matchApiPath } from "./apiRoutes.ts";
+import type { ApiResponse } from "@mons/shared/api-contracts";
 import { PROFILE_REVISION_HEADER } from "@mons/shared/data-contract";
 import {
-  isLeaderboardReadRequest,
-  isProfileCustomizationUpdateRequest,
-  isProfileLookupRequest,
-  isResolveProfileIdRequest,
-  isResolveProfileIdsRequest,
   isResolveProfileIdsResponse,
   MAX_PROFILE_ID_REQUEST_BYTES,
 } from "@mons/shared/profiles";
@@ -37,7 +30,6 @@ import {
   USERNAME_VALIDATION_MESSAGES,
   isAlphanumericUsername,
   isReservedExplicitUsername,
-  isUsernameEditRequest,
 } from "@mons/shared/usernames";
 import { assertProfileMutationAllowed } from "./profileCanonicalActivation.ts";
 type LeaderboardReadResponse = ApiResponse<"POST /leaderboards/read">;
@@ -45,16 +37,6 @@ type ProfileCustomizationUpdateResponse = ApiResponse<"POST /profiles/custom">;
 type ProfileLookupWireResponse = ApiResponse<"POST /profiles/lookup">;
 type CanonicalIdResponse = ApiResponse<"POST /profiles/canonical-id">;
 type UsernameEditResponse = ApiResponse<"POST /profiles/username">;
-
-export const PROFILE_PATHS = new Set([
-  "/leaderboards/read",
-  "/profiles/custom",
-  "/profiles/lookup",
-  "/profiles/canonical-id",
-  "/profiles/username",
-]);
-
-const PROFILE_WRITE_PATHS = new Set(["/profiles/custom", "/profiles/username"]);
 
 export type ProfileRouteDependencies = {
   logFailure?: (kind: string) => void;
@@ -71,11 +53,6 @@ export type ProfileRouteDependencies = {
 };
 
 const PROFILE_CUSTOMIZATION_TIMEOUT_MS = 12_000;
-
-const isCanonicalIdRequest: ApiRequestValidator<
-  "POST /profiles/canonical-id"
-> = (value) =>
-  isResolveProfileIdRequest(value) || isResolveProfileIdsRequest(value);
 
 function validLookupId(kind: "login" | "profile", id: string): boolean {
   const bytes = new TextEncoder().encode(id);
@@ -125,9 +102,9 @@ export async function handleProfileRoute(
     },
     async ({ pathname, corsHeaders, authenticate }) => {
       const identity = await authenticate();
-      if (PROFILE_WRITE_PATHS.has(pathname)) {
-        await assertProfileMutationAllowed(env);
-      }
+      const policy = matchApiPath(pathname, "profile")?.methods.get("POST");
+      if (!policy) throw new AuthApiFailure(404, "not-found", "not-found");
+      if (policy !== "read") await assertProfileMutationAllowed(env);
       const body = await parseBody(
         request,
         pathname === "/profiles/canonical-id"
@@ -136,11 +113,7 @@ export async function handleProfileRoute(
       );
 
       if (pathname === "/profiles/username") {
-        if (
-          !(
-            isUsernameEditRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-          )(body)
-        ) {
+        if (!isApiRequest(`POST ${pathname}`, body)) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
         const username = body.username.trim();
@@ -208,11 +181,7 @@ export async function handleProfileRoute(
       }
 
       if (pathname === "/profiles/custom") {
-        if (
-          !(
-            isProfileCustomizationUpdateRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-          )(body)
-        ) {
+        if (!isApiRequest(`POST ${pathname}`, body)) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
         const signal =
@@ -275,7 +244,7 @@ export async function handleProfileRoute(
         dependencies.repository || createProfileRepository(env);
 
       if (pathname === "/profiles/canonical-id") {
-        if (!isCanonicalIdRequest(body)) {
+        if (!isApiRequest(`POST ${pathname}`, body)) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
         const ids = (
@@ -315,11 +284,7 @@ export async function handleProfileRoute(
       }
 
       if (pathname === "/profiles/lookup") {
-        if (
-          !(
-            isProfileLookupRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-          )(body)
-        ) {
+        if (!isApiRequest(`POST ${pathname}`, body)) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
         const id = body.id.trim();
@@ -342,11 +307,7 @@ export async function handleProfileRoute(
       }
 
       if (pathname === "/leaderboards/read") {
-        if (
-          !(
-            isLeaderboardReadRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-          )(body)
-        ) {
+        if (!isApiRequest(`POST ${pathname}`, body)) {
           throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
         }
         const response: LeaderboardReadResponse = {

@@ -1,13 +1,13 @@
 import {
   retainEventProgressRecord,
   type EventProgressDocument,
-} from "../../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import {
   retainEventProjectionOutbox,
   type EventProjectionOutboxDocument,
   type EventProjectionOutboxKind,
-} from "../../../../runtime/eventProjectionOutboxRecords.js";
-import { readEventTelegramProjectionDocument } from "../../../../runtime/telegram/eventProjectionRecords.js";
+} from "@mons/runtime/eventProjectionOutboxRecords";
+import { readEventTelegramProjectionDocument } from "@mons/runtime/telegram/eventProjectionRecords";
 import {
   type EventD1Connection,
   type DecodedEventRow,
@@ -37,7 +37,7 @@ import type {
   ProfileEventPrizeSnapshot,
   EventPrizeAssignmentRecord,
   ProfileEventPrizePageQuery,
-} from "../../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 import { readD1FirstRow } from "../d1Reads.ts";
 import { PROFILE_EVENT_PRIZES_PAGE_SIZE } from "@mons/shared/event-prizes";
 import {

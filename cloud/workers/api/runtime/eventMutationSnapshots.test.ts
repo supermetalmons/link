@@ -4,7 +4,7 @@ import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import { env } from "cloudflare:workers";
 import type { D1Migration } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { EventMutation } from "../../../runtime/eventCommands.js";
+import type { EventMutation } from "@mons/runtime/eventCommands";
 import {
   acquireEventWriteAdmission,
   commitEventMutations,

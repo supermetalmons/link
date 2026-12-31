@@ -12,7 +12,7 @@ import { CanonicalProfileConflict } from "../src/profileCanonicalD1.ts";
 import type {
   EventPrizeAssignmentRecord,
   ProfileEventPrizePageQuery,
-} from "../../../runtime/eventReads.js";
+} from "@mons/runtime/eventReads";
 import { TELEGRAM_TEST_ENV } from "./testEnv.ts";
 
 type FixtureTransaction = (
@@ -56,8 +56,7 @@ function createAuthRecoveryService(
             (current) =>
               update(
                 current as
-                  | import("../../../runtime/eventLeases.js").EventLeaseRecord
-                  | null,
+                  import("@mons/runtime/eventLeases").EventLeaseRecord | null,
               ),
             signal,
           ) as ReturnType<TypedAuthRecoveryPrizeStore["transactEventLease"]>;

@@ -7,12 +7,12 @@ import {
   eventDocumentFixture,
   eventRecordFixture,
 } from "./eventCompatibilityFixture.ts";
-import type { EventDocument } from "../../../runtime/events/documents.js";
+import type { EventDocument } from "@mons/runtime/events/documents";
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { EventReads, EventSnapshot } from "../../../runtime/eventReads.js";
-import type { EventLeaseRecord } from "../../../runtime/eventLeases.js";
-import type { EventLockManager } from "../../../runtime/events/lockManagerCore.js";
+import type { EventReads, EventSnapshot } from "@mons/runtime/eventReads";
+import type { EventLeaseRecord } from "@mons/runtime/eventLeases";
+import type { EventLockManager } from "@mons/runtime/events/lockManagerCore";
 import { AuthApiFailure } from "../src/authErrors.ts";
 import { EventNotUpcoming } from "../src/eventD1.ts";
 import type { EventCommitOptions } from "../src/eventStoreContracts.ts";

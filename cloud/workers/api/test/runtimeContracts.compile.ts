@@ -3,32 +3,32 @@ import {
   getEventField,
   type EventCommand,
   type EventMutation,
-} from "../../../runtime/eventCommands.js";
+} from "@mons/runtime/eventCommands";
 import {
   createEventBracketRuntime,
   type EventBracketRuntime,
-} from "../../../runtime/events/bracket.js";
+} from "@mons/runtime/events/bracket";
 import type {
   EVENT_LOCK_REFRESH_INTERVAL_MS,
   EVENT_LOCK_TTL_MS,
-} from "../../../runtime/events/lockManagerCore.js";
-import type { EventOwnershipSnapshot } from "../../../runtime/events/ownership.js";
+} from "@mons/runtime/events/lockManagerCore";
+import type { EventOwnershipSnapshot } from "@mons/runtime/events/ownership";
 import {
   createEventParticipantsDocument,
   createEventRoundsDocument,
   type EventParticipantsDocument,
   type EventRoundsDocument,
-} from "../../../runtime/events/documents.js";
+} from "@mons/runtime/events/documents";
 import type {
   TelegramFailure,
   TelegramResult,
   TelegramSuccess,
-} from "../../../runtime/telegram/client.js";
+} from "@mons/runtime/telegram/client";
 import {
   buildTelegramDeliveryTaskId,
   normalizeTaskPayload,
   type TelegramTaskPayload,
-} from "../../../runtime/telegram/taskIdentity.js";
+} from "@mons/runtime/telegram/taskIdentity";
 
 type Assert<T extends true> = T;
 type Equal<Left, Right> =

@@ -1,3 +1,4 @@
+import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiParameters } from "@mons/shared/api-contracts";
 import {
   GAME_SOCKET_PROTOCOL,
@@ -33,29 +34,23 @@ import {
 } from "./sessionAuth.ts";
 import { socketSessionHeaders } from "./socketSession.ts";
 
-const GAME_SOCKET_PATH = /^\/invites\/([^/]+)\/matches\/([^/]+)\/live$/;
-
 export type GameSocketRouteDependencies = InviteReadRouteDependencies & {
   room?: Pick<InviteReactions, "fetch">;
 };
-
-export function isGameSocketPath(pathname: string): boolean {
-  return GAME_SOCKET_PATH.test(pathname);
-}
 
 function readTarget(
   request: Request,
 ): ApiParameters<"GET /invites/:inviteId/matches/:matchId/live"> {
   const url = new URL(request.url);
-  const parts = GAME_SOCKET_PATH.exec(url.pathname);
+  const parts = matchApiPath(url.pathname, "gameSocket");
   const invalid = () =>
     new AuthApiFailure(400, "invalid-argument", "invalid-match-id");
   if (!parts || url.search) throw invalid();
   let inviteId: string;
   let matchId: string;
   try {
-    inviteId = decodeURIComponent(parts[1]!);
-    matchId = decodeURIComponent(parts[2]!);
+    inviteId = decodeURIComponent(parts.params.inviteId);
+    matchId = decodeURIComponent(parts.params.matchId);
   } catch {
     throw invalid();
   }

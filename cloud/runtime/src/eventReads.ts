@@ -1,5 +1,5 @@
 import type { EventDocument } from "./events/documents.js";
-import type { EventRecord } from "./shared/event-types.js";
+import type { EventRecord } from "@mons/shared/events";
 export type EventJsonRecord = EventRecord;
 
 export type EventPrizeAssignmentRecord = {

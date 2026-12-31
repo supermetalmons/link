@@ -11,7 +11,7 @@ import {
   createTestSessionUser,
 } from "./fixtures/connection.mjs";
 import test from "node:test";
-import { isAutoInviteId } from "../cloud/runtime/shared/ids.js";
+import { isAutoInviteId } from "@mons/shared/ids";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 
 registerTypeScriptTestHooks();

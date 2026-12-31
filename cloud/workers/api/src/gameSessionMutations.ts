@@ -7,7 +7,7 @@ import {
   createManualInviteDocument,
   type InviteDocument,
 } from "@mons/shared/invite-records";
-import { type AutomatchEntryFields } from "../../../runtime/automatchRecords.js";
+import { type AutomatchEntryFields } from "@mons/runtime/automatchRecords";
 import {
   isCreateInviteResponse,
   isEndRematchResponse,
@@ -42,8 +42,8 @@ import {
   TELEGRAM_AUTOMATCH_VERSION,
   buildAutomatchTelegramProjectionChanges,
   buildMatchedAutomatchTelegramChanges,
-} from "../../../runtime/telegram/automatchSource.js";
-import { getDisplayNameFromAddress } from "../../../runtime/telegramDisplay.js";
+} from "@mons/runtime/telegram/automatchSource";
+import { getDisplayNameFromAddress } from "@mons/runtime/telegramDisplay";
 import { AuthApiFailure } from "./authErrors.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import {

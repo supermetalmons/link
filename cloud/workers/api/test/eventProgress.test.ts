@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import {
   retainEventProgressRecord,
   type EventProgressPendingRecord,
-} from "../../../runtime/eventProgressRecords.js";
+} from "@mons/runtime/eventProgressRecords";
 import { eventDocumentFixture } from "./eventCompatibilityFixture.ts";
 import type {
   WorkflowEvent,

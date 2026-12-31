@@ -1,8 +1,4 @@
-import type { ApiRequestValidator } from "@mons/shared/api-contracts";
-import {
-  isEventPrizeWithdrawalRequest,
-  isEventPrizeWithdrawalStatusRequest,
-} from "@mons/shared/event-prizes";
+import { apiEndpoints } from "@mons/shared/api-contracts";
 import {
   AuthApiFailure,
   authErrorResponse,
@@ -34,9 +30,8 @@ import {
   getEventPrizeWithdrawalStatus,
   startEventPrizeWithdrawal,
 } from "./admission.ts";
-export const EVENT_PRIZE_WITHDRAWAL_PATH = "/events/prizes/withdrawals";
-export const EVENT_PRIZE_WITHDRAWAL_STATUS_PATH =
-  "/events/prizes/withdrawals/status";
+const EVENT_PRIZE_WITHDRAWAL_PATH = "/events/prizes/withdrawals";
+const EVENT_PRIZE_WITHDRAWAL_STATUS_PATH = "/events/prizes/withdrawals/status";
 
 type RouteDependencies = RuntimeOptions & {
   verifyIdentity?: (
@@ -91,11 +86,7 @@ export async function handleEventPrizeWithdrawalRoute(
       dependencies.workflow || env.EVENT_PRIZE_WITHDRAWAL_WORKFLOW;
 
     if (pathname === EVENT_PRIZE_WITHDRAWAL_PATH) {
-      if (
-        !(
-          isEventPrizeWithdrawalRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-        )(body)
-      ) {
+      if (!apiEndpoints[`POST ${pathname}`].validate(body)) {
         throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
       }
       const result = await startEventPrizeWithdrawal(
@@ -112,11 +103,7 @@ export async function handleEventPrizeWithdrawalRoute(
     }
 
     if (pathname === EVENT_PRIZE_WITHDRAWAL_STATUS_PATH) {
-      if (
-        !(
-          isEventPrizeWithdrawalStatusRequest satisfies ApiRequestValidator<`POST ${typeof pathname}`>
-        )(body)
-      ) {
+      if (!apiEndpoints[`POST ${pathname}`].validate(body)) {
         throw new AuthApiFailure(400, "invalid-argument", "invalid-request");
       }
       const result = await getEventPrizeWithdrawalStatus(

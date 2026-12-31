@@ -1,8 +1,8 @@
-import { readEventProgressDeadLetter } from "../../../../runtime/eventProgressRecords.js";
+import { readEventProgressDeadLetter } from "@mons/runtime/eventProgressRecords";
 import {
   createEmptyEventTelegramProjectionDocument,
   readEventTelegramProjectionDocument,
-} from "../../../../runtime/telegram/eventProjectionRecords.js";
+} from "@mons/runtime/telegram/eventProjectionRecords";
 import {
   isRecord,
   encodeJson,

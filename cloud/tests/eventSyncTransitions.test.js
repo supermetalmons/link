@@ -10,12 +10,12 @@ const {
   createEventBracketRuntime,
   createEmptyEventMatch,
   setMatchSlotParticipant,
-} = require("../runtime/events/bracket");
+} = require("@mons/runtime/events/bracket");
 const {
   buildActiveEventSyncPlan,
   buildEndedEventSyncPlan,
-} = require("../runtime/events/syncTransitions");
-const { getEventField } = require("../runtime/eventCommands");
+} = require("@mons/runtime/events/syncTransitions");
+const { getEventField } = require("@mons/runtime/eventCommands");
 
 const nowMs = 1_000;
 const participants = Object.fromEntries(
@@ -48,7 +48,7 @@ const ownershipSnapshot = {
   profileById: new Map(),
 };
 
-/** @param {string} key @param {string} host @param {string} guest @returns {import("../runtime/shared/events").EventMatchRecord} */
+/** @param {string} key @param {string} host @param {string} guest @returns {import("@mons/shared/events").EventMatchRecord} */
 function completedMatch(key, host, guest) {
   const match = createEmptyEventMatch(key);
   assert.ok(participants[host] && participants[guest]);
@@ -99,7 +99,7 @@ function semifinalEvent(status) {
   });
 }
 
-/** @param {import("../runtime/events/bracket").EventBracketDependencies} [overrides] */
+/** @param {import("@mons/runtime/events/bracket").EventBracketDependencies} [overrides] */
 function runtime(overrides = {}) {
   return createEventBracketRuntime({
     state: {
@@ -113,7 +113,7 @@ function runtime(overrides = {}) {
   });
 }
 
-/** @param {import("../runtime/shared/events").EventRecord} event */
+/** @param {import("@mons/shared/events").EventRecord} event */
 function input(event) {
   return {
     eventId: event.eventId,
@@ -205,7 +205,7 @@ test("ended repair fills third-place slots without creating invites or changing 
   assert.deepEqual(event, original);
 });
 
-/** @param {string} inviteId @returns {Partial<import("../runtime/shared/events").EventMatchFields>} */
+/** @param {string} inviteId @returns {Partial<import("@mons/shared/events").EventMatchFields>} */
 function pendingMatch(inviteId) {
   return {
     status: "pending",

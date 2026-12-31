@@ -6,7 +6,7 @@ const {
   buildPreviewParticipants,
   getListSortAtMs,
   mapEventStatusToNavigationStatus,
-} = require("../runtime/events/eventProjectionModel");
+} = require("@mons/runtime/events/eventProjectionModel");
 const {
   deriveProjectionStatus,
   getOwnerContext,
@@ -15,9 +15,9 @@ const {
   pickListSortMillis,
   readTimestampMillis,
   shouldProjectInvite,
-} = require("../runtime/events/gameProjectionModel");
+} = require("@mons/runtime/events/gameProjectionModel");
 
-/** @param {{eventOwned?: boolean, guestId?: string | null}} [fields] @returns {import("../runtime/shared/invite-records").InviteDocument} */
+/** @param {{eventOwned?: boolean, guestId?: string | null}} [fields] @returns {import("@mons/shared/invite-records").InviteDocument} */
 function invite(fields = {}) {
   const common = {
     schemaVersion: /** @type {const} */ (1),

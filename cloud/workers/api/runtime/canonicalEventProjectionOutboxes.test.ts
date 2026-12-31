@@ -8,8 +8,8 @@ import {
   readEventProfileGameProjectionOutbox,
   readEventTelegramProjectionOutbox,
 } from "../src/eventD1.ts";
-import { retainEventProjectionOutbox } from "../../../runtime/eventProjectionOutboxRecords.js";
-import type { EventMutation } from "../../../runtime/eventCommands.js";
+import { retainEventProjectionOutbox } from "@mons/runtime/eventProjectionOutboxRecords";
+import type { EventMutation } from "@mons/runtime/eventCommands";
 import { eventDocumentFixture } from "../test/eventCompatibilityFixture.ts";
 import { applyEventTestMigrations } from "./eventTestMigrations.ts";
 

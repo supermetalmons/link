@@ -7,7 +7,7 @@ import type {
   TelegramRecoveryCommand as RecoveryCommand,
   TelegramRecoveryStatusCommand as RecoveryStatusCommand,
 } from "@mons/shared/api-contracts";
-import { replaceTelegramDesired } from "../../../runtime/telegram/messageProjectionRecords.js";
+import { replaceTelegramDesired } from "@mons/runtime/telegram/messageProjectionRecords";
 import {
   previewTelegramRecovery,
   requestTelegramRecovery,
@@ -17,8 +17,8 @@ import {
 import {
   buildTelegramSendDesired,
   validateTelegramMessageKey,
-} from "../../../runtime/telegram/desiredStateCore.js";
-import type { TelegramRepository } from "../../../runtime/telegram/deliveryEngine.js";
+} from "@mons/runtime/telegram/desiredStateCore";
+import type { TelegramRepository } from "@mons/runtime/telegram/deliveryEngine";
 import { refreshSundayMonsReminder } from "./eventReminderProjection.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
 import { readBoundedBody } from "./http.ts";
@@ -32,7 +32,7 @@ import {
   createD1TelegramRepository,
   readTelegramStorageMode,
 } from "./telegramD1.ts";
-export const TELEGRAM_COMMAND_PATH = "/internal/telegram/command";
+
 export const MAX_TELEGRAM_COMMAND_BODY_BYTES = 32 * 1024;
 
 const RECOVERY_ACTIONS = new Set([

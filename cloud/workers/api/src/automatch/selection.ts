@@ -1,5 +1,5 @@
-import { type AutomatchEntryRead } from "../../../../runtime/automatchRecords.js";
-import { getDisplayNameFromAddress } from "../../../../runtime/telegramDisplay.js";
+import { type AutomatchEntryRead } from "@mons/runtime/automatchRecords";
+import { getDisplayNameFromAddress } from "@mons/runtime/telegramDisplay";
 import { measureAutomatchPhase } from "../automatchTelemetry.ts";
 import type { AutomatchRepository } from "../gameplayContracts.ts";
 import type { GameplayProfile } from "../gameplayRepository.ts";

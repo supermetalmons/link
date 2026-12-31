@@ -1,16 +1,13 @@
 import { timerClaimFixture } from "./matchClaimFixture.ts";
-import type {
-  EventCommand,
-  EventMutation,
-} from "../../../runtime/eventCommands.js";
-import { isEventMutation } from "../../../runtime/eventCommands.js";
+import type { EventCommand, EventMutation } from "@mons/runtime/eventCommands";
+import { isEventMutation } from "@mons/runtime/eventCommands";
 import {
   parseEventMutation,
   parseEventEffect,
-} from "../../../runtime/eventCommandCodec.js";
+} from "@mons/runtime/eventCommandCodec";
 import { eventProjectionStateFixture as readEventTelegramProjectionDocument } from "./eventProjectionFixture.ts";
-import { retainEventProgressRecord } from "../../../runtime/eventProgressRecords.js";
-import { retainEventProjectionOutbox } from "../../../runtime/eventProjectionOutboxRecords.js";
+import { retainEventProgressRecord } from "@mons/runtime/eventProgressRecords";
+import { retainEventProjectionOutbox } from "@mons/runtime/eventProjectionOutboxRecords";
 import { inviteDocumentFixture } from "./inviteDocumentFixture.ts";
 import { publicMatchFixture } from "./matchRecordFixture.ts";
 

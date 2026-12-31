@@ -3,7 +3,7 @@ import type {
   SessionIncrementOperation,
   SessionTimestamp,
   SessionTimestampOperation,
-} from "../../../runtime/automatchRecords.js";
+} from "@mons/runtime/automatchRecords";
 
 export const SESSION_TIMESTAMP: SessionTimestampOperation = Object.freeze({
   kind: "timestamp",

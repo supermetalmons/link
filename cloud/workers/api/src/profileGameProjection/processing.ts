@@ -1,7 +1,7 @@
 import {
   createEventLockManagerCore,
   withEventLease,
-} from "../../../../runtime/events/lockManagerCore.js";
+} from "@mons/runtime/events/lockManagerCore";
 import { HISTORICAL_MATCH_ARCHIVE_VERSION } from "../historicalMatches.ts";
 import type { RatingProfileGameProjectionRepository } from "../ratingContracts.ts";
 import { isSafeRecordKey } from "../recordKeys.ts";
