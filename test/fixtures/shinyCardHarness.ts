@@ -292,6 +292,15 @@ export const harness = {
 };
 
 declare global {
+  var cardResources: () => {
+    timeouts: number;
+    rafs: number;
+    listeners: number;
+    elements: number;
+    detachedElements: number;
+    observed: number;
+  };
+
   interface Window {
     shinyCardHarness: typeof harness;
   }

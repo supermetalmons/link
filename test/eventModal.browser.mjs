@@ -1,46 +1,22 @@
-import {
-  createBrowserViteServer,
-  startSharedBrowser,
-} from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { before, test } from "node:test";
+import { test } from "node:test";
 
-const environmentPath = fileURLToPath(
-  new URL("./fixtures/eventModalEnvironment.ts", import.meta.url),
-);
-/** @type {Awaited<ReturnType<typeof startSharedBrowser>>} */
-let session;
-
-before(async () => {
-  const server = await createBrowserViteServer({
-    resolve: {
-      alias: [
-        { find: /^.*\/connection\/connection$/, replacement: environmentPath },
-        { find: /^.*\/identity\/profileUiPort$/, replacement: environmentPath },
-        { find: /^.*\/shinyCardUiPort$/, replacement: environmentPath },
-        { find: /^.*\/utils\/playerMetadata$/, replacement: environmentPath },
-      ],
-    },
-    plugins: [
-      {
-        name: "event-modal-browser-fixture",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__event-modal") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<link rel="stylesheet" href="/src/index.css"><div id="root"></div><script type="module" src="/test/fixtures/eventModalHarness.tsx"></script>',
-            );
-          });
-        },
-      },
+const openModal = createComponentFixture({
+  route: "/__event-modal",
+  harness: "eventModalHarness.tsx",
+  html: '<link rel="stylesheet" href="/src/index.css"><div id="root"></div>',
+  ready: () => !!window.eventHarness,
+  replacements: {
+    "eventModalEnvironment.ts": [
+      "connection/connection",
+      "ui/identity/profileUiPort",
+      "ui/shinyCardUiPort",
+      "utils/playerMetadata",
     ],
-  });
-  session = await startSharedBrowser(server);
+  },
 });
-
 /**
  * @typedef {typeof import("./fixtures/eventModalHarness.tsx").harness} EventHarness
  */
@@ -65,32 +41,18 @@ const calls = async (page, kind) =>
     .filter((request) => request.kind === kind)
     .map((request) => request.args);
 /** @param {(page: import("playwright").Page) => Promise<void>} run */
-async function fixture(run) {
-  const { browser, origin } = session;
-  const page = await browser.newPage();
-  try {
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("**/*", (route) => {
-      if (new URL(route.request().url()).origin === origin)
-        return route.continue();
+
+function fixture(run) {
+  return openModal(run, {
+    externalRequest(route) {
       if (route.request().resourceType() === "image")
         return route.fulfill({
           contentType: "image/svg+xml",
           body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="blue"/></svg>',
         });
       return route.abort();
-    });
-    await page.goto(`${origin}/__event-modal`, {
-      waitUntil: "domcontentloaded",
-    });
-    await page.waitForFunction(() => !!window.eventHarness);
-    await run(page);
-    assert.deepEqual(errors, []);
-  } finally {
-    await page.close();
-  }
+    },
+  });
 }
 /** @param {unknown} profile */
 const profileId = (profile) => {
@@ -1237,7 +1199,7 @@ mounted(
     await call(page, "invoke", "share");
     const state = await snapshot(page);
     assert.deepEqual(state.copies, [
-      `${session.origin}/exact-match?event=event-a`,
+      new URL("/exact-match?event=event-a", page.url()).href,
     ]);
     assert.deepEqual(state.shared, [
       { url: state.copies[0], title: "Play Mons" },
@@ -1260,7 +1222,7 @@ for (const behavior of /** @type {const} */ ([
       await call(page, "configureShare", behavior);
       await call(page, "invoke", "share");
       assert.deepEqual((await snapshot(page)).copies, [
-        `${session.origin}/exact-match?event=event-a`,
+        new URL("/exact-match?event=event-a", page.url()).href,
       ]);
     },
   );
@@ -1274,7 +1236,7 @@ mounted(
     await call(page, "setRoute", "/another-match?event=event-b");
     await call(page, "rejectShare");
     assert.deepEqual((await snapshot(page)).copies, [
-      `${session.origin}/exact-match?event=event-a`,
+      new URL("/exact-match?event=event-a", page.url()).href,
     ]);
   },
 );

@@ -1,5 +1,6 @@
 import { requireValue } from "./browserAssertions";
-import React, { act, useCallback, useLayoutEffect, useState } from "react";
+import { settle as update } from "./reactAct";
+import React, { useCallback, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { EventCreateForm } from "../../src/ui/event/EventCreateForm";
@@ -94,16 +95,11 @@ export const eventCreateHarness = {
     });
   },
   async settle(index: number, result: CreateResult, error?: string) {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-    try {
-      await act(async () => {
-        if (error !== undefined)
-          requireValue(requests[index]).reject(new Error(error));
-        else requireValue(requests[index]).resolve(result);
-      });
-    } finally {
-      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
-    }
+    await update(async () => {
+      if (error !== undefined)
+        requireValue(requests[index]).reject(new Error(error));
+      else requireValue(requests[index]).resolve(result);
+    });
   },
   dispose: () => flushSync(() => root.unmount()),
 };

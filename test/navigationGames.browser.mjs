@@ -1,158 +1,21 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const sharedManifest = JSON.parse(
-  readFileSync(
-    new URL("../cloud/shared/package.json", import.meta.url),
-    "utf8",
-  ),
-);
-const sharedImports = Object.keys(sharedManifest.exports).map(
-  (subpath) => sharedManifest.name + subpath.slice(1),
-);
-const harnessSource = `import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createRoot } from 'react-dom/client';
-import { flushSync } from 'react-dom';
-import { useNavigationGames } from '/src/ui/controls/useNavigationGames.ts';
-import NavigationPicker from '/src/ui/NavigationPicker.tsx';
-import { problems, completedProblemIds } from '/__navigation-problems';
-import { resolveNavigationGamesCacheScope, writeNavigationGamesRuntimeCache } from '/src/services/navigationGamesCache.ts';
-const subscriptions = [];
-const pages = [];
-const commits = [];
-let epoch = 0;
-let current;
-const root = createRoot(document.getElementById('root'));
-const client = {
-  createSessionGuard() { const start = epoch; return () => start === epoch; },
-  subscribeProfileGames(limit, update, error, meta) {
-    const entry = { limit, update, error, meta, active: true };
-    subscriptions.push(entry);
-    return () => { entry.active = false; };
-  },
-  getProfileGamesPage(limit, cursor) {
-    return new Promise((resolve, reject) => pages.push({limit, cursor, resolve, reject}));
-  },
-  removeWaitingNavigationGame() { return Promise.resolve({ok: true}); },
-};
-const game = (id, n = 1) => ({ id, entityType: 'game', inviteId: id, kind: 'direct', status: 'waiting', sortBucket: 30, listSortAtMs: n });
-const event = (profile) => ({ id: 'event_e', entityType: 'event', eventId: 'e', status: 'active', sortBucket: 10, listSortAtMs: 1, startAtMs: 1, updatedAtMs: 1, endedAtMs: null, participantCount: 1, participantPreview: [{profileId: profile, displayName: profile, emojiId: 1, aura: null}], winnerDisplayName: null });
-function Probe({profileId, isOpen, showPicker}) {
-  const nav = useNavigationGames({profileId, authStatus: profileId ? 'authenticated' : 'unauthenticated', isOpen, client});
-  const [avatars, setAvatars] = useState([]);
-  const eventRef = useRef(null);
-  useEffect(() => { eventRef.current = null; setAvatars([]); }, [profileId]);
-  useEffect(() => {
-    if (eventRef.current === 'e') return;
-    eventRef.current = 'e';
-    setAvatars(nav.getEventParticipantPreview('e').slice(0, 4));
-  }, [nav.getEventParticipantPreview]);
-  const shownAvatars = useMemo(() => avatars.length ? avatars : nav.getEventParticipantPreview('e').slice(0,4), [avatars, nav.getEventParticipantPreview]);
-  const state = {profileId, snapshotProfile: nav.profileId, top: nav.topGames.map(x=>x.id), paged: nav.pagedGames.map(x=>x.id), loading:nav.isLoading, loadingMore:nav.isLoadingMore, hasMore:nav.hasMore, avatars:shownAvatars.map(x=>x.profileId)};
-  useLayoutEffect(() => { current = nav; commits.push(state); });
-  return React.createElement(React.Fragment, null,
-    React.createElement('pre', {id:'state'}, JSON.stringify(state)),
-    showPicker && isOpen ? React.createElement(NavigationPicker, {showsHomeNavigation:false, topGames:nav.topGames, pagedGames:nav.pagedGames, isGamesLoading:nav.isLoading, isLoadingMoreGames:nav.isLoadingMore, hasMoreGames:nav.hasMore, onSelectProblem:()=>{}, onLoadMoreGames:nav.loadMore}) : null);
-}
-function render(profileId='a', isOpen=true, showPicker=false) {
-  flushSync(() => root.render(React.createElement(React.StrictMode, null, React.createElement(Probe, {profileId,isOpen,showPicker}))));
-}
-const cursor = n => ({sortBucket:30,listSortAtMs:n,id:'cursor_'+n});
-const interactions = { selections: [], removals: [], problems: [], home: 0, loads: 0 };
-const pickerCallbacks = {
-  onSelectGame: (item, options) => interactions.selections.push({id:item.id, options}),
-  onRemoveGame: id => interactions.removals.push(id),
-  onSelectProblem: id => interactions.problems.push(id),
-  navigateHome: () => interactions.home++,
-  onLoadMoreGames: () => interactions.loads++,
-};
-let pickerProps;
-function drawPicker() {
-  flushSync(() => root.render(React.createElement(React.StrictMode, null, React.createElement(NavigationPicker, pickerProps))));
-}
-window.navigationHarness = {
-  required(value) { if (value === null || value === undefined) throw new Error("picker-fixture-value-missing"); return value; },
-  render, game, event, cursor, commits, subscriptions, pages, interactions,
-  renderPicker(props = {}) { pickerProps = {showsHomeNavigation:false, ...pickerCallbacks, ...props}; drawPicker(); },
-  updatePicker(props) { pickerProps = {...pickerProps, ...props}; drawPicker(); },
-  closePicker() { flushSync(() => root.render(null)); },
-  setProblems(items, completed = []) { problems.splice(0, problems.length, ...items); completedProblemIds.clear(); completed.forEach(id => completedProblemIds.add(id)); },
-  scrollable() { return Array.from(document.querySelectorAll('div')).find(element => getComputedStyle(element).overflowY === 'auto'); },
-  seed(profile, top, paged=[]) { writeNavigationGamesRuntimeCache(resolveNavigationGamesCacheScope(profile), top, paged); },
-  snapshot() { return JSON.parse(document.getElementById('state').textContent); },
-  update(items, meta) {const sub=subscriptions.findLast(x=>x.active); flushSync(()=>{sub.update(items); if(meta)sub.meta(meta);});},
-  deliverItems(subscription, items) { flushSync(() => subscription.update(items)); },
-  guard() { return current.createProfileRequestGuard(); },
-  setOptimistic(item) {flushSync(()=>current.setOptimisticPendingAutomatch(item));},
-  async resolvePage(index, result) {pages[index].resolve(result); await new Promise(r=>setTimeout(r,0));},
-  dispose() {flushSync(()=>root.unmount());},
-};
-`;
-
-/** @param {(page: import("playwright").Page) => Promise<void>} run */
-async function fixture(run) {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: { include: sharedImports },
-    plugins: [
-      {
-        name: "navigation-browser-fixture",
-        enforce: "pre",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__navigation") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<div id="root"></div><script type="module" src="/__navigation-harness.js"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (id === "/__navigation-harness.js") return "\0navigation-harness";
-          if (id === "/__navigation-problems") return "\0navigation-problems";
-          if (
-            importer?.endsWith("/NavigationPicker.tsx") &&
-            id === "../content/problems"
-          )
-            return "\0navigation-problems";
-          if (
-            importer?.endsWith("/NavigationPicker.tsx") &&
-            id === "../hooks/useGameAssets"
-          )
-            return "\0navigation-assets";
-        },
-        load(id) {
-          if (id === "\0navigation-harness") return harnessSource;
-          if (id === "\0navigation-problems")
-            return "export const problems=[]; export const completedProblemIds=new Set(); export const getCompletedProblemIds=()=>completedProblemIds;";
-          if (id === "\0navigation-assets")
-            return "export const useGameAssets=()=>({assets:null,isLoading:false});";
-        },
-      },
+const openNavigation = createComponentFixture({
+  route: "/__navigation",
+  harness: "navigationGamesHarness.tsx",
+  ready: () => !!window.navigationHarness,
+  replacements: {
+    "navigationGamesEnvironment.ts": [
+      "content/problems",
+      "hooks/useGameAssets",
     ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext({
-      viewport: { width: 1200, height: 900 },
-    });
-    context.setDefaultTimeout(15000);
-    await context.route("**/*", (route) =>
-      new URL(route.request().url()).origin === origin
-        ? route.continue()
-        : route.abort(),
-    );
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/__navigation`);
-    await page.waitForFunction(() => !!window.navigationHarness);
-    await run(page);
-    assert.deepEqual(errors, []);
-  });
-}
+  },
+});
+/** @param {(page: import("playwright").Page) => Promise<void>} run */
+const fixture = (run) =>
+  openNavigation(run, { context: { viewport: { width: 1200, height: 900 } } });
 
 test(
   "navigation hook survives StrictMode replay and isolates profile rows, guards, and avatar consumers",
@@ -467,7 +330,12 @@ test(
           id,
           participantCount: count,
           status,
-          participantPreview: ids.map((emojiId) => ({ emojiId })),
+          participantPreview: ids.map((emojiId) => ({
+            profileId: null,
+            displayName: null,
+            aura: null,
+            emojiId: /** @type {number|null} */ (emojiId),
+          })),
         });
         h.renderPicker({
           topGames: [

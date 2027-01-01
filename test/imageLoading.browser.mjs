@@ -1,186 +1,80 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
+import { previewUrl } from "./fixtures/imageLoadingEnvironment.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { readFileSync } from "node:fs";
+
 import test from "node:test";
 import { getBoardAppearanceScript } from "../src/content/boardAppearance.ts";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 
-const sharedManifest = JSON.parse(
-  readFileSync(
-    new URL("../cloud/shared/package.json", import.meta.url),
-    "utf8",
-  ),
-);
-const sharedImports = Object.keys(sharedManifest.exports).map(
-  (subpath) => sharedManifest.name + subpath.slice(1),
-);
-const previewUrl =
-  "https://cdn.lil.org/mons/boards/backgrounds/thumbs/pangchiu.jpg";
 const previewImage =
   '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="blue"/></svg>';
-const harnessSource = `import React from 'react';
-import { createRoot } from 'react-dom/client';
-import { flushSync } from 'react-dom';
-import BoardStylePicker from '/src/ui/BoardStylePicker.tsx';
-import { getImageResource } from '/src/resources/imageResources.ts';
-const root = createRoot(document.getElementById('root'));
-const resource = getImageResource(${JSON.stringify(previewUrl)});
-const decodeRequests = [];
-const loadResults = [];
-const nativeDecode = HTMLImageElement.prototype.decode;
-const NativeImage = window.Image;
-let fallbackLoads = 0;
-HTMLImageElement.prototype.decode = function() {
-  const image = this;
-  return new Promise((resolve, reject) => {
-    decodeRequests.push({ image, resolve, reject });
-  });
-};
-window.imageLoadingHarness = {
-  decodeRequests,
-  loadResults,
-  render(visible = true) {
-    flushSync(() => root.render(React.createElement(React.StrictMode, null,
-      visible ? React.createElement(BoardStylePicker) : null)));
+
+const openImages = createComponentFixture({
+  route: "/__images",
+  harness: "imageLoadingHarness.tsx",
+  ready: () => !!window.imageLoadingHarness,
+  replacements: {
+    "imageLoadingEnvironment.ts": ["game/board", "assets/gameAssetsLoader"],
   },
-  observeLoad() {
-    void resource.load().then(value => loadResults.push(value));
-  },
-  cachedUrl() { return resource.getCachedValue(); },
-  snapshot() {
-    const button = document.querySelector('[aria-label="Pangchiu board theme"]');
-    const image = button?.querySelector('img');
-    return {
-      placeholder: !!button?.querySelector(':scope > div'),
-      imageUrl: image?.getAttribute('src') ?? null,
-      complete: image?.complete ?? false,
-      naturalWidth: image?.naturalWidth ?? 0,
-    };
-  },
-  async resolveDecode(index) {
-    const request = decodeRequests[index];
-    await nativeDecode.call(request.image);
-    request.resolve();
-  },
-  rejectDecode(index) { decodeRequests[index].reject(new Error('decode failed')); },
-  useOnloadFallback() {
-    Object.defineProperty(HTMLImageElement.prototype, 'decode', {
-      configurable: true,
-      value: undefined,
-    });
-    window.Image = function(...args) {
-      const image = new NativeImage(...args);
-      image.addEventListener('load', () => { fallbackLoads += 1; });
-      return image;
-    };
-  },
-  fallbackLoads() { return fallbackLoads; },
-};
-`;
+});
 
 /**
  * @param {import("node:test").TestContext} t
  * @param {(context: {page: import("playwright").Page, requests: import("playwright").Route[], nextRequest: () => Promise<import("playwright").Route>}) => Promise<void>} run
  */
 async function fixture(t, run) {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: {
-      include: [
-        ...sharedImports,
-        "react",
-        "react-dom/client",
-        "styled-components",
-      ],
-    },
-    plugins: [
-      {
-        name: "image-loading-browser-fixture",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__images") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<div id="root"></div><script type="module" src="/__image-harness.js"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (id === "/__image-harness.js") return "\0image-harness";
-          if (importer?.endsWith("/BoardStylePicker.tsx")) {
-            if (id === "../game/board") return "\0image-board-actions";
-            if (id === "../assets/gameAssetsLoader")
-              return "\0image-item-assets";
-          }
-        },
-        load(id) {
-          if (id === "\0image-harness") return harnessSource;
-          if (id === "\0image-board-actions")
-            return "export const setBoardStyleSet=()=>{}; export const setItemsStyleSet=()=>{};";
-          if (id === "\0image-item-assets")
-            return "export const loadGameAssets=()=>Promise.reject(new Error('item preview omitted'));";
-        },
-      },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin, close }) => {
-    t.after(close);
-    const context = await browser.newContext({
-      viewport: { width: 1000, height: 700 },
-    });
-    context.setDefaultTimeout(15000);
-    /** @type {import("playwright").Route[]} */
-    const requests = [];
-    const requestEvents = new EventEmitter();
-    /** @type {import("playwright").Route[]} */
-    const pendingRequests = [];
-    /** @type {string[]} */
-    const unexpectedRequests = [];
-    await context.route("**/*", (route) => {
-      const url = route.request().url();
-      if (new URL(url).origin === origin) return route.continue();
-      if (url !== previewUrl) {
-        unexpectedRequests.push(url);
-        return route.abort();
-      }
-      requests.push(route);
-      pendingRequests.push(route);
-      requestEvents.emit("preview");
-    });
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/__images`);
-    await page.waitForFunction(() => !!window.imageLoadingHarness);
-    await run({
-      page,
-      requests,
-      nextRequest: async () => {
-        if (!pendingRequests.length) {
-          try {
-            await once(requestEvents, "preview", {
-              signal: AbortSignal.any([t.signal, AbortSignal.timeout(15000)]),
-            });
-          } catch (cause) {
-            throw new Error(
-              `No board preview request arrived for ${previewUrl}`,
-              {
-                cause,
-              },
-            );
-          }
-        }
-        return required(pendingRequests.shift());
-      },
-    });
-    assert.deepEqual(errors, []);
-    assert.deepEqual(unexpectedRequests, []);
-  });
-}
+  /** @type {import("playwright").Route[]} */
+  const requests = [];
+  const requestEvents = new EventEmitter();
+  /** @type {import("playwright").Route[]} */
+  const pendingRequests = [];
+  /** @type {string[]} */
+  const unexpectedRequests = [];
 
+  await openImages(
+    async (page) => {
+      await run({
+        page,
+        requests,
+        nextRequest: async () => {
+          if (!pendingRequests.length) {
+            try {
+              await once(requestEvents, "preview", {
+                signal: AbortSignal.any([t.signal, AbortSignal.timeout(15000)]),
+              });
+            } catch (cause) {
+              throw new Error(
+                `No board preview request arrived for ${previewUrl}`,
+                {
+                  cause,
+                },
+              );
+            }
+          }
+          return required(pendingRequests.shift());
+        },
+      });
+
+      assert.deepEqual(unexpectedRequests, []);
+    },
+    {
+      context: { viewport: { width: 1000, height: 700 } },
+      externalRequest(route) {
+        const url = route.request().url();
+
+        if (url !== previewUrl) {
+          unexpectedRequests.push(url);
+          return route.abort();
+        }
+        requests.push(route);
+        pendingRequests.push(route);
+        requestEvents.emit("preview");
+      },
+    },
+  );
+}
 /** @param {import("playwright").Route} request */
 const fulfillImage = (request, status = 200) =>
   request.fulfill({

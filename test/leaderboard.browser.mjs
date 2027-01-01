@@ -1,73 +1,35 @@
-import {
-  createBrowserViteServer,
-  startSharedBrowser,
-} from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import {
   canonicalAppearance,
   canonicalProfile,
   required,
 } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
-import { before, test } from "node:test";
 
-const environmentPath = fileURLToPath(
-  new URL("./fixtures/leaderboardEnvironment.ts", import.meta.url),
-);
-/** @type {Awaited<ReturnType<typeof startSharedBrowser>>} */
-let session;
+import { test } from "node:test";
 
-before(async () => {
-  const server = await createBrowserViteServer({
-    resolve: {
-      alias: [
-        { find: /^.*\/utils\/ensResolver$/, replacement: environmentPath },
-      ],
-    },
-    plugins: [
-      {
-        name: "leaderboard-browser-fixture",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__leaderboard") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<meta name="viewport" content="width=device-width,initial-scale=1"><style>body { margin: 32px; } #root { width: 360px; }</style><div id="root"></div><script type="module" src="/test/fixtures/leaderboardHarness.tsx"></script>',
-            );
-          });
-        },
-      },
-    ],
-  });
-  session = await startSharedBrowser(server);
+const openLeaderboard = createComponentFixture({
+  route: "/__leaderboard",
+  harness: "leaderboardHarness.tsx",
+  html: '<meta name="viewport" content="width=device-width,initial-scale=1"><style>body { margin: 32px; } #root { width: 360px; }</style><div id="root"></div>',
+  ready: () => !!window.leaderboardHarness,
+  replacements: { "leaderboardEnvironment.ts": ["utils/ensResolver"] },
 });
 
 /** @param {(page: import("playwright").Page) => Promise<void>} run */
-async function fixture(run) {
-  const { browser, origin } = session;
-  const page = await browser.newPage({
-    viewport: { width: 900, height: 700 },
-    hasTouch: true,
-  });
-  try {
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("https://cdn.lil.org/**", (route) =>
-      route.fulfill({
+function fixture(run) {
+  return openLeaderboard(run, {
+    context: { viewport: { width: 900, height: 700 }, hasTouch: true },
+    externalRequest(route) {
+      if (new URL(route.request().url()).origin !== "https://cdn.lil.org")
+        return route.abort();
+      return route.fulfill({
         contentType: "image/svg+xml",
         body: '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26"><rect width="26" height="26" fill="#789"/></svg>',
-      }),
-    );
-    await page.goto(`${origin}/__leaderboard`);
-    await page.waitForFunction(() => !!window.leaderboardHarness);
-    await run(page);
-    assert.deepEqual(errors, []);
-  } finally {
-    await page.close();
-  }
+      });
+    },
+  });
 }
-
 /** @param {string} name @param {(page: import("playwright").Page) => Promise<void>} run */
 const mounted = (name, run) =>
   test(name, { timeout: 60000 }, () => fixture(run));

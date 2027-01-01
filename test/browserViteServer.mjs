@@ -1,7 +1,8 @@
 import { once } from "node:events";
 import { rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { after } from "node:test";
+import { after, getTestContext } from "node:test";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, loadConfigFromFile, mergeConfig } from "vite";
 
@@ -119,15 +120,38 @@ async function rejectLateLaunch(close) {
   throw new Error("browser-suite-closed");
 }
 
-/** @param {TestServer} server */
-export function startSharedBrowser(server) {
-  return trackLaunch(
-    startBrowser(server).then((session) => {
-      if (suiteCleanup.disposed) return rejectLateLaunch(session.close);
-      suiteCleanup.defer(session.close);
-      return session;
-    }),
-  );
+let nextServerId = 0;
+
+/**
+ * @param {import("vite").InlineConfig} [config]
+ * @param {import("playwright").LaunchOptions} [launchOptions]
+ */
+export function createSharedViteBrowser(config = {}, launchOptions = {}) {
+  return createSharedBrowser(async () => {
+    const server = await createBrowserViteServer({
+      cacheDir: join(cacheDir, String(++nextServerId)),
+      ...config,
+    });
+    return startBrowser(server, launchOptions);
+  });
+}
+
+/**
+ * @param {import("playwright").Browser} browser
+ * @param {import("playwright").BrowserContextOptions} [options]
+ */
+export async function openTestContext(browser, options) {
+  const t = getTestContext();
+  if (!t || !("after" in t)) throw new Error("browser-context-outside-test");
+  t.signal.throwIfAborted();
+  const context = await browser.newContext(options);
+  if (t.signal.aborted) {
+    await context.close();
+    t.signal.throwIfAborted();
+  }
+  // A test timeout can run teardown while the fixture callback is still pending.
+  t.after(() => context.close());
+  return context;
 }
 
 /**
@@ -164,7 +188,8 @@ export function createSharedBrowser(launch) {
     return session;
   }
 
-  return () => {
+  // On Node 24, awaiting the cached promise directly restores the first test's context.
+  return async () => {
     shared ??= trackLaunch(open()).catch((error) => {
       shared = undefined;
       throw error;

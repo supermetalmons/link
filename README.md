@@ -225,6 +225,12 @@ The multiplayer regression tests use `expectFailure` for known bugs. `npm run te
 
 ## Browser tests
 
+For component tests, define a typed harness in `test/fixtures/` and expose it on `window` with `typeof harness`. Register the harness and any Vite replacement modules as test entries in [knip.json](knip.json). See [BottomControls](test/bottomControls.browser.mjs) for a suite with multiple configurations.
+
+Create a [component fixture](test/support/componentFixture.ts) once per module configuration. It starts Vite and Chromium on first use and closes each case’s browser context on completion, failure or timeout. Suites that use a shared browser directly can use [openTestContext](test/browserViteServer.mjs) to register the same cleanup with the test runner.
+
+Set the viewport, storage, clock and request handlers per case. The fixture blocks external requests unless the case handles them. Replacement paths are relative to `src/` and apply to imports made by application code, so a test double can import the real implementation directly.
+
 Game tests live in feature suites under `test/`. To run only the profile reconnect cases, use `node --test test/profileReconnect.browser.mjs` from the repository root. Each game suite shares a server and Chromium process. Each call to [`fixture`](test/support/gameFixture.ts) creates a fresh browser context and [simulated game room](test/support/gameRoom.ts). Open additional tabs in that context when a test needs shared storage.
 
 With `healthyCoreSockets: true`, every connected tab receives metadata and wager updates for its invite. Match updates go only to sockets for that round. Closing a tab removes its subscriptions. A returning tab gets the latest snapshots. Legacy wager sockets wait for the first publication when no initial wagers are supplied. The [multi-tab smoke test](test/inviteAdmission.browser.mjs) gives the returning tab an older position at sign-in so it must catch up from the socket before the next move.
@@ -249,4 +255,4 @@ To include a case, mark it with `smoke: true` using `browserTest` from `test/sup
 
 Knip resolves both workspace export maps directly to source. The shared package’s public subpaths remain supported entrypoints.
 
-Each `@knipExternal` exception documents a consumer that Knip cannot see. An injected browser fixture calls `bottomControlsPort.toggleReactionPicker`, and a generated TypeScript probe uses `shinyCardModels.UndoIntent`. New exceptions require a concrete consumer. `scripts/unused-code.test.ts` verifies clean entrypoints and source mapping, seeded unused files/exports/dependencies, and test-only module detection.
+Each `@knipExternal` exception documents a consumer that Knip cannot see. A generated TypeScript probe uses `shinyCardModels.UndoIntent`. New exceptions require a concrete consumer. `scripts/unused-code.test.ts` verifies clean entrypoints and source mapping, seeded unused files/exports/dependencies, and test-only module detection.

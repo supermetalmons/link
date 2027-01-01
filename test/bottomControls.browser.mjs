@@ -1,4 +1,4 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import {
   getNavigationSortBucket,
   isNavigationGamesCursor,
@@ -21,763 +21,106 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { browserTest as test } from "./support/browserTest.ts";
 
-const sharedManifest = JSON.parse(
-  readFileSync(
-    new URL("../cloud/shared/package.json", import.meta.url),
-    "utf8",
-  ),
-);
-const sharedImports = Object.keys(sharedManifest.exports).map(
-  (subpath) => sharedManifest.name + subpath.slice(1),
-);
-const environmentSource = `
-export const environment = {
-  route: { mode: 'home', path: '' },
-  epoch: 0,
-  calls: [],
-  callbacks: {},
-  automatchRequests: [],
-  cancelRequests: [],
-  inviteRequests: [],
-  subscriptions: [],
-  eventSubscriptions: [],
-  eventSnapshots: new Map(),
-  activeContext: null,
-  inviteEventId: null,
-  inviteEventOwned: false,
-  eventModalState: { isOpen: false, eventId: null, lastCloseReason: null },
-  eventModalListeners: new Set(),
-  navigationListeners: new Set(),
-  transientHandlers: new Set(),
-  wagerEligible: false,
-  wagerPlayers: { playerUid: 'player', opponentUid: 'opponent', opponentProfileId: 'opponent-profile' },
-  wagerState: null,
-  wagerConfirmed: true,
-  wagerListeners: new Set(),
-  materialSnapshot: { availableMaterials: { dust: 3, slime: 2 }, frozenMaterialsStatus: 'ready', hasConfirmedSnapshot: true },
-  materialListeners: new Set(),
-  wagerSendGate: null,
-  homeTransitionGate: null,
-  rematchItems: [],
-  rematchPreloads: [],
-  rematchSelections: [],
-};
-export const pendingGame = (inviteId) => ({
-  id: inviteId, inviteId, entityType: 'game', kind: 'auto',
-  status: 'pending', sortBucket: 20, listSortAtMs: 1,
-});
-`;
-const controllerSource = `
-import { createAutomatchFlow } from '/src/game/automatchFlow.ts';
-import { createGameControlsContext, createSessionControlFacts } from '/src/game/gameControlsModel.ts';
-import { gameClients } from 'bottom-connection';
-import { transitionToHome } from 'bottom-session';
-import { publishSessionControls, updateGameControlsContext } from '/src/game/gameControlsStore.ts';
-import { environment } from 'bottom-environment';
-export const publishSession = (phase, context = {}, facts = {}) => publishSessionControls(
-  { ...createGameControlsContext(), ...context },
-  { ...createSessionControlFacts(), phase, ...facts },
-);
-const invoke = (name, ...args) => {
-  environment.calls.push([name, ...args]);
-  return environment.callbacks[name]?.(...args);
-};
-export const didClickStartTimerButton = () => invoke('timer') ?? true;
-export const didClickClaimVictoryByTimerButton = () => invoke('claim') ?? true;
-export const recheckClaimDeadline = () => {};
-export const didClickPrimaryActionButton = action => invoke('primary', action) ?? true;
-const flow = createAutomatchFlow({ pendingAutomatch: null }, {
-  automatchClient: gameClients.automatchClient,
-  inviteClient: gameClients.inviteClient,
-  getSessionGuard: gameClients.connection.createSessionGuard,
-  currentRoute: () => environment.route,
-  transition: () => invoke('resetBoard'),
-  transitionToHome,
-  batch: work => work(),
-  showWaiting: () => publishSession('automatch'),
-  clearWaiting: () => publishSession('lobby'),
-});
-export const didClickAutomatchButton = onPending => {
-  const completion = flow.start(onPending);
-  environment.automatchRequests.at(-1).completion = completion;
-  return completion;
-};
-export const didClickCancelAutomatchButton = flow.cancel;
-export const dismissPendingAutomatchTransition = flow.dismiss;
-export const canHandleUndo = () => true;
-export const setOnlineGame = isOnlineGame => updateGameControlsContext({ isOnlineGame });
-export const getRematchSeriesNavigatorItems = () => environment.rematchItems;
-export const preloadRematchSeriesScores = () => new Promise((resolve, reject) => environment.rematchPreloads.push({ resolve, reject }));
-export const didClickUndoButton = () => invoke('undo');
-export const didClickAutomoveButton = () => invoke('automove');
-export const didClickHomeButton = () => invoke('home');
-export const didClickInviteActionButtonBeforeThereIsInviteReady = () => {};
-export const didClickStartBotGameButton = () => {};
-export const didClickEndMatchButton = () => invoke('end');
-export const didClickConfirmResignButton = () => invoke('resign');
-export const playSameCompletedPuzzleAgain = () => {};
-export const didSelectRematchSeriesMatch = matchId => new Promise(resolve => environment.rematchSelections.push({ matchId, resolve }));
-export const didSelectPuzzle = problem => invoke('puzzle', problem.id);
-`;
-const connectionSource = `
-import { environment, pendingGame } from 'bottom-environment';
-export const connection = {
-  createSessionGuard() { const epoch = environment.epoch; return () => epoch === environment.epoch; },
-  getActiveContextSnapshot: () => environment.activeContext,
-};
-export const navigationClient = {
-  createSessionGuard: connection.createSessionGuard,
-  createOptimisticPendingAutomatchItem: pendingGame,
-  subscribeProfileGames(limit, update, error, meta) {
-    const subscription = { update, meta, active: true };
-    environment.subscriptions.push(subscription);
-    return () => { subscription.active = false; };
-  },
-  getProfileGamesPage: async () => ({ items: [], nextCursor: null, hasMore: false }),
-  removeWaitingNavigationGame: async () => ({ ok: true }),
-};
-const automatchClient = {
-  automatch: () => new Promise(resolve => environment.automatchRequests.push({resolve})),
-  cancelAutomatch: () => new Promise((resolve, reject) => environment.cancelRequests.push({ resolve, reject })),
-};
-export const inviteClient = {
-  didClickInviteButton: callback => environment.inviteRequests.push(callback),
-  connectToAutomatch: () => {},
-  connectToInvite(inviteId) {
-    environment.calls.push(['connect', inviteId]);
-    environment.route = { mode: 'invite', inviteId, path: inviteId };
-  },
-};
-export const eventClient = {
-  subscribeToEvent(eventId, update) {
-    const subscription = { eventId, update, active: true };
-    environment.eventSubscriptions.push(subscription);
-    if (environment.eventSnapshots.has(eventId)) update(environment.eventSnapshots.get(eventId));
-    return () => { subscription.active = false; };
-  },
-};
-export const matchClient = {
-  getCurrentInviteEventId: () => environment.inviteEventId,
-  isCurrentInviteEventOwned: () => environment.inviteEventOwned,
-  getSameProfilePlayerUid: () => environment.wagerPlayers.playerUid,
-  retryMatchResult: () => environment.calls.push(['retryMatchResult']),
-  sendVoiceReaction: reaction => environment.calls.push(['reaction', reaction]),
-};
-export const wagerClient = {
-  sendWagerProposal: async (material, count) => {
-    environment.calls.push(['wager', material, count]);
-    if (environment.wagerSendGate) await environment.wagerSendGate.promise;
-  },
-};
-export const gameClients = { connection, matchClient, automatchClient, wagerClient, inviteClient };
-`;
-const appNavigationSource = `
-import { environment } from 'bottom-environment';
-export const setRoute = route => {
-  environment.route = route;
-  environment.navigationListeners.forEach(listener => listener(route, 'push'));
-};
-export const subscribeToNavigationState = listener => {
-  environment.navigationListeners.add(listener);
-  listener(environment.route, 'init');
-  return () => environment.navigationListeners.delete(listener);
-};
-`;
-const eventModalSource = `
-import { environment } from 'bottom-environment';
-import { setRoute } from 'bottom-app-navigation';
-const emit = () => environment.eventModalListeners.forEach(listener => listener(environment.eventModalState));
-export const getEventModalState = () => environment.eventModalState;
-export const subscribeToEventModalState = listener => {
-  environment.eventModalListeners.add(listener);
-  listener(environment.eventModalState);
-  return () => environment.eventModalListeners.delete(listener);
-};
-export const openEventModal = eventId => {
-  environment.calls.push(['openEvent', eventId]);
-  environment.eventModalState = { isOpen: true, eventId, lastCloseReason: null };
-  setRoute({ ...environment.route, eventId });
-  emit();
-};
-export const closeEventModal = (reason = 'dismiss') => {
-  environment.eventModalState = { isOpen: false, eventId: null, lastCloseReason: reason };
-  setRoute({ ...environment.route, eventId: null });
-  emit();
-};
-export const openEventModalPendingCreate = () => {
-  closeEventModal();
-  environment.eventModalState = { isOpen: true, eventId: null, lastCloseReason: null, isPendingCreate: true, pendingCreateError: null };
-  emit();
-};
-`;
-const sessionSource = `
-import { environment } from 'bottom-environment';
-export const getCurrentTarget = () => environment.route;
-export const isTransitionInProgress = () => false;
-export const transitionToHome = async options => {
-  environment.calls.push(['transitionHome', options]);
-  if (environment.homeTransitionGate) await environment.homeTransitionGate.promise;
-  environment.route = { mode: 'home', path: '' };
-};
-`;
-const transientSource = `
-import { environment } from 'bottom-environment';
-export const registerBottomControlsTransientUiHandler = (close, clear) => {
-  const handlers = { close, clear };
-  environment.transientHandlers.add(handlers);
-  return () => environment.transientHandlers.delete(handlers);
-};
-`;
-const wagerSource = `
-import { environment } from 'bottom-environment';
-export const hasConfirmedWagerSnapshot = () => environment.wagerConfirmed;
-export const subscribeToWagerState = listener => {
-  environment.wagerListeners.add(listener);
-  listener(environment.wagerState);
-  return () => environment.wagerListeners.delete(listener);
-};
-`;
-const materialSource = `
-import { useEffect, useState } from 'react';
-import { environment } from 'bottom-environment';
-export const useAvailableMaterials = () => {
-  const [snapshot, setSnapshot] = useState(() => environment.materialSnapshot);
-  useEffect(() => {
-    environment.materialListeners.add(setSnapshot);
-    setSnapshot(environment.materialSnapshot);
-    return () => environment.materialListeners.delete(setSnapshot);
-  }, []);
-  return snapshot;
-};
-`;
-const navigationSource = `
-import React from 'react';
-export default function NavigationPicker({ topGames, selectedNavigationItemId, onSelectGame, onSelectProblem }) {
-  return React.createElement('div', {
-    'data-testid': 'navigation-picker', style: { position: 'fixed', top: 150, right: 10 },
-    'data-selected-navigation-item-id': selectedNavigationItemId,
-  },
-    React.createElement('button', null, 'Navigation contents'),
-    React.createElement('button', { onClick: () => onSelectProblem('test-puzzle') }, 'Open test puzzle'),
-    topGames.map(item => React.createElement('button', {
-      key: item.id, onClick: () => onSelectGame(item, { status: item.status }),
-    }, 'Open ' + item.id)));
-}
-`;
-const harnessSource = `
-import React, { act } from 'react';
-import { createRoot } from 'react-dom/client';
-import { flushSync } from 'react-dom';
-import BottomControls from '/src/ui/BottomControls.tsx';
-import * as port from '/src/ui/controls/bottomControlsPort.ts';
-import * as controlsStore from '/src/game/gameControlsStore.ts';
-import { triggerMoveHistoryPopupReload, triggerRematchSeriesReload } from '/src/ui/controls/moveHistoryPopupStore.ts';
-import { getLifecycleCounters } from '/src/lifecycle/lifecycleDiagnostics.ts';
-import { resolveNavigationGamesCacheScope, writeNavigationGamesRuntimeCache } from '/src/services/navigationGamesCache.ts';
-import { environment, pendingGame } from 'bottom-environment';
-import { publishSession, setOnlineGame } from 'bottom-controller';
-import { setRoute } from 'bottom-app-navigation';
-import { openEventModal, closeEventModal, openEventModalPendingCreate } from 'bottom-event-modal';
-let root = createRoot(document.getElementById('root'));
-const run = callback => flushSync(callback);
-const settle = async callback => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  try { await act(callback); }
-  finally { globalThis.IS_REACT_ACT_ENVIRONMENT = false; }
-};
-window.bottomControlsHarness = {
-  required(value) { if (value === null || value === undefined) throw new Error("bottom-fixture-value-missing"); return value; },
-  environment, port, run, controlsStore, publishSession,
-  showPopupControls() {
-    const { gameControls } = controlsStore.getGameControlsSnapshot().presentation;
-    controlsStore.updateGameControlsPresentation({
-      moveHistoryVisible: true,
-      voiceReactionVisible: true,
-      gameControls: { ...gameControls, resignVisible: true },
-    });
-  },
-  render(profileId = 'a', authStatus = 'authenticated') {
-    run(() => root.render(React.createElement(React.StrictMode, null,
-      React.createElement(BottomControls, {
-        authState: { profileId, authStatus, solAddress: '', ethAddress: '' },
-      }))));
-  },
-  async respondAutomatch(index, response, enterWaiting = true) {
-    await settle(async () => {
-      const request = environment.automatchRequests[index];
-      request.resolve(response);
-      await request.completion;
-      if (enterWaiting) {
-        environment.route = { mode: 'invite', inviteId: response.inviteId, path: response.inviteId };
-        publishSession('automatch');
-      }
-    });
-  },
-  async respondCancel(index, result, reject = false) {
-    await settle(async () => {
-      const request = environment.cancelRequests[index];
-      if (reject) request.reject(new Error('temporary cancellation failure'));
-      else request.resolve(result);
-    });
-  },
-  publishPending(inviteId) {
-    run(() => environment.subscriptions.findLast(subscription => subscription.active).update([pendingGame(inviteId)]));
-  },
-  publishNavigation(items) {
-    run(() => environment.subscriptions.findLast(subscription => subscription.active).update(items));
-  },
-  seedEventPreview(profileId, eventId, emojiIds) {
-    writeNavigationGamesRuntimeCache(resolveNavigationGamesCacheScope(profileId), [{
-      id: 'event_' + eventId, entityType: 'event', eventId, status: 'active',
-      sortBucket: 40, listSortAtMs: 1, participantCount: emojiIds.length,
-      startAtMs: null, updatedAtMs: null, endedAtMs: null, winnerDisplayName: null,
-      participantPreview: emojiIds.map((emojiId, index) => ({
-        profileId: profileId + '-' + index, displayName: 'Player ' + index, emojiId, aura: null,
-      })),
-    }], []);
-  },
-  publishRematches(items) {
-    run(() => {
-      environment.rematchItems = items;
-      triggerMoveHistoryPopupReload();
-    });
-  },
-  async respondRematchPreload(index, updates = [], reject = false, needsRetry = updates.length === 0) {
-    await settle(async () => {
-      environment.rematchItems = environment.rematchItems.map(item => ({
-        ...item, ...updates.find(update => update.matchId === item.matchId),
-      }));
-      const request = environment.rematchPreloads[index];
-      if (reject) request.reject(new Error('temporary score load failure'));
-      else {
-        if (updates.length) triggerRematchSeriesReload();
-        request.resolve(needsRetry ? 3000 : null);
-      }
-    });
-  },
-  async respondRematchSelection(index, didSwitch) {
-    await settle(async () => {
-      const request = environment.rematchSelections[index];
-      if (didSwitch) {
-        environment.rematchItems = environment.rematchItems.map(item => ({
-          ...item, isSelected: item.matchId === request.matchId,
-        }));
-        triggerMoveHistoryPopupReload();
-      }
-      request.resolve(didSwitch);
-    });
-  },
-  holdHomeTransition() { environment.homeTransitionGate = Promise.withResolvers(); },
-  async releaseHomeTransition() {
-    await settle(async () => {
-      environment.homeTransitionGate.resolve();
-      environment.homeTransitionGate = null;
-    });
-  },
-  resetMatch() {
-    run(() => environment.transientHandlers.forEach(({ close, clear }) => { close(); clear(); }));
-  },
-  publishWager(state, confirmed = environment.wagerConfirmed) {
-    run(() => {
-      environment.wagerState = state;
-      environment.wagerConfirmed = confirmed;
-      environment.wagerListeners.forEach(listener => listener(state));
-    });
-  },
-  holdWagerSend() { environment.wagerSendGate = Promise.withResolvers(); },
-  async respondWagerSend(reject = false) {
-    await settle(async () => {
-      const pending = environment.wagerSendGate;
-      environment.wagerSendGate = null;
-      if (reject) pending.reject(new Error('temporary wager failure'));
-      else pending.resolve();
-    });
-  },
-  publishMaterials(updates) {
-    run(() => {
-      environment.materialSnapshot = { ...environment.materialSnapshot, ...updates };
-      environment.materialListeners.forEach(listener => listener(environment.materialSnapshot));
-    });
-  },
-  setWagerEligibility({ context = {}, playerUid = 'player', opponentUid = 'opponent', opponentProfileId = 'opponent-profile', profileId = 'a', authStatus = 'authenticated' } = {}) {
-    run(() => {
-      environment.wagerEligible = true;
-      environment.wagerPlayers = { playerUid, opponentUid, opponentProfileId };
-      controlsStore.updateGameControlsContext({ isOnlineGame: true, didConnect: true, isWatchOnly: false, isGameWithBot: false, isGameOver: false, boardViewMode: 'activeLive', ...context });
-    });
-    window.bottomControlsHarness.render(profileId, authStatus);
-  },
-  wagerSubscriptions: () => ({ wager: environment.wagerListeners.size, materials: environment.materialListeners.size }),
-  updateConnection({ inviteId = null, eventId = null, eventOwned = false, online = false } = {}) {
-    environment.activeContext = inviteId ? { inviteId, matchId: inviteId, canWrite: false, contextId: 1 } : null;
-    environment.inviteEventId = eventId;
-    environment.inviteEventOwned = eventOwned;
-    setOnlineGame(online);
-    window.bottomControlsHarness.render();
-  },
-  navigate(route) { run(() => setRoute(route)); },
-  openEvent(eventId) { run(() => openEventModal(eventId)); },
-  openPendingEvent() { run(() => openEventModalPendingCreate()); },
-  dismissEvent() { run(() => closeEventModal()); },
-  launchEventGame(inviteId) {
-    run(() => {
-      setRoute({ mode: 'invite', inviteId, path: inviteId });
-      closeEventModal('launch_game');
-    });
-  },
-  publishEvent(eventId, emojiIds) {
-    run(() => environment.eventSubscriptions.findLast(subscription => subscription.active && subscription.eventId === eventId).update({
-      participants: Object.fromEntries(emojiIds.map((emojiId, index) => [index, {
-        profileId: 'participant-' + index, displayName: 'Player ' + index, emojiId, joinedAtMs: index,
-      }])),
-    }));
-  },
-  publishEventParticipants(eventId, participants) {
-    run(() => environment.eventSubscriptions.findLast(subscription => subscription.active && subscription.eventId === eventId).update({
-      participants: Object.fromEntries(participants.map((participant, index) => [index, {
-        profileId: 'participant-' + index, displayName: 'Player ' + index, ...participant,
-      }])),
-    }));
-  },
-  counters: getLifecycleCounters,
-  remount() {
-    run(() => root.unmount());
-    root = createRoot(document.getElementById('root'));
-    window.bottomControlsHarness.render();
-  },
-  dispose() { run(() => root.unmount()); },
-};
-`;
-
-const realNavigationHarnessSource = `
-import * as session from '/src/session/AppSessionManager.ts';
-import * as modal from '/src/ui/event/modalState.ts';
-import * as navigation from '/src/navigation/appNavigation.ts';
-import { getCurrentRouteState, getRoutePathForTarget } from '/src/navigation/routeState.ts';
-import { inviteClient } from 'bottom-connection';
-Object.assign(window.bottomControlsHarness, {
-  navigate: route => navigation.pushRoutePath(getRoutePathForTarget(route)),
-  openEvent: modal.openEventModal,
-  dismissEvent: modal.closeEventModal,
-  launchEventGame(inviteId) {
-    const route = getCurrentRouteState();
-    if (route.mode === 'invite' && route.inviteId === inviteId) {
-      return modal.closeEventModal({ reason: 'launch_game' });
-    }
-    modal.prepareEventModalGameLaunch(inviteId);
-    inviteClient.connectToInvite(inviteId);
-  },
-  holdBootstrap(inviteId) {
-    environment.bootstrapGate = { inviteId, ...Promise.withResolvers() };
-  },
-  releaseBootstrap() {
-    environment.bootstrapGate.resolve();
-    environment.bootstrapGate = null;
-  },
-  navigationState: () => ({
-    route: getCurrentRouteState(),
-    modal: modal.getEventModalState(),
-    transitioning: session.isTransitionInProgress(),
-    bootstraps: environment.bootstraps,
-  }),
-});
-navigation.replaceRoutePath('/event-game-1');
-session.initializeAppSessionManager();
-`;
-
 const waitingCursor = {
   id: "waiting-row",
   sortBucket: getNavigationSortBucket("waiting"),
   listSortAtMs: 1_700_000_000_000,
 };
 
-/** @param {(page: import("playwright").Page) => Promise<void>} run @param {{realNavigation?: boolean, realPicker?: boolean, mobile?: boolean, mount?: boolean, productionStyles?: boolean}} [options] */
+/** @typedef {"standard" | "navigation" | "picker"} ControlsMode */
+/** @param {ControlsMode} mode */
+function createControlsFixture(mode) {
+  return createComponentFixture({
+    route: "/__bottom",
+    harness: "bottomControlsHarness.tsx",
+    html: '<div id="monsboard" style="position:absolute;top:0;left:0;width:100px;height:100px"></div><div id="root"></div>',
+    ready: () => !!window.bottomControlsHarness,
+    replacements: {
+      "bottomControlsController.ts": [
+        "game/gameController",
+        "lifecycle/lifecycleManager",
+        "game/mainGameLoadState",
+      ],
+      "bottomControlsEnvironment.ts": [
+        "connection/connection",
+        "ui/uiSession",
+        "hooks/useAvailableMaterials",
+        "hooks/useMaterialImages",
+        "utils/misc",
+        "utils/SoundPlayer",
+        "content/sounds",
+        "ui/controls/useReactionPicker",
+        "services/rocksMiningService",
+        "game/wagerState",
+        "utils/playerMetadata",
+        "content/problems",
+        "hooks/useGameAssets",
+        "content/emojis",
+        ...(mode === "navigation"
+          ? []
+          : [
+              "session/AppSessionManager",
+              "navigation/appNavigation",
+              "navigation/routeState",
+              "ui/event/modalState",
+            ]),
+      ],
+      "bottomControlsPicker.tsx":
+        mode === "picker" ? [] : ["ui/NavigationPicker"],
+      "bottomControlsHistory.tsx": ["ui/MoveHistoryPopup"],
+      "bottomControlsAppearance.tsx": ["ui/BoardStylePicker"],
+    },
+  });
+}
+
+const controls = {
+  standard: createControlsFixture("standard"),
+  navigation: createControlsFixture("navigation"),
+  picker: createControlsFixture("picker"),
+};
+
+/** @param {(page: import("playwright").Page) => Promise<void>} run @param {{mode?: ControlsMode, mobile?: boolean, mount?: boolean, productionStyles?: boolean}} [options] */
 async function fixture(
   run,
   {
-    realNavigation = false,
-    realPicker = false,
+    mode = "standard",
     mobile = false,
     mount = true,
     productionStyles = false,
   } = {},
 ) {
-  const modules = new Map([
-    ["bottom-environment", environmentSource],
-    ["bottom-controller", controllerSource],
-    ["bottom-connection", connectionSource],
-    ["bottom-session", sessionSource],
-    ["bottom-transient", transientSource],
-    ["bottom-navigation", navigationSource],
-    ["bottom-app-navigation", appNavigationSource],
-    ["bottom-event-modal", eventModalSource],
-    [
-      "bottom-harness",
-      harnessSource + (mount ? "\nwindow.bottomControlsHarness.render();" : ""),
-    ],
-  ]);
-  const replacements = new Map([
-    ["../game/gameController", "bottom-controller"],
-    ["../connection/connection", "bottom-connection"],
-    ["../session/AppSessionManager", "bottom-session"],
-    ["./uiSession", "bottom-transient"],
-    ["./NavigationPicker", "bottom-navigation"],
-    ["../navigation/appNavigation", "bottom-app-navigation"],
-    ["./event/modalState", "bottom-event-modal"],
-  ]);
-  const stubs = new Map([
-    ["../hooks/useAvailableMaterials", materialSource],
-    [
-      "../hooks/useMaterialImages",
-      "export const useMaterialImages = () => ({});",
-    ],
-    [
-      "../utils/misc",
-      `export const isMobile = ${mobile}; export const defaultEarlyInputEventName = '${mobile ? "touchstart" : "mousedown"}';`,
-    ],
-    [
-      "../utils/SoundPlayer",
-      "export const soundPlayer = { initializeOnUserInteraction() {} };",
-    ],
-    [
-      "../content/sounds",
-      "export const playReaction = () => {}; export const playSounds = () => {}; export const newReactionOfKind = kind => ({ kind }); export const newStickerReaction = () => ({});",
-    ],
-    [
-      "./controls/boardReactionPort",
-      "import { environment } from 'bottom-environment'; export const showVoiceReactionText = () => {}; export const showVideoReaction = () => {}; export const isMetadataSideDisplayedAtOpponentSlot = () => false; export const getPlayerReactionUid = () => environment.wagerEligible ? environment.wagerPlayers.playerUid : null; export const getOpponentReactionUid = () => environment.wagerEligible ? environment.wagerPlayers.opponentUid : null;",
-    ],
-    [
-      "./controls/useReactionPicker",
-      "export const STICKER_IMAGE_BASE_URL = ''; export const useReactionPicker = () => ({ visibleStickerIds: [], hasFreshStickerEntitlement: false, stickerUrls: {}, canSendSticker: () => false });",
-    ],
-    ["./controls/menuPort", "export const closeMenuAndInfoIfAny = () => {};"],
-    [
-      "./BoardStylePicker",
-      "import React from 'react'; export default () => React.createElement('div', { 'data-testid': 'appearance-picker', style: { position: 'fixed', top: 150, left: 10 } }, React.createElement('button', null, 'Appearance contents'));",
-    ],
-    ["../utils/gameModels", "export const Sound = {};"],
-    [
-      "./MoveHistoryPopup",
-      "import React from 'react'; export default ({ ref }) => React.createElement('div', { ref, 'data-testid': 'history-popup', style: { position: 'fixed', top: 200, left: 10 } }, React.createElement('button', null, 'History contents'));",
-    ],
-    [
-      "../services/rocksMiningService",
-      "export const MATERIALS = ['dust', 'slime'];",
-    ],
-    ["../game/wagerState", wagerSource],
-    [
-      "../utils/playerMetadata",
-      "import { environment } from 'bottom-environment'; export const getStashedPlayerProfile = () => environment.wagerEligible ? { id: environment.wagerPlayers.opponentProfileId } : undefined;",
-    ],
-    [
-      "../navigation/routeState",
-      "import { environment } from 'bottom-environment'; export const getCurrentRouteState = () => environment.route;",
-    ],
-    [
-      "../content/problems",
-      "export const problems = [{ id: 'test-puzzle', label: 'Test puzzle' }]; export const getCompletedProblemIds = () => new Set();",
-    ],
-    [
-      "../hooks/useGameAssets",
-      "export const useGameAssets = () => ({assets:null});",
-    ],
-    [
-      "../content/emojis",
-      "export const emojis = { getEmojiUrl: emojiId => '/__emoji/' + emojiId + '.svg' };",
-    ],
-  ]);
-  for (const [id, source] of stubs) {
-    const name = "bottom-stub-" + id;
-    replacements.set(id, name);
-    modules.set(name, source);
-  }
-  if (realNavigation) {
-    for (const id of /** @type {const} */ ([
-      "../session/AppSessionManager",
-      "../navigation/appNavigation",
-      "../navigation/routeState",
-      "./event/modalState",
-    ])) {
-      replacements.delete(id);
-    }
-    modules.set(
-      "bottom-harness",
-      harnessSource +
-        realNavigationHarnessSource +
-        (mount ? "\nwindow.bottomControlsHarness.render();" : ""),
-    );
-    modules.set(
-      "bottom-connection",
-      connectionSource +
-        `
-import { transition } from '/src/session/AppSessionManager.ts';
-inviteClient.connectToInvite = inviteId => {
-  environment.calls.push(['connect', inviteId]);
-  void transition({ mode: 'invite', path: inviteId, inviteId,
-    eventId: null, snapshotId: null, autojoin: false });
-};
-`,
-    );
-    modules.set(
-      "bottom-controller",
-      controllerSource +
-        `
-environment.bootstraps = [];
-export const go = async target => {
-  environment.bootstraps.push(target.inviteId);
-  publishSession(target.mode === 'invite' ? 'invite' : 'lobby', { isOnlineGame: target.mode === 'invite' });
-  const gate = environment.bootstrapGate;
-  if (gate?.inviteId === target.inviteId) await gate.promise;
-};
-`,
-    );
-    modules.set(
-      "bottom-main-load",
-      "export const markMainGameRoutePrepared = () => {};",
-    );
-    modules.set(
-      "bottom-lifecycle",
-      `
-import { environment } from 'bottom-environment';
-import { setOnlineGame } from 'bottom-controller';
-export const teardownMatchScope = () => {
-  environment.activeContext = null;
-  environment.inviteEventId = null;
-  environment.inviteEventOwned = false;
-  setOnlineGame(false);
-  environment.transientHandlers.forEach(({ close, clear }) => { close(); clear(); });
-};
-export const teardownProfileScope = () => {};
-`,
-    );
-  }
-  if (realPicker) {
-    replacements.delete("./NavigationPicker");
-    assert.ok(isNavigationGamesCursor(waitingCursor));
-    const waiting = canonicalNavigationGame({
-      ...waitingCursor,
-      inviteId: "waiting-invite",
-      status: "waiting",
-    });
-    const active = canonicalNavigationGame({
-      opponentName: "Live opponent",
-      sortBucket: getNavigationSortBucket("active"),
-    });
-    modules.set(
-      "bottom-connection",
-      modules.get("bottom-connection") +
-        `
-navigationClient.subscribeProfileGames = (limit, update, error, meta) => {
-  environment.calls.push(['subscribe']);
-  const items = [${JSON.stringify(waiting)}];
-  update(items);
-  meta({ items, hasMore: true, nextCursor: ${JSON.stringify(waitingCursor)} });
-  return () => environment.calls.push(['unsubscribe']);
-};
-navigationClient.getProfileGamesPage = async (limit, cursor) => {
-  environment.calls.push(['page', cursor]);
-  return { items: [${JSON.stringify(active)}], hasMore: false, nextCursor: null };
-};
-navigationClient.removeWaitingNavigationGame = async inviteId => {
-  environment.calls.push(['remove', inviteId]);
-  return { ok: true, skipped: false, deleted: true, reason: null, inviteId };
-};
-`,
-    );
-  }
-  if (productionStyles) {
-    modules.set(
-      "bottom-harness",
-      'import "/src/index.css";\n' + modules.get("bottom-harness"),
-    );
-  }
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: { include: sharedImports },
-    plugins: [
-      {
-        name: "bottom-controls-browser-fixture",
-        enforce: "pre",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__bottom") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<div id="monsboard" style="position:absolute;top:0;left:0;width:100px;height:100px"></div><div id="root"></div><script type="module" src="/__bottom-harness.js"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (id === "/__bottom-harness.js") return "\0bottom-harness";
-          if (modules.has(id)) return "\0" + id;
-          if (realNavigation && importer?.endsWith("/AppSessionManager.ts")) {
-            if (id === "../connection/connection") return "\0bottom-connection";
-            if (id === "../game/gameController") return "\0bottom-controller";
-            if (id === "../lifecycle/lifecycleManager")
-              return "\0bottom-lifecycle";
-            if (id === "../game/mainGameLoadState") return "\0bottom-main-load";
+  const options = {
+    mobile,
+    mount,
+    productionStyles,
+    realNavigation: mode === "navigation",
+    picker:
+      mode === "picker"
+        ? {
+            waiting: canonicalNavigationGame({
+              ...waitingCursor,
+              inviteId: "waiting-invite",
+              status: "waiting",
+            }),
+            active: canonicalNavigationGame({
+              opponentName: "Live opponent",
+              sortBucket: getNavigationSortBucket("active"),
+            }),
+            cursor: waitingCursor,
           }
-          const isControlsModule =
-            importer?.endsWith("/useAutomatchControls.ts") ||
-            importer?.endsWith("/useEventNavigationControls.ts") ||
-            importer?.endsWith("/useRematchSeries.ts") ||
-            importer?.endsWith("/useReactionActions.ts") ||
-            importer?.endsWith("/useWagerProposal.ts") ||
-            importer?.endsWith("/WagerPicker.tsx");
-          const replacementId =
-            isControlsModule && id.startsWith("../../")
-              ? id.slice(3)
-              : isControlsModule && id === "./boardReactionPort"
-                ? "./controls/boardReactionPort"
-                : isControlsModule && id === "../event/modalState"
-                  ? "./event/modalState"
-                  : id;
-          if (
-            (importer?.endsWith("/BottomControls.tsx") ||
-              importer?.endsWith("/NavigationPicker.tsx") ||
-              isControlsModule) &&
-            replacements.has(replacementId)
-          ) {
-            return "\0" + replacements.get(replacementId);
-          }
-          if (
-            importer?.endsWith("/outsideTapState.ts") &&
-            id === "../../utils/misc"
-          ) {
-            return "\0" + replacements.get("../utils/misc");
-          }
-        },
-        load(id) {
-          return modules.get(id.slice(1));
-        },
-      },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext({
-      viewport: { width: 1200, height: 900 },
-      hasTouch: mobile,
-    });
-    context.setDefaultTimeout(15000);
-    await context.route("**/*", (route) =>
-      new URL(route.request().url()).origin === origin
-        ? route.continue()
-        : route.abort(),
-    );
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    const start = new Date("2026-01-01T00:00:00Z");
-    await page.clock.install({ time: start });
-    await page.clock.pauseAt(start);
-    await page.goto(`${origin}/__bottom`);
-    await page.waitForFunction(() => !!window.bottomControlsHarness, null, {
-      polling: 50,
-    });
-    await run(page);
-    assert.deepEqual(errors, []);
+        : null,
+  };
+  if (mode === "picker") assert.ok(isNavigationGamesCursor(waitingCursor));
+  await controls[mode](run, {
+    context: { viewport: { width: 1200, height: 900 }, hasTouch: mobile },
+    setup: async (page) => {
+      await page.addInitScript((options) => {
+        window.bottomControlsOptions = options;
+      }, options);
+      const start = new Date("2026-01-01T00:00:00Z");
+      await page.clock.install({ time: start });
+      await page.clock.pauseAt(start);
+    },
   });
 }
 
@@ -1643,7 +986,7 @@ test(
           ["unsubscribe"],
         ]);
       },
-      { realPicker: true },
+      { mode: "picker" },
     );
   },
 );
@@ -1873,6 +1216,11 @@ test(
             sortBucket: 10,
             listSortAtMs: 1,
             participantPreview: [],
+            participantCount: 0,
+            startAtMs: null,
+            updatedAtMs: null,
+            endedAtMs: null,
+            winnerDisplayName: null,
           },
         ]),
       );
@@ -2796,7 +2144,7 @@ test(
         );
         await assertEventButtonRetained(page);
       },
-      { realNavigation: true },
+      { mode: "navigation" },
     );
   },
 );
@@ -3150,6 +2498,7 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondAutomatch(0, {
           ok: true,
+          matchedImmediately: false,
           mode: "pending",
           inviteId: "fresh",
         }),
@@ -3233,7 +2582,12 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondAutomatch(
           0,
-          { ok: true, mode: "pending", inviteId: "fresh-after-reset" },
+          {
+            ok: true,
+            matchedImmediately: false,
+            mode: "pending",
+            inviteId: "fresh-after-reset",
+          },
           false,
         ),
       );
@@ -3285,7 +2639,12 @@ test(
       await page.evaluate(() =>
         window.bottomControlsHarness.respondAutomatch(
           0,
-          { ok: true, mode: "pending", inviteId: "discarded-pending" },
+          {
+            ok: true,
+            matchedImmediately: false,
+            mode: "pending",
+            inviteId: "discarded-pending",
+          },
           false,
         ),
       );

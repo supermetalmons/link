@@ -1,5 +1,6 @@
 import { requireValue } from "./browserAssertions";
-import React, { act, useLayoutEffect, useState } from "react";
+import { settle as update } from "./reactAct";
+import React, { useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import {
@@ -267,16 +268,11 @@ export const eventPrizeSelectionHarness = {
     return pending;
   },
   async settle(index: number, value: EventPrizeId | null, error?: string) {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-    try {
-      await act(async () => {
-        const mutation = requireValue(environment.mutations[index]);
-        if (error) mutation.reject(new Error(error));
-        else mutation.resolve(value);
-      });
-    } finally {
-      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
-    }
+    await update(async () => {
+      const mutation = requireValue(environment.mutations[index]);
+      if (error) mutation.reject(new Error(error));
+      else mutation.resolve(value);
+    });
   },
   clearMotions: () => {
     motions.length = 0;

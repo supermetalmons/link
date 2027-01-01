@@ -1,4 +1,4 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import {
   createDefaultProfileAppearance,
   isStickerSlot,
@@ -8,14 +8,8 @@ import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const repository = fileURLToPath(new URL("../", import.meta.url));
-const environmentPath = path.join(
-  repository,
-  "test/fixtures/shinyCardEnvironment.ts",
-);
 const imageResponse = {
   contentType: "image/svg+xml",
   headers: { "Access-Control-Allow-Origin": "*" },
@@ -157,79 +151,56 @@ function trackCardResources() {
   });
 }
 
+const openCard = createComponentFixture({
+  route: "/__shiny-card",
+  harness: "shinyCardHarness.ts",
+  html: '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  ready: () => !!window.shinyCardHarness,
+  replacements: {
+    "shinyCardEnvironment.ts": [
+      "utils/storage",
+      "connection/deferredProfilePresentation",
+      "content/boardStyles",
+    ],
+    "shinyCardSprites.ts": ["assets/monsSprites"],
+  },
+});
 /**
- * @param {import("node:test").TestContext} t
  * @param {(context: {page: import("playwright").Page, heldImages: import("playwright").Route[], imageStarted: Promise<void>, releaseImages: () => Promise<void>}) => Promise<void>} run
  * @param {{deferredSprites?: boolean, deferredImages?: boolean, mobile?: boolean}} [options]
  */
 async function fixture(
-  t,
   run,
   { deferredSprites = false, deferredImages = false, mobile = false } = {},
 ) {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: {
-      include: [
-        "@mons/shared/appearance",
-        "@mons/shared/profiles",
-        "@mons/shared/ids",
-      ],
-    },
-    plugins: [
-      {
-        name: "shiny-card-browser-fixture",
-        enforce: "pre",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__shiny-card") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<meta name="viewport" content="width=device-width,initial-scale=1"><script type="module" src="/test/fixtures/shinyCardHarness.ts"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (!importer || !id.startsWith(".")) return;
-          const resolved = path
-            .resolve(path.dirname(importer), id)
-            .replace(/\.(?:ts|tsx)$/, "");
-          if (resolved === path.join(repository, "src/utils/storage"))
-            return environmentPath;
-          if (resolved === path.join(repository, "src/assets/monsSprites"))
-            return "\0card-sprites";
-          if (
-            resolved ===
-            path.join(repository, "src/connection/deferredProfilePresentation")
-          )
-            return "\0card-presentation";
-          if (resolved === path.join(repository, "src/content/boardStyles"))
-            return "\0card-colors";
-        },
-        load(id) {
-          if (id === "\0card-sprites")
-            return `import { environment, spritesReady, spriteForKey } from ${JSON.stringify(environmentPath)};
-await spritesReady;
-export const getSpriteByKey = key => { environment.spriteRequests.push(key); return spriteForKey(key); };`;
-          if (id === "\0card-presentation")
-            return "export const flushDeferredProfilePresentation = () => {};";
-          if (id === "\0card-colors")
-            return "export const colors = { rainbow: { 1: 'red', 2: 'orange', 3: 'yellow', 4: 'green', 5: 'blue', 6: 'purple', 7: 'pink' } };";
-        },
-      },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin, close }) => {
-    t.after(close);
-    /** @type {import("playwright").Route[]} */
-    const heldImages = [];
-    /** @type {PromiseWithResolvers<void>} */
-    const { promise: imageStarted, resolve: resolveImageStarted } =
-      Promise.withResolvers();
-    let holdImages = deferredImages;
+  /** @type {import("playwright").Route[]} */
+  const heldImages = [];
+  /** @type {PromiseWithResolvers<void>} */
+  const { promise: imageStarted, resolve: resolveImageStarted } =
+    Promise.withResolvers();
+  let holdImages = deferredImages;
 
-    const context = await browser.newContext(
-      mobile
+  await openCard(
+    async (page) => {
+      if (!deferredSprites)
+        await page.evaluate(() =>
+          window.shinyCardHarness.environment.releaseSprites(),
+        );
+      await run({
+        page,
+        heldImages,
+        imageStarted,
+        releaseImages: async () => {
+          holdImages = false;
+          await Promise.all(
+            heldImages.splice(0).map((route) => route.fulfill(imageResponse)),
+          );
+        },
+      });
+    },
+    {
+      timeout: 10000,
+      context: mobile
         ? {
             viewport: { width: 390, height: 844 },
             isMobile: true,
@@ -238,55 +209,27 @@ export const getSpriteByKey = key => { environment.spriteRequests.push(key); ret
               "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
           }
         : { viewport: { width: 1100, height: 900 } },
-    );
-    context.setDefaultTimeout(10_000);
-    await context.route("**/*", (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin === origin) return route.continue();
-      if (url.origin === "https://cdn.lil.org") {
-        if (holdImages && route.request().resourceType() === "image") {
-          heldImages.push(route);
-          resolveImageStarted();
-          return;
-        }
-        return route.fulfill(imageResponse);
-      }
-      return route.abort();
-    });
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
-    await page.clock.pauseAt(new Date("2026-01-01T00:00:00Z"));
-    await page.addInitScript(trackCardResources);
-    await page.goto(`${origin}/__shiny-card`);
-    if (errors.length) throw new Error(errors.join("\n"));
-    await Promise.race([
-      page.waitForFunction(() => !!window.shinyCardHarness),
-      page.waitForEvent("pageerror").then((error) => {
-        throw error;
-      }),
-    ]);
-    if (!deferredSprites)
-      await page.evaluate(() =>
-        window.shinyCardHarness.environment.releaseSprites(),
-      );
-    await run({
-      page,
-      heldImages,
-      imageStarted,
-      releaseImages: async () => {
-        holdImages = false;
-        await Promise.all(
-          heldImages.splice(0).map((route) => route.fulfill(imageResponse)),
-        );
-      },
-    });
-    assert.deepEqual(errors, []);
-  });
-}
 
+      setup: async (page) => {
+        await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+        await page.clock.pauseAt(new Date("2026-01-01T00:00:00Z"));
+        await page.addInitScript(trackCardResources);
+      },
+      externalRequest(route) {
+        const url = new URL(route.request().url());
+        if (url.origin === "https://cdn.lil.org") {
+          if (holdImages && route.request().resourceType() === "image") {
+            heldImages.push(route);
+            resolveImageStarted();
+            return;
+          }
+          return route.fulfill(imageResponse);
+        }
+        return route.abort();
+      },
+    },
+  );
+}
 /** @param {import("playwright").Page} page */
 const waitForMons = (page) =>
   page.waitForFunction(
@@ -330,8 +273,8 @@ const emojiWrite = (id, aura = "none") => [
 test(
   "counter, background, and subtitle edits persist, present, and undo once",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const cases = /** @type {const} */ ([
         {
           action: "clickCounter",
@@ -414,8 +357,8 @@ test(
 test(
   "ordinary emoji edits and undo preserve canonical numeric IDs including zero",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const baselines = [
         { label: "numeric", input: 1, read: 1, restored: 1, next: 2 },
         { label: "zero", input: 0, read: 0, restored: 0, next: 1 },
@@ -490,8 +433,8 @@ test(
 test(
   "all five monster edits preserve other slots and undo without another mons notification",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const nextKeys = [
         "notchur_demon",
         "gerp_angel",
@@ -586,8 +529,8 @@ test(
 test(
   "all eight sticker slots preserve unrelated stickers and undo additions and removals",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const namesByType = await page.evaluate(
         () => window.shinyCardHarness.stickerNames,
       );
@@ -666,8 +609,8 @@ test(
 test(
   "inventory grants restore through regular edits and undo with canonical appearance payloads",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       for (const kind of /** @type {const} */ ([
         "emoji",
         "background",
@@ -806,8 +749,8 @@ test(
 test(
   "ordinary cycling skips exclusive cosmetics and invalid inventory commands do nothing",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, {
         CardBackgroundId: 36,
         ProfileMons: { demon: 0, angel: 0, drainer: 4, spirit: 0, mystic: 0 },
@@ -855,8 +798,8 @@ test(
 test(
   "refreshing owner cosmetics preserves unrelated edits and sets the next click and undo baselines",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, {
         ProfileId: "owner",
         CardStickers: { "bottom-right": "star" },
@@ -945,8 +888,8 @@ test(
 test(
   "a failed Undo clears the affected field and preserves intervening edits",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
       await page.evaluate((defaults) => {
         const h = window.shinyCardHarness;
@@ -979,8 +922,8 @@ test(
 test(
   "a denied collectible clears background history without affecting subtitle Undo",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
       await page.evaluate((defaults) => {
         const h = window.shinyCardHarness;
@@ -1025,8 +968,8 @@ test(
 test(
   "a failed edit with no visible rollback still discards its history",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       await page.evaluate((defaults) => {
         const h = window.shinyCardHarness;
@@ -1052,8 +995,8 @@ test(
 test(
   "rapid edits undo in order while saves are pending and after reopening",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
       await page.evaluate(async (defaults) => {
         const h = window.shinyCardHarness;
@@ -1100,8 +1043,8 @@ for (const remoteId of /** @type {const} */ ([9, 10])) {
   test(
     `a failed edit revealing remote background ${remoteId} drops only the superseded Undo history`,
     { timeout: 30_000 },
-    async (t) => {
-      await fixture(t, async ({ page }) => {
+    async () => {
+      await fixture(async ({ page }) => {
         await openEditing(page, { ProfileId: "owner", CardBackgroundId: 7 });
         const remote = createDefaultProfileAppearance();
         remote.cardBackgroundId = remoteId;
@@ -1144,8 +1087,8 @@ for (const remoteId of /** @type {const} */ ([9, 10])) {
 test(
   "a saved sticker merge discards Undo only for the superseded slot",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       await page.evaluate((defaults) => {
         const h = window.shinyCardHarness;
@@ -1177,8 +1120,8 @@ test(
 test(
   "a failed sticker edit keeps Undo for another slot",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       await page.evaluate((defaults) => {
         const h = window.shinyCardHarness;
@@ -1204,8 +1147,8 @@ test(
 test(
   "remote changes invalidate only superseded undo entries, even while the card is hidden",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       await page.evaluate(async (defaults) => {
         const h = window.shinyCardHarness;
@@ -1248,8 +1191,8 @@ test(
 test(
   "owner refresh restores default Mons and removes stickers outside edit mode only on the matching card",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const defaults = createDefaultProfileAppearance();
       const customized = createDefaultProfileAppearance(9);
       customized.aura = "rainbow";
@@ -1330,9 +1273,8 @@ test(
 test(
   "late owner images and sprites use the appearance accepted while loading",
   { timeout: 30_000 },
-  async (t) => {
+  async () => {
     await fixture(
-      t,
       async ({ page, imageStarted, releaseImages }) => {
         await page.evaluate(() => window.shinyCardHarness.own());
         await imageStarted;
@@ -1387,8 +1329,8 @@ test(
 test(
   "a merged opponent replaces only the matching open board card",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const result = await page.evaluate(async (appearance) => {
         const { replaceBoardCardProfile } =
           await import("/src/ui/shinyCardUiPort.ts");
@@ -1442,8 +1384,8 @@ test(
 test(
   "confirmed ratings update the open card in place without changing edits, counter selection or ownership",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       const result = await page.evaluate(async () => {
         const { updateShinyCardRatings } =
@@ -1530,8 +1472,8 @@ test(
 test(
   "a leaderboard card rejects a delayed rating when either counter is older and accepts a same-count resignation",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const result = await page.evaluate(async () => {
         const { updateShinyCardRatings } =
           await import("/src/ui/shinyCardUiPort.ts");
@@ -1573,8 +1515,8 @@ test(
 test(
   "a cached leaderboard card follows matching rating updates without a game board",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const result = await page.evaluate(async () => {
         const { rememberServerRating } =
           await import("/src/utils/playerRatings.ts");
@@ -1617,8 +1559,8 @@ test(
 test(
   "a leaderboard card orders same-count resignations by the latest profile revision",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const result = await page.evaluate(async (appearance) => {
         const { updateShinyCardRatings } =
           await import("/src/ui/shinyCardUiPort.ts");
@@ -1661,8 +1603,8 @@ test(
 test(
   "an owner card keeps a reconnected profile, a newer ranked row and a newer saved rating in order",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       const ratings = await page.evaluate(async (appearance) => {
         const { rememberServerRating } =
           await import("/src/utils/playerRatings.ts");
@@ -1715,8 +1657,8 @@ test(
 test(
   "an open owner card checks current storage before applying a delayed rating",
   { timeout: 30_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       const result = await page.evaluate(async () => {
         const { updateShinyCardRatings } =
@@ -1750,8 +1692,8 @@ test(
 test(
   "owner counter toggles and undo keep the latest counts if storage advances, lags or becomes unavailable",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page, { ProfileId: "owner" });
       const result = await page.evaluate(async () => {
         const { updateShinyCardRatings } =
@@ -1821,8 +1763,8 @@ test(
 test(
   "a mounted card rejects edit and undo callbacks after its owner changes",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await openEditing(page);
       await page.evaluate(() => window.shinyCardHarness.clickBackground());
       const before = await editState(page);
@@ -1867,8 +1809,8 @@ test(
 test(
   "synchronous persistence callbacks cannot enqueue for a new owner or change a replacement card",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       for (const replacement of /** @type {const} */ (["owner", "session"])) {
         await openEditing(page);
         await page.evaluate((replacement) => {
@@ -1916,8 +1858,8 @@ test(
   },
 );
 
-test("stale installation cleanup leaves the replacement card visible", async (t) => {
-  await fixture(t, async ({ page }) => {
+test("stale installation cleanup leaves the replacement card visible", async () => {
+  await fixture(async ({ page }) => {
     const result = await page.evaluate(async () => {
       const h = window.shinyCardHarness;
       await h.own();
@@ -1948,8 +1890,8 @@ test("stale installation cleanup leaves the replacement card visible", async (t)
 test(
   "closing editing cards cancels resources immediately and repeatedly",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       for (let cycle = 0; cycle < 3; cycle++) {
         await page.evaluate(() => window.shinyCardHarness.own());
         await waitForMons(page);
@@ -2001,8 +1943,8 @@ test(
 test(
   "editing panels and empty sticker targets release their listeners while the card stays open",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await page.evaluate(() => window.shinyCardHarness.own());
       await waitForMons(page);
       const baseline = await page.evaluate(() => window.cardResources());
@@ -2029,8 +1971,8 @@ test(
 test(
   "externally removing the card uses the same complete cleanup",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await page.evaluate(() => window.shinyCardHarness.own());
       await waitForMons(page);
       await page.evaluate(() => {
@@ -2060,9 +2002,8 @@ test(
 test(
   "pending assets from a closed card cannot mutate its replacement",
   { timeout: 60_000 },
-  async (t) => {
+  async () => {
     await fixture(
-      t,
       async ({ page, heldImages, imageStarted, releaseImages }) => {
         await page.evaluate(() => window.shinyCardHarness.own());
         await imageStarted;
@@ -2124,9 +2065,8 @@ test(
 test(
   "public show behavior preserves toggling, replacement, and anonymous cards before sprites load",
   { timeout: 60_000 },
-  async (t) => {
+  async () => {
     await fixture(
-      t,
       async ({ page }) => {
         const result = await page.evaluate(async () => {
           const h = window.shinyCardHarness;
@@ -2202,9 +2142,8 @@ for (const mobile of /** @type {const} */ ([false, true])) {
   test(
     `card dimensions and editing remain stable on ${mobile ? "mobile" : "desktop"}`,
     { timeout: 60_000 },
-    async (t) => {
+    async () => {
       await fixture(
-        t,
         async ({ page }) => {
           await page.evaluate(() => window.shinyCardHarness.own());
           await waitForMons(page);
@@ -2283,8 +2222,8 @@ for (const mobile of /** @type {const} */ ([false, true])) {
 test(
   "undo survives reopening for one owner and resets for another owner",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await page.evaluate(() => window.shinyCardHarness.own());
       await page.evaluate(() => {
         window.shinyCardHarness.edit();
@@ -2337,8 +2276,8 @@ test(
 test(
   "inventory applies while hidden or viewing another player without changing that card",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await page.evaluate(() => {
         window.shinyCardHarness.inventoryEmoji(1009, "rainbow");
         window.shinyCardHarness.inventorySpecial(1);
@@ -2393,8 +2332,8 @@ test(
 test(
   "rapid monster edits keep the latest sprite and undo in edit order",
   { timeout: 60_000 },
-  async (t) => {
-    await fixture(t, async ({ page }) => {
+  async () => {
+    await fixture(async ({ page }) => {
       await page.evaluate(() => window.shinyCardHarness.own());
       await waitForMons(page);
       await page.evaluate(() => {

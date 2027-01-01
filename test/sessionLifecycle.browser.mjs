@@ -1,178 +1,181 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import {
+  createSharedViteBrowser,
+  openTestContext,
+} from "./browserViteServer.mjs";
 import { manaTurn } from "./fixtures/completedMatchPair.mjs";
 import { createEmptyMaterials } from "@mons/shared/mining";
 import { isSessionCreateRequest } from "@mons/shared/session-auth";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+const acquire = createSharedViteBrowser();
+
 /**
  * @typedef {{sessionId: string, uid: string}} FixtureSession
  * @param {(fixture: {context: import("playwright").BrowserContext, open: () => Promise<import("playwright").Page>, origin: string, sessions: Map<string, FixtureSession>, refreshes: string[], revoked: Set<string>}) => Promise<void>} run
  */
 async function fixture(run) {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext({
-      viewport: { width: 1280, height: 1000 },
-    });
-    context.setDefaultTimeout(15_000);
-    await context.addInitScript(() => {
-      globalThis.requireSessionUser = (auth = globalThis.testSessionAuth) => {
-        const user = auth.currentUser;
-        if (!user) throw new Error("fixture-session-user-missing");
-        return user;
+  const { browser, origin } = await acquire();
+  await using context = await openTestContext(browser, {
+    viewport: { width: 1280, height: 1000 },
+  });
+  context.setDefaultTimeout(15_000);
+  await context.addInitScript(() => {
+    globalThis.requireSessionUser = (auth = globalThis.testSessionAuth) => {
+      const user = auth.currentUser;
+      if (!user) throw new Error("fixture-session-user-missing");
+      return user;
+    };
+    globalThis.sessionStoreForTest = (auth) => {
+      /** @type {unknown} */
+      const dependencies = Reflect.get(auth, "dependencies");
+      if (
+        !dependencies ||
+        typeof dependencies !== "object" ||
+        !("store" in dependencies)
+      )
+        throw new Error("fixture-session-store-missing");
+      /** @param {unknown} value @returns {value is import("../src/session/sessionStore.ts").SessionStore} */
+      const isStore = (value) =>
+        value !== null &&
+        typeof value === "object" &&
+        "update" in value &&
+        typeof value.update === "function";
+      if (!isStore(dependencies.store))
+        throw new Error("fixture-session-store-invalid");
+      return dependencies.store;
+    };
+    globalThis.connectionLoginUidForTest = (connection) => {
+      const context = connection.getActiveContextSnapshot();
+      if (!context) throw new Error("fixture-active-context-missing");
+      return context.loginUid;
+    };
+    globalThis.connectionSubscriptionsForTest = (connection) => {
+      const live = connection["live"];
+      return {
+        metadata: live?.metadata ?? null,
+        wagers: connection.wagerClient["inviteWagersSubscription"],
+        match: live?.board.observing ? live.board : null,
       };
-      globalThis.sessionStoreForTest = (auth) => {
-        /** @type {unknown} */
-        const dependencies = Reflect.get(auth, "dependencies");
-        if (
-          !dependencies ||
-          typeof dependencies !== "object" ||
-          !("store" in dependencies)
-        )
-          throw new Error("fixture-session-store-missing");
-        /** @param {unknown} value @returns {value is import("../src/session/sessionStore.ts").SessionStore} */
-        const isStore = (value) =>
-          value !== null &&
-          typeof value === "object" &&
-          "update" in value &&
-          typeof value.update === "function";
-        if (!isStore(dependencies.store))
-          throw new Error("fixture-session-store-invalid");
-        return dependencies.store;
+    };
+    globalThis.failSessionStorage = (once = false) => {
+      const open = indexedDB.open;
+      const transaction = IDBDatabase.prototype.transaction;
+      const restore = () => {
+        indexedDB.open = open;
+        IDBDatabase.prototype.transaction = transaction;
       };
-      globalThis.connectionLoginUidForTest = (connection) => {
-        const context = connection.getActiveContextSnapshot();
-        if (!context) throw new Error("fixture-active-context-missing");
-        return context.loginUid;
+      const fail = () => {
+        if (once) restore();
+        throw new DOMException("Temporary storage failure", "UnknownError");
       };
-      globalThis.connectionSubscriptionsForTest = (connection) => {
-        const live = connection["live"];
-        return {
-          metadata: live?.metadata ?? null,
-          wagers: connection.wagerClient["inviteWagersSubscription"],
-          match: live?.board.observing ? live.board : null,
-        };
+      indexedDB.open = function (...args) {
+        if (args[0] === "mons-link-sessions-v1") fail();
+        return open.apply(this, args);
       };
-      globalThis.failSessionStorage = (once = false) => {
-        const open = indexedDB.open;
-        const transaction = IDBDatabase.prototype.transaction;
-        const restore = () => {
-          indexedDB.open = open;
-          IDBDatabase.prototype.transaction = transaction;
-        };
-        const fail = () => {
-          if (once) restore();
-          throw new DOMException("Temporary storage failure", "UnknownError");
-        };
-        indexedDB.open = function (...args) {
-          if (args[0] === "mons-link-sessions-v1") fail();
-          return open.apply(this, args);
-        };
-        /** @this {IDBDatabase} @param {Parameters<IDBDatabase["transaction"]>} args */
-        function trackedTransaction(...args) {
-          if (this.name === "mons-link-sessions-v1") fail();
-          return transaction.apply(this, args);
-        }
-        IDBDatabase.prototype.transaction = trackedTransaction;
-        return restore;
-      };
-    });
-    /** @type {Map<string, FixtureSession>} */
-    const sessions = new Map();
-    /** @type {Set<string>} */
-    const revoked = new Set();
-    /** @type {string[]} */
-    const refreshes = [];
-    await context.route("**/*", async (route) => {
-      const request = route.request();
-      const url = new URL(request.url());
-      if (url.origin === origin) return route.continue();
-      if (url.origin !== "https://api.mons.link") return route.abort();
-      const headers = {
-        "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Headers":
-          "Content-Type, Authorization, X-Mons-Data-Epoch",
-        "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-      };
-      if (request.method() === "OPTIONS")
-        return route.fulfill({ status: 204, headers });
-      if (url.pathname === "/release")
-        return route.fulfill({
-          status: 200,
-          headers,
-          json: { state: "active", dataEpoch: 1, generation: 1 },
-        });
-      if (url.pathname === "/auth/session/logout") {
-        const authorization = request.headers().authorization;
-        assert.ok(authorization);
-        const sessionId = authorization.split(".")[1];
-        assert.ok(sessionId);
-        revoked.add(sessionId);
-        return route.fulfill({ status: 204, headers });
+      /** @this {IDBDatabase} @param {Parameters<IDBDatabase["transaction"]>} args */
+      function trackedTransaction(...args) {
+        if (this.name === "mons-link-sessions-v1") fail();
+        return transaction.apply(this, args);
       }
-      /** @type {FixtureSession | undefined} */
-      let session;
-      if (url.pathname === "/auth/session/anonymous") {
-        /** @type {unknown} */
-        const input = request.postDataJSON();
-        assert.ok(isSessionCreateRequest(input));
-        session = sessions.get(input.sessionId);
-        if (!session) {
-          session = {
-            sessionId: input.sessionId,
-            uid: `m${String(sessions.size + 1).padStart(27, "0")}`,
-          };
-          sessions.set(input.sessionId, session);
-        }
-      } else if (url.pathname === "/auth/session/refresh") {
-        const authorization = request.headers().authorization;
-        assert.ok(authorization);
-        const sessionId = authorization.split(".")[1];
-        assert.ok(sessionId);
-        refreshes.push(sessionId);
-        session = sessions.get(sessionId);
-      }
-      if (session && !revoked.has(session.sessionId)) {
-        const expiresAt = Math.floor(Date.now() / 1000) + 300;
-        return route.fulfill({
-          status: 200,
-          headers,
-          json: {
-            ok: true,
-            ...session,
-            accessToken: `header.${Buffer.from(JSON.stringify({ iat: expiresAt - 300, exp: expiresAt })).toString("base64url")}.signature`,
-            accessExpiresAtMs: expiresAt * 1000,
-          },
-        });
-      }
+      IDBDatabase.prototype.transaction = trackedTransaction;
+      return restore;
+    };
+  });
+  /** @type {Map<string, FixtureSession>} */
+  const sessions = new Map();
+  /** @type {Set<string>} */
+  const revoked = new Set();
+  /** @type {string[]} */
+  const refreshes = [];
+  await context.route("**/*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin === origin) return route.continue();
+    if (url.origin !== "https://api.mons.link") return route.abort();
+    const headers = {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Headers":
+        "Content-Type, Authorization, X-Mons-Data-Epoch",
+      "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+    };
+    if (request.method() === "OPTIONS")
+      return route.fulfill({ status: 204, headers });
+    if (url.pathname === "/release")
       return route.fulfill({
-        status: session ? 401 : 503,
+        status: 200,
+        headers,
+        json: { state: "active", dataEpoch: 1, generation: 1 },
+      });
+    if (url.pathname === "/auth/session/logout") {
+      const authorization = request.headers().authorization;
+      assert.ok(authorization);
+      const sessionId = authorization.split(".")[1];
+      assert.ok(sessionId);
+      revoked.add(sessionId);
+      return route.fulfill({ status: 204, headers });
+    }
+    /** @type {FixtureSession | undefined} */
+    let session;
+    if (url.pathname === "/auth/session/anonymous") {
+      /** @type {unknown} */
+      const input = request.postDataJSON();
+      assert.ok(isSessionCreateRequest(input));
+      session = sessions.get(input.sessionId);
+      if (!session) {
+        session = {
+          sessionId: input.sessionId,
+          uid: `m${String(sessions.size + 1).padStart(27, "0")}`,
+        };
+        sessions.set(input.sessionId, session);
+      }
+    } else if (url.pathname === "/auth/session/refresh") {
+      const authorization = request.headers().authorization;
+      assert.ok(authorization);
+      const sessionId = authorization.split(".")[1];
+      assert.ok(sessionId);
+      refreshes.push(sessionId);
+      session = sessions.get(sessionId);
+    }
+    if (session && !revoked.has(session.sessionId)) {
+      const expiresAt = Math.floor(Date.now() / 1000) + 300;
+      return route.fulfill({
+        status: 200,
         headers,
         json: {
-          ok: false,
-          error: "unavailable",
-          message: "Local browser fixture",
+          ok: true,
+          ...session,
+          accessToken: `header.${Buffer.from(JSON.stringify({ iat: expiresAt - 300, exp: expiresAt })).toString("base64url")}.signature`,
+          accessExpiresAtMs: expiresAt * 1000,
         },
       });
+    }
+    return route.fulfill({
+      status: session ? 401 : 503,
+      headers,
+      json: {
+        ok: false,
+        error: "unavailable",
+        message: "Local browser fixture",
+      },
     });
-    const open = async () => {
-      const page = await context.newPage();
-      await page.goto(origin, { waitUntil: "domcontentloaded" });
-      await page.evaluate(async () => {
-        const { sessionAuth } = await import("/src/session/sessionAuth.ts");
-        globalThis.testSessionAuth = sessionAuth;
-      });
-      await page.waitForFunction(() =>
-        Boolean(globalThis.testSessionAuth.currentUser?.uid),
-      );
-      await page
-        .getByRole("button", { name: "Sign In", exact: true })
-        .waitFor({ state: "visible" });
-      return page;
-    };
-    await run({ context, open, origin, sessions, refreshes, revoked });
   });
+  const open = async () => {
+    const page = await context.newPage();
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await page.evaluate(async () => {
+      const { sessionAuth } = await import("/src/session/sessionAuth.ts");
+      globalThis.testSessionAuth = sessionAuth;
+    });
+    await page.waitForFunction(() =>
+      Boolean(globalThis.testSessionAuth.currentUser?.uid),
+    );
+    await page
+      .getByRole("button", { name: "Sign In", exact: true })
+      .waitFor({ state: "visible" });
+    return page;
+  };
+  await run({ context, open, origin, sessions, refreshes, revoked });
 }
 
 test(

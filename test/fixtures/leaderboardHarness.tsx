@@ -1,6 +1,7 @@
 import { requireValue } from "./browserAssertions";
 import { applicationStorageKey } from "../../src/session/applicationDataStorage.ts";
-import React, { act, useLayoutEffect } from "react";
+import { settle as update } from "./reactAct";
+import React, { useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { isReadablePlayerProfile } from "@mons/shared/profiles";
 import type { PlayerProfile } from "../../src/connection/connectionModels";
@@ -116,15 +117,6 @@ function Probe(props: Options) {
     commits += 1;
   });
   return null;
-}
-
-async function update(run: () => void) {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  try {
-    await act(run);
-  } finally {
-    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
-  }
 }
 
 const writeStorage = (values: Record<string, unknown>) => {

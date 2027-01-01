@@ -1,52 +1,55 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import {
+  createSharedViteBrowser,
+  openTestContext,
+} from "./browserViteServer.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+const acquire = createSharedViteBrowser();
+
 /** @param {(fixture: {open: () => Promise<import("playwright").Page>}) => Promise<void>} run */
 async function fixture(run) {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext();
-    const open = async () => {
-      const page = await context.newPage();
-      await page.route(`${origin}/session-store-test`, (route) =>
-        route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
-      );
-      await page.goto(`${origin}/session-store-test`);
-      await page.evaluate(async () => {
-        const { createIndexedDbSessionStore, SESSION_DATABASE_NAME } =
-          await import("/src/session/sessionStore.ts");
-        globalThis.storageCounts = { opens: 0, writes: 0, transactions: 0 };
-        const put = IDBObjectStore.prototype.put;
-        /** @this {IDBObjectStore} @param {Parameters<IDBObjectStore["put"]>} args */
-        function countedPut(...args) {
-          if (this.transaction.db.name === SESSION_DATABASE_NAME)
-            globalThis.storageCounts.writes++;
-          return put.apply(this, args);
-        }
-        IDBObjectStore.prototype.put = countedPut;
-        const transaction = IDBDatabase.prototype.transaction;
-        /** @this {IDBDatabase} @param {Parameters<IDBDatabase["transaction"]>} args */
-        function countedTransaction(...args) {
-          if (this.name === SESSION_DATABASE_NAME)
-            globalThis.storageCounts.transactions++;
-          return transaction.apply(this, args);
-        }
-        IDBDatabase.prototype.transaction = countedTransaction;
-        globalThis.sessionStore = createIndexedDbSessionStore(() => ({
-          cmp: indexedDB.cmp.bind(indexedDB),
-          databases: indexedDB.databases.bind(indexedDB),
-          deleteDatabase: indexedDB.deleteDatabase.bind(indexedDB),
-          open: (...args) => {
-            globalThis.storageCounts.opens++;
-            return indexedDB.open(...args);
-          },
-        }));
-      });
-      return page;
-    };
-    await run({ open });
-  });
+  const { browser, origin } = await acquire();
+  await using context = await openTestContext(browser);
+  const open = async () => {
+    const page = await context.newPage();
+    await page.route(`${origin}/session-store-test`, (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    );
+    await page.goto(`${origin}/session-store-test`);
+    await page.evaluate(async () => {
+      const { createIndexedDbSessionStore, SESSION_DATABASE_NAME } =
+        await import("/src/session/sessionStore.ts");
+      globalThis.storageCounts = { opens: 0, writes: 0, transactions: 0 };
+      const put = IDBObjectStore.prototype.put;
+      /** @this {IDBObjectStore} @param {Parameters<IDBObjectStore["put"]>} args */
+      function countedPut(...args) {
+        if (this.transaction.db.name === SESSION_DATABASE_NAME)
+          globalThis.storageCounts.writes++;
+        return put.apply(this, args);
+      }
+      IDBObjectStore.prototype.put = countedPut;
+      const transaction = IDBDatabase.prototype.transaction;
+      /** @this {IDBDatabase} @param {Parameters<IDBDatabase["transaction"]>} args */
+      function countedTransaction(...args) {
+        if (this.name === SESSION_DATABASE_NAME)
+          globalThis.storageCounts.transactions++;
+        return transaction.apply(this, args);
+      }
+      IDBDatabase.prototype.transaction = countedTransaction;
+      globalThis.sessionStore = createIndexedDbSessionStore(() => ({
+        cmp: indexedDB.cmp.bind(indexedDB),
+        databases: indexedDB.databases.bind(indexedDB),
+        deleteDatabase: indexedDB.deleteDatabase.bind(indexedDB),
+        open: (...args) => {
+          globalThis.storageCounts.opens++;
+          return indexedDB.open(...args);
+        },
+      }));
+    });
+    return page;
+  };
+  await run({ open });
 }
 
 test(

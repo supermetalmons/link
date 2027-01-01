@@ -1,217 +1,55 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import {
+  createComponentFixture,
+  serveCdnImage,
+} from "./support/componentFixture.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const repository = fileURLToPath(new URL("../", import.meta.url));
 const recipientAddress = "11111111111111111111111111111111";
 const prizeTileLabel = "View place 1 prize from event NN3eRzoZo80";
 const previewLabel = "Place 1 event prize";
-const environmentSource = `
-export const identity = profileId => ({
-  authStatus: 'authenticated', profileId, solAddress: '${recipientAddress}', ethAddress: '',
-});
-export const environment = {
-  now: 1000000,
-  owner: identity('a'),
-  selection: { avatarId: null, specialIds: new Set() },
-  aura: 'none',
-  writes: [],
-  nftRequests: [],
-  nftResponses: [],
-  pendingNftRequests: [],
-  deferNfts: false,
-  hasEventPrizes: window.inventoryFixtureOptions?.eventPrizes ?? true,
-  withdrawals: [],
-  outsideDismissals: 0,
-  inventoryDismissals: 0,
-  bubbledEscapes: 0,
-};
-export const fetchNftsForIdentity = async identity => {
-  environment.nftRequests.push(identity);
-  if (environment.deferNfts) {
-    const requestId = environment.nftRequests.length - 1;
-    return new Promise((resolve, reject) => environment.pendingNftRequests.push({ identity, requestId, resolve, reject }));
-  }
-  const response = environment.nftResponses.shift();
-  if (response?.error) throw new Error(response.error);
-  if (response) return response;
-  return {
-    data: { ok: true, swagpack_avatars: [{ id: 9, count: 3 }, { id: 10, count: 1 }], specials: [{ id: 1, count: 1 }] },
-    expiresAtMs: environment.now + 10000,
-  };
-};
-export const getNftIdentityKey = identity => identity?.profileId
-  ? JSON.stringify([identity.profileId, identity.solAddress, identity.ethAddress]) : null;
-export const storage = {
-  getAuthIdentity: () => environment.owner,
-  getPlayerEmojiAura: () => environment.aura,
-  getPreferredAssetsSet: fallback => fallback,
-  getBoardStyleSet: fallback => fallback,
-  setBoardStyleSet: () => {},
-  getBoardColorSetsByTheme: fallback => fallback,
-};
-export const getOwnProfilePresentation = () => environment.selection;
-export const subscribeOwnProfilePresentation = listener => {
-  window.addEventListener('profile-change', listener);
-  return () => window.removeEventListener('profile-change', listener);
-};
-export const getActiveInventoryItemSelection = () => environment.selection;
-export const setOwnershipVerifiedIdCardEmoji = (id, aura) => {
-  environment.writes.push(['avatar', id, aura]);
-  environment.selection = { ...environment.selection, avatarId: id - 1000 };
-  environment.aura = aura;
-  window.dispatchEvent(new Event("profile-change"));
-};
-export const setOwnershipVerifiedSpecialItem = id => {
-  environment.writes.push(['special', id]);
-  environment.selection = { ...environment.selection, specialIds: new Set([id]) };
-  window.dispatchEvent(new Event("profile-change"));
-};
-export const subscribeToProfileEventPrizes = (profileId, update) => {
-  update(environment.hasEventPrizes
-    ? { prize: { eventId: 'NN3eRzoZo80', prizeId: '1092', profileId, place: 1, assignedAtMs: 100 } }
-    : {});
-  return () => {};
-};
-export const withdrawProfileEventPrize = (eventId, prizeId, address) =>
-  new Promise((resolve, reject) => environment.withdrawals.push({ eventId, prizeId, address, resolve, reject }));
-`;
-const harnessSource = `
-import React from 'react';
-import { createRoot } from 'react-dom/client';
-import { flushSync } from 'react-dom';
-import { InventoryModal } from '/src/ui/InventoryModal.tsx';
-import { environment, identity, subscribeToProfileEventPrizes, withdrawProfileEventPrize } from 'inventory-environment';
-const eventClient = {subscribeToProfileEventPrizes,withdrawEventPrize:withdrawProfileEventPrize};
-Date.now = () => environment.now;
-const root = createRoot(document.getElementById('root'));
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') environment.bubbledEscapes += 1;
-});
-window.inventoryHarness = {
-  required(value) { if (value === null || value === undefined) throw new Error("picker-fixture-value-missing"); return value; },
-  environment,
-  render(profileId = 'a') {
-    const authState = identity(profileId);
-    environment.owner = authState;
-    flushSync(() => root.render(React.createElement(React.StrictMode, null,
-      React.createElement(InventoryModal, {eventClient,
-        key: JSON.stringify([true, profileId, authState.solAddress, authState.ethAddress]),
-        id: 'inventory', authState,
-        onDismiss: () => environment.inventoryDismissals += 1,
-        onPreviewOutsideDismiss: () => environment.outsideDismissals += 1,
-      }))));
-  },
-  resolve(index, status = 'completed') {
-    environment.withdrawals[index].resolve({ ok: true, status });
-  },
-  reject(index, code, message = '') {
-    environment.withdrawals[index].reject({ code, message });
-  },
-  async resolveNfts(profileId, snapshot, requestId) {
-    const matches = request => request.identity.profileId === profileId && (requestId === undefined || request.requestId === requestId);
-    const requests = environment.pendingNftRequests.filter(matches);
-    environment.pendingNftRequests = environment.pendingNftRequests.filter(request => !matches(request));
-    for (const request of requests) request.resolve(snapshot);
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  },
-  dispose() { flushSync(() => root.unmount()); },
-};
-window.inventoryHarness.render();
-`;
 
-/** @param {(page: import("playwright").Page) => Promise<void>} run @param {{eventPrizes?: boolean}} [options] */
-async function fixture(run, { eventPrizes = true } = {}) {
-  const stubbedModules = new Set(
-    [
+const openInventory = createComponentFixture({
+  route: "/__inventory",
+  harness: "inventoryPreviewHarness.tsx",
+  html: '<meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>',
+  ready: () => !!window.inventoryHarness,
+  replacements: {
+    "inventoryPreviewEnvironment.ts": [
       "services/nftService",
       "utils/storage",
       "ui/shinyCardUiPort",
       "connection/ownProfileStore",
-    ].map((name) => path.join(repository, "src", name)),
-  );
-  const server = await createBrowserViteServer({
-    optimizeDeps: {
-      include: [
-        "react",
-        "react-dom/client",
-        "styled-components",
-        "@mons/shared/event-prizes",
-        "@mons/shared/solana",
-      ],
-    },
-    plugins: [
-      {
-        name: "inventory-preview-fixture",
-        enforce: "pre",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__inventory") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div><script type="module" src="/__inventory-harness.js"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (id === "/__inventory-harness.js") return "\0inventory-harness";
-          if (id === "inventory-environment") return "\0inventory-environment";
-          if (importer && id.startsWith(".")) {
-            const resolved = path
-              .resolve(path.dirname(importer), id)
-              .replace(/\.(ts|tsx)$/, "");
-            if (stubbedModules.has(resolved)) return "\0inventory-environment";
-          }
-        },
-        load(id) {
-          if (id === "\0inventory-harness") return harnessSource;
-          if (id === "\0inventory-environment") return environmentSource;
-        },
-      },
     ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext({
-      viewport: { width: 1000, height: 760 },
-      reducedMotion: "reduce",
-    });
-    await context.addInitScript(
-      (options) => {
-        window.inventoryFixtureOptions = options;
-      },
-      { eventPrizes },
-    );
-    context.setDefaultTimeout(10000);
-    await context.route("**/*", (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin === origin) return route.continue();
-      if (url.origin === "https://cdn.lil.org") {
-        return route.fulfill({
-          contentType: "image/svg+xml",
-          body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="blue"/></svg>',
-        });
-      }
-      return route.abort();
-    });
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/__inventory`);
-    try {
+  },
+});
+
+/** @param {(page: import("playwright").Page) => Promise<void>} run @param {{eventPrizes?: boolean}} [options] */
+function fixture(run, { eventPrizes = true } = {}) {
+  return openInventory(
+    async (page) => {
       await page
         .getByRole("button", { name: "View avatar 1009", exact: true })
         .waitFor();
       await run(page);
-    } catch (error) {
-      if (errors.length) throw new AggregateError([error, ...errors]);
-      throw error;
-    }
-    assert.deepEqual(errors, []);
-  });
+    },
+    {
+      context: {
+        viewport: { width: 1000, height: 760 },
+        reducedMotion: "reduce",
+      },
+      timeout: 10000,
+      setup: (page) =>
+        page.addInitScript(
+          (options) => {
+            window.inventoryFixtureOptions = options;
+          },
+          { eventPrizes },
+        ),
+      externalRequest: serveCdnImage,
+    },
+  );
 }
 
 /** @param {import("playwright").Page} page */
@@ -224,7 +62,7 @@ const openPrize = async (page) => {
   await page.getByRole("textbox", { name: "Solana address" }).waitFor();
 };
 
-/** @param {{id: number, count: number}[]} avatars @returns {import("./fixtures/pickerBrowserGlobals.ts").FixtureNftSnapshot} */
+/** @param {{id: number, count: number}[]} avatars @returns {import("../src/services/nftService.ts").NftFetchSnapshot} */
 const nftSnapshot = (avatars, expiresAtMs = 1010000) => ({
   data: {
     ok: true,

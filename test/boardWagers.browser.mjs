@@ -1,4 +1,9 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import {
+  createSharedViteBrowser,
+  openTestContext,
+} from "./browserViteServer.mjs";
+import { componentPage } from "./support/componentFixture.ts";
+import { modulePath } from "./support/componentModules.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -17,84 +22,66 @@ import { requireValue } from "./fixtures/browserAssertions.ts";
 /** @typedef {Exclude<keyof BoardHarness, "e">} HarnessMethod */
 /** @typedef {Map<string, {geometry: ReturnType<typeof boardGeometry>, png: Buffer}>} Snapshots */
 
-const repository = fileURLToPath(new URL("../", import.meta.url));
+const boardComponent = modulePath(
+  fileURLToPath(new URL("../src/ui/BoardComponent.tsx", import.meta.url)),
+);
 const baselinePath = process.env.MONS_BOARD_WAGER_BASELINE;
 const outputDirectory = path.resolve(
   process.env.MONS_BOARD_WAGER_OUTPUT || "test-results/board-wagers",
 );
-const fixturePath = path.join(
-  repository,
-  "test/fixtures/boardWagersEnvironment.tsx",
-);
-const boardSquaresWrapperId = "\0board-squares-fixture";
-const stubbedModules = new Set(
-  [
-    "game/gameController",
-    "game/board",
-    "connection/connection",
-    "game/wagerState",
-    "hooks/useAvailableMaterials",
-    "utils/misc",
-    "content/boardStyles",
-    "resources/imageResources",
-    "ui/rainbowAura",
-    "ui/uiSession",
-    "ui/controls/bottomControlsPort",
-  ].map((name) => path.join(repository, "src", name)),
-);
 
+/** @param {string | null} sourcePath */
+function createWagerBrowser(sourcePath) {
+  const harness = "boardWagersHarness.tsx";
+  return createSharedViteBrowser(
+    {
+      configFile: false,
+      optimizeDeps: { entries: ["test/fixtures/" + harness] },
+      plugins: [
+        componentPage({
+          route: "/__wagers",
+          harness,
+          html: `<!doctype html><head><meta name="viewport" content="width=device-width,initial-scale=1">${renderBoardShellHead()}</head><body>${renderBoardShell()}`,
+          replacements: {
+            "boardWagersEnvironment.tsx": [
+              "game/gameController",
+              "game/board",
+              "connection/connection",
+              "game/wagerState",
+              "hooks/useAvailableMaterials",
+              "utils/misc",
+              "content/boardStyles",
+              "resources/imageResources",
+              "ui/rainbowAura",
+              "ui/uiSession",
+              "ui/controls/bottomControlsPort",
+            ],
+            "boardWagersSquareTypes.ts": ["game/boardSquareTypes"],
+          },
+        }),
+        sourcePath !== null && {
+          name: "board-wager-baseline",
+          enforce: "pre",
+          load(id) {
+            if (modulePath(id) === boardComponent)
+              return readFileSync(sourcePath, "utf8");
+          },
+        },
+      ],
+    },
+    { args: ["--disable-threaded-animation"] },
+  );
+}
+
+const currentBrowser = createWagerBrowser(null);
+const baselineBrowser = baselinePath ? createWagerBrowser(baselinePath) : null;
 /**
  * @param {string | null | undefined} sourcePath
  * @param {(context: {browser: Browser, origin: string}) => Promise<void>} run
  */
 async function fixture(sourcePath, run) {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: { include: ["@mons/shared/timers"] },
-    plugins: [
-      {
-        name: "board-wager-browser-fixture",
-        enforce: "pre",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (!request.url?.startsWith("/__wagers?")) return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              `<!doctype html><head><meta name="viewport" content="width=device-width,initial-scale=1">${renderBoardShellHead()}</head><body>${renderBoardShell()}<script type="module" src="/test/fixtures/boardWagersHarness.tsx"></script></body>`,
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (importer && id.startsWith(".")) {
-            const resolved = path
-              .resolve(path.dirname(importer), id)
-              .replace(/\.(ts|tsx)$/, "");
-            if (stubbedModules.has(resolved)) return fixturePath;
-            if (resolved === path.join(repository, "src/game/boardSquareTypes"))
-              return boardSquaresWrapperId;
-          }
-        },
-        load(id) {
-          if (id === boardSquaresWrapperId)
-            return `
-              export * from "/src/game/boardSquareTypes.ts?original";
-              import { getBoardPatternSquareColorKey as getColor } from "/src/game/boardSquareTypes.ts?original";
-              import { environment } from "/test/fixtures/boardWagersEnvironment.tsx";
-              export function getBoardPatternSquareColorKey(...args) {
-                environment.boardSquareColorReads++;
-                return getColor(...args);
-              }
-            `;
-          if (
-            sourcePath &&
-            id === path.join(repository, "src/ui/BoardComponent.tsx")
-          )
-            return readFileSync(sourcePath, "utf8");
-        },
-      },
-    ],
-  });
-  await withBrowser(server, run, { args: ["--disable-threaded-animation"] });
+  const acquire = sourcePath ? requireValue(baselineBrowser) : currentBrowser;
+  await run(await acquire());
 }
 
 /**
@@ -105,7 +92,7 @@ async function fixture(sourcePath, run) {
  * @param {{hasTouch?: boolean, finePointer?: boolean}} [input]
  */
 async function openPage(browser, origin, mobile, dark, input = {}) {
-  const context = await browser.newContext({
+  const context = await openTestContext(browser, {
     viewport: mobile
       ? { width: 390, height: 844 }
       : { width: 1200, height: 900 },
@@ -114,143 +101,156 @@ async function openPage(browser, origin, mobile, dark, input = {}) {
     hasTouch: input.hasTouch ?? mobile,
     colorScheme: dark ? "dark" : "light",
   });
-  const page = await context.newPage();
-  /** @type {string[]} */
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await context.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (url.origin === origin) return route.continue();
-    if (route.request().resourceType() === "image")
-      return route.fulfill({
-        contentType: "image/svg+xml",
-        body: '<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="1161"><rect width="1100" height="1161" fill="#d1c7b9"/></svg>',
-      });
-    return route.abort();
-  });
-  await page.clock.install({ time: new Date("2025-12-31T00:00:00Z") });
-  await page.clock.pauseAt(new Date("2026-01-01T00:00:00Z"));
-  await page.addInitScript(({ finePointer }) => {
-    if (finePointer !== undefined) {
-      const matchMedia = window.matchMedia.bind(window);
-      window.matchMedia = (query) => {
-        const result = matchMedia(query);
-        if (query === "(hover: hover) and (pointer: fine)")
-          Object.defineProperty(result, "matches", { value: finePointer });
-        return result;
-      };
-    }
-    const addEventListener = window.addEventListener.bind(window);
-    const removeEventListener = window.removeEventListener.bind(window);
-    /** @type {Map<string, Set<EventListenerOrEventListenerObject | null>>} */
-    const botListeners = new Map(
-      ["touchend", "touchcancel", "mouseup", "blur"].map((name) => [
-        name,
-        new Set(),
-      ]),
-    );
-    Object.defineProperty(window, "addEventListener", {
-      value: (
-        /** @type {string} */ type,
-        /** @type {EventListenerOrEventListenerObject | null} */ listener,
-        /** @type {boolean | AddEventListenerOptions | undefined} */ options,
-      ) => {
-        if (
-          botListeners.has(type) &&
-          /\/src\/ui\/(?:BoardComponent|BotStrengthControl)\.tsx/.test(
-            new Error().stack ?? "",
-          )
-        )
-          botListeners.get(type)?.add(listener);
-        if (listener) addEventListener(type, listener, options);
-      },
+  try {
+    const page = await context.newPage();
+    /** @type {string[]} */
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await context.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === origin) return route.continue();
+      if (route.request().resourceType() === "image")
+        return route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="1161"><rect width="1100" height="1161" fill="#d1c7b9"/></svg>',
+        });
+      return route.abort();
     });
-    Object.defineProperty(window, "removeEventListener", {
-      value: (
-        /** @type {string} */ type,
-        /** @type {EventListenerOrEventListenerObject | null} */ listener,
-        /** @type {boolean | EventListenerOptions | undefined} */ options,
-      ) => {
-        botListeners.get(type)?.delete(listener);
-        if (listener) removeEventListener(type, listener, options);
-      },
-    });
-    window.botStrengthWindowListeners = () =>
-      Object.fromEntries(
-        Array.from(botListeners, ([name, listeners]) => [name, listeners.size]),
+    await page.clock.install({ time: new Date("2025-12-31T00:00:00Z") });
+    await page.clock.pauseAt(new Date("2026-01-01T00:00:00Z"));
+    await page.addInitScript(({ finePointer }) => {
+      if (finePointer !== undefined) {
+        const matchMedia = window.matchMedia.bind(window);
+        window.matchMedia = (query) => {
+          const result = matchMedia(query);
+          if (query === "(hover: hover) and (pointer: fine)")
+            Object.defineProperty(result, "matches", { value: finePointer });
+          return result;
+        };
+      }
+      const addEventListener = window.addEventListener.bind(window);
+      const removeEventListener = window.removeEventListener.bind(window);
+      /** @type {Map<string, Set<EventListenerOrEventListenerObject | null>>} */
+      const botListeners = new Map(
+        ["touchend", "touchcancel", "mouseup", "blur"].map((name) => [
+          name,
+          new Set(),
+        ]),
       );
-    const timeout = window.setTimeout.bind(window);
-    const clearTimeout = window.clearTimeout.bind(window);
-    const raf = window.requestAnimationFrame.bind(window);
-    const cancelRaf = window.cancelAnimationFrame.bind(window);
-    /** @type {Set<number>} */
-    const timeouts = new Set();
-    /** @type {Set<number>} */
-    const rafs = new Set();
-    Object.defineProperty(window, "setTimeout", {
-      value: (
-        /** @type {(...args: unknown[]) => void} */ callback,
-        /** @type {number | undefined} */ delay,
-        /** @type {unknown[]} */ ...args
-      ) => {
-        const tracked = (new Error().stack ?? "").includes("/src/ui/");
-        /** @type {number} */
-        const id = Reflect.apply(timeout, window, [
-          () => {
-            timeouts.delete(id);
-            callback(...args);
-          },
-          delay,
-        ]);
-        if (tracked) timeouts.add(id);
-        return id;
-      },
-    });
-    Object.defineProperty(window, "clearTimeout", {
-      value: (/** @type {number | undefined} */ id) => {
-        if (id !== undefined) timeouts.delete(id);
-        clearTimeout(id);
-      },
-    });
-    window.requestAnimationFrame = (callback) => {
-      const tracked = (new Error().stack ?? "").includes("/src/ui/");
-      const id = raf((time) => {
-        rafs.delete(id);
-        callback(time);
+      Object.defineProperty(window, "addEventListener", {
+        value: (
+          /** @type {string} */ type,
+          /** @type {EventListenerOrEventListenerObject | null} */ listener,
+          /** @type {boolean | AddEventListenerOptions | undefined} */ options,
+        ) => {
+          if (
+            botListeners.has(type) &&
+            /\/src\/ui\/(?:BoardComponent|BotStrengthControl)\.tsx/.test(
+              new Error().stack ?? "",
+            )
+          )
+            botListeners.get(type)?.add(listener);
+          if (listener) addEventListener(type, listener, options);
+        },
       });
-      if (tracked) rafs.add(id);
-      return id;
-    };
-    window.cancelAnimationFrame = (id) => {
-      rafs.delete(id);
-      cancelRaf(id);
-    };
-    window.pendingBoardUiWork = () => ({
-      timeouts: timeouts.size,
-      rafs: rafs.size,
-    });
-    HTMLMediaElement.prototype.play = async () => {};
-    HTMLMediaElement.prototype.pause = () => {};
-  }, input);
-  await page.goto(origin + "/__wagers?" + (mobile ? "mobile=1" : "desktop=1"));
-  await page
-    .waitForFunction(
-      () => !!window.boardWagersHarness?.e.layouts?.player,
-      null,
-      {
-        polling: 50,
-        timeout: 15000,
-      },
-    )
-    .catch((error) => {
-      throw new Error(error.message + "\nBrowser errors: " + errors.join("\n"));
-    });
-  await page.clock.runFor(100);
-  assert.ok(
-    (await page.evaluate(() => window.boardWagersHarness.e.renderReplays)) > 0,
-    "Initial empty wager snapshot was not delivered",
-  );
-  return { context, page, errors };
+      Object.defineProperty(window, "removeEventListener", {
+        value: (
+          /** @type {string} */ type,
+          /** @type {EventListenerOrEventListenerObject | null} */ listener,
+          /** @type {boolean | EventListenerOptions | undefined} */ options,
+        ) => {
+          botListeners.get(type)?.delete(listener);
+          if (listener) removeEventListener(type, listener, options);
+        },
+      });
+      window.botStrengthWindowListeners = () =>
+        Object.fromEntries(
+          Array.from(botListeners, ([name, listeners]) => [
+            name,
+            listeners.size,
+          ]),
+        );
+      const timeout = window.setTimeout.bind(window);
+      const clearTimeout = window.clearTimeout.bind(window);
+      const raf = window.requestAnimationFrame.bind(window);
+      const cancelRaf = window.cancelAnimationFrame.bind(window);
+      /** @type {Set<number>} */
+      const timeouts = new Set();
+      /** @type {Set<number>} */
+      const rafs = new Set();
+      Object.defineProperty(window, "setTimeout", {
+        value: (
+          /** @type {(...args: unknown[]) => void} */ callback,
+          /** @type {number | undefined} */ delay,
+          /** @type {unknown[]} */ ...args
+        ) => {
+          const tracked = (new Error().stack ?? "").includes("/src/ui/");
+          /** @type {number} */
+          const id = Reflect.apply(timeout, window, [
+            () => {
+              timeouts.delete(id);
+              callback(...args);
+            },
+            delay,
+          ]);
+          if (tracked) timeouts.add(id);
+          return id;
+        },
+      });
+      Object.defineProperty(window, "clearTimeout", {
+        value: (/** @type {number | undefined} */ id) => {
+          if (id !== undefined) timeouts.delete(id);
+          clearTimeout(id);
+        },
+      });
+      window.requestAnimationFrame = (callback) => {
+        const tracked = (new Error().stack ?? "").includes("/src/ui/");
+        const id = raf((time) => {
+          rafs.delete(id);
+          callback(time);
+        });
+        if (tracked) rafs.add(id);
+        return id;
+      };
+      window.cancelAnimationFrame = (id) => {
+        rafs.delete(id);
+        cancelRaf(id);
+      };
+      window.pendingBoardUiWork = () => ({
+        timeouts: timeouts.size,
+        rafs: rafs.size,
+      });
+      HTMLMediaElement.prototype.play = async () => {};
+      HTMLMediaElement.prototype.pause = () => {};
+    }, input);
+    await page.goto(
+      origin + "/__wagers?" + (mobile ? "mobile=1" : "desktop=1"),
+    );
+    await page
+      .waitForFunction(
+        () => !!window.boardWagersHarness?.e.layouts?.player,
+        null,
+        {
+          polling: 50,
+          timeout: 15000,
+        },
+      )
+      .catch((error) => {
+        throw new Error(
+          error.message + "\nBrowser errors: " + errors.join("\n"),
+        );
+      });
+    await page.clock.runFor(100);
+    assert.ok(
+      (await page.evaluate(() => window.boardWagersHarness.e.renderReplays)) >
+        0,
+      "Initial empty wager snapshot was not delivered",
+    );
+    return { context, page, errors };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
 }
 
 /**
@@ -1208,10 +1208,9 @@ test(
 test(
   "capture readiness times out for a retained pending image",
   { timeout: 20000 },
-  async (t) => {
+  async () => {
     await fixture(null, async ({ browser, origin }) => {
       const { context, page } = await openPage(browser, origin, false, false);
-      t.after(() => context.close());
       try {
         const imageUrl = origin + "/__stalled-capture.svg";
         await page.route(imageUrl, () => {});
@@ -1819,6 +1818,16 @@ async function transitionScenarios(browser, origin, mode, snapshots) {
         assert.equal(binding.hasLayout, true);
         assert.equal(binding.committed, binding.requested);
       }
+      // Moving the piles before their first pulse can shift Chromium's paint by a pixel.
+      await waitForReadiness(
+        page.evaluate(async () => {
+          const pulses = [
+            ...document.querySelectorAll("[data-wager-pile]"),
+          ].flatMap((pile) => pile.getAnimations());
+          await Promise.all(pulses.map((pulse) => pulse.ready));
+        }),
+        prefix + ": remounted pile animations",
+      );
       await invoke(page, "names", true, true);
       assert.equal(
         await page.evaluate(

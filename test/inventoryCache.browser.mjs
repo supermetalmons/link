@@ -1,20 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  createBrowserViteServer,
-  createSharedBrowser,
-  startBrowser,
+  createSharedViteBrowser,
+  openTestContext,
 } from "./browserViteServer.mjs";
 
-const shared = createSharedBrowser(async () =>
-  startBrowser(await createBrowserViteServer()),
-);
+const shared = createSharedViteBrowser();
 
-/** @param {import("node:test").TestContext} t */
-async function open(t) {
+async function open() {
   const { browser, origin } = await shared();
-  const context = await browser.newContext();
-  t.after(() => context.close());
+  const context = await openTestContext(browser);
   const url = origin + "/__inventory-cache";
   await context.route(url, (route) =>
     route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
@@ -33,8 +28,8 @@ async function readMining() {
   return { id: inventory.getProfileId(), mining: inventory.readMining() };
 }
 
-test("a profile switch keeps the new balance after a late update to the old profile", async (t) => {
-  const page = await open(t);
+test("a profile switch keeps the new balance after a late update to the old profile", async () => {
+  const page = await open();
   await page.evaluate(async () => {
     const { inventory } = await import("/src/services/availableMaterials.ts");
     const { storage } = await import("/src/utils/storage.ts");
@@ -56,8 +51,8 @@ test("a profile switch keeps the new balance after a late update to the old prof
   assert.deepEqual(await page.evaluate(readMining), current);
 });
 
-test("only a successful retry produces collectible drops", async (t) => {
-  const page = await open(t);
+test("only a successful retry produces collectible drops", async () => {
+  const page = await open();
   const result = await page.evaluate(async () => {
     const { inventory } = await import("/src/services/availableMaterials.ts");
     const { rocksMiningService } =
@@ -93,8 +88,8 @@ test("only a successful retry produces collectible drops", async (t) => {
   });
 });
 
-test("confirmed drops survive reload when another tab polls during mining", async (t) => {
-  const page = await open(t);
+test("confirmed drops survive reload when another tab polls during mining", async () => {
+  const page = await open();
   const other = await page.context().newPage();
   await other.goto(page.url());
   async function poll() {

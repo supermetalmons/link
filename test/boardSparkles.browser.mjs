@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import {
+  createSharedViteBrowser,
+  openTestContext,
+} from "./browserViteServer.mjs";
+
+const acquire = createSharedViteBrowser();
+
+/** @param {(page:import("playwright").Page, origin:string)=>Promise<void>} run */
+async function fixture(run) {
+  const { browser, origin } = await acquire();
+  await using context = await openTestContext(browser);
+  await run(await context.newPage(), origin);
+}
 
 async function createTestBoard() {
   const { createBoardRenderer } = await import("/src/game/board.ts");
@@ -55,9 +67,7 @@ async function createTestBoard() {
 }
 
 test("the turn confirmation animates after a delayed mount and stops on dismissal", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/confirmation`, (route) =>
@@ -124,9 +134,7 @@ test("the turn confirmation animates after a delayed mount and stops on dismissa
 });
 
 test("board sparkles preserve motion and fade without per-frame writes or hidden effects", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/sparkles`, (route) =>
@@ -252,9 +260,7 @@ test("board sparkles preserve motion and fade without per-frame writes or hidden
 });
 
 test("profile edits during and after the first sprite import preserve an active board", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/sprites`, (route) =>
@@ -375,9 +381,7 @@ test("profile edits during and after the first sprite import preserve an active 
 });
 
 test("Black keeps the selected Mon and base through a move history flip", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.route(`${origin}/sprites`, (route) =>
       route.fulfill({
         contentType: "text/html",
@@ -454,9 +458,7 @@ test("Black keeps the selected Mon and base through a move history flip", async 
 });
 
 test("browsing rematches preserves both players' animated Mons", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.route(`${origin}/sprites`, (route) =>
       route.fulfill({
         contentType: "text/html",
@@ -511,9 +513,7 @@ test("browsing rematches preserves both players' animated Mons", async () => {
 });
 
 test("a changed fainted Mon stays rotated and uses the new sprite on its next placement", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.route(`${origin}/sprites`, (route) =>
       route.fulfill({
         contentType: "text/html",
@@ -581,9 +581,7 @@ test("a changed fainted Mon stays rotated and uses the new sprite on its next pl
 });
 
 test("only the matching invite resumes the waiting frame and its remaining time", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/waiting`, (route) =>
@@ -637,9 +635,7 @@ test("only the matching invite resumes the waiting frame and its remaining time"
 });
 
 test("potion bubbles follow a board flip during the delay", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/potion`, (route) =>
@@ -667,9 +663,7 @@ test("potion bubbles follow a board flip during the delay", async () => {
 });
 
 test("a delayed particle import cannot replay an explosion on a remounted board", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/particles`, (route) =>
@@ -724,9 +718,7 @@ test("a delayed particle import cannot replay an explosion on a remounted board"
 });
 
 test("board disposal detaches tutorial text and cancels wager timers before remount", async () => {
-  const server = await createBrowserViteServer();
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
+  await fixture(async (page, origin) => {
     await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
     await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
     await page.route(`${origin}/tutorial`, (route) =>

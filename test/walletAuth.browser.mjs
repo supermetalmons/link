@@ -1,39 +1,37 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import assert from "node:assert/strict";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const repository = fileURLToPath(new URL("../", import.meta.url));
-const environmentPath = path.join(
-  repository,
-  "test/fixtures/walletAuthEnvironment.ts",
-);
-const mockedModules = new Set(
-  [
-    "connection/connection",
-    "connection/ethereumConnection",
-    "connection/solanaConnection",
-    "connection/loginSuccess",
-    "connection/authentication",
-    "connection/injectedEthereumProviders",
-    "connection/appleConnection",
-    "connection/xConnection",
-    "connection/xAuthUiFeedback",
-    "connection/deferredProfilePresentation",
-    "session/authRestoreTiming",
-    "session/logoutOrchestrator",
-    "utils/storage",
-    "utils/misc",
-    "services/nftCache",
-    "ui/NameEditModal",
-    "ui/LogoutConfirmModal",
-    "ui/shinyCardUiPort",
-    "ui/event/modalState",
-    "ui/identity/useAppleAuthFlow",
-  ].map((name) => path.join(repository, "src", name)),
-);
-
+const openWallet = createComponentFixture({
+  route: "/__wallet-auth",
+  harness: "walletAuthHarness.tsx",
+  html: '<meta name="viewport" content="width=device-width,initial-scale=1"><style>body { margin: 32px; } #root { width: 360px; }</style><div id="root"></div>',
+  ready: () => !!window.walletAuthHarness,
+  replacements: {
+    "walletAuthEnvironment.ts": [
+      "connection/connection",
+      "connection/ethereumConnection",
+      "connection/solanaConnection",
+      "connection/loginSuccess",
+      "connection/authentication",
+      "connection/injectedEthereumProviders",
+      "connection/appleConnection",
+      "connection/xConnection",
+      "connection/xAuthUiFeedback",
+      "connection/deferredProfilePresentation",
+      "session/authRestoreTiming",
+      "session/logoutOrchestrator",
+      "utils/storage",
+      "utils/misc",
+      "services/nftCache",
+      "ui/NameEditModal",
+      "ui/LogoutConfirmModal",
+      "ui/shinyCardUiPort",
+      "ui/event/modalState",
+      "ui/identity/useAppleAuthFlow",
+    ],
+  },
+});
 /**
  * @typedef {"signin" | "settings"} Screen
  * @typedef {{page: import("playwright").Page, wallet: (method: "eth" | "sol") => import("playwright").Locator, press: (locator: import("playwright").Locator) => Promise<void>}} FixtureContext
@@ -46,99 +44,51 @@ async function fixture(
   run,
   { mobile = false, openSignIn = true, query = {} } = {},
 ) {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: {
-      include: [
-        "react",
-        "react-dom/client",
-        "react-dom",
-        "styled-components",
-        "@mons/shared/auth",
-        "@mons/shared/api-errors",
-        "@mons/shared/appearance",
-        "@mons/shared/profiles",
-      ],
-    },
-    plugins: [
-      {
-        name: "wallet-auth-fixture",
-        enforce: "pre",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (!request.url?.startsWith("/__wallet-auth?")) return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<meta name="viewport" content="width=device-width,initial-scale=1"><style>body { margin: 32px; } #root { width: 360px; }</style><div id="root"></div><script type="module" src="/test/fixtures/walletAuthHarness.tsx"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (importer && id.startsWith(".")) {
-            const resolved = path
-              .resolve(path.dirname(importer), id)
-              .replace(/\.(ts|tsx)$/, "");
-            if (mockedModules.has(resolved)) return environmentPath;
-          }
-        },
-      },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext({
-      viewport: { width: 1000, height: 760 },
-      hasTouch: mobile,
-    });
-    context.setDefaultTimeout(10_000);
-    await context.route("**/*", (route) =>
-      new URL(route.request().url()).origin === origin
-        ? route.continue()
-        : route.abort(),
-    );
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => {
-      errors.push(error.message);
-      console.error("Fixture page error:", error.message);
-    });
-    const search = new URLSearchParams({ screen, ...query });
-    if (mobile) search.set("mobile", "");
-    await page.goto(`${origin}/__wallet-auth?${search}`);
-    await page.waitForFunction(() => window.walletAuthHarness !== undefined);
-    if (screen === "signin" && openSignIn) {
-      const signIn = page.getByRole("button", { name: "Sign In", exact: true });
-      if (mobile) await signIn.dispatchEvent("touchstart");
-      else await signIn.click();
-    } else if (screen === "settings")
-      await page
-        .getByRole("button", { name: "+", exact: true })
-        .first()
-        .waitFor();
-    const wallet = (/** @type {"eth" | "sol"} */ method) =>
-      screen === "signin"
-        ? page.getByRole("button", {
-            name: method === "eth" ? "Ethereum" : "Solana",
-            exact: true,
-          })
-        : page
-            .getByText(method === "eth" ? "Ethereum" : "Solana", {
+  const search = new URLSearchParams({ screen, ...query });
+  if (mobile) search.set("mobile", "");
+  await openWallet(
+    async (page) => {
+      if (screen === "signin" && openSignIn) {
+        const signIn = page.getByRole("button", {
+          name: "Sign In",
+          exact: true,
+        });
+        if (mobile) await signIn.dispatchEvent("touchstart");
+        else await signIn.click();
+      } else if (screen === "settings")
+        await page
+          .getByRole("button", { name: "+", exact: true })
+          .first()
+          .waitFor();
+      const wallet = (/** @type {"eth" | "sol"} */ method) =>
+        screen === "signin"
+          ? page.getByRole("button", {
+              name: method === "eth" ? "Ethereum" : "Solana",
               exact: true,
             })
-            .locator("../..")
-            .getByRole("button");
-    const press = async (
-      /** @type {import("playwright").Locator} */ locator,
-    ) => {
-      if (mobile)
-        await locator.dispatchEvent(
-          screen === "signin" ? "touchstart" : "touchend",
-        );
-      else await locator.click();
-    };
-    await run({ page, wallet, press });
-    assert.deepEqual(errors, []);
-  });
+          : page
+              .getByText(method === "eth" ? "Ethereum" : "Solana", {
+                exact: true,
+              })
+              .locator("../..")
+              .getByRole("button");
+      const press = async (
+        /** @type {import("playwright").Locator} */ locator,
+      ) => {
+        if (mobile)
+          await locator.dispatchEvent(
+            screen === "signin" ? "touchstart" : "touchend",
+          );
+        else await locator.click();
+      };
+      await run({ page, wallet, press });
+    },
+    {
+      query: search,
+      context: { viewport: { width: 1000, height: 760 }, hasTouch: mobile },
+      timeout: 10000,
+    },
+  );
 }
 
 /** @param {import("playwright").Page} page @param {"connectCalls" | "verificationCalls" | "xIntentCalls" | "xRedirectCalls"} type @param {number} count */

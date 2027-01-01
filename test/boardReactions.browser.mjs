@@ -1,193 +1,25 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-const harnessSource = `
-import React, { act, useEffect, useRef } from 'react';
-import { createRoot } from 'react-dom/client';
-import { flushSync } from 'react-dom';
-import { BoardReactionsLayer } from '/src/ui/BoardReactionsLayer.tsx';
-import { showVideoReaction } from '/src/ui/controls/boardReactionPort.ts';
-const root = createRoot(document.getElementById('root'));
-const timers = new Map();
-const playRequests = [];
-let nextTimerId = 0;
-let now = 1000000;
-let visibility = 'visible';
-let layer;
-let parentRenders = 0;
-let mountSetups = 0;
-let pendingPlayback = false;
-Date.now = () => now;
-Object.defineProperty(document, 'visibilityState', { get: () => visibility });
-HTMLMediaElement.prototype.play = function () {
-  const request = { video: this, reject: null };
-  playRequests.push(request);
-  return pendingPlayback ? new Promise((resolve, reject) => request.reject = reject) : Promise.resolve();
-};
-document.addEventListener('error', event => {
-  if (event.isTrusted && event.target instanceof HTMLMediaElement) event.stopImmediatePropagation();
-}, true);
-const setTrackedTimeout = (callback, delay) => {
-  const id = ++nextTimerId;
-  timers.set(id, { callback, due: now + delay });
-  return id;
-};
-const clearTrackedTimeout = id => timers.delete(id);
-const viewport = { left: 12, top: 20, width: 440, height: 564 };
-function Probe({ hasViewport, pangchiu, mountReaction }) {
-  parentRenders++;
-  const ref = useRef(null);
-  layer = ref;
-  useEffect(() => {
-    if (mountReaction !== null) {
-      mountSetups++;
-      showVideoReaction(false, mountReaction);
-    }
-    return () => timers.clear();
-  }, [mountReaction]);
-  return React.createElement(BoardReactionsLayer, {
-    ref,
-    viewportRect: hasViewport ? viewport : null,
-    isPangchiuBoardLayout: pangchiu,
-    setTrackedTimeout,
-    clearTrackedTimeout,
-    wagerLayer: React.createElement('div', { id: 'wagers' }),
-  }, React.createElement('div', { id: 'overlay' }));
-}
-const run = callback => flushSync(callback);
-const video = opponent => document.querySelector('#root > div').children[opponent ? 1 : 2].querySelector('video');
-window.boardReactionsHarness = {
-  render(hasViewport = true, pangchiu = false, mountReaction = null) {
-    run(() => root.render(React.createElement(React.StrictMode, null,
-      React.createElement(Probe, { hasViewport, pangchiu, mountReaction }))));
-  },
-  show(opponent, id) { run(() => showVideoReaction(opponent, id)); },
-  advance(ms, runTimers = true) {
-    const target = now + ms;
-    if (runTimers) {
-      while (true) {
-        const next = [...timers].filter(([, timer]) => timer.due <= target)
-          .sort((a, b) => a[1].due - b[1].due)[0];
-        if (!next) break;
-        now = next[1].due;
-        timers.delete(next[0]);
-        run(next[1].callback);
-      }
-    }
-    now = target;
-  },
-  playing(opponent, duration, currentTime = 0) {
-    const target = video(opponent);
-    Object.defineProperty(target, 'duration', { configurable: true, value: duration });
-    target.currentTime = currentTime;
-    run(() => target.dispatchEvent(new Event('playing')));
-  },
-  error(opponent, source = false) {
-    const target = source ? video(opponent).querySelector('source') : video(opponent);
-    run(() => target.dispatchEvent(new Event('error', { bubbles: true })));
-  },
-  resume(eventName, nextVisibility = 'visible') {
-    visibility = nextVisibility;
-    const target = eventName === 'visibilitychange' ? document : window;
-    run(() => target.dispatchEvent(new Event(eventName)));
-  },
-  clear(fade = false) {
-    run(() => {
-      timers.clear();
-      layer.current.resetTimeoutRefs();
-      layer.current.clear(fade);
-    });
-  },
-  pendingPlayback(value) { pendingPlayback = value; },
-  async rejectPlay(index, name) {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-    try {
-      await act(async () => playRequests[index].reject(Object.assign(new Error(name), { name })));
-    } finally { globalThis.IS_REACT_ACT_ENVIRONMENT = false; }
-  },
-  snapshot() {
-    const container = document.querySelector('#root > div');
-    return {
-      parentRenders,
-      mountSetups,
-      playCount: playRequests.length,
-      timers: [...timers.values()].map(timer => timer.due - now).sort((a, b) => a - b),
-      children: container ? [...container.children].map(element => element.id || element.tagName) : [],
-      wrappers: container ? [...container.children].slice(1, 3).map(element => ({
-        top: element.style.top,
-        height: element.style.height,
-        transform: element.style.transform,
-      })) : [],
-      videos: [...document.querySelectorAll('video')].map(element => ({
-        id: Number(element.querySelector('source').src.split('/').pop().split('.')[0]),
-        opacity: element.style.opacity,
-        transform: element.style.transform,
-        muted: element.muted,
-        playsInline: element.playsInline,
-        sources: [...element.querySelectorAll('source')].map(source => source.type),
-      })),
-    };
-  },
-  dispose() { run(() => root.unmount()); },
-};
-`;
-
-/** @param {(page: import("playwright").Page) => Promise<void>} run */
-async function fixture(run) {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    plugins: [
-      {
-        name: "board-reactions-browser-fixture",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__reactions") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<div id="root"></div><script type="module" src="/__reactions.js"></script>',
-            );
-          });
-        },
-        resolveId(id) {
-          if (id === "/__reactions.js") return "\0board-reactions-harness";
-        },
-        load(id) {
-          if (id === "\0board-reactions-harness") return harnessSource;
-        },
-      },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const context = await browser.newContext();
-    await context.route("**/*", (route) =>
-      new URL(route.request().url()).origin === origin
-        ? route.continue()
-        : route.abort(),
-    );
-    const page = await context.newPage();
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/__reactions`);
-    await page.waitForFunction(() => !!window.boardReactionsHarness);
-    await run(page);
-    assert.deepEqual(errors, []);
-  });
-}
+const fixture = createComponentFixture({
+  route: "/__reactions",
+  harness: "boardReactionsHarness.tsx",
+  ready: () => !!window.boardReactionsHarness,
+});
 
 /**
- * @template {keyof import("./fixtures/mediaBrowserGlobals.ts").BoardReactionsHarness} K
+ * @template {keyof typeof window.boardReactionsHarness} K
  * @param {import("playwright").Page} page
  * @param {K} method
- * @param {Parameters<import("./fixtures/mediaBrowserGlobals.ts").BoardReactionsHarness[K]>} args
- * @returns {Promise<Awaited<ReturnType<import("./fixtures/mediaBrowserGlobals.ts").BoardReactionsHarness[K]>>>}
+ * @param {Parameters<(typeof window.boardReactionsHarness)[K]>} args
+ * @returns {Promise<Awaited<ReturnType<(typeof window.boardReactionsHarness)[K]>>>}
  */
 const invoke = async (page, method, ...args) =>
   await page.evaluate(
     async ({ method, args }) => {
-      /** @type {ReturnType<import("./fixtures/mediaBrowserGlobals.ts").BoardReactionsHarness[K]>} */
+      /** @type {ReturnType<(typeof window.boardReactionsHarness)[K]>} */
       const result = Reflect.apply(
         window.boardReactionsHarness[method],
         window.boardReactionsHarness,
@@ -202,7 +34,7 @@ const invoke = async (page, method, ...args) =>
   );
 /** @param {import("playwright").Page} page */
 const snapshot = (page) => invoke(page, "snapshot");
-/** @param {import("./fixtures/mediaBrowserGlobals.ts").ReactionSnapshot} state */
+/** @param {ReturnType<typeof window.boardReactionsHarness.snapshot>} state */
 const videoIds = (state) => state.videos.map((video) => video.id);
 
 test("reactions retain pre-layout state, placement, media sources, and isolate parent renders", async () => {

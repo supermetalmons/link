@@ -1,3 +1,5 @@
+export { decodeEnsProfile, resetEnsCache } from "../../src/utils/ensResolver";
+
 export const environment = {
   ensRequests: [] as {
     address: string;

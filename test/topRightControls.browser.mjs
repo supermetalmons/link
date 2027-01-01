@@ -1,324 +1,70 @@
+import { devices } from "./browserViteServer.mjs";
 import {
-  createBrowserViteServer,
-  startSharedBrowser,
-  devices,
-} from "./browserViteServer.mjs";
+  createComponentFixture,
+  serveCdnImage,
+} from "./support/componentFixture.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { before } from "node:test";
 import { browserTest as test } from "./support/browserTest.ts";
 
-const repository = fileURLToPath(new URL("../", import.meta.url));
-const sharedManifest = JSON.parse(
-  readFileSync(
-    new URL("../cloud/shared/package.json", import.meta.url),
-    "utf8",
-  ),
-);
-const environmentSource = `
-export const environment = {
-  calls: [],
-  owner: { authStatus: 'authenticated', profileId: 'profile-a', solAddress: '11111111111111111111111111111111', ethAddress: '' },
-  selection: { avatarId: null, specialIds: new Set() },
-  aura: 'none',
-  playing: false,
-  musicListeners: new Set(),
-  subscriptionStarts: 0,
-  subscriptionStops: 0,
-  nftRequests: [],
-  pendingNfts: [],
-  deferNfts: false,
-  prizeSubscriptions: new Set(),
-};
-export const snapshot = (avatarId = 9) => ({
-  data: { ok: true, swagpack_avatars: [{ id: avatarId, count: 3 }], specials: [{ id: 1, count: 1 }] },
-  expiresAtMs: Date.now() + 600000,
-});
-export const fetchNftsForIdentity = async identity => {
-  environment.nftRequests.push({ ...identity });
-  if (environment.deferNfts) return new Promise(resolve => environment.pendingNfts.push({ identity: { ...identity }, resolve }));
-  return snapshot();
-};
-export const getNftIdentityKey = identity => identity?.profileId
-  ? JSON.stringify([identity.profileId, identity.solAddress, identity.ethAddress]) : null;
-export const storage = {
-  getAuthIdentity: () => environment.owner,
-  getProfileId: () => environment.owner.profileId,
-  getPlayerEmojiAura: () => environment.aura,
-  getPreferredAssetsSet: fallback => fallback,
-  getBoardStyleSet: fallback => fallback,
-  setBoardStyleSet: () => {},
-  getBoardColorSetsByTheme: fallback => fallback,
-  getIsExperimentingWithSprites: fallback => fallback,
-  getLeaderboardType: fallback => fallback,
-  setLeaderboardType: value => environment.calls.push(['leaderboard', value]),
-  getUsername: () => '',
-};
-export const getOwnProfilePresentation = () => environment.selection;
-export const subscribeOwnProfilePresentation = listener => {
-  window.addEventListener('profile-change', listener);
-  return () => window.removeEventListener('profile-change', listener);
-};
-export const getActiveInventoryItemSelection = () => environment.selection;
-export const setOwnershipVerifiedIdCardEmoji = (id, aura) => {
-  environment.calls.push(['avatar', id, aura]);
-  environment.selection = { ...environment.selection, avatarId: id - 1000 };
-  environment.aura = aura;
-  window.dispatchEvent(new Event("profile-change"));
-};
-export const setOwnershipVerifiedSpecialItem = id => {
-  environment.calls.push(['special', id]);
-  environment.selection = { ...environment.selection, specialIds: new Set([id]) };
-  window.dispatchEvent(new Event("profile-change"));
-};
-export const isShinyCardVisible = () => false;
-export const hideShinyCard = () => environment.calls.push(['shiny-close']);
-export const subscribeToProfileEventPrizes = (profileId, update) => {
-  const subscription = { profileId };
-  environment.prizeSubscriptions.add(subscription);
-  update({});
-  return () => environment.prizeSubscriptions.delete(subscription);
-};
-export const withdrawProfileEventPrize = async () => ({ ok: true, status: 'completed' });
-export const setPlaying = playing => {
-  environment.playing = playing;
-  environment.musicListeners.forEach(listener => listener());
-};
-export const getIsMusicPlaying = () => environment.playing;
-export const subscribeToMusicPlayback = listener => {
-  environment.subscriptionStarts++;
-  environment.musicListeners.add(listener);
-  return () => { environment.subscriptionStops++; environment.musicListeners.delete(listener); };
-};
-export const setMusicMuted = muted => environment.calls.push(['muted', muted]);
-export const startPlayingMusic = () => { environment.calls.push(['play']); setPlaying(true); };
-export const stopPlayingMusic = () => { environment.calls.push(['stop']); setPlaying(false); };
-export const playNextTrack = () => environment.calls.push(['next']);
-export const playPreviousTrack = () => environment.calls.push(['previous']);
-`;
-const harnessSource = `
-import React from 'react';
-import { createRoot } from 'react-dom/client';
-import { flushSync } from 'react-dom';
-import MainMenu from '/src/ui/MainMenu.tsx';
-import { TopRightControls } from '/src/ui/TopRightControls.tsx';
-import * as menu from '/src/ui/controls/menuPort.ts';
-import * as outside from '/src/ui/controls/outsideTapState.ts';
-import * as session from '/src/ui/uiSession.ts';
-import { bindBottomControlsApi } from '/src/ui/controls/bottomControlsPort.ts';
-import { registerProfileSignInApi } from '/src/ui/identity/profileUiPort.ts';
-import { preventTouchstartIfNeeded } from '/src/runtime/touchInputGuard.ts';
-import { isMobile, defaultEarlyInputEventName } from '/src/utils/misc.ts';
-import { environment, setPlaying, snapshot, subscribeToProfileEventPrizes, withdrawProfileEventPrize } from 'top-right-environment';
-const eventClient = {subscribeToProfileEventPrizes,withdrawEventPrize:withdrawProfileEventPrize};
-import '/src/index.css';
-
-bindBottomControlsApi({ closeNavigationAndAppearancePopupIfAny: () => environment.calls.push(['bottom-close']) });
-registerProfileSignInApi({ close: () => environment.calls.push(['profile-close']), hasVisiblePopup: () => false });
-session.registerBottomControlsTransientUiHandler(options => environment.calls.push(['bottom-transient', options]), () => environment.calls.push(['match-clear']));
-session.registerProfileTransientUiHandler(() => environment.calls.push(['notification-close']), () => environment.calls.push(['profile-transient']));
-session.registerBoardTransientUiHandler(fade => environment.calls.push(['board-transient', fade]));
-
-let root;
-let props = { authState: environment.owner, isMuted: false, isVisible: true, callbackVersion: 1 };
-let showMainMenu = window.fixtureOptions.mainMenu;
-const getState = () => ({
-  visible: menu.hasMainMenuPopupsVisible(),
-  activeId: document.activeElement?.id || null,
-  activeLabel: document.activeElement?.getAttribute('aria-label') || null,
-  expanded: [...document.querySelectorAll('.small-top-control-buttons button[aria-expanded="true"]')].map(node => node.id),
-  activeMusicSubscriptions: environment.musicListeners.size,
-  activePrizeSubscriptions: environment.prizeSubscriptions.size,
-  outsideDismissed: !outside.didNotDismissAnythingWithOutsideTapJustNow(),
-});
-const render = (patch = {}) => {
-  props = { ...props, ...patch };
-  environment.owner = props.authState;
-  const version = props.callbackVersion;
-  if (!root) root = createRoot(document.getElementById('root'));
-  flushSync(() => root.render(React.createElement(React.StrictMode, null,
-    React.createElement('div', { className: 'top-buttons-container' },
-      React.createElement(TopRightControls, {eventClient,
-        ...props,
-        onBeforeOpen: () => {
-          environment.calls.push(['before-open', version, menu.hasMainMenuPopupsVisible()]);
-          menu.closeAllKindsOfPopups();
-          environment.calls.push(['after-before-open', menu.hasMainMenuPopupsVisible()]);
-        },
-        onToggleMute: () => { environment.calls.push(['toggle-mute', version]); render({ isMuted: !props.isMuted }); },
-        onOpenSettings: id => environment.calls.push(['settings', id, version, menu.hasMainMenuPopupsVisible()]),
-        onRequestLogout: id => environment.calls.push(['logout', id, version, menu.hasMainMenuPopupsVisible()]),
-      })),
-    showMainMenu ? React.createElement(MainMenu) : null)));
-};
-document.getElementById('prevented').addEventListener(defaultEarlyInputEventName, event => event.preventDefault());
-if (isMobile) document.addEventListener('touchstart', preventTouchstartIfNeeded, { passive: false });
-window.topRightHarness = {
-  required(value) { if (value === null || value === undefined) throw new Error("top-right-fixture-value-missing"); return value; },
-  environment, render, getState, isMobile,
-  clearCalls() { environment.calls.length = 0; },
-  invoke(name) { flushSync(() => (menu[name] || session[name])()); return getState(); },
-  conditionalClose(id) {
-    const event = new MouseEvent('mousedown', { bubbles: true });
-    Object.defineProperty(event, 'target', { value: document.getElementById(id) });
-    flushSync(() => menu.closeMenuAndInfoIfAllowedForEvent(event));
-    return getState();
-  },
-  setPlaying(value) { flushSync(() => setPlaying(value)); },
-  setIdentity(patch) { render({ authState: { ...props.authState, ...patch } }); },
-  setMainMenu(value) { showMainMenu = value; render(); },
-  resolveNfts(profileId, avatarId) {
-    const pending = environment.pendingNfts.filter(request => request.identity.profileId === profileId);
-    environment.pendingNfts = environment.pendingNfts.filter(request => request.identity.profileId !== profileId);
-    pending.forEach(request => request.resolve(snapshot(avatarId)));
-  },
-  unmount() { flushSync(() => root.unmount()); root = null; return getState(); },
-};
-render();
-window.topRightHarness.initialStatusIconCount = document.querySelectorAll(
-  '#top-right-more-popover .emoji-image[src^="data:image/png;base64,"]'
-).length;
-`;
-
-/** @param {string} value */
-const normalizedSource = (value) => value.replace(/\.(ts|tsx|js|jsx)$/, "");
-const stubSources = new Map([
-  ["services/nftService", environmentSource],
-  ["utils/storage", environmentSource],
-  ["ui/shinyCardUiPort", environmentSource],
-  ["connection/ownProfileStore", environmentSource],
-  ["content/music", environmentSource],
-  [
-    "hooks/useGameAssets",
-    "export const useGameAssets = () => ({ assets: null });",
-  ],
-  ["hooks/useMaterialImages", "export const useMaterialImages = () => ({});"],
-  [
-    "ui/Leaderboard",
-    "import React from 'react'; export const LEADERBOARD_TYPE_ICON_URLS = {}; export const Leaderboard = ({ show }) => React.createElement('div', { id: 'leaderboard', 'data-open': String(show) }, 'Leaderboard fixture');",
-  ],
-  ["ui/event/EventCreateForm", "export const EventCreateForm = () => null;"],
-  [
-    "ui/event/useEventCreateForm",
-    "export const useEventCreateForm = () => ({ resetForOpen() {} });",
-  ],
-]);
-const resolvedStubs = new Map(
-  [...stubSources].map(([name, source]) => [
-    path.join(repository, "src", name),
-    source,
-  ]),
-);
-/** @type {Awaited<ReturnType<typeof startSharedBrowser>>} */
-let session;
-
-before(async () => {
-  const server = await createBrowserViteServer({
-    configFile: false,
-    optimizeDeps: {
-      include: [
-        "react",
-        "react-dom/client",
-        "styled-components",
-        ...Object.keys(sharedManifest.exports).map(
-          (subpath) => sharedManifest.name + subpath.slice(1),
-        ),
-      ],
-    },
-    plugins: [
-      {
-        name: "top-right-controls-fixture",
-        enforce: "pre",
-        configureServer(vite) {
-          vite.middlewares.use((request, response, next) => {
-            if (request.url !== "/__top-right") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div><div id="outside" style="position:fixed;left:5px;bottom:80px;width:60px;height:40px">Outside</div><button id="outside-button" style="position:fixed;left:5px;bottom:130px">Other button</button><input id="outside-input" aria-label="Other input" style="position:fixed;left:5px;bottom:180px;width:80px"><button id="prevented" style="position:fixed;left:5px;bottom:230px">Prevented</button><script type="module" src="/__top-right-harness.js"></script>',
-            );
-          });
-        },
-        resolveId(id, importer) {
-          if (id === "/__top-right-harness.js") return "\0top-right-harness";
-          if (id === "top-right-environment") return "\0top-right-environment";
-          if (importer && id.startsWith(".")) {
-            const resolved = normalizedSource(
-              path.resolve(path.dirname(importer), id),
-            );
-            const source = resolvedStubs.get(resolved);
-            if (source === environmentSource) return "\0top-right-environment";
-            if (source) return "\0top-right-stub:" + resolved;
-          }
-        },
-        load(id) {
-          if (id === "\0top-right-harness") return harnessSource;
-          if (id === "\0top-right-environment") return environmentSource;
-          if (id.startsWith("\0top-right-stub:"))
-            return resolvedStubs.get(id.slice("\0top-right-stub:".length));
-        },
-      },
+const openControls = createComponentFixture({
+  route: "/__top-right",
+  harness: "topRightControlsHarness.tsx",
+  html: '<meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div><div id="outside" style="position:fixed;left:5px;bottom:80px;width:60px;height:40px">Outside</div><button id="outside-button" style="position:fixed;left:5px;bottom:130px">Other button</button><input id="outside-input" aria-label="Other input" style="position:fixed;left:5px;bottom:180px;width:80px"><button id="prevented" style="position:fixed;left:5px;bottom:230px">Prevented</button>',
+  ready: () => !!window.topRightHarness,
+  replacements: {
+    "topRightControlsEnvironment.tsx": [
+      "services/nftService",
+      "utils/storage",
+      "ui/shinyCardUiPort",
+      "connection/ownProfileStore",
+      "content/music",
+      "hooks/useGameAssets",
+      "hooks/useMaterialImages",
+      "ui/Leaderboard",
+      "ui/event/EventCreateForm",
+      "ui/event/useEventCreateForm",
     ],
-  });
-  session = await startSharedBrowser(server);
+  },
 });
 
 /** @param {(page: import("playwright").Page, activate: (locator: import("playwright").Locator) => Promise<void>) => Promise<void>} run @param {{mobile?: boolean, mainMenu?: boolean}} [options] */
 async function fixture(run, { mobile = false, mainMenu = false } = {}) {
-  const { browser, origin } = session;
-  const context = await browser.newContext({
-    ...(mobile
-      ? devices["iPhone 13"]
-      : { viewport: { width: 1000, height: 800 } }),
-    reducedMotion: "reduce",
-  });
-  /** @type {string[]} */
-  const errors = [];
-  try {
-    context.setDefaultTimeout(10000);
-    await context.addInitScript(
-      (options) => {
-        window.fixtureOptions = options;
+  await openControls(
+    async (page) => {
+      await page.locator("#top-right-more-button").waitFor();
+      assert.equal(
+        await page.evaluate(() => window.topRightHarness.isMobile),
+        mobile,
+      );
+      await run(page, async (locator) =>
+        mobile ? locator.tap() : locator.click(),
+      );
+    },
+    {
+      context: {
+        ...(mobile
+          ? devices["iPhone 13"]
+          : { viewport: { width: 1000, height: 800 } }),
+        reducedMotion: "reduce",
       },
-      { mainMenu },
-    );
-    await context.route("**/*", (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin === origin) return route.continue();
-      if (url.origin === "https://cdn.lil.org")
-        return route.fulfill({
-          contentType: "image/svg+xml",
-          body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="blue"/></svg>',
-        });
-      return route.abort();
-    });
-    const page = await context.newPage();
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/__top-right`);
-    await page.locator("#top-right-more-button").waitFor();
-    assert.equal(
-      await page.evaluate(() => window.topRightHarness.isMobile),
-      mobile,
-    );
-    await run(page, async (locator) =>
-      mobile ? locator.tap() : locator.click(),
-    );
-    assert.deepEqual(errors, []);
-  } catch (error) {
-    if (errors.length) throw new AggregateError([error, ...errors]);
-    throw error;
-  } finally {
-    await context.close();
-  }
+      timeout: 10000,
+      setup: (page) =>
+        page.addInitScript(
+          (options) => {
+            window.fixtureOptions = options;
+          },
+          { mainMenu },
+        ),
+      externalRequest: serveCdnImage,
+    },
+  );
 }
 
 /** @param {import("playwright").Page} page */
 const state = (page) => page.evaluate(() => window.topRightHarness.getState());
 /** @param {import("playwright").Page} page */
-const calls = (page) =>
-  page.evaluate(() => window.topRightHarness.environment.calls);
+const calls = (page) => page.evaluate(() => window.topRightHarness.calls);
 /** @param {import("playwright").Page} page @param {string} name */
 const trigger = (page, name) => page.locator(`#top-right-${name}-button`);
 /** @param {import("playwright").Page} page @param {string} name */
@@ -340,7 +86,7 @@ const frames = (page) =>
 /** @param {import("playwright").Page} page */
 const clearCalls = (page) =>
   page.evaluate(() => window.topRightHarness.clearCalls());
-/** @param {import("playwright").Page} page @param {string} name */
+/** @param {import("playwright").Page} page @param {Parameters<typeof window.topRightHarness.invoke>[0]} name */
 const invoke = (page, name) =>
   page.evaluate((name) => window.topRightHarness.invoke(name), name);
 /** @param {import("playwright").Page} page @param {string} name @param {(locator: import("playwright").Locator) => Promise<void>} [activate] */
@@ -692,7 +438,7 @@ test(
       });
       await open(page, "gem");
       await page.waitForFunction(() =>
-        window.topRightHarness.environment.pendingNfts.some(
+        window.topRightHarness.environment.pendingNftRequests.some(
           (request) => request.identity.profileId === "profile-a",
         ),
       );
@@ -700,7 +446,7 @@ test(
         window.topRightHarness.setIdentity({ profileId: "profile-b" }),
       );
       await page.waitForFunction(() =>
-        window.topRightHarness.environment.pendingNfts.some(
+        window.topRightHarness.environment.pendingNftRequests.some(
           (request) => request.identity.profileId === "profile-b",
         ),
       );

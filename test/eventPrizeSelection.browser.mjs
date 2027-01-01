@@ -1,4 +1,4 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import {
   getEventPrizeConfig,
@@ -6,75 +6,57 @@ import {
   REVERIE_BANNERS_PRIZES_EVENT_ID,
 } from "@mons/shared/event-prizes";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
 import { browserTest as test } from "./support/browserTest.ts";
 
 const svg = (width = 100, height = 120) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#88aa99"/></svg>`;
 
+const openPrizes = createComponentFixture({
+  route: "/__event-prizes",
+  harness: "eventPrizeSelectionHarness.tsx",
+  ready: () => !!window.eventPrizeSelectionHarness,
+  replacements: {
+    "eventPrizeSelectionEnvironment.ts": ["connection/connection"],
+  },
+});
 /** @param {(page: import("playwright").Page, releaseImage: () => void) => Promise<void>} run @param {{delayedPrize?: import("@mons/shared/event-prizes").EventPrizeId, viewport?: {width: number, height: number}}} [options] */
 async function fixture(
   run,
   { delayedPrize, viewport = { width: 1200, height: 900 } } = {},
 ) {
-  const environmentPath = fileURLToPath(
-    new URL("./fixtures/eventPrizeSelectionEnvironment.ts", import.meta.url),
-  );
-  const server = await createBrowserViteServer({
-    resolve: {
-      alias: [
-        { find: /^.*\/connection\/connection$/, replacement: environmentPath },
-      ],
-    },
-    plugins: [
-      {
-        name: "event-prize-browser-fixture",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__event-prizes") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<div id="root"></div><script type="module" src="/test/fixtures/eventPrizeSelectionHarness.tsx"></script>',
-            );
-          });
-        },
+  /** @type {PromiseWithResolvers<void>} */
+  const image = Promise.withResolvers();
+  /** @param {import("playwright").Route} route */
+  async function serveImage(route) {
+    if (
+      new URL(route.request().url()).pathname === `/__prize/${delayedPrize}.svg`
+    )
+      await image.promise;
+    if (route.request().resourceType() === "image")
+      return route.fulfill({ contentType: "image/svg+xml", body: svg() });
+    return route.abort();
+  }
+  try {
+    await openPrizes(
+      async (page) => {
+        await page.waitForFunction(
+          (count) =>
+            window.eventPrizeSelectionHarness.snapshot().loadedImageIds
+              .length === count,
+          delayedPrize ? 2 : 3,
+        );
+        await run(page, image.resolve);
       },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage({ viewport });
-    page.setDefaultTimeout(10000);
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    /** @type {PromiseWithResolvers<void>} */
-    const image = Promise.withResolvers();
-    const imageGate = image.promise,
-      releaseImage = image.resolve;
-    await page.route("**/*", async (route) => {
-      const url = new URL(route.request().url());
-      if (url.pathname.startsWith("/__prize/") || url.origin !== origin) {
-        if (url.pathname === `/__prize/${delayedPrize}.svg`) await imageGate;
-        if (route.request().resourceType() === "image") {
-          return route.fulfill({ contentType: "image/svg+xml", body: svg() });
-        }
-        return route.abort();
-      }
-      return route.continue();
-    });
-    await page.goto(`${origin}/__event-prizes`, {
-      waitUntil: "domcontentloaded",
-    });
-    await page.waitForFunction(() => !!window.eventPrizeSelectionHarness);
-    await page.waitForFunction(
-      (count) =>
-        window.eventPrizeSelectionHarness.snapshot().loadedImageIds.length ===
-        count,
-      delayedPrize ? 2 : 3,
+      {
+        context: { viewport },
+        timeout: 10000,
+        setup: (page) => page.route("**/__prize/**", serveImage),
+        externalRequest: serveImage,
+      },
     );
-    await run(page, releaseImage);
-    assert.deepEqual(errors, []);
-  });
+  } finally {
+    image.resolve();
+  }
 }
 
 /** @param {import("playwright").Page} page */

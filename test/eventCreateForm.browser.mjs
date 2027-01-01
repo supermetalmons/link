@@ -1,38 +1,13 @@
-import { createBrowserViteServer, withBrowser } from "./browserViteServer.mjs";
+import { createComponentFixture } from "./support/componentFixture.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-/** @param {(page: import("playwright").Page) => Promise<void>} run */
-async function fixture(run) {
-  const server = await createBrowserViteServer({
-    plugins: [
-      {
-        name: "event-create-browser-fixture",
-        configureServer(server) {
-          server.middlewares.use((request, response, next) => {
-            if (request.url !== "/__event-create") return next();
-            response.setHeader("Content-Type", "text/html");
-            response.end(
-              '<div id="root"></div><script type="module" src="/test/fixtures/eventCreateFormHarness.tsx"></script>',
-            );
-          });
-        },
-      },
-    ],
-  });
-  await withBrowser(server, async ({ browser, origin }) => {
-    const page = await browser.newPage();
-    page.setDefaultTimeout(15000);
-    /** @type {string[]} */
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(`${origin}/__event-create`);
-    await page.waitForFunction(() => !!window.eventCreateHarness);
-    await run(page);
-    assert.deepEqual(errors, []);
-  });
-}
+const fixture = createComponentFixture({
+  route: "/__event-create",
+  harness: "eventCreateFormHarness.tsx",
+  ready: () => !!window.eventCreateHarness,
+});
 
 /** @param {import("playwright").Page} page */
 const snapshot = (page) =>

@@ -53,7 +53,6 @@ export const hideTimerButtons = (): void => api?.hideTimerButtons();
 export const showTimerButtonProgressing: BottomControlsApi["showTimerButtonProgressing"] =
   (...args) => api?.showTimerButtonProgressing(...args);
 
-/** @knipExternal Called through the injected port in bottomControls.browser.mjs. */
 export const toggleReactionPicker = (): void => api?.toggleReactionPicker();
 
 export const enableTimerVictoryClaim = (): void => {
