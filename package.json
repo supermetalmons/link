@@ -17,7 +17,7 @@
     "ethers": "^6.18.0",
     "glicko2": "^1.2.4",
     "jose": "^6.3.1",
-    "mons-rules": "0.4.14",
+    "mons-rules": "0.4.15",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-icons": "^5.7.0",
@@ -154,9 +154,6 @@
       "jayson": "5.1.2",
       "typescript": "$typescript"
     },
-    "ethers": {
-      "ws": "$ws"
-    },
     "ethjs-unit": {
       "bn.js": "4.12.5"
     },
@@ -172,6 +169,7 @@
     "eslint-plugin-import": {
       "eslint": "$eslint"
     },
+    "ws@8.23.1": "$ws",
     "ws@7": {
       "utf-8-validate": "^6.2.0"
     }

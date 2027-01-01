@@ -15,7 +15,7 @@
     "@metaplex-foundation/umi": "^1.6.0",
     "@metaplex-foundation/umi-bundle-defaults": "^1.6.0",
     "@mons/shared": "0.0.0",
-    "mons-rules": "0.4.14"
+    "mons-rules": "0.4.15"
   },
   "private": true,
   "version": "0.0.0",
