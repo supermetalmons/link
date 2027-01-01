@@ -70,7 +70,7 @@ export const pendingGame = (inviteId) => ({
 const controllerSource = `
 import { createAutomatchFlow } from '/src/game/automatchFlow.ts';
 import { createGameControlsContext, createSessionControlFacts } from '/src/game/gameControlsModel.ts';
-import { connection } from 'bottom-connection';
+import { gameClients } from 'bottom-connection';
 import { transitionToHome } from 'bottom-session';
 import { publishSessionControls, updateGameControlsContext } from '/src/game/gameControlsStore.ts';
 import { environment } from 'bottom-environment';
@@ -87,8 +87,9 @@ export const didClickClaimVictoryByTimerButton = () => invoke('claim') ?? true;
 export const recheckClaimDeadline = () => {};
 export const didClickPrimaryActionButton = action => invoke('primary', action) ?? true;
 const flow = createAutomatchFlow({ pendingAutomatch: null }, {
-  connection,
-  getSessionGuard: connection.createSessionGuard,
+  automatchClient: gameClients.automatchClient,
+  inviteClient: gameClients.inviteClient,
+  getSessionGuard: gameClients.connection.createSessionGuard,
   currentRoute: () => environment.route,
   transition: () => invoke('resetBoard'),
   transitionToHome,
@@ -122,6 +123,11 @@ const connectionSource = `
 import { environment, pendingGame } from 'bottom-environment';
 export const connection = {
   createSessionGuard() { const epoch = environment.epoch; return () => epoch === environment.epoch; },
+  getActiveContextSnapshot: () => environment.activeContext,
+};
+export const navigationClient = {
+  createSessionGuard: connection.createSessionGuard,
+  createOptimisticPendingAutomatchItem: pendingGame,
   subscribeProfileGames(limit, update, error, meta) {
     const subscription = { update, meta, active: true };
     environment.subscriptions.push(subscription);
@@ -129,32 +135,41 @@ export const connection = {
   },
   getProfileGamesPage: async () => ({ items: [], nextCursor: null, hasMore: false }),
   removeWaitingNavigationGame: async () => ({ ok: true }),
-  didClickInviteButton: callback => environment.inviteRequests.push(callback),
-  createOptimisticPendingAutomatchItem: pendingGame,
+};
+const automatchClient = {
   automatch: () => new Promise(resolve => environment.automatchRequests.push({resolve})),
-  connectToAutomatch: () => {},
   cancelAutomatch: () => new Promise((resolve, reject) => environment.cancelRequests.push({ resolve, reject })),
+};
+export const inviteClient = {
+  didClickInviteButton: callback => environment.inviteRequests.push(callback),
+  connectToAutomatch: () => {},
   connectToInvite(inviteId) {
     environment.calls.push(['connect', inviteId]);
     environment.route = { mode: 'invite', inviteId, path: inviteId };
   },
-  getActiveContextSnapshot: () => environment.activeContext,
-  getCurrentInviteEventId: () => environment.inviteEventId,
-  isCurrentInviteEventOwned: () => environment.inviteEventOwned,
+};
+export const eventClient = {
   subscribeToEvent(eventId, update) {
     const subscription = { eventId, update, active: true };
     environment.eventSubscriptions.push(subscription);
     if (environment.eventSnapshots.has(eventId)) update(environment.eventSnapshots.get(eventId));
     return () => { subscription.active = false; };
   },
-  rematchSeriesEndIsIndicated: () => false,
+};
+export const matchClient = {
+  getCurrentInviteEventId: () => environment.inviteEventId,
+  isCurrentInviteEventOwned: () => environment.inviteEventOwned,
   getSameProfilePlayerUid: () => environment.wagerPlayers.playerUid,
+  retryMatchResult: () => environment.calls.push(['retryMatchResult']),
   sendVoiceReaction: reaction => environment.calls.push(['reaction', reaction]),
+};
+export const wagerClient = {
   sendWagerProposal: async (material, count) => {
     environment.calls.push(['wager', material, count]);
     if (environment.wagerSendGate) await environment.wagerSendGate.promise;
   },
 };
+export const gameClients = { connection, matchClient, automatchClient, wagerClient, inviteClient };
 `;
 const appNavigationSource = `
 import { environment } from 'bottom-environment';
@@ -439,7 +454,7 @@ import * as session from '/src/session/AppSessionManager.ts';
 import * as modal from '/src/ui/event/modalState.ts';
 import * as navigation from '/src/navigation/appNavigation.ts';
 import { getCurrentRouteState, getRoutePathForTarget } from '/src/navigation/routeState.ts';
-import { connection } from 'bottom-connection';
+import { inviteClient } from 'bottom-connection';
 Object.assign(window.bottomControlsHarness, {
   navigate: route => navigation.pushRoutePath(getRoutePathForTarget(route)),
   openEvent: modal.openEventModal,
@@ -450,7 +465,7 @@ Object.assign(window.bottomControlsHarness, {
       return modal.closeEventModal({ reason: 'launch_game' });
     }
     modal.prepareEventModalGameLaunch(inviteId);
-    connection.connectToInvite(inviteId);
+    inviteClient.connectToInvite(inviteId);
   },
   holdBootstrap(inviteId) {
     environment.bootstrapGate = { inviteId, ...Promise.withResolvers() };
@@ -597,7 +612,7 @@ async function fixture(
       connectionSource +
         `
 import { transition } from '/src/session/AppSessionManager.ts';
-connection.connectToInvite = inviteId => {
+inviteClient.connectToInvite = inviteId => {
   environment.calls.push(['connect', inviteId]);
   void transition({ mode: 'invite', path: inviteId, inviteId,
     eventId: null, snapshotId: null, autojoin: false });
@@ -653,18 +668,18 @@ export const teardownProfileScope = () => {};
       "bottom-connection",
       modules.get("bottom-connection") +
         `
-connection.subscribeProfileGames = (limit, update, error, meta) => {
+navigationClient.subscribeProfileGames = (limit, update, error, meta) => {
   environment.calls.push(['subscribe']);
   const items = [${JSON.stringify(waiting)}];
   update(items);
   meta({ items, hasMore: true, nextCursor: ${JSON.stringify(waitingCursor)} });
   return () => environment.calls.push(['unsubscribe']);
 };
-connection.getProfileGamesPage = async (limit, cursor) => {
+navigationClient.getProfileGamesPage = async (limit, cursor) => {
   environment.calls.push(['page', cursor]);
   return { items: [${JSON.stringify(active)}], hasMore: false, nextCursor: null };
 };
-connection.removeWaitingNavigationGame = async inviteId => {
+navigationClient.removeWaitingNavigationGame = async inviteId => {
   environment.calls.push(['remove', inviteId]);
   return { ok: true, skipped: false, deleted: true, reason: null, inviteId };
 };
@@ -697,6 +712,7 @@ connection.removeWaitingNavigationGame = async inviteId => {
           if (id === "/__bottom-harness.js") return "\0bottom-harness";
           if (modules.has(id)) return "\0" + id;
           if (realNavigation && importer?.endsWith("/AppSessionManager.ts")) {
+            if (id === "../connection/connection") return "\0bottom-connection";
             if (id === "../game/gameController") return "\0bottom-controller";
             if (id === "../lifecycle/lifecycleManager")
               return "\0bottom-lifecycle";
@@ -3057,6 +3073,22 @@ test(
     });
   },
 );
+
+test("retrying a stalled result calls the match client once", async () => {
+  await fixture(async (page) => {
+    await showSession(
+      page,
+      "playing",
+      { isOnlineGame: true, isAwaitingMatchResult: true },
+      { matchRepairStalled: true },
+    );
+    await click(page, "Retry Loading Result");
+    assert.deepEqual(
+      await page.evaluate(() => window.bottomControlsHarness.environment.calls),
+      [["retryMatchResult"]],
+    );
+  });
+});
 
 test("a blocked rematch leaves End Match usable immediately", async () => {
   await fixture(async (page) => {

@@ -25,10 +25,7 @@ import type { AuthState } from "../connection/authModels";
 import { TopRightPopoverBase } from "./TopRightPopoverBase";
 import type { MaterialName } from "../services/rocksMiningService";
 import type { EventPrizeAssignment } from "../connection/connectionModels";
-import {
-  subscribeToProfileEventPrizes,
-  withdrawProfileEventPrize,
-} from "./profileSurfaceDataPort";
+import type { EventClient } from "../connection/eventClient";
 import { getEventPrizeDefinition } from "@mons/shared/event-prizes";
 
 import { InventoryItemPreview } from "./InventoryItemPreview";
@@ -500,7 +497,12 @@ const CountedInventoryImage: React.FC<CountedInventoryImageProps> = ({
   );
 };
 
+export type InventoryEventClient = Pick<
+  EventClient,
+  "subscribeToProfileEventPrizes" | "withdrawEventPrize"
+>;
 interface InventoryModalProps {
+  eventClient: InventoryEventClient;
   id: string;
   onDismiss: () => void;
   onPreviewOutsideDismiss: () => void;
@@ -510,7 +512,7 @@ interface InventoryModalProps {
 export const InventoryModal = React.forwardRef<
   HTMLDivElement,
   InventoryModalProps
->(({ id, onDismiss, onPreviewOutsideDismiss, authState }, ref) => {
+>(({ eventClient, id, onDismiss, onPreviewOutsideDismiss, authState }, ref) => {
   const isAuthenticated = authState.authStatus === "authenticated";
   const { avatars, specials, isLoading, dataOk, canApplyInventoryItem } =
     useInventory(authState);
@@ -543,7 +545,7 @@ export const InventoryModal = React.forwardRef<
       return;
     }
     setAreEventPrizesLoading(true);
-    return subscribeToProfileEventPrizes(
+    return eventClient.subscribeToProfileEventPrizes(
       authState.profileId,
       (prizes) => {
         setEventPrizes(
@@ -560,7 +562,7 @@ export const InventoryModal = React.forwardRef<
         setAreEventPrizesLoading(false);
       },
     );
-  }, [authState.profileId, isAuthenticated]);
+  }, [eventClient, authState.profileId, isAuthenticated]);
 
   const desiredPreviewAvatarAura =
     previewItem?.kind === "avatar" && previewItem.item.count >= 3
@@ -626,7 +628,7 @@ export const InventoryModal = React.forwardRef<
     if (!isEventPrizeId(prize.eventId, prize.prizeId)) {
       throw new Error("This prize is not available for withdrawal.");
     }
-    const response = await withdrawProfileEventPrize(
+    const response = await eventClient.withdrawEventPrize(
       prize.eventId,
       prize.prizeId,
       recipientAddress,

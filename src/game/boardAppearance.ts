@@ -319,7 +319,7 @@ export function createBoardAvatars<
 type AppearanceController = Appearance & {
   recalculateDisplayNames(): void;
   updateWagerPlayerUids(player: string, opponent: string): void;
-  updatePlayerMetadataWithProfile: typeof import("../utils/playerMetadata").updatePlayerMetadataWithProfile;
+  updatePlayerMetadataWithProfile: import("../utils/playerMetadata").PlayerMetadataUpdater;
   syncAvatarForCurrentMetadata(opponent: boolean): void;
 };
 

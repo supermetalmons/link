@@ -1,5 +1,5 @@
 import { useCallback, useRef } from "react";
-import { connection } from "../../connection/connection";
+import { profileClient } from "../../connection/connection";
 import type {
   EventParticipant,
   PlayerProfile,
@@ -60,7 +60,9 @@ export function useEventParticipantCard(modalState: EventModalState) {
       let profileById: PlayerProfile | null = null;
       if (participant.profileId) {
         try {
-          profileById = await connection.getProfileById(participant.profileId);
+          profileById = await profileClient.getProfileById(
+            participant.profileId,
+          );
         } catch (error) {
           if (!participant.loginUid) {
             throw error;
@@ -71,7 +73,7 @@ export function useEventParticipantCard(modalState: EventModalState) {
         return profileById;
       }
       const exactProfile = participant.loginUid
-        ? await connection.getProfileByLoginId(participant.loginUid)
+        ? await profileClient.getProfileByLoginId(participant.loginUid)
         : null;
       return exactProfile ?? null;
     },

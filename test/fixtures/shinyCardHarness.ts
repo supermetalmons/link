@@ -4,7 +4,7 @@ import {
   type ProfileAppearance,
   type StickerSlot,
 } from "@mons/shared/appearance";
-import "../../src/ui/ShinyCard";
+import { installShinyCard } from "../../src/ui/ShinyCard";
 import "../../src/index.css";
 import * as cardUi from "../../src/ui/shinyCardUiPort";
 import {
@@ -13,7 +13,6 @@ import {
   type ProfileEditEvent,
 } from "../../src/connection/ownProfileStore";
 import { captureRatingRead } from "../../src/utils/playerRatings";
-import { bindShinyCardRuntime } from "../../src/ui/shinyCardRuntimePort";
 import {
   STICKER_ADD_PROMPTS_FRAMES,
   STICKER_PATHS,
@@ -51,37 +50,42 @@ const recordWrite = (write: unknown[], edit?: ProfileEdit) => {
   environment.onWrite?.(write);
 };
 
-bindShinyCardRuntime({
-  updateProfileCounter: (value) =>
-    recordWrite(["counter", value], { field: "profileCounter", value }),
-  updateCardBackgroundId: (value) =>
-    recordWrite(["background", value], { field: "cardBackgroundId", value }),
-  updateCardSubtitleId: (value) =>
-    recordWrite(["subtitle", value], { field: "cardSubtitleId", value }),
-  updateProfileMons: (value, slot) =>
-    recordWrite(["mons", value], {
-      field: "profileMons",
-      value,
-      ...(slot && { slot }),
-    }),
-  updateCardStickers: (value, slot) =>
-    recordWrite(["stickers", value], {
-      field: "cardStickers",
-      value,
-      ...(slot && { slot }),
-    }),
-  didClickAndChangePlayerEmoji: (value, url, aura) => {
-    if (!ownProfileStore.get(environment.values.ProfileId))
-      storage.setPlayerEmojiId(value);
-    recordWrite(["emoji", value, url, aura], {
-      field: "emojiAndAura",
-      value: { emoji: value, aura: aura ?? "none" },
-    });
+const installation: Parameters<typeof installShinyCard> = [
+  {
+    updateProfileCounter: (value) =>
+      recordWrite(["counter", value], { field: "profileCounter", value }),
+    updateCardBackgroundId: (value) =>
+      recordWrite(["background", value], { field: "cardBackgroundId", value }),
+    updateCardSubtitleId: (value) =>
+      recordWrite(["subtitle", value], { field: "cardSubtitleId", value }),
+    updateProfileMons: (value, slot) =>
+      recordWrite(["mons", value], {
+        field: "profileMons",
+        value,
+        ...(slot && { slot }),
+      }),
+    updateCardStickers: (value, slot) =>
+      recordWrite(["stickers", value], {
+        field: "cardStickers",
+        value,
+        ...(slot && { slot }),
+      }),
   },
-  didUpdateIdCardMons: async () => {
-    recordWrite(["monsChanged"]);
+  {
+    didClickAndChangePlayerEmoji: (value, url, aura) => {
+      if (!ownProfileStore.get(environment.values.ProfileId))
+        storage.setPlayerEmojiId(value);
+      recordWrite(["emoji", value, url, aura], {
+        field: "emojiAndAura",
+        value: { emoji: value, aura: aura ?? "none" },
+      });
+    },
+    didUpdateIdCardMons: async () => {
+      recordWrite(["monsChanged"]);
+    },
   },
-});
+];
+const install = () => installShinyCard(...installation);
 
 const card = () =>
   document.querySelector<HTMLElement>('[data-shiny-card="true"]');
@@ -123,6 +127,8 @@ let retiredObserver: MutationObserver | null = null;
 
 export const harness = {
   environment,
+  install,
+  disposeInitial: install(),
   spriteForKey,
   storeEmoji: storage.setPlayerEmojiId,
   subtitleForId: getAsciimojiAtIndex,
@@ -211,7 +217,7 @@ export const harness = {
   snapshot() {
     return {
       count: document.querySelectorAll('[data-shiny-card="true"]').length,
-      visible: cardUi.showsShinyCardSomewhere,
+      visible: cardUi.isShinyCardVisible(),
       text: card()?.textContent ?? null,
       counter: textBubble("58.7%")?.textContent ?? null,
       subtitle: textBubble("47.5%")?.textContent ?? null,

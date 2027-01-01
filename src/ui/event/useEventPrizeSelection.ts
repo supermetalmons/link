@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { EventPrizeConfig } from "@mons/shared/event-prizes";
-import { connection } from "../../connection/connection";
+import { eventClient } from "../../connection/connection";
 import type {
   EventParticipant,
   EventPrizeId,
@@ -294,13 +294,13 @@ export const useEventPrizeSelection = ({
       ? createEventPrizeSelectionCoordinator({
           profileId: currentProfileId,
           mutate: (prizeId) =>
-            connection.toggleEventPrizeSelection(prizeConfig.eventId, prizeId),
+            eventClient.toggleEventPrizeSelection(prizeConfig.eventId, prizeId),
           onPendingChange: setIsUpdatingPrizeSelection,
           onSelectionsChange: applyEventPrizeSelections,
         })
       : null;
     prizeSelectionCoordinatorRef.current = coordinator;
-    const unsubscribe = connection.subscribeToEventPrizeSelections(
+    const unsubscribe = eventClient.subscribeToEventPrizeSelections(
       eventId,
       (selections) => {
         if (!isActive) return;

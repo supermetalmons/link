@@ -9,28 +9,22 @@ import {
   getEventModalState,
   openEventModal,
 } from "../../src/ui/event/modalState";
-import { bindProfileSurfaceData } from "../../src/ui/profileSurfaceDataPort";
-import type { ProfileSurfaceDataPort } from "../../src/ui/profileSurfaceDataPort";
+import type { EventClient } from "../../src/connection/eventClient";
 
-type CreateResult = Awaited<ReturnType<ProfileSurfaceDataPort["createEvent"]>>;
+type CreateResult = Awaited<ReturnType<EventClient["createEvent"]>>;
 const requests: Array<{
-  schedule: Parameters<ProfileSurfaceDataPort["createEvent"]>[0];
-  options: Parameters<ProfileSurfaceDataPort["createEvent"]>[1];
+  schedule: Parameters<EventClient["createEvent"]>[0];
+  options: Parameters<EventClient["createEvent"]>[1];
   resolve: (result: CreateResult) => void;
   reject: (error: unknown) => void;
 }> = [];
 
-bindProfileSurfaceData({
+const eventClient: Pick<EventClient, "createEvent"> = {
   createEvent: (schedule, options) =>
     new Promise((resolve, reject) => {
       requests.push({ schedule, options, resolve, reject });
     }),
-  getLeaderboard: async () => [],
-  subscribeToProfileEventPrizes: () => () => {},
-  withdrawEventPrize: async () => {
-    throw new Error("Unexpected withdrawal");
-  },
-});
+};
 
 const root = createRoot(requireValue(document.getElementById("root")));
 let currentForm: ReturnType<typeof useEventCreateForm>;
@@ -44,7 +38,7 @@ function Harness() {
     starts += 1;
     setVisible(false);
   }, []);
-  const form = useEventCreateForm(onCreateStarted);
+  const form = useEventCreateForm(eventClient, onCreateStarted);
   useLayoutEffect(() => {
     currentForm = form;
     setAllowed = setCanCreateEvents;

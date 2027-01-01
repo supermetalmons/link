@@ -304,11 +304,11 @@ for (const saved of ["empty", "matching checkpoint"]) {
     h.instance.connectToGame(record.loginUid, record.inviteId, false);
     await settleGame();
     const move = "l10,5;l9,4";
-    h.instance.sendMove(move, whiteOpening([move]).fen, record.inviteId);
+    h.matchClient.sendMove(move, whiteOpening([move]).fen, record.inviteId);
     await settleGame();
-    assert.equal(h.instance.surrender(), true);
-    const completion = h.instance.finishMatch();
-    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    assert.equal(h.matchClient.surrender(), true);
+    const completion = h.matchClient.finishMatch();
+    assert.equal(h.matchClient.sendEndMatchIndicator(), true);
     await settleGame();
     assert.equal(submit.mock.callCount(), 1);
     if (saved !== "empty") {
@@ -357,10 +357,10 @@ test("Play Again restores a saved End Match before accepting a proposal", async 
   await settleGame();
   assert.equal(h.currentMatch()?.status, "surrendered");
   restore();
-  assert.equal(h.instance.sendRematchProposal(accepted), false);
+  assert.equal(h.matchClient.sendRematchProposal(accepted), false);
   await settleGame();
   assert.equal(accepted.mock.callCount(), 0);
-  assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+  assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), true);
   assert.equal(h.events.ui.includes("ended"), true);
   assert.equal(send.mock.callCount(), 0);
   h.setOnline(true);
@@ -418,7 +418,7 @@ for (const cancelPending of [true, false]) {
     assert.equal(h.currentMatch()?.status, "surrendered");
     assert.equal(send.mock.callCount(), 0);
     restore();
-    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    assert.equal(h.matchClient.sendEndMatchIndicator(), true);
     await settleGame();
     assert.equal(send.mock.callCount(), 1);
     const request = required(send.mock.calls[0]).arguments[0];
@@ -437,7 +437,7 @@ for (const cancelPending of [true, false]) {
     const restore = h.blockStorage();
     h.instance.connectToGame(record.loginUid, record.inviteId, false);
     await settleGame();
-    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    assert.equal(h.matchClient.sendEndMatchIndicator(), true);
     const accepted = required(
       h.writes.pendingEnd(record.loginUid, record.inviteId),
     );
@@ -616,7 +616,7 @@ test("an obsolete cancellation retires only when the player has advanced past it
   await settleGame();
   assert.equal(h.pendingEnd(), null);
   assert.equal(send.mock.callCount(), 0);
-  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  assert.equal(h.matchClient.sendEndMatchIndicator(), true);
   await settleGame();
   assert.equal(send.mock.callCount(), 1);
   assert.notEqual(
@@ -672,7 +672,7 @@ for (const { scenario, legacy, approveFirst, full } of [
     await settleGame();
     assert.equal(h.context()?.matchId, legacy ? record.matchId : "invite2");
     h.setOnline(false);
-    assert.equal(h.instance.sendEndMatchIndicator(true), true);
+    assert.equal(h.matchClient.sendEndMatchIndicator(true), true);
     const accepted = required(
       h.writes.pendingEnd(record.loginUid, record.inviteId),
     );
@@ -762,7 +762,7 @@ for (const full of [false, true]) {
       h.setOnline(false);
       h.instance.connectToGame(record.loginUid, record.inviteId, false);
       await settleGame();
-      assert.equal(h.instance.sendEndMatchIndicator(true), true);
+      assert.equal(h.matchClient.sendEndMatchIndicator(true), true);
       const latest = { ...proposed, revision: 5 };
       const approved = {
         ...latest,
@@ -838,9 +838,9 @@ for (const failure of ["sessionStorage", "getItem", "End Match lookup"]) {
       );
       h.instance.connectToGame(record.loginUid, inviteId, false);
       await settleGame();
-      assert.equal(h.instance.sendEndMatchIndicator(true), true);
+      assert.equal(h.matchClient.sendEndMatchIndicator(true), true);
       await settleGame();
-      assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+      assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), true);
       h.instance.detachFromMatchSession();
       await settleGame();
     }
@@ -880,7 +880,7 @@ test("approvals during a storage outage release detached games and retire only t
     );
     h.instance.connectToGame(record.loginUid, inviteId, false);
     await settleGame();
-    assert.equal(h.instance.sendEndMatchIndicator(true), true);
+    assert.equal(h.matchClient.sendEndMatchIndicator(true), true);
     await settleGame();
     h.instance.detachFromMatchSession();
     await settleGame();
@@ -959,7 +959,7 @@ test("approval during a detached cancellation still retires the hidden legacy re
   const end = t.mock.method(h.services, "endRematchViaApi");
   h.instance.connectToGame(record.loginUid, record.inviteId, false);
   await settleGame();
-  assert.equal(h.instance.sendEndMatchIndicator(true), true);
+  assert.equal(h.matchClient.sendEndMatchIndicator(true), true);
   await settleGame();
   assert.equal(end.mock.calls[0]?.arguments[0].pendingMatchId, record.matchId);
   h.instance.detachFromMatchSession();
@@ -1022,7 +1022,7 @@ for (const trigger of ["on click", "after reload", "on storage recovery"]) {
     };
     const end = t.mock.method(api, "endRematchViaApi");
     if (trigger === "after reload") h.wake();
-    else assert.equal(h.instance.sendEndMatchIndicator(true), true);
+    else assert.equal(h.matchClient.sendEndMatchIndicator(true), true);
     const operationId =
       trigger === "on click"
         ? required(h.pendingEnd()).operationId
@@ -1149,7 +1149,7 @@ test("reload keeps the latest verified pair while an older End Match read is in 
     read.resolve();
   });
   await h.connect();
-  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  assert.equal(h.matchClient.sendEndMatchIndicator(), true);
   const pending = required(h.pendingEnd());
   await settleGame();
   assert.equal(h.events.reads.length, 2);
@@ -1181,7 +1181,7 @@ test("reload keeps the latest verified pair while an older End Match read is in 
   await settleGame();
   assert.deepEqual(sends, [pending.operationId]);
   assert.equal(reload.pendingEnd(), null);
-  assert.equal(reload.instance.rematchSeriesEndIsIndicated(), false);
+  assert.equal(reload.matchClient.rematchSeriesEndIsIndicated(), false);
 });
 
 test("a newer paired revision cannot overwrite a settled or superseding end", () => {
@@ -1343,7 +1343,7 @@ test("a delayed End Match read preserves the newer disputed score across reload"
     },
   }));
   await h.connect();
-  assert.equal(h.instance.isAwaitingMatchResult(), true);
+  assert.equal(h.matchClient.isAwaitingMatchResult(), true);
   assert.equal(h.pendingEnd()?.checkpoint?.revision, 3);
   read.resolve();
   await settleGame();
@@ -2044,8 +2044,8 @@ for (const [failure, recovery] of [
     const send = t.mock.method(h.services, "endRematchViaApi");
     await h.connect();
     const input = "l10,5;l9,4";
-    h.instance.sendMove(input, whiteOpening([input]).fen, "invite");
-    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    h.matchClient.sendMove(input, whiteOpening([input]).fen, "invite");
+    assert.equal(h.matchClient.sendEndMatchIndicator(), true);
     await settleGame();
     const pending = required(h.pendingEnd());
     const endKey = rematchEndDeliveryStorageKey(pending);
@@ -2077,7 +2077,7 @@ for (const [failure, recovery] of [
     );
     await settleGame();
     assert.equal(send.mock.callCount(), 0);
-    assert.equal(h.instance.canSendMove("invite"), true);
+    assert.equal(h.matchClient.canSendMove("invite"), true);
     if (recovery === "before navigation") unavailable = false;
     if (recovery !== "before wake") h.instance.detachFromMatchSession();
     await settleGame();

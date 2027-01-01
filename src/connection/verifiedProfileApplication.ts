@@ -1,9 +1,8 @@
 import { nextMiningRevision, type MiningRead } from "../island/miningRevision";
 import type { ProfileAppearance } from "@mons/shared/appearance";
 import type { PlayerProfile } from "./connectionModels";
-import type { connection } from "./connection";
-import type { setupLoggedInPlayerProfile } from "../game/board";
-import type { syncTutorialProgress } from "../content/problems";
+import type { MatchClient } from "./matchClient";
+import type { TutorialProgress } from "../content/problems";
 import type { storage } from "../utils/storage";
 import { profileRatingSnapshot } from "../utils/playerRatings";
 import type { createProfileCosmeticWrites } from "../utils/profileCosmeticStorage";
@@ -18,7 +17,7 @@ import type { InventoryStore } from "../services/inventoryStore";
 import { formatProfileDisplayName } from "../ui/identity/profileUiPort";
 
 type VerifiedProfileDependencies = {
-  connection: Pick<typeof connection, "getSameProfilePlayerUid">;
+  connection: Pick<MatchClient, "getSameProfilePlayerUid">;
   storage: Pick<
     typeof storage,
     | "getLoginId"
@@ -37,8 +36,8 @@ type VerifiedProfileDependencies = {
     | "setPlayerTotalManaPoints"
   >;
   sessionAuth: Pick<typeof sessionAuth, "currentUser" | "isStoppedForLogout">;
-  setupLoggedInPlayerProfile: typeof setupLoggedInPlayerProfile;
-  syncTutorialProgress: typeof syncTutorialProgress;
+  setupLoggedInPlayerProfile(profile: PlayerProfile, loginId: string): void;
+  syncTutorialProgress: TutorialProgress["syncTutorialProgress"];
   createProfileCosmeticWrites: typeof createProfileCosmeticWrites;
   updateProfileDisplayName: typeof updateProfileDisplayName;
   beginVerifiedProfileApplication: typeof beginVerifiedProfileApplication;

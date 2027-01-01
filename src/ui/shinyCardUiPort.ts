@@ -9,6 +9,8 @@ export type ActiveInventoryItemSelection = {
 };
 
 export type ShinyCardUiApi = {
+  isVisible(): boolean;
+  dispose?(): void;
   show: (
     profile: PlayerProfile | null,
     displayName: string,
@@ -29,30 +31,31 @@ export type ShinyCardUiApi = {
   setOwnershipVerifiedIdCardEmoji: (id: number, aura: Aura) => void;
 };
 
-let api: ShinyCardUiApi | null = null;
-
-export let showsShinyCardSomewhere = false;
+let binding: { api: ShinyCardUiApi; unbind(): void } | null = null;
 
 const getApi = (): ShinyCardUiApi => {
-  if (!api) {
+  if (!binding) {
     throw new Error("shiny-card-ui-not-bound");
   }
-  return api;
+  return binding.api;
 };
 
-export const bindShinyCardUi = (nextApi: ShinyCardUiApi): (() => void) => {
-  api = nextApi;
-  return () => {
-    if (api === nextApi) {
-      api = null;
-      showsShinyCardSomewhere = false;
-    }
+export const bindShinyCardUi = (api: ShinyCardUiApi): (() => void) => {
+  binding?.unbind();
+  const registration = {
+    api,
+    unbind() {
+      if (binding !== registration) return;
+      binding = null;
+      api.dispose?.();
+    },
   };
+  binding = registration;
+  return registration.unbind;
 };
 
-export const setShinyCardVisible = (visible: boolean): void => {
-  showsShinyCardSomewhere = visible;
-};
+export const isShinyCardVisible = (): boolean =>
+  binding?.api.isVisible() ?? false;
 
 export const showShinyCard = (
   profile: PlayerProfile | null,
@@ -72,7 +75,7 @@ export const updateShinyCardDisplayName = (displayName: string): void => {
 };
 
 export const updateShinyCardRatings = (stats: MatchRatingStats): void => {
-  api?.updateRatings?.(stats);
+  binding?.api.updateRatings?.(stats);
 };
 
 export function replaceBoardCardProfile(
@@ -80,7 +83,7 @@ export function replaceBoardCardProfile(
   profile: PlayerProfile,
   displayName: string,
 ) {
-  api?.replaceBoardProfile?.(previous, profile, displayName);
+  binding?.api.replaceBoardProfile?.(previous, profile, displayName);
 }
 
 export const getActiveInventoryItemSelection = (

@@ -11,8 +11,8 @@ const { rematchEndDeliveryStorageKey } =
   await import("../../src/connection/rematchEndRecord.ts");
 const { OwnProfileStore } =
   await import("../../src/connection/ownProfileStore.ts");
-const { Connection } =
-  await import("../../src/connection/connectionRuntime.ts");
+const { createConnection } =
+  await import("../../src/connection/connectionClients.ts");
 
 /**
  * @typedef {import("../../src/connection/browserConnectionServices.ts").ConnectionServices} ConnectionServices
@@ -84,11 +84,11 @@ function testWagerServices() {
 
 /** @param {TestConnectionServices} [overrides] */
 export function createTestConnection(overrides = {}) {
-  return createTestConnectionHarness(overrides).instance;
+  return createConnection(createTestConnectionServices(overrides));
 }
 
 /** @param {TestConnectionServices} [overrides] */
-export function createTestConnectionHarness(overrides = {}) {
+export function createTestConnectionServices(overrides = {}) {
   /** @satisfies {TestConnectionServices} */
   const doubles = {
     MoveDelivery,
@@ -104,6 +104,7 @@ export function createTestConnectionHarness(overrides = {}) {
     decrementLifecycleCounter() {},
     didDeferMatchResult() {},
     rememberOwnLookup() {},
+    resetProfileCaches() {},
     ownProfileStore: new OwnProfileStore(),
     saveProfileEdit: (_user, _id, _edit, save) => save(),
     setMatchRepairStalled() {},
@@ -116,26 +117,31 @@ export function createTestConnectionHarness(overrides = {}) {
     sessionAuth: overrides.sessionAuth ?? createTestSessionAuth(),
     console: { ...console, ...overrides.console },
   };
-  const services = /** @type {ConnectionServices} */ (doubles);
-  const instance = new Connection(services);
+  return /** @type {ConnectionServices} */ (doubles);
+}
+
+/** @param {TestConnectionServices} [overrides] */
+export function createTestConnectionHarness(overrides = {}) {
+  const services = createTestConnectionServices(overrides);
+  const { connection: instance, ...clients } = createConnection(services);
   const live = () => instance["live"];
   return {
     instance,
+    ...clients,
     services,
     live,
     board: () => live()?.board,
     writes: writeControls(instance),
     /** @param {() => void} refresh */
     onNavigationRefresh(refresh) {
-      instance["navigationGamesRefreshListeners"].add(refresh);
-      return () => instance["navigationGamesRefreshListeners"].delete(refresh);
+      return clients.navigationClient.addInvalidationListener(refresh);
     },
     /**
      * @param {import("node:test").TestContext} t
      * @param {import("../../src/connection/wagerClient.ts").WagerClient["trackMatchEnd"]} [handle]
      */
     trackWagerEnd(t, handle) {
-      const wagers = instance["wagerClient"];
+      const wagers = clients.wagerClient;
       return handle
         ? t.mock.method(wagers, "trackMatchEnd", handle)
         : t.mock.method(wagers, "trackMatchEnd");
@@ -143,14 +149,14 @@ export function createTestConnectionHarness(overrides = {}) {
     /** @param {import("node:test").TestContext} t */
     observeResets(t) {
       return {
-        resetEvents: t.mock.method(instance["eventClient"], "reset"),
-        resetWagers: t.mock.method(instance["wagerClient"], "resetMatch"),
+        resetEvents: t.mock.method(clients.eventClient, "reset"),
+        resetWagers: t.mock.method(clients.wagerClient, "resetMatch"),
       };
     },
   };
 }
 
-/** @param {InstanceType<typeof Connection>} connection */
+/** @param {ReturnType<typeof createConnection>["connection"]} connection */
 function writeControls(connection) {
   const delivery = connection["delivery"];
   const journals = delivery["journals"];
@@ -181,7 +187,7 @@ function writeControls(connection) {
 }
 
 /**
- * @param {InstanceType<typeof Connection>} connection
+ * @param {ReturnType<typeof createConnection>["connection"]} connection
  * @param {import("../../src/connection/matchRuntimeContext.ts").MatchRuntimeContext} context
  * @param {Partial<import("@mons/shared/invite-metadata").InviteMetadataSnapshot> & {myMatch?: import("../../src/connection/connectionModels.ts").Match | null}} [options]
  */
@@ -192,7 +198,7 @@ export function activateTestMatch(
 ) {
   connection["sessionEpoch"] = context.sessionEpoch;
   connection["nextContextId"] = context.contextId + 1;
-  connection["setSameProfilePlayerUid"] = () => {};
+  connection["player"].setActor = () => {};
   const metadata = new InviteMetadataState({
     inviteId: context.inviteId,
     revision: 1,

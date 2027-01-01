@@ -51,6 +51,8 @@ function fixture({
           const epoch = state.epoch;
           return () => epoch === state.epoch;
         },
+      },
+      matchClient: {
         sendVoiceReaction(reaction) {
           events.push(["send", reaction]);
           if (state.sendError) throw state.sendError;

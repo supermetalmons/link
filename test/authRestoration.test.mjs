@@ -118,7 +118,7 @@ function harness({
 } = {}) {
   /** @type {FixtureData} */
   const data = { ...cachedIdentity, ...stored };
-  /** @type {{ statuses: AuthStatus[], profiles: { profile: import("@mons/shared/profiles").PlayerProfile, uid: string }[], displays: Parameters<typeof import("../src/ui/identity/profileUiPort.ts").updateProfileDisplayName>[], syncs: number, lookups: string[], mining: Pick<import("@mons/shared/profiles").PlayerProfile, "id" | "mining">[], flushes: number, attempts: number, unsubscribed: boolean, identities: number, consumedIdentities: number, invalidatedIdentities: number, tutorials: Parameters<typeof import("../src/content/problems.ts").syncTutorialProgress>[], presentationErrors: unknown[] }} */
+  /** @type {{ statuses: AuthStatus[], profiles: { profile: import("@mons/shared/profiles").PlayerProfile, uid: string }[], displays: Parameters<typeof import("../src/ui/identity/profileUiPort.ts").updateProfileDisplayName>[], syncs: number, lookups: string[], mining: Pick<import("@mons/shared/profiles").PlayerProfile, "id" | "mining">[], flushes: number, attempts: number, unsubscribed: boolean, identities: number, consumedIdentities: number, invalidatedIdentities: number, tutorials: Parameters<import("../src/content/problems.ts").TutorialProgress["syncTutorialProgress"]>[], presentationErrors: unknown[] }} */
   const events = {
     statuses: [],
     profiles: [],
@@ -373,7 +373,7 @@ function harness({
       events.invalidatedIdentities++;
     },
     repairInitialIdentity,
-    /** @type {typeof import("../src/content/problems.ts").syncTutorialProgress} */
+    /** @type {import("../src/content/problems.ts").TutorialProgress["syncTutorialProgress"]} */
     syncTutorialProgress: (...args) => {
       checkApplicationError("syncTutorialProgress");
       events.tutorials.push(args);
@@ -394,7 +394,7 @@ function harness({
     updateProfileDisplayName: (...args) => {
       events.displays.push(args);
     },
-    /** @type {typeof import("../src/game/board.ts").setupLoggedInPlayerProfile} */
+    /** @type {(profile:import("@mons/shared/profiles").PlayerProfile,uid:string)=>void} */
     setupLoggedInPlayerProfile: (profile, uid) => {
       checkApplicationError("setupLoggedInPlayerProfile");
       events.profiles.push({ profile, uid });
@@ -433,6 +433,7 @@ function harness({
   );
   const { setAuthStatus, subscribe } = createAuthRestoration({
     ...dependencies,
+    authClient: connection,
     applyVerifiedProfile,
   });
   const cleanup = subscribe(dependencies);

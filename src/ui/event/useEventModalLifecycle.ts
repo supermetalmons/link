@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { connection } from "../../connection/connection";
+import { eventClient } from "../../connection/connection";
 import type { EventRecord } from "../../connection/connectionModels";
 import {
   EVENT_AUTO_RECOVERY_DELAY_MS,
@@ -83,11 +83,11 @@ export function useEventModalLifecycle({
       performance.clearMeasures(name);
     }
     performance.mark("event:open");
-    const unsubscribeFreshness = connection.subscribeToEventFreshness(
+    const unsubscribeFreshness = eventClient.subscribeToEventFreshness(
       eventId,
       setIsEventFresh,
     );
-    const unsubscribeEvent = connection.subscribeToEvent(
+    const unsubscribeEvent = eventClient.subscribeToEvent(
       eventId,
       (nextEvent) => {
         setEventRecord(nextEvent);
@@ -250,7 +250,7 @@ export function useEventModalLifecycle({
       eventAutoRecoveryLastAttemptAtMsRef.current[attemptKey] = Date.now();
       inFlightSet.add(attemptKey);
 
-      void connection
+      void eventClient
         .syncEventState(targetEventId)
         .catch(() => {})
         .finally(() => {

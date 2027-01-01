@@ -310,6 +310,7 @@ test("opening an own profile card flushes pending fields before the card reads t
   /** @type {[boolean, string][]} */
   const shown = [];
   const unbind = bindShinyCardUi({
+    isVisible: () => false,
     hide() {},
     updateDisplayName() {},
     getActiveInventoryItemSelection: () => ({

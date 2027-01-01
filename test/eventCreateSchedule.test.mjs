@@ -12,7 +12,7 @@ const fields = {
   scheduledDate: "2026-09-23",
   scheduledTime: "16:30",
   scheduledTimezone:
-    /** @satisfies {import("../src/connection/connection.ts").EventScheduleTimezone} */ (
+    /** @satisfies {import("@mons/shared/events").EventScheduleTimezone} */ (
       "local"
     ),
 };
@@ -64,7 +64,7 @@ test("datetime validation preserves messages and includes the IANA zone only for
   assert.deepEqual(validateEventCreateSchedule(datetime, "Europe/Istanbul"), {
     ok: true,
     schedule:
-      /** @satisfies {import("../src/connection/connection.ts").EventCreateDateTimePayload} */ ({
+      /** @satisfies {import("@mons/shared/events").EventCreateDateTimePayload} */ ({
         scheduledDate: "2026-09-23",
         scheduledTime: "16:30",
         scheduledTimezone: "local",

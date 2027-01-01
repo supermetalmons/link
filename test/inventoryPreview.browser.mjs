@@ -84,7 +84,8 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { InventoryModal } from '/src/ui/InventoryModal.tsx';
-import { environment, identity } from 'inventory-environment';
+import { environment, identity, subscribeToProfileEventPrizes, withdrawProfileEventPrize } from 'inventory-environment';
+const eventClient = {subscribeToProfileEventPrizes,withdrawEventPrize:withdrawProfileEventPrize};
 Date.now = () => environment.now;
 const root = createRoot(document.getElementById('root'));
 document.addEventListener('keydown', event => {
@@ -97,7 +98,7 @@ window.inventoryHarness = {
     const authState = identity(profileId);
     environment.owner = authState;
     flushSync(() => root.render(React.createElement(React.StrictMode, null,
-      React.createElement(InventoryModal, {
+      React.createElement(InventoryModal, {eventClient,
         key: JSON.stringify([true, profileId, authState.solAddress, authState.ethAddress]),
         id: 'inventory', authState,
         onDismiss: () => environment.inventoryDismissals += 1,
@@ -130,7 +131,6 @@ async function fixture(run, { eventPrizes = true } = {}) {
       "utils/storage",
       "ui/shinyCardUiPort",
       "connection/ownProfileStore",
-      "ui/profileSurfaceDataPort",
     ].map((name) => path.join(repository, "src", name)),
   );
   const server = await createBrowserViteServer({

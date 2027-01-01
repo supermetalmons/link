@@ -33,8 +33,6 @@ const { inventory, readAvailableMaterials, subscribeAvailableMaterials } =
   await import("../src/services/availableMaterials.ts");
 const { rocksMiningService } =
   await import("../src/services/rocksMiningService.ts");
-const { bindMiningConnection } =
-  await import("../src/island/miningConnectionPort.ts");
 const {
   harness: inviteSession,
   response: inviteResponse,
@@ -1236,10 +1234,11 @@ test("an optimistic rock date and failed mine preserve a confirmed loss while of
   assert.equal(rocksMiningService.shouldShowRock(), true);
   /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
   const mine = deferred();
-  bindMiningConnection({
+  /** @satisfies {import("../src/connection/miningClient.ts").MiningClient} */
+  const miningClient = {
     mineRock: () => mine.promise,
-  });
-  rocksMiningService.didBreakRock();
+  };
+  rocksMiningService.didBreakRock(miningClient);
   assert.deepEqual(readAvailableMaterials(), before);
   mine.reject(new Error("offline"));
   await flush();
@@ -1772,7 +1771,7 @@ test("a delayed rematch profile cannot undo a paired payout that cleared the las
     return stale;
   });
   const applied = t.mock.method(h.services, "didGetPlayerProfile");
-  assert.equal(connection.sendRematchProposal(), true);
+  assert.equal(connection.matchClient.sendRematchProposal(), true);
   await flush();
   assert.equal(requested, true);
   balanceGate.resolve();
@@ -1795,7 +1794,7 @@ test("a delayed rematch profile cannot undo a paired payout that cleared the las
 
   lookup.mock.mockImplementation(async () => profile(9));
   const newer = nextMiningRevision();
-  inventory.hydrate(await connection.getProfileByLoginId("host"), newer);
+  inventory.hydrate(await h.profileClient.getProfileByLoginId("host"), newer);
   assert.equal(readAvailableMaterials().availableMaterials.dust, 9);
 });
 
@@ -1828,7 +1827,7 @@ for (const overlap of [false, true]) {
     );
     total = 5;
     if (overlap) await tick();
-    assert.equal(connection.sendRematchProposal(), true);
+    assert.equal(connection.matchClient.sendRematchProposal(), true);
     await flush();
     assert.equal(h.context()?.matchId, "invite1");
     assert.equal(inventory.readMining().materials.dust, 5);
@@ -1921,7 +1920,7 @@ for (const scenario of [
       total = 8,
       online = true,
       checks = 0;
-    connection["getPlayerProfileWithRetry"] = async (uid, _, onAttempt) => {
+    h.profileClient.getPlayerProfileWithRetry = async (uid, _, onAttempt) => {
       onAttempt?.();
       if (uid === "login") checks++;
       return online ? profile(total) : null;
@@ -2449,11 +2448,13 @@ for (const inline of [true, false]) {
           const current = epoch;
           return () => current === epoch;
         },
-        isCurrentAuthUser: (uid) => uid === user.uid,
         subscribeToAuthChanges(callback) {
           callback(user.uid);
           return () => {};
         },
+      },
+      authClient: {
+        isCurrentAuthUser: (uid) => uid === user.uid,
         syncProfile: async () => {
           throw new Error("unexpected repair");
         },
@@ -2625,15 +2626,15 @@ for (const dust of [0, 10]) {
 
 for (const transition of ["returning home", "replacing the session"]) {
   test(`a pending mine follows its signed-in owner when ${transition}`, async (t) => {
-    const { h, connection, teardown } = liveBalanceHarness(t, async (uid) =>
+    const { h, teardown } = liveBalanceHarness(t, async (uid) =>
       uid === "host" ? profile(0) : canonicalProfile({ id: uid }),
     );
     await h.connect();
-    bindMiningConnection(connection);
+    const { miningClient } = h;
     /** @type {PromiseWithResolvers<Response>} */
     const reply = deferred();
     const request = t.mock.method(globalThis, "fetch", () => reply.promise);
-    const { date, delta } = rocksMiningService.didBreakRock();
+    const { date, delta } = rocksMiningService.didBreakRock(miningClient);
     assert.deepEqual(delta, materials(1));
     const pending = required(inventory.getPendingMine("profile-a"));
     await flush();
@@ -2667,19 +2668,19 @@ for (const offline of [false, true]) {
       if (offline) throw new Error("offline");
       return { ...profile(), mining: confirmed };
     });
-    const { h, connection, teardown } = liveBalanceHarness(t, async (uid) =>
+    const { h, teardown } = liveBalanceHarness(t, async (uid) =>
       uid === "login" ? refresh() : profile(0),
     );
     await h.connect();
     teardown();
-    bindMiningConnection(connection);
+    const { miningClient } = h;
     storage.setMiningLastRockDate(date);
     storage.setMiningMaterials(confirmed.materials);
     const send = t.mock.method(globalThis, "fetch", async () =>
       Response.json({ ok: false, reason: "date-not-advanced" }),
     );
     assert.equal(rocksMiningService.shouldShowRock(date), true);
-    rocksMiningService.didBreakRock();
+    rocksMiningService.didBreakRock(miningClient);
     await inventory.getPendingMine("profile-a");
     assert.equal(send.mock.callCount(), 1);
     assert.equal(refresh.mock.callCount(), 1);
@@ -2699,7 +2700,7 @@ for (const phase of ["before", "during"]) {
   test(`another tab updates the cache ${phase} a duplicate mine's profile refresh`, async (t) => {
     const date = rocksMiningService.formatMiningDate(new Date());
     const confirmed = { ...mining(7), lastRockDate: date };
-    const { h, connection, teardown } = liveBalanceHarness(
+    const { h, teardown } = liveBalanceHarness(
       t,
       async (uid, _token, beforeSend) => {
         if (uid !== "login") return profile(8);
@@ -2710,13 +2711,16 @@ for (const phase of ["before", "during"]) {
     );
     await h.connect();
     teardown();
-    bindMiningConnection(connection);
+    const { miningClient } = h;
     t.mock.method(globalThis, "fetch", async () => {
       storage.setMiningLastRockDate(date);
       storage.setMiningMaterials(materials(10));
       return Response.json({ ok: false, reason: "date-not-advanced" });
     });
-    assert.deepEqual(await rocksMiningService.didBreakRock().drops, []);
+    assert.deepEqual(
+      await rocksMiningService.didBreakRock(miningClient).drops,
+      [],
+    );
     assert.deepEqual(inventory.readMining(), confirmed);
     inventory.resetProfile();
     assert.deepEqual(inventory.readMining(), {
@@ -2742,10 +2746,11 @@ test("a reconnect during mining refreshes the linked player after the mine settl
   assert.equal(reads, 1);
   /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
   const mine = deferred();
-  bindMiningConnection({
+  /** @satisfies {import("../src/connection/miningClient.ts").MiningClient} */
+  const miningClient = {
     mineRock: () => mine.promise,
-  });
-  const { date } = rocksMiningService.didBreakRock();
+  };
+  const { date } = rocksMiningService.didBreakRock(miningClient);
   await h.connect();
   assert.equal(reads, 1);
   const reward = { lastRockDate: date, materials: materials(12) };
@@ -2761,12 +2766,13 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
   test(`a settlement read preserves the latest balance across a ${change}`, async (t) => {
     /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
     const mine = deferred();
-    bindMiningConnection({
+    /** @satisfies {import("../src/connection/miningClient.ts").MiningClient} */
+    const miningClient = {
       mineRock: () => mine.promise,
-    });
+    };
     const waitForMine = change === "pending mine";
     const date = waitForMine
-      ? rocksMiningService.didBreakRock().date
+      ? rocksMiningService.didBreakRock(miningClient).date
       : rocksMiningService.formatMiningDate(new Date());
     if (change === "same-day correction")
       receiveMining({ ...mining(10), lastRockDate: date });
@@ -2785,7 +2791,7 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
     t.after(h.stop);
     h.observe({ finished: settled });
     assert.equal(reads, waitForMine ? 0 : 1);
-    if (change === "new mine") rocksMiningService.didBreakRock();
+    if (change === "new mine") rocksMiningService.didBreakRock(miningClient);
     if (change === "same-day correction") receiveMining(reward);
     else mine.resolve({ ok: true, mining: reward });
     await flush();
@@ -3452,7 +3458,8 @@ for (const [phase, timing] of /** @type {const} */ ([
     assert.equal(readAvailableMaterials().frozenMaterialsStatus, status);
 
     const total = timing === "before" ? 8 : 5;
-    bindMiningConnection({
+    /** @satisfies {import("../src/connection/miningClient.ts").MiningClient} */
+    const miningClient = {
       mineRock: async (date, drops) => ({
         ok: true,
         mining: {
@@ -3460,8 +3467,8 @@ for (const [phase, timing] of /** @type {const} */ ([
           materials: { ...drops, dust: total + drops.dust },
         },
       }),
-    });
-    const { date, delta } = rocksMiningService.didBreakRock();
+    };
+    const { date, delta } = rocksMiningService.didBreakRock(miningClient);
     await flush();
     assert.equal(inventory.readMining().materials.dust, total + delta.dust);
     const pending = {
@@ -3512,10 +3519,11 @@ test("entering spectator mode during a mine refreshes the profile after the writ
     const epoch = h.session.epoch;
     return () => epoch === h.session.epoch;
   };
-  bindMiningConnection({
+  /** @satisfies {import("../src/connection/miningClient.ts").MiningClient} */
+  const miningClient = {
     mineRock: () => mine.promise,
-  });
-  const { date } = rocksMiningService.didBreakRock();
+  };
+  const { date } = rocksMiningService.didBreakRock(miningClient);
   h.leave();
   const reward = { ...mining(12), lastRockDate: date };
   const getProfileByLoginId = t.mock.fn(async () => ({
@@ -3626,7 +3634,8 @@ test("a failed Island refresh after mining preserves the offer until release", a
       displayed.push(availableMaterials.dust),
     ),
   );
-  bindMiningConnection({
+  /** @satisfies {import("../src/connection/miningClient.ts").MiningClient} */
+  const miningClient = {
     mineRock: async (date, drops) => ({
       ok: true,
       mining: {
@@ -3634,8 +3643,8 @@ test("a failed Island refresh after mining preserves the offer until release", a
         materials: { ...drops, dust: 8 + drops.dust },
       },
     }),
-  });
-  const { delta } = rocksMiningService.didBreakRock();
+  };
+  const { delta } = rocksMiningService.didBreakRock(miningClient);
   const reward = { ...delta, dust: 8 + delta.dust };
   await flush();
   const mined = inventory.readMining();

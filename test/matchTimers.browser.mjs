@@ -76,8 +76,8 @@ for (const expired of [true, false]) {
 async function waitForTimerAndSurrender(page, matchId) {
   await page.waitForFunction(
     async (id) => {
-      const { connection } = await import("/src/connection/connection.ts");
-      const pair = connection.getCachedHistoricalMatchPair(id);
+      const { matchClient } = await import("/src/connection/connection.ts");
+      const pair = matchClient.getCachedHistoricalMatchPair(id);
       return (
         pair?.guestMatch?.status === "surrendered" &&
         pair.hostMatch?.timer.state === "finished"

@@ -1870,9 +1870,9 @@ for (const [source, path = "/"] of /** @type {const} */ ([
         });
         const readRanking = () =>
           page.evaluate(async () => {
-            const { connection } =
+            const { profileClient } =
               await import("/src/connection/connection.ts");
-            return connection.getLeaderboard("rating");
+            return profileClient.getLeaderboard("rating");
           });
         const pendingRanking = earlier ? readRanking() : null;
         if (pendingRanking) await withinDeadline(rankingRequested.promise);
@@ -1898,12 +1898,12 @@ for (const [source, path = "/"] of /** @type {const} */ ([
           });
         });
         const linking = page.evaluate(async () => {
-          const { connection } = await import("/src/connection/connection.ts");
+          const { authClient } = await import("/src/connection/connection.ts");
           const { handleLoginSuccess } =
             await import("/src/connection/loginSuccess.ts");
           const { setAuthStatusGlobally } =
             await import("/src/connection/authentication.ts");
-          const result = await connection.verifyAppleToken(
+          const result = await authClient.verifyAppleToken(
             "intent",
             "token",
             "settings",

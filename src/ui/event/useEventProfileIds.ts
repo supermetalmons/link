@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { connection } from "../../connection/connection";
+import { profileClient } from "../../connection/connection";
 import { createEventProfileLookup, eventProfileQuery } from "./eventProfileIds";
 
 export function useEventProfileIds(
@@ -11,7 +11,7 @@ export function useEventProfileIds(
   const lookup = useMemo(
     () =>
       createEventProfileLookup(key, modalState, {
-        resolveProfileIds: (ids) => connection.resolveProfileIds(ids),
+        resolveProfileIds: (ids) => profileClient.resolveProfileIds(ids),
         schedule: (callback, delay) => window.setTimeout(callback, delay),
         cancel: (timer) => window.clearTimeout(timer),
         refresh: () => refresh((value) => value + 1),

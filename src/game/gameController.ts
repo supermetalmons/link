@@ -12,7 +12,6 @@ import {
   resetDisplayedBoardSquareTypes,
   showNextWaitingAnimationBoardVariant,
 } from "./displayedBoard";
-import { gameConnection as connection } from "./gameConnectionPort";
 import { bindGameInputRuntime } from "./gameInputPort";
 import { createGameSessionController } from "./gameSessionController";
 import { createGameSessionHost } from "./gameSessionLifecycle";
@@ -66,10 +65,6 @@ export function didAttemptAuthentication() {
     storage.isFirstLaunch()
   )
     storage.trackFirstLaunch();
-}
-
-export function handleFreshlySignedInProfileInGameIfNeeded() {
-  void connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
 }
 
 export function didClickHomeButton() {

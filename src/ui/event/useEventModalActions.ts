@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { connection } from "../../connection/connection";
+import { inviteClient, eventClient } from "../../connection/connection";
 import type {
   EventParticipant,
   EventPrizeId,
@@ -180,7 +180,7 @@ export function useEventModalActions({
     activeJoinRequestRef.current = request;
     setRosterBeforeJoin((previous) => previous ?? event.participants);
     setJoinStatus("pending");
-    void connection
+    void eventClient
       .joinEvent(eventId)
       .then(() => {
         if (activeJoinRequestRef.current === request) {
@@ -274,7 +274,7 @@ export function useEventModalActions({
       if (!modalState.eventId || typeof window === "undefined") {
         return;
       }
-      connection.writeEventLinkToClipboard(modalState.eventId, link);
+      inviteClient.writeEventLinkToClipboard(modalState.eventId, link);
       setCopyState("copied");
       if (copyResetTimeoutRef.current !== null) {
         window.clearTimeout(copyResetTimeoutRef.current);
@@ -388,7 +388,7 @@ export function useEventModalActions({
     setLeaveStatus("pending");
     let succeeded = false;
     try {
-      await connection.leaveEvent(modalState.eventId);
+      await eventClient.leaveEvent(modalState.eventId);
       succeeded = true;
     } catch (error) {
       if (
@@ -434,7 +434,7 @@ export function useEventModalActions({
       return;
     }
     prepareEventModalGameLaunch(inviteId);
-    connection.connectToInvite(inviteId);
+    inviteClient.connectToInvite(inviteId);
   }, []);
 
   const handleDisqualifyClick = useCallback(() => {
@@ -481,7 +481,7 @@ export function useEventModalActions({
     }
 
     setIsDisqualifying(true);
-    void connection
+    void eventClient
       .disqualifyEventMatchWinners(modalState.eventId, selected.match.matchKey)
       .catch((error) => {
         const rawMessage =
@@ -538,7 +538,7 @@ export function useEventModalActions({
       return;
     }
     setIsPostponing(true);
-    void connection
+    void eventClient
       .postponeEventStart(modalState.eventId, selectedMinutes)
       .catch((error) => {
         const rawMessage =
@@ -593,7 +593,7 @@ export function useEventModalActions({
     }
 
     setIsRemovingParticipant(true);
-    void connection
+    void eventClient
       .removeEventParticipant(modalState.eventId, selectedParticipant.profileId)
       .catch((error) => {
         const rawMessage =

@@ -421,7 +421,7 @@ for (const status of [200, 401]) {
     const sessionAuth = createTestSessionAuth(
       createTestSessionUser("first", { getIdToken: async () => "first-token" }),
     );
-    const connection = createTestConnection({
+    const { eventClient } = createTestConnection({
       sessionAuth,
       storage: {
         getProfileId: () => `profile-${sessionAuth.currentUser?.uid}`,
@@ -442,12 +442,12 @@ for (const status of [200, 401]) {
     });
 
     await assert.rejects(
-      connection.toggleEventPrizeSelection(eventId, "1092"),
+      eventClient.toggleEventPrizeSelection(eventId, "1092"),
       /authentication-changed/,
     );
     assert.equal(send.mock.callCount(), 1);
     assert.equal(
-      await connection.toggleEventPrizeSelection(eventId, "1111"),
+      await eventClient.toggleEventPrizeSelection(eventId, "1111"),
       "1111",
     );
     assert.deepEqual(

@@ -383,6 +383,27 @@ test("the dependency graph distinguishes type references from runtime imports", 
   );
 });
 
+test("game sessions and feature clients receive their dependencies from the application", () => {
+  const browser = resolve(sourceRoot, "connection/connection.ts");
+  const composition = resolve(sourceRoot, "connection/connectionClients.ts");
+  const coordinator = resolve(sourceRoot, "connection/connectionRuntime.ts");
+  const violations: string[] = [];
+  for (const [file, dependencies] of mixedGraph) {
+    const feature = /[/\\]connection[/\\][^/\\]+Client\.ts$/.test(file);
+    if (!feature && !file.startsWith(resolve(sourceRoot, "game") + sep))
+      continue;
+    for (const dependency of dependencies) {
+      if (
+        dependency === browser ||
+        dependency === composition ||
+        dependency === coordinator
+      )
+        violations.push(displayPath(file) + " -> " + displayPath(dependency));
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
 test("game logic and UI controls keep their view boundaries", () => {
   const connection = "connection/connection.ts";
   const board = "game/board.ts";

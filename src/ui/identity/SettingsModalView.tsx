@@ -14,7 +14,7 @@ import {
   SaveButton,
   handleModalKeyDown,
 } from "../SharedModalComponents";
-import { connection } from "../../connection/connection";
+import { authClient } from "../../connection/connection";
 import { getOwnProfilePresentation } from "../../connection/ownProfileStore";
 import { formatAuthCooldownErrorMessage } from "../../connection/authCooldownErrors";
 import { storage } from "../../utils/storage";
@@ -336,7 +336,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setIsLoading(true);
     }
     try {
-      const data = await connection.getLinkedAuthMethods();
+      const data = await authClient.getLinkedAuthMethods();
       const linked =
         data && data.linkedMethods ? data.linkedMethods : EMPTY_LINKED_METHODS;
       setLinkedMethods({
@@ -628,7 +628,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setPendingDisconnectState({ method, step: "confirm" });
       setBusyMethod(method);
       try {
-        const result = (await connection.unlinkAuthMethod(method)).read();
+        const result = (await authClient.unlinkAuthMethod(method)).read();
         if (result && result.ok === true) {
           if (method === "eth") {
             storage.setEthAddress("");

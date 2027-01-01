@@ -7,17 +7,13 @@ import type {
 } from "../services/initialIdentityBootstrap";
 import type { storage, AuthIdentity } from "../utils/storage";
 import type { AuthState, AuthStatus } from "./authModels";
-import type { connection } from "./connection";
+import type { Connection } from "./connectionRuntime";
+import type { AuthClient } from "./authClient";
 import type { applyVerifiedProfile } from "./verifiedProfile";
 
 type AuthRestorationDependencies = {
-  connection: Pick<
-    typeof connection,
-    | "subscribeToAuthChanges"
-    | "isCurrentAuthUser"
-    | "createSessionGuard"
-    | "syncProfile"
-  >;
+  connection: Pick<Connection, "subscribeToAuthChanges" | "createSessionGuard">;
+  authClient: Pick<AuthClient, "isCurrentAuthUser" | "syncProfile">;
   storage: Pick<typeof storage, "getAuthIdentity">;
   setAuthState: Dispatch<SetStateAction<AuthState>>;
   applyVerifiedProfile: typeof applyVerifiedProfile;
@@ -49,6 +45,7 @@ export const EMPTY_AUTH_IDENTITY: AuthIdentity = {
 
 export function createAuthRestoration({
   connection,
+  authClient,
   storage,
   setAuthState,
   applyVerifiedProfile,
@@ -135,7 +132,7 @@ export function createAuthRestoration({
         if (
           !isCancelled &&
           isCurrentAuthChange() &&
-          connection.isCurrentAuthUser(uid)
+          authClient.isCurrentAuthUser(uid)
         ) {
           restoreAuth(uid);
         }
@@ -149,7 +146,7 @@ export function createAuthRestoration({
           let identity = initialIdentity.read();
           if (!identity.ok && identity.status === 409) {
             initialIdentity = await repairInitialIdentity(initialIdentity, () =>
-              connection.syncProfile(),
+              authClient.syncProfile(),
             );
             if (!isStillValid() || initialIdentity.user.uid !== uid) return;
             identity = initialIdentity.read();

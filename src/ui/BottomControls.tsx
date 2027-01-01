@@ -41,7 +41,12 @@ import {
   dismissPendingAutomatchTransition,
   didSelectPuzzle,
 } from "../game/gameController";
-import { connection } from "../connection/connection";
+import {
+  connection,
+  inviteClient,
+  navigationClient,
+  matchClient,
+} from "../connection/connection";
 import type { AuthState } from "../connection/authModels";
 import { defaultEarlyInputEventName, isMobile } from "../utils/misc";
 import { soundPlayer } from "../utils/SoundPlayer";
@@ -341,7 +346,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     profileId,
     authStatus,
     isOpen: isNavigationPopupVisible,
-    client: connection,
+    client: navigationClient,
   });
   const {
     state: automatchControls,
@@ -624,7 +629,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
       didClickInviteActionButtonBeforeThereIsInviteReady();
     }
     setIsInviteLoading(true);
-    connection.didClickInviteButton((result: boolean) => {
+    inviteClient.didClickInviteButton((result: boolean) => {
       if (result) {
         const sessionGuard = connection.createSessionGuard();
         if (didCreateInvite) {
@@ -891,7 +896,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
     clearPendingEventNavigation();
     const inviteId = item.inviteId;
     selectAutomatchNavigationGame(inviteId, options?.status === "pending");
-    connection.connectToInvite(inviteId);
+    inviteClient.connectToInvite(inviteId);
   };
 
   const handleNavigationProblemSelect = (problemId: string) => {
@@ -1167,7 +1172,7 @@ const BottomControls: React.FC<BottomControlsProps> = ({ authState }) => {
           <BottomPillButton
             $isBlue={true}
             title="The final moves haven't loaded. Check again."
-            onClick={() => connection.retryMatchResult()}
+            onClick={() => matchClient.retryMatchResult()}
           >
             Retry Loading Result
           </BottomPillButton>

@@ -1,8 +1,7 @@
 import type { PlayerProfile } from "./connectionModels";
 import type { MiningRead } from "../island/miningRevision";
-import { connection } from "./connection";
+import { connection, gameClients, matchClient } from "./connection";
 import { setupLoggedInPlayerProfile } from "../game/board";
-import { syncTutorialProgress } from "../content/problems";
 import { storage } from "../utils/storage";
 import { createProfileCosmeticWrites } from "../utils/profileCosmeticStorage";
 import { sessionAuth } from "../session/sessionAuth";
@@ -31,9 +30,14 @@ export function applyVerifiedProfile(
   );
   applyVerifiedProfileTo(
     {
-      connection,
-      setupLoggedInPlayerProfile,
-      syncTutorialProgress,
+      connection: matchClient,
+      setupLoggedInPlayerProfile: (profile, loginId) =>
+        setupLoggedInPlayerProfile(
+          profile,
+          loginId,
+          gameClients.updatePlayerMetadataWithProfile,
+        ),
+      syncTutorialProgress: gameClients.tutorial.syncTutorialProgress,
       storage,
       createProfileCosmeticWrites,
       sessionAuth,

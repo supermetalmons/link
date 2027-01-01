@@ -6,7 +6,7 @@ import type {
 } from "@mons/shared/auth";
 import type { EIP6963ProviderDetail } from "../../src/connection/injectedEthereumProviders";
 
-type Connection = typeof import("../../src/connection/connection").connection;
+type AuthClient = typeof import("../../src/connection/connection").authClient;
 type Pending<Value, Data extends object> = Data & {
   resolve: (value: Value) => void;
   reject: (reason: unknown) => void;
@@ -157,13 +157,14 @@ export const connectToEthereumAndSign = (
   });
 export const connectToSolana = () =>
   defer(environment.connectCalls, { method: "sol" });
-export const connection = {
+export const connection = { signOut: async () => true };
+export const authClient = {
   beginAuthIntent: (method: AuthMethodKey) =>
     defer(environment.xIntentCalls, { method }),
-  verifyEthAddress: (...args: Parameters<Connection["verifyEthAddress"]>) =>
+  verifyEthAddress: (...args: Parameters<AuthClient["verifyEthAddress"]>) =>
     defer(environment.verificationCalls, { method: "eth", args }),
   verifySolanaAddress: (
-    ...args: Parameters<Connection["verifySolanaAddress"]>
+    ...args: Parameters<AuthClient["verifySolanaAddress"]>
   ) => defer(environment.verificationCalls, { method: "sol", args }),
   getLinkedAuthMethods: async (): Promise<LinkedAuthMethodsResponse> => {
     environment.linkedReads += 1;
@@ -259,7 +260,7 @@ export const isMobile = new URLSearchParams(location.search).has("mobile");
 export const defaultEarlyInputEventName = isMobile ? "touchstart" : "mousedown";
 export const hideShinyCard = () => (environment.hiddenCards += 1);
 export const showShinyCard = noop;
-export const showsShinyCardSomewhere = false;
+export const isShinyCardVisible = () => false;
 export const updateShinyCardDisplayName = noop;
 
 export const EVENT_MODAL_AUTH_Z_INDEX = 100101;

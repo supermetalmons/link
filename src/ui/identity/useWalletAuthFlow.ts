@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
-import { connection } from "../../connection/connection";
+import { authClient } from "../../connection/connection";
 import type { EthereumWalletChoice } from "../EthereumWalletPicker";
 import {
   createWalletAuthFlowController,
@@ -29,7 +29,7 @@ export const useWalletAuthFlow = ({
             if (method === "sol") {
               const { connectToSolana } =
                 await import("../../connection/solanaConnection");
-              return { method, ...(await connectToSolana(connection)) };
+              return { method, ...(await connectToSolana(authClient)) };
             }
             const choice = await requestWalletSelection();
             if (choice.status === "cancelled") return null;
@@ -42,12 +42,12 @@ export const useWalletAuthFlow = ({
           },
           verify: (proof) =>
             proof.method === "sol"
-              ? connection.verifySolanaAddress(
+              ? authClient.verifySolanaAddress(
                   proof.publicKey,
                   proof.signature,
                   proof.intentId,
                 )
-              : connection.verifyEthAddress(
+              : authClient.verifyEthAddress(
                   proof.message,
                   proof.signature,
                   proof.intentId,

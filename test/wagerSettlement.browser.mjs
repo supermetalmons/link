@@ -310,11 +310,11 @@ for (const [kind, phase, expectedReads] of /** @type {const} */ ([
                 },
               );
               const response = await page.evaluate(async (sending) => {
-                const { connection } =
+                const { wagerClient } =
                   await import("/src/connection/connection.ts");
                 return sending
-                  ? connection.sendWagerProposal("dust", 3)
-                  : connection.cancelWagerProposal();
+                  ? wagerClient.sendWagerProposal("dust", 3)
+                  : wagerClient.cancelWagerProposal();
               }, sending);
               assert.equal(response.ok, true);
             } else {

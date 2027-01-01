@@ -22,24 +22,33 @@ const { ProfileApiError } = await import("../src/services/profileApi.ts");
 const unresolvableBatch = () =>
   new ProfileApiError("unavailable", "profile-id-batch-unresolvable");
 
-test("canonical profile ID resolution delegates to the profile client", async () => {
-  /** @type {(readonly string[])[]} */
-  const calls = [];
-  const response = Promise.resolve(["canonical-profile", null]);
-  const instance = createTestConnection();
-  Object.assign(instance, {
-    profileClient: {
-      resolveProfileIds: (/** @type {readonly string[]} */ ids) => {
-        calls.push(ids);
-        return response;
-      },
-    },
-  });
-  const ids = [" retired-profile ", "missing-profile"];
-  const pending = instance.resolveProfileIds(ids);
-  assert.equal(pending, response);
-  assert.deepEqual(calls, [ids]);
-  assert.deepEqual(await pending, ["canonical-profile", null]);
+test("separate connections resolve event participants with their own profile clients", async () => {
+  const create = (/** @type {string} */ id) => {
+    const sessionAuth = createTestSessionAuth(createTestSessionUser(id));
+    const { profileClient } = createTestConnection({ sessionAuth });
+    profileClient["dependencies"].api.resolveProfileIdsViaApi = async (
+      ids,
+      token,
+    ) => {
+      assert.deepEqual(ids, ["retired-profile", "missing-profile"]);
+      token.assertCurrentUser?.();
+      return [id, null];
+    };
+    return profileClient;
+  };
+  const first = create("first");
+  const second = create("second");
+  const ids = [" retired-profile ", "missing-profile", "retired-profile"];
+  assert.deepEqual(
+    await Promise.all([
+      first.resolveProfileIds(ids),
+      second.resolveProfileIds(ids),
+    ]),
+    [
+      ["first", null, "first"],
+      ["second", null, "second"],
+    ],
+  );
 });
 
 /** @param {Parameters<typeof canonicalParticipant>[0]} fields */
@@ -714,7 +723,7 @@ function authHarness() {
   const roleRead = Promise.withResolvers();
   /** @type {Parameters<typeof import("../src/session/sessionTransitionPort.ts").transition>[]} */
   const transitions = [];
-  const instance = createTestConnection({
+  const { connection: instance } = createTestConnection({
     sessionAuth,
     getCurrentRouteState: () => route,
     readInviteRoleViaApi: ({ inviteId }) => {
@@ -904,7 +913,7 @@ function clipboardHarness() {
     focus() {},
     select() {},
   };
-  const connection = createTestConnection({
+  const { inviteClient } = createTestConnection({
     getCurrentViewUrl: () => {
       builderCalls += 1;
       return viewUrl;
@@ -926,19 +935,19 @@ function clipboardHarness() {
     copied,
     legacyCopied,
     navigator,
-    connection,
+    inviteClient,
     builderCalls: () => builderCalls,
   };
 }
 
 test("event clipboard writes preserve the view URL and skip empty event IDs", () => {
   const state = clipboardHarness();
-  state.connection.writeEventLinkToClipboard("event-first");
+  state.inviteClient.writeEventLinkToClipboard("event-first");
   assert.deepEqual(state.copied, [state.viewUrl]);
   assert.equal(state.builderCalls(), 1);
-  state.connection.writeEventLinkToClipboard("");
+  state.inviteClient.writeEventLinkToClipboard("");
   assert.equal(state.builderCalls(), 1);
-  state.connection.writeEventLinkToClipboard(
+  state.inviteClient.writeEventLinkToClipboard(
     "event-first",
     "https://mons.link/captured?event=event-first",
   );
@@ -954,7 +963,7 @@ test("clipboard rejection preserves the view URL in the legacy fallback", async 
   state.navigator.clipboard.writeText = async () => {
     throw new Error("clipboard-denied");
   };
-  state.connection.writeEventLinkToClipboard("event-first");
+  state.inviteClient.writeEventLinkToClipboard("event-first");
   await Promise.resolve();
   assert.deepEqual(state.legacyCopied, [state.viewUrl]);
 });

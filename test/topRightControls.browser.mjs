@@ -74,7 +74,7 @@ export const setOwnershipVerifiedSpecialItem = id => {
   environment.selection = { ...environment.selection, specialIds: new Set([id]) };
   window.dispatchEvent(new Event("profile-change"));
 };
-export const showsShinyCardSomewhere = false;
+export const isShinyCardVisible = () => false;
 export const hideShinyCard = () => environment.calls.push(['shiny-close']);
 export const subscribeToProfileEventPrizes = (profileId, update) => {
   const subscription = { profileId };
@@ -112,7 +112,8 @@ import { bindBottomControlsApi } from '/src/ui/controls/bottomControlsPort.ts';
 import { registerProfileSignInApi } from '/src/ui/identity/profileUiPort.ts';
 import { preventTouchstartIfNeeded } from '/src/runtime/touchInputGuard.ts';
 import { isMobile, defaultEarlyInputEventName } from '/src/utils/misc.ts';
-import { environment, setPlaying, snapshot } from 'top-right-environment';
+import { environment, setPlaying, snapshot, subscribeToProfileEventPrizes, withdrawProfileEventPrize } from 'top-right-environment';
+const eventClient = {subscribeToProfileEventPrizes,withdrawEventPrize:withdrawProfileEventPrize};
 import '/src/index.css';
 
 bindBottomControlsApi({ closeNavigationAndAppearancePopupIfAny: () => environment.calls.push(['bottom-close']) });
@@ -140,7 +141,7 @@ const render = (patch = {}) => {
   if (!root) root = createRoot(document.getElementById('root'));
   flushSync(() => root.render(React.createElement(React.StrictMode, null,
     React.createElement('div', { className: 'top-buttons-container' },
-      React.createElement(TopRightControls, {
+      React.createElement(TopRightControls, {eventClient,
         ...props,
         onBeforeOpen: () => {
           environment.calls.push(['before-open', version, menu.hasMainMenuPopupsVisible()]);
@@ -189,7 +190,6 @@ const stubSources = new Map([
   ["utils/storage", environmentSource],
   ["ui/shinyCardUiPort", environmentSource],
   ["connection/ownProfileStore", environmentSource],
-  ["ui/profileSurfaceDataPort", environmentSource],
   ["content/music", environmentSource],
   [
     "hooks/useGameAssets",

@@ -1,3 +1,4 @@
+import { gameClients } from "../connection/connection";
 import { go } from "../game/gameController";
 import { markMainGameRoutePrepared } from "../game/mainGameLoadState";
 import {
@@ -166,7 +167,7 @@ const bootstrapForRoute = async (
   waitingInviteId?: string,
 ) => {
   await waitForBoardRoot();
-  await go(target, skipAutojoin, waitingInviteId);
+  await go(target, skipAutojoin, waitingInviteId, gameClients);
   markMainGameRoutePrepared();
 };
 

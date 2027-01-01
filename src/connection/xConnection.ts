@@ -1,4 +1,4 @@
-import { connection } from "./connection";
+import { authClient } from "./connection";
 import {
   X_REDIRECT_CALLBACK_PARAM_KEYS,
   X_REDIRECT_RESULT_PARAMS,
@@ -226,7 +226,7 @@ export async function startXRedirectAuth(params: {
   if (typeof window === "undefined") {
     throw new Error("X sign in is unavailable in this environment");
   }
-  const response = await connection.beginXRedirectAuth({
+  const response = await authClient.beginXRedirectAuth({
     intentId: params.intentId,
     consentSource: params.consentSource || "signin",
     returnUrl: params.returnUrl || window.location.href,

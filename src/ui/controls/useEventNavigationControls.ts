@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { connection } from "../../connection/connection";
+import {
+  connection,
+  eventClient,
+  matchClient,
+} from "../../connection/connection";
 import type {
   EventNavigationPreviewParticipant,
   EventRecord,
@@ -185,8 +189,8 @@ export function useEventNavigationControls({
     !!routeInviteId &&
     connection.getActiveContextSnapshot()?.inviteId === routeInviteId;
   const currentInviteEventId =
-    hasCurrentInviteContext && connection.isCurrentInviteEventOwned()
-      ? connection.getCurrentInviteEventId()
+    hasCurrentInviteContext && matchClient.isCurrentInviteEventOwned()
+      ? matchClient.getCurrentInviteEventId()
       : null;
   const shouldRetainEventGameButton =
     !!retainedEventGame &&
@@ -231,7 +235,7 @@ export function useEventNavigationControls({
     }
     let disposed = false;
 
-    const unsubscribe = connection.subscribeToEvent(
+    const unsubscribe = eventClient.subscribeToEvent(
       effectiveInviteEventId,
       (eventRecord) => {
         if (disposed) {

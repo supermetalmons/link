@@ -11,8 +11,8 @@ const { getNextBotAutomoveMode, normalizeBotAutomoveMode } =
   await import("../src/game/botAutomoveMode.ts");
 const { getAutomoveWorkerFailurePolicy, getWatchAutomoveWorkerRetryDelayMs } =
   await import("../src/game/automoveWorkerFailurePolicy.ts");
-const { bindGameConnection, gameConnection, isGameConnectionBound } =
-  await import("../src/game/gameConnectionPort.ts");
+const { createGameSessionHost } =
+  await import("../src/game/gameSessionLifecycle.ts");
 const {
   buildArchivedRound,
   countRecordedMovesInHistoricalPair,
@@ -39,81 +39,50 @@ const pair = (hostMatch, guestMatch) => ({
   guestMatch,
 });
 
-test("requires explicit game connection binding and forwards with receiver context", () => {
-  let preparedMatchId = "";
-  assert.equal(isGameConnectionBound(), false);
-  assert.throws(
-    () => gameConnection.getActiveMatchId(),
-    /game-connection-not-bound/,
+test("a game session retains its own match client through disposal and replacement", async () => {
+  /** @type {string[]} */
+  const calls = [];
+  const host = createGameSessionHost(
+    (
+      _session,
+      /** @type {Pick<import("../src/game/gameConnectionPort.ts").GameConnectionPort,"getActiveMatchId">} */ client,
+    ) => ({
+      start() {
+        calls.push("start:" + client.getActiveMatchId());
+      },
+      dispose() {
+        calls.push("dispose:" + client.getActiveMatchId());
+        return undefined;
+      },
+      read: () => client.getActiveMatchId(),
+    }),
   );
-
-  /** @satisfies {import("../src/game/gameConnectionPort.ts").GameConnectionPort & {activeMatchId: string}} */
-  const connection = {
-    isAwaitingMatchResult: () => false,
-    getMatchPresentation: () => assert.fail("unexpected getMatchPresentation"),
-    matchBelongsToCurrentInvite: () =>
-      assert.fail("unexpected matchBelongsToCurrentInvite"),
-    rematchSeriesEndIsIndicated: () =>
-      assert.fail("unexpected rematchSeriesEndIsIndicated"),
-    setWagerViewMatchId: () => assert.fail("unexpected setWagerViewMatchId"),
-    getRematchSeriesDescriptor: () =>
-      assert.fail("unexpected getRematchSeriesDescriptor"),
-    signInIfNeededAndConnectToGame: () =>
-      assert.fail("unexpected signInIfNeededAndConnectToGame"),
-    getSameProfilePlayerUid: () =>
-      assert.fail("unexpected getSameProfilePlayerUid"),
-    getHostColorForMatch: () => assert.fail("unexpected getHostColorForMatch"),
-    loadHistoricalMatchPair: () =>
-      assert.fail("unexpected loadHistoricalMatchPair"),
-    loadHistoricalMatchScores: () =>
-      assert.fail("unexpected loadHistoricalMatchScores"),
-    hasPendingInviteCreationFor: () =>
-      assert.fail("unexpected hasPendingInviteCreationFor"),
-    setupConnection: () => assert.fail("unexpected setupConnection"),
-    tryNavigateWatchOnlyToLatestApprovedMatch: () =>
-      assert.fail("unexpected tryNavigateWatchOnlyToLatestApprovedMatch"),
-    sendRematchProposal: () => assert.fail("unexpected sendRematchProposal"),
-    sendEndMatchIndicator: () =>
-      assert.fail("unexpected sendEndMatchIndicator"),
-    surrender: () => assert.fail("unexpected surrender"),
-    updateEmoji: () => assert.fail("unexpected updateEmoji"),
-    canSendMove(matchId) {
-      return matchId === this.activeMatchId;
-    },
-    prepareMove(matchId) {
-      preparedMatchId = matchId;
-      return matchId === this.activeMatchId;
-    },
-    sendMove: () => assert.fail("unexpected sendMove"),
-    finishMatch: () => assert.fail("unexpected finishMatch"),
-    isCurrentInviteEventOwned: () =>
-      assert.fail("unexpected isCurrentInviteEventOwned"),
-    getPlayerColorForMatch: () =>
-      assert.fail("unexpected getPlayerColorForMatch"),
-    seeIfFreshlySignedInProfileIsOneOfThePlayers: () =>
-      assert.fail("unexpected seeIfFreshlySignedInProfileIsOneOfThePlayers"),
-    connectToAutomatch: () => assert.fail("unexpected connectToAutomatch"),
-    automatch: () => assert.fail("unexpected automatch"),
-    cancelAutomatch: () => assert.fail("unexpected cancelAutomatch"),
-    claimVictoryByTimer: () => assert.fail("unexpected claimVictoryByTimer"),
-    startTimer: () => assert.fail("unexpected startTimer"),
-    getProfileByLoginId: () => assert.fail("unexpected getProfileByLoginId"),
-    activeMatchId: "match-7",
+  const route = {
+    mode: /** @type {const} */ ("home"),
+    path: "",
+    inviteId: null,
+    snapshotId: null,
+    eventId: null,
+    autojoin: false,
+  };
+  const first = {
+    id: "first",
     getActiveMatchId() {
-      return this.activeMatchId;
+      return this.id;
     },
   };
-  bindGameConnection(connection);
-
-  assert.equal(isGameConnectionBound(), true);
-  assert.equal(gameConnection.getActiveMatchId(), "match-7");
-  assert.equal(gameConnection.isAwaitingMatchResult(), false);
-  assert.equal(gameConnection.canSendMove("match-7"), true);
-  assert.equal(gameConnection.canSendMove("match-8"), false);
-  assert.equal(preparedMatchId, "");
-  assert.equal(gameConnection.prepareMove("match-7"), true);
-  assert.equal(preparedMatchId, "match-7");
-  assert.equal(gameConnection.prepareMove("match-8"), false);
+  await host.go(route, false, undefined, first);
+  const previous = required(host.current);
+  await host.go(route, false, undefined, { getActiveMatchId: () => "second" });
+  assert.equal(previous.read(), "first");
+  assert.equal(required(host.current).read(), "second");
+  host.disposeGameSession();
+  assert.deepEqual(calls, [
+    "start:first",
+    "dispose:first",
+    "start:second",
+    "dispose:second",
+  ]);
 });
 
 test("normalizes legacy bot modes and cycles in display order", () => {

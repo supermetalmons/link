@@ -5,7 +5,7 @@ import {
   formatMiningDateLocal,
   type MiningMaterialName,
 } from "@mons/shared/mining";
-import { getMiningConnection } from "../island/miningConnectionPort";
+import type { MiningClient } from "../connection/miningClient";
 import {
   getRockVariantIndex,
   shouldShowMiningRock,
@@ -22,7 +22,7 @@ export const rocksMiningService = {
   getRockImageUrl,
 };
 
-function didBreakRock() {
+function didBreakRock(miningClient: MiningClient) {
   const date = formatMiningDateLocal(new Date());
   const profileId = inventory.getProfileId();
   if (!profileId) {
@@ -35,12 +35,11 @@ function didBreakRock() {
     date,
     inventory.readMining(),
   );
-  const connection = getMiningConnection();
   const confirmed = inventory.mine(
     date,
     { ...delta },
     async (beforeRefresh) => {
-      const response = await connection.mineRock(
+      const response = await miningClient.mineRock(
         date,
         { ...delta },
         beforeRefresh,

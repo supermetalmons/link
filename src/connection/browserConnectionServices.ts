@@ -61,7 +61,13 @@ import {
   readMatchRatingsViaApi,
   readMatchSnapshotViaApi,
 } from "../services/gameplayApi";
-import { profilesForUids } from "../utils/playerMetadataCache";
+import { resetNftCache } from "../services/nftCache";
+import {
+  profilesForUids,
+  resetPlayerMetadataCaches,
+} from "../utils/playerMetadataCache";
+import { resetEnsCache } from "../utils/ensResolver";
+import { resetLeaderboardCache } from "../ui/leaderboardCache";
 import { saveProfileEdit } from "./ownProfilePresentation";
 import { ownProfileStore } from "./ownProfileStore";
 import {
@@ -109,6 +115,12 @@ export const browserServices = {
   getProfileByLoginIdViaApi,
   createInviteViaApi,
   inventory,
+  resetProfileCaches() {
+    resetNftCache();
+    resetPlayerMetadataCaches();
+    resetEnsCache();
+    resetLeaderboardCache();
+  },
   InviteMetadataChannel,
   InviteReactionChannel,
   MatchSyncChannel,

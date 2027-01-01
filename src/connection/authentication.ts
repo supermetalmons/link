@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import type { AuthVerificationResponse } from "@mons/shared/auth";
-import { connection } from "./connection";
+import { connection, authClient } from "./connection";
 import { handleLoginSuccess } from "./loginSuccess";
 import { applyVerifiedProfile } from "./verifiedProfile";
 import { createAuthRestoration, EMPTY_AUTH_IDENTITY } from "./authRestoration";
@@ -63,7 +63,7 @@ const verifyAppleRedirectResultOnce = (
   ) {
     return inFlightAppleRedirectVerification.promise;
   }
-  const promise = connection
+  const promise = authClient
     .verifyAppleToken(
       redirectResult.intentId,
       redirectResult.idToken,
@@ -89,7 +89,7 @@ const completeXRedirectResultOnce = (
   if (inFlightXRedirectCompletion && inFlightXRedirectCompletion.key === key) {
     return inFlightXRedirectCompletion.promise;
   }
-  const promise = connection
+  const promise = authClient
     .completeXRedirectAuth({ flowId: redirectResult.flowId })
     .finally(() => {
       if (inFlightXRedirectCompletion?.key === key) {
@@ -131,6 +131,7 @@ export function useAuthStatus() {
   const [{ setAuthStatus, subscribe }] = useState(() =>
     createAuthRestoration({
       connection,
+      authClient,
       storage,
       setAuthState,
       applyVerifiedProfile,

@@ -65,10 +65,7 @@ import {
   Trace,
 } from "../utils/gameModels";
 import { playSounds, playReaction, newReactionOfKind } from "../content/sounds";
-import {
-  gameConnection as connection,
-  isGameConnectionBound,
-} from "./gameConnectionPort";
+import type { GameClients } from "./gameConnectionPort";
 import {
   hideTimerButtons,
   showTimerButtonProgressing,
@@ -87,11 +84,7 @@ import {
   HistoricalMatchPair,
   InviteReaction,
 } from "../connection/connectionModels";
-import {
-  getNextProblem,
-  Problem,
-  markProblemCompleted,
-} from "../content/problems";
+import { getNextProblem, Problem } from "../content/problems";
 import { storage } from "../utils/storage";
 import { hideNotificationBanner } from "../ui/identity/profileUiPort";
 import { showVideoReaction } from "../ui/controls/boardReactionPort";
@@ -180,7 +173,11 @@ const getRandomReactionVariation = (
   return variations[variationIndex]!;
 };
 
-export function createGameSessionController(session: GameSessionState) {
+export function createGameSessionController(
+  session: GameSessionState,
+  clients: GameClients,
+) {
+  const { matchClient, inviteClient, wagerClient, automatchClient } = clients;
   const sessionId = getCurrentSessionId();
   const matchesRoute = captureMatchGuard();
   const isActive = () => !session.disposed && matchesRoute();
@@ -196,7 +193,7 @@ export function createGameSessionController(session: GameSessionState) {
   let botAutomoveMode: BotAutomoveMode = normalizeBotAutomoveMode(
     storage.getBotAutomoveMode("normal"),
   );
-  const Board = createBoardRenderer(session.activeRouteState.inviteId);
+  const Board = createBoardRenderer(clients, session.activeRouteState.inviteId);
   const offMainThreadAutomoveRetryDelayMs = 15_000;
   let offMainThreadAutomoveDisabledUntilMs = 0;
   const pendingAutomoves = new WeakMap<MonsRules.Game, PendingAutomove>();
@@ -207,7 +204,7 @@ export function createGameSessionController(session: GameSessionState) {
 
   const remoteMoveSync = createMatchReplay({
     getGame: () => game,
-    connection,
+    connection: matchClient,
     session,
     getSessionGuard,
     onReplayOutput: (output) =>
@@ -242,11 +239,11 @@ export function createGameSessionController(session: GameSessionState) {
           : game.activeColor === MonsRules.Color.Black
             ? "black"
             : null,
-      activeMatchId: connection.getActiveMatchId(),
+      activeMatchId: matchClient.getActiveMatchId(),
       fallbackMatchId: view.liveMatchId,
     }),
     matchBelongsToCurrentInvite: (matchId) =>
-      connection.matchBelongsToCurrentInvite(matchId),
+      matchClient.matchBelongsToCurrentInvite(matchId),
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     createSessionGuard: getSessionGuard,
@@ -261,11 +258,11 @@ export function createGameSessionController(session: GameSessionState) {
   });
   const rematchViewing = createRematchViewing({
     boardView: view,
-    loadMatchPair: (matchId) => connection.loadHistoricalMatchPair(matchId),
-    loadScores: (matchIds) => connection.loadHistoricalMatchScores(matchIds),
+    loadMatchPair: (matchId) => matchClient.loadHistoricalMatchPair(matchId),
+    loadScores: (matchIds) => matchClient.loadHistoricalMatchScores(matchIds),
     onArchiveScoreChanged: triggerRematchSeriesReload,
     buildArchivedRound: (pair) =>
-      buildArchivedRound(pair, connection.getHostColorForMatch(pair.matchId)),
+      buildArchivedRound(pair, matchClient.getHostColorForMatch(pair.matchId)),
     countRecordedMoves: countRecordedMovesInHistoricalPair,
     createSessionGuard: getSessionGuard,
     setTimeout: setManagedGameTimeout,
@@ -327,7 +324,7 @@ export function createGameSessionController(session: GameSessionState) {
       (!session.isWatchOnly ||
         matchId === view.liveMatchId ||
         view.rematchChoiceFor(matchId) === "archive") &&
-      connection.matchBelongsToCurrentInvite(view.archive.matchId)
+      matchClient.matchBelongsToCurrentInvite(view.archive.matchId)
     );
   }
 
@@ -339,7 +336,7 @@ export function createGameSessionController(session: GameSessionState) {
   function getArchivePlayerUid() {
     if (session.mode === "onlinePlayer")
       return (
-        connection.getSameProfilePlayerUid() ?? Board.playerSideMetadata.uid
+        matchClient.getSameProfilePlayerUid() ?? Board.playerSideMetadata.uid
       );
     return Board.playerSideMetadata.uid;
   }
@@ -353,7 +350,7 @@ export function createGameSessionController(session: GameSessionState) {
       return pair.hostMatch.color;
     if (uid === pair.guestPlayerId && pair.guestMatch)
       return pair.guestMatch.color;
-    return connection.getPlayerColorForMatch(matchId, uid);
+    return matchClient.getPlayerColorForMatch(matchId, uid);
   }
 
   function getHistoricalResignedColor(
@@ -362,7 +359,7 @@ export function createGameSessionController(session: GameSessionState) {
   ): MonsRules.Color | undefined {
     return resolveHistoricalResignedColor(
       pair,
-      connection.getHostColorForMatch(matchId),
+      matchClient.getHostColorForMatch(matchId),
     );
   }
 
@@ -372,7 +369,7 @@ export function createGameSessionController(session: GameSessionState) {
   ): MonsRules.Color | undefined {
     return resolveHistoricalTimerWinnerColor(
       pair,
-      connection.getHostColorForMatch(matchId),
+      matchClient.getHostColorForMatch(matchId),
     );
   }
 
@@ -395,7 +392,7 @@ export function createGameSessionController(session: GameSessionState) {
 
   async function preloadRematchSeriesScores() {
     if (!session.isOnlineGame) return;
-    const descriptor = connection.getRematchSeriesDescriptor();
+    const descriptor = matchClient.getRematchSeriesDescriptor();
     if (!descriptor?.hasSeries) return;
     const targetMatchId = session.rematchTargetId(descriptor);
     const archives = descriptor.matches
@@ -462,7 +459,7 @@ export function createGameSessionController(session: GameSessionState) {
   const common = {
     Board,
     session,
-    connection,
+    connection: matchClient,
     matchTimers,
     rematchViewing,
     remoteMoveSync,
@@ -613,7 +610,7 @@ export function createGameSessionController(session: GameSessionState) {
   const { didClickClaimVictoryByTimerButton } = results;
   const { didClickConfirmResignButton } = createResignAction(
     withGameState({
-      connection,
+      connection: matchClient,
       session,
       canHandleLiveBoardInput,
       handleResignStatus,
@@ -668,10 +665,8 @@ export function createGameSessionController(session: GameSessionState) {
     batch: batchGameControlsUpdates,
     controls: {
       getCurrentSessionId: () => sessionId,
-      isAwaitingMatchResult: () =>
-        isGameConnectionBound() && connection.isAwaitingMatchResult(),
-      isSeriesEnded: () =>
-        isGameConnectionBound() && !!connection.rematchSeriesEndIsIndicated(),
+      isAwaitingMatchResult: () => matchClient.isAwaitingMatchResult(),
+      isSeriesEnded: () => !!matchClient.rematchSeriesEndIsIndicated(),
       updateGameControlsContext(context, facts) {
         const participant = context.isOnlineGame && !context.isWatchOnly;
         publishSessionControls(context, {
@@ -682,13 +677,15 @@ export function createGameSessionController(session: GameSessionState) {
           eventOwned:
             context.isOnlineGame &&
             context.isGameOver &&
-            connection.isCurrentInviteEventOwned(),
+            matchClient.isCurrentInviteEventOwned(),
           automovePending:
             !!game && !session.disposed && pendingAutomoves.has(game),
         });
       },
     },
-    connection,
+    connection: clients.connection,
+    inviteClient,
+    wagerClient,
     board: Board,
     disposeResources() {
       automoveWorker.dispose();
@@ -829,7 +826,8 @@ export function createGameSessionController(session: GameSessionState) {
     cancel: didClickCancelAutomatchButton,
     dismiss: dismissPendingAutomatchTransition,
   } = createAutomatchFlow(session, {
-    connection,
+    automatchClient,
+    inviteClient,
     getSessionGuard,
     currentRoute: getCurrentRouteState,
     transition,
@@ -1088,7 +1086,7 @@ export function createGameSessionController(session: GameSessionState) {
     switch (action) {
       case PrimaryActionType.JoinGame:
         session.showInvitePhase("joining");
-        connection.setupConnection(true);
+        clients.connection.setupConnection(true);
         return true;
       case PrimaryActionType.Rematch:
         return didConfirmRematchProposal();
@@ -1103,9 +1101,9 @@ export function createGameSessionController(session: GameSessionState) {
       session.didConnect &&
       !session.isGameOver &&
       !isPlayerSideTurn() &&
-      !connection.isAwaitingMatchResult();
+      !matchClient.isAwaitingMatchResult();
     if (!canHandleLiveBoardInput() || !canStart()) return false;
-    const matchId = connection.getActiveMatchId();
+    const matchId = matchClient.getActiveMatchId();
     if (!matchId) return false;
     const target = game;
     const turn = game.turnNumber;
@@ -1115,13 +1113,13 @@ export function createGameSessionController(session: GameSessionState) {
       sessionGuard() &&
       game.turnNumber === turn &&
       playerSideColor === color &&
-      connection.getActiveMatchId() === matchId &&
+      matchClient.getActiveMatchId() === matchId &&
       canStart();
     const recover = matchTimers.captureCommandRecovery(matchId);
     const onFailure = () => {
       if (game === target && isCurrent()) recover();
     };
-    void connection.startTimer().then((result) => {
+    void matchClient.startTimer().then((result) => {
       if (!result.ok || result.timer.turnNumber !== turn) return onFailure();
       if (isCurrent())
         matchTimers.acceptStart(matchId, color, result.timer, result.duration);
@@ -1155,7 +1153,7 @@ export function createGameSessionController(session: GameSessionState) {
 
   function sendPlayerEmojiUpdate(newId: number, aura?: Aura) {
     const auraToSend = aura ?? storage.getPlayerEmojiAura("none");
-    connection.updateEmoji(newId, false, auraToSend);
+    matchClient.updateEmoji(newId, false, auraToSend);
   }
 
   function isPlayerSideTurn(): boolean {
@@ -1294,7 +1292,7 @@ export function createGameSessionController(session: GameSessionState) {
     if (session.puzzleMode) {
       Board.flashPuzzleSuccess();
       if (session.selectedProblem)
-        markProblemCompleted(session.selectedProblem.id);
+        clients.tutorial.markProblemCompleted(session.selectedProblem.id);
     }
   }
 
@@ -1434,11 +1432,11 @@ export function createGameSessionController(session: GameSessionState) {
 
   function finishOnlineMatch() {
     if (session.mode === "onlinePlayer")
-      void connection.finishMatch().catch(() => {});
+      void matchClient.finishMatch().catch(() => {});
   }
 
   function didReceiveInitialWagers() {
-    session.initialWagersMatchId = connection.getActiveMatchId();
+    session.initialWagersMatchId = matchClient.getActiveMatchId();
     markKnownWagerInitialStateReceived();
   }
 
@@ -1467,7 +1465,7 @@ export function createGameSessionController(session: GameSessionState) {
           Board.setupPlayerId(players.opponent, true);
       }
     }
-    connection.setWagerViewMatchId(view.displayedMatchId);
+    wagerClient.setWagerViewMatchId(view.displayedMatchId);
   }
 
   function installLiveMatch(
@@ -1480,11 +1478,11 @@ export function createGameSessionController(session: GameSessionState) {
       if (!view.archive) Board.clearWagerPilesForNewMatch();
     }
     if (!view.archive && !session.isWatchOnly) {
-      const actorUid = connection.getSameProfilePlayerUid();
+      const actorUid = matchClient.getSameProfilePlayerUid();
       if (actorUid && actorUid !== Board.playerSideMetadata.uid)
         Board.setupPlayerId(actorUid, false);
     }
-    connection.setWagerViewMatchId(view.displayedMatchId);
+    wagerClient.setWagerViewMatchId(view.displayedMatchId);
   }
 
   function preloadRematchScoresAfterGameLoaded() {
@@ -1566,12 +1564,12 @@ export function createGameSessionController(session: GameSessionState) {
       session.resetReconnectRequest();
       return { matchId: null };
     }
-    const activeMatchId = connection.getActiveMatchId();
+    const activeMatchId = matchClient.getActiveMatchId();
     if (activeMatchId) {
       session.resetReconnectRequest();
       if (
-        !connection.canSendMove(activeMatchId) &&
-        !connection.prepareMove(activeMatchId)
+        !matchClient.canSendMove(activeMatchId) &&
+        !matchClient.prepareMove(activeMatchId)
       ) {
         boardInput.clearBoardViewInputs();
         return null;
@@ -1601,10 +1599,10 @@ export function createGameSessionController(session: GameSessionState) {
     if (!session.isOnlineGame || !expectedMatchId) {
       return false;
     }
-    const activeMatchId = connection.getActiveMatchId();
+    const activeMatchId = matchClient.getActiveMatchId();
     if (
       activeMatchId === expectedMatchId &&
-      connection.prepareMove(expectedMatchId)
+      matchClient.prepareMove(expectedMatchId)
     ) {
       return false;
     }
@@ -1793,12 +1791,12 @@ export function createGameSessionController(session: GameSessionState) {
       return;
     }
     if (session.isWatchOnly) {
-      const activeMatchId = connection.getActiveMatchId();
+      const activeMatchId = matchClient.getActiveMatchId();
       if (!activeMatchId || reaction.matchId !== activeMatchId) {
         return;
       }
     }
-    if (!connection.matchBelongsToCurrentInvite(reaction.matchId)) {
+    if (!matchClient.matchBelongsToCurrentInvite(reaction.matchId)) {
       return;
     }
     if (session.processedVoiceReactions.has(reaction.uuid)) {
@@ -1812,7 +1810,7 @@ export function createGameSessionController(session: GameSessionState) {
       return;
     }
     if (!session.isWatchOnly) {
-      const myUid = connection.getSameProfilePlayerUid();
+      const myUid = matchClient.getSameProfilePlayerUid();
       if (myUid && senderUid === myUid) {
         return;
       }
@@ -1833,7 +1831,7 @@ export function createGameSessionController(session: GameSessionState) {
       showReactionAtOpponentSide &&
       senderUid !== Board.opponentSideMetadata.uid
     ) {
-      const senderColor = connection.getPlayerColorForMatch(
+      const senderColor = matchClient.getPlayerColorForMatch(
         reaction.matchId,
         senderUid,
       );
@@ -1852,7 +1850,7 @@ export function createGameSessionController(session: GameSessionState) {
   ) {
     const previous = previousMatchId ?? view.liveMatchId;
     const changedRound =
-      previous !== null && previous !== connection.getActiveMatchId();
+      previous !== null && previous !== matchClient.getActiveMatchId();
     batchGameControlsUpdates(() => {
       const wasPlaying = session.mode === "onlinePlayer";
       onlineRematch.admitSpectatorRound(changedRound);
@@ -1866,7 +1864,7 @@ export function createGameSessionController(session: GameSessionState) {
         getPendingMine: inventory.getPendingMine,
         wasInitialIdentityConsumed,
         peekInitialIdentity,
-        connection,
+        connection: clients.profileClient,
         syncOwnProfileMiningState: inventory.hydrate,
       },
       reuseInitialIdentity,

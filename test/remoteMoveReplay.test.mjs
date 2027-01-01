@@ -1521,13 +1521,13 @@ test("one local Retry restores a verified scoring win without replay or a server
     if (key.endsWith(":result")) throw new Error("storage-unavailable");
     return getItem(key);
   };
-  assert.equal(h.instance.sendEndMatchIndicator(), false);
+  assert.equal(h.matchClient.sendEndMatchIndicator(), false);
   await settle();
   assert.equal(ui.session.roundResult.kind, "verifying");
   assert.equal(ui.session.roundResult.stalled, true);
 
   storage.getItem = getItem;
-  h.instance.retryMatchResult();
+  h.matchClient.retryMatchResult();
   await settle();
   assert.deepEqual(ui.session.roundResult, result);
   assert.deepEqual(ui.rendered, []);

@@ -43,12 +43,12 @@ export async function verifyDuringRatingRead(
     });
   });
   const linking = page.evaluate(async () => {
-    const { connection } = await import("/src/connection/connection.ts");
+    const { authClient } = await import("/src/connection/connection.ts");
     const { handleLoginSuccess } =
       await import("/src/connection/loginSuccess.ts");
     const { setAuthStatusGlobally } =
       await import("/src/connection/authentication.ts");
-    const result = await connection.verifyAppleToken(
+    const result = await authClient.verifyAppleToken(
       "intent",
       "token",
       "settings",

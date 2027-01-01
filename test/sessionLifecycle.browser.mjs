@@ -50,7 +50,7 @@ async function fixture(run) {
         const live = connection["live"];
         return {
           metadata: live?.metadata ?? null,
-          wagers: connection["wagerClient"]["inviteWagersSubscription"],
+          wagers: connection.wagerClient["inviteWagersSubscription"],
           match: live?.board.observing ? live.board : null,
         };
       };
@@ -237,9 +237,9 @@ test(
       }
       assert.equal(refreshes.length, previousRefreshes);
       const replacement = await page.evaluate(async () => {
-        const { connection } = await import("/src/connection/connection.ts");
+        const { authClient } = await import("/src/connection/connection.ts");
         const { sessionAuth } = await import("/src/session/sessionAuth.ts");
-        await connection.signIn();
+        await authClient.signIn();
         return {
           uid: sessionAuth.currentUser?.uid,
           sessionId: sessionAuth.currentUser?.sessionId,
@@ -701,7 +701,8 @@ test(
         });
       });
       const app = await page.evaluateHandle(async (inviteId) => {
-        const { connection } = await import("/src/connection/connection.ts");
+        const { connection, inviteClient } =
+          await import("/src/connection/connection.ts");
         const { getGameControlsSnapshot } =
           await import("/src/game/gameControlsStore.ts");
         const { getCurrentRouteState } =
@@ -710,7 +711,7 @@ test(
           await import("/src/services/availableMaterials.ts");
         const { transition } =
           await import("/src/session/AppSessionManager.ts");
-        connection.connectToInvite(inviteId);
+        inviteClient.connectToInvite(inviteId);
         return {
           sessionId: () => getGameControlsSnapshot().context.sessionId,
           reset: () =>
@@ -771,7 +772,8 @@ test(
       });
       const app = await page.evaluateHandle(
         async ({ hostId, inviteId }) => {
-          const { connection } = await import("/src/connection/connection.ts");
+          const { connection, inviteClient } =
+            await import("/src/connection/connection.ts");
           const controller = await import("/src/game/gameController.ts");
           const { getGameControlsSnapshot } =
             await import("/src/game/gameControlsStore.ts");
@@ -796,7 +798,7 @@ test(
             return claim.promise;
           };
           return {
-            enter: () => connection.connectToInvite(inviteId),
+            enter: () => inviteClient.connectToInvite(inviteId),
             reconnect: () => connection.connectToGame(hostId, inviteId, false),
             contextId: () => connection.getActiveContextSnapshot()?.contextId,
             home: () => transitionToHome(),
@@ -1008,9 +1010,10 @@ for (const [scenario, name] of [
       const errors = [];
       first.on("pageerror", (error) => errors.push(error.message));
       await first.evaluate(async (inviteId) => {
-        const { connection } = await import("/src/connection/connection.ts");
+        const { connection, inviteClient } =
+          await import("/src/connection/connection.ts");
         globalThis.testSessionConnection = connection;
-        connection.connectToInvite(inviteId);
+        inviteClient.connectToInvite(inviteId);
       }, inviteId);
       await first.waitForFunction(
         (inviteId) =>

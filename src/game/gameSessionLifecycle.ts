@@ -2,20 +2,19 @@ import type { Color } from "mons-rules";
 import type { BoardRenderer } from "./board";
 import type { RouteState } from "../navigation/routeState";
 import { INVALID_SNAPSHOT_ROUTE_ERROR } from "../session/sessionErrors";
-import type { GameConnectionPort } from "./gameConnectionPort";
+import type { GameClients } from "./gameConnectionPort";
 import { GameSessionState, type SessionControls } from "./gameSessionState";
 import type { subscribeToWagerState } from "./wagerState";
 
 interface SessionEffects {
   batch: <T>(work: () => T) => T;
   controls: SessionControls;
-  connection: Pick<
-    GameConnectionPort,
-    | "setupConnection"
-    | "signInIfNeededAndConnectToGame"
-    | "setWagerViewMatchId"
-    | "hasPendingInviteCreationFor"
+  connection: GameClients["connection"];
+  inviteClient: Pick<
+    GameClients["inviteClient"],
+    "hasPendingInviteCreationFor"
   >;
+  wagerClient: GameClients["wagerClient"];
   board: Pick<
     BoardRenderer,
     | "hasMonsBoardDisplayAnimationRunning"
@@ -57,7 +56,7 @@ export function createGameSessionLifecycle(
 
   function clearWagerView() {
     effects.setCurrentWagerMatch(null);
-    connection.setWagerViewMatchId(null);
+    effects.wagerClient.setWagerViewMatchId(null);
   }
 
   function startRoute(automatch: boolean) {
@@ -141,7 +140,7 @@ export function createGameSessionLifecycle(
         next?.mode === "invite" &&
         !next.autojoin &&
         !!next.inviteId &&
-        connection.hasPendingInviteCreationFor(next.inviteId);
+        effects.inviteClient.hasPendingInviteCreationFor(next.inviteId);
       const preserveAnimation = automatchTarget || manual;
 
       unsubscribe?.();
@@ -175,9 +174,10 @@ type SessionController = Pick<
   "start" | "dispose"
 >;
 
-export function createGameSessionHost<T extends SessionController>(
-  createController: (session: GameSessionState) => T,
-) {
+export function createGameSessionHost<
+  T extends SessionController,
+  Args extends unknown[],
+>(createController: (session: GameSessionState, ...dependencies: Args) => T) {
   let current: T | null = null;
 
   function disposeGameSession(next?: RouteState) {
@@ -190,10 +190,14 @@ export function createGameSessionHost<T extends SessionController>(
     route: RouteState,
     skipAutojoin = false,
     waitingInviteId?: string,
+    ...dependencies: Args
   ) {
     if (current)
       waitingInviteId = disposeGameSession(skipAutojoin ? undefined : route);
-    const controller = createController(new GameSessionState(route));
+    const controller = createController(
+      new GameSessionState(route),
+      ...dependencies,
+    );
     current = controller;
     try {
       controller.start(skipAutojoin, waitingInviteId);

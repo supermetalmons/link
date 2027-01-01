@@ -12,11 +12,55 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { startNavigationGamesPolling } from "../src/connection/navigationGamesPoller.ts";
 
+test("navigation reads and polls send a positive, bounded page size", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { navigationClient } = createTestConnection({
+    sessionAuth: createTestSessionAuth(createTestSessionUser("viewer")),
+  });
+  /** @type {Request[]} */
+  const requests = [];
+  /** @type {typeof fetch} */
+  const read = async (input, init) => {
+    requests.push(new Request(input, init));
+    return Response.json({
+      ok: true,
+      items: [],
+      nextCursor: null,
+      hasMore: false,
+    });
+  };
+  t.mock.method(globalThis, "fetch", read);
+  const nextBody = () => required(requests.shift()).json();
+  const update = t.mock.fn();
+  const stop = navigationClient.subscribeProfileGames(0.5, update);
+  t.after(stop);
+  for (const delay of [0, 5_000]) {
+    t.mock.timers.tick(delay);
+    await new Promise(setImmediate);
+    assert.deepEqual(await nextBody(), { limit: 40, cursor: null });
+  }
+  assert.equal(update.mock.callCount(), 2);
+  for (const [size, limit] of /** @type {const} */ ([
+    [0.5, 40],
+    [0, 40],
+    [-1, 40],
+    [NaN, 40],
+    [Infinity, 40],
+    [1, 1],
+    [3.9, 3],
+    [101, 100],
+  ])) {
+    await navigationClient.getProfileGamesPage(size);
+    assert.deepEqual(await nextBody(), { limit, cursor: null });
+  }
+  assert.equal(requests.length, 0);
+});
+
 test("navigation uses the current session and keeps an empty profile history empty", async (t) => {
   const user = (/** @type {string} */ uid) =>
     createTestSessionUser(uid, { getIdToken: async () => `token-${uid}` });
   const sessionAuth = createTestSessionAuth(user("first"));
-  const connection = createTestConnection({ sessionAuth });
+  const { navigationClient } = createTestConnection({ sessionAuth });
   const game = canonicalNavigationGame();
   /** @type {Request[]} */
   const requests = [];
@@ -35,9 +79,11 @@ test("navigation uses the current session and keeps an empty profile history emp
     });
   };
   t.mock.method(globalThis, "fetch", readHistory);
-  assert.deepEqual((await connection.getProfileGamesPage(10)).items, [game]);
+  assert.deepEqual((await navigationClient.getProfileGamesPage(10)).items, [
+    game,
+  ]);
   sessionAuth.emit(user("second"));
-  assert.deepEqual((await connection.getProfileGamesPage(10)).items, []);
+  assert.deepEqual((await navigationClient.getProfileGamesPage(10)).items, []);
   assert.deepEqual(
     requests.map((r) => r.headers.get("Authorization")),
     ["Bearer token-first", "Bearer token-second"],

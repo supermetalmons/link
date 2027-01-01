@@ -39,9 +39,11 @@ function automatchHarness() {
   let active = true;
   let profileCurrent = true;
   const flow = createAutomatchFlow(session, {
-    connection: {
+    automatchClient: {
       automatch: () => request.promise,
       cancelAutomatch: () => cancellation.promise,
+    },
+    inviteClient: {
       connectToAutomatch: (id) => events.push("connect:" + id),
     },
     getSessionGuard: () => () => active,

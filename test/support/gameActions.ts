@@ -102,7 +102,7 @@ export async function installGameStateProbe(page: Page) {
     const { getWagerState } = await import("/src/game/wagerState.ts");
     const { getRematchSeriesNavigatorItems } =
       await import("/src/game/gameController.ts");
-    const { connection } = await import("/src/connection/connection.ts");
+    const { matchClient } = await import("/src/connection/connection.ts");
     const { getLifecycleCounters } =
       await import("/src/lifecycle/lifecycleDiagnostics.ts");
     window.gameStateProbe = () => ({
@@ -113,7 +113,7 @@ export async function installGameStateProbe(page: Page) {
       selectedMatchId: getRematchSeriesNavigatorItems().find(
         (item) => item.isSelected,
       )?.matchId,
-      activeMatchId: connection.getActiveMatchId(),
+      activeMatchId: matchClient.getActiveMatchId(),
       counters: getLifecycleCounters(),
     });
   });

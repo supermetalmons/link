@@ -1,10 +1,5 @@
 import { storage } from "../utils/storage";
 import { notifyTutorialProgressSynced } from "../ui/controls/tutorialProgressPort";
-import {
-  updatePersistedCompletedProblems,
-  updatePersistedTutorialCompleted,
-} from "./tutorialPersistencePort";
-
 export type Problem = {
   id: string;
   icon: string;
@@ -176,53 +171,62 @@ export function getTutorialCompleted(): boolean {
   return storage.getTutorialCompleted(false);
 }
 
-export function markProblemCompleted(id: string): void {
-  const completed = getCompletedProblemIds();
-  if (!completed.has(id)) {
-    completed.add(id);
-    const allCompleted = Array.from(completed);
-    storage.setCompletedProblemIds(allCompleted);
-    updatePersistedCompletedProblems(allCompleted);
+export type TutorialProgress = ReturnType<typeof createTutorialProgress>;
 
-    if (allCompleted.length === problems.length && !getTutorialCompleted()) {
-      storage.setTutorialCompleted(true);
-      updatePersistedTutorialCompleted(true);
+export function createTutorialProgress(profiles: {
+  updateCompletedProblems(ids: string[]): void;
+  updateTutorialCompleted(completed: boolean): void;
+}) {
+  function markProblemCompleted(id: string): void {
+    const completed = getCompletedProblemIds();
+    if (!completed.has(id)) {
+      completed.add(id);
+      const allCompleted = Array.from(completed);
+      storage.setCompletedProblemIds(allCompleted);
+      profiles.updateCompletedProblems(allCompleted);
+
+      if (allCompleted.length === problems.length && !getTutorialCompleted()) {
+        storage.setTutorialCompleted(true);
+        profiles.updateTutorialCompleted(true);
+      }
     }
   }
-}
 
-export function syncTutorialProgress(
-  remoteCompletedProblemIds: string[],
-  remoteTutorialCompleted: boolean,
-) {
-  const localTutorialCompleted = getTutorialCompleted();
-  const localCompleted = getCompletedProblemIds();
-
-  if (
-    localTutorialCompleted &&
-    remoteTutorialCompleted &&
-    localCompleted.size === problems.length &&
-    remoteCompletedProblemIds.length === problems.length
+  function syncTutorialProgress(
+    remoteCompletedProblemIds: string[],
+    remoteTutorialCompleted: boolean,
   ) {
-    return;
+    const localTutorialCompleted = getTutorialCompleted();
+    const localCompleted = getCompletedProblemIds();
+
+    if (
+      localTutorialCompleted &&
+      remoteTutorialCompleted &&
+      localCompleted.size === problems.length &&
+      remoteCompletedProblemIds.length === problems.length
+    ) {
+      return;
+    }
+
+    const merged = new Set([...localCompleted, ...remoteCompletedProblemIds]);
+
+    const mergedArray = Array.from(merged);
+    const newTutorialCompleted =
+      localTutorialCompleted ||
+      remoteTutorialCompleted ||
+      merged.size === problems.length;
+
+    storage.setCompletedProblemIds(mergedArray);
+    storage.setTutorialCompleted(newTutorialCompleted);
+
+    if (merged.size !== remoteCompletedProblemIds.length) {
+      profiles.updateCompletedProblems(mergedArray);
+    }
+    if (newTutorialCompleted !== remoteTutorialCompleted) {
+      profiles.updateTutorialCompleted(newTutorialCompleted);
+    }
+    notifyTutorialProgressSynced();
   }
 
-  const merged = new Set([...localCompleted, ...remoteCompletedProblemIds]);
-
-  const mergedArray = Array.from(merged);
-  const newTutorialCompleted =
-    localTutorialCompleted ||
-    remoteTutorialCompleted ||
-    merged.size === problems.length;
-
-  storage.setCompletedProblemIds(mergedArray);
-  storage.setTutorialCompleted(newTutorialCompleted);
-
-  if (merged.size !== remoteCompletedProblemIds.length) {
-    updatePersistedCompletedProblems(mergedArray);
-  }
-  if (newTutorialCompleted !== remoteTutorialCompleted) {
-    updatePersistedTutorialCompleted(newTutorialCompleted);
-  }
-  notifyTutorialProgressSynced();
+  return { markProblemCompleted, syncTutorialProgress };
 }

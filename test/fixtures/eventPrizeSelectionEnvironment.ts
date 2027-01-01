@@ -24,7 +24,7 @@ export const environment = {
   participantClicks: [] as string[],
 };
 
-export const connection = {
+export const eventClient = {
   subscribeToEventPrizeSelections(
     eventId: string,
     update: Subscription["update"],
@@ -56,6 +56,9 @@ export const connection = {
     update(environment.event);
     return () => environment.eventListeners.delete(update);
   },
-  resolveProfileIds: async (ids: readonly string[]) => ids,
   syncEventState: async () => {},
 };
+export const profileClient = {
+  resolveProfileIds: async (ids: readonly string[]) => ids,
+};
+export const inviteClient = {};

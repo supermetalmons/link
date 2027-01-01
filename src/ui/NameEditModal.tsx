@@ -9,7 +9,7 @@ import {
   CancelButton,
   SaveButton,
 } from "./SharedModalComponents";
-import { connection } from "../connection/connection";
+import { profileClient } from "../connection/connection";
 import {
   USERNAME_MAX_LENGTH,
   USERNAME_VALIDATION_MESSAGES,
@@ -139,7 +139,7 @@ export const NameEditModal: React.FC<NameEditModalProps> = ({
     if (isValid && !isSubmitting) {
       setIsSubmitting(true);
 
-      connection
+      profileClient
         .editUsername(trimmed)
         .then((response) => {
           if (response.ok) {

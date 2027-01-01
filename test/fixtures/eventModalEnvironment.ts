@@ -48,7 +48,7 @@ const request = (kind: string, ...args: unknown[]): Promise<unknown> =>
     environment.requests.push({ kind, args, resolve, reject }),
   );
 
-export const connection = {
+export const eventClient = {
   subscribeToEvent(
     eventId: string,
     update: (event: EventRecord | null) => void,
@@ -79,10 +79,6 @@ export const connection = {
       subscription.active = false;
     };
   },
-  resolveProfileIds: (ids: readonly string[]) =>
-    environment.deferredCanonicalIds
-      ? request("canonical", ids)
-      : Promise.resolve(ids.map((id) => environment.canonicalIds[id] ?? id)),
   joinEvent: (id: string) => request("join", id),
   leaveEvent: (id: string) => request("leave", id),
   syncEventState: (id: string) => request("sync", id),
@@ -94,8 +90,16 @@ export const connection = {
     request("remove", id, profileId),
   disqualifyEventMatchWinners: (id: string, matchKey: string) =>
     request("disqualify", id, matchKey),
+};
+export const profileClient = {
+  resolveProfileIds: (ids: readonly string[]) =>
+    environment.deferredCanonicalIds
+      ? request("canonical", ids)
+      : Promise.resolve(ids.map((id) => environment.canonicalIds[id] ?? id)),
   getProfileById: (id: string) => request("profile", id),
   getProfileByLoginId: (id: string) => request("login", id),
+};
+export const inviteClient = {
   writeEventLinkToClipboard: (id: string, link?: string) => {
     if (id) environment.copies.push(link ?? getCurrentViewUrl());
   },
@@ -112,4 +116,4 @@ export const showShinyCard = async (profile: unknown, name: string) => {
 export const getStashedPlayerProfile = (id: string) =>
   environment.stashedProfiles[id];
 
-export const showsShinyCardSomewhere = false;
+export const isShinyCardVisible = () => false;

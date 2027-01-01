@@ -504,9 +504,9 @@ test("the actual session auth callback tears down participant and spectator reso
       didRecoverInviteReactions: () => undefined,
       didReceiveInviteReactionUpdate: () => undefined,
     };
-    const connection = createTestConnection(dependencies);
+    const { connection } = createTestConnection(dependencies);
     const live = activateTestMatch(connection, reactionContext(canWrite));
-    const wager = connection["wagerClient"];
+    const wager = connection.wagerClient;
     const finish = wager["beginWagerSnapshotMutation"](
       required(connection.getActiveContextSnapshot()),
     );
@@ -587,7 +587,7 @@ const roomSnapshot = (value = presentation(), reactions = {}) => ({
 /** @param {import("./fixtures/connection.mjs").TestConnectionServices} overrides */
 function spectatorTransport(overrides) {
   const context = reactionContext(false);
-  const connection = createTestConnection({
+  const { connection } = createTestConnection({
     sessionAuth: createTestSessionAuth(createTestSessionUser(context.loginUid)),
     ...overrides,
     console: { log: () => {}, ...overrides.console },

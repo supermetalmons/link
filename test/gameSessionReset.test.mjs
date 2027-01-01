@@ -114,15 +114,19 @@ function harness({
         };
       },
       onWagerChange: () => events.push(["wager-notify", id, wagerSnapshot]),
-      connection: {
+      wagerClient: {
         setWagerViewMatchId(id) {
           events.push(["wager-view", id]);
           subscriptions.forEach((listener) => listener(wagerSnapshot));
         },
+      },
+      connection: {
         setupConnection: (reconnect, target) =>
           events.push(["setup-connection", reconnect, target]),
         signInIfNeededAndConnectToGame: (id, autojoin) =>
           events.push(["connect", id, autojoin]),
+      },
+      inviteClient: {
         hasPendingInviteCreationFor: (id) => id === "next",
       },
       board: {

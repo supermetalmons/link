@@ -4,11 +4,6 @@ import { resetBoardRuntime } from "../game/board";
 import { connection } from "../connection/connection";
 import { resetWagerStore } from "../game/wagerState";
 import { resetMainGameLoadedState } from "../game/mainGameLoadState";
-import { inventory } from "../services/availableMaterials";
-import { resetNftCache } from "../services/nftCache";
-import { resetPlayerMetadataCaches } from "../utils/playerMetadataCache";
-import { resetEnsCache } from "../utils/ensResolver";
-import { resetLeaderboardCache } from "../ui/leaderboardCache";
 import { getLifecycleCounters } from "./lifecycleDiagnostics";
 import type { RouteState } from "../navigation/routeState";
 
@@ -46,9 +41,4 @@ export const teardownMatchScope = (nextRouteState?: RouteState) => {
 
 export const teardownProfileScope = () => {
   connection.detachFromProfileSession();
-  inventory.resetProfile();
-  resetNftCache();
-  resetPlayerMetadataCaches();
-  resetEnsCache();
-  resetLeaderboardCache();
 };

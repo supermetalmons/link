@@ -11,6 +11,8 @@ export type ReactionActionsOptions = {
 type ReactionRuntime = {
   connection: {
     createSessionGuard(): () => boolean;
+  };
+  matchClient: {
     sendVoiceReaction(reaction: Reaction): void;
   };
   getContext(): { isGameWithBot: boolean; puzzleMode: boolean };
@@ -36,6 +38,7 @@ export function createReactionActions(
   }: ReactionActionsOptions,
   {
     connection,
+    matchClient,
     getContext,
     newReactionOfKind,
     newStickerReaction,
@@ -64,7 +67,7 @@ export function createReactionActions(
         reply();
       }, botReplyDelayMs);
     } else if (!getContext().puzzleMode) {
-      connection.sendVoiceReaction(createNetworkReaction());
+      matchClient.sendVoiceReaction(createNetworkReaction());
       setDisabled(true);
       setMatchScopedTimeout(() => {
         setDisabled(false);

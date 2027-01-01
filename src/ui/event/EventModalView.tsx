@@ -17,7 +17,7 @@ import {
   didDismissSomethingWithOutsideTapJustNow,
   didNotDismissAnythingWithOutsideTapJustNow,
 } from "../controls/outsideTapState";
-import { showsShinyCardSomewhere } from "../shinyCardUiPort";
+import { isShinyCardVisible } from "../shinyCardUiPort";
 import {
   type ThirdPlaceMatchLayout,
   canRenderSymmetricalBracket,
@@ -609,7 +609,7 @@ const EventModal: React.FC = () => {
       typeof document !== "undefined" &&
       document.querySelector('[data-shiny-card="true"]') !== null;
     return (
-      showsShinyCardSomewhere ||
+      isShinyCardVisible() ||
       hasShinyCardElement ||
       !didNotDismissAnythingWithOutsideTapJustNow()
     );

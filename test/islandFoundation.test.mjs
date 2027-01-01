@@ -29,8 +29,8 @@ const {
   loadStoredMiningState,
   shouldShowMiningRock,
 } = await import("../src/island/miningState.ts");
-const { bindMiningConnection, getMiningConnection } =
-  await import("../src/island/miningConnectionPort.ts");
+const { createMiningClient } =
+  await import("../src/connection/miningClient.ts");
 const { getMonBoundsWidthFrac } = await import("../src/ui/island/layout.ts");
 
 /** @param {string | null} [lastRockDate] */
@@ -247,11 +247,27 @@ test("profile mining waits for the owner, copies pending data and discards other
   assert.deepEqual(store.readMining(), mining());
 });
 
-test("mining transport is provided through the typed local port", () => {
-  /** @type {Parameters<typeof bindMiningConnection>[0]} */
-  const port = {
-    mineRock: async () => ({ ok: true, mining: mining() }),
-  };
-  bindMiningConnection(port);
-  assert.strictEqual(getMiningConnection(), port);
+test("the mining client discards a result if the active profile changes before refresh", async () => {
+  let profileId = "first";
+  const client = createMiningClient({
+    sessionAuth: {
+      currentUser: {
+        uid: "login",
+        sessionId: "session",
+        generation: "user",
+        getIdToken: async () => "token",
+      },
+      isStoppedForLogout: false,
+    },
+    getLocalProfileId: () => profileId,
+    mineRockViaApi: async () => ({ ok: false, reason: "date-not-advanced" }),
+    getProfileByLoginIdViaApi: () =>
+      assert.fail("no profile read for a stale result"),
+    console: { error() {} },
+  });
+  const pending = client.mineRock("2026-09-16", mining().materials, () =>
+    assert.fail("unexpected refresh"),
+  );
+  profileId = "second";
+  await assert.rejects(pending, /authentication-changed/);
 });

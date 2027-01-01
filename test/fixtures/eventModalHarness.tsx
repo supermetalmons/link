@@ -34,7 +34,7 @@ import {
   getEventPrizeConfig,
   LEGACY_CORE_PRIZES_EVENT_ID,
 } from "@mons/shared/event-prizes";
-import { environment, connection } from "./eventModalEnvironment";
+import { environment, eventClient } from "./eventModalEnvironment";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let now = 1_000_000;
@@ -360,7 +360,7 @@ export const harness = {
       eventPrizeConfig: getEventPrizeConfig(LEGACY_CORE_PRIZES_EVENT_ID),
       isPrizeSelectionPending: () => false,
       togglePrizeSelection: (prizeId) => {
-        void connection.toggleEventPrizeSelection(id, prizeId);
+        void eventClient.toggleEventPrizeSelection(id, prizeId);
       },
       canManageDisqualifications: true,
       removableScheduledParticipants: [participant("p2")],

@@ -1,5 +1,5 @@
 import { updateEmojiAndAuraIfNeeded } from "../game/board";
-import { connection } from "./connection";
+import { connection, authClient } from "./connection";
 import { getOwnProfilePresentation } from "./ownProfileStore";
 import { applyVerifiedProfile } from "./verifiedProfile";
 import {
@@ -7,7 +7,6 @@ import {
   isCurrentLoginResponse,
 } from "../services/authApi";
 import { invalidateInitialIdentity } from "../services/initialIdentityBootstrap";
-import { handleFreshlySignedInProfileInGameIfNeeded } from "../game/gameController";
 import { getWatchOnlySnapshot } from "../game/gameControlsStore";
 import { PlayerProfile } from "../connection/connectionModels";
 import type { AuthProfileResponse } from "@mons/shared/auth";
@@ -19,7 +18,7 @@ import {
 } from "../session/logoutOrchestrator";
 
 export function handleLoginSuccess(res: AuthProfileResponse): boolean {
-  if (!connection.isCurrentAuthUser(res.uid) || !isCurrentLoginResponse(res)) {
+  if (!authClient.isCurrentAuthUser(res.uid) || !isCurrentLoginResponse(res)) {
     return false;
   }
   invalidateInitialIdentity();
@@ -76,6 +75,6 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
     );
   }
 
-  handleFreshlySignedInProfileInGameIfNeeded();
+  void connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
   return true;
 }

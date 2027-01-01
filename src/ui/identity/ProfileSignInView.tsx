@@ -8,7 +8,7 @@ import React, {
 import styled from "styled-components";
 import type { EmojiId } from "../../content/emojis";
 import { storage } from "../../utils/storage";
-import { connection } from "../../connection/connection";
+import { connection, authClient } from "../../connection/connection";
 import { getOwnProfilePresentation } from "../../connection/ownProfileStore";
 import { ModalOverlay, ModalPopup, ModalTitle } from "../SharedModalComponents";
 import { didDismissSomethingWithOutsideTapJustNow } from "../controls/outsideTapState";
@@ -34,7 +34,7 @@ import { defaultEarlyInputEventName, isMobile } from "../../utils/misc";
 import {
   hideShinyCard,
   showShinyCard,
-  showsShinyCardSomewhere,
+  isShinyCardVisible,
   updateShinyCardDisplayName,
 } from "../shinyCardUiPort";
 import { registerProfileTransientUiHandler } from "../uiSession";
@@ -353,7 +353,7 @@ const ProfileSignIn: React.FC<ProfileSignInProps> = ({ authState }) => {
     const isCurrent = () => {
       const button = signInButtonRef.current;
       return (
-        connection.isCurrentAuthUser(storage.getLoginId("")) &&
+        authClient.isCurrentAuthUser(storage.getLoginId("")) &&
         storage.getProfileId("") === profileId &&
         button?.isConnected === true &&
         button.textContent === expectedName
@@ -422,13 +422,13 @@ const ProfileSignIn: React.FC<ProfileSignInProps> = ({ authState }) => {
         return;
       }
 
-      if (isPlayerCardTrigger && showsShinyCardSomewhere) {
+      if (isPlayerCardTrigger && isShinyCardVisible()) {
         setIsOpen(false);
         return;
       }
 
       if (
-        (isOpen || showsShinyCardSomewhere) &&
+        (isOpen || isShinyCardVisible()) &&
         !isInsidePopover &&
         !isInsideShinyCard
       ) {
@@ -573,7 +573,7 @@ const ProfileSignIn: React.FC<ProfileSignInProps> = ({ authState }) => {
       isEditingName ||
       isLogoutConfirmOpen ||
       isSettingsOpen ||
-      showsShinyCardSomewhere
+      isShinyCardVisible()
     )
       didDismissSomethingWithOutsideTapJustNow();
     setIsOpen(false);

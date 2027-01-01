@@ -6,6 +6,7 @@ import React, {
   useState,
   startTransition,
 } from "react";
+import { miningClient } from "../../connection/connection";
 import { isMobile } from "../../utils/misc";
 import {
   computeAvailableCount,
@@ -4827,7 +4828,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
                           });
                           awaitingDropsRef.current = true;
                           const openedAt = overlayJustOpenedAtRef.current;
-                          const attempt = rocksMiningService.didBreakRock();
+                          const attempt =
+                            rocksMiningService.didBreakRock(miningClient);
                           requestAnimationFrame(async () => {
                             walkSuppressedUntilRef.current = Math.max(
                               walkSuppressedUntilRef.current,

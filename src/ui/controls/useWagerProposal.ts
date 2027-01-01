@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { AuthState } from "../../connection/authModels";
-import { connection } from "../../connection/connection";
+import { wagerClient } from "../../connection/connection";
 import type { MatchWagerState } from "../../connection/connectionModels";
 import {
   hasConfirmedWagerSnapshot,
@@ -120,7 +120,7 @@ export const useWagerProposal = ({
     dispatchControlsUi({ type: "dismissPopups", reaction: true });
     const material = wagerMaterial;
     const count = wagerCount;
-    connection.sendWagerProposal(material, count).catch(() => {});
+    wagerClient.sendWagerProposal(material, count).catch(() => {});
   }, [dispatchControlsUi, wagerReady, wagerCount, wagerMaterial]);
 
   const pickerProps: WagerPickerProps = {

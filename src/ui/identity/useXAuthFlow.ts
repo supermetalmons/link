@@ -4,7 +4,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react";
-import { connection } from "../../connection/connection";
+import { authClient } from "../../connection/connection";
 import { formatAuthCooldownErrorMessage } from "../../connection/authCooldownErrors";
 import { formatXAuthErrorMessage } from "../../connection/xAuthErrors";
 import {
@@ -32,7 +32,7 @@ export const useXAuthFlow = ({
       createXAuthFlowController({
         consentSource,
         dependencies: {
-          beginIntent: () => connection.beginAuthIntent("x"),
+          beginIntent: () => authClient.beginAuthIntent("x"),
           startRedirect: startXRedirectAuth,
           isRedirectStartedError: isXRedirectStartedError,
           formatError: (error, source) =>

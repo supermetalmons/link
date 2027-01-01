@@ -317,7 +317,9 @@ export function harness({
     observed: [string, string][];
     waiting: boolean[];
     channels: InviteMetadataChannel[];
-    metadata: ReturnType<Connection["getRematchSeriesDescriptor"]>[];
+    metadata: ReturnType<
+      Connection["matchClient"]["getRematchSeriesDescriptor"]
+    >[];
     errors: (unknown[] | string)[];
     wagerReads: Read[];
     wagerChannels: InviteWagersChannel[];
@@ -591,7 +593,7 @@ export function harness({
       events.ui.push("waiting");
     },
     didUpdateRematchSeriesMetadata: () => {
-      events.metadata.push(instance.getRematchSeriesDescriptor());
+      events.metadata.push(instance.matchClient.getRematchSeriesDescriptor());
       onMetadata?.(instance);
     },
     didReceiveRematchesSeriesEndIndicator: () => events.ui.push("ended"),
@@ -705,11 +707,13 @@ export function harness({
     },
     async startInvite() {
       const created = await new Promise<boolean>((resolve) =>
-        instance.didClickInviteButton(resolve),
+        connection.inviteClient.didClickInviteButton(resolve),
       );
       assert.equal(created, true);
       assert.equal(
-        instance.hasPendingInviteCreationFor(initial.snapshot.inviteId),
+        connection.inviteClient.hasPendingInviteCreationFor(
+          initial.snapshot.inviteId,
+        ),
         true,
       );
     },
@@ -720,7 +724,9 @@ export function harness({
     currentMatch() {
       const active = instance.getActiveContextSnapshot();
       if (!active) return null;
-      const pair = instance.getCachedHistoricalMatchPair(active.matchId);
+      const pair = instance.matchClient.getCachedHistoricalMatchPair(
+        active.matchId,
+      );
       return active.role === "host" ? pair?.hostMatch : pair?.guestMatch;
     },
     authChange: (user: Parameters<typeof sessionUser>[0] | null) => {

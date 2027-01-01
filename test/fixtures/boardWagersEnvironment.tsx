@@ -109,7 +109,7 @@ export const setWagerSlotLayouts = (
 };
 export const openBoardPlayerInfoProfile = () => {};
 export const applyInviteBotButtonLayout = () => {};
-export const connection = Object.fromEntries(
+export const wagerClient = Object.fromEntries(
   ["cancelWagerProposal", "declineWagerProposal", "acceptWagerProposal"].map(
     (name) => [
       name,

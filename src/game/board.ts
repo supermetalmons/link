@@ -11,9 +11,10 @@ import {
 } from "../content/boardStyles";
 import { bindBoardReactionMetadataApi } from "../ui/controls/boardReactionPort";
 import { updateShinyCardRatings } from "../ui/shinyCardUiPort";
-import { updatePlayerMetadataWithProfile } from "../utils/playerMetadata";
+import type { PlayerMetadataUpdater } from "../utils/playerMetadata";
 import { storage } from "../utils/storage";
 import { animatedMonsEnabled, setAnimatedMonsPreference } from "./boardImages";
+import type { BoardClients } from "./gameConnectionPort";
 import { createRenderer } from "./boardRenderer";
 import type { WagerSlotLayoutMap } from "./boardWagerModels";
 import type { WaitingFrame } from "./boardWaitingAnimation";
@@ -27,6 +28,7 @@ let wagerHandler: Parameters<BoardRenderer["setWagerRenderHandler"]>[0] = null;
 let initialLayoutRevision = 1;
 
 export function createBoardRenderer(
+  clients: BoardClients,
   inviteId: string | null = null,
 ): BoardRenderer {
   active?.dispose();
@@ -34,6 +36,8 @@ export function createBoardRenderer(
     waitingHandoff?.inviteId === inviteId ? waitingHandoff.frame : null;
   waitingHandoff = null;
   const renderer = createRenderer({
+    matchClient: clients.matchClient,
+    updatePlayerMetadataWithProfile: clients.updatePlayerMetadataWithProfile,
     waitingFrame,
     initialLayoutRevision,
     onDispose(target, frame, nextRevision) {
@@ -100,6 +104,7 @@ bindBoardColorChangeHandler(() => active?.didToggleBoardColors());
 export function setupLoggedInPlayerProfile(
   profile: PlayerProfile,
   loginId: string,
+  updatePlayerMetadataWithProfile: PlayerMetadataUpdater,
 ) {
   if (gameInputRuntime.isWatchOnly) return;
   const renderer = active;

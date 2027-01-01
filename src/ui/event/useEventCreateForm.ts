@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { EventTelegramAnnouncements } from "@mons/shared/events";
-import { createProfileEvent } from "../profileSurfaceDataPort";
+import type { EventClient } from "../../connection/eventClient";
 import {
   getEventModalState,
   openEventModal,
@@ -19,7 +19,10 @@ const getDefaultAnnouncements = (): EventTelegramAnnouncements => ({
   results: false,
 });
 
-export const useEventCreateForm = (onCreateStarted: () => void) => {
+export const useEventCreateForm = (
+  eventClient: Pick<EventClient, "createEvent">,
+  onCreateStarted: () => void,
+) => {
   const [schedule, setSchedule] = useState<EventScheduleFields>(() => {
     const defaults = getDefaultScheduledDateTimeInput();
     return {
@@ -96,10 +99,11 @@ export const useEventCreateForm = (onCreateStarted: () => void) => {
     setIsCreatingEvent(true);
     onCreateStarted();
     openEventModalPendingCreate();
-    void createProfileEvent(validation.schedule, {
-      isSundayMons,
-      telegramAnnouncements,
-    })
+    void eventClient
+      .createEvent(validation.schedule, {
+        isSundayMons,
+        telegramAnnouncements,
+      })
       .then((result) => {
         if (!result.ok || !result.eventId) {
           setEventModalPendingCreateError("Failed to create event.");
@@ -127,7 +131,13 @@ export const useEventCreateForm = (onCreateStarted: () => void) => {
           setIsCreatingEvent(false);
         }
       });
-  }, [isSundayMons, onCreateStarted, schedule, telegramAnnouncements]);
+  }, [
+    eventClient,
+    isSundayMons,
+    onCreateStarted,
+    schedule,
+    telegramAnnouncements,
+  ]);
 
   return {
     schedule,

@@ -13,16 +13,37 @@ import {
   solAddressesForUids,
   usernamesForUids,
 } from "./playerMetadataCache";
-import {
-  acceptOwnLookup,
-  createPlayerMetadataSessionGuard,
-  getPlayerProfileByLoginId,
-  isPlayerMetadataWatchOnly,
-  syncPlayerMiningState,
-  syncPlayerTutorialProgress,
-  updatePlayerEmojiAndAura,
-  updatePlayerProfileDisplayName,
-} from "./playerMetadataRuntimePort";
+import type { MiningRead } from "../island/miningRevision";
+
+type PlayerMetadataRuntime = {
+  createSessionGuard(): () => boolean;
+  profileClient: {
+    getProfileByLoginId(
+      loginId: string,
+      beforeSend?: () => void,
+    ): Promise<PlayerProfile>;
+  };
+  acceptOwnLookup?(profile: PlayerProfile): PlayerProfile | undefined;
+  updateEmojiAndAuraIfNeeded(
+    emojiId: number,
+    aura: Aura | undefined,
+    isOpponentSide: boolean,
+  ): void;
+  isWatchOnly(): boolean;
+  updateProfileDisplayName(
+    username: string | null,
+    ethAddress: string | null,
+    solAddress: string | null,
+  ): void;
+  syncTutorialProgress(
+    completedProblemIds: string[],
+    isTutorialCompleted: boolean,
+  ): void;
+  syncOwnProfileMiningState(
+    profile: PlayerProfile,
+    readRevision: MiningRead,
+  ): void;
+};
 
 export { resetPlayerMetadataCaches } from "./playerMetadataCache";
 
@@ -73,135 +94,146 @@ export function getStashedPlayerEthAddress(uid: string) {
   return ethAddressesForUids[uid];
 }
 
-export function updatePlayerMetadataWithProfile(
-  profile: PlayerProfile,
-  loginId: string,
-  own: boolean,
-  onSuccess: () => void,
-) {
-  const sessionGuard = createPlayerMetadataSessionGuard();
-  usernamesForUids[loginId] = profile.username ?? "";
-  const ethAddress = profile.eth ?? "";
-  const solAddress = profile.sol ?? "";
-  const previousProfileId = profilesForUids[loginId]?.id;
-  if (
-    previousProfileId !== profile.id ||
-    ethAddressesForUids[loginId] !== ethAddress
-  )
-    delete ensForUids[loginId];
-  if (ethAddress) {
-    ethAddressesForUids[loginId] = ethAddress;
-  } else {
-    delete ethAddressesForUids[loginId];
-  }
-  if (solAddress) {
-    solAddressesForUids[loginId] = solAddress;
-  } else {
-    delete solAddressesForUids[loginId];
-  }
+export type PlayerMetadataUpdater = ReturnType<
+  typeof createPlayerMetadataUpdater
+>;
 
-  if (ethAddress && !ensForUids[loginId] && !usernamesForUids[loginId]) {
-    fetch(`https://api.ensideas.com/ens/resolve/${ethAddress}`)
-      .then((response) => {
-        if (response.ok) {
-          return response.json();
-        }
-        return null;
-      })
-      .then((data: unknown) => {
-        if (
-          !sessionGuard() ||
-          ethAddressesForUids[loginId] !== ethAddress ||
-          (profilesForUids[loginId] &&
-            profilesForUids[loginId].id !== profile.id)
-        ) {
-          return;
-        }
-        const ens = decodeEnsProfile(data);
-        if (ens) {
-          ensForUids[loginId] = ens;
-          onSuccess();
-        }
-      })
-      .catch(() => {});
-  }
+export function createPlayerMetadataUpdater(runtime: PlayerMetadataRuntime) {
+  return function updatePlayerMetadataWithProfile(
+    profile: PlayerProfile,
+    loginId: string,
+    own: boolean,
+    onSuccess: () => void,
+  ) {
+    const sessionGuard = runtime.createSessionGuard();
+    usernamesForUids[loginId] = profile.username ?? "";
+    const ethAddress = profile.eth ?? "";
+    const solAddress = profile.sol ?? "";
+    const previousProfileId = profilesForUids[loginId]?.id;
+    if (
+      previousProfileId !== profile.id ||
+      ethAddressesForUids[loginId] !== ethAddress
+    )
+      delete ensForUids[loginId];
+    if (ethAddress) {
+      ethAddressesForUids[loginId] = ethAddress;
+    } else {
+      delete ethAddressesForUids[loginId];
+    }
+    if (solAddress) {
+      solAddressesForUids[loginId] = solAddress;
+    } else {
+      delete solAddressesForUids[loginId];
+    }
 
-  if (profile.rating !== undefined && profile.nonce !== undefined) {
-    profilesForUids[loginId] = profile;
-    onSuccess();
-  } else {
-    const cosmeticBaselines = own
-      ? createProfileCosmeticWrites(profile).map((field) => {
-          try {
-            return field.read();
-          } catch {
-            return undefined;
+    if (ethAddress && !ensForUids[loginId] && !usernamesForUids[loginId]) {
+      fetch(`https://api.ensideas.com/ens/resolve/${ethAddress}`)
+        .then((response) => {
+          if (response.ok) {
+            return response.json();
+          }
+          return null;
+        })
+        .then((data: unknown) => {
+          if (
+            !sessionGuard() ||
+            ethAddressesForUids[loginId] !== ethAddress ||
+            (profilesForUids[loginId] &&
+              profilesForUids[loginId].id !== profile.id)
+          ) {
+            return;
+          }
+          const ens = decodeEnsProfile(data);
+          if (ens) {
+            ensForUids[loginId] = ens;
+            onSuccess();
           }
         })
-      : [];
-    const { reconcile } = captureRatingRead();
-    let readRevision = nextMiningRevision();
-    getPlayerProfileByLoginId(loginId, () => {
-      readRevision = nextMiningRevision();
-    })
-      .then((fetched) => {
-        const currentProfileId = profilesForUids[loginId]?.id;
-        if (
-          !sessionGuard() ||
-          (currentProfileId !== previousProfileId &&
-            currentProfileId !== fetched.id)
-        ) {
-          return;
-        }
-        const { value } = reconcile(fetched);
-        const accepted = own ? acceptOwnLookup(value) : undefined;
-        const profile = accepted ?? value;
-        profilesForUids[loginId] = profile;
-        if (accepted) usernamesForUids[loginId] = profile.username ?? "";
-        if (profile.emoji !== undefined && own) {
-          syncPlayerTutorialProgress(
-            profile.completedProblemIds ?? [],
-            profile.isTutorialCompleted ?? false,
-          );
-          if (!accepted) {
-            storage.setPlayerEmojiId(profile.emoji);
-            storage.setPlayerEmojiAura(profile.aura ?? "none");
-            storage.setUsername(profile.username ?? "");
-          }
-          storage.setPlayerRating(profile.rating ?? 1500);
-          storage.setPlayerNonce(profile.nonce ?? -1);
-          if (profile.totalManaPoints !== undefined) {
-            storage.setPlayerTotalManaPoints(profile.totalManaPoints ?? 0);
-          }
-          const snapshot = profileRatingSnapshot(profile);
-          if (snapshot) {
+        .catch(() => {});
+    }
+
+    if (profile.rating !== undefined && profile.nonce !== undefined) {
+      profilesForUids[loginId] = profile;
+      onSuccess();
+    } else {
+      const cosmeticBaselines = own
+        ? createProfileCosmeticWrites(profile).map((field) => {
             try {
-              storage.setPlayerRatingSnapshot(snapshot);
-            } catch {}
-          }
-
-          syncPlayerMiningState(profile, readRevision);
-          if (accepted) return onSuccess();
-          createProfileCosmeticWrites(profile).forEach((field, index) => {
-            const baseline = cosmeticBaselines[index];
-            if (baseline !== undefined && field.read() === baseline) {
-              field.write();
+              return field.read();
+            } catch {
+              return undefined;
             }
-          });
-
-          updatePlayerProfileDisplayName(
-            profile.username ?? "",
-            storage.getEthAddress(""),
-            storage.getSolAddress(""),
-          );
-          if (!isPlayerMetadataWatchOnly()) {
-            updatePlayerEmojiAndAura(profile.emoji, profile.aura, false);
+          })
+        : [];
+      const { reconcile } = captureRatingRead();
+      let readRevision = nextMiningRevision();
+      runtime.profileClient
+        .getProfileByLoginId(loginId, () => {
+          readRevision = nextMiningRevision();
+        })
+        .then((fetched) => {
+          const currentProfileId = profilesForUids[loginId]?.id;
+          if (
+            !sessionGuard() ||
+            (currentProfileId !== previousProfileId &&
+              currentProfileId !== fetched.id)
+          ) {
+            return;
           }
-        }
-        onSuccess();
-      })
-      .catch(() => {});
-  }
+          const { value } = reconcile(fetched);
+          const accepted = own ? runtime.acceptOwnLookup?.(value) : undefined;
+          const profile = accepted ?? value;
+          profilesForUids[loginId] = profile;
+          if (accepted) usernamesForUids[loginId] = profile.username ?? "";
+          if (profile.emoji !== undefined && own) {
+            runtime.syncTutorialProgress(
+              profile.completedProblemIds ?? [],
+              profile.isTutorialCompleted ?? false,
+            );
+            if (!accepted) {
+              storage.setPlayerEmojiId(profile.emoji);
+              storage.setPlayerEmojiAura(profile.aura ?? "none");
+              storage.setUsername(profile.username ?? "");
+            }
+            storage.setPlayerRating(profile.rating ?? 1500);
+            storage.setPlayerNonce(profile.nonce ?? -1);
+            if (profile.totalManaPoints !== undefined) {
+              storage.setPlayerTotalManaPoints(profile.totalManaPoints ?? 0);
+            }
+            const snapshot = profileRatingSnapshot(profile);
+            if (snapshot) {
+              try {
+                storage.setPlayerRatingSnapshot(snapshot);
+              } catch {}
+            }
+
+            runtime.syncOwnProfileMiningState(profile, readRevision);
+            if (accepted) return onSuccess();
+            createProfileCosmeticWrites(profile).forEach((field, index) => {
+              const baseline = cosmeticBaselines[index];
+              if (baseline !== undefined && field.read() === baseline) {
+                field.write();
+              }
+            });
+
+            runtime.updateProfileDisplayName(
+              profile.username ?? "",
+              storage.getEthAddress(""),
+              storage.getSolAddress(""),
+            );
+            if (!runtime.isWatchOnly()) {
+              runtime.updateEmojiAndAuraIfNeeded(
+                profile.emoji,
+                profile.aura,
+                false,
+              );
+            }
+          }
+          onSuccess();
+        })
+        .catch(() => {});
+    }
+  };
 }
 
 export function getEnsNameForUid(uid: string): string | undefined {

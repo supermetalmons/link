@@ -60,8 +60,6 @@ test("only a successful retry produces collectible drops", async (t) => {
   const page = await open(t);
   const result = await page.evaluate(async () => {
     const { inventory } = await import("/src/services/availableMaterials.ts");
-    const { bindMiningConnection } =
-      await import("/src/island/miningConnectionPort.ts");
     const { rocksMiningService } =
       await import("/src/services/rocksMiningService.ts");
     inventory.hydrate(
@@ -69,16 +67,17 @@ test("only a successful retry produces collectible drops", async (t) => {
       inventory.beginRead(),
     );
     let offline = true;
-    bindMiningConnection({
+    /** @satisfies {import("/src/connection/miningClient.ts").MiningClient} */
+    const miningClient = {
       mineRock: async (date, materials) => {
         if (offline) throw new Error("offline");
         return { ok: true, mining: { lastRockDate: date, materials } };
       },
-    });
-    const failed = await rocksMiningService.didBreakRock().drops;
+    };
+    const failed = await rocksMiningService.didBreakRock(miningClient).drops;
     const retryable = rocksMiningService.shouldShowRock();
     offline = false;
-    const earned = await rocksMiningService.didBreakRock().drops;
+    const earned = await rocksMiningService.didBreakRock(miningClient).drops;
     return {
       failed,
       retryable,
@@ -108,18 +107,17 @@ test("confirmed drops survive reload when another tab polls during mining", asyn
   await other.evaluate(poll);
   const mine = await page.evaluateHandle(async () => {
     const { inventory } = await import("/src/services/availableMaterials.ts");
-    const { bindMiningConnection } =
-      await import("/src/island/miningConnectionPort.ts");
     const { rocksMiningService } =
       await import("/src/services/rocksMiningService.ts");
     const gate = Promise.withResolvers();
-    bindMiningConnection({
+    /** @satisfies {import("/src/connection/miningClient.ts").MiningClient} */
+    const miningClient = {
       mineRock: async (date, materials) => {
         await gate.promise;
         return { ok: true, mining: { lastRockDate: date, materials } };
       },
-    });
-    const { date, delta } = rocksMiningService.didBreakRock();
+    };
+    const { date, delta } = rocksMiningService.didBreakRock(miningClient);
     return async () => {
       gate.resolve(undefined);
       await inventory.getPendingMine("first");

@@ -30,7 +30,7 @@ registerTypeScriptTestHooks();
  * @typedef {import("@mons/shared/profiles").PlayerProfile} Profile
  * @typedef {import("@mons/shared/match-sync").MatchSyncSnapshot} Snapshot
  * @typedef {import("../src/connection/connectionModels.ts").LiveMatchUpdate} LiveMatchUpdate
- * @typedef {LiveMatchUpdate & {cached: ReturnType<SourceConnection["getCachedHistoricalMatchPair"]>; isActive(): boolean}} Delivery
+ * @typedef {LiveMatchUpdate & {cached: ReturnType<SourceConnection["matchClient"]["getCachedHistoricalMatchPair"]>; isActive(): boolean}} Delivery
  * @typedef {ConstructorParameters<typeof import("../src/connection/matchSyncChannel.ts").MatchSyncChannel>[0]} ChannelDependencies
  * @typedef {{dependencies: ChannelDependencies; signal: AbortSignal; stops: number; refreshes: number; stop(): void; refresh(): void; emit(value: Snapshot): void}} ChannelProbe
  */
@@ -117,7 +117,7 @@ function harness({
       assert.ok(isActive());
       deliveries.push({
         ...update,
-        cached: connection.getCachedHistoricalMatchPair(
+        cached: connection.matchClient.getCachedHistoricalMatchPair(
           update.snapshot.matchId,
         ),
         isActive,
@@ -194,7 +194,7 @@ function harness({
     },
   });
   connection = fixture.instance;
-  connection["getPlayerProfileWithRetry"] = (uid, isCurrent) => {
+  fixture.profileClient.getPlayerProfileWithRetry = (uid, isCurrent) => {
     profileReads.push({ uid, isCurrent });
     return profile
       ? profile(uid)
@@ -490,7 +490,7 @@ for (const when of ["before", "after"]) {
     h.board.observe(["guest"], snapshot());
     const channel = required(h.channels[0]);
     const guestMatch = match("black", { status: "surrendered" });
-    assert.equal(h.connection.canSendMove("invite"), true);
+    assert.equal(h.connection.matchClient.canSendMove("invite"), true);
     channel.emit(snapshot({ revision: 2, hostMatch: null, guestMatch }));
     assert.equal(h.board.awaitingResult, true);
     if (when === "before") h.emitAuth("login");
@@ -499,14 +499,14 @@ for (const when of ["before", "after"]) {
     if (when === "after") h.emitAuth("login");
     assert.equal(h.board.awaitingResult, false);
     assert.equal(h.board.player("guest")?.status, "surrendered");
-    assert.equal(h.connection.canSendMove("invite"), false);
-    h.connection.sendMove(
+    assert.equal(h.connection.matchClient.canSendMove("invite"), false);
+    h.connection.matchClient.sendMove(
       firstWhiteMove,
       whiteOpening([firstWhiteMove]).fen,
       "invite",
     );
     assert.equal(h.journal.hasPendingMoves, false);
-    assert.equal(h.connection.surrender(), false);
+    assert.equal(h.connection.matchClient.surrender(), false);
   });
 }
 
@@ -788,13 +788,13 @@ test("manual repair redelivers a stalled pair once and cannot outlive its board"
   h.board.observe(["guest"], final);
   const channel = required(h.channels[0]);
   const { onRepairStalled, onSnapshot } = channel.dependencies;
-  h.connection.retryMatchResult();
+  h.connection.matchClient.retryMatchResult();
   assert.equal(channel.refreshes, 0);
   required(onRepairStalled)(true);
-  assert.equal(h.connection.isAwaitingMatchResult(), true);
+  assert.equal(h.connection.matchClient.isAwaitingMatchResult(), true);
   assert.equal(h.board.canSend("invite"), false);
-  h.connection.retryMatchResult();
-  h.connection.retryMatchResult();
+  h.connection.matchClient.retryMatchResult();
+  h.connection.matchClient.retryMatchResult();
   assert.equal(channel.refreshes, 1);
   onSnapshot(final);
   assert.equal(h.deliveries.length, 1);
@@ -803,7 +803,7 @@ test("manual repair redelivers a stalled pair once and cannot outlive its board"
   required(onRepairStalled)(true);
   h.board.stop();
   required(onRepairStalled)(true);
-  h.connection.retryMatchResult();
+  h.connection.matchClient.retryMatchResult();
   assert.equal(channel.refreshes, 1);
   assert.deepEqual(stalled, [true, false, true, false]);
 });
@@ -869,7 +869,10 @@ test("null actors remain absent and later records hydrate without inventing move
   h.board.observe(["guest"]);
   required(h.channels[0]).emit(snapshot({ hostMatch: null, guestMatch: null }));
   assert.equal(h.deliveries.length, 0);
-  assert.equal(h.connection.getCachedHistoricalMatchPair("invite"), null);
+  assert.equal(
+    h.connection.matchClient.getCachedHistoricalMatchPair("invite"),
+    null,
+  );
   required(h.channels[0]).emit(snapshot({ revision: 2, guestMatch: null }));
   assert.equal(h.deliveries.length, 1);
   assert.equal(required(required(h.deliveries[0]).cached).guestMatch, null);
@@ -953,7 +956,10 @@ test("spectator rematch navigation replaces the channel and ignores all old matc
   h.board.observe(["guest"]);
   const previous = h.channels[0];
   required(previous).emit(snapshot());
-  assert.equal(h.connection.tryNavigateWatchOnlyToLatestApprovedMatch(), true);
+  assert.equal(
+    h.connection.matchClient.tryNavigateWatchOnlyToLatestApprovedMatch(),
+    true,
+  );
   const rematchBoard = required(h.currentBoard());
   assert.notEqual(rematchBoard, h.board);
   assert.equal(required(previous).stops, 1);
@@ -1004,16 +1010,20 @@ test("navigation invalidates the entire pair during delivery", () => {
 test("the connection and its original wager and event clients follow the same auth session", () => {
   const login = createTestSessionUser("login");
   const sessionAuth = createTestSessionAuth(login);
-  const connection = createTestConnection({
+  const {
+    connection,
+    authClient,
+    eventClient: events,
+    wagerClient,
+  } = createTestConnection({
     sessionAuth,
     incrementLifecycleCounter() {},
     decrementLifecycleCounter() {},
   });
-  const wagerAuth = connection["wagerClient"]["dependencies"].auth;
-  const events = connection["eventClient"];
+  const wagerAuth = wagerClient["dependencies"].auth;
   assert.equal(wagerAuth, sessionAuth);
   assert.equal(events["eventAuthUser"], login);
-  assert.equal(connection.isCurrentAuthUser(login.uid), true);
+  assert.equal(authClient.isCurrentAuthUser(login.uid), true);
 
   /** @type {Array<string | null>} */
   const changes = [];
@@ -1023,14 +1033,14 @@ test("the connection and its original wager and event clients follow the same au
   const replacement = createTestSessionUser("other");
   sessionAuth.emit(replacement);
   assert.deepEqual(changes, [replacement.uid]);
-  assert.equal(connection.isCurrentAuthUser(replacement.uid), true);
+  assert.equal(authClient.isCurrentAuthUser(replacement.uid), true);
   assert.equal(wagerAuth.currentUser, replacement);
   assert.equal(events["eventAuthUser"], replacement);
 
   unsubscribe();
   sessionAuth.emit(null);
   assert.deepEqual(changes, [replacement.uid]);
-  assert.equal(connection.isCurrentAuthUser(replacement.uid), false);
+  assert.equal(authClient.isCurrentAuthUser(replacement.uid), false);
   assert.equal(wagerAuth.currentUser, null);
   assert.equal(events["eventAuthUser"], null);
 });

@@ -5,6 +5,8 @@ import React, {
   useRef,
   useCallback,
 } from "react";
+import type { EventClient } from "../connection/eventClient";
+import type { ProfileClient } from "../connection/profileClient";
 import { logoBase64 } from "../content/uiAssets";
 import {
   didDismissSomethingWithOutsideTapJustNow,
@@ -28,7 +30,7 @@ import { setAnimatedMonsEnabled } from "./mainMenuRuntimePort";
 import { useOwnUsername } from "./identity/useOwnUsername";
 import { closeProfilePopupIfAny } from "./identity/profileUiPort";
 import { FaTelegramPlane, FaUniversity } from "react-icons/fa";
-import { showsShinyCardSomewhere } from "./shinyCardUiPort";
+import { isShinyCardVisible } from "./shinyCardUiPort";
 import {
   MINING_MATERIAL_NAMES,
   MiningMaterialName,
@@ -547,7 +549,11 @@ bindMenuControlsApi({
   hasMainMenuPopupsVisible,
 });
 
-const MainMenu: React.FC = () => {
+type MainMenuProps = {
+  profileClient: Pick<ProfileClient, "getLeaderboard">;
+  eventClient: Pick<EventClient, "createEvent">;
+};
+const MainMenu: React.FC<MainMenuProps> = ({ eventClient, profileClient }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [clickCount, setClickCount] = useState(0);
   const [showExperimental, setShowExperimental] = useState(false);
@@ -555,7 +561,10 @@ const MainMenu: React.FC = () => {
     setIsMenuOpen(false);
     setShowExperimental(false);
   }, []);
-  const eventCreateForm = useEventCreateForm(handleEventCreateStarted);
+  const eventCreateForm = useEventCreateForm(
+    eventClient,
+    handleEventCreateStarted,
+  );
 
   const [areAnimatedMonsEnabled, setAreAnimatedMonsEnabled] = useState<boolean>(
     storage.getIsExperimentingWithSprites(false),
@@ -757,8 +766,7 @@ const MainMenu: React.FC = () => {
       const targetElement =
         target instanceof Element ? target : target.parentElement;
       const shouldKeepVisibleWhenShinyCardIsBeingDismissed = isMobile
-        ? showsShinyCardSomewhere ||
-          !didNotDismissAnythingWithOutsideTapJustNow()
+        ? isShinyCardVisible() || !didNotDismissAnythingWithOutsideTapJustNow()
         : false;
       if (
         !shouldKeepVisibleWhenShinyCardIsBeingDismissed &&
@@ -921,6 +929,7 @@ const MainMenu: React.FC = () => {
                   })}
                 </LeaderboardTypeSelector>
                 <Leaderboard
+                  profileClient={profileClient}
                   show={isMenuOpen}
                   leaderboardType={leaderboardType}
                 />

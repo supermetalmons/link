@@ -319,7 +319,7 @@ for (const [first, higherCounters] of /** @type {const} */ ([
     /** @type {PromiseWithResolvers<Response>} */
     const release = Promise.withResolvers();
     const h = make({ bootstrap: null, fetch: () => identity.promise });
-    const connection = createTestConnection({
+    const { profileClient } = createTestConnection({
       sessionAuth: createTestSessionAuth(h.user),
     });
     const fetch = t.mock.method(globalThis, "fetch", () => release.promise);
@@ -328,7 +328,7 @@ for (const [first, higherCounters] of /** @type {const} */ ([
       await new Promise(setImmediate);
       assert.equal(h.counts().reads, 1);
     }
-    const leaderboard = connection.getLeaderboard();
+    const leaderboard = profileClient.getLeaderboard();
     await new Promise(setImmediate);
     assert.equal(fetch.mock.callCount(), 1);
     const pending = h.helper.read();

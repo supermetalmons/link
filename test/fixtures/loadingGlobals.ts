@@ -92,7 +92,8 @@ export function loadingConnectionInternals(
 ) {
   const context = connection.getActiveContextSnapshot();
   const pair =
-    context && connection.getCachedHistoricalMatchPair(context.matchId);
+    context &&
+    connection.matchClient.getCachedHistoricalMatchPair(context.matchId);
   const match =
     context?.role === "host"
       ? pair?.hostMatch

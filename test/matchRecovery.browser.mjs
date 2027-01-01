@@ -800,13 +800,11 @@ test(
           .getByRole("button", { name: "Resign", exact: true })
           .waitFor();
         const refreshes = await page.evaluateHandle(async () => {
-          const { connection } = await import("/src/connection/connection.ts");
+          const { eventClient, navigationClient } =
+            await import("/src/connection/connection.ts");
           const calls = { events: /** @type {string[]} */ ([]), navigation: 0 };
-          connection["eventClient"].refreshAfterMatch = (id) =>
-            calls.events.push(id);
-          connection["navigationGamesRefreshListeners"].add(
-            () => calls.navigation++,
-          );
+          eventClient.refreshAfterMatch = (id) => calls.events.push(id);
+          navigationClient.addInvalidationListener(() => calls.navigation++);
           return calls;
         });
         const repair = await holdMatchRepair(page);
@@ -1254,9 +1252,9 @@ test(
         const waitForMoves = (/** @type {boolean} */ enabled) =>
           page.waitForFunction(
             async ({ inviteId, enabled }) => {
-              const { connection } =
+              const { matchClient } =
                 await import("/src/connection/connection.ts");
-              return connection.canSendMove(inviteId) === enabled;
+              return matchClient.canSendMove(inviteId) === enabled;
             },
             { inviteId, enabled },
           );
@@ -2260,9 +2258,9 @@ test(
         try {
           assert.equal(
             await page.evaluate(async (id) => {
-              const { connection } =
+              const { matchClient } =
                 await import("/src/connection/connection.ts");
-              return connection.canSendMove(id);
+              return matchClient.canSendMove(id);
             }, inviteId),
             false,
           );
@@ -2271,9 +2269,9 @@ test(
         }
         await page.waitForFunction(
           async (id) => {
-            const { connection } =
+            const { matchClient } =
               await import("/src/connection/connection.ts");
-            return connection.canSendMove(id);
+            return matchClient.canSendMove(id);
           },
           inviteId,
           { timeout: 5000 },
@@ -2341,9 +2339,9 @@ test(
         await withinDeadline(repair.requested, 5000);
         const playable = () =>
           page.evaluate(async (id) => {
-            const { connection } =
+            const { matchClient } =
               await import("/src/connection/connection.ts");
-            return connection.canSendMove(id);
+            return matchClient.canSendMove(id);
           }, inviteId);
         assert.equal(await playable(), false);
         assert.deepEqual(actions, [input, "z"]);
@@ -2739,19 +2737,19 @@ for (const ending of ["surrender", "timer victory"]) {
             await withinDeadline(coreSocketsReady);
             await installGameStateProbe(page);
             const probe = await page.evaluateHandle(async () => {
-              const { connection } =
+              const { matchClient } =
                 await import("/src/connection/connection.ts");
               const { didClickClaimVictoryByTimerButton } =
                 await import("/src/game/gameController.ts");
-              const finishMatch = connection.finishMatch.bind(connection);
+              const finishMatch = matchClient.finishMatch.bind(matchClient);
               let completions = 0;
-              connection.finishMatch = () => {
+              matchClient.finishMatch = () => {
                 completions++;
                 return finishMatch();
               };
               /** @type {PromiseWithResolvers<{ok: true}>} */
               const reply = Promise.withResolvers();
-              connection.claimVictoryByTimer = () => reply.promise;
+              matchClient.claimVictoryByTimer = () => reply.promise;
               return {
                 completions: () => completions,
                 claim: didClickClaimVictoryByTimerButton,

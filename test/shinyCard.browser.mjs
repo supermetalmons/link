@@ -1916,6 +1916,35 @@ test(
   },
 );
 
+test("stale installation cleanup leaves the replacement card visible", async (t) => {
+  await fixture(t, async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const h = window.shinyCardHarness;
+      await h.own();
+      const disposeReplacement = h.install();
+      await h.other("replacement");
+      const opened = h.snapshot();
+      h.disposeInitial();
+      const retained = h.snapshot();
+      disposeReplacement();
+      return {
+        opened,
+        retained,
+        closed: h.snapshot(),
+        resources: window.cardResources(),
+      };
+    });
+    for (const card of [result.opened, result.retained]) {
+      assert.equal(card.count, 1);
+      assert.equal(card.visible, true);
+      assert.match(required(card.text), /replacement/);
+    }
+    assert.equal(result.closed.count, 0);
+    assert.equal(result.closed.visible, false);
+    assert.deepEqual(result.resources, noResources);
+  });
+});
+
 test(
   "closing editing cards cancels resources immediately and repeatedly",
   { timeout: 60_000 },

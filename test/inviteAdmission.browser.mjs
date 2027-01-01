@@ -269,10 +269,8 @@ test(
         const ready = nextMatchSocket();
         await page.evaluate(async () => {
           const { connection } = await import("/src/connection/connection.ts");
-          const { handleFreshlySignedInProfileInGameIfNeeded } =
-            await import("/src/game/gameController.ts");
           connection.detachFromMatchSession();
-          handleFreshlySignedInProfileInGameIfNeeded();
+          void connection.seeIfFreshlySignedInProfileIsOneOfThePlayers();
         });
         await withinDeadline(ready);
         assert.equal(

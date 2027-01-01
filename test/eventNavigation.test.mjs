@@ -50,6 +50,8 @@ registerTypeScriptTestHooks({
           harness.onTeardown?.();
         };
         export const teardownProfileScope = () => { harness.profileTeardowns += 1; };`;
+    } else if (parsed.pathname.endsWith("/connection/connection.ts")) {
+      source = "export const gameClients = {};";
     } else if (parsed.pathname.endsWith("/game/gameController.ts")) {
       source = `${harness}
         export const go = async (target, skipAutojoin) => {
@@ -513,7 +515,7 @@ test("spectator sign-in keeps the shared automatch URL and the session behind th
   await h.settled();
   const sharedUrl = h.location.href;
   const route = h.routes.getCurrentRouteState();
-  const connection = createTestConnection({
+  const { connection } = createTestConnection({
     sessionAuth: createTestSessionAuth(createTestSessionUser("replacement")),
     getCurrentRouteState: h.routes.getCurrentRouteState,
     transition: h.manager.transition,

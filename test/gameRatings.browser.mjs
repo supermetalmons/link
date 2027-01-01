@@ -866,9 +866,9 @@ for (const [latestSource, tabRevision, reconnect] of /** @type {const} */ ([
             if (verifying) {
               const ranking = otherTab
                 ? page.evaluate(async () => {
-                    const { connection } =
+                    const { profileClient } =
                       await import("/src/connection/connection.ts");
-                    return connection.getLeaderboard();
+                    return profileClient.getLeaderboard();
                   })
                 : null;
               if (otherTab) {

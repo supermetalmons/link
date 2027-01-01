@@ -101,7 +101,7 @@ for (const [action, stage] of /** @type {const} */ ([
       const source = harness({ readMatch: () => opening });
       source.setOnline(false);
       await source.connect();
-      source.instance.sendMove("z", whiteOpening([]).fen, "invite");
+      source.matchClient.sendMove("z", whiteOpening([]).fen, "invite");
       const original = required(source.events.matches[0]).options;
       const pair = required(original.initialSnapshot);
       const final = {
@@ -127,8 +127,8 @@ for (const [action, stage] of /** @type {const} */ ([
       const closing = action === "End Match";
       assert.equal(
         closing
-          ? instance.sendEndMatchIndicator()
-          : instance.sendRematchProposal(),
+          ? instance.matchClient.sendEndMatchIndicator()
+          : instance.matchClient.sendRematchProposal(),
         true,
       );
       await settle();
@@ -151,7 +151,7 @@ for (const [action, stage] of /** @type {const} */ ([
         else channel.onSnapshot(final);
         await settle();
         if (seen.has("storage") && !seen.has("result"))
-          assert.equal(instance.isAwaitingMatchResult(), true);
+          assert.equal(instance.matchClient.isAwaitingMatchResult(), true);
         if (!seen.has("result") || !seen.has("release")) {
           assert.equal(sent.mock.callCount(), 0, event);
           assert.equal(h.context()?.matchId, "invite");
@@ -163,7 +163,7 @@ for (const [action, stage] of /** @type {const} */ ([
         h.wake();
       } else if (retryProposal) {
         assert.equal(sent.mock.callCount(), 0);
-        assert.equal(instance.sendRematchProposal(), true);
+        assert.equal(instance.matchClient.sendRematchProposal(), true);
       }
       await settle();
       assert.equal(sent.mock.callCount(), 1);
@@ -215,7 +215,7 @@ test("an End Match awaiting its token honors a newly restored resignation checkp
       return close(...args);
     },
   );
-  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  assert.equal(h.matchClient.sendEndMatchIndicator(), true);
   await settle();
   assert.equal(entered.mock.callCount(), 1);
   const operationId = required(entered.mock.calls[0]).arguments[0].operationId;
@@ -275,8 +275,8 @@ for (const events of orders(["close", "ACK", "journal"])) {
       old.hostMatch.flatMovesString,
     );
     const prefix = required(moves.at(-2));
-    source.instance.sendMove(prefix, before.hostMatch.fen, "invite");
-    source.instance.sendMove(
+    source.matchClient.sendMove(prefix, before.hostMatch.fen, "invite");
+    source.matchClient.sendMove(
       required(moves.at(-1)),
       final.hostMatch.fen,
       "invite",
@@ -285,7 +285,7 @@ for (const events of orders(["close", "ACK", "journal"])) {
       source.currentMatch()?.flatMovesString,
       final.hostMatch.flatMovesString,
     );
-    assert.equal(source.instance.sendEndMatchIndicator(), true);
+    assert.equal(source.matchClient.sendEndMatchIndicator(), true);
     const records = new Map(source.records);
     source.authChange(null);
     source.instance.detachFromMatchSession();
@@ -315,7 +315,7 @@ for (const events of orders(["close", "ACK", "journal"])) {
     const submit = t.mock.method(h.api, "submitMoveViaApi");
     const close = t.mock.method(h.api, "endRematchViaApi");
     h.api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: old });
-    h.instance.sendMove(prefix, before.hostMatch.fen, "invite");
+    h.matchClient.sendMove(prefix, before.hostMatch.fen, "invite");
     await settle();
     assert.equal(submit.mock.callCount(), 1);
     h.instance.detachFromMatchSession();
@@ -391,7 +391,7 @@ for (const [claim, finished] of [
       hostMatch: white,
     };
     channel.onSnapshot(current);
-    original.instance.sendMove(black.flatMovesString, black.fen, "invite");
+    original.matchClient.sendMove(black.flatMovesString, black.fen, "invite");
     assert.equal(original.events.deliveries.at(-1)?.hasPendingMoves, true);
     if (finished) {
       channel.onSnapshot({
@@ -429,14 +429,14 @@ for (const [claim, finished] of [
     api.claimMatchVictoryByTimerViaApi = timer;
     const submit = t.mock.method(api, "submitMoveViaApi");
     const command = claim
-      ? h.instance.claimVictoryByTimer()
-      : h.instance.startTimer();
+      ? h.matchClient.claimVictoryByTimer()
+      : h.matchClient.startTimer();
     await assert.rejects(command, /request-aborted/);
     assert.equal(timer.mock.callCount(), 0);
     if (finished) {
       assert.equal(submit.mock.callCount(), 0);
       await settle();
-      assert.equal(h.instance.isAwaitingMatchResult(), true);
+      assert.equal(h.matchClient.isAwaitingMatchResult(), true);
       return;
     }
     assert.equal(submit.mock.callCount(), 1);
@@ -458,7 +458,7 @@ test("an unsupported saved close cannot prevent resignation", async (t) => {
   });
   const value = JSON.stringify({ version: 2, record: {} });
   h.records.set(key, value);
-  assert.equal(h.instance.surrender(), true);
+  assert.equal(h.matchClient.surrender(), true);
   await settle();
   assert.equal(h.events.surrenders.length, 1);
   assert.equal(h.records.get(key), value);
@@ -502,15 +502,15 @@ for (const action of ["End Match", "Play Again"]) {
     );
     const accepted = t.mock.fn();
     const prepare = t.mock.method(required(h.board()), "prepareEnd");
-    assert.equal(h.instance.surrender(), true);
-    const completion = h.instance.finishMatch();
+    assert.equal(h.matchClient.surrender(), true);
+    const completion = h.matchClient.finishMatch();
     await settle();
     assert.equal(h.events.surrenders.length, 1);
     if (offline) h.setOnline(false);
     assert.equal(
       end
-        ? h.instance.sendEndMatchIndicator()
-        : h.instance.sendRematchProposal(accepted),
+        ? h.matchClient.sendEndMatchIndicator()
+        : h.matchClient.sendRematchProposal(accepted),
       true,
     );
     if (end) assert.ok(h.pendingEnd());
@@ -541,8 +541,8 @@ for (const action of ["End Match", "Play Again"]) {
       const { gate, waiting, sent } = holdCommand(t, h);
       const click = () =>
         end
-          ? h.instance.sendEndMatchIndicator()
-          : h.instance.sendRematchProposal();
+          ? h.matchClient.sendEndMatchIndicator()
+          : h.matchClient.sendRematchProposal();
       if (beforeClick) truncate();
       assert.equal(click(), !beforeClick);
       await settle();
@@ -640,13 +640,13 @@ for (const action of ["End Match", "Play Again"]) {
       };
     };
     const opening = whiteOpening(["l10,5;l9,4"]);
-    h.instance.sendMove(opening.flatMovesString, opening.fen, "invite");
-    assert.equal(h.instance.surrender(), true);
-    const completion = h.instance.finishMatch();
+    h.matchClient.sendMove(opening.flatMovesString, opening.fen, "invite");
+    assert.equal(h.matchClient.surrender(), true);
+    const completion = h.matchClient.finishMatch();
     assert.equal(
       end
-        ? h.instance.sendEndMatchIndicator()
-        : h.instance.sendRematchProposal(),
+        ? h.matchClient.sendEndMatchIndicator()
+        : h.matchClient.sendRematchProposal(),
       true,
     );
     move.reject(new Error("match-move-finished"));
@@ -660,7 +660,7 @@ for (const action of ["End Match", "Play Again"]) {
     assert.equal(request.mock.callCount(), 1);
     assert.equal(h.pendingEnd(), null);
     const previous = end
-      ? h.instance.getCachedHistoricalMatchPair("invite")
+      ? h.matchClient.getCachedHistoricalMatchPair("invite")
       : created.mock.calls[0]?.arguments[3];
     assert.equal(previous?.hostMatch?.status, "active");
     assert.equal(previous?.hostMatch?.flatMovesString, "");
@@ -698,8 +698,8 @@ for (const action of ["End Match", "Play Again"]) {
       assert.equal(h.currentMatch()?.status, "surrendered");
       assert.equal(
         end
-          ? h.instance.sendEndMatchIndicator()
-          : h.instance.sendRematchProposal(),
+          ? h.matchClient.sendEndMatchIndicator()
+          : h.matchClient.sendRematchProposal(),
         true,
       );
       await settle();
@@ -769,7 +769,7 @@ for (const action of ["End Match", "Play Again"]) {
       assert.equal(h.pendingEnd(), null);
       if (!stale) {
         const last = end
-          ? h.instance.getCachedHistoricalMatchPair("invite")
+          ? h.matchClient.getCachedHistoricalMatchPair("invite")
           : created.mock.calls[0]?.arguments[3];
         assert.equal(last?.hostMatch?.status, "active");
         assert.equal(last?.guestMatch?.status, "surrendered");
@@ -828,7 +828,7 @@ for (const action of ["End Match", "Play Again"]) {
       h.receipt.reject(new Error("lost-response"));
       await settle();
       required(h.emit)({ ...final, hostMatch: null });
-      assert.equal(h.instance.isAwaitingMatchResult(), true);
+      assert.equal(h.matchClient.isAwaitingMatchResult(), true);
       assert.equal(h.request.mock.callCount(), 0);
       readback.resolve(undefined);
       if (stale) await assert.rejects(h.completion, /lost-response/);
@@ -876,7 +876,7 @@ for (const action of ["End Match", "Play Again"]) {
             assert.equal(h.request.mock.callCount(), 0);
             assert.equal(h.pendingEnd()?.operationId, id);
           }
-          assert.equal(h.instance.isAwaitingMatchResult(), true);
+          assert.equal(h.matchClient.isAwaitingMatchResult(), true);
           assert.equal(h.pendingEnd()?.checkpoint?.revision, final.revision);
           read.resolve(undefined);
           await assert.rejects(h.completion, /lost-response/);
@@ -923,7 +923,7 @@ for (const action of ["End Match", "Play Again"]) {
           "submitMoveViaApi",
           () => new Promise(() => {}),
         );
-        h.instance.sendMove(next, expected.fen, "invite");
+        h.matchClient.sendMove(next, expected.fen, "invite");
         await settle();
         assert.equal(
           moveBatchHistory(required(submit.mock.calls[0]?.arguments[0])),
@@ -949,8 +949,8 @@ for (const action of ["End Match", "Play Again"]) {
       h.receipt.reject(new TypeError("lost-response"));
       await assert.rejects(h.completion, /lost-response/);
       await settle();
-      assert.equal(h.instance.prepareMove("invite"), false);
-      assert.equal(h.instance.isAwaitingMatchResult(), true);
+      assert.equal(h.matchClient.prepareMove("invite"), false);
+      assert.equal(h.matchClient.isAwaitingMatchResult(), true);
       assert.equal(h.request.mock.callCount(), 0);
       required(h.emit)(final);
       await settle();
@@ -1020,8 +1020,8 @@ for (const action of ["End Match", "Play Again"]) {
       await assert.rejects(h.completion, /lost-response/);
       await settle();
       assert.equal(channel.scheduledRefreshes, 1);
-      assert.equal(h.instance.isAwaitingMatchResult(), true);
-      assert.equal(h.instance.canSendMove("invite"), false);
+      assert.equal(h.matchClient.isAwaitingMatchResult(), true);
+      assert.equal(h.matchClient.canSendMove("invite"), false);
       assert.equal(h.request.mock.callCount(), 0);
       required(h.events.matches.at(-1)).options.onSnapshot(final);
       await settle();
@@ -1080,8 +1080,8 @@ for (const action of ["End Match", "Play Again"]) {
         await h.connect();
         assert.equal(h.pendingEnd()?.checkpoint?.revision, final.revision);
         assert.equal(h.pendingEnd()?.checkpoint?.recovery, "finish");
-        assert.equal(h.instance.isAwaitingMatchResult(), true);
-        assert.equal(h.instance.canSendMove("invite"), false);
+        assert.equal(h.matchClient.isAwaitingMatchResult(), true);
+        assert.equal(h.matchClient.canSendMove("invite"), false);
         emit(stale);
         await settle();
         assert.equal(h.pendingEnd()?.operationId, operationId);
@@ -1119,8 +1119,8 @@ for (const action of ["End Match", "Play Again"]) {
         });
         await reload.connect();
         assert.equal(reload.pendingEnd()?.operationId, pending.operationId);
-        assert.equal(reload.instance.canSendMove("invite"), false);
-        assert.equal(reload.instance.surrender(), false);
+        assert.equal(reload.matchClient.canSendMove("invite"), false);
+        assert.equal(reload.matchClient.surrender(), false);
         assert.equal(reload.events.surrenders.length, 0);
       });
     }
@@ -1314,9 +1314,9 @@ test("a missing guest before resignation holds the opening acknowledgement until
   await h.connect();
   const pair = required(h.board()?.snapshot);
   const moved = whiteOpening(["l10,5;l9,4"]);
-  h.instance.sendMove(moved.flatMovesString, moved.fen, "invite");
+  h.matchClient.sendMove(moved.flatMovesString, moved.fen, "invite");
   emit({ ...pair, revision: 2, guestMatch: null });
-  assert.equal(h.instance.surrender(), true);
+  assert.equal(h.matchClient.surrender(), true);
   ack.resolve(undefined);
   await settle();
   assert.equal(h.events.surrenders.length, 0);
@@ -1365,14 +1365,14 @@ async function reloadDuringResignation(
     };
     const moves = queued.flatMovesString.split("-");
     for (const [index, move] of moves.entries())
-      old.instance.sendMove(
+      old.matchClient.sendMove(
         move,
         whiteOpening(moves.slice(0, index + 1)).fen,
         "invite",
       );
   }
-  assert.equal(old.instance.surrender(), true);
-  assert.equal(old.instance.sendEndMatchIndicator(), true);
+  assert.equal(old.matchClient.surrender(), true);
+  assert.equal(old.matchClient.sendEndMatchIndicator(), true);
   await settle();
   const operationId = required(old.pendingEnd()).operationId;
   if (queued && !beforeAck) {
@@ -1404,7 +1404,7 @@ test("End Match verification applies a newer resignation before the socket catch
   await h.connect();
   assert.equal(end.mock.callCount(), 1);
   assert.equal(h.pendingEnd(), null);
-  assert.equal(h.instance.prepareMove("invite"), false);
+  assert.equal(h.matchClient.prepareMove("invite"), false);
   assert.equal(h.currentMatch()?.status, "surrendered");
 });
 
@@ -1425,7 +1425,7 @@ for (const partial of [false, true]) {
     await h.connect();
     if (partial) {
       assert.ok(h.pendingEnd());
-      assert.equal(h.instance.canSendMove("invite"), false);
+      assert.equal(h.matchClient.canSendMove("invite"), false);
       missing = false;
       h.wake();
       await settle();
@@ -1433,7 +1433,7 @@ for (const partial of [false, true]) {
     assert.equal(h.pendingEnd(), null);
     assert.equal(end.mock.callCount(), 0);
     assert.equal(h.currentMatch()?.flatMovesString, opening.flatMovesString);
-    assert.equal(h.instance.prepareMove("invite"), true);
+    assert.equal(h.matchClient.prepareMove("invite"), true);
   });
 }
 
@@ -1446,9 +1446,13 @@ for (const wake of [false, true]) {
     });
     await original.connect();
     const opening = whiteOpening(["l10,5;l9,4"]);
-    original.instance.sendMove(opening.flatMovesString, opening.fen, "invite");
-    assert.equal(original.instance.surrender(), true);
-    assert.equal(original.instance.sendEndMatchIndicator(), true);
+    original.matchClient.sendMove(
+      opening.flatMovesString,
+      opening.fen,
+      "invite",
+    );
+    assert.equal(original.matchClient.surrender(), true);
+    assert.equal(original.matchClient.sendEndMatchIndicator(), true);
     const storage = original.storage;
     const write = storage.setItem;
     storage.setItem = (key, text) => {
@@ -1491,8 +1495,8 @@ for (const wake of [false, true]) {
       api.readMatchSyncViaApi = async () => ({ ok: true, snapshot: final });
       h.wake();
     } else {
-      assert.equal(h.instance.canSendMove("invite"), false);
-      assert.equal(h.instance.surrender(), false);
+      assert.equal(h.matchClient.canSendMove("invite"), false);
+      assert.equal(h.matchClient.surrender(), false);
       required(h.events.matches[0]).options.onSnapshot(final);
     }
     await settle();
@@ -1616,8 +1620,8 @@ for (const { source, before, undo, send } of [
     api.submitMoveViaApi = () => new Promise(() => {});
     await h.connect();
     if (!before)
-      h.instance.sendMove(moved.flatMovesString, moved.fen, "invite");
-    if (undo) h.instance.sendMove("z", whiteOpening([]).fen, "invite");
+      h.matchClient.sendMove(moved.flatMovesString, moved.fen, "invite");
+    if (undo) h.matchClient.sendMove("z", whiteOpening([]).fen, "invite");
     await settle();
     assert.ok(h.pendingEnd());
     assert.equal(
@@ -1680,10 +1684,10 @@ for (const pending of [false, true]) {
     await h.connect();
     assert.equal(h.pendingEnd()?.operationId, operationId);
     assert.equal(end.mock.callCount(), 0);
-    assert.equal(h.instance.canSendMove("invite"), false);
-    assert.equal(h.instance.surrender(), false);
+    assert.equal(h.matchClient.canSendMove("invite"), false);
+    assert.equal(h.matchClient.surrender(), false);
     const submit = t.mock.method(api, "submitMoveViaApi");
-    h.instance.sendMove(
+    h.matchClient.sendMove(
       "l10,5;l9,4",
       whiteOpening(["l10,5;l9,4"]).fen,
       "invite",
@@ -1777,7 +1781,7 @@ for (const outcome of [
     }
     const pair = required(h.board()?.snapshot);
     if (outcome.includes("move")) {
-      assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+      assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), true);
       const moved = {
         ...pair,
         revision: 2,
@@ -1796,7 +1800,7 @@ for (const outcome of [
             outcome: "applied",
           };
         };
-        h.instance.sendMove(
+        h.matchClient.sendMove(
           moved.hostMatch.flatMovesString,
           moved.hostMatch.fen,
           "invite",
@@ -1819,7 +1823,7 @@ for (const outcome of [
         moved.hostMatch.flatMovesString,
       );
       assert.equal(h.pendingEnd(), null);
-      assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
+      assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), false);
       emit({
         ...moved,
         revision: 3,

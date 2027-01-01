@@ -4,7 +4,7 @@ import * as MonsRules from "mons-rules";
 import { cropAddress } from "@mons/shared/profiles";
 import { emojis, type EmojiId } from "../content/emojis";
 import * as SVG from "../utils/svg";
-import { gameConnection, isGameConnectionBound } from "./gameConnectionPort";
+import type { BoardClients } from "./gameConnectionPort";
 import { gameInputRuntime } from "./gameInputPort";
 import {
   Highlight,
@@ -40,7 +40,6 @@ import {
   getStashedPlayerEthAddress,
   getStashedPlayerSolAddress,
   getEnsNameForUid,
-  updatePlayerMetadataWithProfile,
   getStashedUsername,
   getStashedPlayerProfile,
 } from "../utils/playerMetadata";
@@ -70,7 +69,7 @@ import { hasProfilePopupVisible } from "../ui/identity/profileUiPort";
 import {
   replaceBoardCardProfile,
   showShinyCard,
-  showsShinyCardSomewhere,
+  isShinyCardVisible,
 } from "../ui/shinyCardUiPort";
 import { instructor } from "../assets/talkingDude";
 import { soundPlayer } from "../utils/SoundPlayer";
@@ -98,7 +97,7 @@ import {
   type WaitingFrame,
 } from "./boardWaitingAnimation";
 
-type RenderOptions = {
+type RenderOptions = BoardClients & {
   initialLayoutRevision: number;
   waitingFrame: WaitingFrame | null;
   onDispose(
@@ -109,6 +108,8 @@ type RenderOptions = {
 };
 
 export function createRenderer({
+  matchClient,
+  updatePlayerMetadataWithProfile,
   initialLayoutRevision,
   waitingFrame,
   onDispose,
@@ -674,8 +675,8 @@ export function createRenderer({
       return opponentSideMetadata;
     },
     syncAvatarForCurrentMetadata,
-    updatePlayerMetadataWithProfile,
     recalculateDisplayNames,
+    updatePlayerMetadataWithProfile,
     updateWagerPlayerUids,
   });
 
@@ -1048,10 +1049,9 @@ export function createRenderer({
     if (metadata.ethAddress === undefined && metadata.solAddress === undefined)
       return null;
     if (!gameInputRuntime.isWatchOnly) {
-      const actorUid =
-        gameInputRuntime.isOnlineGame && isGameConnectionBound()
-          ? gameConnection.getSameProfilePlayerUid()
-          : null;
+      const actorUid = gameInputRuntime.isOnlineGame
+        ? matchClient.getSameProfilePlayerUid()
+        : null;
       if (actorUid ? actorUid === metadata.uid : !metadataIsOpponent)
         return null;
     }
@@ -1176,7 +1176,7 @@ export function createRenderer({
     if (!snapshot) return;
     if (
       boardCard?.uid === metadata.uid &&
-      boardCard.matchId === gameConnection.getActiveMatchId()
+      boardCard.matchId === matchClient.getActiveMatchId()
     ) {
       const profile = getStashedPlayerProfile(metadata.uid);
       if (profile && profile.id !== boardCard.profile.id) {
@@ -1246,8 +1246,7 @@ export function createRenderer({
       const profile = getStashedPlayerProfile(metadata.uid);
       if (!profile) return;
       const card = boardCardProfile(metadata, profile);
-      const matchId =
-        isGameConnectionBound() && gameConnection.getActiveMatchId();
+      const matchId = matchClient.getActiveMatchId();
       boardCard = matchId
         ? { matchId, uid: metadata.uid, profile: card }
         : null;
@@ -2134,7 +2133,7 @@ export function createRenderer({
         hasProfilePopupVisible() ||
         hasNavigationPopupVisible() ||
         hasEventModalVisible() ||
-        showsShinyCardSomewhere;
+        isShinyCardVisible();
       const didDismissSmth = !didNotDismissAnythingWithOutsideTapJustNow();
       if (didDismissSmth || hasVisiblePopups) {
         if (!hasVisiblePopups && didDismissSmth) {

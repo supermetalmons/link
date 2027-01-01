@@ -16,7 +16,6 @@ import {
   type LeaderboardType,
 } from "../../src/ui/leaderboardCache";
 import { profilesToLeaderboardEntries } from "../../src/ui/leaderboardModels";
-import { bindProfileSurfaceData } from "../../src/ui/profileSurfaceDataPort";
 import { bindShinyCardUi } from "../../src/ui/shinyCardUiPort";
 import { useLeaderboard } from "../../src/ui/useLeaderboard";
 import { profilesForUids } from "../../src/utils/playerMetadataCache";
@@ -63,18 +62,11 @@ const client = new ProfileClient({
   },
 });
 
-bindProfileSurfaceData({
-  getLeaderboard: (type) =>
-    options.mode === "view" ? client.getLeaderboard(type) : request(type),
-  createEvent: async () => {
-    throw new Error("Unexpected event creation");
-  },
-  subscribeToProfileEventPrizes: () => () => {},
-  withdrawEventPrize: async () => {
-    throw new Error("Unexpected withdrawal");
-  },
-});
+const profileClient = {
+  getLeaderboard: (type: LeaderboardType = "rating") => request(type),
+};
 bindShinyCardUi({
+  isVisible: () => false,
   show: async (...args) => {
     cards.push(args);
   },
@@ -118,7 +110,7 @@ let commits = 0;
 const root = createRoot(requireValue(document.getElementById("root")));
 
 function Probe(props: Options) {
-  const result = useLeaderboard(props);
+  const result = useLeaderboard({ ...props, profileClient });
   useLayoutEffect(() => {
     current = result;
     commits += 1;
@@ -162,7 +154,7 @@ export const leaderboardHarness = {
       root.render(
         <React.StrictMode>
           {options.mode === "view" ? (
-            <Leaderboard {...options} />
+            <Leaderboard {...options} profileClient={client} />
           ) : (
             <Probe {...options} />
           )}

@@ -1,5 +1,5 @@
 import { BrowserProvider } from "ethers";
-import { connection } from "./connection";
+import { authClient } from "./connection";
 import {
   getLegacyInjectedProvider,
   type EIP1193Provider,
@@ -40,7 +40,7 @@ export async function connectToEthereumAndSign(
     throw new Error("Unsupported Ethereum chain id");
   }
 
-  const intent = await connection.beginAuthIntent("eth");
+  const intent = await authClient.beginAuthIntent("eth");
   if (!intent || !intent.nonce || !intent.intentId) {
     throw new Error("Failed to begin Ethereum auth intent");
   }

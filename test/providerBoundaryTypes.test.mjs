@@ -9,10 +9,10 @@ const checks = {
   "src/connection/connection.ts": `
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
-export type UsernameResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.editUsername>>, import("@mons/shared/usernames").UsernameEditResponse>>;
-export type CancelResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.cancelAutomatch>>, import("@mons/shared/navigation").CancelAutomatchResponse>>;
-export type RemoveResultCheck = Assert<Same<Awaited<ReturnType<typeof connection.removeWaitingNavigationGame>>, import("./connectionModels").RemoveWaitingNavigationGameResult>>;
-declare const removed: Awaited<ReturnType<typeof connection.removeWaitingNavigationGame>>;
+export type UsernameResultCheck = Assert<Same<Awaited<ReturnType<typeof profileClient.editUsername>>, import("@mons/shared/usernames").UsernameEditResponse>>;
+export type CancelResultCheck = Assert<Same<Awaited<ReturnType<typeof gameClients.automatchClient.cancelAutomatch>>, import("@mons/shared/navigation").CancelAutomatchResponse>>;
+export type RemoveResultCheck = Assert<Same<Awaited<ReturnType<typeof navigationClient.removeWaitingNavigationGame>>, import("./connectionModels").RemoveWaitingNavigationGameResult>>;
+declare const removed: Awaited<ReturnType<typeof navigationClient.removeWaitingNavigationGame>>;
 if (!removed.ok) {
   removed.reason satisfies "invalid-invite-id";
   removed.skipped satisfies true;

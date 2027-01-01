@@ -7,7 +7,14 @@ async function createTestBoard() {
   const { Location } = await import("/src/utils/gameModels.ts");
   const { getLifecycleCounters } =
     await import("/src/lifecycle/lifecycleDiagnostics.ts");
-  let board = createBoardRenderer();
+  const clients = {
+    matchClient: {
+      getSameProfilePlayerUid: () => null,
+      getActiveMatchId: () => null,
+    },
+    updatePlayerMetadataWithProfile() {},
+  };
+  let board = createBoardRenderer(clients);
   const place = () =>
     board.putItem(
       { kind: "consumable", consumable: "bomb-or-potion" },
@@ -38,7 +45,7 @@ async function createTestBoard() {
     },
     /** @param {string} [inviteId] */
     mount(inviteId) {
-      board = createBoardRenderer(inviteId);
+      board = createBoardRenderer(clients, inviteId);
       board.setupBoard();
     },
     counters: getLifecycleCounters,

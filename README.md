@@ -55,6 +55,12 @@ The browser and Worker [replay moves in turn order](cloud/shared/src/match-repla
 
 Live play, recovery, archives and settlement share [outcome checks](cloud/shared/src/match-protocol.ts). When a win is disputed, the browser hides the provisional result. Play can resume once a newer verified position includes all acknowledged moves. If the turn is unchanged, the timer keeps its elapsed cooldown and observed deadline. An acknowledged timer claim or a surrender still requires a verified ending. If a reconnect drops confirmed moves from a finished round, the browser keeps the verified result visible while requesting a fresh snapshot.
 
+### Browser clients
+
+[createConnection](src/connection/connectionClients.ts) builds one set of clients per browser app. [Connection](src/connection/connectionRuntime.ts) coordinates admission, reconnects, login changes and teardown. Call the feature clients directly for authentication, profiles, events, navigation, invites, automatch, matches, wagers and mining. The [browser entry point](src/connection/connection.ts) supplies the [game session](src/game/gameConnectionPort.ts) with the operations it needs. The renderer receives only match identity and the player metadata updater.
+
+Navigation invalidates the old board's callbacks. Pending invite creation and the move, surrender and End Match deliveries can outlive that board. Profile teardown clears account data. Keep those lifetimes separate when adding features.
+
 ### Round recovery
 
 [SessionRecovery](src/connection/moveRecovery.ts) connects the live board to the move queue and any saved End Match request. [Round reconciliation](src/connection/roundReconciliation.ts) compares incoming snapshots with the latest revision and both players’ confirmed histories. It tracks optimistic moves separately. A higher revision cannot erase a confirmed action, even when a takeback returns the board to a previous position.

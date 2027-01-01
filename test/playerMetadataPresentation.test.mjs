@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
-import { bindPlayerMetadataRuntime } from "../src/utils/playerMetadataRuntimePort.ts";
 import {
   captureRatingRead,
   isNewerRating,
@@ -19,7 +18,7 @@ import { isPlayerProfile } from "@mons/shared/profiles";
 import { decodeEnsProfile } from "../src/utils/ensResolver.ts";
 
 registerTypeScriptTestHooks();
-const { updatePlayerMetadataWithProfile: hydrate, resetPlayerMetadataCaches } =
+const { createPlayerMetadataUpdater, resetPlayerMetadataCaches } =
   await import("../src/utils/playerMetadata.ts");
 const { ownProfileStore } =
   await import("../src/connection/ownProfileStore.ts");
@@ -56,7 +55,7 @@ test.afterEach(() => {
 /**
  * @typedef {import("@mons/shared/profiles").PlayerProfile} Profile
  * @typedef {typeof import("../src/utils/storage.ts").storage} StorageContract
- * @typedef {typeof import("../src/utils/playerMetadataRuntimePort.ts")} RuntimePort
+ * @typedef {Parameters<typeof createPlayerMetadataUpdater>[0]} RuntimePort
  * @typedef {object} FixtureData
  * @property {string} [loginId]
  * @property {string} [profileId]
@@ -147,7 +146,7 @@ function harness({ watchOnly = false, unreadableCosmetic = null } = {}) {
   let currentSession = true;
   /** @type {FixtureData} */
   const data = { ...storedCosmetics };
-  /** @type {{ displays: Parameters<RuntimePort["updatePlayerEmojiAndAura"]>[], writes: string[], completions: number, lookups: number, mining: Profile[], tutorials: Parameters<RuntimePort["syncPlayerTutorialProgress"]>[] }} */
+  /** @type {{ displays: Parameters<RuntimePort["updateEmojiAndAuraIfNeeded"]>[], writes: string[], completions: number, lookups: number, mining: Profile[], tutorials: Parameters<RuntimePort["syncTutorialProgress"]>[] }} */
   const events = {
     displays: [],
     writes: [],
@@ -177,11 +176,13 @@ function harness({ watchOnly = false, unreadableCosmetic = null } = {}) {
     configurable: true,
     value: memoryStorage,
   });
-  bindPlayerMetadataRuntime({
+  const hydrate = createPlayerMetadataUpdater({
     createSessionGuard: () => () => currentSession,
-    getProfileByLoginId: () => {
-      events.lookups++;
-      return profileRead;
+    profileClient: {
+      getProfileByLoginId: () => {
+        events.lookups++;
+        return profileRead;
+      },
     },
     syncOwnProfileMiningState: (profile) => {
       events.mining.push(profile);

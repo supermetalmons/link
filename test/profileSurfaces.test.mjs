@@ -15,7 +15,7 @@ const {
   bindShinyCardUi,
   getActiveInventoryItemSelection,
   hideShinyCard,
-  setShinyCardVisible,
+  isShinyCardVisible,
   setOwnershipVerifiedIdCardEmoji,
   setOwnershipVerifiedSpecialItem,
   showShinyCard,
@@ -28,11 +28,17 @@ test("shiny card UI port exposes state and forwards every public command", async
   /** @type {((string | boolean | import("@mons/shared/profiles").PlayerProfile | null)[] | string[] | (string | number)[])[]} */
   const calls = [];
   const selection = { avatarId: 9, specialIds: new Set([1, 2]) };
+  let visible = false;
   const dispose = bindShinyCardUi({
+    isVisible: () => visible,
     show: async (...args) => {
+      visible = true;
       calls.push(["show", ...args]);
     },
-    hide: () => calls.push(["hide"]),
+    hide: () => {
+      visible = false;
+      calls.push(["hide"]);
+    },
     updateDisplayName: (name) => calls.push(["name", name]),
     getActiveInventoryItemSelection: () => selection,
     setOwnershipVerifiedSpecialItem: (id) => calls.push(["special", id]),
@@ -40,11 +46,11 @@ test("shiny card UI port exposes state and forwards every public command", async
       calls.push(["emoji", id, aura]),
   });
 
-  setShinyCardVisible(true);
-  const port = await import("../src/ui/shinyCardUiPort.ts");
-  assert.equal(port.showsShinyCardSomewhere, true);
+  assert.equal(isShinyCardVisible(), false);
   await showShinyCard(null, "anon", false);
+  assert.equal(isShinyCardVisible(), true);
   hideShinyCard();
+  assert.equal(isShinyCardVisible(), false);
   updateShinyCardDisplayName("mons");
   assert.strictEqual(getActiveInventoryItemSelection(), selection);
   setOwnershipVerifiedSpecialItem(2);
@@ -58,7 +64,7 @@ test("shiny card UI port exposes state and forwards every public command", async
   ]);
 
   dispose();
-  assert.equal(port.showsShinyCardSomewhere, false);
+  assert.equal(isShinyCardVisible(), false);
   assert.throws(() => hideShinyCard(), /shiny-card-ui-not-bound/);
 });
 

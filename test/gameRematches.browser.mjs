@@ -841,11 +841,11 @@ for (const [scenario, title] of Object.entries({
           publishMatch({ revision: 2, guestMatch: scored });
           await page.waitForFunction(
             async ({ id, fen }) => {
-              const { connection } =
+              const { matchClient } =
                 await import("/src/connection/connection.ts");
               return (
-                connection.getCachedHistoricalMatchPair(id)?.guestMatch?.fen ===
-                fen
+                matchClient.getCachedHistoricalMatchPair(id)?.guestMatch
+                  ?.fen === fen
               );
             },
             { id: inviteId, fen: scored.fen },
@@ -2805,9 +2805,9 @@ for (const spectator of [false, true]) {
           });
           await page.waitForFunction(
             async ({ matchId, guestId }) => {
-              const { connection } =
+              const { matchClient } =
                 await import("/src/connection/connection.ts");
-              const guest = connection.getMatchPresentation(matchId, guestId);
+              const guest = matchClient.getMatchPresentation(matchId, guestId);
               return guest?.emojiId === 10;
             },
             { matchId: inviteId + "1", guestId },

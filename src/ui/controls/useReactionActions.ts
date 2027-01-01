@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { connection } from "../../connection/connection";
+import { connection, matchClient } from "../../connection/connection";
 import {
   newReactionOfKind,
   newStickerReaction,
@@ -38,6 +38,7 @@ export const useReactionActions = ({
         },
         {
           connection,
+          matchClient,
           getContext: () => getGameControlsSnapshot().context,
           newReactionOfKind,
           newStickerReaction,
@@ -45,7 +46,7 @@ export const useReactionActions = ({
           playSentSound: () => playSounds([Sound.EmoteSent]),
           playReceivedSound: () => playSounds([Sound.EmoteReceived]),
           isLocalPlayerOnOpponentSide() {
-            const uid = connection.getSameProfilePlayerUid();
+            const uid = matchClient.getSameProfilePlayerUid();
             return !!uid && uid === getOpponentReactionUid();
           },
           isMetadataSideDisplayedAtOpponentSlot,

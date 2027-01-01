@@ -24,7 +24,7 @@ import {
   setWagerPanelOutsideTapHandler,
   setWagerPanelVisibilityChecker,
 } from "../controls/bottomControlsPort";
-import { connection } from "../../connection/connection";
+import { wagerClient } from "../../connection/connection";
 import {
   getWagerState,
   hasConfirmedWagerSnapshot,
@@ -336,7 +336,7 @@ export const useBoardWagers = ({
         return;
       }
       clearWagerPanel();
-      connection.cancelWagerProposal().catch(() => {});
+      wagerClient.cancelWagerProposal().catch(() => {});
     },
     [clearWagerPanel, playerProposal, wagerActionsLocked],
   );
@@ -354,7 +354,7 @@ export const useBoardWagers = ({
         return;
       }
       clearWagerPanel();
-      connection.declineWagerProposal().catch(() => {});
+      wagerClient.declineWagerProposal().catch(() => {});
     },
     [clearWagerPanel, opponentProposal, wagerActionsLocked],
   );
@@ -372,7 +372,7 @@ export const useBoardWagers = ({
         return;
       }
       clearWagerPanel();
-      connection.acceptWagerProposal(acceptCount).catch(() => {});
+      wagerClient.acceptWagerProposal(acceptCount).catch(() => {});
     },
     [
       acceptCount,

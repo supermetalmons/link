@@ -19,7 +19,7 @@ async function savedOpening() {
   const h = harness();
   h.setOnline(false);
   await h.connect();
-  h.instance.sendMove(input, opening.fen, "invite");
+  h.matchClient.sendMove(input, opening.fen, "invite");
   const records = new Map(h.records);
   h.authChange(null);
   h.instance.detachFromMatchSession();
@@ -74,7 +74,7 @@ for (const source of ["bootstrap 404", "detached 404", "detached 409"]) {
         delivery.pause();
         h.instance.detachFromMatchSession();
       });
-      h.instance.sendMove(input, opening.fen, "invite");
+      h.matchClient.sendMove(input, opening.fen, "invite");
       assert.equal(delivery.hasPendingMoves, true);
       if (missingInvite) {
         h.setOnline(true);

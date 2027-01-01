@@ -5,7 +5,7 @@ import {
   useReducer,
   useRef,
 } from "react";
-import { connection } from "../../connection/connection";
+import { connection, navigationClient } from "../../connection/connection";
 import type { NavigationGameItem } from "../../connection/connectionModels";
 import {
   didClickAutomatchButton,
@@ -194,7 +194,7 @@ export const useAutomatchControls = ({
         };
         if (isAutomatchRequestCurrent()) {
           const item =
-            connection.createOptimisticPendingAutomatchItem(inviteId);
+            navigationClient.createOptimisticPendingAutomatchItem(inviteId);
           if (item) setOptimisticPendingAutomatch(item);
         }
       });

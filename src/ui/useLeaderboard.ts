@@ -31,9 +31,10 @@ import {
   createLeaderboardEntry,
   profilesToLeaderboardEntries,
 } from "./leaderboardModels";
-import { getLeaderboardProfiles } from "./profileSurfaceDataPort";
+import type { ProfileClient } from "../connection/profileClient";
 
-type UseLeaderboardOptions = {
+export type LeaderboardProps = {
+  profileClient: Pick<ProfileClient, "getLeaderboard">;
   show: boolean;
   leaderboardType: LeaderboardType;
 };
@@ -93,9 +94,10 @@ function localEntry(
 }
 
 export const useLeaderboard = ({
+  profileClient,
   show,
   leaderboardType,
-}: UseLeaderboardOptions) => {
+}: LeaderboardProps) => {
   const [data, setData] = useState<LeaderboardEntry[] | null>(
     () => leaderboardCache.get(leaderboardType) ?? null,
   );
@@ -228,7 +230,8 @@ export const useLeaderboard = ({
     let active = true;
     if (isCurrentPlayer(currentProfileId)) readLocalPlayer();
 
-    getLeaderboardProfiles(leaderboardType)
+    profileClient
+      .getLeaderboard(leaderboardType)
       .then((profiles) => {
         if (!active) return;
         const rows = profilesToLeaderboardEntries(profiles).map(
@@ -280,6 +283,7 @@ export const useLeaderboard = ({
     readLocalPlayer,
     refreshEntry,
     publish,
+    profileClient,
     attempt,
   ]);
 

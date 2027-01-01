@@ -31,7 +31,7 @@ import {
   howToPlayContentStyles,
   InfoPopover,
 } from "./InfoPopover";
-import { InventoryModal } from "./InventoryModal";
+import { InventoryModal, type InventoryEventClient } from "./InventoryModal";
 import { TopRightPopoverBase } from "./TopRightPopoverBase";
 import { didDismissSomethingWithOutsideTapJustNow } from "./controls/outsideTapState";
 import { registerTopRightControlsApi } from "./controls/topRightControlsPort";
@@ -205,6 +205,7 @@ const MusicControlButton = styled.button`
 `;
 
 interface TopRightControlsProps {
+  eventClient: InventoryEventClient;
   authState: AuthState;
   isMuted: boolean;
   isVisible: boolean;
@@ -215,6 +216,7 @@ interface TopRightControlsProps {
 }
 
 export const TopRightControls: React.FC<TopRightControlsProps> = ({
+  eventClient,
   authState,
   isMuted,
   isVisible,
@@ -416,6 +418,7 @@ export const TopRightControls: React.FC<TopRightControlsProps> = ({
 
       {isInventoryOpen && (
         <InventoryModal
+          eventClient={eventClient}
           key={inventoryIdentityKey}
           ref={inventoryRef}
           id={TOP_RIGHT_POPOVER_IDS.inventory}

@@ -53,9 +53,9 @@ for (const first of /** @type {const} */ (["active", "detached"])) {
     for (const inviteId of ["detached", "active"]) {
       h.instance.connectToGame("login", inviteId, false);
       await settle();
-      h.instance.sendMove(action, whiteOpening([action]).fen, inviteId);
-      assert.equal(h.instance.surrender(), true);
-      assert.equal(h.instance.sendEndMatchIndicator(), true);
+      h.matchClient.sendMove(action, whiteOpening([action]).fen, inviteId);
+      assert.equal(h.matchClient.surrender(), true);
+      assert.equal(h.matchClient.sendEndMatchIndicator(), true);
       await settle();
     }
     assert.deepEqual(sent, []);
@@ -107,14 +107,14 @@ test("queued closes for two logins on one invite resume only under their own log
   });
   h.setOnline(false);
   await h.connect();
-  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  assert.equal(h.matchClient.sendEndMatchIndicator(), true);
   const original = required(h.pendingEnd()).operationId;
   h.instance.detachFromMatchSession();
   h.authChange({ uid: "second" });
   h.instance.connectToGame("second", "invite", false);
   await settle();
-  assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
-  assert.equal(h.instance.sendEndMatchIndicator(), true);
+  assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), false);
+  assert.equal(h.matchClient.sendEndMatchIndicator(), true);
   const second = required(h.writes.pendingEnd("second", "invite")).operationId;
   assert.notEqual(original, second);
   h.setOnline(true);
@@ -140,7 +140,7 @@ async function queueClose(t, other) {
   t.after(() => other.instance.detachFromMatchSession());
   other.setOnline(false);
   await other.connect();
-  assert.equal(other.instance.sendEndMatchIndicator(), true);
+  assert.equal(other.matchClient.sendEndMatchIndicator(), true);
   await settle();
   return required(other.pendingEnd()).operationId;
 }
@@ -163,8 +163,8 @@ for (const { landed, resign } of [
       const initial = required(h.events.matches[0]?.options.initialSnapshot);
       const action = "l10,5;l9,4";
       const opening = whiteOpening([action]);
-      h.instance.sendMove(action, opening.fen, "invite");
-      if (resign) assert.equal(h.instance.surrender(), true);
+      h.matchClient.sendMove(action, opening.fen, "invite");
+      if (resign) assert.equal(h.matchClient.surrender(), true);
       h.instance.detachFromMatchSession();
       await settle();
       assert.equal(h.writes.counts().moves, 1);
@@ -211,7 +211,7 @@ for (const { landed, resign } of [
 async function saveCloseFromAnotherPage(t, h, detach = true) {
   await h.connect();
   const action = "l10,5;l9,4";
-  h.instance.sendMove(action, whiteOpening([action]).fen, "invite");
+  h.matchClient.sendMove(action, whiteOpening([action]).fen, "invite");
   if (detach) h.instance.detachFromMatchSession();
   await settle();
   assert.equal(h.pendingEnd(), null);
@@ -299,7 +299,7 @@ for (const failures of [0, 1, Infinity]) {
     const move = t.mock.method(h.services, "submitMoveViaApi");
     h.setBootstrapMatch((pair) => ({ ...pair, ...before }));
     await h.connect();
-    h.instance.sendMove(
+    h.matchClient.sendMove(
       required(win.flatMovesString.split("-").at(-1)),
       win.fen,
       "invite",
@@ -322,7 +322,7 @@ for (const failures of [0, 1, Infinity]) {
     await settle();
     assert.equal(end.mock.callCount(), 0);
     assert.equal(h.pendingEnd(), null, "dependent close survived rejection");
-    assert.equal(h.instance.rematchSeriesEndIsIndicated(), false);
+    assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), false);
   });
 }
 
@@ -339,7 +339,7 @@ test("a transient lookup failure still lets an unchanged detached move drain", a
   const h = harness({ submitMove: async () => reply.promise });
   await h.connect();
   const action = "l10,5;l9,4";
-  h.instance.sendMove(action, whiteOpening([action]).fen, "invite");
+  h.matchClient.sendMove(action, whiteOpening([action]).fen, "invite");
   h.instance.detachFromMatchSession();
   await settle();
   blockJournalReads(h, 1);
@@ -368,14 +368,14 @@ for (const detach of [false, true]) {
         h.instance.detachFromMatchSession();
       });
       await h.connect();
-      h.instance.sendMove(action, opening.fen, "invite");
+      h.matchClient.sendMove(action, opening.fen, "invite");
       if (detach) h.instance.detachFromMatchSession();
       await settle();
 
       const other = harness({ records: h.records });
       other.setOnline(false);
       await other.connect();
-      other.instance.sendMove("z", whiteOpening([]).fen, "invite");
+      other.matchClient.sendMove("z", whiteOpening([]).fen, "invite");
       assert.equal(other.currentMatch()?.flatMovesString, action + "-z");
       other.instance.detachFromMatchSession();
       if (failures) blockJournalReads(h, failures);
@@ -418,9 +418,9 @@ for (const failures of [1, 2]) {
     const channel = required(h.events.matches[0]).options;
     const action = "l10,5;l9,4";
     const hostMatch = whiteOpening([action]);
-    h.instance.sendMove(action, hostMatch.fen, "invite");
-    assert.equal(h.instance.surrender(), true);
-    assert.equal(h.instance.sendEndMatchIndicator(), true);
+    h.matchClient.sendMove(action, hostMatch.fen, "invite");
+    assert.equal(h.matchClient.surrender(), true);
+    assert.equal(h.matchClient.sendEndMatchIndicator(), true);
     const echo = {
       ...required(channel.initialSnapshot),
       revision: 2,
@@ -519,8 +519,8 @@ test("a cumulative acknowledgement protects the close from an older rejection wh
   const move = t.mock.method(h.services, "submitMoveViaApi");
   const close = t.mock.method(h.services, "endRematchViaApi");
   await h.connect();
-  h.instance.sendMove(action, whiteOpening([action]).fen, "invite");
-  h.instance.sendMove("z", whiteOpening(actions).fen, "invite");
+  h.matchClient.sendMove(action, whiteOpening([action]).fen, "invite");
+  h.matchClient.sendMove("z", whiteOpening(actions).fen, "invite");
   h.instance.detachFromMatchSession();
   await settle();
   const operationId = await queueClose(t, harness({ records: h.records }));
@@ -668,7 +668,7 @@ for (const failure of [
     assert.equal(move.mock.callCount(), 0);
     assert.equal(close.mock.callCount(), 0);
     if (failure === "finished")
-      assert.equal(reload.instance.isAwaitingMatchResult(), true);
+      assert.equal(reload.matchClient.isAwaitingMatchResult(), true);
     else assert.equal(reload.pendingEnd(), null);
   });
 }
@@ -702,7 +702,7 @@ for (const unreadable of [false, true]) {
       await reload.connect();
       assert.equal(resend.mock.callCount(), 0);
       assert.equal(end.mock.callCount(), 0);
-      assert.equal(reload.instance.rematchSeriesEndIsIndicated(), false);
+      assert.equal(reload.matchClient.rematchSeriesEndIsIndicated(), false);
       assert.equal(h.pendingEnd(), null);
       assert.equal(h.writes.counts().moves, 0);
       assert.equal(h.writes.counts().ends, 0);
@@ -733,7 +733,7 @@ for (const detach of [true, false]) {
     );
     assert.equal(h.context()?.matchId, "invite");
     assert.equal(h.events.ui.includes("pending-rematch"), false);
-    assert.equal(h.instance.rematchSeriesEndIsIndicated(), true);
+    assert.equal(h.matchClient.rematchSeriesEndIsIndicated(), true);
   });
 }
 
@@ -742,8 +742,8 @@ test("a detached close restored during move recovery drains on the same wake", a
   original.setOnline(false);
   await original.connect();
   const action = "l10,5;l9,4";
-  original.instance.sendMove(action, whiteOpening([action]).fen, "invite");
-  assert.equal(original.instance.sendEndMatchIndicator(), true);
+  original.matchClient.sendMove(action, whiteOpening([action]).fen, "invite");
+  assert.equal(original.matchClient.sendEndMatchIndicator(), true);
   const { operationId } = required(original.pendingEnd());
   const records = new Map(original.records);
   original.instance.detachFromMatchSession();

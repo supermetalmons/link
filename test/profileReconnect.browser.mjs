@@ -383,7 +383,9 @@ for (const action of [
             await import("/src/services/rocksMiningService.ts");
           const { inventory } =
             await import("/src/services/availableMaterials.ts");
-          const { delta } = rocksMiningService.didBreakRock();
+          const { miningClient } =
+            await import("/src/connection/connection.ts");
+          const { delta } = rocksMiningService.didBreakRock(miningClient);
           await inventory.getPendingMine(id);
           return {
             delta,
@@ -402,14 +404,14 @@ for (const action of [
             ),
         );
         const ids = await page.evaluate(async () => {
-          const { markProblemCompleted, problems } =
-            await import("/src/content/problems.ts");
+          const { gameClients } = await import("/src/connection/connection.ts");
+          const { problems } = await import("/src/content/problems.ts");
           const { storage } = await import("/src/utils/storage.ts");
           const ids = problems.map(({ id }) => id);
           const last = ids.at(-1);
           if (!last) throw new Error("missing-tutorial-problem");
           storage.setCompletedProblemIds(ids.slice(0, -1));
-          markProblemCompleted(last);
+          gameClients.tutorial.markProblemCompleted(last);
           return ids;
         });
         assert.deepEqual(
@@ -435,8 +437,8 @@ for (const action of [
           });
         });
         await page.evaluate(async () => {
-          const { connection } = await import("/src/connection/connection.ts");
-          (await connection.unlinkAuthMethod("x")).read();
+          const { authClient } = await import("/src/connection/connection.ts");
+          (await authClient.unlinkAuthMethod("x")).read();
         });
       }
       const change = await openProfileEditor(page);
@@ -1204,8 +1206,9 @@ testProfileReconnect(
       verified,
       async () => {
         await page.evaluate(async () => {
-          const { connection } = await import("/src/connection/connection.ts");
-          await connection.getLeaderboard("mp");
+          const { profileClient } =
+            await import("/src/connection/connection.ts");
+          await profileClient.getLeaderboard("mp");
         });
         lookup.resolve(await reconnect());
       },
@@ -1681,9 +1684,9 @@ for (const [scenario, title] of Object.entries({
           const delayed = await withinDeadline(identity.promise);
           const ranking = overlap
             ? page.evaluate(async () => {
-                const { connection } =
+                const { profileClient } =
                   await import("/src/connection/connection.ts");
-                return connection.getLeaderboard();
+                return profileClient.getLeaderboard();
               })
             : null;
           const rankingRequest =
@@ -1843,7 +1846,13 @@ test(
             const { setupLoggedInPlayerProfile } =
               await import("/src/game/board.ts");
             const { rating, nonce, ...partial } = profile;
-            setupLoggedInPlayerProfile(partial, uid);
+            const { gameClients } =
+              await import("/src/connection/connection.ts");
+            setupLoggedInPlayerProfile(
+              partial,
+              uid,
+              gameClients.updatePlayerMetadataWithProfile,
+            );
           },
           { profile: host, uid: hostId },
         );

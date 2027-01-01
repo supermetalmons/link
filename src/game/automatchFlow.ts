@@ -1,13 +1,11 @@
 import type { RouteState } from "../navigation/routeState";
 import type { SessionTransitionRuntime } from "../session/sessionTransitionPort";
-import type { GameConnectionPort } from "./gameConnectionPort";
+import type { GameClients } from "./gameConnectionPort";
 import type { GameSessionState, PendingAutomatch } from "./gameSessionState";
 
 interface AutomatchEffects {
-  connection: Pick<
-    GameConnectionPort,
-    "automatch" | "cancelAutomatch" | "connectToAutomatch"
-  >;
+  automatchClient: GameClients["automatchClient"];
+  inviteClient: Pick<GameClients["inviteClient"], "connectToAutomatch">;
   getSessionGuard(): () => boolean;
   currentRoute(): RouteState;
   transition: SessionTransitionRuntime["transition"];
@@ -21,7 +19,7 @@ export function createAutomatchFlow(
   session: GameSessionState,
   effects: AutomatchEffects,
 ) {
-  const { connection, batch } = effects;
+  const { automatchClient, inviteClient, batch } = effects;
 
   function dismiss() {
     if (!session.pendingAutomatch) return;
@@ -46,7 +44,7 @@ export function createAutomatchFlow(
     session.isWaitingForInviteToGetAccepted = true;
     batch(effects.showWaiting);
 
-    const response = await connection.automatch().catch(() => null);
+    const response = await automatchClient.automatch().catch(() => null);
     if (!current()) return;
     if (!response?.ok) return recover();
     if (response.mode === "pending" && request.cancellation) {
@@ -58,7 +56,7 @@ export function createAutomatchFlow(
       if (!current()) return;
       request.inviteId = response.inviteId;
       session.isWaitingForInviteToGetAccepted = response.mode === "pending";
-      connection.connectToAutomatch(response.inviteId);
+      inviteClient.connectToAutomatch(response.inviteId);
     });
   }
 
@@ -66,7 +64,7 @@ export function createAutomatchFlow(
     const request = session.pendingAutomatch;
     if (request?.cancellation) return request.cancellation;
     const active = effects.getSessionGuard();
-    const cancellation = connection
+    const cancellation = automatchClient
       .cancelAutomatch()
       .catch(() => null)
       .then((result) => {

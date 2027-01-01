@@ -9,14 +9,18 @@ import React, {
   useSyncExternalStore,
 } from "react";
 
-import "./ui/ShinyCard";
+import { installShinyCard } from "./ui/ShinyCard";
 import BoardComponent from "./ui/BoardComponent";
 import MainMenu from "./ui/MainMenu";
 import { TopRightControls } from "./ui/TopRightControls";
 import { closeAllKindsOfPopups } from "./ui/controls/menuPort";
 import { useAuthStatus } from "./connection/authentication";
-import { connection } from "./connection/connection";
-import { ownProfileStore } from "./connection/ownProfileStore";
+import {
+  authClient,
+  eventClient,
+  profileClient,
+  matchClient,
+} from "./connection/connection";
 import { bindOwnProfilePresentation } from "./connection/ownProfilePresentation";
 import { sessionAuth } from "./session/sessionAuth";
 import BottomControls from "./ui/BottomControls";
@@ -39,14 +43,12 @@ import {
   subscribeToLogoutRecovery,
 } from "./session/logoutRecovery";
 import { LogoutRecoveryModal } from "./ui/identity/LogoutRecoveryModal";
-import { bindGameConnection } from "./game/gameConnectionPort";
 import {
   getIsMuted,
   persistMuteState,
   setIsMuted,
   subscribeToMuteState,
 } from "./runtime/muteStore";
-import { bindMiningConnection } from "./island/miningConnectionPort";
 import {
   didClickAndChangePlayerEmoji,
   didUpdateIdCardMons,
@@ -59,60 +61,16 @@ import {
   getGameControlsSnapshot,
   subscribeGameControls,
 } from "./game/gameControlsStore";
-import { updateProfileDisplayName } from "./ui/identity/profileUiPort";
-import { syncTutorialProgress } from "./content/problems";
-import { inventory } from "./services/availableMaterials";
-import { bindPlayerMetadataRuntime } from "./utils/playerMetadataRuntimePort";
-import { bindProfileSurfaceData } from "./ui/profileSurfaceDataPort";
 import { bindMainMenuRuntime } from "./ui/mainMenuRuntimePort";
-import { bindShinyCardRuntime } from "./ui/shinyCardRuntimePort";
-import { bindTutorialPersistence } from "./content/tutorialPersistencePort";
 
-bindGameConnection(connection);
 bindOwnProfilePresentation(
   () => sessionAuth.currentUser,
-  () => connection.getSameProfilePlayerUid(),
+  () => matchClient.getSameProfilePlayerUid(),
   { didUpdateIdCardMons, refreshPlayerRatings, updateEmojiAndAuraIfNeeded },
   getWatchOnlySnapshot,
 );
-bindMiningConnection(connection);
-bindTutorialPersistence({
-  updateCompletedProblems: (problemIds) =>
-    connection.updateCompletedProblems(problemIds),
-  updateTutorialCompleted: (completed) =>
-    connection.updateTutorialCompleted(completed),
-});
-bindPlayerMetadataRuntime({
-  createSessionGuard: () => connection.createPlayerMetadataGuard(),
-  getProfileByLoginId: (...args) => connection.getProfileByLoginId(...args),
-  acceptOwnLookup: (profile) => {
-    const user = sessionAuth.currentUser;
-    return user && ownProfileStore.get(profile.id)
-      ? ownProfileStore.acceptLookup(user, profile)
-      : undefined;
-  },
-  updateEmojiAndAuraIfNeeded,
-  isWatchOnly: getWatchOnlySnapshot,
-  updateProfileDisplayName,
-  syncTutorialProgress,
-  syncOwnProfileMiningState: inventory.hydrate,
-});
-bindProfileSurfaceData({
-  createEvent: (schedule, options) => connection.createEvent(schedule, options),
-  getLeaderboard: (type) => connection.getLeaderboard(type),
-  subscribeToProfileEventPrizes: (profileId, onUpdate, onError) =>
-    connection.subscribeToProfileEventPrizes(profileId, onUpdate, onError),
-  withdrawEventPrize: (eventId, prizeId, solanaAddress) =>
-    connection.withdrawEventPrize(eventId, prizeId, solanaAddress),
-});
 bindMainMenuRuntime({ setAnimatedMonsEnabled });
-bindShinyCardRuntime({
-  updateProfileCounter: (counter) => connection.updateProfileCounter(counter),
-  updateCardBackgroundId: (id) => connection.updateCardBackgroundId(id),
-  updateCardSubtitleId: (id) => connection.updateCardSubtitleId(id),
-  updateProfileMons: (mons, slot) => connection.updateProfileMons(mons, slot),
-  updateCardStickers: (stickers, slot) =>
-    connection.updateCardStickers(stickers, slot),
+installShinyCard(profileClient, {
   didClickAndChangePlayerEmoji,
   didUpdateIdCardMons,
 });
@@ -188,6 +146,7 @@ const App = () => {
           </Suspense>
         )}
         <TopRightControls
+          eventClient={eventClient}
           authState={authState}
           isVisible={!shouldHideAuthControls}
           isMuted={isMuted}
@@ -199,7 +158,7 @@ const App = () => {
         {!shouldHideAuthControls && <ProfileSignIn authState={authState} />}
       </div>
       <BoardComponent />
-      <MainMenu />
+      <MainMenu profileClient={profileClient} eventClient={eventClient} />
       <BottomControls authState={authState} />
       <EventModal />
       {logoutRecoveryRequired && <LogoutRecoveryModal />}
@@ -235,5 +194,5 @@ document.addEventListener(
   false,
 );
 
-connection.signIn();
+authClient.signIn();
 initializeAppSessionManager();

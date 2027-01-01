@@ -12,6 +12,8 @@ import type {
   PlayerProfile,
   RematchSeriesDescriptor,
 } from "../connection/connectionModels";
+import type { TutorialProgress } from "../content/problems";
+import type { PlayerMetadataUpdater } from "../utils/playerMetadata";
 import type { RouteState } from "../navigation/routeState";
 
 type TimerStartResponse = StartMatchTimerResponse | { ok: false };
@@ -27,17 +29,13 @@ export interface GameConnectionPort {
   ): MatchPresentation | null;
   matchBelongsToCurrentInvite(matchId: string): boolean;
   rematchSeriesEndIsIndicated(): boolean | null;
-  setWagerViewMatchId(matchId: string | null): void;
   getRematchSeriesDescriptor(): RematchSeriesDescriptor | null;
-  signInIfNeededAndConnectToGame(inviteId: string, autojoin: boolean): void;
   getSameProfilePlayerUid(): string | null;
   getHostColorForMatch(matchId: string): PlayerColor | null;
   loadHistoricalMatchPair(matchId: string): Promise<HistoricalMatchPair | null>;
   loadHistoricalMatchScores(
     matchIds: readonly string[],
   ): Promise<ReadMatchScoresResponse["scores"]>;
-  hasPendingInviteCreationFor(inviteId: string): boolean;
-  setupConnection(autojoin: boolean, routeStateOverride?: RouteState): void;
   tryNavigateWatchOnlyToLatestApprovedMatch(): boolean;
   sendRematchProposal(onAccepted: () => void): boolean;
   sendEndMatchIndicator(cancelPending: boolean): boolean;
@@ -52,159 +50,39 @@ export interface GameConnectionPort {
     matchId: string,
     playerUid: string,
   ): PlayerColor | null;
-  seeIfFreshlySignedInProfileIsOneOfThePlayers(): Promise<void>;
-  connectToAutomatch(inviteId: string): void;
-  automatch(): Promise<StartAutomatchResponse>;
-  cancelAutomatch(): Promise<CancelAutomatchResponse>;
   claimVictoryByTimer(): Promise<TimerClaimResponse>;
   startTimer(): Promise<TimerStartResponse>;
-  getProfileByLoginId(
-    loginId: string,
-    beforeSend?: () => void,
-  ): Promise<PlayerProfile>;
 }
 
-let boundConnection: GameConnectionPort | null = null;
-
-export const bindGameConnection = (connection: GameConnectionPort): void => {
-  boundConnection = connection;
+export type BoardClients = {
+  matchClient: Pick<
+    GameConnectionPort,
+    "getSameProfilePlayerUid" | "getActiveMatchId"
+  >;
+  updatePlayerMetadataWithProfile: PlayerMetadataUpdater;
 };
 
-export const isGameConnectionBound = (): boolean => boundConnection !== null;
-
-function requireGameConnection(): GameConnectionPort {
-  if (!boundConnection) throw new Error("game-connection-not-bound");
-  return boundConnection;
-}
-
-export const gameConnection: GameConnectionPort = {
-  isAwaitingMatchResult: () => requireGameConnection().isAwaitingMatchResult(),
-  get getActiveMatchId() {
-    const connection = requireGameConnection();
-    return connection.getActiveMatchId.bind(connection);
-  },
-  get getMatchPresentation() {
-    const connection = requireGameConnection();
-    return connection.getMatchPresentation.bind(connection);
-  },
-  get matchBelongsToCurrentInvite() {
-    const connection = requireGameConnection();
-    return connection.matchBelongsToCurrentInvite.bind(connection);
-  },
-  get rematchSeriesEndIsIndicated() {
-    const connection = requireGameConnection();
-    return connection.rematchSeriesEndIsIndicated.bind(connection);
-  },
-  get setWagerViewMatchId() {
-    const connection = requireGameConnection();
-    return connection.setWagerViewMatchId.bind(connection);
-  },
-  get getRematchSeriesDescriptor() {
-    const connection = requireGameConnection();
-    return connection.getRematchSeriesDescriptor.bind(connection);
-  },
-  get signInIfNeededAndConnectToGame() {
-    const connection = requireGameConnection();
-    return connection.signInIfNeededAndConnectToGame.bind(connection);
-  },
-  get getSameProfilePlayerUid() {
-    const connection = requireGameConnection();
-    return connection.getSameProfilePlayerUid.bind(connection);
-  },
-  get getHostColorForMatch() {
-    const connection = requireGameConnection();
-    return connection.getHostColorForMatch.bind(connection);
-  },
-  get loadHistoricalMatchPair() {
-    const connection = requireGameConnection();
-    return connection.loadHistoricalMatchPair.bind(connection);
-  },
-  get loadHistoricalMatchScores() {
-    const connection = requireGameConnection();
-    return connection.loadHistoricalMatchScores.bind(connection);
-  },
-  get hasPendingInviteCreationFor() {
-    const connection = requireGameConnection();
-    return connection.hasPendingInviteCreationFor.bind(connection);
-  },
-  get setupConnection() {
-    const connection = requireGameConnection();
-    return connection.setupConnection.bind(connection);
-  },
-  get tryNavigateWatchOnlyToLatestApprovedMatch() {
-    const connection = requireGameConnection();
-    return connection.tryNavigateWatchOnlyToLatestApprovedMatch.bind(
-      connection,
-    );
-  },
-  get sendRematchProposal() {
-    const connection = requireGameConnection();
-    return connection.sendRematchProposal.bind(connection);
-  },
-  get sendEndMatchIndicator() {
-    const connection = requireGameConnection();
-    return connection.sendEndMatchIndicator.bind(connection);
-  },
-  get surrender() {
-    const connection = requireGameConnection();
-    return connection.surrender.bind(connection);
-  },
-  get updateEmoji() {
-    const connection = requireGameConnection();
-    return connection.updateEmoji.bind(connection);
-  },
-  get canSendMove() {
-    const connection = requireGameConnection();
-    return connection.canSendMove.bind(connection);
-  },
-  get prepareMove() {
-    const connection = requireGameConnection();
-    return connection.prepareMove.bind(connection);
-  },
-  get sendMove() {
-    const connection = requireGameConnection();
-    return connection.sendMove.bind(connection);
-  },
-  get finishMatch() {
-    const connection = requireGameConnection();
-    return connection.finishMatch.bind(connection);
-  },
-  get isCurrentInviteEventOwned() {
-    const connection = requireGameConnection();
-    return connection.isCurrentInviteEventOwned.bind(connection);
-  },
-  get getPlayerColorForMatch() {
-    const connection = requireGameConnection();
-    return connection.getPlayerColorForMatch.bind(connection);
-  },
-  get seeIfFreshlySignedInProfileIsOneOfThePlayers() {
-    const connection = requireGameConnection();
-    return connection.seeIfFreshlySignedInProfileIsOneOfThePlayers.bind(
-      connection,
-    );
-  },
-  get connectToAutomatch() {
-    const connection = requireGameConnection();
-    return connection.connectToAutomatch.bind(connection);
-  },
-  get automatch() {
-    const connection = requireGameConnection();
-    return connection.automatch.bind(connection);
-  },
-  get cancelAutomatch() {
-    const connection = requireGameConnection();
-    return connection.cancelAutomatch.bind(connection);
-  },
-  get claimVictoryByTimer() {
-    const connection = requireGameConnection();
-    return connection.claimVictoryByTimer.bind(connection);
-  },
-  get startTimer() {
-    const connection = requireGameConnection();
-    return connection.startTimer.bind(connection);
-  },
-  get getProfileByLoginId() {
-    const connection = requireGameConnection();
-    return connection.getProfileByLoginId.bind(connection);
-  },
+export type GameClients = {
+  tutorial: TutorialProgress;
+  updatePlayerMetadataWithProfile: PlayerMetadataUpdater;
+  matchClient: GameConnectionPort;
+  connection: {
+    setupConnection(autojoin: boolean, routeStateOverride?: RouteState): void;
+    signInIfNeededAndConnectToGame(inviteId: string, autojoin: boolean): void;
+  };
+  inviteClient: {
+    hasPendingInviteCreationFor(inviteId: string): boolean;
+    connectToAutomatch(inviteId: string): void;
+  };
+  wagerClient: { setWagerViewMatchId(matchId: string | null): void };
+  profileClient: {
+    getProfileByLoginId(
+      loginId: string,
+      beforeSend?: () => void,
+    ): Promise<PlayerProfile>;
+  };
+  automatchClient: {
+    automatch(): Promise<StartAutomatchResponse>;
+    cancelAutomatch(): Promise<CancelAutomatchResponse>;
+  };
 };

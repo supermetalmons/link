@@ -9,7 +9,7 @@ import {
   getLeaderboardDisplayName,
   getLeaderboardMaterialTotal,
 } from "./leaderboardModels";
-import { useLeaderboard } from "./useLeaderboard";
+import { useLeaderboard, type LeaderboardProps } from "./useLeaderboard";
 
 export { type LeaderboardType } from "./leaderboardCache";
 
@@ -516,22 +516,12 @@ const EmojiPlaceholder = styled.div`
   }
 `;
 
-interface LeaderboardProps {
-  show: boolean;
-  leaderboardType: LeaderboardType;
-}
-
 type RowPosition = "visible" | "above" | "below";
 
-export const Leaderboard: React.FC<LeaderboardProps> = ({
-  show,
-  leaderboardType,
-}) => {
+export const Leaderboard: React.FC<LeaderboardProps> = (props) => {
+  const { show, leaderboardType } = props;
   const { data, currentProfileId, currentLoginId, retry, resolveCardEntry } =
-    useLeaderboard({
-      show,
-      leaderboardType,
-    });
+    useLeaderboard(props);
   const [loadedEmojis, setLoadedEmojis] = useState<Set<string>>(new Set());
   const [currentRowPosition, setCurrentRowPosition] =
     useState<RowPosition>("visible");
