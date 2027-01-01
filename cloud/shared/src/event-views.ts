@@ -2,9 +2,9 @@ import {
   isEventPrizeAssignmentWireRecord,
   isEventPrizeId,
   type EventPrizeId,
-} from "./event-prizes.js";
-import { isSafeRecordKey } from "./ids.js";
-import { isAura, isEmojiId } from "./appearance.js";
+} from "./event-prizes.ts";
+import { isSafeRecordKey } from "./ids.ts";
+import { isAura, isEmojiId } from "./appearance.ts";
 import {
   THIRD_PLACE_MATCH_KEY,
   type EventMatchRecord,
@@ -15,7 +15,7 @@ import {
   type EventRoundRecord,
   type EventRoundBye,
   type EventTelegramAnnouncements,
-} from "./event-types.js";
+} from "./event-types.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);

@@ -1,14 +1,14 @@
 import type {
   MatchPresentation,
   MatchPresentationSnapshot,
-} from "./match-presentation.js";
-import { normalizeRecordKey } from "./ids.js";
-import { VALID_REACTION_IDS } from "./nfts.js";
-import { parseInviteMatchIndex } from "./rematches.js";
+} from "./match-presentation.ts";
+import { normalizeRecordKey } from "./ids.ts";
+import { VALID_REACTION_IDS } from "./nfts.ts";
+import { parseInviteMatchIndex } from "./rematches.ts";
 import {
   isMatchPresentation,
   isMatchPresentationSnapshot,
-} from "./match-presentation.js";
+} from "./match-presentation.ts";
 
 export interface Reaction {
   uuid: string;

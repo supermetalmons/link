@@ -2,9 +2,9 @@ import type {
   MiningMaterialName,
   MiningMaterials,
   MiningSnapshot,
-} from "./mining.js";
-import { MATERIAL_KEYS, isMaterialName, isMiningSnapshot } from "./mining.js";
-import { isSafeRecordKey } from "./ids.js";
+} from "./mining.ts";
+import { MATERIAL_KEYS, isMaterialName, isMiningSnapshot } from "./mining.ts";
+import { isSafeRecordKey } from "./ids.ts";
 
 export interface WagerFrozenReadRequest {
   playerUid: string;

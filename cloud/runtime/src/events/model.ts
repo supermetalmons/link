@@ -1,9 +1,9 @@
 import type {
   EventRoundsDocument,
   EventParticipantsDocument,
-} from "./documents.js";
-import type { EventCommitPlan } from "../eventCommands.js";
-import type { EventOwnershipSnapshot } from "./ownership.js";
+} from "./documents.ts";
+import type { EventCommitPlan } from "../eventCommands.ts";
+import type { EventOwnershipSnapshot } from "./ownership.ts";
 import type { MatchSeedRecord } from "@mons/shared/match-protocol";
 
 export type {
@@ -12,7 +12,7 @@ export type {
   EventMatchDocument as EventMatch,
   EventRoundsDocument as EventRounds,
   EventParticipantsDocument as EventParticipants,
-} from "./documents.js";
+} from "./documents.ts";
 export type MatchResolution = {
   status: "host" | "guest" | "bye";
   winnerProfileId: string | null;

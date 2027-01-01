@@ -1,6 +1,6 @@
-import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.js";
-import { normalizeRecordKey } from "./ids.js";
-import { isProfileCustomizationUpdateRequest } from "./profiles.js";
+import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.ts";
+import { normalizeRecordKey } from "./ids.ts";
+import { isProfileCustomizationUpdateRequest } from "./profiles.ts";
 
 export type MatchPresentation = {
   matchId: string;

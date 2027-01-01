@@ -7,6 +7,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE_EXTENSION = /\.(?:[cm]?js|[cm]?ts|tsx|jsx)$/;
 const STRICT_FLAGS = [
   "noImplicitAny",
+  "noImplicitThis",
   "strictNullChecks",
   "strictFunctionTypes",
   "strictBindCallApply",
@@ -42,9 +43,11 @@ export function validationCommands(root = ROOT, entry = "check:all"): string[] {
   const scripts = scriptsAt(root);
   const commands: string[] = [];
   const active = new Set<string>();
-  const scan = (name: string): void => {
+  const visit = (name: string): void => {
+    if (active.has(name)) throw new Error(`typecheck-script-cycle:${name}`);
     const script = scripts[name];
     if (!script) throw new Error(`typecheck-script-missing:${name}`);
+    active.add(name);
     for (const command of script.split(/\s*&&\s*/)) {
       const nested = /^npm run ([\w:.-]+)$/.exec(command);
       if (nested?.[1]) visit(nested[1]);
@@ -56,13 +59,6 @@ export function validationCommands(root = ROOT, entry = "check:all"): string[] {
         visit("build:api");
       else commands.push(command);
     }
-  };
-  const visit = (name: string): void => {
-    if (active.has(name)) throw new Error(`typecheck-script-cycle:${name}`);
-    active.add(name);
-    if (scripts[`pre${name}`]) scan(`pre${name}`);
-    scan(name);
-    if (scripts[`post${name}`]) scan(`post${name}`);
     active.delete(name);
   };
   visit(entry);
@@ -70,19 +66,6 @@ export function validationCommands(root = ROOT, entry = "check:all"): string[] {
 }
 
 export function checkedProjects(root = ROOT): string[] {
-  if (
-    Object.entries(process.env).some(
-      ([key, value]) =>
-        /^npm_config_ignore[-_]scripts$/i.test(key) &&
-        value !== undefined &&
-        value !== "" &&
-        value !== "false" &&
-        value !== "0",
-    )
-  )
-    throw new Error(
-      "Compiler coverage requires npm lifecycle hooks; unset ignore-scripts or set it to false.",
-    );
   const projects = new Set<string>();
   for (const command of validationCommands(root)) {
     if (!/^(?:npx )?tsc(?:\s|$)/.test(command)) continue;
@@ -98,7 +81,7 @@ export function checkedProjects(root = ROOT): string[] {
   return [...projects].sort();
 }
 
-export function maintainedTestAndConfigFiles(root = ROOT): string[] {
+function maintainedFiles(root: string): string[] {
   const files: string[] = [];
   const visit = (directory: string): void => {
     for (const item of readdirSync(directory, { withFileTypes: true })) {
@@ -113,8 +96,13 @@ export function maintainedTestAndConfigFiles(root = ROOT): string[] {
         files.push(path);
     }
   };
-  visit(resolve(root, "test"));
-  visit(resolve(root, "cloud/tests"));
+  for (const directory of [
+    "test",
+    "cloud/tests",
+    "cloud/shared/src",
+    "cloud/runtime/src",
+  ])
+    visit(resolve(root, directory));
   if (existsSync(resolve(root, "types"))) visit(resolve(root, "types"));
   for (const item of readdirSync(root, { withFileTypes: true }))
     if (item.isFile() && /\.config\.(?:[cm]?js|[cm]?ts)$/.test(item.name))
@@ -157,7 +145,7 @@ function unsafeAnnotations(source: ts.SourceFile): string[] {
 }
 
 export function inspectTypecheckCoverage(root = ROOT) {
-  const required = maintainedTestAndConfigFiles(root),
+  const required = maintainedFiles(root),
     covered = new Set<string>(),
     checked = checkedProjects(root);
   const unsafe: { file: string; issues: string[] }[] = [];
@@ -259,6 +247,6 @@ if (
     process.exitCode = 1;
   } else
     console.log(
-      `Strict semantic coverage: ${result.requiredFiles.length} maintained test/config files in ${result.projects.length} compiler projects.`,
+      `Strict semantic coverage: ${result.requiredFiles.length} maintained files in ${result.projects.length} compiler projects.`,
     );
 }

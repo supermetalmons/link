@@ -2,41 +2,41 @@ import {
   messageDocument,
   messageDeliveryDocument,
   messageDesiredRevision,
-} from "./records.js";
+} from "./records.ts";
 import * as crypto from "node:crypto";
-import { telegramApiGateOwner } from "./records.js";
-import { createTelegramCleanupDelivery } from "./deliveryCleanup.js";
-import { createTelegramDeliveryControl } from "./deliveryControl.js";
-import { createTelegramDesiredDelivery } from "./deliveryDesired.js";
+import { telegramApiGateOwner } from "./records.ts";
+import { createTelegramCleanupDelivery } from "./deliveryCleanup.ts";
+import { createTelegramDeliveryControl } from "./deliveryControl.ts";
+import { createTelegramDesiredDelivery } from "./deliveryDesired.ts";
 import {
   createTelegramLocalRetryBarrier,
   normalizeRetrySequence,
-} from "./deliveryPolicy.js";
-import { createTelegramDeliveryRecovery } from "./deliveryRecovery.js";
+} from "./deliveryPolicy.ts";
+import { createTelegramDeliveryRecovery } from "./deliveryRecovery.ts";
 import {
   normalizeString,
   readPendingDelete,
   resolvePendingDeleteId,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import type {
   TelegramEngineOptions,
   TelegramEngineResult,
   TelegramReconcileInput,
-} from "./deliveryTypes.js";
+} from "./deliveryTypes.ts";
 import {
   buildTelegramSendDesired,
   resolveTelegramDestination,
-} from "./desiredStateCore.js";
+} from "./desiredStateCore.ts";
 import {
   TELEGRAM_DESIRED_TASK_KIND,
   TELEGRAM_PENDING_DELETE_TASK_KIND,
   TELEGRAM_RATE_LIMIT_PROOF_TASK_KIND,
-} from "./taskKinds.js";
+} from "./taskKinds.ts";
 export type {
   TelegramEngineResult,
   TelegramRepository,
   TelegramRetryScheduler,
-} from "./deliveryTypes.js";
+} from "./deliveryTypes.ts";
 
 const TELEGRAM_LEASE_TTL_MS = 60_000;
 const moduleRetryBarrier = createTelegramLocalRetryBarrier();

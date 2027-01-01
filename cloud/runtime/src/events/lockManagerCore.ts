@@ -2,7 +2,7 @@ import type {
   EventLeaseKey,
   EventLeaseKind,
   EventLeaseRecord,
-} from "../eventLeases.js";
+} from "../eventLeases.ts";
 type EventLockTransactionDecision =
   | { commit: false; decision?: string }
   | { value: EventLeaseRecord | null; decision?: string };

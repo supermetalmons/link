@@ -2,8 +2,8 @@ import type {
   GameSessionChange,
   SessionTimestamp,
   SessionCounter,
-} from "../gameSessionChanges.js";
-import type { AutomatchTelegramSourceWrite } from "../automatchRecords.js";
+} from "../gameSessionChanges.ts";
+import type { AutomatchTelegramSourceWrite } from "../automatchRecords.ts";
 interface AutomatchTelegramSourceInput {
   inviteId: string;
   timestamp: SessionTimestamp;

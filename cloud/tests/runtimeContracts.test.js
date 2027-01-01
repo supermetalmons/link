@@ -57,26 +57,14 @@ const expectedSharedExports = Object.fromEntries(
     "usernames",
     "wagers",
     "x-redirect",
-  ].map((name) => [
-    "./" + name,
-    { module: "./src/" + name + ".ts", default: "./dist/" + name + ".js" },
-  ]),
+  ].map((name) => ["./" + name, "./src/" + name + ".ts"]),
 );
 
-test("preserves the @mons/shared subpath export map and declarations", () => {
-  const packageJson = jsonObject(
+test("preserves the @mons/shared public subpaths", () => {
+  const manifest = jsonObject(
     fs.readFileSync(path.join(sharedDirectory, "package.json"), "utf8"),
   );
-
-  assert.equal(packageJson.name, "@mons/shared");
-  assert.deepEqual(packageJson.exports, expectedSharedExports);
-
-  for (const target of Object.values(expectedSharedExports)) {
-    const implementationPath = path.join(sharedDirectory, target.default);
-    const declarationPath = implementationPath.replace(/\.js$/, ".d.ts");
-    assert.equal(fs.existsSync(implementationPath), true, implementationPath);
-    assert.equal(fs.existsSync(declarationPath), true, declarationPath);
-  }
+  assert.deepEqual(manifest.exports, expectedSharedExports);
 });
 
 test("keeps standard-specific Solana SDKs out of portable module loading", () => {
@@ -93,9 +81,13 @@ test("keeps standard-specific Solana SDKs out of portable module loading", () =>
       throw new Error(loaded.join("\\n"));
     }
   `;
-  const result = spawnSync(process.execPath, ["-e", script], {
-    encoding: "utf8",
-  });
+  const result = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "-e", script],
+    {
+      encoding: "utf8",
+    },
+  );
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
@@ -107,47 +99,23 @@ test("preserves every portable runtime and shared value export", () => {
       "utf8",
     ),
   );
-  /** @param {string} directory @param {string} extension */
-  const modules = (directory, extension) =>
-    [
-      { root: runtimeDirectory, prefix: "" },
-      { root: sharedDirectory, prefix: "shared/" },
-    ]
-      .flatMap(({ root, prefix }) =>
-        fs
-          .readdirSync(path.join(root, directory), {
-            recursive: true,
-            encoding: "utf8",
-          })
-          .filter((file) => file.endsWith(extension) && !file.endsWith(".d.ts"))
-          .map(
-            (file) =>
-              prefix +
-              file.slice(0, -extension.length).split(path.sep).join("/") +
-              ".js",
-          ),
-      )
-      .sort();
-  assert.deepEqual(modules("src", ".ts"), Object.keys(expected).sort());
-  assert.deepEqual(modules("dist", ".js"), Object.keys(expected).sort());
-  for (const [modulePath, exports] of Object.entries(expected)) {
-    const actual = /** @type {unknown} */ (
-      require(
-        modulePath.startsWith("shared/")
-          ? path.join(
-              sharedDirectory,
-              "dist",
-              modulePath.slice("shared/".length),
-            )
-          : path.join(runtimeDirectory, "dist", modulePath),
-      )
-    );
-    assert.ok(
-      actual !== null &&
-        (typeof actual === "object" || typeof actual === "function"),
-    );
-    assert.deepEqual(Object.keys(actual).sort(), exports, modulePath);
+  /** @type {Record<string, string[]>} */
+  const actual = {};
+  for (const { root, prefix } of [
+    { root: runtimeDirectory, prefix: "" },
+    { root: sharedDirectory, prefix: "shared/" },
+  ]) {
+    const source = path.join(root, "src");
+    for (const file of fs.readdirSync(source, {
+      recursive: true,
+      encoding: "utf8",
+    })) {
+      if (!/\.(ts|cjs)$/.test(file)) continue;
+      const name = prefix + file.split(path.sep).join("/");
+      actual[name] = Object.keys(require(path.join(source, file))).sort();
+    }
   }
+  assert.deepEqual(actual, expected);
 });
 
 test("preserves event command identities, replacement order, and serialized plans", () => {
@@ -217,40 +185,28 @@ test("preserves Telegram business hashes while versioning fresh task identities"
   );
 });
 
-test("shared generated outputs work as a standalone copied dependency", () => {
+test("shared sources run as an isolated package without external dependencies", () => {
   const directory = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "mons-shared-consumer-")),
   );
-  const packageDirectory = path.join(directory, "node_modules/@mons/shared");
   try {
-    fs.cpSync(sharedDirectory, packageDirectory, {
+    fs.copyFileSync(
+      path.join(sharedDirectory, "package.json"),
+      path.join(directory, "package.json"),
+    );
+    fs.cpSync(path.join(sharedDirectory, "src"), path.join(directory, "src"), {
       recursive: true,
-      filter(source) {
-        if (fs.statSync(source).isDirectory()) {
-          return !["src", "node_modules"].includes(path.basename(source));
-        }
-        return (
-          path.basename(source) === "package.json" ||
-          source.endsWith(".js") ||
-          source.endsWith(".d.ts")
-        );
-      },
     });
     const consumer = path.join(directory, "consumer.cjs");
     fs.writeFileSync(
       consumer,
       String.raw`
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const path = require("node:path");
 const expected = ${JSON.stringify(expectedSharedExports)};
-const packageDirectory = path.join(__dirname, "node_modules/@mons/shared");
-const manifest = JSON.parse(fs.readFileSync(path.join(packageDirectory, "package.json"), "utf8"));
-assert.deepEqual(manifest.exports, expected);
-assert.equal(fs.existsSync(path.join(packageDirectory, "src")), false);
 for (const [subpath, target] of Object.entries(expected)) {
   const name = "@mons/shared/" + subpath.slice(2);
-  assert.equal(require.resolve(name), path.resolve(packageDirectory, target.default));
+  assert.equal(require.resolve(name), path.resolve(__dirname, target));
   assert.equal(typeof require(name), "object", name);
 }
 const ids = require("@mons/shared/ids");
@@ -267,31 +223,16 @@ assert.deepEqual(require("@mons/shared/match-protocol").buildFreshMatchRecord({
   schemaVersion: 1, version: 2, color: "white", emojiId: 7, aura: "none", gameVariant: "Classic", fen: "seed",
   status: "active", flatMovesString: "", timer: { state: "idle" },
 });
-for (const filename of fs.readdirSync(packageDirectory, { recursive: true })) {
-  const fullPath = path.join(packageDirectory, filename);
-  if (!fs.statSync(fullPath).isFile()) continue;
-  assert.ok(filename === "package.json" || filename.endsWith(".js") || filename.endsWith(".d.ts"));
-  if (!filename.endsWith(".d.ts")) continue;
-  const declaration = fs.readFileSync(fullPath, "utf8").replace(/^\/\/ Generated[^\n]*\n/, "");
-  assert.doesNotMatch(declaration, /(?:^|["'])[^"'\n]*\bsrc\//m, filename);
-  assert.doesNotMatch(declaration, /\b(?:NodeJS|NodeRequire|NodeModule|Buffer|D1Database(?:Session)?|DurableObject[A-Za-z]*|WorkerEntrypoint|ExecutionContext|Workflow(?:Step|Event|Entrypoint|Instance)|Umi|PublicKey)\b/, filename);
-  assert.doesNotMatch(declaration, /<reference\s+(?:types|path)=/, filename);
-  for (const match of declaration.matchAll(/\b(?:from\s*|import\s*\(\s*)["']([^"']+)["']/g)) {
-    const specifier = match[1];
-    assert.ok(specifier.startsWith("./"), filename + ": " + specifier);
-    const target = path.resolve(path.dirname(fullPath), specifier.replace(/\.js$/, ".d.ts"));
-    assert.ok(target.startsWith(packageDirectory + path.sep), target);
-    assert.equal(fs.existsSync(target), true, target);
-  }
-}
-for (const filename of Object.keys(require.cache)) {
-  assert.ok(filename === __filename || filename.startsWith(packageDirectory + path.sep), filename);
-}
 `,
     );
     const result = spawnSync(
       process.execPath,
-      ["--permission", `--allow-fs-read=${directory}`, consumer],
+      [
+        "--experimental-strip-types",
+        "--permission",
+        `--allow-fs-read=${directory}`,
+        consumer,
+      ],
       {
         cwd: directory,
         env: { ...process.env, NODE_PATH: "", NODE_OPTIONS: "" },

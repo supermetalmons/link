@@ -12,9 +12,9 @@ import type {
   MutationReceiptWrite,
   SessionCounter,
   SessionTimestamp,
-} from "./automatchRecords.js";
+} from "./automatchRecords.ts";
 
-export type { SessionCounter, SessionTimestamp } from "./automatchRecords.js";
+export type { SessionCounter, SessionTimestamp } from "./automatchRecords.ts";
 export type TelegramSourceChanges = {
   lifecycle?: "pending" | "matched" | "canceled";
   matchedText?: string;

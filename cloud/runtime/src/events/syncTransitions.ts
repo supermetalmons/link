@@ -14,13 +14,13 @@ import {
   cloneEventMatch,
   patchEventDocument,
   copyEventWinnerDisplayName,
-} from "./documents.js";
+} from "./documents.ts";
 import { isEventPrizeEvent } from "@mons/shared/event-prizes";
-import { eventField, type EventCommitPlan } from "../eventCommands.js";
-import type { EventPrizeAssignmentRecord } from "../eventReads.js";
-import type { EventBracketRuntime } from "./bracket.js";
-import type { EventData, EventMatch, EventRounds } from "./model.js";
-import type { EventOwnershipSnapshot } from "./ownership.js";
+import { eventField, type EventCommitPlan } from "../eventCommands.ts";
+import type { EventPrizeAssignmentRecord } from "../eventReads.ts";
+import type { EventBracketRuntime } from "./bracket.ts";
+import type { EventData, EventMatch, EventRounds } from "./model.ts";
+import type { EventOwnershipSnapshot } from "./ownership.ts";
 
 type EventSyncPlanInput = {
   eventId: string;

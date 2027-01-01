@@ -19,19 +19,28 @@ test("preserves the withdrawal orchestrator prize assignment validator export", 
 
 test("loads prize assignment validation without execution modules", () => {
   const executionPaths = [
-    "assets.js",
-    "solana.js",
-    "submissionRecovery.js",
-    "submittedTransactions.js",
-    "withdrawalOrchestrator.js",
+    "assets.ts",
+    "prizeSdk.cjs",
+    "solana.ts",
+    "submissionRecovery.ts",
+    "submittedTransactions.ts",
+    "withdrawalOrchestrator.ts",
   ].map((filename) => path.join(path.dirname(withdrawalPath), filename));
   const result = spawnSync(
     process.execPath,
     [
+      "--experimental-strip-types",
       "-e",
       `
-        require(${JSON.stringify(assignmentValidationPath)});
+        const { fileURLToPath } = require("node:url");
         const forbidden = new Set(${JSON.stringify(executionPaths)});
+        require("node:module").registerHooks?.({
+          load(url, context, next) {
+            if (url.startsWith("file:") && forbidden.has(fileURLToPath(url))) throw new Error(url);
+            return next(url, context);
+          }
+        });
+        require(${JSON.stringify(assignmentValidationPath)});
         const loaded = Object.keys(require.cache).filter((modulePath) =>
           forbidden.has(modulePath) ||
           modulePath.includes("/node_modules/@metaplex-foundation/") ||
@@ -50,6 +59,7 @@ test("keeps withdrawal orchestration independent of eager Solana SDK loading", (
   const result = spawnSync(
     process.execPath,
     [
+      "--experimental-strip-types",
       "-e",
       `
         require(${JSON.stringify(withdrawalPath)});

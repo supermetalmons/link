@@ -99,7 +99,7 @@ Queue producers use a keyed six-binding message map and strict function-property
 
 Event progress persistence distinguishes fresh pending records and dead letters from opaque retained pending/dead evidence. D1 reads and recovery snapshots preserve raw values and source bytes; the partial storage validator retains its existing limited checks and does not claim a fully validated Workflow plan. Generic retained-record transactions remain private adapter capabilities. Retained Workflow dispatch uses an explicit compatibility transport while fresh Workflow bindings stay concrete. Source-byte guards, scan accounting, SQL/CAS behavior, announcement timestamp merging, parser order, and recovery sequencing remain unchanged.
 
-Scoped compile and source checks cover Queue family pairing, strict batch variance, fresh-versus-retained progress commands, opaque field access, private updater ports, and concrete Workflow inputs. The portable runtime export inventory must cover every generated module before checking each module's preserved value exports.
+Scoped compile and source checks cover Queue family pairing, strict batch variance, fresh-versus-retained progress commands, opaque field access, private updater ports, and concrete Workflow inputs. The portable runtime export inventory checks the value exports of every source module in the runtime and shared packages.
 
 ## Validation
 

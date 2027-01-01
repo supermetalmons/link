@@ -1,4 +1,4 @@
-import type { EventTelegramProjectionGuard } from "./eventProjectionRecords.js";
+import type { EventTelegramProjectionGuard } from "./eventProjectionRecords.ts";
 import * as crypto from "node:crypto";
 type DesiredInputEvidence = {
   destination?: unknown;

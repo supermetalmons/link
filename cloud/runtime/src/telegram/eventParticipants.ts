@@ -1,9 +1,9 @@
-import { getTelegramEmojiTag } from "../telegramDisplay.js";
-import { customTelegramEmojis } from "../telegramEmojiData.js";
+import { getTelegramEmojiTag } from "../telegramDisplay.ts";
+import { customTelegramEmojis } from "../telegramEmojiData.ts";
 import {
   readEventDocument,
   type EventParticipantDocument,
-} from "../events/documents.js";
+} from "../events/documents.ts";
 
 const normalizeString = (value: string | null | undefined): string =>
   value?.trim() ?? "";

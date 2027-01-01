@@ -1,13 +1,13 @@
-import type { TransactionResult } from "../transactions.js";
+import type { TransactionResult } from "../transactions.ts";
 import {
   messageRecoveryResultDocument,
   messageDeliveryDocument,
-} from "./records.js";
-import type { TelegramProofApplicationDocument } from "./retryRecords.js";
-import { sendEvidenceDocument } from "./records.js";
-import type { TransactionDecision } from "../transactions.js";
+} from "./records.ts";
+import type { TelegramProofApplicationDocument } from "./retryRecords.ts";
+import { sendEvidenceDocument } from "./records.ts";
+import type { TransactionDecision } from "../transactions.ts";
 
-import type { TelegramRetryState } from "./deliveryRetryTypes.js";
+import type { TelegramRetryState } from "./deliveryRetryTypes.ts";
 import {
   appendPendingDelete,
   buildPendingDeleteId,
@@ -19,18 +19,18 @@ import {
   writeCleanup,
   writeDelivery,
   deliveryDocument,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import {
   normalizeAttempts,
   normalizeRetrySequence,
   normalizeTimestamp,
   omitRetryState,
-} from "./deliveryPolicy.js";
+} from "./deliveryPolicy.ts";
 
-import { readProperty } from "./values.js";
-import type { TelegramMessageDocument } from "./records.js";
-import { requireTelegramTransaction } from "./recordCodec.js";
-import { documentFields } from "./deliveryState.js";
+import { readProperty } from "./values.ts";
+import type { TelegramMessageDocument } from "./records.ts";
+import { requireTelegramTransaction } from "./recordCodec.ts";
+import { documentFields } from "./deliveryState.ts";
 
 type ApplySafeRetryProofRecordInput = {
   normalizedAttemptId: string;
@@ -256,7 +256,7 @@ export function applyManualRecoveryRecord(
         recoveredAtMs: processedAtMs,
       };
       let recoveredDelivery: Partial<
-        import("./records.js").TelegramDeliveryDocument
+        import("./records.ts").TelegramDeliveryDocument
       > = writeDelivery({
         ...omitRetryState(
           omitKeys(baseDelivery, [

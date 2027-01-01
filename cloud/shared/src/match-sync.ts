@@ -2,13 +2,13 @@ import {
   isGameSessionMatch,
   isMoveFen,
   type GameSessionMatch,
-} from "./game-sessions.js";
-import { normalizeRecordKey } from "./ids.js";
+} from "./game-sessions.ts";
+import { normalizeRecordKey } from "./ids.ts";
 import {
   MAX_MATCH_HISTORY_BYTES,
   isMatchHistoryWithinLimits,
-} from "./match-protocol.js";
-import { parseInviteMatchIndex } from "./rematches.js";
+} from "./match-protocol.ts";
+import { parseInviteMatchIndex } from "./rematches.ts";
 
 export type MatchSyncSnapshot = {
   inviteId: string;

@@ -48,27 +48,23 @@ function fixture(t: test.TestContext) {
     "cloud/shared/tsconfig.json",
   ])
     write(path, readFileSync(resolve(repositoryRoot, path), "utf8"));
-  const outputs = (name: string) => ({
-    module: `./src/${name}.ts`,
-    default: `./dist/${name}.js`,
-  });
   json("cloud/runtime/package.json", {
     name: "@mons/runtime",
     version: "0.0.0",
     private: true,
-    type: "commonjs",
+    type: "module",
     dependencies: { "@mons/shared": "0.0.0" },
     exports: {
-      "./runtimeValue": outputs("runtimeValue"),
-      "./testOnly": outputs("testOnly"),
+      "./runtimeValue": "./src/runtimeValue.ts",
+      "./testOnly": "./src/testOnly.ts",
     },
   });
   json("cloud/shared/package.json", {
     name: "@mons/shared",
     version: "0.0.0",
     private: true,
-    type: "commonjs",
-    exports: { "./fixture": outputs("fixture") },
+    type: "module",
+    exports: { "./fixture": "./src/fixture.ts" },
   });
   json("cloud/admin/package.json", {
     name: "admin",
@@ -93,23 +89,12 @@ function fixture(t: test.TestContext) {
     "cloud/shared/src/fixture.ts",
     "export type SharedValue = { value: number };\nexport const makeSharedValue = (): SharedValue => ({ value: 1 });\n",
   );
-  write(
-    "cloud/shared/dist/fixture.js",
-    "exports.makeSharedValue = () => ({ value: 1 });\n",
-  );
-  write(
-    "cloud/shared/dist/fixture.d.ts",
-    "export type SharedValue = { value: number };\nexport declare const makeSharedValue: () => SharedValue;\n",
-  );
-  write(
-    "cloud/runtime/src/runtimeValue.ts",
-    'import { makeSharedValue } from "@mons/shared/fixture";\nexport const runtimeValue = makeSharedValue().value + 1;\n',
-  );
-  write("cloud/runtime/dist/runtimeValue.js", "exports.runtimeValue = 2;\n");
-  write(
-    "cloud/runtime/dist/runtimeValue.d.ts",
-    "export declare const runtimeValue = 2;\n",
-  );
+  write("cloud/runtime/src/helper.cjs", "module.exports = () => 1;\n");
+  const runtimeSource = `import { makeSharedValue } from "@mons/shared/fixture";
+import helper from "./helper.cjs";
+export const runtimeValue = makeSharedValue().value + helper();
+`;
+  write("cloud/runtime/src/runtimeValue.ts", runtimeSource);
   write(
     "src/bootstrap.ts",
     `import { makeSharedValue, type SharedValue } from "@mons/shared/fixture";
@@ -152,11 +137,6 @@ export default { fetch() { return new Response(String(runtimeValue)); } };
   write("test/fixtures/browserHelper.ts", "export const browserValue = 6;\n");
   write("src/testOnly.ts", "export const testOnly = 7;\n");
   write("cloud/runtime/src/testOnly.ts", "export const testOnlyRuntime = 9;\n");
-  write("cloud/runtime/dist/testOnly.js", "exports.testOnlyRuntime = 9;\n");
-  write(
-    "cloud/runtime/dist/testOnly.d.ts",
-    "export declare const testOnlyRuntime = 9;\n",
-  );
   write(
     "test/testOnly.test.mjs",
     `import { testOnly } from "../src/testOnly.ts";
@@ -169,7 +149,7 @@ console.log(testOnly, testOnlyRuntime);
     "scripts/tooling.test.ts",
     'import { testOnlyTool } from "./operator/testOnly";\nconsole.log(testOnlyTool);\n',
   );
-  return { root, write, json, manifest };
+  return { root, write, json, manifest, runtimeSource };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -181,7 +161,7 @@ function gateCommands(): string[][] {
     readFileSync(resolve(repositoryRoot, "package.json"), "utf8"),
   );
   assert.ok(isRecord(manifest) && isRecord(manifest.scripts));
-  const command = manifest.scripts["check:unused:core"];
+  const command = manifest.scripts["check:unused"];
   assert.ok(typeof command === "string");
   return command.split(/\s*&&\s*/).map((part) => {
     const [binary, ...args] = part.trim().split(/\s+/);
@@ -245,7 +225,7 @@ test("unused-code configuration has no stale explicit repository entrypoints", (
   assert.ok(explicitEntries > 0);
 });
 
-test("unused-code gate honors real entrypoints and generated source mappings while rejecting dead code", (t) => {
+test("unused-code gate follows workspace sources and rejects dead code", (t) => {
   const commands = gateCommands();
   assert.equal(commands.length, 2);
   const [standardCommand, productionCommand] = commands;
@@ -268,13 +248,14 @@ test("unused-code gate honors real entrypoints and generated source mappings whi
   );
 
   f.write("src/orphan.ts", "export const orphan = true;\n");
+  f.write("cloud/runtime/src/orphan.cjs", "module.exports = 4;\n");
   f.write(
     "src/used.ts",
     "export const usedValue = 3;\nexport const unusedValue = 8;\nexport type UnusedType = { value: number };\n",
   );
   f.write(
     "cloud/runtime/src/runtimeValue.ts",
-    'import { makeSharedValue } from "@mons/shared/fixture";\nexport const runtimeValue = makeSharedValue().value + 1;\nexport const unusedRuntimeValue = 9;\n',
+    f.runtimeSource + "export const unusedRuntimeValue = 9;\n",
   );
   f.write(
     "src/game/particle-effects.ts",
@@ -290,6 +271,10 @@ test("unused-code gate honors real entrypoints and generated source mappings whi
   const seeded = runKnip(f.root, standardCommand);
   assert.equal(seeded.status, 1, seeded.output);
   assert.equal(names(seeded.issues, "src/orphan.ts", "files").length, 1);
+  assert.equal(
+    names(seeded.issues, "cloud/runtime/src/orphan.cjs", "files").length,
+    1,
+  );
   assert.deepEqual(names(seeded.issues, "src/used.ts", "exports"), [
     "unusedValue",
   ]);

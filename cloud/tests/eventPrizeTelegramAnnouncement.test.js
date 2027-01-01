@@ -12,13 +12,14 @@ const {
   EVENT_PRIZE_ANNOUNCEMENT_LEAD_MS,
   EVENT_PRIZE_ANNOUNCEMENT_PARSE_MODE,
   EVENT_PRIZE_ANNOUNCEMENT_PREFIX,
+  EVENT_URL_ROOT,
   TELEGRAM_MEDIA_CAPTION_MAX_LENGTH,
   buildEventPrizeAnnouncement,
   isEventPrizeAnnouncementEvent,
 } = require("@mons/runtime/telegram/eventPrizeAnnouncement");
 
 const EVENT_ID = "z3oj52Iiime";
-const EVENT_URL = `https://mons.link/event/${EVENT_ID}`;
+const EVENT_URL = `${EVENT_URL_ROOT}${EVENT_ID}`;
 const DATA = Object.freeze({ eventId: EVENT_ID });
 const SCHEDULED_EVENT = Object.freeze({
   status: "scheduled",
@@ -29,18 +30,14 @@ const SCHEDULED_EVENT = Object.freeze({
 const CONFIG = prizeCatalog.getEventPrizeConfig(EVENT_ID);
 assert.ok(CONFIG);
 
-/** @param {import("node:test").TestContext} context @param {unknown} config @returns {typeof import("@mons/runtime/telegram/eventPrizeAnnouncement")} */
-const withPrizeConfig = (context, config) => {
-  const modulePath =
-    require.resolve("@mons/runtime/telegram/eventPrizeAnnouncement");
-  context.mock.method(prizeCatalog, "getEventPrizeConfig", () => config);
-  delete require.cache[modulePath];
-  try {
-    return require(modulePath);
-  } finally {
-    delete require.cache[modulePath];
-    context.mock.restoreAll();
-  }
+/** @param {unknown} config */
+const withPrizeConfig = (config) => {
+  const lookup = () => /** @type {typeof CONFIG | null} */ (config);
+  return {
+    build: () => buildEventPrizeAnnouncement(DATA, lookup),
+    eligible: () =>
+      isEventPrizeAnnouncementEvent(EVENT_ID, SCHEDULED_EVENT, lookup),
+  };
 };
 
 test("builds the exact Planet Peppa caption and ordered prize images", () => {
@@ -93,9 +90,9 @@ test("uses Mi Note Cards JPGs for Telegram while retaining website WebPs", () =>
   assert.equal(isEventPrizeAnnouncementEvent(eventId, SCHEDULED_EVENT), true);
 });
 
-test("chooses each Telegram image override and falls back to the website image", (t) => {
+test("chooses each Telegram image override and falls back to the website image", () => {
   assert.ok(CONFIG.prizes[0] && CONFIG.prizes[1] && CONFIG.prizes[2]);
-  const renderer = withPrizeConfig(t, {
+  const renderer = withPrizeConfig({
     ...CONFIG,
     prizes: [
       {
@@ -109,7 +106,7 @@ test("chooses each Telegram image override and falls back to the website image",
       },
     ],
   });
-  assert.deepEqual(renderer.buildEventPrizeAnnouncement(DATA).imageUrls, [
+  assert.deepEqual(renderer.build().imageUrls, [
     "https://example.com/first.jpg",
     CONFIG.prizes[1].imageUrl,
     "https://example.com/third.jpg",
@@ -154,13 +151,13 @@ test("uses approved catalog names in lowercase and trims event IDs", () => {
   }
 });
 
-test("lowercases and escapes catalog names before embedding Telegram HTML", (t) => {
+test("lowercases and escapes catalog names before embedding Telegram HTML", () => {
   assert.ok(CONFIG.prizes[0] && CONFIG.prizes[1] && CONFIG.prizes[2]);
-  const renderer = withPrizeConfig(t, {
+  const renderer = withPrizeConfig({
     ...CONFIG,
     collectionName: `  Rare <Weitsmans> & "Friends"'  `,
   });
-  const result = renderer.buildEventPrizeAnnouncement(DATA);
+  const result = renderer.build();
   assert.equal(result.collectionName, `rare <weitsmans> & "friends"'`);
   assert.equal(
     result.text,
@@ -184,7 +181,7 @@ test("accepts only an event ID and rejects invalid or unconfigured events", () =
   }
 });
 
-test("rejects invalid catalog metadata and album sizes", (t) => {
+test("rejects invalid catalog metadata and album sizes", () => {
   for (const config of [
     null,
     { ...CONFIG, collectionName: "" },
@@ -198,53 +195,38 @@ test("rejects invalid catalog metadata and album sizes", (t) => {
     { ...CONFIG, prizes: [CONFIG.prizes[0]] },
     { ...CONFIG, prizes: Array(11).fill(CONFIG.prizes[0]) },
   ]) {
-    const renderer = withPrizeConfig(t, config);
-    assert.throws(() => renderer.buildEventPrizeAnnouncement(DATA), TypeError);
-    assert.equal(
-      renderer.isEventPrizeAnnouncementEvent(EVENT_ID, SCHEDULED_EVENT),
-      false,
-    );
+    const renderer = withPrizeConfig(config);
+    assert.throws(() => renderer.build(), TypeError);
+    assert.equal(renderer.eligible(), false);
   }
   for (const length of [2, 10]) {
     assert.ok(CONFIG.prizes[0] && CONFIG.prizes[1] && CONFIG.prizes[2]);
-    const renderer = withPrizeConfig(t, {
+    const renderer = withPrizeConfig({
       ...CONFIG,
       prizes: Array(length).fill(CONFIG.prizes[0]),
     });
-    assert.equal(
-      renderer.buildEventPrizeAnnouncement(DATA).imageUrls.length,
-      length,
-    );
-    assert.equal(
-      renderer.isEventPrizeAnnouncementEvent(EVENT_ID, SCHEDULED_EVENT),
-      true,
-    );
+    assert.equal(renderer.build().imageUrls.length, length);
+    assert.equal(renderer.eligible(), true);
   }
 });
 
-test("enforces caption bounds after parsing HTML entities", (t) => {
+test("enforces caption bounds after parsing HTML entities", () => {
   const fixedLength =
     `${EVENT_PRIZE_ANNOUNCEMENT_PREFIX}\n\nstarting in 1 hour\n\n${EVENT_URL} ⭐`
       .length;
   const maximumCollectionName = "&".repeat(
     TELEGRAM_MEDIA_CAPTION_MAX_LENGTH - fixedLength,
   );
-  const validRenderer = withPrizeConfig(t, {
+  const validRenderer = withPrizeConfig({
     ...CONFIG,
     collectionName: maximumCollectionName,
   });
-  assert.equal(
-    validRenderer.buildEventPrizeAnnouncement(DATA).collectionName,
-    maximumCollectionName,
-  );
-  const oversizedRenderer = withPrizeConfig(t, {
+  assert.equal(validRenderer.build().collectionName, maximumCollectionName);
+  const oversizedRenderer = withPrizeConfig({
     ...CONFIG,
     collectionName: `${maximumCollectionName}a`,
   });
-  assert.throws(
-    () => oversizedRenderer.buildEventPrizeAnnouncement(DATA),
-    TypeError,
-  );
+  assert.throws(() => oversizedRenderer.build(), TypeError);
 });
 
 test("requires a scheduled Sunday Mons event with prizes independently of toggles", () => {

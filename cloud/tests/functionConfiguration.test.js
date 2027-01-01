@@ -7,9 +7,13 @@ const { getRpcUrl } = require("@mons/runtime/eventPrizes/solana");
 
 /** @param {string} source */
 const runModuleLoadingCheck = (source) => {
-  const result = spawnSync(process.execPath, ["-e", source], {
-    encoding: "utf8",
-  });
+  const result = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "-e", source],
+    {
+      encoding: "utf8",
+    },
+  );
   assert.equal(result.status, 0, result.stderr || result.stdout);
 };
 

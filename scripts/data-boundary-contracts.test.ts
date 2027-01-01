@@ -284,7 +284,7 @@ test("progress persistence reads use explicit canonical parsers", () => {
       if (
         !node.moduleSpecifier ||
         !ts.isStringLiteral(node.moduleSpecifier) ||
-        !/\/eventProgressRecords(?:\.js)?$/.test(node.moduleSpecifier.text)
+        !/\/eventProgressRecords(?:\.ts)?$/.test(node.moduleSpecifier.text)
       )
         continue;
       if (ts.isExportDeclaration(node)) {

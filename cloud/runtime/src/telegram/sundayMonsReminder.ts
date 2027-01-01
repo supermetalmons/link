@@ -1,10 +1,10 @@
-import { isRecord } from "./values.js";
+import { isRecord } from "./values.ts";
 import { normalizeRecordKey } from "@mons/shared/ids";
-import { renderParticipantLine } from "./eventParticipants.js";
+import { renderParticipantLine } from "./eventParticipants.ts";
 import {
   AUTOMATCH_WAITING_EMOJI_ID,
   getTelegramEmojiTag,
-} from "../telegramDisplay.js";
+} from "../telegramDisplay.ts";
 type SundayMonsReminder = {
   eventId: string;
   eventUrl: string;

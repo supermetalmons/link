@@ -1,22 +1,22 @@
-import type { TransactionDecision } from "../transactions.js";
+import type { TransactionDecision } from "../transactions.ts";
 import {
   buildTelegramEditDesired,
   type TelegramDesired,
   type TelegramEditDesired,
-} from "./desiredStateCore.js";
+} from "./desiredStateCore.ts";
 import {
   buildAutomatchProjectionGuard,
   evaluateAutomatchProjectionUpdate,
   type AutomatchTelegramProjection,
-} from "./projectionCore.js";
-import type { EventTelegramDesiredChange } from "./eventProjectionCore.js";
-import { writeDelivery } from "./deliveryState.js";
+} from "./projectionCore.ts";
+import type { EventTelegramDesiredChange } from "./eventProjectionCore.ts";
+import { writeDelivery } from "./deliveryState.ts";
 import {
   messageDocument,
   updateTelegramMessage,
   type TelegramAppliedDocument,
   type TelegramMessageDocument,
-} from "./records.js";
+} from "./records.ts";
 
 const generation = (value: TelegramDesired | undefined): number =>
   value?.eventTelegramProjectionGuard?.generation ?? 0;

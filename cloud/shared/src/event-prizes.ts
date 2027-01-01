@@ -1,5 +1,5 @@
-import { isSafeRecordKey } from "./ids.js";
-import { isValidSolanaAddress } from "./solana.js";
+import { isSafeRecordKey } from "./ids.ts";
+import { isValidSolanaAddress } from "./solana.ts";
 
 export type EventPrizeEventId =
   | typeof LEGACY_CORE_PRIZES_EVENT_ID

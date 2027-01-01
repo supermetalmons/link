@@ -1,9 +1,9 @@
-import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.js";
-import { normalizeRecordKey } from "./ids.js";
+import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.ts";
+import { normalizeRecordKey } from "./ids.ts";
 import type {
   NavigationEventStatus,
   NavigationGameStatus,
-} from "./navigation.js";
+} from "./navigation.ts";
 
 export const PROJECTION_SORT_BUCKETS = Object.freeze({
   pending: 20,

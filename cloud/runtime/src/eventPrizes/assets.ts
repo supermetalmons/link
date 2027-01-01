@@ -8,11 +8,11 @@ import type {
   DasApiInterface,
 } from "@metaplex-foundation/digital-asset-standard-api";
 import type { EventPrizeDefinition } from "@mons/shared/event-prizes";
-import type { PrizeAssetState } from "./solanaTypes.js";
+import type { PrizeAssetState } from "./solanaTypes.ts";
 
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
-import { normalizeSolanaAddress } from "../eventPrizeWithdrawalState.js";
-import { CONFIRMATION_COMMITMENT, loadSolanaDependencies } from "./solana.js";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
+import { normalizeSolanaAddress } from "../eventPrizeWithdrawalState.ts";
+import { CONFIRMATION_COMMITMENT, loadSolanaDependencies } from "./solana.ts";
 
 type CompressedPrizeUmi = Umi & { rpc: DasApiInterface };
 type ObservedAsset = DasApiAsset & {

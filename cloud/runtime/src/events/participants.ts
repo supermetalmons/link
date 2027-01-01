@@ -1,5 +1,5 @@
-import type { EventDocument } from "./documents.js";
-import { eventParticipants, eventParticipantEntries } from "./documents.js";
+import type { EventDocument } from "./documents.ts";
+import { eventParticipants, eventParticipantEntries } from "./documents.ts";
 
 const getEventParticipantIds = (
   event: Pick<EventDocument, "participants"> | null | undefined,

@@ -1,4 +1,4 @@
-import type { TransactionDecision, TransactionResult } from "./transactions.js";
+import type { TransactionDecision, TransactionResult } from "./transactions.ts";
 export type EventLeaseKind =
   "event" | "telegram-projection" | "profile-game-projection" | "transition";
 export type EventLeaseKey = { kind: EventLeaseKind; id: string };

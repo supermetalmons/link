@@ -1,19 +1,19 @@
 import {
   parseAutomatchRecord,
   type AutomatchTelegramSourceRecord,
-} from "../automatchRecords.js";
+} from "../automatchRecords.ts";
 import {
   inviteTrimmedParticipants,
   type InviteDocument,
 } from "@mons/shared/invite-records";
-import { readProperty } from "./values.js";
+import { readProperty } from "./values.ts";
 import type {
   TelegramAutomatchProjectionGuardWrite,
   TelegramMessageDocument,
-} from "./records.js";
+} from "./records.ts";
 import { createHash } from "node:crypto";
 import { parseInviteMatchIndex } from "@mons/shared/rematches";
-import { TELEGRAM_AUTOMATCH_VERSION } from "./automatchSource.js";
+import { TELEGRAM_AUTOMATCH_VERSION } from "./automatchSource.ts";
 type AutomatchTelegramSourceDocument = AutomatchTelegramSourceRecord;
 type TelegramRatingProjectionInput = {
   telegramDeliveryVersion: 2 | null;

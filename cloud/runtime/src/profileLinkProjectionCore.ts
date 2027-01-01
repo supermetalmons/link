@@ -1,9 +1,9 @@
 import type {
   RecomputeInviteProjectionOptions,
   RecomputeInviteProjectionResult,
-} from "./profileGamesProjectionCore.js";
+} from "./profileGamesProjectionCore.ts";
 
-import { normalizeString } from "./events/gameProjectionModel.js";
+import { normalizeString } from "./events/gameProjectionModel.ts";
 export type ProfileLinkProjectionRepository = {
   listMatchesPage(
     loginUid: string,

@@ -17,7 +17,7 @@ const typescript: typeof import("typescript") = require("typescript");
 
 const repositoryRoot = resolve(__dirname, "..");
 const sourceRoot = resolve(repositoryRoot, "src");
-const sourceExtensions = [".ts", ".tsx", ".js", ".jsx", ".mjs"];
+const sourceExtensions = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
 type DependencyGraphKind = "runtime-static" | "all-static" | "mixed";
 type DependencyMetadata = {
   runtimeStatic: string[];
@@ -457,7 +457,9 @@ test("imports across the portable package boundaries use public subpaths", () =>
     for (const path of collectSourceFiles(resolve(repositoryRoot, area))) {
       for (const specifier of dependencySpecifiers(path, "mixed")) {
         const context = `${displayPath(path)} imports ${specifier}`;
-        if (area === "src" || area === "cloud/shared/src")
+        if (area === "cloud/shared/src")
+          assert.match(specifier, /^\.\//, context);
+        if (area === "src")
           assert.doesNotMatch(specifier, /^@mons\/runtime(?:\/|$)/, context);
         if (!specifier.startsWith(".")) continue;
         const target = resolve(dirname(path), specifier);

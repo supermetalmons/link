@@ -1,4 +1,4 @@
-import { isSafeRecordKey } from "./ids.js";
+import { isSafeRecordKey } from "./ids.ts";
 
 export type IdleMatchTimer = { state: "idle" };
 export type RunningMatchTimer = {

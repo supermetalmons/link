@@ -1,32 +1,32 @@
-import { retryDocument } from "./deliveryState.js";
-import type { TelegramCleanupDocument } from "./records.js";
+import { retryDocument } from "./deliveryState.ts";
+import type { TelegramCleanupDocument } from "./records.ts";
 import {
   messageRateLimitProof,
   rateLimitProofRetryAt,
   messageSettlementOwnerInput,
   type RetainedTelegramOwner,
-} from "./retryRecords.js";
-import { messageDeliveryDocument, messageDesiredDocument } from "./records.js";
+} from "./retryRecords.ts";
+import { messageDeliveryDocument, messageDesiredDocument } from "./records.ts";
 import {
   orphanPendingDeleteRecord,
   recordCleanupRetryProof,
   recordCleanupRetryState,
   acquirePendingDeleteRecord,
   clearPendingDeleteRecord,
-} from "./deliveryCleanupRecords.js";
-import { messageDocument } from "./records.js";
-import type { TelegramClient } from "./client.js";
-import type { TelegramDeliveryControl } from "./deliveryControl.js";
+} from "./deliveryCleanupRecords.ts";
+import { messageDocument } from "./records.ts";
+import type { TelegramClient } from "./client.ts";
+import type { TelegramDeliveryControl } from "./deliveryControl.ts";
 import {
   normalizeRetrySequence,
   normalizeTimestamp,
   resolveRetryDeadlineAtMs,
-} from "./deliveryPolicy.js";
-import type { TelegramDeliveryRecovery } from "./deliveryRecovery.js";
+} from "./deliveryPolicy.ts";
+import type { TelegramDeliveryRecovery } from "./deliveryRecovery.ts";
 import type {
   TelegramLocalRetryBarrier,
   TelegramRetryFailure,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 import {
   ensureCommitted,
   normalizeString,
@@ -34,15 +34,15 @@ import {
   resolvePendingDeleteId,
   type CleanupAcquireDecision,
   PendingDeleteSnapshot,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import type {
   TelegramCleanupResult,
   TelegramReconcileInput,
   TelegramRepository,
-} from "./deliveryTypes.js";
-import { validateTelegramMessageKey } from "./desiredStateCore.js";
-import { TELEGRAM_PENDING_DELETE_TASK_KIND } from "./taskKinds.js";
-import { readProperty } from "./values.js";
+} from "./deliveryTypes.ts";
+import { validateTelegramMessageKey } from "./desiredStateCore.ts";
+import { TELEGRAM_PENDING_DELETE_TASK_KIND } from "./taskKinds.ts";
+import { readProperty } from "./values.ts";
 export function createTelegramCleanupDelivery({
   repository,
   client,

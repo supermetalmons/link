@@ -1,9 +1,9 @@
-import type { TransactionDecision } from "../transactions.js";
+import type { TransactionDecision } from "../transactions.ts";
 
 import type {
   TelegramRetryFailure,
   TelegramRetryState,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 import {
   buildApiGateOwner,
   normalizeString,
@@ -17,21 +17,21 @@ import {
   type FinishStatusInput,
   deliveryDocument,
   pendingDeleteDocument,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import {
   buildErrorState,
   normalizeAttempts,
   normalizeTimestamp,
   omitRetryState,
   resolveRetryDeadlineAtMs,
-} from "./deliveryPolicy.js";
-import { TELEGRAM_PENDING_DELETE_TASK_KIND } from "./taskKinds.js";
-import { readProperty } from "./values.js";
-import type { TelegramMessageDocument } from "./records.js";
+} from "./deliveryPolicy.ts";
+import { TELEGRAM_PENDING_DELETE_TASK_KIND } from "./taskKinds.ts";
+import { readProperty } from "./values.ts";
+import type { TelegramMessageDocument } from "./records.ts";
 import {
   requireTelegramOrphanedDelete,
   requireTelegramTransaction,
-} from "./recordCodec.js";
+} from "./recordCodec.ts";
 
 type OrphanPendingDeleteRecordInput = {
   apiGateSettleOwner: FinishStatusInput["apiGateSettleOwner"];

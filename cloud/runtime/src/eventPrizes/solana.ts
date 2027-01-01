@@ -1,5 +1,6 @@
 import type { Umi } from "@metaplex-foundation/umi";
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
+import sdk from "./prizeSdk.cjs";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
 import {
   isEventPrizeStandard,
   type EventPrizeStandard,
@@ -7,7 +8,9 @@ import {
 import {
   EVENT_PRIZE_ADMIN_WALLET,
   decodeAdminSecretKey,
-} from "../eventPrizeWithdrawalState.js";
+} from "../eventPrizeWithdrawalState.ts";
+
+export type PrizeSdk = typeof sdk;
 
 const CONFIRMATION_COMMITMENT = "confirmed";
 const CONFIRMATION_TIMEOUT_MS = 45 * 1000;
@@ -74,10 +77,8 @@ function loadSolanaDependencies(
       some,
       signerIdentity,
       wrapNullable,
-    }: typeof import("@metaplex-foundation/umi") = require("@metaplex-foundation/umi");
-    const {
-      createUmi,
-    }: typeof import("@metaplex-foundation/umi-bundle-defaults") = require("@metaplex-foundation/umi-bundle-defaults");
+    } = sdk.umi();
+    const { createUmi } = sdk.defaults();
     sharedSolanaDependencies = {
       base58,
       createSignerFromKeypair,
@@ -99,7 +100,7 @@ function loadSolanaDependencies(
         fetchCollection,
         mplCore,
         transfer: transferCore,
-      }: typeof import("@metaplex-foundation/mpl-core") = require("@metaplex-foundation/mpl-core");
+      } = sdk.core();
       coreSolanaDependencies = {
         ...sharedSolanaDependencies,
         fetchAsset,
@@ -121,7 +122,7 @@ function loadSolanaDependencies(
       hashMetadataData,
       mplBubblegum,
       transfer: transferCompressed,
-    }: typeof import("@metaplex-foundation/mpl-bubblegum") = require("@metaplex-foundation/mpl-bubblegum");
+    } = sdk.bubblegum();
     compressedSolanaDependencies = {
       ...sharedSolanaDependencies,
       TokenProgramVersion,

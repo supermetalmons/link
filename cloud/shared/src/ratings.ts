@@ -1,5 +1,5 @@
-import { isProfileRevision } from "./data-contract.js";
-import type { CompletePlayerProfile } from "./profiles.js";
+import { isProfileRevision } from "./data-contract.ts";
+import type { CompletePlayerProfile } from "./profiles.ts";
 
 export interface GlickoSettings {
   tau: number;

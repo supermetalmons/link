@@ -2,7 +2,7 @@ import type {
   EventData,
   EventParticipant,
   EventParticipants,
-} from "./model.js";
+} from "./model.ts";
 import type { Aura, EmojiId } from "@mons/shared/appearance";
 import {
   eventState,
@@ -12,7 +12,7 @@ import {
   eventPrizeOwnerProfileIds,
   createEventParticipantsDocument,
   copyEventParticipant,
-} from "./documents.js";
+} from "./documents.ts";
 export type EventOwnershipProfile = {
   aura: Aura;
   emoji: EmojiId;

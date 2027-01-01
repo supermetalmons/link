@@ -1,4 +1,4 @@
-import { createSeededRandom } from "./ids.js";
+import { createSeededRandom } from "./ids.ts";
 
 export type MiningMaterialName = (typeof MATERIAL_KEYS)[number];
 

@@ -1,11 +1,11 @@
-import { readProperty } from "./values.js";
-import type { TelegramRepository } from "./deliveryEngine.js";
+import { readProperty } from "./values.ts";
+import type { TelegramRepository } from "./deliveryEngine.ts";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../transactions.js";
-import { validateTelegramMessageKey } from "./desiredStateCore.js";
-import { normalizeTimestamp } from "./deliveryPolicy.js";
+} from "../transactions.ts";
+import { validateTelegramMessageKey } from "./desiredStateCore.ts";
+import { normalizeTimestamp } from "./deliveryPolicy.ts";
 import {
   apiGateDocument,
   clearTelegramApiGate,
@@ -13,7 +13,7 @@ import {
   updateTelegramControl,
   type TelegramControlDocument,
   type TelegramMessageDocument,
-} from "./records.js";
+} from "./records.ts";
 export type TelegramStoredRecord = TelegramMessageDocument;
 export type TelegramTransactionResult = TransactionResult<TelegramStoredRecord>;
 export type TelegramStorage = {

@@ -9,7 +9,6 @@
         "test/*.browser.mjs",
         "scripts/*.test.ts",
         "cloud/tests/*.test.js",
-        "scripts/runtime-generation.ts!",
         "scripts/publish-cloudflare-workflows.ts!",
         "scripts/smoke-cloudflare-api.ts!",
         "scripts/smoke-cloudflare-reactions.ts!",
@@ -67,7 +66,7 @@
     },
     "cloud/runtime": {
       "entry": [],
-      "project": ["src/**/*.ts!"],
+      "project": ["src/**/*.{ts,cjs}!"],
       "includeSubpathExports": true,
       "includeEntryExports": true
     },

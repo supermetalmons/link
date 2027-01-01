@@ -1,6 +1,6 @@
-import type { TelegramSendAttemptDocument } from "./desiredRecords.js";
+import type { TelegramSendAttemptDocument } from "./desiredRecords.ts";
 
-import type { TelegramSendSuccess } from "./client.js";
+import type { TelegramSendSuccess } from "./client.ts";
 
 import {
   appendPendingDelete,
@@ -11,16 +11,16 @@ import {
   writeDelivery,
   DeliverySnapshot,
   deliveryDocument,
-} from "./deliveryState.js";
-import { omitRetryState } from "./deliveryPolicy.js";
+} from "./deliveryState.ts";
+import { omitRetryState } from "./deliveryPolicy.ts";
 
-import { readProperty } from "./values.js";
+import { readProperty } from "./values.ts";
 import type {
   TelegramMessageDocument,
   TelegramAppliedDocument,
-} from "./records.js";
-import { requireTelegramMessageDocument } from "./recordCodec.js";
-import { documentFields } from "./deliveryState.js";
+} from "./records.ts";
+import { requireTelegramMessageDocument } from "./recordCodec.ts";
+import { documentFields } from "./deliveryState.ts";
 
 type MarkSendInFlightRecordInput = {
   desired: { readonly revision: string };

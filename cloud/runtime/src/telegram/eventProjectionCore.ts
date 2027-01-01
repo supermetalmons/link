@@ -1,39 +1,39 @@
 import {
   retainEventTelegramEndedResults,
   type EventTelegramEndedResultsDocument,
-} from "./eventProjectionRecords.js";
+} from "./eventProjectionRecords.ts";
 import {
   readEventDocument,
   readEventRoundsDocument,
   readEventParticipantsDocument,
   readEventMatchDocument,
   createEventRoundsDocument,
-} from "../events/documents.js";
-import { readProperty } from "./values.js";
-import { readTelegramMessageDocument } from "./records.js";
-import type { TelegramDesired } from "./desiredStateCore.js";
+} from "../events/documents.ts";
+import { readProperty } from "./values.ts";
+import { readTelegramMessageDocument } from "./records.ts";
+import type { TelegramDesired } from "./desiredStateCore.ts";
 import * as crypto from "node:crypto";
 import {
   buildParticipantRenderKey,
   getParticipantRecords,
   renderParticipantLine,
   resolveParticipantToken,
-} from "./eventParticipants.js";
+} from "./eventParticipants.ts";
 import {
   SUNDAY_MONS_REMINDER_LEAD_MS,
   buildSundayMonsReminder,
   getSundayMonsReminderLeadMs,
-} from "./sundayMonsReminder.js";
+} from "./sundayMonsReminder.ts";
 import {
   buildTelegramEditDesired,
   buildTelegramSendDesired,
-} from "./desiredStateCore.js";
-import { getEventPrizePlacements } from "../events/bracket.js";
+} from "./desiredStateCore.ts";
+import { getEventPrizePlacements } from "../events/bracket.ts";
 import type {
   EventParticipantDocument,
   EventDocument,
   EventMatchDocument,
-} from "../events/documents.js";
+} from "../events/documents.ts";
 import {
   copyStartedMatchLines,
   createEventTelegramProjectionDocument,
@@ -42,9 +42,9 @@ import {
   withEventTelegramProjectionGuard,
   type EventTelegramProjectionGuard,
   type EventTelegramProjectionStateDocument,
-} from "./eventProjectionRecords.js";
+} from "./eventProjectionRecords.ts";
 import { THIRD_PLACE_MATCH_KEY, isEventRecord } from "@mons/shared/events";
-export type { EventTelegramProjectionGuard } from "./eventProjectionRecords.js";
+export type { EventTelegramProjectionGuard } from "./eventProjectionRecords.ts";
 
 type ProjectionState = EventTelegramProjectionStateDocument;
 type StartedState = {

@@ -1,15 +1,15 @@
 import {
   isMoveHistoryPrefix,
   type HistoricalMatchPair,
-} from "./game-sessions.js";
-import type { PlayerColor } from "./ids.js";
+} from "./game-sessions.ts";
+import type { PlayerColor } from "./ids.ts";
 import {
   type MatchRules,
   resolveMatchOutcome,
   movesFromFlatString,
   selectLaterGame,
   resolveSurrenderOrTimer,
-} from "./match-protocol.js";
+} from "./match-protocol.ts";
 
 type MoveStreams = Record<PlayerColor, readonly string[]>;
 

@@ -1,5 +1,5 @@
-import type { WithdrawalRecord } from "./types.js";
-import type { WithdrawalRecordStorage } from "./storage.js";
+import type { WithdrawalRecord } from "./types.ts";
+import type { WithdrawalRecordStorage } from "./storage.ts";
 import {
   withdrawalStatus,
   withdrawalLeaseId,
@@ -9,14 +9,14 @@ import {
   writeBlockedWithdrawal,
   writeSubmittedWithdrawal,
   type WithdrawalDocument,
-} from "./records.js";
-import type { WithdrawalClaimInput } from "../eventPrizeWithdrawalState.js";
+} from "./records.ts";
+import type { WithdrawalClaimInput } from "../eventPrizeWithdrawalState.ts";
 import * as crypto from "node:crypto";
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
 import {
   decideWithdrawalClaim,
   isWithdrawalRecordForPrize,
-} from "../eventPrizeWithdrawalState.js";
+} from "../eventPrizeWithdrawalState.ts";
 
 export function createWithdrawalRecordCommands(
   storage: WithdrawalRecordStorage,

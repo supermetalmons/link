@@ -4,18 +4,14 @@
 used by the React browser app, the Cloudflare API Worker, and portable backend
 modules.
 
-Edit TypeScript in `cloud/shared/src/`. Vite uses the `module` condition in
-this workspace’s export map for both the frontend and the API Worker.
-Node loads the `default` target in `cloud/shared/dist/`.
-
-Root `npm ci`, `npm run check:runtime`, and the package's `prepack` hook build
-the CommonJS modules and declarations used by Node. Git ignores both outputs.
-Run `npm run generate:runtime` from the repository root to refresh them before
-running a Node script directly.
+Edit TypeScript in `cloud/shared/src/`. Node, Vite and the API Worker load
+these sources directly through the workspace export map. Use explicit `.ts`
+extensions for relative imports. Check both portable packages with
+`npm run typecheck:runtime` from the repository root.
 
 Shared modules follow these rules.
 
-- checked TypeScript compiled to browser-safe CommonJS and declarations
+- browser-safe TypeScript with erasable types
 - free of DOM, storage, network, and process-specific behavior
 - split into direct subpath imports such as `@mons/shared/mining`
 - explicit about policy differences, such as local versus UTC mining dates or

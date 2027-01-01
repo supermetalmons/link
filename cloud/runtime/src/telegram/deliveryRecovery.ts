@@ -1,4 +1,4 @@
-import { observeManualRecoveryResult } from "./deliveryRecoveryRecords.js";
+import { observeManualRecoveryResult } from "./deliveryRecoveryRecords.ts";
 import {
   captureSafeRetryProof,
   safeRetryProofIdentity,
@@ -15,8 +15,8 @@ import {
   rateLimitProofOwner,
   type RetainedTelegramProofInput,
   type RetainedTelegramOwner,
-} from "./retryRecords.js";
-import type { TelegramRetryProofDocument } from "./records.js";
+} from "./retryRecords.ts";
+import type { TelegramRetryProofDocument } from "./records.ts";
 
 import {
   applySafeRetryProofRecord,
@@ -24,16 +24,16 @@ import {
   applyManualRecoveryRecord,
   settleManualGateReleaseRecord,
   applyCleanupRetryProofRecord,
-} from "./deliveryRecoveryRecords.js";
-import { messageDocument } from "./records.js";
-import type { TelegramDeliveryControl } from "./deliveryControl.js";
+} from "./deliveryRecoveryRecords.ts";
+import { messageDocument } from "./records.ts";
+import type { TelegramDeliveryControl } from "./deliveryControl.ts";
 
 import {
   ensureCommitted,
   normalizeString,
   type ProofInput,
-} from "./deliveryState.js";
-import type { TelegramRepository } from "./deliveryTypes.js";
+} from "./deliveryState.ts";
+import type { TelegramRepository } from "./deliveryTypes.ts";
 
 type RateLimitProofRecoveryInput = {
   messageKey: string;

@@ -1,15 +1,15 @@
-import type { EventProgressOutboxRecord } from "./events.js";
+import type { EventProgressOutboxRecord } from "./events.ts";
 import type {
   EventProgressDocument,
   EventProgressDeadLetter,
-} from "./eventProgressRecords.js";
+} from "./eventProgressRecords.ts";
 import type {
   EventProjectionOutboxDocument,
   EventProfileGameProjectionRequest,
   EventTelegramProjectionRequest,
-} from "./eventProjectionOutboxRecords.js";
+} from "./eventProjectionOutboxRecords.ts";
 import type { InviteDocument } from "@mons/shared/invite-records";
-import type { EventTelegramProjectionStateDocument } from "./telegram/eventProjectionRecords.js";
+import type { EventTelegramProjectionStateDocument } from "./telegram/eventProjectionRecords.ts";
 import type { MatchCreationRecord } from "@mons/shared/match-protocol";
 import type {
   ClaimedTimerWrite,
@@ -22,9 +22,9 @@ import type {
   EventMatchDocument,
   EventRoundDocument,
   EventParticipantDocument,
-} from "./events/documents.js";
+} from "./events/documents.ts";
 import type { EventMatchStatus } from "@mons/shared/events";
-import type { EventPrizeAssignmentRecord } from "./eventReads.js";
+import type { EventPrizeAssignmentRecord } from "./eventReads.ts";
 export type EventFieldValues = {
   createdAtMs: number;
   endedAtMs: number | null;
@@ -191,7 +191,7 @@ export type EventEffect =
 export type EventCommand = EventMutation | EventEffect;
 export type EventCommitPlan = EventCommand[];
 export type EventRuntimeStore = Pick<
-  import("./eventReads.js").EventReads,
+  import("./eventReads.ts").EventReads,
   "readEvent" | "readEventSnapshot"
 > & {
   commitEventPlan(
@@ -202,14 +202,14 @@ export type EventRuntimeStore = Pick<
     eventId: string,
     updater: (
       current: { ownerUid: string; token: string; startedAtMs: number } | null,
-    ) => import("./transactions.js").TransactionDecision<{
+    ) => import("./transactions.ts").TransactionDecision<{
       ownerUid: string;
       token: string;
       startedAtMs: number;
     }>,
     signal?: AbortSignal,
   ): Promise<
-    import("./transactions.js").TransactionResult<{
+    import("./transactions.ts").TransactionResult<{
       ownerUid: string;
       token: string;
       startedAtMs: number;
@@ -220,10 +220,10 @@ export type EventRuntimeStore = Pick<
     eventId: string,
     updater: (
       current: EventPrizeAssignmentRecord | null,
-    ) => import("./transactions.js").TransactionDecision<EventPrizeAssignmentRecord>,
+    ) => import("./transactions.ts").TransactionDecision<EventPrizeAssignmentRecord>,
     signal?: AbortSignal,
   ): Promise<
-    import("./transactions.js").TransactionResult<EventPrizeAssignmentRecord>
+    import("./transactions.ts").TransactionResult<EventPrizeAssignmentRecord>
   >;
 };
 

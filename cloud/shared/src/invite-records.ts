@@ -1,6 +1,6 @@
-import { isCanonicalLoginUid, isSafeRecordKey } from "./ids.js";
-import { isRematchSeries, type RematchSeries } from "./rematches.js";
-import type { CONTROLLER_VERSION } from "./match-protocol.js";
+import { isCanonicalLoginUid, isSafeRecordKey } from "./ids.ts";
+import { isRematchSeries, type RematchSeries } from "./rematches.ts";
+import type { CONTROLLER_VERSION } from "./match-protocol.ts";
 
 export type InviteTransitionEvidence = {
   transitionId: string;

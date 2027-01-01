@@ -1,8 +1,8 @@
-import { isProfileRevision } from "./data-contract.js";
+import { isProfileRevision } from "./data-contract.ts";
 import {
   isReadablePlayerProfile,
   type ReadablePlayerProfile,
-} from "./profiles.js";
+} from "./profiles.ts";
 
 export type UsernameEditRequest = {
   username: string;

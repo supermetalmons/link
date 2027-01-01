@@ -1,6 +1,6 @@
 import type { ApiRequest } from "@mons/shared/api-contracts";
-import { readProperty } from "./values.js";
-import type { TelegramFetch } from "./client.js";
+import { readProperty } from "./values.ts";
+import type { TelegramFetch } from "./client.ts";
 import { createHmac } from "node:crypto";
 const TELEGRAM_COMMAND_BRIDGE_URL =
   "https://api.mons.link/internal/telegram/command";

@@ -1,13 +1,13 @@
 import { isEmojiId } from "@mons/shared/appearance";
 import type { NavigationGameStatus } from "@mons/shared/navigation";
-import type { ProjectionProfileDocument } from "../profileGameProjectionRecords.js";
+import type { ProjectionProfileDocument } from "../profileGameProjectionRecords.ts";
 import {
   inviteIsEventOwned as isEventOwnedInvite,
   inviteRematchState,
   inviteTrimmedParticipants,
   type InviteDocument,
 } from "@mons/shared/invite-records";
-import type { RecomputeInviteProjectionOptions } from "../profileGamesProjectionCore.js";
+import type { RecomputeInviteProjectionOptions } from "../profileGamesProjectionCore.ts";
 
 import { rematchSeriesEnded } from "@mons/shared/rematches";
 import { getNavigationSortBucket } from "@mons/shared/navigation";

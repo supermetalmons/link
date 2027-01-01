@@ -1,7 +1,7 @@
-import { isRematchSeries, type RematchSeries } from "./rematches.js";
-import type { InviteRole } from "./game-sessions.js";
-import { normalizeRecordKey } from "./ids.js";
-import { GAME_SESSION_OPERATION_ID_PATTERN } from "./game-sessions.js";
+import { isRematchSeries, type RematchSeries } from "./rematches.ts";
+import type { InviteRole } from "./game-sessions.ts";
+import { normalizeRecordKey } from "./ids.ts";
+import { GAME_SESSION_OPERATION_ID_PATTERN } from "./game-sessions.ts";
 
 export type InviteMetadataSnapshot = {
   inviteId: string;

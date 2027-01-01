@@ -22,7 +22,7 @@ import type {
   EventRoundRecord,
   EventRoundFields,
 } from "@mons/shared/events";
-import type { EventPrizeAssignmentRecord } from "../eventReads.js";
+import type { EventPrizeAssignmentRecord } from "../eventReads.ts";
 
 export type EventDocument = EventRecord;
 export type EventParticipantDocument = EventParticipantRecord;

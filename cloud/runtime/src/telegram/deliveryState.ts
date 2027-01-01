@@ -1,21 +1,21 @@
-import type { TelegramExactRetryInput } from "./deliveryRetryTypes.js";
+import type { TelegramExactRetryInput } from "./deliveryRetryTypes.ts";
 import type {
   TelegramProofInput,
   RetainedTelegramExactRetryInput,
   RetainedTelegramOwner,
-} from "./retryRecords.js";
+} from "./retryRecords.ts";
 import * as crypto from "node:crypto";
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../transactions.js";
+} from "../transactions.ts";
 import type {
   TelegramRetryFailure,
   TelegramRetryResult,
   TelegramRetryState,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 
-import type { RetainedDesiredView } from "./desiredRecords.js";
+import type { RetainedDesiredView } from "./desiredRecords.ts";
 import type {
   TelegramMessageDocument,
   TelegramDesiredDocument,
@@ -29,17 +29,17 @@ import type {
   TelegramSendEvidence,
   TelegramOrphanedDeletesDocument,
   TelegramRetryDocument,
-} from "./records.js";
+} from "./records.ts";
 import {
   retainTelegramDeleteInput,
   type RetainedTelegramDeleteInput,
-} from "./client.js";
-import { readProperty } from "./values.js";
+} from "./client.ts";
+import { readProperty } from "./values.ts";
 import {
   readTelegramDelivery,
   readTelegramCleanup,
   readTelegramDesired,
-} from "./recordCodec.js";
+} from "./recordCodec.ts";
 export type MessageMutation = (
   record: TelegramMessageDocument,
 ) => TransactionDecision<TelegramMessageDocument>;
@@ -176,7 +176,12 @@ const hashValue = (value: unknown): string =>
 class RetrySnapshot<
   T extends TelegramDeliveryDocument | TelegramCleanupDocument,
 > {
-  constructor(readonly document: Partial<T> = {}) {}
+  readonly document: Partial<T>;
+
+  constructor(document: Partial<T> = {}) {
+    this.document = document;
+  }
+
   get present(): boolean {
     return Object.keys(this.document).length > 0;
   }

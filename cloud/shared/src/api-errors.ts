@@ -1,4 +1,4 @@
-import type { AuthMethodKey } from "./auth.js";
+import type { AuthMethodKey } from "./auth.ts";
 
 type CooldownFields = {
   method: AuthMethodKey;

@@ -1,5 +1,5 @@
 import { cropAddress } from "@mons/shared/profiles";
-import { customTelegramEmojis } from "./telegramEmojiData.js";
+import { customTelegramEmojis } from "./telegramEmojiData.ts";
 
 const AUTOMATCH_WAITING_EMOJI_ID = "5355002036817525409";
 

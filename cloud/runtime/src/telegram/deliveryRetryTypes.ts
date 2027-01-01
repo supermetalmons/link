@@ -1,9 +1,9 @@
-import type { TelegramTaskKind } from "./taskIdentity.js";
+import type { TelegramTaskKind } from "./taskIdentity.ts";
 import type {
   TelegramApiGateDocument,
   TelegramRetryDocument,
-} from "./records.js";
-import type { TelegramRetryScheduleResult } from "./deliveryTypes.js";
+} from "./records.ts";
+import type { TelegramRetryScheduleResult } from "./deliveryTypes.ts";
 
 export type TelegramRetryState = {
   retryStartedAtMs: number;

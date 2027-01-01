@@ -3,7 +3,7 @@ import type {
   TelegramLocalRetryBarrier,
   TelegramRetryFailure,
   TelegramRetryState,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 const TELEGRAM_SAFE_RETRY_WINDOW_MS = 10 * 60 * 1000;
 const TELEGRAM_SAFE_RETRY_MAX_DELAY_MS = 60_000;
 

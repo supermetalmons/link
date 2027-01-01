@@ -1,11 +1,11 @@
-import type { TelegramEditInput, TelegramSendInput } from "./client.js";
+import type { TelegramEditInput, TelegramSendInput } from "./client.ts";
 import {
   messageDesiredDocument,
   type TelegramAppliedDocument,
   type TelegramDesiredDocument,
   type TelegramMessageDocument,
   type TelegramSendEvidence,
-} from "./records.js";
+} from "./records.ts";
 
 type DesiredIdentity = {
   readonly revision: string;
@@ -59,7 +59,11 @@ export type TelegramSendAttemptDocument = TelegramSendEvidence & {
 };
 
 class AcquiredDesired {
-  constructor(private readonly document: TelegramDesiredDocument) {}
+  private readonly document: TelegramDesiredDocument;
+
+  constructor(document: TelegramDesiredDocument) {
+    this.document = document;
+  }
 
   get revision(): string {
     return this.document.revision as string;

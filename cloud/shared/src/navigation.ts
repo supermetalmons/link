@@ -1,14 +1,14 @@
 import {
   isProfileGameProjectionRecord,
   PROJECTION_SORT_BUCKETS,
-} from "./profile-game-projections.js";
-import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.js";
-import type { ReadGameBootstrapResponse } from "./game-bootstrap.js";
-import { isAutoInviteId } from "./ids.js";
+} from "./profile-game-projections.ts";
+import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.ts";
+import type { ReadGameBootstrapResponse } from "./game-bootstrap.ts";
+import { isAutoInviteId } from "./ids.ts";
 import {
   GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
   isReadGameBootstrapResponse,
-} from "./game-bootstrap.js";
+} from "./game-bootstrap.ts";
 
 export type NavigationStatus =
   "pending" | "waiting" | "active" | "ended" | "dismissed";

@@ -1,8 +1,8 @@
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../transactions.js";
-import type { WithdrawalDocument } from "./records.js";
+} from "../transactions.ts";
+import type { WithdrawalDocument } from "./records.ts";
 
 export type WithdrawalRecordStorage = {
   read(): Promise<WithdrawalDocument | null>;

@@ -1,20 +1,20 @@
 import type {
   TransactionDecision,
   TransactionResult,
-} from "../transactions.js";
-import type { TelegramClient } from "./client.js";
+} from "../transactions.ts";
+import type { TelegramClient } from "./client.ts";
 import type {
   TelegramBarrierProof,
   TelegramBarrierProofResult,
   TelegramLocalRetryBarrier,
-} from "./deliveryRetryTypes.js";
-import type { TelegramTaskKind, TelegramTaskPayload } from "./taskIdentity.js";
-import type { RetainedTelegramRetrySchedule } from "./retryRecords.js";
+} from "./deliveryRetryTypes.ts";
+import type { TelegramTaskKind, TelegramTaskPayload } from "./taskIdentity.ts";
+import type { RetainedTelegramRetrySchedule } from "./retryRecords.ts";
 import type {
   TelegramApiGateDocument,
   TelegramApiGateWrite,
   TelegramMessageDocument,
-} from "./records.js";
+} from "./records.ts";
 export type TelegramApiGateResult = {
   acquired: boolean;
   reason: string;

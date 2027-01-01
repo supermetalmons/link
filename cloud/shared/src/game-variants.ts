@@ -1,4 +1,4 @@
-import { createSeededRandom } from "./ids.js";
+import { createSeededRandom } from "./ids.ts";
 
 export type StoredGameVariant<
   TGameVariants extends object = Record<string, string>,

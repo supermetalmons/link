@@ -5,7 +5,6 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,8 +25,13 @@ function temporaryRoot(t: test.TestContext) {
 
 function fixture(t: test.TestContext) {
   const root = temporaryRoot(t);
-  mkdirSync(resolve(root, "test"));
-  mkdirSync(resolve(root, "cloud/tests"), { recursive: true });
+  for (const directory of [
+    "test",
+    "cloud/tests",
+    "cloud/shared/src",
+    "cloud/runtime/src",
+  ])
+    mkdirSync(resolve(root, directory), { recursive: true });
   const config = {
     compilerOptions: {
       target: "ES2024",
@@ -81,49 +85,15 @@ test("full gate reaches strict compiler programs covering tests and configuratio
   assert.deepEqual(result.unsafe, []);
 });
 
-test("coverage rejects disabled npm hooks from flags and environment", (t) => {
-  const root = temporaryRoot(t);
-  const entry = "scripts/typecheck-coverage.ts";
-  const runner =
-    "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON";
-  assert.equal(
-    manifest.scripts["typecheck:coverage:core"],
-    `${runner} ${entry}`,
-  );
-  const coverage = resolve(import.meta.dirname, "..", entry);
-  writeFileSync(
-    resolve(root, "package.json"),
-    JSON.stringify({ scripts: { "typecheck:coverage": runner } }),
-  );
-  const environment = { ...process.env };
-  delete environment.npm_config_ignore_scripts;
-  delete environment.NPM_CONFIG_IGNORE_SCRIPTS;
-  delete environment["npm_config_ignore-scripts"];
-  delete environment["NPM_CONFIG_IGNORE-SCRIPTS"];
-  const cases: { args: string[]; env: NodeJS.ProcessEnv }[] = [
-    { args: ["--ignore-scripts"], env: {} },
-    ...["true", "1", "TRUE", "False"].map((value) => ({
-      args: [],
-      env: { npm_config_ignore_scripts: value },
-    })),
-    { args: [], env: { NPM_CONFIG_IGNORE_SCRIPTS: "true" } },
-    { args: [], env: { "npm_config_ignore-scripts": "true" } },
-  ];
-  for (const { args, env } of cases) {
-    const result = spawnSync(
-      "npm",
-      [...args, "run", "typecheck:coverage", "--", coverage],
-      {
-        cwd: root,
-        env: { ...environment, ...env },
-        encoding: "utf8",
-      },
-    );
-    assert.ifError(result.error);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /requires npm lifecycle hooks/);
-    assert.doesNotMatch(result.stdout, /Strict semantic coverage:/);
-  }
+test("portable workspace sources require explicit compiler coverage", (t) => {
+  const f = fixture(t);
+  const files = ["cloud/runtime/src/value.ts", "cloud/shared/src/value.ts"];
+  for (const file of files)
+    writeFileSync(resolve(f.root, file), "export const value = 1;\n");
+  assert.deepEqual(inspectTypecheckCoverage(f.root).missingFiles, files);
+  f.config.include.push(...files);
+  f.writeConfig();
+  assert.deepEqual(inspectTypecheckCoverage(f.root).missingFiles, []);
 });
 
 test("only a fresh API dry-run contributes its isolated build to compiler coverage", (t) => {
@@ -150,52 +120,19 @@ test("full validation reaches both Knip passes and checks each compiler project 
   const commands = validationCommands();
   const compilers = commands.filter((command) => command.startsWith("tsc "));
   assert.equal(compilers.length, checkedProjects().length);
-  assert.ok(compilers.includes("tsc --noEmit -p cloud/tests/tsconfig.json"));
+  for (const name of ["shared", "runtime", "tests"])
+    assert.ok(
+      compilers.includes(`tsc --noEmit -p cloud/${name}/tsconfig.json`),
+    );
   assert.ok(commands.includes(manifest.scripts["typecheck:coverage:core"]));
   assert.deepEqual(
     commands.filter((command) => command.startsWith("knip ")),
-    validationCommands(undefined, "check:unused:core"),
+    validationCommands(undefined, "check:unused"),
   );
 });
 
-test("aggregate and standalone checks generate the runtime once before consuming it", () => {
-  const generation = manifest.scripts["generate:runtime"];
-  for (const entry of [
-    "check:all",
-    "build",
-    "build:api",
-    "check",
-    "check:api",
-    "check:runtime",
-    "check:tooling",
-    "check:unused",
-    "typecheck:api",
-    "typecheck:client-tests",
-    "typecheck:runtime-tests",
-    "typecheck:coverage",
-    "typecheck:tooling",
-    "test:api",
-    "test:client",
-    "test:nft-client",
-    "test:runtime",
-    "test:tooling",
-  ]) {
-    const commands = validationCommands(undefined, entry);
-    const generated = commands.indexOf(generation);
-    assert.notEqual(generated, -1, entry);
-    assert.equal(generated, commands.lastIndexOf(generation), entry);
-    const firstConsumer = commands.findIndex(
-      (command) =>
-        command.startsWith("tsc ") ||
-        command.startsWith("knip ") ||
-        command.includes(" --test ") ||
-        command === "npm test --workspace @mons/runtime",
-    );
-    assert.ok(generated < firstConsumer, entry);
-  }
-});
-
 test("aggregate and standalone checks prepare bindings once before dependent compilers", () => {
+  const portable = validationCommands(undefined, "typecheck:runtime");
   for (const entry of [
     "check:all",
     "check",
@@ -211,7 +148,11 @@ test("aggregate and standalone checks prepare bindings once before dependent com
     assert.notEqual(bindings, -1, entry);
     assert.equal(bindings, commands.lastIndexOf("cf workers types"), entry);
     assert.ok(
-      bindings < commands.findIndex((command) => command.startsWith("tsc ")),
+      bindings <
+        commands.findIndex(
+          (command) =>
+            command.startsWith("tsc ") && !portable.includes(command),
+        ),
       entry,
     );
   }
@@ -222,50 +163,20 @@ test("aggregate and standalone checks prepare bindings once before dependent com
   );
 });
 
-test("npm lifecycle hooks contribute compiler coverage through nested commands", (t) => {
-  const f = fixture(t);
+test("only explicit commands contribute compiler coverage", (t) => {
+  const root = temporaryRoot(t);
   const scripts = {
-    "check:all": "npm run dry-run",
-    "predry-run": "npm run check:runtime",
-    "dry-run": "node upload.mjs",
-    "check:runtime": "tsc --noEmit",
-    "postdry-run": "tsc --noEmit -p post.json",
-    "prepredry-run": "tsc --noEmit -p unreachable-pre.json",
-    "postpredry-run": "tsc --noEmit -p unreachable-post.json",
-    preunused: "tsc --noEmit -p unused.json",
-    unused: "node unused.mjs",
+    "check:all": "npm run build",
+    prebuild: "tsc --noEmit",
+    build: "node build.mjs",
   };
-  const writeScripts = () =>
-    writeFileSync(resolve(f.root, "package.json"), JSON.stringify({ scripts }));
-  writeFileSync(resolve(f.root, "post.json"), JSON.stringify(f.config));
-  writeScripts();
-  assert.deepEqual(checkedProjects(f.root), [
-    resolve(f.root, "post.json"),
-    resolve(f.root, "tsconfig.json"),
-  ]);
-  assert.deepEqual(inspectTypecheckCoverage(f.root).missingFiles, []);
-
-  scripts["predry-run"] = "node prepare.mjs";
-  scripts["postdry-run"] = "node finish.mjs";
-  writeScripts();
-  assert.deepEqual(checkedProjects(f.root), []);
-  assert.equal(inspectTypecheckCoverage(f.root).missingFiles.length, 4);
-});
-
-test("an explicitly requested hook runs its own lifecycle even after an automatic invocation", (t) => {
-  const f = fixture(t);
-  writeFileSync(
-    resolve(f.root, "package.json"),
-    JSON.stringify({
-      scripts: {
-        "check:all": "npm run build && npm run prebuild",
-        prebuild: "node prepare.mjs",
-        build: "node build.mjs",
-        preprebuild: "tsc --noEmit",
-      },
-    }),
-  );
-  assert.deepEqual(checkedProjects(f.root), [resolve(f.root, "tsconfig.json")]);
+  const projects = () => {
+    writeFileSync(resolve(root, "package.json"), JSON.stringify({ scripts }));
+    return checkedProjects(root);
+  };
+  assert.deepEqual(projects(), []);
+  scripts["check:all"] = "npm run prebuild && npm run build";
+  assert.deepEqual(projects(), [resolve(root, "tsconfig.json")]);
 });
 
 test("unlisted files and JavaScript without semantic checks remain uncovered", (t) => {
@@ -344,57 +255,17 @@ test("authored declarations receive semantic diagnostics even when dependency ch
   );
 });
 
-test("runtime-dependent operator and smoke commands prepare the Node packages", () => {
-  for (const command of [
-    "manage:event-prize-withdrawals",
-    "manage:invite-source",
-    "recover:telegram",
-    "smoke:api",
-    "smoke:reactions",
-    "smoke:wagers",
-    "smoke:invite-lifecycle",
-    "smoke:invite-metadata",
-  ]) {
-    assert.equal(
-      validationCommands(undefined, command)[0],
-      manifest.scripts["generate:runtime"],
-      command,
-    );
-  }
-});
-
-test("the admin prestart build leaves stdout for address counts", (t) => {
+test("admin start leaves stdout for address counts", (t) => {
   const root = temporaryRoot(t);
-  const repository = resolve(import.meta.dirname, "..");
-  for (const dir of [
-    "scripts",
-    "cloud/admin",
-    "cloud/shared/src",
-    "cloud/runtime/src",
-  ])
-    mkdirSync(resolve(root, dir), { recursive: true });
-  for (const file of [
-    "package.json",
-    "scripts/runtime-generation.ts",
-    "cloud/tsconfig.portable.json",
-    "cloud/admin/package.json",
-    "cloud/admin/listAddresses.ts",
-    "cloud/shared/tsconfig.json",
-    "cloud/runtime/tsconfig.json",
-  ])
-    copyFileSync(resolve(repository, file), resolve(root, file));
-  symlinkSync(
-    resolve(repository, "node_modules"),
-    resolve(root, "node_modules"),
-    "dir",
-  );
-  for (const workspace of ["shared", "runtime"])
-    writeFileSync(
-      resolve(root, `cloud/${workspace}/src/value.ts`),
-      "export const value = 1;",
+  const admin = resolve(root, "cloud/admin");
+  mkdirSync(admin, { recursive: true });
+  for (const file of ["package.json", "listAddresses.ts"])
+    copyFileSync(
+      resolve(import.meta.dirname, "../cloud/admin", file),
+      resolve(admin, file),
     );
   writeFileSync(
-    resolve(root, "cloud/admin/_d1.ts"),
+    resolve(admin, "_d1.ts"),
     "export const createProfileD1Reader = () => ({ listAddresses: async () => [] });",
   );
   const result = spawnSync(
@@ -416,9 +287,5 @@ test("the admin prestart build leaves stdout for address counts", (t) => {
   );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(
-    result.stderr,
-    /Runtime: 2 checked sources, 4 generated artifacts/,
-  );
   assert.equal(result.stdout, "ETH addresses exported: 0\n");
 });

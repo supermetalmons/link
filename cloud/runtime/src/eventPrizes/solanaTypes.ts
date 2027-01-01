@@ -7,9 +7,9 @@ import type { EventPrizeStandard } from "@mons/shared/event-prizes";
 import type {
   WithdrawalCompletionDependencies,
   SubmittedTransactionStatus,
-} from "./types.js";
-import type { WithdrawalDocument } from "./records.js";
-import type { EventPrizeAssignmentRecord } from "../eventReads.js";
+} from "./types.ts";
+import type { WithdrawalDocument } from "./records.ts";
+import type { EventPrizeAssignmentRecord } from "../eventReads.ts";
 
 export type WithdrawalRuntimeDependencies = WithdrawalCompletionDependencies & {
   readProfileEventPrizeAssignment(

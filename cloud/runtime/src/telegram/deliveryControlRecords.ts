@@ -1,4 +1,4 @@
-import type { TransactionDecision } from "../transactions.js";
+import type { TransactionDecision } from "../transactions.ts";
 
 import {
   buildApiGateOwner,
@@ -8,15 +8,15 @@ import {
   readPendingDelete,
   DeliverySnapshot,
   deliveryDocument,
-} from "./deliveryState.js";
-import { normalizeTimestamp } from "./deliveryPolicy.js";
+} from "./deliveryState.ts";
+import { normalizeTimestamp } from "./deliveryPolicy.ts";
 
-import { readProperty } from "./values.js";
-import type { TelegramMessageDocument } from "./records.js";
+import { readProperty } from "./values.ts";
+import type { TelegramMessageDocument } from "./records.ts";
 import {
   requireTelegramMessageDocument,
   requireTelegramTransaction,
-} from "./recordCodec.js";
+} from "./recordCodec.ts";
 
 type ClearRateLimitProofRecordInput = {
   owner: string;

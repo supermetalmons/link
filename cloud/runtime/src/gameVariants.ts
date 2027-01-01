@@ -1,5 +1,5 @@
 import { createGameVariantHelpers } from "@mons/shared/game-variants";
-import { loadMonsRules } from "./monsRules.js";
+import { loadMonsRules } from "./monsRules.ts";
 
 const createHelpers = (monsRules: Awaited<ReturnType<typeof loadMonsRules>>) =>
   createGameVariantHelpers(monsRules);

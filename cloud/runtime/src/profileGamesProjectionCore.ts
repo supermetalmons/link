@@ -9,7 +9,7 @@ import {
   projectionTime,
   type ProfileGameProjectionDocument,
   type ProjectionProfileDocument,
-} from "./profileGameProjectionRecords.js";
+} from "./profileGameProjectionRecords.ts";
 import {
   inviteProjectionState,
   inviteRematchState,
@@ -17,9 +17,9 @@ import {
   type InviteDocument,
 } from "@mons/shared/invite-records";
 import type { MatchPresentationSnapshot } from "@mons/shared/match-presentation";
-import type { AutomatchEntryRead } from "./automatchRecords.js";
+import type { AutomatchEntryRead } from "./automatchRecords.ts";
 
-import { orderProfileMergeCleanupIds } from "./profileMergeTargets.js";
+import { orderProfileMergeCleanupIds } from "./profileMergeTargets.ts";
 import { deriveLatestMatchId } from "@mons/shared/rematches";
 import { inferAutomatchStateHint } from "@mons/shared/navigation";
 import { isAutoInviteId } from "@mons/shared/ids";
@@ -39,7 +39,7 @@ import {
   readEventTimestampMs,
   readTimestampMillis,
   shouldProjectInvite,
-} from "./events/gameProjectionModel.js";
+} from "./events/gameProjectionModel.ts";
 export type ProjectionRecord = {
   data: ProfileGameProjectionDocument;
   version: number;

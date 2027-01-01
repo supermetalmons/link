@@ -1,4 +1,4 @@
-import type { WithdrawalCompletionInput } from "./eventPrizes/types.js";
+import type { WithdrawalCompletionInput } from "./eventPrizes/types.ts";
 import {
   withdrawalOwnership,
   withdrawalRecipientAddress,
@@ -12,7 +12,7 @@ import {
   writeCompletedWithdrawal,
   type WithdrawalDocument,
   type WithdrawalClaimFields,
-} from "./eventPrizes/records.js";
+} from "./eventPrizes/records.ts";
 
 import {
   filterProjectableEventPrizeAssignments,
@@ -22,7 +22,7 @@ import {
   isCompletedEventPrizeWithdrawal,
   isMatchingProfileEventPrizeAssignment,
   isWithdrawalRecordForPrize,
-} from "./eventPrizeProjectionState.js";
+} from "./eventPrizeProjectionState.ts";
 import { isValidSolanaAddress } from "@mons/shared/solana";
 import { isEventPrizeStandard } from "@mons/shared/event-prizes";
 

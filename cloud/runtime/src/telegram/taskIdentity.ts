@@ -1,12 +1,12 @@
-import { readProperty } from "./values.js";
+import { readProperty } from "./values.ts";
 import * as crypto from "node:crypto";
-import { validateTelegramMessageKey } from "./desiredStateCore.js";
+import { validateTelegramMessageKey } from "./desiredStateCore.ts";
 import {
   TELEGRAM_DESIRED_TASK_KIND,
   TELEGRAM_PENDING_DELETE_TASK_KIND,
   TELEGRAM_RATE_LIMIT_PROOF_TASK_KIND,
   TELEGRAM_TASK_KINDS,
-} from "./taskKinds.js";
+} from "./taskKinds.ts";
 export type TelegramTaskKind =
   "desired" | "manual-recovery" | "pending-delete" | "rate-limit-proof";
 type TelegramTaskFields = {

@@ -2,12 +2,12 @@ import type {
   TelegramRetryDependencies,
   TelegramRetryInput,
   TelegramRetryResult,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 import {
   buildRateLimitBarrierAtMs,
   buildSafeRetryState,
-} from "./deliveryPolicy.js";
-import { TELEGRAM_RATE_LIMIT_PROOF_TASK_KIND } from "./taskKinds.js";
+} from "./deliveryPolicy.ts";
+import { TELEGRAM_RATE_LIMIT_PROOF_TASK_KIND } from "./taskKinds.ts";
 
 const createTelegramRetryCoordinator: (
   dependencies: TelegramRetryDependencies,

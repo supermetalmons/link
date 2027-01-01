@@ -8,9 +8,6 @@ const {
 }: typeof import("node:fs") = require("node:fs");
 const { resolve }: typeof import("node:path") = require("node:path");
 const test: typeof import("node:test") = require("node:test");
-const {
-  checkedProjects,
-}: typeof import("./typecheck-coverage.ts") = require("./typecheck-coverage.ts");
 
 type PackageManifest = {
   name?: string;
@@ -20,7 +17,7 @@ type PackageManifest = {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   scripts?: Record<string, string>;
-  exports?: Record<string, { module: string; default: string }>;
+  exports?: Record<string, string>;
   workspaces?: string[];
 };
 
@@ -475,7 +472,6 @@ test("package manifests preserve public scripts and deployment command vectors",
     "lint:api",
     "typecheck:api",
     "typecheck:runtime",
-    "generate:runtime",
     "check:runtime",
     "lint:runtime",
     "test:api",
@@ -513,21 +509,13 @@ test("package manifests preserve public scripts and deployment command vectors",
       scriptName,
     );
   }
-  const runtimeGenerationCommand =
-    "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/runtime-generation.ts";
-  assert.equal(
-    rootPackage.scripts?.["generate:runtime"],
-    `${runtimeGenerationCommand} --write`,
-  );
-  assert.equal(rootPackage.scripts?.prepare, "npm run generate:runtime");
-  assert.equal(rootPackage.scripts?.["watch:runtime"], undefined);
   assert.equal(
     rootPackage.scripts?.["check:runtime"],
     "npm run lint:runtime && npm run typecheck:runtime-tests",
   );
   assert.equal(
     rootPackage.scripts?.["lint:runtime"],
-    'eslint "cloud/{runtime,shared}/src/**/*.ts"',
+    'eslint "cloud/{runtime,shared}/src/**/*.{ts,cjs}"',
   );
   for (const hook of ["prebuild", "predry-run:api", "preupload:api"]) {
     assert.equal(rootPackage.scripts?.[hook], undefined, hook);
@@ -536,12 +524,6 @@ test("package manifests preserve public scripts and deployment command vectors",
     rootPackage.scripts?.["build:api"] || "",
     /npm run check:runtime/,
   );
-  assert.equal(
-    rootPackage.scripts?.["check:all"]
-      ?.split(" && ")
-      .includes("npm run check:runtime"),
-    false,
-  );
   const steps = rootPackage.scripts?.["check:all"]?.split(" && ") ?? [];
   const api = steps.indexOf("npm run check:api:core");
   assert.ok(api >= 0 && steps.indexOf("npm run test:multiplayer:core") > api);
@@ -549,14 +531,10 @@ test("package manifests preserve public scripts and deployment command vectors",
     rootPackage.scripts?.["test:multiplayer"],
     "npm run build:api && npm run test:multiplayer:core",
   );
-  assert.ok(
-    checkedProjects(repositoryRoot).includes(
-      resolve(repositoryRoot, "cloud/tests/tsconfig.json"),
-    ),
-  );
-  assert.doesNotMatch(
-    rootPackage.scripts?.["check:all"] || "",
-    /npm run typecheck:runtime/,
+  assert.ok(steps.includes("npm run test:runtime"));
+  assert.equal(
+    rootPackage.scripts?.["test:runtime"],
+    "npm test --workspace @mons/runtime",
   );
   assert.equal(rootPackage.scripts?.["migrate:profile-reads"], undefined);
   assert.equal(rootPackage.scripts?.["migrate:profile-canonical"], undefined);
@@ -636,14 +614,10 @@ test("package manifests preserve public scripts and deployment command vectors",
   }
   assert.deepEqual(runtimePackage.scripts, {
     test: "node --experimental-strip-types --test ../tests/*.test.js",
-    prepack: "npm --prefix ../.. run generate:runtime",
   });
   assert.equal(runtimePackage.dependencies?.["firebase-admin"], undefined);
   assert.equal(adminPackage.dependencies?.["firebase-admin"], undefined);
   assert.deepEqual(adminPackage.scripts, {
-    "prerecover:telegram": "npm --prefix ../.. run generate:runtime",
-    prestart: "npm --prefix ../.. run generate:runtime",
-    "preshooting:alert": "npm --prefix ../.. run generate:runtime",
     "recover:telegram":
       "node --experimental-strip-types recoverTelegramDelivery.ts",
     start: "node --experimental-strip-types listAddresses.ts",
@@ -684,27 +658,7 @@ test("ESLint checks imports, React and accessibility with the compatibility adap
     assert.ok(rules.has(rule), rule);
 });
 
-test("local runtime outputs stay outside Git", (t) => {
-  if (!existsSync(resolve(repositoryRoot, ".git")))
-    return t.skip("source archive");
-  const files = spawnSync(
-    "git",
-    [
-      "ls-files",
-      "--cached",
-      "--others",
-      "--exclude-standard",
-      "--",
-      "cloud/runtime/dist",
-      "cloud/shared/dist",
-    ],
-    { cwd: repositoryRoot, encoding: "utf8" },
-  );
-  assert.equal(files.status, 0, files.stderr);
-  assert.equal(files.stdout, "");
-});
-
-test("portable workspace exports resolve to authored modules and isolated Node outputs", () => {
+test("portable workspace exports load directly from TypeScript in Node", () => {
   const root = readJson<PackageManifest>("package.json");
   const { packages } = readJson<{
     packages: Record<string, { name?: string; resolved?: string }>;
@@ -720,27 +674,18 @@ test("portable workspace exports resolve to authored modules and isolated Node o
     );
     assert.equal(packages[`node_modules/${pkg.name}`]?.resolved, directory);
     assert.equal(pkg.private, true);
-    assert.equal(pkg.type, "commonjs");
-    assert.equal(
-      pkg.scripts?.prepack,
-      "npm --prefix ../.. run generate:runtime",
-    );
+    assert.equal(pkg.type, "module");
     assert.ok(pkg.exports && Object.keys(pkg.exports).length);
     for (const [subpath, entry] of Object.entries(pkg.exports)) {
       const key = subpath.slice(2);
       assert.match(subpath, /^\.\/[a-zA-Z0-9/-]+$/);
-      assert.deepEqual(entry, {
-        module: `./src/${key}.ts`,
-        default: `./dist/${key}.js`,
-      });
-      const script = resolve(repositoryRoot, directory, entry.default);
-      assert.equal(require.resolve(`${pkg.name}/${key}`), script);
-      for (const file of [
-        script,
-        script.replace(/\.js$/, ".d.ts"),
-        resolve(repositoryRoot, directory, entry.module),
-      ])
-        assert.ok(existsSync(file), file);
+      assert.equal(entry, `./src/${key}.ts`);
+      const specifier = `@mons/${name}/${key}`;
+      assert.equal(
+        require.resolve(specifier),
+        resolve(repositoryRoot, directory, entry),
+      );
+      assert.doesNotThrow(() => require(specifier), specifier);
     }
     for (const consumer of [
       root,

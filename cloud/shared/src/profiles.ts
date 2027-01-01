@@ -27,10 +27,10 @@ import {
   type ProfileCounter,
   type SelectedMons,
   type StickerMap,
-} from "./appearance.js";
-import { isProfileRevision } from "./data-contract.js";
-import type { MiningMaterialName, MiningSnapshot } from "./mining.js";
-import { MATERIAL_KEYS, isMiningSnapshot } from "./mining.js";
+} from "./appearance.ts";
+import { isProfileRevision } from "./data-contract.ts";
+import type { MiningMaterialName, MiningSnapshot } from "./mining.ts";
+import { MATERIAL_KEYS, isMiningSnapshot } from "./mining.ts";
 
 export type ProfileLookupKind = "login" | "profile";
 

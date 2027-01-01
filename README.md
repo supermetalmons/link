@@ -165,11 +165,9 @@ npm start
 
 Copy `.env.example` to `.env.local` only when local overrides are needed. Developer environment files and credentials are not release inputs. Both Workers use typed `cloudflare.config.ts` configuration and the pinned Cloudflare CLI. Root `npm ci` installs the API, admin tools, runtime and shared workspaces together. Run `npm run build:api` to build the API. The frontend uses Vite directly because `cf build` expects a project inside the workspace. Both produce `.cloudflare/output/v1/` artifacts consumed by `cf` releases.
 
-Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/shared/src/`. The frontend and API Vite servers load these sources directly. One development server per app is enough.
+Edit portable logic in `cloud/runtime/src/` and shared rules in `cloud/shared/src/`. Node and Vite load the same TypeScript files through the linked workspaces. After `npm ci`, you can run tests and Node scripts directly after editing either package.
 
-Root `npm ci` builds the local CommonJS modules and declarations used by Node. After a successful build, the generator removes legacy outputs under `cloud/runtime/` only when their full generated header matches the file path. The root checks, tests, smoke commands and package-dependent operators refresh both packages automatically. Run `npm run generate:runtime` after source edits if invoking Node directly.
-
-The `tsc` command uses TypeScript 7 through `@typescript/native`. Vite uses the TypeScript 6 compiler API in its checker thread so restarting or closing the dev server also stops the watcher. Runtime generation, linting and tests use the same API through the `typescript` import. Update both aliases together. ESLint 10 uses `@eslint/compat` for the import, React and accessibility plugins until they support its rule API directly.
+The `tsc` command uses TypeScript 7 through `@typescript/native`. Vite uses the TypeScript 6 compiler API in its checker thread so restarting or closing the dev server also stops the watcher. Linting and tests use the same API through the `typescript` import. Update both aliases together. ESLint 10 uses `@eslint/compat` for the import, React and accessibility plugins until they support its rule API directly.
 
 Before running browser tests or `npm run check:all`, install the Chromium headless shell for the pinned Playwright version with `npx playwright install chromium --only-shell`. Repeat after a Playwright upgrade. Set `MONS_BROWSER_EXECUTABLE` to use an existing Chromium or Chrome executable instead.
 
@@ -186,8 +184,8 @@ Before running browser tests or `npm run check:all`, install the Chromium headle
 | `npm run check:api`                        | Validate Worker formatting, lint, types, tests, generated bindings, and upload dry-run.  |
 | `npm run check:tooling`                    | Validate deployment, maintenance, admin, and architecture tooling.                       |
 | `npm run test:runtime`                     | Run portable runtime tests.                                                              |
-| `npm run generate:runtime`                 | Compile checked runtime source and update generated modules and declarations.            |
-| `npm run check:runtime`                    | Lint and compile runtime source, refresh local outputs, and typecheck runtime tests.     |
+| `npm run typecheck:runtime`                | Typecheck both portable workspaces without emitting files.                               |
+| `npm run check:runtime`                    | Lint and typecheck both portable workspaces and typecheck their tests.                   |
 | `npm run check:unused`                     | Check unused files, exports, types, and dependencies, including production reachability. |
 | `npm run check:all`                        | Run the complete repository gate.                                                        |
 | `npm run inspect:state -- --domain wagers` | Inspect wager activation, maintenance, and retained state.                               |
@@ -203,11 +201,11 @@ No build or test command implies a release. Public reaction sockets use `mons-re
 
 ## Package boundaries
 
-`@mons/shared` contains browser-safe rules and wire contracts. `@mons/runtime` imports those rules and provides portable backend logic to the Worker and Node tools. Import public subpaths such as `@mons/shared/events` and `@mons/runtime/eventCommands`. Add a subpath to its package's export map when another workspace needs it. Vite uses the `module` target in `src/`. Node uses the CommonJS `default` target and adjacent declarations in each workspace's ignored `dist/` directory. Packing either package runs the checked build. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
+`@mons/shared` contains browser-safe rules and wire contracts. `@mons/runtime` imports those rules and provides portable backend logic to the Worker and Node tools. Import public subpaths such as `@mons/shared/events` and `@mons/runtime/eventCommands`. Add a subpath to its package's export map when another workspace needs it. Point each export at its source file. Use explicit `.ts` extensions for relative imports and TypeScript syntax that Node can strip. The packages are private npm workspaces and must stay linked when running Node tools. Provider-specific historical values are confined to compatibility codecs, applied migrations, and explicit regression guards.
 
 The [endpoint registry](cloud/shared/src/api-contracts.ts) defines each HTTP method and path with its request, response, route group, admission policy and validation. The [Worker matcher](cloud/workers/api/src/apiRoutes.ts) extracts raw path parameters. Handlers decode them and check query values after dispatch. Choose `read` only for a read-only operation with no background work. Other ordinary requests use `operation`, including reads that can update state. `move` and `release` have dedicated admission paths. Provide a body validator for JSON commands or select `handler` when the handler must parse the body itself. Bind new route groups in the [router](cloud/workers/api/src/router.ts). Gameplay and event handlers receive checked requests and can normalize them before execution.
 
-`check:all` prepares the local runtime and Worker bindings once during the API dry-run. The isolated `build:api` command calls `check:runtime`, which also typechecks the runtime tests. Subsequent checks reuse those outputs. Standalone checks prepare their own prerequisites. Compiler coverage follows the fresh API build and npm lifecycle hooks, and rejects runs with hooks disabled (`ignore-scripts`).
+During `check:all`, the API dry run calls `check:runtime` to check the packages, generate Worker bindings and typecheck the runtime tests. Later checks reuse the bindings. The coverage check follows explicit compiler commands and verifies that strict projects cover the portable sources, tests and configuration files.
 
 ## Client test fixtures
 
@@ -217,11 +215,11 @@ Use `blockStorage()` or `blockStorage("missing")` to simulate an inaccessible or
 
 For more specific failures, configure the fixture’s injected `services`. Prefer assertions on outgoing requests, saved records and the current board. The [write lifetime tests](test/matchWrites.test.mjs) also use `writes.counts()` to check that detached work is released.
 
-The multiplayer regression tests use `expectFailure` for known bugs. `npm run test:client:core` runs these cases and reports `EXPECTED FAILURE` when the designated assertion fails. A different error or an unexpected pass fails the run. Remove the expectation when fixing the bug.
+The multiplayer regression tests use `expectFailure` for known bugs. `npm run test:client` runs these cases and reports `EXPECTED FAILURE` when the designated assertion fails. A different error or an unexpected pass fails the run. Remove the expectation when fixing the bug.
 
 ## Browser tests
 
-Game tests live in feature suites under `test/`. To run only the profile reconnect cases, use `node --test test/profileReconnect.browser.mjs` after generating the runtime. Each game suite shares a server and Chromium process. Each call to [`fixture`](test/support/gameFixture.ts) creates a fresh browser context and [simulated game room](test/support/gameRoom.ts). Open additional tabs in that context when a test needs shared storage.
+Game tests live in feature suites under `test/`. To run only the profile reconnect cases, use `node --test test/profileReconnect.browser.mjs` from the repository root. Each game suite shares a server and Chromium process. Each call to [`fixture`](test/support/gameFixture.ts) creates a fresh browser context and [simulated game room](test/support/gameRoom.ts). Open additional tabs in that context when a test needs shared storage.
 
 The startup benchmark stays in `test/gameLoading.browser.mjs`. Set `MONS_LOADING_BENCHMARK=1` and point `MONS_LOADING_BUILD` at the built frontend directory containing `index.html` to run it. Each sample starts its own server and browser.
 
@@ -229,7 +227,7 @@ The browser smoke tests exercise session restoration, spectator recovery, reconn
 
 The [local multiplayer check](scripts/check-multiplayer.ts) runs the working tree in three isolated Chromium contexts against the built API in Miniflare. Each run uses fresh local D1 databases, a SQLite invite room, a local projection queue and temporary anonymous sessions. The test drops a move acknowledgement, verifies the HTTP retry recognizes the committed move, disconnects and reconnects the player, then checks resignation and a rematch. It holds a move until the sender sees it, supplies an incorrect position and verifies that the board rolls back. All three boards must agree when the player retries and undoes the move, including after a reload. The spectator reopens the original round to verify the resignation still appears. `check:all` reuses the API bundle from its dry run. The standalone command rejects Node test filters and sharding. No Cloudflare credentials or live services are needed for this test.
 
-To include a case, mark it with `smoke: true` using `browserTest` from `test/support/browserTest.ts` and include its suite in `test:browser:smoke:core`. The runner checks that every listed file exists before starting any suite. Each suite must report at least one passing smoke test. The gate rejects missing results, failed tests, and any test or suite marked `skip`, `todo`, or `expectFailure`.
+To include a case, mark it with `smoke: true` using `browserTest` from `test/support/browserTest.ts` and include its suite in `test:browser:smoke`. The runner checks that every listed file exists before starting any suite. Each suite must report at least one passing smoke test. The gate rejects missing results, failed tests, and any test or suite marked `skip`, `todo`, or `expectFailure`.
 
 ## Unused-code checks
 
@@ -237,6 +235,6 @@ To include a case, mark it with `smoke: true` using `browserTest` from `test/sup
 
 `knip.json` lists browser and Web Worker entrypoints, Cloudflare's Worker exports, executable operator/admin commands, the Vite event-metadata build plugin, test runners, and browser-injected harnesses and Vite replacements. Keep this list aligned with actual consumers; do not add whole source directories as entries to suppress findings. Explicit production entries also appear in the full graph, so redundant-pattern hints are hidden; unused-code findings still fail the command.
 
-Runtime and shared-package TypeScript `rootDir`/`outDir` settings map Node imports back to authored source. The unused-code check generates these targets before scanning. The shared package's public subpath exports remain supported entrypoints.
+Knip resolves both workspace export maps directly to source. The shared package’s public subpaths remain supported entrypoints.
 
 Each `@knipExternal` exception documents a consumer that Knip cannot see. An injected browser fixture calls `bottomControlsPort.toggleReactionPicker`, and a generated TypeScript probe uses `shinyCardModels.UndoIntent`. New exceptions require a concrete consumer. `scripts/unused-code.test.ts` verifies clean entrypoints and source mapping, seeded unused files/exports/dependencies, and test-only module detection.

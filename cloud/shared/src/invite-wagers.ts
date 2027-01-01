@@ -1,6 +1,6 @@
-import type { MiningMaterialName } from "./mining.js";
-import { normalizeRecordKey } from "./ids.js";
-import { isMaterialName } from "./mining.js";
+import type { MiningMaterialName } from "./mining.ts";
+import { normalizeRecordKey } from "./ids.ts";
+import { isMaterialName } from "./mining.ts";
 
 export type PublicWagerProposal = {
   material: MiningMaterialName;

@@ -1,4 +1,4 @@
-import { readProperty } from "./values.js";
+import { readProperty } from "./values.ts";
 export type TelegramFetch = (
   input: string,
   init: RequestInit,

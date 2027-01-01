@@ -3,7 +3,7 @@ import {
   type MatchOutcomeRecord,
   type MatchWinnerResolution,
 } from "@mons/shared/match-protocol";
-import { loadMonsRules } from "./monsRules.js";
+import { loadMonsRules } from "./monsRules.ts";
 
 export type { MatchOutcomeRecord, MatchWinnerResolution };
 

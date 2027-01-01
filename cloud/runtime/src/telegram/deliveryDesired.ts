@@ -1,18 +1,18 @@
-import { retryDocument } from "./deliveryState.js";
-import type { TelegramDeliveryDocument } from "./records.js";
+import { retryDocument } from "./deliveryState.ts";
+import type { TelegramDeliveryDocument } from "./records.ts";
 import {
   messageRateLimitProof,
   rateLimitProofRetryAt,
   messageSettlementOwnerInput,
   lockedDesiredRetryInput,
   deferredDesiredRetryInput,
-} from "./retryRecords.js";
-import { readMessageApplied } from "./records.js";
+} from "./retryRecords.ts";
+import { readMessageApplied } from "./records.ts";
 import {
   messageDeliveryDocument,
   messageDesiredDocument,
   type TelegramMessageDocument,
-} from "./records.js";
+} from "./records.ts";
 import {
   acquireDesiredRecord,
   finishDesiredRecord,
@@ -20,23 +20,23 @@ import {
   recordDesiredRetryState,
   markAppliedStateUnknownRecord,
   clearMissingAppliedRecord,
-} from "./deliveryDesiredRecords.js";
-import { messageDocument } from "./records.js";
-import { updateTelegramApplied } from "./records.js";
-import type { TransactionResult } from "../transactions.js";
-import type { TelegramClient } from "./client.js";
-import type { TelegramDeliveryControl } from "./deliveryControl.js";
+} from "./deliveryDesiredRecords.ts";
+import { messageDocument } from "./records.ts";
+import { updateTelegramApplied } from "./records.ts";
+import type { TransactionResult } from "../transactions.ts";
+import type { TelegramClient } from "./client.ts";
+import type { TelegramDeliveryControl } from "./deliveryControl.ts";
 import {
   normalizeRetrySequence,
   normalizeTimestamp,
   resolveRetryDeadlineAtMs,
-} from "./deliveryPolicy.js";
-import type { TelegramDeliveryRecovery } from "./deliveryRecovery.js";
+} from "./deliveryPolicy.ts";
+import type { TelegramDeliveryRecovery } from "./deliveryRecovery.ts";
 import type {
   TelegramLocalRetryBarrier,
   TelegramRetryFailure,
-} from "./deliveryRetryTypes.js";
-import { createTelegramSendDelivery } from "./deliverySend.js";
+} from "./deliveryRetryTypes.ts";
+import { createTelegramSendDelivery } from "./deliverySend.ts";
 import {
   ensureCommitted,
   normalizeString,
@@ -46,21 +46,21 @@ import {
   type DesiredContext,
   type FinishStatusInput,
   DeliverySnapshot,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import type {
   TelegramReconcileInput,
   TelegramRepository,
-} from "./deliveryTypes.js";
+} from "./deliveryTypes.ts";
 import {
   acquiredDesiredView,
   type RetainedDesiredView,
-} from "./desiredRecords.js";
-import { validateTelegramMessageKey } from "./desiredStateCore.js";
+} from "./desiredRecords.ts";
+import { validateTelegramMessageKey } from "./desiredStateCore.ts";
 import {
   TELEGRAM_DESIRED_TASK_KIND,
   TELEGRAM_PENDING_DELETE_TASK_KIND,
-} from "./taskKinds.js";
-import { readProperty } from "./values.js";
+} from "./taskKinds.ts";
+import { readProperty } from "./values.ts";
 export function createTelegramDesiredDelivery({
   repository,
   client,

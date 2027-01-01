@@ -1,25 +1,25 @@
-import type { WithdrawalDocument } from "./records.js";
+import type { WithdrawalDocument } from "./records.ts";
 import type { Umi } from "@metaplex-foundation/umi";
 import type {
   SubmittedTransaction,
   SubmittedInspection,
   PrizeAssetState,
-} from "./solanaTypes.js";
+} from "./solanaTypes.ts";
 
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
 import {
   EVENT_PRIZE_ADMIN_WALLET,
   normalizeSolanaAddress,
-} from "../eventPrizeWithdrawalState.js";
-import { createPrizeAssetVerificationError } from "./assets.js";
+} from "../eventPrizeWithdrawalState.ts";
+import { createPrizeAssetVerificationError } from "./assets.ts";
 import {
   CONFIRMATION_COMMITMENT,
   TRANSACTION_STATUS_RETRY_DELAYS_MS,
-} from "./solana.js";
+} from "./solana.ts";
 import {
   deserializePersistedSubmittedTransaction,
   waitForSubmittedTransactionStatus,
-} from "./submittedTransactions.js";
+} from "./submittedTransactions.ts";
 
 type SubmittedRecoveryInput = {
   umi: Umi;

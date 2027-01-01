@@ -1,8 +1,6 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 
 const { resolveMatchWinner } = require("@mons/runtime/matchOutcome");
@@ -83,8 +81,4 @@ test("match outcome preserves winner and incomplete-state resolution", async () 
     winner: "player",
     reason: "surrender-or-timer",
   });
-  assert.equal(
-    fs.existsSync(path.resolve(__dirname, "../runtime/dist/matchResult.js")),
-    false,
-  );
 });

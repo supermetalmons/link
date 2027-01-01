@@ -1,4 +1,4 @@
-import type { TelegramDesired } from "./desiredStateCore.js";
+import type { TelegramDesired } from "./desiredStateCore.ts";
 import type {
   TelegramAppliedDocument,
   TelegramCleanupDocument,
@@ -8,7 +8,7 @@ import type {
   TelegramOrphanedDelete,
   TelegramRetryProofDocument,
   TelegramSendEvidence,
-} from "./records.js";
+} from "./records.ts";
 
 type Source = Record<string, unknown>;
 const object = (value: unknown): value is Source =>
@@ -548,7 +548,7 @@ export function requireTelegramMessageDocument(
 }
 export function requireTelegramTransaction(
   value: unknown,
-): import("../transactions.js").TransactionDecision<TelegramMessageDocument> {
+): import("../transactions.ts").TransactionDecision<TelegramMessageDocument> {
   if (!object(value) || typeof value.decision !== "string")
     throw new TypeError("invalid-telegram-transaction");
   if (value.commit === false)

@@ -1,18 +1,18 @@
-import type { ReadGameBootstrapResponse } from "./game-bootstrap.js";
-import type { SessionTokenResponse } from "./session-auth.js";
-import type { EventSnapshotSeed } from "./events.js";
-import type { ProfileLookupWireResponse } from "./profiles.js";
-import { normalizeRecordKey } from "./ids.js";
+import type { ReadGameBootstrapResponse } from "./game-bootstrap.ts";
+import type { SessionTokenResponse } from "./session-auth.ts";
+import type { EventSnapshotSeed } from "./events.ts";
+import type { ProfileLookupWireResponse } from "./profiles.ts";
+import { normalizeRecordKey } from "./ids.ts";
 import {
   GAME_BOOTSTRAP_MAX_RESPONSE_BYTES,
   isReadGameBootstrapResponse,
-} from "./game-bootstrap.js";
-import { selectInviteMatch } from "./rematches.js";
-import { isProfileLookupWireResponse } from "./profiles.js";
+} from "./game-bootstrap.ts";
+import { selectInviteMatch } from "./rematches.ts";
+import { isProfileLookupWireResponse } from "./profiles.ts";
 import {
   isEventSnapshotSeed,
   MAX_EVENT_READ_RESPONSE_BYTES,
-} from "./events.js";
+} from "./events.ts";
 
 export type SessionIdentityBootstrap =
   ProfileLookupWireResponse | { ok: false; status: 409 | 503 };

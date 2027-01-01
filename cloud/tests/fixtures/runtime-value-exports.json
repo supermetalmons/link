@@ -1,6 +1,6 @@
 {
-  "application-fence.js": ["applicationWriteFenceSql"],
-  "automatchRecords.js": [
+  "application-fence.ts": ["applicationWriteFenceSql"],
+  "automatchRecords.ts": [
     "decodeAutomatchEntries",
     "decodeAutomatchEntry",
     "isAutomatchProfileOutboxRecord",
@@ -9,7 +9,7 @@
     "isGameSessionMutationReceiptRecord",
     "parseAutomatchRecord"
   ],
-  "eventCommandCodec.js": [
+  "eventCommandCodec.ts": [
     "eventCommandRecord",
     "parseEventEffect",
     "parseEventEffects",
@@ -18,20 +18,20 @@
     "parseEventMutations",
     "parseEventProgressCommandRecord"
   ],
-  "eventCommands.js": [
+  "eventCommands.ts": [
     "eventCommandIdentity",
     "eventField",
     "getEventField",
     "isEventMutation",
     "mergeEventPlans"
   ],
-  "eventLeases.js": [],
-  "eventPrizeAwards.js": [
+  "eventLeases.ts": [],
+  "eventPrizeAwards.ts": [
     "buildEventPrizeAssignments",
     "isEventPrizeId",
     "normalizeEventPrizeAssignments"
   ],
-  "eventPrizeProjectionState.js": [
+  "eventPrizeProjectionState.ts": [
     "filterProjectableEventPrizeAssignments",
     "getCompletedEventPrizeProjectionCleanupRequest",
     "getEventPrizeAssetAddress",
@@ -40,7 +40,7 @@
     "isMatchingProfileEventPrizeAssignment",
     "isWithdrawalRecordForPrize"
   ],
-  "eventPrizeWithdrawalState.js": [
+  "eventPrizeWithdrawalState.ts": [
     "EVENT_PRIZE_ADMIN_WALLET",
     "buildWithdrawalCompletion",
     "decideWithdrawalClaim",
@@ -56,20 +56,21 @@
     "isWithdrawalRecordOwnedByRequest",
     "normalizeSolanaAddress"
   ],
-  "eventPrizes/assets.js": [
+  "eventPrizes/assets.ts": [
     "buildCompressedTransferBuilder",
     "createPrizeAssetVerificationError",
     "loadPrizeAssetState",
     "validateCompressedPrizeAsset"
   ],
-  "eventPrizes/assignmentValidation.js": ["validatePrizeAssignment"],
-  "eventPrizes/errors.js": ["EventPrizeWithdrawalError"],
-  "eventPrizes/projectionReconciliation.js": [
+  "eventPrizes/assignmentValidation.ts": ["validatePrizeAssignment"],
+  "eventPrizes/errors.ts": ["EventPrizeWithdrawalError"],
+  "eventPrizes/prizeSdk.cjs": ["bubblegum", "core", "defaults", "umi"],
+  "eventPrizes/projectionReconciliation.ts": [
     "attemptCompletedWithdrawalProjectionReconciliation",
     "finalizeWithdrawal",
     "reconcileCompletedWithdrawalProjections"
   ],
-  "eventPrizes/records.js": [
+  "eventPrizes/records.ts": [
     "readStoredWithdrawalDocument",
     "readWithdrawalDocument",
     "storedWithdrawalMatchesIdentity",
@@ -95,8 +96,8 @@
     "writeReacquiredSubmittedWithdrawal",
     "writeSubmittedWithdrawal"
   ],
-  "eventPrizes/requests.js": ["readWithdrawalRequest"],
-  "eventPrizes/solana.js": [
+  "eventPrizes/requests.ts": ["readWithdrawalRequest"],
+  "eventPrizes/solana.ts": [
     "CONFIRMATION_COMMITMENT",
     "CONFIRMATION_TIMEOUT_MS",
     "SEND_TRANSACTION_TIMEOUT_MS",
@@ -106,26 +107,26 @@
     "getRpcUrl",
     "loadSolanaDependencies"
   ],
-  "eventPrizes/solanaTypes.js": [],
-  "eventPrizes/storage.js": [],
-  "eventPrizes/submissionRecovery.js": [
+  "eventPrizes/solanaTypes.ts": [],
+  "eventPrizes/storage.ts": [],
+  "eventPrizes/submissionRecovery.ts": [
     "inspectSubmittedWithdrawal",
     "reconcileSubmittedAssetState",
     "recoverSubmittedWithdrawal"
   ],
-  "eventPrizes/submittedTransactions.js": [
+  "eventPrizes/submittedTransactions.ts": [
     "buildSubmittedTransaction",
     "deserializePersistedSubmittedTransaction",
     "isDefinitiveSubmittedTransactionFailure",
     "sendAndConfirmSubmittedTransaction",
     "waitForSubmittedTransactionStatus"
   ],
-  "eventPrizes/types.js": [],
-  "eventPrizes/withdrawalOrchestrator.js": [
+  "eventPrizes/types.ts": [],
+  "eventPrizes/withdrawalOrchestrator.ts": [
     "handleWithdrawEventPrize",
     "validatePrizeAssignment"
   ],
-  "eventPrizes/withdrawalRepository.js": [
+  "eventPrizes/withdrawalRepository.ts": [
     "acquireWithdrawalClaim",
     "createWithdrawalRecordCommands",
     "discardDefinitiveSubmittedTransaction",
@@ -133,22 +134,22 @@
     "persistSubmittedTransaction",
     "releaseProcessingClaim"
   ],
-  "eventProfileGameProjectionCore.js": ["createEventProfileGameProjectionCore"],
-  "eventProgressRecords.js": [
+  "eventProfileGameProjectionCore.ts": ["createEventProfileGameProjectionCore"],
+  "eventProgressRecords.ts": [
     "readEventProgressDeadLetter",
     "readEventProgressPending",
     "retainEventProgressRecord"
   ],
-  "eventProjectionOutboxRecords.js": [
+  "eventProjectionOutboxRecords.ts": [
     "createEventProfileGameProjectionRequest",
     "createEventTelegramProjectionRequest",
     "isEventProjectionPending",
     "retainEventProjectionOutbox"
   ],
-  "eventReads.js": [],
-  "eventTransitionRecords.js": [],
-  "events.js": ["createEventRuntime"],
-  "events/bracket.js": [
+  "eventReads.ts": [],
+  "eventTransitionRecords.ts": [],
+  "events.ts": ["createEventRuntime"],
+  "events/bracket.ts": [
     "applyMatchResolution",
     "buildFixedBracketState",
     "buildSeedToProfileId",
@@ -160,7 +161,7 @@
     "setMatchSlotBlocked",
     "setMatchSlotParticipant"
   ],
-  "events/documents.js": [
+  "events/documents.ts": [
     "cloneEventDocument",
     "cloneEventMatch",
     "cloneEventParticipants",
@@ -217,7 +218,7 @@
     "setEventRound",
     "withEventParticipant"
   ],
-  "events/eventProjectionModel.js": [
+  "events/eventProjectionModel.ts": [
     "NAVIGATION_PARTICIPANT_PREVIEW_LIMIT",
     "buildPreviewParticipants",
     "getListSortAtMs",
@@ -225,7 +226,7 @@
     "mapEventStatusToNavigationStatus",
     "normalizeString"
   ],
-  "events/gameProjectionModel.js": [
+  "events/gameProjectionModel.ts": [
     "PROJECTOR_SCHEMA_VERSION",
     "deriveProjectionStatus",
     "fingerprintForProjection",
@@ -242,14 +243,14 @@
     "readTimestampMillis",
     "shouldProjectInvite"
   ],
-  "events/lockManagerCore.js": [
+  "events/lockManagerCore.ts": [
     "EVENT_LOCK_REFRESH_INTERVAL_MS",
     "EVENT_LOCK_TTL_MS",
     "createEventLockManagerCore",
     "withEventLease"
   ],
-  "events/model.js": [],
-  "events/ownership.js": [
+  "events/model.ts": [],
+  "events/ownership.ts": [
     "buildEventOwnershipQuery",
     "canonicalizeEventParticipants",
     "canonicalizeEventPrizeSelections",
@@ -265,15 +266,15 @@
     "resolvePrizeProjectionOwnerId",
     "resolveRequesterParticipation"
   ],
-  "events/participants.js": ["getEventParticipantIds"],
-  "events/requests.js": [
+  "events/participants.ts": ["getEventParticipantIds"],
+  "events/requests.ts": [
     "eventCreateOptions",
     "eventRequestId",
     "eventRequestMatchKey",
     "eventRequestPostponeMinutes",
     "eventRequestStartsInMinutes"
   ],
-  "events/scheduling.js": [
+  "events/scheduling.ts": [
     "assertScheduledStartWindow",
     "hasDateTimeScheduleRequest",
     "parseScheduledDateParts",
@@ -281,7 +282,7 @@
     "resolveRequestedScheduleTimezone",
     "resolveScheduledDateTimeStartAtMs"
   ],
-  "events/startTransitionCore.js": [
+  "events/startTransitionCore.ts": [
     "applyMatchResolution",
     "assignWinnerToNextRound",
     "buildFixedBracketState",
@@ -300,16 +301,16 @@
     "setMatchSlotBlocked",
     "setMatchSlotParticipant"
   ],
-  "events/syncTransitions.js": [
+  "events/syncTransitions.ts": [
     "buildActiveEventSyncPlan",
     "buildEndedEventSyncPlan"
   ],
-  "gameSessionChanges.js": [],
-  "gameVariants.js": ["buildRandomGameSeed"],
-  "login-match-discovery.js": ["matchDiscoverySortKey"],
-  "matchOutcome.js": ["resolveMatchWinner"],
-  "monsRules.js": ["loadMonsRules"],
-  "profileGameProjectionRecords.js": [
+  "gameSessionChanges.ts": [],
+  "gameVariants.ts": ["buildRandomGameSeed"],
+  "login-match-discovery.ts": ["matchDiscoverySortKey"],
+  "matchOutcome.ts": ["resolveMatchWinner"],
+  "monsRules.ts": ["loadMonsRules"],
+  "profileGameProjectionRecords.ts": [
     "copyProjectionOwner",
     "createEventProjection",
     "createGameProjection",
@@ -327,25 +328,25 @@
     "retainProfileGameProjection",
     "retainProjectionProfile"
   ],
-  "profileGamesProjectionCore.js": [
+  "profileGamesProjectionCore.ts": [
     "buildInviteProjectionOwnerPlan",
     "buildResolvedProfile",
     "createProfileGamesProjectionCore",
     "readExistingProjectionRecords"
   ],
-  "profileLinkProjectionCore.js": [
+  "profileLinkProjectionCore.ts": [
     "createProfileLinkProjectionCore",
     "processWithConcurrency"
   ],
-  "profileMergeTargets.js": [
+  "profileMergeTargets.ts": [
     "MAX_PROFILE_MERGE_TARGET_HOPS",
     "getProfileMergeTargetId",
     "orderProfileMergeCleanupIds",
     "resolveProfileMergeTargetPath"
   ],
-  "shared/api-contracts.js": ["apiEndpoints"],
-  "shared/api-errors.js": ["isApiErrorDetails", "parseApiErrorDetails"],
-  "shared/appearance.js": [
+  "shared/api-contracts.ts": ["apiEndpoints"],
+  "shared/api-errors.ts": ["isApiErrorDetails", "parseApiErrorDetails"],
+  "shared/appearance.ts": [
     "CARD_BACKGROUND_IDS",
     "CARD_SUBTITLE_IDS",
     "INVENTORY_EMOJI_END",
@@ -370,7 +371,7 @@
     "withMonSelection",
     "withStickerSelection"
   ],
-  "shared/auth.js": [
+  "shared/auth.ts": [
     "AUTH_COOLDOWN_REASONS",
     "AUTH_METHODS",
     "AUTH_METHOD_FIELD_BY_TYPE",
@@ -392,7 +393,7 @@
     "normalizeAuthMethod",
     "resolveAuthCooldownRetryAtMs"
   ],
-  "shared/data-contract.js": [
+  "shared/data-contract.ts": [
     "APPLICATION_DATA_EPOCH",
     "APPLICATION_DATA_HEADER",
     "APPLICATION_DATA_SOCKET_PROTOCOL",
@@ -410,7 +411,7 @@
     "usesGameProtocol",
     "usesProfileRevisions"
   ],
-  "shared/event-prizes.js": [
+  "shared/event-prizes.ts": [
     "AAHNGEEZ_PRIZES_EVENT_ID",
     "ARTIFACT_MAGAZINE_3_PRIZES_EVENT_2_ID",
     "ARTIFACT_MAGAZINE_3_PRIZES_EVENT_ID",
@@ -453,8 +454,8 @@
     "isToggleEventPrizeSelectionResponse",
     "profileEventPrizesPageEtag"
   ],
-  "shared/event-types.js": ["THIRD_PLACE_MATCH_KEY"],
-  "shared/event-views.js": [
+  "shared/event-types.ts": ["THIRD_PLACE_MATCH_KEY"],
+  "shared/event-views.ts": [
     "decodeEventMatchView",
     "decodeEventParticipantView",
     "decodeEventPrizeAssignmentView",
@@ -473,7 +474,7 @@
     "normalizeEventPrizeId",
     "parseEventRecord"
   ],
-  "shared/events.js": [
+  "shared/events.ts": [
     "EVENT_BOOKMARK_HEADER",
     "EVENT_ETAG_HEADER",
     "EVENT_POSTPONE_OPTIONS_MINUTES",
@@ -537,12 +538,12 @@
     "parseEventRecord",
     "resolveEventTelegramAnnouncements"
   ],
-  "shared/game-bootstrap.js": [
+  "shared/game-bootstrap.ts": [
     "GAME_BOOTSTRAP_MAX_RESPONSE_BYTES",
     "isLegacyPendingBootstrap",
     "isReadGameBootstrapResponse"
   ],
-  "shared/game-sessions.js": [
+  "shared/game-sessions.ts": [
     "GAME_SESSION_OPERATION_ID_PATTERN",
     "MANUAL_INVITE_ID_PATTERN",
     "MATCH_MOVE_PATH",
@@ -592,7 +593,7 @@
     "normalizeMatchSnapshot",
     "prepareMoveBatch"
   ],
-  "shared/game-socket.js": [
+  "shared/game-socket.ts": [
     "GAME_SOCKET_LEGACY_PROTOCOL",
     "GAME_SOCKET_MAX_MESSAGE_BYTES",
     "GAME_SOCKET_PROTOCOL",
@@ -600,11 +601,11 @@
     "hasGameSocketAppearances",
     "isGameSocketMessage"
   ],
-  "shared/game-variants.js": [
+  "shared/game-variants.ts": [
     "createGameVariantHelpers",
     "legacyDefaultGameVariant"
   ],
-  "shared/ids.js": [
+  "shared/ids.ts": [
     "ALPHANUMERIC_CHARACTERS",
     "AUTO_INVITE_PREFIX",
     "INVITE_ID_RANDOM_LENGTH",
@@ -620,7 +621,7 @@
     "randomAlphanumeric",
     "shuffle"
   ],
-  "shared/invite-metadata.js": [
+  "shared/invite-metadata.ts": [
     "INVITE_METADATA_MAX_MESSAGE_BYTES",
     "INVITE_METADATA_REFRESH_MS",
     "INVITE_METADATA_SOCKET_PROTOCOL",
@@ -628,7 +629,7 @@
     "isInviteMetadataSnapshot",
     "isReadInviteMetadataResponse"
   ],
-  "shared/invite-records.js": [
+  "shared/invite-records.ts": [
     "createEventInviteDocument",
     "createInviteFieldDocument",
     "createManualInviteDocument",
@@ -654,7 +655,7 @@
     "readCanonicalInviteParticipants",
     "readInviteDocument"
   ],
-  "shared/invite-wagers.js": [
+  "shared/invite-wagers.ts": [
     "INVITE_WAGERS_MAX_MESSAGE_BYTES",
     "INVITE_WAGERS_REFRESH_MS",
     "INVITE_WAGERS_SOCKET_PROTOCOL",
@@ -666,7 +667,7 @@
     "isPublicWagerResolution",
     "isReadInviteWagersResponse"
   ],
-  "shared/match-presentation.js": [
+  "shared/match-presentation.ts": [
     "PRESENTATION_MAX_MESSAGE_BYTES",
     "PRESENTATION_MAX_REQUEST_BYTES",
     "isMatchPresentation",
@@ -676,7 +677,7 @@
     "isUpdateMatchPresentationRequest",
     "isUpdateMatchPresentationResponse"
   ],
-  "shared/match-protocol.js": [
+  "shared/match-protocol.ts": [
     "CONTROLLER_VERSION",
     "MAX_MATCH_FEN_BYTES",
     "MAX_MATCH_HISTORY_BYTES",
@@ -691,8 +692,8 @@
     "resolveSurrenderOrTimer",
     "selectLaterGame"
   ],
-  "shared/match-replay.js": ["reconstructMatch", "replayMoves"],
-  "shared/match-sync.js": [
+  "shared/match-replay.ts": ["reconstructMatch", "replayMoves"],
+  "shared/match-sync.ts": [
     "MATCH_SYNC_LEGACY_SOCKET_PROTOCOL",
     "MATCH_SYNC_MAX_MESSAGE_BYTES",
     "MATCH_SYNC_REFRESH_MS",
@@ -703,7 +704,7 @@
     "isMatchSyncUpdate",
     "isReadMatchSyncResponse"
   ],
-  "shared/mining.js": [
+  "shared/mining.ts": [
     "MATERIAL_KEYS",
     "MINE_ROCK_FAILURE_REASONS",
     "MINING_MATERIAL_NAMES",
@@ -732,7 +733,7 @@
     "pickWeightedMaterial",
     "sumMaterials"
   ],
-  "shared/navigation.js": [
+  "shared/navigation.ts": [
     "AUTOMATCH_API_MAX_RESPONSE_BYTES",
     "NAVIGATION_SORT_BUCKETS",
     "compareNavigationItems",
@@ -753,21 +754,21 @@
     "normalizeStrictAutomatchStateHint",
     "parseStartAutomatchApiResponse"
   ],
-  "shared/nfts.js": [
+  "shared/nfts.ts": [
     "NFT_RESPONSE_ARRAY_KEYS",
     "VALID_REACTION_IDS",
     "createEmptyNftApiResponse",
     "isExactNftApiResponse",
     "isNftApiResponse"
   ],
-  "shared/profile-game-projections.js": [
+  "shared/profile-game-projections.ts": [
     "PROJECTION_SORT_BUCKETS",
     "isEventProjectionRecord",
     "isGameProjectionRecord",
     "isProfileGameProjectionRecord",
     "parseProfileGameProjectionRecord"
   ],
-  "shared/profiles.js": [
+  "shared/profiles.ts": [
     "LEADERBOARD_READ_TYPES",
     "MAX_PROFILE_ID_BATCH_SIZE",
     "MAX_PROFILE_ID_REQUEST_BYTES",
@@ -792,7 +793,7 @@
     "profileCustomizationValue",
     "resolveProfileSelection"
   ],
-  "shared/ratings.js": [
+  "shared/ratings.ts": [
     "GLICKO_SETTINGS",
     "RATING_VOLATILITY",
     "createRatingUpdater",
@@ -803,7 +804,7 @@
     "isRatingUpdateRequest",
     "isRatingUpdateResponse"
   ],
-  "shared/reactions.js": [
+  "shared/reactions.ts": [
     "FIXED_STICKER_IDS",
     "REACTION_AUTH_PROTOCOL_PREFIX",
     "REACTION_HEARTBEAT_REQUEST",
@@ -819,7 +820,7 @@
     "isReactionSocketToken",
     "isSendInviteReactionResponse"
   ],
-  "shared/rematches.js": [
+  "shared/rematches.ts": [
     "createInviteCandidatesFromMatchId",
     "deriveLatestMatchId",
     "getApprovedRematchIndices",
@@ -836,7 +837,7 @@
     "rematchSeriesEnded",
     "selectInviteMatch"
   ],
-  "shared/session-auth.js": [
+  "shared/session-auth.ts": [
     "SESSION_ACCESS_TOKEN_TTL_SECONDS",
     "SESSION_ANONYMOUS_PATH",
     "SESSION_LOGOUT_PATH",
@@ -850,7 +851,7 @@
     "isSessionTokenResponse",
     "parseSessionCapability"
   ],
-  "shared/session-bootstrap.js": [
+  "shared/session-bootstrap.ts": [
     "SESSION_BOOTSTRAP_MAX_RESPONSE_BYTES",
     "SESSION_BOOTSTRAP_REQUEST_TIMEOUT_MS",
     "SESSION_EVENT_BOOTSTRAP_MAX_RESPONSE_BYTES",
@@ -862,8 +863,8 @@
     "isSessionEventBootstrapTarget",
     "isSessionIdentityBootstrap"
   ],
-  "shared/solana.js": ["isValidSolanaAddress"],
-  "shared/timers.js": [
+  "shared/solana.ts": ["isValidSolanaAddress"],
+  "shared/timers.ts": [
     "MATCH_TIMER_CLAIM_ROOT",
     "MATCH_TIMER_DURATION_MS",
     "MATCH_TIMER_DURATION_SECONDS",
@@ -880,7 +881,7 @@
     "parseMatchTimer",
     "parseStrictMatchTimer"
   ],
-  "shared/usernames.js": [
+  "shared/usernames.ts": [
     "USERNAME_MAX_LENGTH",
     "USERNAME_VALIDATION_MESSAGES",
     "buildUsernameLookupKey",
@@ -890,7 +891,7 @@
     "isUsernameEditRequest",
     "isUsernameEditResponse"
   ],
-  "shared/wagers.js": [
+  "shared/wagers.ts": [
     "WAGER_FROZEN_READ_PATH",
     "WAGER_OUTCOME_RESOLVE_FAILURE_REASONS",
     "WAGER_OUTCOME_RESOLVE_SUCCESS_REASONS",
@@ -911,7 +912,7 @@
     "isWagerProposalSendRequest",
     "isWagerProposalSendResponse"
   ],
-  "shared/x-redirect.js": [
+  "shared/x-redirect.ts": [
     "X_REDIRECT_CALLBACK_PARAM_KEYS",
     "X_REDIRECT_RESULT_PARAMS",
     "X_REDIRECT_STARTED_ERROR_CODE",
@@ -919,14 +920,14 @@
     "normalizeClientXConsentSource",
     "normalizeServerXConsentSource"
   ],
-  "telegram/automatchSource.js": [
+  "telegram/automatchSource.ts": [
     "TELEGRAM_AUTOMATCH_VERSION",
     "buildAutomatchTelegramLifecycleChanges",
     "buildAutomatchTelegramProjectionChanges",
     "buildMatchedAutomatchTelegramChanges",
     "buildPendingAutomatchTelegramSource"
   ],
-  "telegram/client.js": [
+  "telegram/client.ts": [
     "TELEGRAM_HTTP_TIMEOUT_MS",
     "deleteTelegramMessage",
     "editTelegramMessage",
@@ -934,22 +935,22 @@
     "sendTelegramMediaGroup",
     "sendTelegramMessage"
   ],
-  "telegram/deliveryCleanup.js": ["createTelegramCleanupDelivery"],
-  "telegram/deliveryCleanupRecords.js": [
+  "telegram/deliveryCleanup.ts": ["createTelegramCleanupDelivery"],
+  "telegram/deliveryCleanupRecords.ts": [
     "acquirePendingDeleteRecord",
     "clearPendingDeleteRecord",
     "orphanPendingDeleteRecord",
     "recordCleanupRetryProof",
     "recordCleanupRetryState"
   ],
-  "telegram/deliveryControl.js": ["createTelegramDeliveryControl"],
-  "telegram/deliveryControlRecords.js": [
+  "telegram/deliveryControl.ts": ["createTelegramDeliveryControl"],
+  "telegram/deliveryControlRecords.ts": [
     "clearRateLimitProofRecord",
     "prepareDesiredGateRecord",
     "settleApiGateRecord"
   ],
-  "telegram/deliveryDesired.js": ["createTelegramDesiredDelivery"],
-  "telegram/deliveryDesiredRecords.js": [
+  "telegram/deliveryDesired.ts": ["createTelegramDesiredDelivery"],
+  "telegram/deliveryDesiredRecords.ts": [
     "acquireDesiredRecord",
     "clearMissingAppliedRecord",
     "finishDesiredRecord",
@@ -957,12 +958,12 @@
     "recordDesiredRetryProof",
     "recordDesiredRetryState"
   ],
-  "telegram/deliveryEngine.js": [
+  "telegram/deliveryEngine.ts": [
     "buildTelegramSendDesired",
     "createTelegramDeliveryEngine",
     "createTelegramLocalRetryBarrier"
   ],
-  "telegram/deliveryPolicy.js": [
+  "telegram/deliveryPolicy.ts": [
     "buildErrorState",
     "buildRateLimitBarrierAtMs",
     "buildSafeRetryState",
@@ -973,8 +974,8 @@
     "omitRetryState",
     "resolveRetryDeadlineAtMs"
   ],
-  "telegram/deliveryRecovery.js": ["createTelegramDeliveryRecovery"],
-  "telegram/deliveryRecoveryRecords.js": [
+  "telegram/deliveryRecovery.ts": ["createTelegramDeliveryRecovery"],
+  "telegram/deliveryRecoveryRecords.ts": [
     "applyCleanupRetryProofRecord",
     "applyDesiredRetryProofRecord",
     "applyManualRecoveryRecord",
@@ -982,14 +983,14 @@
     "observeManualRecoveryResult",
     "settleManualGateReleaseRecord"
   ],
-  "telegram/deliveryRetryCoordinator.js": ["createTelegramRetryCoordinator"],
-  "telegram/deliveryRetryTypes.js": [],
-  "telegram/deliverySend.js": ["createTelegramSendDelivery"],
-  "telegram/deliverySendRecords.js": [
+  "telegram/deliveryRetryCoordinator.ts": ["createTelegramRetryCoordinator"],
+  "telegram/deliveryRetryTypes.ts": [],
+  "telegram/deliverySend.ts": ["createTelegramSendDelivery"],
+  "telegram/deliverySendRecords.ts": [
     "acknowledgeSendRecord",
     "markSendInFlightRecord"
   ],
-  "telegram/deliveryState.js": [
+  "telegram/deliveryState.ts": [
     "DeliverySnapshot",
     "PendingDeleteSnapshot",
     "appendPendingDelete",
@@ -1011,9 +1012,9 @@
     "writeCleanup",
     "writeDelivery"
   ],
-  "telegram/deliveryTypes.js": [],
-  "telegram/desiredRecords.js": ["acquiredDesiredView"],
-  "telegram/desiredStateCore.js": [
+  "telegram/deliveryTypes.ts": [],
+  "telegram/desiredRecords.ts": ["acquiredDesiredView"],
+  "telegram/desiredStateCore.ts": [
     "TELEGRAM_MESSAGE_ROOT",
     "buildTelegramDeleteDesired",
     "buildTelegramEditDesired",
@@ -1021,13 +1022,13 @@
     "resolveTelegramDestination",
     "validateTelegramMessageKey"
   ],
-  "telegram/eventParticipants.js": [
+  "telegram/eventParticipants.ts": [
     "buildParticipantRenderKey",
     "getParticipantRecords",
     "renderParticipantLine",
     "resolveParticipantToken"
   ],
-  "telegram/eventPrizeAnnouncement.js": [
+  "telegram/eventPrizeAnnouncement.ts": [
     "EVENT_PRIZE_ANNOUNCEMENT_GRACE_MS",
     "EVENT_PRIZE_ANNOUNCEMENT_LEAD_MS",
     "EVENT_PRIZE_ANNOUNCEMENT_PARSE_MODE",
@@ -1037,7 +1038,7 @@
     "buildEventPrizeAnnouncement",
     "isEventPrizeAnnouncementEvent"
   ],
-  "telegram/eventProjectionCore.js": [
+  "telegram/eventProjectionCore.ts": [
     "EVENT_TELEGRAM_PROJECTION_GUARD_FIELD",
     "EVENT_TELEGRAM_PROJECTION_LOCK_ROOT",
     "addEventTelegramProjectionGuard",
@@ -1050,7 +1051,7 @@
     "loadEndedMatchResults",
     "renderUpcomingMessage"
   ],
-  "telegram/eventProjectionRecords.js": [
+  "telegram/eventProjectionRecords.ts": [
     "copyStartedMatchLines",
     "createEmptyEventTelegramProjectionDocument",
     "createEventTelegramProjectionDocument",
@@ -1061,13 +1062,13 @@
     "retainEventTelegramEndedResults",
     "withEventTelegramProjectionGuard"
   ],
-  "telegram/messageProjectionRecords.js": [
+  "telegram/messageProjectionRecords.ts": [
     "adoptTelegramReminder",
     "projectAutomatchMessage",
     "projectEventMessage",
     "replaceTelegramDesired"
   ],
-  "telegram/projectionCore.js": [
+  "telegram/projectionCore.ts": [
     "buildAutomatchProjectionGuard",
     "buildAutomatchTelegramProjection",
     "evaluateAutomatchProjectionUpdate",
@@ -1077,8 +1078,8 @@
     "resolveAutomatchTelegramLifecycle",
     "shouldProjectRatingTelegramUpdate"
   ],
-  "telegram/queueBridge.js": ["sendTelegramCommand"],
-  "telegram/recordCodec.js": [
+  "telegram/queueBridge.ts": ["sendTelegramCommand"],
+  "telegram/recordCodec.ts": [
     "readTelegramCleanup",
     "readTelegramControlDocument",
     "readTelegramDelivery",
@@ -1089,7 +1090,7 @@
     "requireTelegramOrphanedDelete",
     "requireTelegramTransaction"
   ],
-  "telegram/records.js": [
+  "telegram/records.ts": [
     "AppliedMessageSnapshot",
     "apiGateDocument",
     "clearTelegramApiGate",
@@ -1109,8 +1110,8 @@
     "updateTelegramControl",
     "updateTelegramMessage"
   ],
-  "telegram/repositoryCore.js": ["createTelegramRepository"],
-  "telegram/retryRecords.js": [
+  "telegram/repositoryCore.ts": ["createTelegramRepository"],
+  "telegram/retryRecords.ts": [
     "buildTelegramRetrySchedule",
     "captureCleanupWindowProof",
     "captureDesiredWindowProof",
@@ -1133,32 +1134,32 @@
     "safeRetryProofIdentity",
     "telegramRetryScheduleTime"
   ],
-  "telegram/sundayMonsReminder.js": [
+  "telegram/sundayMonsReminder.ts": [
     "SUNDAY_MONS_REMINDER_LEAD_MS",
     "buildSundayMonsReminder",
     "getSundayMonsReminderLeadMs",
     "isSundayMonsReminderEvent",
     "isSundayMonsReminderLeadMs"
   ],
-  "telegram/taskIdentity.js": [
+  "telegram/taskIdentity.ts": [
     "buildTelegramDeliveryTaskId",
     "normalizeOptionalTimestamp",
     "normalizeTaskPayload",
     "parseTelegramTaskPayload"
   ],
-  "telegram/taskKinds.js": [
+  "telegram/taskKinds.ts": [
     "TELEGRAM_DESIRED_TASK_KIND",
     "TELEGRAM_PENDING_DELETE_TASK_KIND",
     "TELEGRAM_RATE_LIMIT_PROOF_TASK_KIND",
     "TELEGRAM_TASK_KINDS"
   ],
-  "telegram/values.js": ["isRecord", "readProperty"],
-  "telegramDisplay.js": [
+  "telegram/values.ts": ["isRecord", "readProperty"],
+  "telegramDisplay.ts": [
     "AUTOMATCH_WAITING_EMOJI_ID",
     "getDisplayNameFromAddress",
     "getTelegramEmojiTag",
     "resolveTelegramEmojiId"
   ],
-  "telegramEmojiData.js": ["customTelegramEmojis"],
-  "transactions.js": []
+  "telegramEmojiData.ts": ["customTelegramEmojis"],
+  "transactions.ts": []
 }

@@ -1,16 +1,16 @@
-import type { WithdrawalDocument } from "./records.js";
-import { withdrawalOwnership } from "./records.js";
+import type { WithdrawalDocument } from "./records.ts";
+import { withdrawalOwnership } from "./records.ts";
 import type {
   WithdrawalCompletionInput,
   WithdrawalProjectionDependencies,
   WithdrawalCompletionDependencies,
-} from "./types.js";
+} from "./types.ts";
 
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
 import {
   buildWithdrawalCompletion,
   getWithdrawalProjectionProfileIds,
-} from "../eventPrizeWithdrawalState.js";
+} from "../eventPrizeWithdrawalState.ts";
 
 type ProjectionReconciliationInput = {
   withdrawal: WithdrawalDocument;

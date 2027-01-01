@@ -75,7 +75,7 @@ npm run check:all
 
 The complete gate requires Node.js `^24.22.0 || ^26.12.0` and needs no Java or external database emulator. Release commands use the pinned Cloudflare CLI and Vite builds, isolate developer environment files, and preserve encrypted Cloudflare secrets. The compatibility `cloud/workers/api/release.env` stays empty.
 
-Root `npm ci` installs all workspaces. Edit portable backend logic in `cloud/runtime/src/` and shared rules and contracts in `cloud/shared/src/`. Vite loads the TypeScript sources through package exports. Both Worker builds run `npm run check:runtime` to produce CommonJS modules and declarations in the two ignored `dist/` directories. The npm admin commands and operators that import either package refresh these outputs before use. Run `npm run generate:runtime` before calling a Node script directly after source edits.
+Root `npm ci` links the private workspaces. Node tools, tests and Vite read the same TypeScript files in `cloud/runtime/src/` and `cloud/shared/src/` through the package export maps. Run `npm run check:runtime` to check the packages and their tests. Both Worker builds run this check.
 
 ## Backend telemetry
 

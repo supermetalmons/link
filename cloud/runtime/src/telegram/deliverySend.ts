@@ -1,23 +1,23 @@
-import { readDelivery } from "./deliveryState.js";
-import type { TextDesiredView } from "./desiredRecords.js";
+import { readDelivery } from "./deliveryState.ts";
+import type { TextDesiredView } from "./desiredRecords.ts";
 import {
   messageDeliveryDocument,
   type TelegramAppliedDocument,
-} from "./records.js";
+} from "./records.ts";
 import {
   markSendInFlightRecord,
   acknowledgeSendRecord,
-} from "./deliverySendRecords.js";
-import { messageDocument } from "./records.js";
-import type { TelegramClient } from "./client.js";
-import type { TelegramDeliveryControl } from "./deliveryControl.js";
-import { normalizeTimestamp } from "./deliveryPolicy.js";
+} from "./deliverySendRecords.ts";
+import { messageDocument } from "./records.ts";
+import type { TelegramClient } from "./client.ts";
+import type { TelegramDeliveryControl } from "./deliveryControl.ts";
+import { normalizeTimestamp } from "./deliveryPolicy.ts";
 import {
   ensureCommitted,
   type DesiredContext,
   type DesiredSendOperations,
-} from "./deliveryState.js";
-import { readProperty } from "./values.js";
+} from "./deliveryState.ts";
+import { readProperty } from "./values.ts";
 export function createTelegramSendDelivery({
   client,
   now,

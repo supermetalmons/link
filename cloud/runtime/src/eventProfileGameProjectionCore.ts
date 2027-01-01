@@ -1,7 +1,7 @@
 import {
   createEventProjection,
   type ProfileGameProjectionDocument,
-} from "./profileGameProjectionRecords.js";
+} from "./profileGameProjectionRecords.ts";
 import {
   eventState,
   eventParticipants,
@@ -9,16 +9,16 @@ import {
   plainEventParticipantEntries,
   createEventParticipantsDocument,
   copyEventParticipant,
-} from "./events/documents.js";
-import type { EventParticipants } from "./events/model.js";
-import type { EventData, EventParticipant } from "./events/model.js";
+} from "./events/documents.ts";
+import type { EventParticipants } from "./events/model.ts";
+import type { EventData, EventParticipant } from "./events/model.ts";
 
 import { NAVIGATION_SORT_BUCKETS as SORT_BUCKETS } from "@mons/shared/navigation";
 import {
   getCanonicalProfileId,
   profileOwnershipUnavailable,
   resolveOwnedProfileReferences,
-} from "./events/ownership.js";
+} from "./events/ownership.ts";
 import {
   NAVIGATION_PARTICIPANT_PREVIEW_LIMIT,
   buildPreviewParticipants,
@@ -26,7 +26,7 @@ import {
   getOwnerProfileIds,
   mapEventStatusToNavigationStatus,
   normalizeString,
-} from "./events/eventProjectionModel.js";
+} from "./events/eventProjectionModel.ts";
 export type EventProjectionWrite = { profileId: string; eventId: string } & (
   | { type: "delete"; data?: never }
   | { type: "merge"; data: ProfileGameProjectionDocument }

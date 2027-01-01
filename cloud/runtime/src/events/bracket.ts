@@ -15,11 +15,11 @@ import {
   createEventParticipantsDocument,
   copyEventParticipant,
   copyEventParticipants,
-} from "./documents.js";
-import type { EventRuntimeStore, EventCommitPlan } from "../eventCommands.js";
-import type { WithdrawalDocument } from "../eventPrizes/records.js";
-import type { EventPrizeAssignmentRecord } from "../eventReads.js";
-import type { EventOwnershipSnapshot } from "./ownership.js";
+} from "./documents.ts";
+import type { EventRuntimeStore, EventCommitPlan } from "../eventCommands.ts";
+import type { WithdrawalDocument } from "../eventPrizes/records.ts";
+import type { EventPrizeAssignmentRecord } from "../eventReads.ts";
+import type { EventOwnershipSnapshot } from "./ownership.ts";
 import type {
   EventData,
   EventParticipant,
@@ -30,23 +30,23 @@ import type {
   MatchResolution,
   BuildGameSeed,
   MatchReadinessInput,
-} from "./model.js";
+} from "./model.ts";
 import type {
   FixedBracketInput,
   ThirdPlaceReadinessOptions,
   EventStartTransitionDependencies,
-} from "./startTransitionCore.js";
-import { eventField } from "../eventCommands.js";
+} from "./startTransitionCore.ts";
+import { eventField } from "../eventCommands.ts";
 
-import { resolveMatchWinner as defaultResolveMatchWinner } from "../matchOutcome.js";
-import { buildEventPrizeAssignments } from "../eventPrizeAwards.js";
+import { resolveMatchWinner as defaultResolveMatchWinner } from "../matchOutcome.ts";
+import { buildEventPrizeAssignments } from "../eventPrizeAwards.ts";
 import { getEventPrizeDefinitions } from "@mons/shared/event-prizes";
 import {
   filterProjectableEventPrizeAssignments,
   isCompletedEventPrizeWithdrawal,
   isMatchingProfileEventPrizeAssignment,
-} from "../eventPrizeProjectionState.js";
-import { buildRandomGameSeed as defaultBuildRandomGameSeed } from "../gameVariants.js";
+} from "../eventPrizeProjectionState.ts";
+import { buildRandomGameSeed as defaultBuildRandomGameSeed } from "../gameVariants.ts";
 import {
   applyMatchResolution,
   assignWinnerToNextRound,
@@ -65,13 +65,13 @@ import {
   reconcileThirdPlaceMatchReadiness as reconcileThirdPlaceMatchReadinessCore,
   setMatchSlotBlocked,
   setMatchSlotParticipant,
-} from "./startTransitionCore.js";
+} from "./startTransitionCore.ts";
 import {
   canonicalizeEventPrizeSelections,
   profileOwnershipUnavailable,
   resolveOwnedProfileReferences,
   resolvePrizeProjectionOwnerId,
-} from "./ownership.js";
+} from "./ownership.ts";
 export type EventMatchPairRequest = {
   inviteId: string;
   matchId: string;

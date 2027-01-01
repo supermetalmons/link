@@ -3,26 +3,26 @@ import {
   isInviteMetadataMessage,
   type InviteMetadataMessage,
   type InviteMetadataSnapshot,
-} from "./invite-metadata.js";
+} from "./invite-metadata.ts";
 import {
   INVITE_WAGERS_MAX_MESSAGE_BYTES,
   isInviteWagersMessage,
   type InviteWagersMessage,
-} from "./invite-wagers.js";
-import { PRESENTATION_MAX_MESSAGE_BYTES } from "./match-presentation.js";
+} from "./invite-wagers.ts";
+import { PRESENTATION_MAX_MESSAGE_BYTES } from "./match-presentation.ts";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   isMatchSyncUpdate,
   type MatchSyncUpdate,
   type MatchSyncSnapshot,
-} from "./match-sync.js";
+} from "./match-sync.ts";
 import {
   isInviteReactionForInvite,
   isInviteRoomMessage,
   type InviteRoomMessage,
   type InviteRoomSnapshot,
-} from "./reactions.js";
-import { registeredInviteMatchIndex } from "./rematches.js";
+} from "./reactions.ts";
+import { registeredInviteMatchIndex } from "./rematches.ts";
 
 export type GameSocketMessage =
   | { channel: "matches"; message: MatchSyncUpdate }
@@ -54,6 +54,8 @@ export function hasGameSocketAppearances(
 type PlayerPair = { hostId: string; guestId: string };
 
 export class GameSocketHandshake {
+  private readonly inviteId: string;
+  private readonly matchId: string;
   private readonly received = new Set<GameSocketMessage["channel"]>();
   private pair: PlayerPair | undefined;
   private metadata: { snapshot: InviteMetadataSnapshot; index: number } | null =
@@ -62,11 +64,9 @@ export class GameSocketHandshake {
   private pendingReaction: InviteRoomSnapshot | null = null;
   private validatedReaction: InviteRoomSnapshot | null = null;
 
-  constructor(
-    private readonly inviteId: string,
-    private readonly matchId: string,
-    expectedPair?: PlayerPair,
-  ) {
+  constructor(inviteId: string, matchId: string, expectedPair?: PlayerPair) {
+    this.inviteId = inviteId;
+    this.matchId = matchId;
     this.pair = expectedPair;
   }
 

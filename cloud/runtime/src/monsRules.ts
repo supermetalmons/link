@@ -1,6 +1,4 @@
-type MonsRules = typeof import("mons-rules", {
-  with: { "resolution-mode": "import" },
-});
+type MonsRules = typeof import("mons-rules");
 let monsRulesPromise: Promise<MonsRules> | null = null;
 
 export const loadMonsRules = (): Promise<MonsRules> => {

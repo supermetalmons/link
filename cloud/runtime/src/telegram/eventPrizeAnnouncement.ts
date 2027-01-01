@@ -1,11 +1,11 @@
-import { isRecord } from "./values.js";
-import { getEventPrizeConfig as readEventPrizeConfig } from "@mons/shared/event-prizes";
+import { isRecord } from "./values.ts";
+import { getEventPrizeConfig } from "@mons/shared/event-prizes";
 import { normalizeRecordKey } from "@mons/shared/ids";
 import {
   AUTOMATCH_WAITING_EMOJI_ID,
   getTelegramEmojiTag,
-} from "../telegramDisplay.js";
-import { isSundayMonsReminderEvent } from "./sundayMonsReminder.js";
+} from "../telegramDisplay.ts";
+import { isSundayMonsReminderEvent } from "./sundayMonsReminder.ts";
 export type EventPrizeAnnouncement = {
   collectionName: string;
   eventId: string;
@@ -14,7 +14,6 @@ export type EventPrizeAnnouncement = {
   parseMode: "HTML";
   text: string;
 };
-const getEventPrizeConfig = readEventPrizeConfig;
 
 const EVENT_URL_ROOT = "https://mons.link/event/";
 const EVENT_PRIZE_ANNOUNCEMENT_PREFIX = "sunday mons treats — ";
@@ -46,18 +45,20 @@ const isValidPrizeConfig = (
     config.prizes.length <= 10,
   );
 
-const isEventPrizeAnnouncementEvent: (
+const isEventPrizeAnnouncementEvent = (
   eventId: unknown,
   eventData: unknown,
-) => boolean = (eventId, eventData) =>
+  lookup = getEventPrizeConfig,
+) =>
   Boolean(
     isSundayMonsReminderEvent(eventId, eventData) &&
-    isValidPrizeConfig(getEventPrizeConfig(eventId)),
+    isValidPrizeConfig(lookup(eventId)),
   );
 
-const buildEventPrizeAnnouncement: (
+const buildEventPrizeAnnouncement = (
   input: unknown,
-) => EventPrizeAnnouncement = (input) => {
+  lookup = getEventPrizeConfig,
+): EventPrizeAnnouncement => {
   if (!isRecord(input)) {
     throw new TypeError("eventId is required");
   }
@@ -71,7 +72,7 @@ const buildEventPrizeAnnouncement: (
     throw new TypeError("eventId must be a valid event key");
   }
 
-  const config = getEventPrizeConfig(eventId);
+  const config = lookup(eventId);
   if (!isValidPrizeConfig(config)) {
     throw new TypeError(
       "event must have a collection name and 2 to 10 configured prizes",

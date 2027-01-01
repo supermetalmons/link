@@ -33,14 +33,14 @@ import type {
   EventMutation,
   EventEffect,
   EventFieldMutation,
-} from "./eventCommands.js";
-import type { EventProgressOutboxRecord } from "./events.js";
+} from "./eventCommands.ts";
+import type { EventProgressOutboxRecord } from "./events.ts";
 import {
   retainEventProgressRecord,
   readEventProgressPending,
-} from "./eventProgressRecords.js";
-import { retainEventProjectionOutbox } from "./eventProjectionOutboxRecords.js";
-import { readEventTelegramProjectionDocument } from "./telegram/eventProjectionRecords.js";
+} from "./eventProgressRecords.ts";
+import { retainEventProjectionOutbox } from "./eventProjectionOutboxRecords.ts";
+import { readEventTelegramProjectionDocument } from "./telegram/eventProjectionRecords.ts";
 
 export function eventCommandRecord(
   value: unknown,

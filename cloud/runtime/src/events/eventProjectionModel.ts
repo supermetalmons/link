@@ -1,9 +1,9 @@
-import type { EventData, EventParticipants } from "./model.js";
+import type { EventData, EventParticipants } from "./model.ts";
 import {
   eventState,
   eventParticipantEntries,
   eventParticipantState,
-} from "./documents.js";
+} from "./documents.ts";
 
 import "@mons/shared/navigation";
 

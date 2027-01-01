@@ -1,8 +1,8 @@
-import type { TelegramDesired } from "./desiredStateCore.js";
+import type { TelegramDesired } from "./desiredStateCore.ts";
 import type {
   TelegramDeliveryErrorState,
   TelegramRetryState,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 
 export type TelegramDesiredDocument = TelegramDesired;
 export type TelegramSendEvidence = {
@@ -181,7 +181,7 @@ export type TelegramCleanupFields = TelegramDeliveryMetadata & {
 export {
   readTelegramMessageDocument,
   readTelegramControlDocument,
-} from "./recordCodec.js";
+} from "./recordCodec.ts";
 
 export function messageDocument(
   value: TelegramMessageDocument | null | undefined,
@@ -236,7 +236,12 @@ export function messageRecoveryResultDocument(
   return value?.manualRecoveryResult;
 }
 export class AppliedMessageSnapshot {
-  constructor(private readonly document: TelegramAppliedDocument | undefined) {}
+  private readonly document: TelegramAppliedDocument | undefined;
+
+  constructor(document: TelegramAppliedDocument | undefined) {
+    this.document = document;
+  }
+
   get chatId(): string {
     return this.document?.chatId ?? "";
   }

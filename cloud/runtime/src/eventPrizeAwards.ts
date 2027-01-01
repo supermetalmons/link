@@ -1,5 +1,5 @@
-import type { EventPrizeAssignmentRecord } from "./eventReads.js";
-import type { EventPlacement } from "./events/model.js";
+import type { EventPrizeAssignmentRecord } from "./eventReads.ts";
+import type { EventPlacement } from "./events/model.ts";
 import { isEventPrizeAssignments } from "@mons/shared/events";
 
 import {

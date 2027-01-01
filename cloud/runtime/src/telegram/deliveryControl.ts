@@ -4,21 +4,21 @@ import {
   type TelegramBarrierInput,
   type RetainedTelegramBarrierInput,
   type RetainedTelegramOwner,
-} from "./retryRecords.js";
-import { messageDeliveryDocument } from "./records.js";
+} from "./retryRecords.ts";
+import { messageDeliveryDocument } from "./records.ts";
 import {
   clearRateLimitProofRecord,
   prepareDesiredGateRecord,
   settleApiGateRecord,
-} from "./deliveryControlRecords.js";
-import { messageDocument } from "./records.js";
+} from "./deliveryControlRecords.ts";
+import { messageDocument } from "./records.ts";
 
-import { createTelegramRetryCoordinator } from "./deliveryRetryCoordinator.js";
+import { createTelegramRetryCoordinator } from "./deliveryRetryCoordinator.ts";
 import type {
   TelegramBarrierProofResult,
   TelegramLocalRetryBarrier,
   TelegramRetryFailure,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 import {
   ensureCommitted,
   normalizeString,
@@ -26,15 +26,15 @@ import {
   type ExactRetryInput,
   type MessageMutation,
   type OwnedMutation,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import type {
   TelegramApiGateResult,
   TelegramRepository,
   TelegramRetryScheduler,
-} from "./deliveryTypes.js";
+} from "./deliveryTypes.ts";
 
-import { readProperty } from "./values.js";
-import type { TelegramApiOperation } from "./records.js";
+import { readProperty } from "./values.ts";
+import type { TelegramApiOperation } from "./records.ts";
 export function createTelegramDeliveryControl({
   repository,
   logger,

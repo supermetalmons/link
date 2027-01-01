@@ -1,17 +1,17 @@
-import type { WithdrawalDocument } from "./records.js";
+import type { WithdrawalDocument } from "./records.ts";
 import {
   withdrawalSubmissionStrings,
   withdrawalLastValidBlockHeight,
-} from "./records.js";
+} from "./records.ts";
 import type {
   Umi,
   TransactionBuilder,
   TransactionSignature,
 } from "@metaplex-foundation/umi";
-import type { WithdrawalRecord, SubmittedTransactionStatus } from "./types.js";
-import type { SubmittedTransaction } from "./solanaTypes.js";
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
-import { persistSubmittedTransaction } from "./withdrawalRepository.js";
+import type { WithdrawalRecord, SubmittedTransactionStatus } from "./types.ts";
+import type { SubmittedTransaction } from "./solanaTypes.ts";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
+import { persistSubmittedTransaction } from "./withdrawalRepository.ts";
 import {
   CONFIRMATION_COMMITMENT,
   CONFIRMATION_TIMEOUT_MS,
@@ -19,7 +19,7 @@ import {
   SIGNATURE_STATUS_TIMEOUT_MS,
   TRANSACTION_STATUS_RETRY_DELAYS_MS,
   loadSolanaDependencies,
-} from "./solana.js";
+} from "./solana.ts";
 
 class DefinitiveSubmittedTransactionFailure extends Error {}
 

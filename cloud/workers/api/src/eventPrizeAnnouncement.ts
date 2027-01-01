@@ -8,6 +8,7 @@ import {
 import {
   buildEventPrizeAnnouncement,
   EVENT_PRIZE_ANNOUNCEMENT_GRACE_MS,
+  type EventPrizeAnnouncement,
 } from "@mons/runtime/telegram/eventPrizeAnnouncement";
 import {
   buildSundayMonsReminder,
@@ -56,10 +57,8 @@ function announcementAttempt(
 }
 
 function hasPrizeImages(
-  value:
-    | ReturnType<typeof buildEventPrizeAnnouncement>
-    | ReturnType<typeof buildSundayMonsReminder>,
-): value is ReturnType<typeof buildEventPrizeAnnouncement> {
+  value: EventPrizeAnnouncement | ReturnType<typeof buildSundayMonsReminder>,
+): value is EventPrizeAnnouncement {
   return "imageUrls" in value;
 }
 

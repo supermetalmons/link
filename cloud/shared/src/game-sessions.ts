@@ -1,25 +1,25 @@
-import { isReaction } from "./reactions.js";
-import { isMatchTimer, type MatchTimer } from "./timers.js";
+import { isReaction } from "./reactions.ts";
+import { isMatchTimer, type MatchTimer } from "./timers.ts";
 import {
   isAura,
   isEmojiAppearance,
   isEmojiId,
   type Aura,
   type EmojiId,
-} from "./appearance.js";
-import { INVITE_ID_RANDOM_LENGTH, isSafeRecordKey } from "./ids.js";
+} from "./appearance.ts";
+import { INVITE_ID_RANDOM_LENGTH, isSafeRecordKey } from "./ids.ts";
 import {
   parseInviteMatchIndex,
   isRematchSeries,
   type RematchSeries,
-} from "./rematches.js";
+} from "./rematches.ts";
 import {
   CONTROLLER_VERSION,
   MAX_MATCH_HISTORY_BYTES,
   MAX_MATCH_HISTORY_ENTRIES,
   isMatchFenWithinLimit,
   isMatchHistoryWithinLimits,
-} from "./match-protocol.js";
+} from "./match-protocol.ts";
 
 export type GameSessionPresentation = {
   emojiId: EmojiId;

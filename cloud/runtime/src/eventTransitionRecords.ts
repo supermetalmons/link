@@ -1,4 +1,4 @@
-import type { EventEffect, EventMutation } from "./eventCommands.js";
+import type { EventEffect, EventMutation } from "./eventCommands.ts";
 import type { EventInviteDocument } from "@mons/shared/invite-records";
 
 export type EventIntentUpdates = EventMutation[];

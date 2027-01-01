@@ -1,21 +1,21 @@
 import type {
   InviteMetadataSnapshot,
   InviteMetadataViewer,
-} from "./invite-metadata.js";
-import type { MatchSyncSnapshot } from "./match-sync.js";
+} from "./invite-metadata.ts";
+import type { MatchSyncSnapshot } from "./match-sync.ts";
 import {
   INVITE_METADATA_MAX_MESSAGE_BYTES,
   isReadInviteMetadataResponse,
-} from "./invite-metadata.js";
+} from "./invite-metadata.ts";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   isMatchSyncSnapshot,
-} from "./match-sync.js";
+} from "./match-sync.ts";
 import {
   getLatestApprovedRematchIndex,
   rematchSeriesEnded,
   selectInviteMatch,
-} from "./rematches.js";
+} from "./rematches.ts";
 
 export type ReadGameBootstrapResponse = {
   ok: true;

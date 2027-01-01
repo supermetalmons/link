@@ -1,6 +1,6 @@
-import { isProfileRevision } from "./data-contract.js";
-import type { MiningSnapshot } from "./mining.js";
-import { isMiningSnapshot } from "./mining.js";
+import { isProfileRevision } from "./data-contract.ts";
+import type { MiningSnapshot } from "./mining.ts";
+import { isMiningSnapshot } from "./mining.ts";
 import {
   isAura,
   isCardBackgroundId,
@@ -13,7 +13,7 @@ import {
   type Aura,
   type EmojiId,
   type ProfileAppearance,
-} from "./appearance.js";
+} from "./appearance.ts";
 
 export type AuthMethodKey = "eth" | "sol" | "apple" | "x";
 

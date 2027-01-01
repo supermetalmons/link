@@ -6,7 +6,7 @@ import {
   withdrawalIdentity,
   withdrawalStatus,
   type WithdrawalDocument,
-} from "./eventPrizes/records.js";
+} from "./eventPrizes/records.ts";
 
 const normalizeString = (value: unknown) =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : "";

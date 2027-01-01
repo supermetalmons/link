@@ -1,4 +1,4 @@
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
 
 const normalizeString = (value: unknown): string =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : "";

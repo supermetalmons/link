@@ -1,5 +1,5 @@
-import type { EventPrizeAssignmentWireRecord } from "./event-prizes.js";
-import type { Aura, EmojiId } from "./appearance.js";
+import type { EventPrizeAssignmentWireRecord } from "./event-prizes.ts";
+import type { Aura, EmojiId } from "./appearance.ts";
 
 export type EventStatus = "scheduled" | "active" | "ended" | "dismissed";
 export type EventParticipantState = "active" | "eliminated" | "winner";

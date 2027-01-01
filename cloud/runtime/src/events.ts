@@ -4,9 +4,9 @@ import {
   eventRequestPostponeMinutes,
   eventRequestStartsInMinutes,
   eventCreateOptions,
-} from "./events/requests.js";
+} from "./events/requests.ts";
 import type { EventSyncSkipReason } from "@mons/shared/events";
-import type { WithdrawalDocument } from "./eventPrizes/records.js";
+import type { WithdrawalDocument } from "./eventPrizes/records.ts";
 import {
   eventState,
   eventRounds,
@@ -23,22 +23,22 @@ import {
   createEventParticipantDocument,
   createEventRoundsDocument,
   patchEventDocument,
-} from "./events/documents.js";
-import type { EventData, EventMatch } from "./events/model.js";
-import type { EventOwnershipProfile } from "./events/ownership.js";
+} from "./events/documents.ts";
+import type { EventData, EventMatch } from "./events/model.ts";
+import type { EventOwnershipProfile } from "./events/ownership.ts";
 import {
   withEventLease,
   type EventLockManager,
-} from "./events/lockManagerCore.js";
-import type { EventCommand, EventCommitPlan } from "./eventCommands.js";
-import type { EventPrizeAssignmentRecord } from "./eventReads.js";
-import type { EventRuntimeStore } from "./eventCommands.js";
-import type { EventMatchPairRequest } from "./events/bracket.js";
-import type { EventOwnershipSnapshot } from "./events/ownership.js";
+} from "./events/lockManagerCore.ts";
+import type { EventCommand, EventCommitPlan } from "./eventCommands.ts";
+import type { EventPrizeAssignmentRecord } from "./eventReads.ts";
+import type { EventRuntimeStore } from "./eventCommands.ts";
+import type { EventMatchPairRequest } from "./events/bracket.ts";
+import type { EventOwnershipSnapshot } from "./events/ownership.ts";
 
-import { eventField, mergeEventPlans } from "./eventCommands.js";
+import { eventField, mergeEventPlans } from "./eventCommands.ts";
 import { isEventPrizeEvent } from "@mons/shared/event-prizes";
-import { getCompletedEventPrizeProjectionCleanupRequest } from "./eventPrizeProjectionState.js";
+import { getCompletedEventPrizeProjectionCleanupRequest } from "./eventPrizeProjectionState.ts";
 import { INVITE_ID_RANDOM_LENGTH, randomAlphanumeric } from "@mons/shared/ids";
 import {
   EVENT_POSTPONE_OPTIONS_MINUTES,
@@ -51,17 +51,17 @@ import {
   parseEventMatchKey as parseMatchKey,
   resolveEventTelegramAnnouncements,
 } from "@mons/shared/events";
-import { createEventBracketRuntime } from "./events/bracket.js";
+import { createEventBracketRuntime } from "./events/bracket.ts";
 import {
   buildActiveEventSyncPlan,
   buildEndedEventSyncPlan,
-} from "./events/syncTransitions.js";
-import { getEventParticipantIds } from "./events/participants.js";
+} from "./events/syncTransitions.ts";
+import { getEventParticipantIds } from "./events/participants.ts";
 import {
   assertScheduledStartWindow,
   hasDateTimeScheduleRequest,
   resolveScheduledDateTimeStartAtMs,
-} from "./events/scheduling.js";
+} from "./events/scheduling.ts";
 import {
   buildEventOwnershipQuery,
   directRequesterParticipation,
@@ -70,7 +70,7 @@ import {
   profileOwnershipUnavailable,
   requesterOwnsProfileReference,
   resolveRequesterParticipation,
-} from "./events/ownership.js";
+} from "./events/ownership.ts";
 type EventSyncLog = {
   mode?: string;
   eventId?: string | null;
@@ -100,7 +100,7 @@ type EventRuntimeRequest = {
   data: unknown;
 };
 export type EventProgressOutboxRecord =
-  import("./eventProgressRecords.js").EventProgressPendingRecord;
+  import("./eventProgressRecords.ts").EventProgressPendingRecord;
 type EventRuntimeCreateResult = {
   ok: true;
   eventId: string;

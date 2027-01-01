@@ -1,4 +1,4 @@
-import type { WithdrawalDocument } from "./records.js";
+import type { WithdrawalDocument } from "./records.ts";
 import {
   withdrawalIdentity,
   withdrawalOwnership,
@@ -6,16 +6,16 @@ import {
   withdrawalSubmissionStrings,
   withdrawalStatus,
   withdrawalPlace,
-} from "./records.js";
-import { readWithdrawalRequest } from "./requests.js";
+} from "./records.ts";
+import { readWithdrawalRequest } from "./requests.ts";
 import type {
   WithdrawalRuntimeDependencies,
   SubmittedTransaction,
   SubmittedInspection,
-} from "./solanaTypes.js";
+} from "./solanaTypes.ts";
 
-import { EventPrizeWithdrawalError as HttpsError } from "./errors.js";
-import { validatePrizeAssignment } from "./assignmentValidation.js";
+import { EventPrizeWithdrawalError as HttpsError } from "./errors.ts";
+import { validatePrizeAssignment } from "./assignmentValidation.ts";
 import {
   getEventPrizeDefinition,
   isEventPrizeStandard,
@@ -26,29 +26,29 @@ import {
   isWithdrawalRecordForPrize,
   isWithdrawalRecordOwnedByRequest,
   normalizeSolanaAddress,
-} from "../eventPrizeWithdrawalState.js";
+} from "../eventPrizeWithdrawalState.ts";
 import {
   createPrizeAssetVerificationError,
   loadPrizeAssetState,
-} from "./assets.js";
+} from "./assets.ts";
 import {
   finalizeWithdrawal,
   reconcileCompletedWithdrawalProjections,
-} from "./projectionReconciliation.js";
+} from "./projectionReconciliation.ts";
 import {
   inspectSubmittedWithdrawal,
   reconcileSubmittedAssetState,
-} from "./submissionRecovery.js";
+} from "./submissionRecovery.ts";
 import {
   buildSubmittedTransaction,
   isDefinitiveSubmittedTransactionFailure,
   sendAndConfirmSubmittedTransaction,
-} from "./submittedTransactions.js";
+} from "./submittedTransactions.ts";
 import {
   acquireWithdrawalClaim,
   discardDefinitiveSubmittedTransaction,
   markWithdrawalBlocked,
-} from "./withdrawalRepository.js";
+} from "./withdrawalRepository.ts";
 
 type WithdrawalCompletedResponse = {
   ok: true;

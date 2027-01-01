@@ -1,10 +1,10 @@
-import type { TransactionResult } from "../transactions.js";
-import type { WithdrawalClaimInput } from "../eventPrizeWithdrawalState.js";
+import type { TransactionResult } from "../transactions.ts";
+import type { WithdrawalClaimInput } from "../eventPrizeWithdrawalState.ts";
 import type {
   CompletedWithdrawalDocument,
   WithdrawalDocument,
   WithdrawalSubmissionEvidence,
-} from "./records.js";
+} from "./records.ts";
 
 type WithdrawalClaimCommand = Omit<WithdrawalClaimInput, "current" | "nowMs">;
 

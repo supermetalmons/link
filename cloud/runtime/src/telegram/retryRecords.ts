@@ -1,32 +1,32 @@
-import { readTelegramRetryProof } from "./recordCodec.js";
+import { readTelegramRetryProof } from "./recordCodec.ts";
 import {
   normalizeRetrySequence,
   normalizeTimestamp,
-} from "./deliveryPolicy.js";
+} from "./deliveryPolicy.ts";
 import {
   normalizeOptionalTimestamp,
   normalizeTaskPayload,
-} from "./taskIdentity.js";
+} from "./taskIdentity.ts";
 import {
   TELEGRAM_DESIRED_TASK_KIND,
   TELEGRAM_PENDING_DELETE_TASK_KIND,
   TELEGRAM_RATE_LIMIT_PROOF_TASK_KIND,
-} from "./taskKinds.js";
-import { readProperty } from "./values.js";
+} from "./taskKinds.ts";
+import { readProperty } from "./values.ts";
 import type {
   TelegramExactRetryInput,
   TelegramRetryState,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 import type {
   TelegramReconcileInput,
   TelegramRetrySchedule,
-} from "./deliveryTypes.js";
+} from "./deliveryTypes.ts";
 import {
   messageDeliveryDocument,
   type TelegramMessageDocument,
   type TelegramDeliveryDocument,
   type TelegramRetryProofDocument,
-} from "./records.js";
+} from "./records.ts";
 
 export type RetainedTelegramExactRetryInput = TelegramExactRetryInput;
 export type RetainedTelegramRetrySchedule = TelegramRetrySchedule;

@@ -1,9 +1,9 @@
-import { isSafeRecordKey, isCanonicalLoginUid } from "./ids.js";
-import { cropAddress } from "./profiles.js";
-import { THIRD_PLACE_MATCH_KEY } from "./event-types.js";
-import type { EventRecord, EventTelegramAnnouncements } from "./event-types.js";
-import { isEventRecord } from "./event-views.js";
-import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.js";
+import { isSafeRecordKey, isCanonicalLoginUid } from "./ids.ts";
+import { cropAddress } from "./profiles.ts";
+import { THIRD_PLACE_MATCH_KEY } from "./event-types.ts";
+import type { EventRecord, EventTelegramAnnouncements } from "./event-types.ts";
+import { isEventRecord } from "./event-views.ts";
+import { isAura, isEmojiId, type Aura, type EmojiId } from "./appearance.ts";
 export type {
   EventRecord,
   EventRecordFields,
@@ -25,7 +25,7 @@ export type {
   EventPrizeAssignmentView,
   EventPrizeAssignmentsView,
   EventView,
-} from "./event-types.js";
+} from "./event-types.ts";
 export {
   isEventRecord,
   parseEventRecord,
@@ -44,7 +44,7 @@ export {
   decodeEventPrizeAssignmentsView,
   decodeEventView,
   normalizeEventPrizeId,
-} from "./event-views.js";
+} from "./event-views.ts";
 
 export type MonsLinkAdminUsername = (typeof MONS_LINK_ADMIN_USERNAMES)[number];
 

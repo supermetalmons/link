@@ -20,15 +20,15 @@ import {
   setEventMatch,
   setEventMatchSlotBlocked,
   copyEventParticipantToMatchSlot,
-} from "./documents.js";
+} from "./documents.ts";
 import {
   isAura,
   isEmojiId,
   type Aura,
   type EmojiId,
 } from "@mons/shared/appearance";
-import type { EventCommitPlan, EventMutation } from "../eventCommands.js";
-import type { EventOwnershipSnapshot } from "./ownership.js";
+import type { EventCommitPlan, EventMutation } from "../eventCommands.ts";
+import type { EventOwnershipSnapshot } from "./ownership.ts";
 import type {
   EventData,
   EventParticipants,
@@ -37,8 +37,8 @@ import type {
   MatchResolution,
   MatchReadinessInput,
   BuildGameSeed,
-} from "./model.js";
-import { eventField } from "../eventCommands.js";
+} from "./model.ts";
+import { eventField } from "../eventCommands.ts";
 
 import { buildAutoInviteId, pickHostColor, shuffle } from "@mons/shared/ids";
 import {
@@ -53,13 +53,13 @@ import {
   parseEventMatchKey,
 } from "@mons/shared/events";
 import { isEventPrizeEvent } from "@mons/shared/event-prizes";
-import { getEventParticipantIds } from "./participants.js";
+import { getEventParticipantIds } from "./participants.ts";
 import {
   canonicalizeEventParticipants,
   canonicalizeEventPrizeSelections,
   profileOwnershipUnavailable,
   resolveOwnedProfileReferences,
-} from "./ownership.js";
+} from "./ownership.ts";
 type ScheduledEventTransitionResult = {
   didChange: boolean;
   updates: EventCommitPlan;

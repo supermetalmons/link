@@ -2,9 +2,9 @@ import {
   isMatchTimer,
   type IdleMatchTimer,
   type MatchTimer,
-} from "./timers.js";
-import type { Aura, EmojiId } from "./appearance.js";
-import type { PlayerColor } from "./ids.js";
+} from "./timers.ts";
+import type { Aura, EmojiId } from "./appearance.ts";
+import type { PlayerColor } from "./ids.ts";
 export type MatchSeedRecord<TGameVariant extends string = string> = {
   gameVariant: TGameVariant;
   fen: string;

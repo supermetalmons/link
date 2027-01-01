@@ -1,9 +1,9 @@
-import type { TransactionDecision } from "../transactions.js";
+import type { TransactionDecision } from "../transactions.ts";
 
 import type {
   TelegramRetryFailure,
   TelegramRetryState,
-} from "./deliveryRetryTypes.js";
+} from "./deliveryRetryTypes.ts";
 import {
   normalizeString,
   omitKeys,
@@ -18,22 +18,22 @@ import {
   type FinishStatusInput,
   type DeliveryTransition,
   deliveryDocument,
-} from "./deliveryState.js";
+} from "./deliveryState.ts";
 import {
   buildErrorState,
   normalizeAttempts,
   normalizeTimestamp,
   omitRetryState,
   resolveRetryDeadlineAtMs,
-} from "./deliveryPolicy.js";
+} from "./deliveryPolicy.ts";
 
-import { readProperty } from "./values.js";
-import type { TelegramMessageDocument } from "./records.js";
+import { readProperty } from "./values.ts";
+import type { TelegramMessageDocument } from "./records.ts";
 import {
   requireTelegramMessageDocument,
   requireTelegramTransaction,
-} from "./recordCodec.js";
-import { documentFields } from "./deliveryState.js";
+} from "./recordCodec.ts";
+import { documentFields } from "./deliveryState.ts";
 
 type AcquireDesiredRecordInput = {
   leaseTtlMs: number;

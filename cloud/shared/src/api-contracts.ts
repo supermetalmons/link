@@ -1,30 +1,30 @@
-import * as Auth from "./auth.js";
+import * as Auth from "./auth.ts";
 import {
   APPLICATION_RELEASE_PATH,
   type ApplicationReleaseStatus,
-} from "./data-contract.js";
-import type { ApiErrorDetails } from "./api-errors.js";
-import * as EventPrizes from "./event-prizes.js";
-import * as Events from "./events.js";
-import type * as Bootstrap from "./game-bootstrap.js";
-import * as Sessions from "./game-sessions.js";
-import type { GameSocketMessage } from "./game-socket.js";
-import type * as Metadata from "./invite-metadata.js";
-import type * as WagersRead from "./invite-wagers.js";
-import * as Presentation from "./match-presentation.js";
-import type * as Sync from "./match-sync.js";
-import type * as Mining from "./mining.js";
-import * as Navigation from "./navigation.js";
-import type * as Nfts from "./nfts.js";
-import * as Profiles from "./profiles.js";
-import * as Ratings from "./ratings.js";
-import type * as Reactions from "./reactions.js";
-import * as SessionAuth from "./session-auth.js";
-import type * as SessionBootstrap from "./session-bootstrap.js";
-import * as Timers from "./timers.js";
-import * as Usernames from "./usernames.js";
-import * as Wagers from "./wagers.js";
-import type * as XRedirect from "./x-redirect.js";
+} from "./data-contract.ts";
+import type { ApiErrorDetails } from "./api-errors.ts";
+import * as EventPrizes from "./event-prizes.ts";
+import * as Events from "./events.ts";
+import type * as Bootstrap from "./game-bootstrap.ts";
+import * as Sessions from "./game-sessions.ts";
+import type { GameSocketMessage } from "./game-socket.ts";
+import type * as Metadata from "./invite-metadata.ts";
+import type * as WagersRead from "./invite-wagers.ts";
+import * as Presentation from "./match-presentation.ts";
+import type * as Sync from "./match-sync.ts";
+import type * as Mining from "./mining.ts";
+import * as Navigation from "./navigation.ts";
+import type * as Nfts from "./nfts.ts";
+import * as Profiles from "./profiles.ts";
+import * as Ratings from "./ratings.ts";
+import type * as Reactions from "./reactions.ts";
+import * as SessionAuth from "./session-auth.ts";
+import type * as SessionBootstrap from "./session-bootstrap.ts";
+import * as Timers from "./timers.ts";
+import * as Usernames from "./usernames.ts";
+import * as Wagers from "./wagers.ts";
+import type * as XRedirect from "./x-redirect.ts";
 export type ApiShortError = { ok: false; error: string };
 export type ApiAuthError = ApiShortError & {
   message: string;
@@ -193,7 +193,7 @@ function endpoint<
   Query = undefined,
   Failure = ApiFailure,
 >() {
-  return <
+  return function defineEndpoint<
     const Group extends string,
     const Access extends Admission,
     const Validate extends Validation<Request, Transport>,
@@ -206,7 +206,9 @@ function endpoint<
     readonly admission: Access;
     readonly validate: Validate;
     readonly contract?: Endpoint<Request, Response, Transport, Query, Failure>;
-  } => ({ group, admission, validate });
+  } {
+    return { group, admission, validate };
+  };
 }
 
 function isEmptyCommand(
