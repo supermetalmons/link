@@ -402,9 +402,8 @@ test(
   async () => {
     const { hostMatch, guestMatch } = manaTurn(4);
     const sent = deferred();
-    let submissions = 0;
     await fixture(
-      async ({ page, coreSocketsReady, extrasGate }) => {
+      async ({ page, coreSocketsReady, extrasGate, moveAttempts }) => {
         await withinDeadline(coreSocketsReady);
         await page.getByRole("button", { name: "Bot", exact: true }).waitFor();
         const buttons = turnConfirmationButtons(page);
@@ -416,7 +415,7 @@ test(
         await buttons.first().click();
         await buttons.first().waitFor({ state: "detached" });
         assert.equal(await page.locator("#highlightsLayer > *").count(), 0);
-        assert.equal(submissions, 0);
+        assert.equal(moveAttempts.length, 0);
 
         await previewBlackManaMove(page);
         await buttons.first().waitFor();
@@ -424,7 +423,7 @@ test(
         await series.locator("button:enabled").first().waitFor();
         await buttons.nth(1).click();
         await withinDeadline(sent.promise, 3000);
-        assert.equal(submissions, 1);
+        assert.equal(moveAttempts.length, 1);
         assert.equal(await page.locator("#highlightsLayer > *").count(), 0);
       },
       {
@@ -434,10 +433,7 @@ test(
           guestRematches: { state: "open", indices: [1] },
         },
         initialMatch: { matchId: inviteId + "1", hostMatch, guestMatch },
-        onMove() {
-          submissions++;
-          sent.resolve();
-        },
+        onMove: () => sent.resolve(),
       },
     );
   },
@@ -456,11 +452,10 @@ for (const source of ["manual", "worker", "fallback"]) {
       );
       /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
       const sent = Promise.withResolvers();
-      let submissions = 0;
       let usedFallback = false;
       let requestedWorker = false;
       await fixture(
-        async ({ page, coreSocketsReady }) => {
+        async ({ page, coreSocketsReady, moveAttempts }) => {
           await withinDeadline(coreSocketsReady);
           const bot = page.getByRole("button", { name: "Bot", exact: true });
           await bot.waitFor();
@@ -482,7 +477,7 @@ for (const source of ["manual", "worker", "fallback"]) {
             }
             await buttons.first().waitFor({ timeout: 5_000 });
             assert.equal(await liveFen(), original);
-            assert.equal(submissions, 0);
+            assert.equal(moveAttempts.length, 0);
             await buttons.nth(accept ? 1 : 0).click();
             await buttons.first().waitFor({ state: "detached" });
             if (!accept) assert.equal(await liveFen(), original);
@@ -498,7 +493,7 @@ for (const source of ["manual", "worker", "fallback"]) {
           assert.equal(game.playFen(moveFen).kind, "complete");
           assert.equal(nextFen, game.toFen());
           assert.equal(await liveFen(), nextFen);
-          assert.equal(submissions, 1);
+          assert.deepEqual(moveAttempts, [command]);
           assert.equal(requestedWorker, source !== "manual");
           assert.equal(usedFallback, source === "fallback");
         },
@@ -518,10 +513,7 @@ for (const source of ["manual", "worker", "fallback"]) {
               return source === "fallback" ? route.abort() : route.fallback();
             });
           },
-          onMove(command) {
-            submissions++;
-            sent.resolve(command);
-          },
+          onMove: sent.resolve,
         },
       );
     },

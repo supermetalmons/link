@@ -503,9 +503,8 @@ for (const acknowledged of [false, true]) {
     liveRecovery,
     async () => {
       const sent = deferred();
-      let submissions = 0;
       await fixture(
-        async ({ page, coreSocketsReady, publishMatch }) => {
+        async ({ page, coreSocketsReady, moveAttempts, publishMatch }) => {
           await withinDeadline(coreSocketsReady);
           await assertBoardAcceptsInput(page);
           await page.locator('.board-rect[x="500"][y="900"]').click();
@@ -561,12 +560,11 @@ for (const acknowledged of [false, true]) {
             await page.evaluate(hasPendingMoveJournal),
             !acknowledged,
           );
-          if (acknowledged) assert.equal(submissions, 1);
+          if (acknowledged) assert.equal(moveAttempts.length, 1);
         },
         {
           healthyCoreSockets: true,
           onMove({ inviteId, matchId, playerId }) {
-            submissions++;
             sent.resolve();
             if (acknowledged)
               return {
@@ -1011,9 +1009,14 @@ for (const surrender of [false, true]) {
       const guestMatch = record("black");
       if (surrender) guestMatch.status = "surrendered";
       else guestMatch.timer = { state: "finished" };
-      let submissions = 0;
       await fixture(
-        async ({ page, coreSocketsReady, publishMatch, requests }) => {
+        async ({
+          page,
+          coreSocketsReady,
+          moveAttempts,
+          publishMatch,
+          requests,
+        }) => {
           await withinDeadline(coreSocketsReady);
           await page
             .getByRole("button", { name: "Resign", exact: true })
@@ -1038,15 +1041,10 @@ for (const surrender of [false, true]) {
               '#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]',
             )
             .waitFor({ timeout: 4000 });
-          assert.equal(submissions, 0);
+          assert.equal(moveAttempts.length, 0);
           assert.ok(!requests.some(({ path }) => path === "/matches/move"));
         },
-        {
-          healthyCoreSockets: true,
-          onMove() {
-            submissions++;
-          },
-        },
+        { healthyCoreSockets: true },
       );
     },
   );
@@ -2167,9 +2165,9 @@ test(
     const remote = whiteOpening([move, "l9,5;l10,5"]);
     /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
     const next = Promise.withResolvers();
-    let moves = 0;
+    let handledMoves = 0;
     await fixture(
-      async ({ page, coreSocketsReady, publishMatch }) => {
+      async ({ page, coreSocketsReady, moveAttempts, publishMatch }) => {
         await withinDeadline(coreSocketsReady);
         await page
           .getByRole("button", { name: "Resign", exact: true })
@@ -2201,14 +2199,14 @@ test(
         const command = await withinDeadline(next.promise, 3_000);
         assert.equal(command.base, 2);
         assert.equal(command.actions[0]?.[0], move);
-        assert.equal(moves, 2);
+        assert.equal(moveAttempts.length, 2);
         assert.equal(reads, 1);
       },
       {
         beforeNavigate: (page) => page.clock.install(),
         healthyCoreSockets: true,
         onMove(command) {
-          if (++moves === 1)
+          if (++handledMoves === 1)
             return {
               ok: true,
               inviteId,
@@ -2321,10 +2319,12 @@ test(
       matchId: inviteId,
       playerId: hostId,
     });
-    const actions = /** @type {string[]} */ ([]);
+    let handledActions = 0;
     const sent = deferred();
     await fixture(
-      async ({ page, coreSocketsReady }) => {
+      async ({ page, coreSocketsReady, moveAttempts }) => {
+        const attemptedActions = () =>
+          moveAttempts.map(({ actions }) => actions.map(([move]) => move));
         await withinDeadline(coreSocketsReady);
         await assertBoardAcceptsInput(page);
         await page.locator('.board-rect[x="500"][y="900"]').click();
@@ -2344,13 +2344,14 @@ test(
             return matchClient.canSendMove(id);
           }, inviteId);
         assert.equal(await playable(), false);
-        assert.deepEqual(actions, [input, "z"]);
+        assert.equal(handledActions, 2);
+        assert.deepEqual(attemptedActions(), [[input], ["z"]]);
         await repair.respond({ revision: 2, hostMatch: opening });
         await page
           .locator('#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]')
           .waitFor({ timeout: 4000 });
         assert.equal(await playable(), true);
-        assert.deepEqual(actions, [input, "z"]);
+        assert.deepEqual(attemptedActions(), [[input], ["z"]]);
         assert.equal(
           await page.evaluate((key) => sessionStorage.getItem(key), key),
           null,
@@ -2359,8 +2360,8 @@ test(
       {
         healthyCoreSockets: true,
         onMove(command) {
-          actions.push(...command.actions.map(([move]) => move));
-          if (actions.length > 1)
+          handledActions += command.actions.length;
+          if (handledActions > 1)
             return {
               ok: false,
               error: "failed-precondition",

@@ -142,6 +142,7 @@ export function createGameRoom({
     revision: 1,
     wagers: initialWagers ?? {},
   };
+  let wagersAvailable = initialWagers !== null;
   const historyByMatchId = new Map(
     historicalPairs.map((pair) => [pair.matchId, pair]),
   );
@@ -150,31 +151,38 @@ export function createGameRoom({
   const matchSnapshotGate = deferred();
   const liveRequested = deferred();
   const approvedSocketReady = deferred();
-  const guestMatchReady = deferred();
-  if (currentMatch.guestPlayerId) guestMatchReady.resolve();
+  let nextMatchReady = deferred();
+  const waitingForGuest = new Map<WebSocketRoute, () => void>();
+  const invitePath = `/invites/${encodeURIComponent(inviteId)}`;
+  const matchPath = () =>
+    `${invitePath}/matches/${encodeURIComponent(currentMatch.matchId)}`;
   const channels = {
     metadata: {
-      path: "/metadata/socket",
+      path: `${invitePath}/metadata/socket`,
       snapshot: currentMetadata,
       ready: deferred(),
-      retired: deferred(),
     },
     matches: {
       get path() {
-        return `/matches/${currentMatch.matchId}/socket`;
+        return `${matchPath()}/socket`;
       },
       snapshot: currentMatch,
       ready: deferred(),
-      retired: deferred(),
     },
     wagers: {
-      path: "/wagers/socket",
+      path: `${invitePath}/wagers/socket`,
       snapshot: currentWagers,
       ready: deferred(),
-      retired: deferred(),
     },
   };
-  const publishers = new Map<string, () => void>();
+  type Channel = keyof typeof channels;
+  const channelNames = Object.keys(channels) as Channel[];
+  const awaitingLegacyClose = new Set(channelNames);
+  const legacyClosed = deferred();
+  const subscribers = new Map<
+    WebSocketRoute,
+    { channel: Channel | "live"; matchId: string }
+  >();
   const sessionBootstrapGate = holdSessionBootstrap
     ? deferred()
     : bootstrapGate;
@@ -184,6 +192,7 @@ export function createGameRoom({
   const profilesRequested = deferred();
   const requests: LoadingRequest[] = [];
   const sockets: string[] = [];
+  const moveAttempts: MoveCommand[] = [];
   const sessions = new Set<string>();
   const sessionUids = new Map<string, string>();
   let closed = false;
@@ -193,62 +202,127 @@ export function createGameRoom({
 
   function dispose() {
     closed = true;
-    guestMatchReady.resolve();
+    subscribers.clear();
+    for (const resume of waitingForGuest.values()) resume();
+    waitingForGuest.clear();
     bootstrapGate.resolve();
     matchSnapshotGate.resolve();
     sessionBootstrapGate.resolve();
     extrasGate.resolve();
   }
 
-  function installSockets(context: BrowserContext) {
+  function installSockets(context: Pick<BrowserContext, "routeWebSocket">) {
     return context.routeWebSocket(/wss:\/\/api\.mons\.link\/.*/, handleSocket);
+  }
+
+  function sendSnapshot(
+    socket: WebSocketRoute,
+    channel: Channel,
+    live: boolean,
+  ) {
+    const message = {
+      schemaVersion: 1,
+      type: "snapshot",
+      snapshot: channels[channel].snapshot,
+    };
+    socket.send(JSON.stringify(live ? { channel, message } : message));
+  }
+
+  function publish(channel: Channel) {
+    for (const [socket, subscription] of subscribers) {
+      const live = subscription.channel === "live";
+      if (!live && subscription.channel !== channel) continue;
+      if (
+        channel === "matches" &&
+        subscription.matchId !== currentMatch.matchId
+      )
+        continue;
+      sendSnapshot(socket, channel, live);
+    }
   }
 
   async function handleSocket(socket: WebSocketRoute) {
     sockets.push(socket.url());
-    if (!healthyCoreSockets) return;
+    if (closed || !healthyCoreSockets) return;
     const pathname = new URL(socket.url()).pathname;
-    const live = pathname.endsWith(`/matches/${currentMatch.matchId}/live`);
+    const { matchId } = currentMatch;
+    const { actorUid } = currentViewer;
+    const live = pathname === `${matchPath()}/live`;
+    const channel = live
+      ? "live"
+      : channelNames.find((name) => pathname === channels[name].path);
+    if (!channel) return;
+    let socketClosed = false;
+    socket.onClose((code = 1000, reason = "") => {
+      if (socketClosed) return;
+      socketClosed = true;
+      void socket.close({ code, reason });
+      waitingForGuest.get(socket)?.();
+      waitingForGuest.delete(socket);
+      if (!subscribers.delete(socket) || channel === "live") return;
+      awaitingLegacyClose.delete(channel);
+      if (
+        !awaitingLegacyClose.size &&
+        [...subscribers.values()].every((peer) => peer.channel === "live")
+      )
+        legacyClosed.resolve();
+    });
     if (live) {
       liveRequested.resolve();
       if (stallLive) return;
-      await guestMatchReady.promise;
-      if (closed) return;
+      if (!currentMatch.guestPlayerId) {
+        await new Promise<void>((resolve) =>
+          waitingForGuest.set(socket, resolve),
+        );
+        if (!waitingForGuest.delete(socket) || matchId !== currentMatch.matchId)
+          return;
+      }
     }
-    for (const [channel, { path, snapshot, ready, retired }] of Object.entries(
-      channels,
-    )) {
-      if (!live && !pathname.endsWith(path)) continue;
-      if (!live) socket.onClose(() => retired.resolve());
-      const publish = () => {
-        const message = { schemaVersion: 1, type: "snapshot", snapshot };
-        socket.send(JSON.stringify(live ? { channel, message } : message));
-      };
-      publishers.set(channel, publish);
-      if (live || channel !== "wagers" || initialWagers !== null) publish();
-      ready.resolve();
+    subscribers.set(socket, { channel, matchId });
+    for (const name of channelNames) {
+      if (!live && name !== channel) continue;
+      if (live || name !== "wagers" || wagersAvailable)
+        sendSnapshot(socket, name, live);
+      channels[name].ready.resolve();
+      if (name === "matches") {
+        nextMatchReady.resolve();
+        nextMatchReady = deferred();
+      }
     }
     if (live) sendPresentation(socket);
     socket.onMessage((message) => {
+      if (!subscribers.has(socket)) return;
       if (message === "ping") return socket.send("pong");
-      if (!live || (!conflictingHostMatch && !onMove)) return;
+      if (!live) return;
       const frame = jsonRecord(JSON.parse(message.toString()));
       if (!isSocketMoveCommand(frame)) return;
-      let result = onMove?.(frame.command);
+      const { command, id } = frame;
+      moveAttempts.push(command);
+      const reply = (result: SocketMoveReply["result"]) =>
+        socket.send(JSON.stringify({ type: "move-result", id, result }));
+      if (
+        command.inviteId !== inviteId ||
+        command.matchId !== matchId ||
+        command.playerId !== actorUid
+      )
+        return reply({
+          ok: false,
+          error: "permission-denied",
+          message: "permission-denied",
+        });
+      if (matchId !== currentMatch.matchId) return;
+      const result = onMove?.(command);
       if (conflictingHostMatch) {
         currentMatch.hostMatch = conflictingHostMatch;
         currentMatch.revision++;
         conflictingHostMatch = undefined;
-        result = {
+        return reply({
           ok: false,
           error: "aborted",
           message: "move-chain-conflict",
-        };
+        });
       }
-      if (result)
-        socket.send(
-          JSON.stringify({ type: "move-result", id: frame.id, result }),
-        );
+      if (result) reply(result);
     });
   }
 
@@ -490,7 +564,7 @@ export function createGameRoom({
     });
   }
 
-  function controls(page: Page) {
+  function controls(page: Pick<Page, "evaluate">) {
     return {
       sessions,
       nextMatchSocket(spectatorUid?: string) {
@@ -499,8 +573,7 @@ export function createGameRoom({
           currentViewer.role = "watch";
           currentViewer.actorUid = null;
         }
-        channels.matches.ready = deferred();
-        return channels.matches.ready.promise;
+        return nextMatchReady.promise;
       },
       registerSession(sessionId: string, uid: string) {
         sessions.add(sessionId);
@@ -508,18 +581,17 @@ export function createGameRoom({
       },
       requests,
       sockets,
+      moveAttempts,
       coreSocketsReady: Promise.all(
         Object.values(channels).map(({ ready }) => ready.promise),
       ),
       metadataSocketReady: channels.metadata.ready.promise,
       liveRequested: liveRequested.promise,
       approvedSocketReady: approvedSocketReady.promise,
-      legacyClosed: Promise.all(
-        Object.values(channels).map(({ retired }) => retired.promise),
-      ),
+      legacyClosed: legacyClosed.promise,
       publishMetadata(update: Partial<Metadata>) {
         Object.assign(currentMetadata, update);
-        present(publishers.get("metadata"))();
+        publish("metadata");
       },
       approvePendingRematch() {
         assert.equal(pendingRematch, true);
@@ -535,8 +607,7 @@ export function createGameRoom({
         update?: Partial<MatchSnapshot> & { revision: number },
       ) {
         if (update) Object.assign(currentMatch, update);
-        const ready = deferred();
-        channels.matches.ready = ready;
+        const ready = nextMatchReady.promise;
         await page.evaluate(
           async ({ hostId, inviteId }) => {
             const { connection } =
@@ -545,7 +616,7 @@ export function createGameRoom({
           },
           { hostId, inviteId },
         );
-        await withinDeadline(ready.promise);
+        await withinDeadline(ready);
       },
       async publishNextRematch({
         hostMatch = record(present(currentMatch.guestMatch).color),
@@ -572,20 +643,21 @@ export function createGameRoom({
             indices: [...indices, next],
           };
         if (!notify) return;
-        const ready = deferred();
-        channels.matches.ready = ready;
-        present(publishers.get("metadata"))();
-        await withinDeadline(ready.promise);
+        const ready = nextMatchReady.promise;
+        publish("metadata");
+        await withinDeadline(ready);
       },
       publishMatch(update: Partial<MatchSnapshot>) {
         Object.assign(currentMatch, update);
-        present(publishers.get("matches"))();
-        if (currentMatch.guestPlayerId) guestMatchReady.resolve();
+        publish("matches");
+        if (currentMatch.guestPlayerId)
+          for (const resume of waitingForGuest.values()) resume();
       },
       async publishWagers(update: Partial<WagersSnapshot>) {
         await withinDeadline(channels.wagers.ready.promise);
         Object.assign(currentWagers, update);
-        present(publishers.get("wagers"))();
+        wagersAvailable = true;
+        publish("wagers");
       },
       bootstrapGate,
       sessionBootstrapGate,

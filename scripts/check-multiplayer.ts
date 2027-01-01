@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Locator, Page } from "playwright";
+import type { Locator, Page, WebSocket as GameSocket } from "playwright";
 import {
   GAME_SOCKET_PROTOCOL,
   isGameSocketMessage,
 } from "@mons/shared/game-socket";
 import {
+  MATCH_SNAPSHOT_PATH,
   isProposeRematchResponse,
   isSocketMoveReply,
   isSurrenderMatchResponse,
 } from "@mons/shared/game-sessions";
+import {
+  applyMatchSyncDelta,
+  type MatchSyncDelta,
+  type MatchSyncSnapshot,
+} from "@mons/shared/match-sync";
 import { requireUnfilteredTests } from "../test/support/requireUnfilteredTests.ts";
 import { withinDeadline } from "../test/support/gameData.ts";
 import {
@@ -98,14 +104,46 @@ async function holdIncorrectPosition(page: Page, initialFen: string) {
   }, initialFen);
 }
 
-async function playRematch({
-  white,
-  black,
-  spectator,
-  inviteId,
-  whiteUid,
-  blackUid,
-}: MultiplayerRound) {
+async function nextUpdate(socket: GameSocket) {
+  let update: MatchSyncDelta | MatchSyncSnapshot | undefined;
+  await socket.waitForEvent("framereceived", ({ payload }) => {
+    if (typeof payload !== "string" || !payload.startsWith("{")) return false;
+    const frame: unknown = JSON.parse(payload);
+    if (
+      !isGameSocketMessage(frame, Buffer.byteLength(payload)) ||
+      frame.channel !== "matches" ||
+      frame.message.type === "revision"
+    )
+      return false;
+    update =
+      frame.message.type === "snapshot"
+        ? frame.message.snapshot
+        : frame.message;
+    return true;
+  });
+  assert(update);
+  return update;
+}
+
+function applyUpdate(
+  previous: MatchSyncSnapshot,
+  update: MatchSyncDelta | MatchSyncSnapshot,
+) {
+  assert.equal(update.revision, previous.revision + 1);
+  const snapshot =
+    "hostMatch" in update ? update : applyMatchSyncDelta(previous, update);
+  assert(
+    snapshot?.hostMatch && snapshot.guestMatch,
+    "Incomplete rematch update",
+  );
+  assert.equal(snapshot.matchId, previous.matchId);
+  return snapshot;
+}
+
+async function playRematch(
+  { white, black, spectator, inviteId, whiteUid, blackUid }: MultiplayerRound,
+  configurePage: (page: Page) => Promise<void>,
+) {
   await reconnect(white, inviteId);
   await button(white, "Resign").click();
   const result = await submit(
@@ -130,6 +168,15 @@ async function playRematch({
     assert.deepEqual(receipt.rematches, { state: "open", indices: [1] });
     return receipt.match;
   };
+  const matchId = inviteId + "1";
+  const matchPath = `/invites/${inviteId}/matches/${matchId}`;
+  const isRematch = (socket: GameSocket) =>
+    new URL(socket.url()).pathname === `${matchPath}/live`;
+  const sockets = new Map<Page, GameSocket>();
+  for (const page of [white, black])
+    page.on("websocket", (socket) => {
+      if (isRematch(socket)) sockets.set(page, socket);
+    });
   const first = await propose(white, whiteUid);
   const second = await propose(black, blackUid);
   assert.equal(first.fen, second.fen);
@@ -175,15 +222,74 @@ async function playRematch({
   assert(isSocketMoveReply(reply) && !reply.result.ok);
   assert.equal(reply.result.message, "match-move-illegal");
   await waitForDrainer(start, '[x="500"][y="0"]');
+  const receiver =
+    sockets.get(nextBlack) ?? assert.fail("Missing rematch socket");
+  const receiverContext = nextBlack.context();
+  let snapshotRequests = 0;
+  receiverContext.on("request", (request) => {
+    const { pathname, searchParams } = new URL(request.url());
+    if (
+      pathname === `${matchPath}/snapshot` ||
+      (pathname === MATCH_SNAPSHOT_PATH &&
+        searchParams.get("matchId") === matchId)
+    )
+      snapshotRequests++;
+  });
+  const openTab = async () => {
+    const tab = await receiverContext.newPage();
+    tab.setDefaultTimeout(15_000);
+    await configurePage(tab);
+    const [welcome, refresh] = await Promise.all([
+      tab.waitForEvent("websocket", isRematch).then(async (socket) => ({
+        socket,
+        snapshot: await nextUpdate(socket),
+      })),
+      tab.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === "/auth/session/refresh",
+      ),
+      tab.goto(nextBlack.url(), { waitUntil: "domcontentloaded" }),
+    ]);
+    const session: unknown = await refresh.json();
+    assert(session && typeof session === "object" && "uid" in session);
+    assert.equal(session.uid, nextBlack === white ? whiteUid : blackUid);
+    const { socket, snapshot } = welcome;
+    assert(
+      "hostMatch" in snapshot && snapshot.hostMatch && snapshot.guestMatch,
+    );
+    assert.equal(snapshot.inviteId, inviteId);
+    assert.equal(snapshot.matchId, matchId);
+    await button(tab, "Resign").waitFor();
+    await tab.locator(drainer + '[x="500"][y="0"]').waitFor();
+    return { tab, socket, snapshot };
+  };
+  let afterUndo: MatchSyncSnapshot | undefined;
   for (const reload of [false, true]) {
-    await play();
+    const sibling = await openTab();
+    if (afterUndo) assert.deepEqual(sibling.snapshot, afterUndo);
+    const [update, other] = await Promise.all([
+      nextUpdate(receiver),
+      nextUpdate(sibling.socket),
+      play(),
+    ]);
+    assert.deepEqual(other, update);
+    const afterMove = applyUpdate(sibling.snapshot, update);
     await waitForDrainer(destination, '[x="600"][y="100"]');
+    await sibling.tab.locator(drainer + '[x="600"][y="100"]').waitFor();
+    assert.equal(snapshotRequests, 0, "Rematch move triggered HTTP repair");
+    await sibling.tab.close();
     if (reload) {
       await nextWhite.reload({ waitUntil: "domcontentloaded" });
       await waitForDrainer(destination, '[x="600"][y="100"]');
     }
-    await button(nextWhite, "Undo").click();
+    const [undo] = await Promise.all([
+      nextUpdate(receiver),
+      button(nextWhite, "Undo").click(),
+    ]);
+    afterUndo = applyUpdate(afterMove, undo);
     await waitForDrainer(start, '[x="500"][y="0"]');
+    assert.equal(snapshotRequests, 0, "Rematch Undo triggered HTTP repair");
   }
   await rounds(spectator).first().click();
   await resignation(spectator).waitFor();
@@ -214,6 +320,21 @@ async function main() {
     server,
     async ({ browser, origin }) => {
       const errors: Error[] = [];
+      const configurePage = async (page: Page) => {
+        page.on("pageerror", (error) => errors.push(error));
+        await page.routeWebSocket(
+          (url) => url.origin !== api.replace(/^http/, "ws"),
+          (socket) => socket.close(),
+        );
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.origin === api) return route.continue();
+          if (url.origin !== site) return route.abort();
+          return route.continue({
+            url: origin + url.pathname + url.search,
+          });
+        });
+      };
       await runMultiplayer(
         browser,
         {
@@ -228,25 +349,11 @@ async function main() {
               redirect: "error",
             });
           },
-          async configurePage(page) {
-            page.on("pageerror", (error) => errors.push(error));
-            await page.routeWebSocket(
-              (url) => url.origin !== api.replace(/^http/, "ws"),
-              (socket) => socket.close(),
-            );
-            await page.route("**/*", (route) => {
-              const url = new URL(route.request().url());
-              if (url.origin === api) return route.continue();
-              if (url.origin !== site) return route.abort();
-              return route.continue({
-                url: origin + url.pathname + url.search,
-              });
-            });
-          },
+          configurePage,
         },
         1,
         "ack",
-        playRematch,
+        (round) => playRematch(round, configurePage),
       );
       assert.deepEqual(errors, []);
     },
@@ -262,7 +369,7 @@ async function main() {
 if (import.meta.main) {
   requireUnfilteredTests("The local multiplayer check");
   let started = false;
-  await test("local multiplayer verifies retry, rejection, rematch and takebacks across reload", () => {
+  await test("local multiplayer verifies retry, rejection, rematch and takebacks across tabs and reload", () => {
     started = true;
     return main();
   });

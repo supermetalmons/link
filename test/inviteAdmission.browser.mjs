@@ -71,12 +71,12 @@ for (const { state, optimistic, blackHost, spectator } of [
     },
     async () => {
       const sent = deferred();
-      let submissions = 0;
       await fixture(
         async ({
           page,
           coreSocketsReady,
           nextMatchSocket,
+          moveAttempts,
           publishMatch,
           requests,
           resources,
@@ -130,7 +130,7 @@ for (const { state, optimistic, blackHost, spectator } of [
             ...(blackHost ? { guestMatch: opening } : { hostMatch: opening }),
           });
           await drainer(500, 900).waitFor({ timeout: 3000 });
-          assert.equal(submissions, optimistic ? 1 : 0);
+          assert.equal(moveAttempts.length, optimistic ? 1 : 0);
           assert.ok(
             !resources.some((path) => path.endsWith("/automoveWorker.ts")),
           );
@@ -153,15 +153,95 @@ for (const { state, optimistic, blackHost, spectator } of [
                 },
               }
             : {}),
-          onMove() {
-            submissions++;
-            sent.resolve();
-          },
+          onMove: () => sent.resolve(),
         },
       );
     },
   );
 }
+
+test(
+  "live moves reach both tabs, the remaining tab after close, and a returning tab",
+  {
+    smoke: true,
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    await fixture(
+      async ({
+        page,
+        context,
+        coreSocketsReady,
+        nextMatchSocket,
+        publishMatch,
+        sockets,
+        requests,
+      }) => {
+        /** @param {import("playwright").Page} tab @param {number} x @param {number} y */
+        const drainer = (tab, x, y) =>
+          tab
+            .locator(
+              `#itemsLayer [data-asset-type="drainer"][x="${x}"][y="${y}"]`,
+            )
+            .waitFor({ timeout: 3000 });
+        await withinDeadline(coreSocketsReady);
+        await drainer(page, 500, 1000);
+        const { sessionId } = await readReplacementState(page);
+        const openTab = async () => {
+          const tab = await context.newPage();
+          const ready = nextMatchSocket();
+          await tab.goto(page.url(), { waitUntil: "commit" });
+          await withinDeadline(ready);
+          assert.equal((await readReplacementState(tab)).sessionId, sessionId);
+          return tab;
+        };
+        const other = await openTab();
+        await drainer(other, 500, 1000);
+        const moves = ["l10,5;l9,4", "l9,4;l8,5", "l8,5;l7,4"];
+        publishMatch({
+          revision: 2,
+          hostMatch: whiteOpening(moves.slice(0, 1)),
+        });
+        await Promise.all([drainer(page, 400, 900), drainer(other, 400, 900)]);
+        await other.close();
+        publishMatch({
+          revision: 3,
+          hostMatch: whiteOpening(moves.slice(0, 2)),
+        });
+        await drainer(page, 500, 800);
+        const returning = await openTab();
+        await drainer(returning, 500, 800);
+        publishMatch({ revision: 4, hostMatch: whiteOpening(moves) });
+        await Promise.all([
+          drainer(page, 400, 700),
+          drainer(returning, 400, 700),
+        ]);
+        assert.equal(
+          sockets.filter((url) => new URL(url).pathname.endsWith("/live"))
+            .length,
+          3,
+        );
+        assert.ok(
+          !requests.some(
+            ({ path }) =>
+              path.endsWith("/snapshot") || path.endsWith("/bootstrap"),
+          ),
+        );
+      },
+      {
+        sessionMode: "restored",
+        healthyCoreSockets: true,
+        holdMatchSnapshots: true,
+        spectator: true,
+        initialSessionGame: {
+          ...bootstrap,
+          viewer: { ...viewer, role: "watch", actorUid: null },
+        },
+      },
+    );
+  },
+);
 
 test(
   "both tabs recover as spectators when a revoked session clears before its replacement arrives",

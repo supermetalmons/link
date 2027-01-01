@@ -80,6 +80,7 @@ async function openBrowser(scope: AsyncDisposableStack) {
 async function installLoadingProbe(context: BrowserContext) {
   await context.addInitScript(
     ({ assetKey, gridSize }) => {
+      if (location.protocol === "about:") return;
       if (!Object.hasOwn(localStorage, assetKey)) {
         localStorage.setItem(assetKey, JSON.stringify("Pixel"));
       }
@@ -182,9 +183,11 @@ export async function fixture(
     if (!closed) await route.continue();
   });
   await installLoadingProbe(context);
+  context.setDefaultTimeout(process.env.MONS_LOADING_BUILD ? 10_000 : 30_000);
+  context.on("page", (tab) => {
+    tab.on("pageerror", (error) => pageErrors.push(error.message));
+  });
   const page = await context.newPage();
-  page.setDefaultTimeout(process.env.MONS_LOADING_BUILD ? 10_000 : 30_000);
-  page.on("pageerror", (error) => pageErrors.push(error.message));
   const controls = room.controls(page);
   if (sessionMode === "restored") {
     const sessionId = crypto.randomUUID();

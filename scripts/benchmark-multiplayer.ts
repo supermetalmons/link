@@ -425,10 +425,11 @@ async function startPage(
   color: Color | null,
   fault: Fault,
 ): Promise<Viewer> {
-  const page = await browser.newPage({
+  const context = await browser.newContext({
     viewport: { width: 1280, height: 860 },
     serviceWorkers: "block",
   });
+  const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   await configurePage?.(page);
   const scope = {
