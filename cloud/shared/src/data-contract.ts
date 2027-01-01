@@ -72,6 +72,27 @@ export function hasApplicationSocketEpoch(headers: Headers): boolean {
 }
 
 export const GAME_PROTOCOL_ACCEPT = "application/json; mons-game=2";
+export const ROUND_SYNC_HEADER = "X-Mons-Round-Sync";
+export const ROUND_SYNC_ACCEPT = GAME_PROTOCOL_ACCEPT + "; mons-round=3";
+
+function carriesRound(url: URL) {
+  return (
+    /^\/invites\/[^/]+\/(?:bootstrap|matches\/[^/]+\/snapshot)$/.test(
+      url.pathname,
+    ) ||
+    (url.pathname === "/automatch/start" &&
+      url.searchParams.has("bootstrap")) ||
+    (url.pathname.startsWith("/auth/session/") &&
+      url.searchParams.has("bootstrapInviteId"))
+  );
+}
+
+export function requestsOrderedRound(request: Request) {
+  return (
+    request.headers.get("Accept") === ROUND_SYNC_ACCEPT &&
+    carriesRound(new URL(request.url))
+  );
+}
 
 export function usesProfileRevisions(url: URL): boolean {
   const path = url.pathname;
@@ -102,11 +123,16 @@ export function usesGameProtocol(url: URL): boolean {
 export function applicationDataHeaders(
   headers?: HeadersInit,
   url?: URL,
+  ordered = false,
 ): Headers {
   const result = new Headers(headers);
   result.set(APPLICATION_DATA_HEADER, String(APPLICATION_DATA_EPOCH));
   if (url && usesProfileRevisions(url))
     result.set(PROFILE_REVISION_HEADER, "1");
-  if (url && usesGameProtocol(url)) result.set("Accept", GAME_PROTOCOL_ACCEPT);
+  if (url && usesGameProtocol(url))
+    result.set(
+      "Accept",
+      ordered && carriesRound(url) ? ROUND_SYNC_ACCEPT : GAME_PROTOCOL_ACCEPT,
+    );
   return result;
 }

@@ -1,6 +1,7 @@
 import {
   APPLICATION_DATA_EPOCH,
   APPLICATION_RELEASE_PATH,
+  ROUND_SYNC_HEADER,
   isApplicationReleaseStatus,
   type ApplicationReleaseStatus,
 } from "@mons/shared/data-contract";
@@ -62,6 +63,8 @@ function hasDifferentReleaseEpoch(
     value.dataEpoch !== APPLICATION_DATA_EPOCH
   );
 }
+
+export let orderedRoundsEnabled = false;
 
 export async function readApplicationRelease(
   fetcher: typeof fetch = fetch,
@@ -130,6 +133,9 @@ export async function readApplicationRelease(
     }
     if (!isApplicationReleaseStatus(payload))
       throw new ApplicationDataUnavailableError("unavailable");
+    orderedRoundsEnabled =
+      payload.state === "active" &&
+      response.headers.get(ROUND_SYNC_HEADER) === "3";
     return payload;
   } catch (error) {
     if (error instanceof ApplicationDataUnavailableError) throw error;

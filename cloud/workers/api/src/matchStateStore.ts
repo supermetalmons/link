@@ -141,6 +141,7 @@ type SourceRow = {
 };
 
 export type MatchStateStoreOptions = {
+  onResultReview?: (matchId: string) => void;
   retiredTimer?: (identity: OrphanTimerIdentity) => boolean;
   assertTimerWriter?: () => void;
   writeMove?: (write: AcceptedMoveWrite) => void;
@@ -230,6 +231,7 @@ export class MatchStateStore {
       storage,
       this.now,
       (atMs, txn) => this.ensureAlarm(atMs, txn),
+      options.onResultReview,
     );
     this.effects = new MatchEffectsOutbox(storage, {
       now: this.now,
@@ -833,6 +835,8 @@ export class MatchStateStore {
       this.verified = { matchId, revision, epoch, round };
     }
     onApplied?.({
+      append,
+      ...(finished && { finished: finished.result }),
       epoch,
       inviteId: input.inviteId,
       matchId,

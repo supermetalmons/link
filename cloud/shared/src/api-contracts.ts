@@ -286,8 +286,8 @@ export const apiEndpoints = {
   >()("gameBootstrap", "operation", "none"),
   "GET /invites/:inviteId/matches/:matchId/snapshot": endpoint<
     undefined,
-    Sync.ReadMatchSyncResponse,
-    ApiJson<Sync.ReadMatchSyncResponse>,
+    Sync.ReadMatchSyncResponse<Sync.MatchWireSnapshot>,
+    ApiJson<Sync.ReadMatchSyncResponse<Sync.MatchWireSnapshot>>,
     { checkResult?: "1" }
   >()("matchSync", "operation", "none"),
   "GET /invites/:inviteId/matches/:matchId/socket": endpoint<

@@ -4,6 +4,7 @@ import {
   APPLICATION_DATA_STATUS_HEADER,
   APPLICATION_RELEASE_PATH,
   MATCH_SETTLEMENT_HEADER,
+  ROUND_SYNC_HEADER,
   SERVER_MATCH_SETTLEMENT,
   hasApplicationDataEpoch,
   hasApplicationSocketEpoch,
@@ -68,7 +69,11 @@ function applicationReleaseResponse(
       "Access-Control-Allow-Origin": "*",
       ...(active && {
         [MATCH_SETTLEMENT_HEADER]: SERVER_MATCH_SETTLEMENT,
-        "Access-Control-Expose-Headers": MATCH_SETTLEMENT_HEADER,
+        [ROUND_SYNC_HEADER]: "3",
+        "Access-Control-Expose-Headers": [
+          MATCH_SETTLEMENT_HEADER,
+          ROUND_SYNC_HEADER,
+        ].join(", "),
       }),
       "X-Content-Type-Options": "nosniff",
     },

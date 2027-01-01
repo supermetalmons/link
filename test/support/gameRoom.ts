@@ -6,6 +6,9 @@ import type {
   Route,
   WebSocketRoute,
 } from "playwright";
+import { ROUND_SYNC_HEADER } from "@mons/shared/data-contract";
+import type { MatchSyncUpdate } from "@mons/shared/match-sync";
+import type { RoundSnapshot } from "@mons/shared/round-sync";
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
 import {
   isSocketMoveCommand,
@@ -59,6 +62,7 @@ export type GameRoomOptions = {
   initialSessionGame?: unknown;
   initialMetadata?: Partial<Metadata>;
   initialMatch?: Partial<MatchSnapshot>;
+  orderedRound?: (pair: MatchSnapshot) => RoundSnapshot | undefined;
   presentationFor?: (
     matchId: string,
     actorUid: string,
@@ -104,6 +108,7 @@ export function createGameRoom({
   initialSessionGame,
   initialMetadata,
   initialMatch,
+  orderedRound,
   presentationFor = () => ({ emojiId: 1, aura: "none", revision: 0 }),
   approvedMatch,
   conflictingHostMatch,
@@ -137,6 +142,12 @@ export function createGameRoom({
     guestMatch: paired && !pendingRematch ? match.guestMatch : null,
     ...initialMatch,
   };
+  const wireMatch = () =>
+    currentMatch.hostMatch &&
+    currentMatch.guestMatch &&
+    currentMatch.guestPlayerId
+      ? (orderedRound?.(currentMatch) ?? currentMatch)
+      : currentMatch;
   const currentWagers: WagersSnapshot = {
     inviteId,
     revision: 1,
@@ -166,7 +177,9 @@ export function createGameRoom({
       get path() {
         return `${matchPath()}/socket`;
       },
-      snapshot: currentMatch,
+      get snapshot() {
+        return wireMatch();
+      },
       ready: deferred(),
     },
     wagers: {
@@ -215,20 +228,26 @@ export function createGameRoom({
     return context.routeWebSocket(/wss:\/\/api\.mons\.link\/.*/, handleSocket);
   }
 
+  function channelSnapshot(channel: Channel) {
+    const snapshot = channels[channel].snapshot;
+    return {
+      schemaVersion: "schemaVersion" in snapshot ? 3 : 1,
+      type: "snapshot",
+      snapshot,
+    };
+  }
+
   function sendSnapshot(
     socket: WebSocketRoute,
     channel: Channel,
     live: boolean,
+    update?: MatchSyncUpdate,
   ) {
-    const message = {
-      schemaVersion: 1,
-      type: "snapshot",
-      snapshot: channels[channel].snapshot,
-    };
+    const message = update ?? channelSnapshot(channel);
     socket.send(JSON.stringify(live ? { channel, message } : message));
   }
 
-  function publish(channel: Channel) {
+  function publish(channel: Channel, update?: MatchSyncUpdate) {
     for (const [socket, subscription] of subscribers) {
       const live = subscription.channel === "live";
       if (!live && subscription.channel !== channel) continue;
@@ -237,7 +256,7 @@ export function createGameRoom({
         subscription.matchId !== currentMatch.matchId
       )
         continue;
-      sendSnapshot(socket, channel, live);
+      sendSnapshot(socket, channel, live, update);
     }
   }
 
@@ -358,7 +377,7 @@ export function createGameRoom({
       ...bootstrap,
       metadata: currentMetadata,
       viewer: currentViewer,
-      match: currentMatch,
+      match: wireMatch(),
       hasPendingProposal,
     };
   }
@@ -519,7 +538,7 @@ export function createGameRoom({
         };
       case `/invites/${inviteId}/matches/${currentMatch.matchId}/snapshot`:
         await matchSnapshotGate.promise;
-        return { body: { ok: true, snapshot: currentMatch } };
+        return { body: { ok: true, snapshot: wireMatch() } };
       default:
         if (url.pathname.includes("/profiles/")) profilesRequested.resolve();
         await extrasGate.promise;
@@ -541,7 +560,13 @@ export function createGameRoom({
     if (url.pathname === "/release")
       return route.fulfill({
         status: 200,
-        headers,
+        headers: orderedRound
+          ? {
+              ...headers,
+              [ROUND_SYNC_HEADER]: "3",
+              "Access-Control-Expose-Headers": ROUND_SYNC_HEADER,
+            }
+          : headers,
         json: { state: "active", dataEpoch: 1, generation: 1 },
       });
     requests.push({
@@ -647,9 +672,9 @@ export function createGameRoom({
         publish("metadata");
         await withinDeadline(ready);
       },
-      publishMatch(update: Partial<MatchSnapshot>) {
+      publishMatch(update: Partial<MatchSnapshot>, message?: MatchSyncUpdate) {
         Object.assign(currentMatch, update);
-        publish("matches");
+        publish("matches", message);
         if (currentMatch.guestPlayerId)
           for (const resume of waitingForGuest.values()) resume();
       },
@@ -660,6 +685,7 @@ export function createGameRoom({
         publish("wagers");
       },
       bootstrapGate,
+      matchSnapshotGate,
       sessionBootstrapGate,
       extrasGate,
       bootstrapRequested,

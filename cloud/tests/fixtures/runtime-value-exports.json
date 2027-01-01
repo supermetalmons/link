@@ -402,12 +402,15 @@
     "GAME_PROTOCOL_ACCEPT",
     "MATCH_SETTLEMENT_HEADER",
     "PROFILE_REVISION_HEADER",
+    "ROUND_SYNC_ACCEPT",
+    "ROUND_SYNC_HEADER",
     "SERVER_MATCH_SETTLEMENT",
     "applicationDataHeaders",
     "hasApplicationDataEpoch",
     "hasApplicationSocketEpoch",
     "isApplicationReleaseStatus",
     "isProfileRevision",
+    "requestsOrderedRound",
     "usesGameProtocol",
     "usesProfileRevisions"
   ],
@@ -598,6 +601,7 @@
     "GAME_SOCKET_MAX_MESSAGE_BYTES",
     "GAME_SOCKET_PROTOCOL",
     "GameSocketHandshake",
+    "ORDERED_GAME_SOCKET_PROTOCOL",
     "hasGameSocketAppearances",
     "isGameSocketMessage"
   ],
@@ -698,11 +702,14 @@
     "MATCH_SYNC_MAX_MESSAGE_BYTES",
     "MATCH_SYNC_REFRESH_MS",
     "MATCH_SYNC_SOCKET_PROTOCOL",
+    "ROUND_SYNC_SOCKET_PROTOCOL",
     "applyMatchSyncDelta",
     "isMatchSyncMessage",
     "isMatchSyncSnapshot",
     "isMatchSyncUpdate",
-    "isReadMatchSyncResponse"
+    "isMatchWireSnapshot",
+    "isReadMatchSyncResponse",
+    "materializeMatch"
   ],
   "shared/mining.ts": [
     "MATERIAL_KEYS",
@@ -836,6 +843,17 @@
     "registeredInviteMatchIndex",
     "rematchSeriesEnded",
     "selectInviteMatch"
+  ],
+  "shared/round-sync.ts": [
+    "appendRoundActions",
+    "extendsRound",
+    "isRoundAppend",
+    "projectRound",
+    "roundHeadColor",
+    "roundInputs",
+    "roundResult",
+    "splitRoundActions",
+    "unseenRoundInputs"
   ],
   "shared/session-auth.ts": [
     "SESSION_ACCESS_TOKEN_TTL_SECONDS",

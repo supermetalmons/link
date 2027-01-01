@@ -1,3 +1,8 @@
+import {
+  unseenRoundInputs,
+  type OrderedHistory,
+} from "@mons/shared/round-sync";
+import { isMoveHistoryPrefix } from "@mons/shared/game-sessions";
 import { replayMoves } from "@mons/shared/match-replay";
 import type * as MonsRules from "mons-rules";
 import type { CompletedMove } from "./moveEffects";
@@ -18,21 +23,16 @@ interface RemoteMoveSyncDependencies {
 type RemoteMoveHistory = {
   match: Match;
   moves: readonly string[];
-  flatMovesString: string;
 };
 
 export const createRemoteMoveSyncController = (
   deps: RemoteMoveSyncDependencies,
 ) => {
-  const histories = new Map<string, RemoteMoveHistory>();
+  const histories = new Map<MonsRules.Color, RemoteMoveHistory>();
   let historiesMatchId: string | null = null;
-  let whiteProcessedMovesCount = 0;
-  let blackProcessedMovesCount = 0;
-  let didSetWhiteProcessedMovesCount = false;
-  let didSetBlackProcessedMovesCount = false;
+  let counts: Partial<Record<MonsRules.Color, number>> = {};
   let currentGameModelMatchId: string | null = null;
-  let whiteFlatMovesString: string | null = null;
-  let blackFlatMovesString: string | null = null;
+  let verification: Partial<Record<MonsRules.Color, string>> = {};
 
   const clearHistories = (): void => {
     histories.clear();
@@ -40,48 +40,30 @@ export const createRemoteMoveSyncController = (
   };
 
   const resetProgress = (): void => {
-    whiteProcessedMovesCount = 0;
-    blackProcessedMovesCount = 0;
-    didSetWhiteProcessedMovesCount = false;
-    didSetBlackProcessedMovesCount = false;
+    counts = {};
     currentGameModelMatchId = null;
-    whiteFlatMovesString = null;
-    blackFlatMovesString = null;
+    verification = {};
   };
 
-  const getProcessedCount = (color: string): number =>
-    color === "white" ? whiteProcessedMovesCount : blackProcessedMovesCount;
+  const getProcessedCount = (color: MonsRules.Color) => counts[color] ?? 0;
 
-  const setProcessedCount = (color: string, count: number): void => {
-    if (color === "white") {
-      whiteProcessedMovesCount = count;
-      didSetWhiteProcessedMovesCount = true;
-    } else {
-      blackProcessedMovesCount = count;
-      didSetBlackProcessedMovesCount = true;
-    }
+  const setProcessedCount = (color: MonsRules.Color, count: number) => {
+    counts[color] = count;
   };
 
-  const recordProcessedMove = (color: string): void =>
+  const recordProcessedMove = (color: MonsRules.Color) =>
     setProcessedCount(color, getProcessedCount(color) + 1);
 
-  const setProcessedCounts = (
-    whiteMovesCount: number,
-    blackMovesCount: number,
-  ): void => {
-    whiteProcessedMovesCount = whiteMovesCount;
-    blackProcessedMovesCount = blackMovesCount;
-    didSetWhiteProcessedMovesCount = true;
-    didSetBlackProcessedMovesCount = true;
+  const setProcessedCounts = (white: number, black: number) => {
+    counts = { white, black };
   };
 
-  const hasInitializedBothSides = (): boolean =>
-    didSetWhiteProcessedMovesCount && didSetBlackProcessedMovesCount;
+  const hasInitializedBothSides = () =>
+    counts.white !== undefined && counts.black !== undefined;
 
   const bindVerifiedGame = (matchId: string): void => {
     currentGameModelMatchId = matchId;
-    whiteFlatMovesString = null;
-    blackFlatMovesString = null;
+    verification = {};
   };
 
   const verifyHistory = (
@@ -94,30 +76,18 @@ export const createRemoteMoveSyncController = (
       return false;
     }
     const normalizedMoves = normalizePersistedMoveHistory(flatMovesString);
-    if (normalizedMoves === null) {
+    if (normalizedMoves === null || (color !== "white" && color !== "black"))
       return false;
-    }
-    if (currentGameModelMatchId !== matchId) {
-      currentGameModelMatchId = matchId;
-      whiteFlatMovesString = null;
-      blackFlatMovesString = null;
-    }
-    if (color === "white") {
-      whiteFlatMovesString = normalizedMoves;
-    } else {
-      blackFlatMovesString = normalizedMoves;
-    }
-    if (whiteFlatMovesString !== null && blackFlatMovesString !== null) {
-      const result = game.verifyHistory({
-        white: movesArrayForHistoryVerification(whiteFlatMovesString),
-        black: movesArrayForHistoryVerification(blackFlatMovesString),
-      });
-      if (result) {
-        bindVerifiedGame(matchId);
-        return true;
-      }
-    }
-    return false;
+    if (currentGameModelMatchId !== matchId) bindVerifiedGame(matchId);
+    verification[color] = normalizedMoves;
+    const { white, black } = verification;
+    if (white === undefined || black === undefined) return false;
+    const verified = game.verifyHistory({
+      white: movesArrayForHistoryVerification(white),
+      black: movesArrayForHistoryVerification(black),
+    });
+    if (verified) bindVerifiedGame(matchId);
+    return verified;
   };
 
   const remember = (match: Match, matchId: string): boolean => {
@@ -137,30 +107,30 @@ export const createRemoteMoveSyncController = (
     const previous = histories.get(match.color);
     if (
       previous &&
-      previous.flatMovesString !== "" &&
-      flatMovesString !== previous.flatMovesString &&
-      !flatMovesString.startsWith(`${previous.flatMovesString}-`)
-    ) {
+      !isMoveHistoryPrefix(previous.match.flatMovesString, flatMovesString)
+    )
       return false;
-    }
     histories.set(match.color, {
       match:
         previous?.match.status === "surrendered"
           ? { ...match, status: "surrendered" }
           : { ...match },
-      flatMovesString,
       moves:
-        previous?.flatMovesString === flatMovesString
+        previous?.match.flatMovesString === flatMovesString
           ? previous.moves
           : movesArrayForHistoryVerification(flatMovesString),
     });
     return true;
   };
 
-  const hasPendingMoves = (): boolean =>
-    [...histories.entries()].some(
-      ([color, history]) => getProcessedCount(color) < history.moves.length,
-    );
+  const processed = () =>
+    getProcessedCount("white") + getProcessedCount("black");
+  const hasPendingMoves = (ordered?: OrderedHistory): boolean =>
+    ordered
+      ? processed() < ordered.count
+      : [...histories.entries()].some(
+          ([color, history]) => getProcessedCount(color) < history.moves.length,
+        );
 
   const getSurrenderedMatchWhenDrained = (): Match | undefined =>
     !hasPendingMoves()
@@ -173,34 +143,46 @@ export const createRemoteMoveSyncController = (
     matchId: string,
     shouldRenderLiveBoard: boolean,
     isActive: () => boolean = () => true,
+    ordered?: OrderedHistory,
   ): boolean => {
     const sessionGuard = deps.createSessionGuard();
     const activeGame = deps.getGame();
     let didMutate = false;
-    replayMoves<CompletedMove>(
-      activeGame,
-      {
-        white: histories.get("white")?.moves ?? [],
-        black: histories.get("black")?.moves ?? [],
-      },
-      {
-        start: {
-          white: whiteProcessedMovesCount,
-          black: blackProcessedMovesCount,
+    const current = () =>
+      isActive() &&
+      sessionGuard() &&
+      deps.getActiveMatchId() === matchId &&
+      deps.getGame() === activeGame &&
+      !deps.isGameOver();
+    function onMove(color: MonsRules.Color, output: CompletedMove) {
+      recordProcessedMove(color);
+      didMutate = true;
+      if (shouldRenderLiveBoard) deps.onReplayOutput(output);
+    }
+    if (ordered) {
+      for (const { input } of unseenRoundInputs(ordered, processed())) {
+        if (!current() || activeGame.winner !== undefined) break;
+        const color = activeGame.activeColor;
+        const output = activeGame.playFen(input);
+        if (output.kind !== "complete") break;
+        onMove(color, output);
+      }
+    } else
+      replayMoves<CompletedMove>(
+        activeGame,
+        {
+          white: histories.get("white")?.moves ?? [],
+          black: histories.get("black")?.moves ?? [],
         },
-        current: () =>
-          isActive() &&
-          sessionGuard() &&
-          deps.getActiveMatchId() === matchId &&
-          deps.getGame() === activeGame &&
-          !deps.isGameOver(),
-        onMove(color, output) {
-          recordProcessedMove(color);
-          didMutate = true;
-          if (shouldRenderLiveBoard) deps.onReplayOutput(output);
+        {
+          start: {
+            white: getProcessedCount("white"),
+            black: getProcessedCount("black"),
+          },
+          current,
+          onMove,
         },
-      },
-    );
+      );
     return didMutate;
   };
 

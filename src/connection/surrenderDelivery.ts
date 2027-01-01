@@ -1,6 +1,6 @@
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
-import type { RoundBoardState } from "./liveMatchBoard";
+import type { RoundBoardState } from "./liveRoundSync";
 import {
   StaleMatchCommand,
   type LiveMatchTransport,

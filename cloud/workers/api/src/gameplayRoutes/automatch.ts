@@ -1,3 +1,4 @@
+import { requestsOrderedRound } from "@mons/shared/data-contract";
 import type { ApiQuery } from "@mons/shared/api-contracts";
 import { GAME_SESSION_OPERATION_ID_PATTERN } from "@mons/shared/game-sessions";
 import {
@@ -120,7 +121,7 @@ export async function enrichAutomatchResponse(
             signal,
           },
           env,
-          { repository },
+          { repository, ordered: requestsOrderedRound(request) },
         ).catch(() => null),
         new Promise<null>((resolve) => {
           timer = setTimeout(() => {

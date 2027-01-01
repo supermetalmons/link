@@ -1,3 +1,4 @@
+import { requestsOrderedRound } from "@mons/shared/data-contract";
 import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiParameters, ApiResponse } from "@mons/shared/api-contracts";
 import { selectInviteMatch } from "@mons/shared/rematches";
@@ -17,7 +18,7 @@ import { normalizeInviteMetadata } from "./inviteMetadata.ts";
 import {
   isRegisteredSyncMatch,
   type MatchSyncReadOptions,
-  type MatchSyncReadResult,
+  type MatchWireReadResult,
 } from "./matchSync.ts";
 type ReadMatchSyncResponse =
   ApiResponse<"GET /invites/:inviteId/matches/:matchId/snapshot">;
@@ -28,7 +29,7 @@ export type MatchSyncRouteDependencies = InviteReadRouteDependencies & {
       inviteId: string,
       matchId: string,
       options?: MatchSyncReadOptions,
-    ): Promise<MatchSyncReadResult>;
+    ): Promise<MatchWireReadResult>;
     fetch(request: Request): Promise<Response>;
   };
 };
@@ -94,9 +95,14 @@ export async function handleMatchSyncRoute(
         access.identity !== null &&
         invite.guestId !== null &&
         selectInviteMatch(inviteId, invite, null).matchId === matchId;
-      const read = checkResult
-        ? await room.readMatches(inviteId, matchId, { checkResult: true })
-        : await room.readMatches(inviteId, matchId);
+      const ordered = requestsOrderedRound(request);
+      const read =
+        checkResult || ordered
+          ? await room.readMatches(inviteId, matchId, {
+              ...(checkResult && { checkResult: true }),
+              ...(ordered && { ordered: true }),
+            })
+          : await room.readMatches(inviteId, matchId);
       if (read.status === "missing") {
         throw new AuthApiFailure(404, "not-found", "match-not-found");
       }

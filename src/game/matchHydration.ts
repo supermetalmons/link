@@ -1,5 +1,7 @@
-import * as MonsRules from "mons-rules";
+import type * as MonsRules from "mons-rules";
+import { gameModelFromFen } from "./gameVariants";
 import { getTrustedGameFromMatchPair } from "./historicalMatchModels";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import type { GameSessionState } from "./gameSessionState";
 import type {
   HistoricalMatchPair,
@@ -34,17 +36,6 @@ type MatchHydrationDependencies = {
   triggerMoveHistoryPopupReload(): void;
 };
 
-export const gameModelFromFen = (fen: unknown): MonsRules.Game | null => {
-  if (typeof fen !== "string") {
-    return null;
-  }
-  try {
-    return MonsRules.Game.fromFen(fen) ?? null;
-  } catch {
-    return null;
-  }
-};
-
 export function createMatchHydration(deps: MatchHydrationDependencies) {
   const { remoteMoveSync, session } = deps;
   function showVerifiedMoveHistory(): void {
@@ -56,10 +47,14 @@ export function createMatchHydration(deps: MatchHydrationDependencies) {
 
   function prepareInitialGameHydration(
     match: Match,
-    pair: HistoricalMatchPair,
+    pair: HistoricalMatchPair & Pick<MatchSyncSnapshot, "ordered">,
     takeGame?: () => TrustedMatchPairGame | null,
   ): InitialGameHydration | null {
-    if (session.isReconnect || session.isWatchOnly) {
+    if (
+      session.isReconnect ||
+      session.isWatchOnly ||
+      (takeGame && pair.ordered)
+    ) {
       const trustedGame = takeGame
         ? takeGame()
         : getTrustedGameFromMatchPair(pair);

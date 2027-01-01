@@ -4,7 +4,10 @@ import {
   resolveSurrenderOrTimer,
 } from "@mons/shared/match-protocol";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
-import type { LiveReplayPrefix } from "@mons/shared/match-replay";
+import {
+  replayOrderedRound,
+  type VerifiedPrefix,
+} from "../game/orderedReplay.ts";
 import { matchTimersEqual } from "@mons/shared/timers";
 import {
   getTrustedGameFromMatchPair,
@@ -33,19 +36,27 @@ type LiveResult =
 
 export function inspectMatchResult(
   snapshot: MatchSyncSnapshot,
-  prefix?: LiveReplayPrefix<Game>,
+  prefix?: VerifiedPrefix,
 ): LiveResult {
   const { hostMatch, guestMatch, guestPlayerId } = snapshot;
   if (!guestPlayerId) return { phase: "unknown" };
-  const ending = resolveSurrenderOrTimer(hostMatch, guestMatch);
   let scored = false;
-  const game = getTrustedGameFromMatchPair(
-    snapshot,
-    () => {
-      scored = true;
-    },
-    prefix,
-  );
+  const onScore = () => {
+    scored = true;
+  };
+  if (snapshot.ordered) {
+    const game = replayOrderedRound(snapshot, onScore, prefix);
+    const { result } = snapshot.ordered;
+    if (!game) {
+      if (result && result.reason !== "score") return { phase: "pending" };
+      return { phase: result || scored ? "unverified" : "unknown" };
+    }
+    return result
+      ? { phase: "completed", game, scoreOnly: result.reason === "score" }
+      : { phase: "ongoing", game };
+  }
+  const ending = resolveSurrenderOrTimer(hostMatch, guestMatch);
+  const game = getTrustedGameFromMatchPair(snapshot, onScore, prefix);
   if (!hostMatch || !guestMatch) {
     if (ending?.winner) return { phase: "pending" };
     return { phase: ending || scored ? "unverified" : "unknown" };
@@ -61,7 +72,7 @@ export function inspectMatchResult(
   return { phase: ending ? "pending" : "unverified" };
 }
 
-function sameRecord(a: Match | null, b: Match | null) {
+export function sameReplayRecord(a: Match | null, b: Match | null) {
   return (
     a === b ||
     (!!a &&
@@ -75,14 +86,23 @@ function sameRecord(a: Match | null, b: Match | null) {
   );
 }
 
-export function sameReplayPair(a: MatchSyncSnapshot, b: MatchSyncSnapshot) {
+function sameReplayRecords(a: MatchSyncSnapshot, b: MatchSyncSnapshot) {
   return (
     a.inviteId === b.inviteId &&
     a.matchId === b.matchId &&
     a.hostPlayerId === b.hostPlayerId &&
     a.guestPlayerId === b.guestPlayerId &&
-    sameRecord(a.hostMatch, b.hostMatch) &&
-    sameRecord(a.guestMatch, b.guestMatch)
+    sameReplayRecord(a.hostMatch, b.hostMatch) &&
+    sameReplayRecord(a.guestMatch, b.guestMatch)
+  );
+}
+
+export function sameReplayPair(a: MatchSyncSnapshot, b: MatchSyncSnapshot) {
+  return (
+    a.ordered?.actions === b.ordered?.actions &&
+    a.ordered?.result?.winner === b.ordered?.result?.winner &&
+    a.ordered?.result?.reason === b.ordered?.result?.reason &&
+    sameReplayRecords(a, b)
   );
 }
 
@@ -94,10 +114,24 @@ export class RoundReplay {
     missingUndoTurn?: number;
   };
 
+  confirmsUnsealed(pair: MatchSyncSnapshot, proof: MatchSyncSnapshot): boolean {
+    return (
+      pair.revision === proof.revision &&
+      !pair.ordered?.result &&
+      !proof.ordered?.result &&
+      (!pair.ordered ||
+        !proof.ordered ||
+        pair.ordered.actions === proof.ordered.actions) &&
+      sameReplayRecords(pair, proof) &&
+      this.inspect(pair.ordered ? pair : proof).phase === "ongoing"
+    );
+  }
+
   verifyPositions(snapshot: MatchSyncSnapshot): boolean {
     const last = this.last;
     if (!last || !sameReplayPair(last.snapshot, snapshot))
       return hasVerifiedMatchPositions(snapshot);
+    if (snapshot.ordered) return "game" in last.result;
     return (last.verifiedPositions ??= hasVerifiedMatchPositions(snapshot));
   }
 
@@ -139,18 +173,22 @@ export class RoundReplay {
 
   take(snapshot: MatchSyncSnapshot) {
     const current = this.last;
-    if (!current || !sameReplayPair(current.snapshot, snapshot))
-      return getTrustedGameFromMatchPair(snapshot);
-    if (!("game" in current.result)) return null;
-    const { game } = current.result;
-    if (!game.gameModel.historyVerified)
-      return getTrustedGameFromMatchPair(snapshot);
+    const cached =
+      current && sameReplayPair(current.snapshot, snapshot)
+        ? current.result
+        : undefined;
+    if (cached && !("game" in cached)) return null;
+    if (!current || !cached?.game.gameModel.historyVerified) {
+      const replay = inspectMatchResult(snapshot);
+      return "game" in replay ? replay.game : null;
+    }
+    const { game } = cached;
     // Board input mutates its game. Retain only an independent position.
     const gameModel = Game.fromFen(game.gameModel.toFen());
     if (gameModel) {
       if (game.gameModel.canTakeback(game.gameModel.activeColor))
         current.missingUndoTurn = gameModel.turnNumber;
-      current.result = { ...current.result, game: { ...game, gameModel } };
+      current.result = { ...cached, game: { ...game, gameModel } };
     } else delete this.last;
     return game;
   }

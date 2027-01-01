@@ -3,10 +3,12 @@ import {
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_SOCKET_PROTOCOL,
   GAME_PROTOCOL_ACCEPT,
+  ROUND_SYNC_ACCEPT,
 } from "@mons/shared/data-contract";
 import { isReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
 import {
   GAME_SOCKET_PROTOCOL,
+  ORDERED_GAME_SOCKET_PROTOCOL,
   isGameSocketMessage,
 } from "@mons/shared/game-socket";
 import {
@@ -95,11 +97,14 @@ afterEach(async () => {
   await closeGameSockets();
 });
 
-it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
+const mode = process.env.VITE_BENCHMARK_ADMISSION;
+const ordered = mode === "1";
+const protocol = ordered ? ORDERED_GAME_SOCKET_PROTOCOL : GAME_SOCKET_PROTOCOL;
+it.runIf(ordered || mode === "v2").each([
   { spectators: 16, uid: "g".repeat(28), network: "192.0.2" },
   { spectators: 128, uid: "h".repeat(28), network: "198.51.100" },
 ])(
-  "benchmarks warm gameplay admission with $spectators spectators",
+  `benchmarks warm ${protocol} admission with $spectators spectators`,
   { timeout: 60_000 },
   async ({ spectators, uid, network }) => {
     await activateCanonicalApplicationFixture();
@@ -119,10 +124,10 @@ it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
       Date.now(),
     );
     const url = `https://api.mons.link/invites/${inviteId}`;
-    await measure("guest-bootstrap", 0, 1, async () => {
+    await measure(protocol + " guest-bootstrap", 0, 1, async () => {
       const request = new Request(`${url}/bootstrap`, {
         headers: {
-          Accept: GAME_PROTOCOL_ACCEPT,
+          Accept: ordered ? ROUND_SYNC_ACCEPT : GAME_PROTOCOL_ACCEPT,
           [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
           Origin: "https://mons.link",
           Authorization: `Bearer ${accessToken}`,
@@ -138,7 +143,7 @@ it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
       expect(isReadGameBootstrapResponse(body)).toBe(true);
       expect(body).toMatchObject({
         viewer: { role: "guest" },
-        match: { matchId },
+        match: { matchId, ...(ordered && { schemaVersion: 3 }) },
       });
       return elapsed;
     });
@@ -148,14 +153,15 @@ it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
           Upgrade: "websocket",
           Origin: "https://mons.link",
           "CF-Connecting-IP": `${network}.${index + 1}`,
-          "Sec-WebSocket-Protocol": `${GAME_SOCKET_PROTOCOL}, ${APPLICATION_DATA_SOCKET_PROTOCOL}${guest ? `, bearer.${accessToken}` : ""}`,
+          "Sec-WebSocket-Protocol": `${protocol}, ${APPLICATION_DATA_SOCKET_PROTOCOL}${guest ? `, bearer.${accessToken}` : ""}`,
         },
       });
       const context = createExecutionContext();
       const start = performance.now();
       const response = await handleFetch(request, local, context);
       const elapsed = performance.now() - start;
-      const game = acceptGameSocket(response);
+      expect(response.status).toBe(101);
+      const game = acceptGameSocket(response, protocol);
       await waitForWelcome(game);
       await waitOnExecutionContext(context);
       const { frames, socket } = game;
@@ -169,6 +175,10 @@ it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
             isGameSocketMessage(frame) && frame.message.type === "snapshot",
         ),
       ).toBe(true);
+      expect(
+        frames.find((frame) => frame.channel === "matches")?.message
+          .schemaVersion,
+      ).toBe(ordered ? 3 : 1);
       if (!keepOpen) {
         const closed = Promise.withResolvers<void>();
         socket.addEventListener("close", () => closed.resolve(), {
@@ -180,10 +190,10 @@ it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
       return elapsed;
     }
     for (let i = 0; i < spectators; i++) await openSocket(4 + i, false, true);
-    await measure("guest-socket", spectators, 1, (index) =>
+    await measure(protocol + " guest-socket", spectators, 1, (index) =>
       openSocket(index, true),
     );
-    await measure("spectator-socket", spectators, 4, (index) =>
+    await measure(protocol + " spectator-socket", spectators, 4, (index) =>
       openSocket(index, false),
     );
 
@@ -195,6 +205,7 @@ it.runIf(process.env.VITE_BENCHMARK_ADMISSION === "1").each([
       const lists = vi.spyOn(state, "getWebSockets");
       return () => ({
         name: "guest-socket",
+        protocol,
         spectators: reads.length,
         getWebSockets: lists.mock.calls.length,
         existingAttachmentReads: reads.reduce(

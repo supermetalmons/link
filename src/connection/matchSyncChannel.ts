@@ -1,11 +1,8 @@
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   MATCH_SYNC_REFRESH_MS,
-  MATCH_SYNC_SOCKET_PROTOCOL,
-  applyMatchSyncDelta,
+  materializeMatch,
   isMatchSyncUpdate,
-  type MatchSyncDelta,
-  type MatchSyncRevision,
   type MatchSyncUpdate,
   type MatchSyncSnapshot,
   type ReadMatchSyncResponse,
@@ -13,26 +10,26 @@ import {
 import {
   MatchSyncApiError,
   getMatchSyncSocketUrl,
+  matchSocketProtocol,
 } from "../services/matchSyncApi";
 import {
   SnapshotChannel,
   type SnapshotChannelContext,
 } from "./snapshotChannel";
+import { LiveRoundSync, type MatchRead } from "./liveRoundSync";
 
-const MAX_BUFFERED_DELTAS = 64;
 const REPAIR_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
-
-type MatchRead = "refresh" | "recovery";
 
 type MatchSyncChannelDependencies = SnapshotChannelContext<MatchSyncUpdate> & {
   inviteId: string;
   matchId: string;
-  requiredPlayerIds: () => Iterable<string>;
+  requiredPlayerIds: (snapshot?: MatchSyncSnapshot) => Iterable<string>;
   needsBoardRepair?: () => boolean;
   needsLocalRetry?: () => boolean;
   awaitingCorrection?: () => boolean;
   onRepairStalled?: (stalled: boolean) => void;
   initialSnapshot?: MatchSyncSnapshot;
+  sync?: LiveRoundSync;
   readMatches: (signal: AbortSignal) => Promise<ReadMatchSyncResponse>;
   onSnapshot: (
     snapshot: MatchSyncSnapshot,
@@ -40,89 +37,6 @@ type MatchSyncChannelDependencies = SnapshotChannelContext<MatchSyncUpdate> & {
     unsealed?: MatchSyncSnapshot,
   ) => void;
 };
-
-class MatchSyncState {
-  private readonly pending = new Map<number, MatchSyncDelta>();
-  private target: number;
-  private repairCheckpoint: number | undefined;
-  latest: MatchSyncSnapshot | null;
-
-  constructor(initial?: MatchSyncSnapshot) {
-    this.latest = initial ?? null;
-    this.target = initial?.revision ?? 0;
-  }
-
-  get needsRepair(): boolean {
-    return this.target > (this.latest?.revision ?? 0);
-  }
-
-  accept(
-    update: MatchSyncSnapshot | MatchSyncDelta | MatchSyncRevision,
-    read?: MatchRead,
-    retryLocal?: () => boolean,
-  ): MatchSyncSnapshot | null {
-    // Pin a reachable revision if even the replay buffer falls behind live play.
-    if (read && this.needsRepair) this.repairCheckpoint ??= this.target;
-
-    const { revision } = update;
-    const previous = this.latest;
-    if (previous && revision < previous.revision) return null;
-    if (previous && revision === previous.revision) {
-      if (
-        "type" in update ||
-        this.needsRepair ||
-        previous.hostPlayerId !== update.hostPlayerId ||
-        previous.guestPlayerId !== update.guestPlayerId
-      )
-        return null;
-      const fillsGap =
-        (!previous.hostMatch && update.hostMatch) ||
-        (!previous.guestMatch && update.guestMatch);
-      if (read !== "refresh" && !fillsGap && !retryLocal?.()) return null;
-      if (fillsGap)
-        this.latest = {
-          ...previous,
-          hostMatch: previous.hostMatch ?? update.hostMatch,
-          guestMatch: previous.guestMatch ?? update.guestMatch,
-        };
-      return this.latest;
-    }
-    this.target = Math.max(this.target, revision);
-
-    if ("type" in update) {
-      if (update.type === "revision") return null;
-      if (!this.latest || update.baseRevision > this.latest.revision) {
-        if (!this.pending.has(revision)) this.pending.set(revision, update);
-        if (this.pending.size > MAX_BUFFERED_DELTAS)
-          this.pending.delete(Math.min(...this.pending.keys()));
-        return null;
-      }
-      const next = applyMatchSyncDelta(this.latest, update);
-      if (!next) return null;
-      this.latest = next;
-    } else {
-      this.latest = update;
-      for (const key of this.pending.keys())
-        if (key <= revision) this.pending.delete(key);
-    }
-    this.replay();
-    if (this.latest.revision < (this.repairCheckpoint ?? this.target))
-      return null;
-    this.repairCheckpoint = this.needsRepair ? this.target : undefined;
-    return this.latest;
-  }
-
-  private replay(): void {
-    while (this.latest && this.latest.revision < this.target) {
-      const delta = this.pending.get(this.latest.revision + 1);
-      if (!delta) break;
-      this.pending.delete(delta.revision);
-      const next = applyMatchSyncDelta(this.latest, delta);
-      if (!next) break;
-      this.latest = next;
-    }
-  }
-}
 
 export class MatchSyncChannel extends SnapshotChannel<
   MatchSyncSnapshot,
@@ -141,15 +55,16 @@ export class MatchSyncChannel extends SnapshotChannel<
   }
 
   constructor(dependencies: MatchSyncChannelDependencies) {
-    const state = new MatchSyncState(dependencies.initialSnapshot);
+    const state = dependencies.sync ?? new LiveRoundSync();
+    if (dependencies.initialSnapshot && !state.needsRepair)
+      state.seed(dependencies.initialSnapshot);
     const now = dependencies.now ?? (() => performance.now());
     let repeats = 0;
     let retryAt = 0;
     let retrying = false;
-    const missingPlayer = () => {
-      const snapshot = state.latest;
+    const missingPlayer = (snapshot = state.latest) => {
       if (!snapshot) return false;
-      for (const id of dependencies.requiredPlayerIds()) {
+      for (const id of dependencies.requiredPlayerIds(snapshot)) {
         if (
           id === snapshot.hostPlayerId
             ? !snapshot.hostMatch
@@ -160,8 +75,8 @@ export class MatchSyncChannel extends SnapshotChannel<
       return false;
     };
     const waitingForCorrection = () =>
-      !state.needsRepair &&
-      !!state.latest?.guestPlayerId &&
+      (state.awaitingProof ||
+        (!state.needsRepair && !!state.latest?.guestPlayerId)) &&
       dependencies.awaitingCorrection?.() === true;
     const setStalled = (next: boolean) => {
       if (this.stalled === next) return;
@@ -197,11 +112,17 @@ export class MatchSyncChannel extends SnapshotChannel<
     ) => {
       const value =
         "type" in update && update.type === "snapshot"
-          ? update.snapshot
+          ? materializeMatch(update.snapshot)
           : update;
       if (!matches(value)) return;
       const previous = state.latest;
-      const snapshot = state.accept(value, read, dependencies.needsLocalRetry);
+      const previousTarget = state.target;
+      const snapshot = state.accept(
+        value,
+        read,
+        dependencies.needsLocalRetry,
+        unsealed,
+      );
       const unchanged = snapshot !== null && snapshot === previous;
       const retry = read === "refresh" && retrying;
       if (snapshot)
@@ -211,12 +132,25 @@ export class MatchSyncChannel extends SnapshotChannel<
           state.needsRepair ? undefined : unsealed,
         );
       if (!this.isActive()) return;
-      const missing = !state.needsRepair && missingPlayer();
-      if ((!missing && !waitingForCorrection()) || (snapshot && !unchanged)) {
+      const advanced =
+        state.target > previousTarget ||
+        (snapshot && !unchanged && state.latest === snapshot);
+      const missing = state.needsRepair
+        ? !("type" in value) &&
+          value.revision === state.target &&
+          missingPlayer(value)
+        : missingPlayer();
+      if (
+        (!missing && !state.awaitingProof && !waitingForCorrection()) ||
+        advanced
+      ) {
         const delayed = retryAt > 0;
         reset();
         if (!read && delayed) this.scheduleRefresh();
-      } else if (read === "refresh" && (retry || unchanged || missing))
+      } else if (
+        read === "refresh" &&
+        (retry || unchanged || missing || state.awaitingProof)
+      )
         backOff(missing ? 4 : 2, retry);
     };
     super({
@@ -226,7 +160,7 @@ export class MatchSyncChannel extends SnapshotChannel<
         dependencies.inviteId,
         dependencies.matchId,
       ),
-      socketProtocol: MATCH_SYNC_SOCKET_PROTOCOL,
+      socketProtocol: matchSocketProtocol(),
       maxMessageBytes: MATCH_SYNC_MAX_MESSAGE_BYTES,
       refreshMs: MATCH_SYNC_REFRESH_MS,
       readSnapshot: dependencies.readMatches,

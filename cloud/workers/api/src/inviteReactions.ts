@@ -109,7 +109,7 @@ import type {
   MatchStateSurrenderRequest,
 } from "./matchStateTypes.ts";
 import { MAX_MATCH_STATE_RECORD_READS } from "./matchStateTypes.ts";
-import type { MatchSyncReadOptions, MatchSyncReadResult } from "./matchSync.ts";
+import type { MatchSyncReadOptions, MatchWireReadResult } from "./matchSync.ts";
 import { MatchSyncRoom } from "./matchSyncRoom.ts";
 import { SnapshotRetryExhausted } from "./snapshotAdmission.ts";
 import {
@@ -301,6 +301,7 @@ export class InviteReactions extends DurableObject<Env> {
       socketSessions: this.socketSessions,
     });
     this.matchState = new MatchStateStore(this.matchWriter.guardStorage(), {
+      onResultReview: (matchId) => this.matchSync.invalidateResult(matchId),
       assertTimerWriter: () => this.matchWriter.assertWriter(),
       writeMove: (write) => this.matchWriter.writeMove(write),
       recordTimerWriterOutcome: (result) =>
@@ -468,7 +469,7 @@ export class InviteReactions extends DurableObject<Env> {
     matchId: string,
     options: MatchSyncReadOptions = {},
     parent?: ApplicationAdmission,
-  ): Promise<MatchSyncReadResult> {
+  ): Promise<MatchWireReadResult> {
     const admission = readApplicationRpcAdmission(parent);
     const roomInvite = this.planMatchInviteRead(
       inviteId,
@@ -495,13 +496,13 @@ export class InviteReactions extends DurableObject<Env> {
     inviteId: string,
     matchId: string,
     options: MatchSyncReadOptions,
-  ): Promise<MatchSyncReadResult> {
+  ): Promise<MatchWireReadResult> {
     const generation = this.inviteChannels.refreshGeneration();
     if (options.fresh) {
       await this.inviteChannels.readMetadata(inviteId);
       await this.matchSync.notify(inviteId, [matchId]);
     }
-    const read = await this.matchSync.read(inviteId, matchId, options.fresh);
+    let read = await this.matchSync.read(inviteId, matchId, options.fresh);
     if (options.checkResult && read.status === "ok") {
       const { hostMatch, guestMatch } = read.snapshot;
       const version = this.matchSync.currentSourceVersion(read.snapshot);
@@ -515,8 +516,13 @@ export class InviteReactions extends DurableObject<Env> {
           matchId &&
         this.matchState.isUnsealed(matchId, version)
       )
-        return { ...read, unsealed: true };
+        read = { ...read, unsealed: true };
     }
+    if (read.status === "ok" && options.ordered)
+      return {
+        ...read,
+        snapshot: this.matchSync.wireSnapshot(read.snapshot, options.ordered),
+      };
     if (read.status === "missing" && options.metadataOnMissing) {
       return {
         ...read,

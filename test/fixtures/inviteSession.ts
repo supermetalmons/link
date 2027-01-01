@@ -11,7 +11,10 @@ import type {
   PublicMatchWagerState,
 } from "@mons/shared/invite-wagers";
 import { createInventoryStore } from "../../src/services/inventoryStore.ts";
-import { selectInviteMatch } from "@mons/shared/rematches";
+import {
+  parseInviteMatchIndex,
+  selectInviteMatch,
+} from "@mons/shared/rematches";
 import type { ConnectionServices } from "../../src/connection/browserConnectionServices.ts";
 import type { MatchWagerState } from "../../src/connection/connectionModels.ts";
 import type { SessionUser } from "../../src/session/sessionAuth.ts";
@@ -466,14 +469,21 @@ export function harness({
           preferApproved: required(options).selection === "approved",
         },
       );
-      let actorMatch: MatchRecord | null = match;
-      if (metadata.viewer.actorUid) {
+      const { hostId, guestId, hostColor } = metadata.snapshot;
+      const index = required(parseInviteMatchIndex(inviteId, selected.matchId));
+      const { actorUid } = metadata.viewer;
+      let actorMatch: MatchRecord | null | undefined;
+      if (actorUid) {
         const input = {
-          playerId: metadata.viewer.actorUid,
+          playerId: actorUid,
           matchId: selected.matchId,
         };
-        actorMatch = (await readSnapshot(input, options)).match;
+        const result = await readSnapshot(input, options);
+        if (readMatch) actorMatch = result.match;
       }
+      const whiteHost = actorMatch
+        ? (actorMatch.color === "white") === (actorUid === hostId)
+        : (hostColor === "white") === (index % 2 === 0);
       return {
         ok: true,
         schemaVersion: 1,
@@ -484,16 +494,16 @@ export function harness({
           inviteId,
           matchId: bootstrapMatchId(attempt, selected.matchId),
           revision: metadata.snapshot.revision,
-          hostPlayerId: metadata.snapshot.hostId,
-          guestPlayerId: metadata.snapshot.guestId,
+          hostPlayerId: hostId,
+          guestPlayerId: guestId,
           hostMatch:
-            metadata.viewer.actorUid === metadata.snapshot.hostId
+            actorUid === hostId && actorMatch !== undefined
               ? actorMatch
-              : match,
-          guestMatch: metadata.snapshot.guestId
-            ? metadata.viewer.actorUid === metadata.snapshot.guestId
+              : { ...match, color: whiteHost ? "white" : "black" },
+          guestMatch: guestId
+            ? actorUid === guestId && actorMatch !== undefined
               ? actorMatch
-              : { ...match, color: "black" }
+              : { ...match, color: whiteHost ? "black" : "white" }
             : null,
         }),
       };

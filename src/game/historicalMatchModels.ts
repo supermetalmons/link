@@ -1,3 +1,5 @@
+import { replayOrderedRound } from "./orderedReplay.ts";
+import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import * as MonsRules from "mons-rules";
 import type { ViewedRematch } from "./boardView";
 import {
@@ -36,7 +38,8 @@ export const getTrustedGameFromMatchPair = (
 ): TrustedMatchPairGame | null =>
   reconstructMatch(pair, rules, "live", onScore, livePrefix);
 
-export function hasVerifiedMatchPositions(pair: HistoricalMatchPair) {
+export function hasVerifiedMatchPositions(pair: MatchSyncSnapshot) {
+  if (pair.ordered) return replayOrderedRound(pair) !== null;
   return reconstructMatch(pair, rules, "transition") !== null;
 }
 

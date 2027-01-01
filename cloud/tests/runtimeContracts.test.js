@@ -50,6 +50,7 @@ const expectedSharedExports = Object.fromEntries(
     "ratings",
     "reactions",
     "rematches",
+    "round-sync",
     "session-auth",
     "session-bootstrap",
     "solana",

@@ -1,10 +1,14 @@
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import {
+  needsResultProof,
   resolveRound,
   retainEvidence,
+  sameRoundPlayers,
+  strongestRecovery,
   type AcceptedRound,
   type RoundState,
+  type RoundWait,
 } from "./roundReconciliation.ts";
 import type { MoveDelivery } from "./moveDelivery.ts";
 import type { RematchEndDelivery } from "./rematchEndDelivery.ts";
@@ -90,7 +94,8 @@ function canUseRound(state: RoundState | undefined) {
   if (!state) return true;
   const final = state.progress?.final;
   return (
-    !state.recovery &&
+    !needsResultProof(state) &&
+    state.catchUpTo === undefined &&
     (final ? final.revision >= state.observedRevision : !state.retained)
   );
 }
@@ -152,9 +157,32 @@ export class SessionRecovery {
   }
 
   restore(state: RoundState, invite: InviteMetadataSnapshot) {
-    if (this.end.storageReady || !this.end.attach(invite)) return false;
+    const restored = !this.end.storageReady && this.end.attach(invite);
+    if (
+      !this.delivery &&
+      this.scope &&
+      (state.history || state.recovery) &&
+      this.end.storageReady
+    )
+      this.delivery = this.open(null);
+    if (!restored) return false;
     retainEvidence(state, this.close?.checkpoint);
+    this.inheritWait(state, invite);
     return true;
+  }
+
+  inheritWait(state: RoundState, invite: InviteMetadataSnapshot) {
+    if ((!state.history && !state.recovery) || state.progress?.final) return;
+    const closing = !!this.close;
+    if (!this.delivery?.hasPendingMoves && !closing) return;
+    const revision = Math.max(state.catchUpTo ?? -1, state.observedRevision);
+    if (revision < 0) return;
+    this.recordWait(
+      { kind: "history", source: null, revision },
+      state,
+      invite,
+      closing,
+    );
   }
 
   accept(
@@ -176,22 +204,81 @@ export class SessionRecovery {
   ) {
     const closing = this.close;
     if (closing && !this.delivery) this.delivery = this.open(null);
-    const outcome = resolveRound(
+    return resolveRound(
       snapshot,
       state,
       closing ? this.delivery : (this.delivery ?? null),
       "live",
       unsealed,
     );
-    if (outcome.decision?.kind === "wait" && closing?.afterSurrender)
-      this.end.recordIncomplete(
-        outcome.pair,
-        closing.actorUid,
-        this.delivery,
-        state,
-        outcome.decision.recovery,
+  }
+
+  recordWait(
+    wait: RoundWait,
+    state: RoundState,
+    invite: InviteMetadataSnapshot,
+    pendingEnd: boolean,
+  ) {
+    const { delivery, scope } = this;
+    if (!scope) return;
+    if (wait.kind === "result") {
+      if (!wait.source) return;
+      if (this.close?.afterSurrender)
+        this.end.recordIncomplete(
+          wait.source,
+          scope.playerId,
+          delivery,
+          state,
+          wait.recovery,
+        );
+      delivery?.waitForResult(
+        { ...wait.source, revision: state.observedRevision },
+        wait.recovery,
       );
-    return outcome;
+      return;
+    }
+    const { source, revision } = wait;
+    if (
+      revision > state.observedRevision &&
+      !pendingEnd &&
+      !delivery?.hasPendingMoves &&
+      !delivery?.isConflicted
+    )
+      return;
+    const snapshot =
+      source?.revision === revision
+        ? source
+        : {
+            inviteId: invite.inviteId,
+            matchId: scope.matchId,
+            hostPlayerId: invite.hostId,
+            guestPlayerId: invite.guestId,
+            hostMatch: null,
+            guestMatch: null,
+            revision,
+          };
+    const point = delivery?.lastProgress;
+    if (
+      !source &&
+      point &&
+      point.revision >= revision &&
+      strongestRecovery(point.recovery, state.recovery) === point.recovery
+    ) {
+      // The in-memory checkpoint can be newer than the one saved with the queue.
+      if (delivery?.hasPendingMoves && sameRoundPlayers(point, snapshot))
+        delivery.waitForHistory();
+    } else if (state.recovery && delivery?.hasPendingMoves)
+      delivery.waitForResult(snapshot, state.recovery);
+    else delivery?.waitForHistory(snapshot);
+    if (this.close?.afterSurrender)
+      this.end.recordIncomplete(
+        snapshot,
+        scope.playerId,
+        delivery,
+        state,
+        state.recovery,
+      );
+    if (pendingEnd) delivery?.requirePairForEnd();
   }
 
   prepareEnd(

@@ -1,9 +1,17 @@
 import { createTimerHandle } from "./fixtures/timerHandle.mjs";
 import { required } from "./fixtures/canonicalData.mjs";
+import { manaTurn } from "./fixtures/completedMatchPair.mjs";
+import { roundWire, record } from "./support/gameData.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { MATCH_SYNC_MAX_MESSAGE_BYTES } from "@mons/shared/match-sync";
+import { Game } from "mons-rules";
+import { LiveRoundSync } from "../src/connection/liveRoundSync.ts";
+import { RoundReplay } from "../src/connection/matchCompletion.ts";
+import {
+  MATCH_SYNC_MAX_MESSAGE_BYTES,
+  materializeMatch,
+} from "@mons/shared/match-sync";
 
 registerTypeScriptTestHooks();
 
@@ -64,9 +72,10 @@ const deferred = () => {
  *   receive(value: unknown): void; fail(): void;
  * }} HarnessSocket
  */
-/** @param {Partial<Pick<ConstructorParameters<typeof MatchSyncChannel>[0], "initialSnapshot" | "getProtocols" | "requiredPlayerIds" | "readMatches" | "onSnapshot" | "needsBoardRepair" | "awaitingCorrection" | "onRepairStalled">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
+/** @param {Partial<Pick<ConstructorParameters<typeof MatchSyncChannel>[0], "initialSnapshot" | "sync" | "getProtocols" | "requiredPlayerIds" | "readMatches" | "onSnapshot" | "needsBoardRepair" | "awaitingCorrection" | "onRepairStalled">> & {online?: boolean; visible?: boolean; createError?: boolean; paired?: boolean}} [options] */
 function harness({
   initialSnapshot,
+  sync,
   getProtocols,
   needsBoardRepair,
   awaitingCorrection,
@@ -101,6 +110,7 @@ function harness({
   const channel = new MatchSyncChannel({
     inviteId: "invite",
     ...(initialSnapshot === undefined ? {} : { initialSnapshot }),
+    ...(sync && { sync }),
     matchId: "invite",
     requiredPlayerIds,
     ...(needsBoardRepair && { needsBoardRepair }),
@@ -515,6 +525,11 @@ test("navigation inside pair delivery cannot revive timers or accept a late HTTP
   assert.equal(h.channel.signal.aborted, true);
 });
 
+const opening = snapshot(1, {
+  hostMatch: record("white"),
+  guestMatch: record("black"),
+});
+const { guestMatch: white, hostMatch: black } = manaTurn(4);
 const hint = (revision = 2) => ({
   schemaVersion: 2,
   type: "revision",
@@ -1078,6 +1093,10 @@ test("an unsealed read behind a newer revision hint cannot reopen a finished jou
 });
 
 test("recovers a lost final update or a mismatched append from a full read", async () => {
+  const final = snapshot(2, {
+    hostMatch: { ...record("white"), status: "surrendered" },
+    guestMatch: record("black"),
+  });
   for (const update of [
     hint(),
     { ...delta(), host: { ...delta().host, playerId: "other" } },
@@ -1085,19 +1104,19 @@ test("recovers a lost final update or a mismatched append from a full read", asy
   ]) {
     const repair = deferred();
     const h = harness({
-      initialSnapshot: snapshot(),
+      initialSnapshot: opening,
       readMatches: () => repair.promise,
     });
     await h.tick();
     const socket = required(h.sockets[0]);
-    socket.receive(frame());
+    socket.receive(frame(1, opening));
     socket.receive(update);
     await h.tick();
     assert.deepEqual(h.snapshots, []);
     assert.equal(h.reads.length, 1);
-    repair.resolve(response(2));
+    repair.resolve(response(2, final));
     await h.tick(5_000);
-    assert.deepEqual(h.snapshots, [snapshot(2)]);
+    assert.deepEqual(h.snapshots, [final]);
     assert.equal(socket.closes, 0);
     assert.equal(h.reads.length, 1);
     h.channel.stop();
@@ -1294,15 +1313,44 @@ test("a delayed base delta beats the in-flight repair without a duplicate delive
 });
 
 test("an invalid buffered append stops replay until a full socket snapshot covers it", async () => {
-  const h = await gapHarness();
-  h.socket.receive({ ...move(4), host: { ...move(4).host, from: 0 } });
-  h.socket.receive(move(5));
-  required(h.repairs[0]).resolve(response(2, { hostMatch: hostAt(2) }));
+  const repair = deferred();
+  const h = harness({
+    initialSnapshot: opening,
+    readMatches: () => repair.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(frame(1, opening));
+  const host = {
+    playerId: "host",
+    from: 0,
+    append: white.flatMovesString,
+    fen: white.fen,
+  };
+  socket.receive({ ...delta(3), host });
+  socket.receive({ ...delta(4), host });
+  socket.receive({
+    ...delta(5),
+    host: null,
+    guest: {
+      playerId: "guest",
+      from: 0,
+      append: black.flatMovesString,
+      fen: black.fen,
+    },
+  });
+  repair.resolve(response(2, { ...opening, revision: 2 }));
   await h.tick();
   assert.deepEqual(h.snapshots, []);
-  h.socket.receive(frame(4, { hostMatch: hostAt(4) }));
+  const hostMatch = { ...white, version: 2 };
+  const guestMatch = { ...black, version: 2 };
+  socket.receive(
+    frame(4, { hostMatch, guestMatch: { ...record("black"), fen: black.fen } }),
+  );
+  assert.deepEqual(h.snapshots, []);
+  socket.receive(frame(4, { hostMatch, guestMatch: record("black") }));
   await h.tick(2_000);
-  assert.deepEqual(h.snapshots, [snapshot(5, { hostMatch: hostAt(5) })]);
+  assert.deepEqual(h.snapshots, [snapshot(5, { hostMatch, guestMatch })]);
   assert.equal(h.reads.length, 1);
   h.channel.stop();
 });
@@ -1337,4 +1385,469 @@ test("continuous bursts larger than the buffer still advance through trailing HT
   assert.equal(h.snapshots.length, 2);
   assert.equal(h.reads.length, 3);
   h.channel.stop();
+});
+
+const start = roundWire(opening, "");
+const whiteTurn = white.flatMovesString + "|";
+const moved = roundWire(
+  { ...opening, revision: 2, hostMatch: { ...white, version: 2 } },
+  whiteTurn,
+);
+const replied = roundWire(
+  {
+    ...opening,
+    revision: 3,
+    hostMatch: { ...white, version: 2 },
+    guestMatch: { ...black, version: 2 },
+  },
+  whiteTurn + black.flatMovesString,
+);
+const welcome = { schemaVersion: 3, type: "snapshot", snapshot: start };
+const orderedStep = (revision = 2) => ({
+  ...hint(revision),
+  type: "delta",
+  schemaVersion: 3,
+  baseRevision: revision - 1,
+  from: revision === 2 ? 0 : 5,
+  playerId: revision === 2 ? "host" : "guest",
+  append: revision === 2 ? whiteTurn : black.flatMovesString,
+  checkpoint: revision === 2 ? white.fen : black.fen,
+});
+
+test("a v3 welcome upgrades a v2 bootstrap and shares one verification per move with the board", async (t) => {
+  const replay = new RoundReplay();
+  const play = t.mock.method(Game.prototype, "playFen");
+  const h = harness({
+    initialSnapshot: opening,
+    sync: new LiveRoundSync({ replay }),
+    onSnapshot: (pair) => assert.equal(replay.inspect(pair).phase, "ongoing"),
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(welcome);
+  socket.receive(orderedStep());
+  socket.receive(orderedStep());
+  socket.receive(orderedStep(3));
+  await h.tick(2000);
+  assert.deepEqual(h.snapshots, [
+    materializeMatch(moved),
+    materializeMatch(replied),
+  ]);
+  assert.deepEqual(
+    play.mock.calls.map((call) => call.arguments[0]),
+    [...white.flatMovesString.split("-"), black.flatMovesString],
+  );
+  assert.equal(h.reads.length, 0);
+  h.channel.stop();
+});
+
+test("a lost ordered append is repaired over HTTP before applying buffered actions", async () => {
+  const repair = deferred();
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    readMatches: () => repair.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(welcome);
+  socket.receive(orderedStep(3));
+  await h.tick(1000);
+  assert.equal(h.reads.length, 1);
+  assert.deepEqual(h.snapshots, []);
+  repair.resolve({ ok: true, snapshot: materializeMatch(moved) });
+  await h.tick(2000);
+  assert.deepEqual(h.snapshots, [materializeMatch(replied)]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+for (const fault of ["turn", "checkpoint", "input"]) {
+  test(`an incorrect ordered ${fault} can be repaired at the same revision without exposing the bad delta`, async () => {
+    const repair = deferred();
+    const h = harness({
+      initialSnapshot: materializeMatch(start),
+      readMatches: () => repair.promise,
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(welcome);
+    const broken = orderedStep();
+    if (fault === "turn") broken.append = whiteTurn.slice(0, -1);
+    if (fault === "checkpoint") broken.checkpoint = start.checkpoint.white;
+    if (fault === "input") broken.append = "z";
+    socket.receive(broken);
+    await h.tick();
+    assert.equal(h.reads.length, 1);
+    assert.deepEqual(h.snapshots, []);
+    repair.resolve({ ok: true, snapshot: materializeMatch(moved) });
+    await h.tick();
+    assert.deepEqual(h.snapshots, [materializeMatch(moved)]);
+    socket.receive(orderedStep(3));
+    await h.tick(2000);
+    assert.deepEqual(h.snapshots, [
+      materializeMatch(moved),
+      materializeMatch(replied),
+    ]);
+    assert.equal(h.reads.length, 1);
+    h.channel.stop();
+  });
+}
+
+test("an invalid buffered checkpoint stops replay until a full snapshot replaces the bad delta", async () => {
+  const repair = deferred();
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    readMatches: () => repair.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(welcome);
+  socket.receive({ ...orderedStep(3), checkpoint: start.checkpoint.black });
+  await h.tick();
+  repair.resolve({ ok: true, snapshot: materializeMatch(moved) });
+  await h.tick();
+  assert.deepEqual(h.snapshots, []);
+  socket.receive({ ...welcome, snapshot: replied });
+  await h.tick(2000);
+  assert.deepEqual(h.snapshots, [materializeMatch(replied)]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("an ordered same-revision upgrade fills only missing seats and preserves accepted metadata", async () => {
+  const pending = deferred();
+  const h = harness({
+    initialSnapshot: { ...opening, guestMatch: null },
+    readMatches: () => pending.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive({ ...welcome, snapshot: { ...moved, revision: 1 } });
+  assert.deepEqual(h.snapshots, []);
+  socket.receive({
+    ...welcome,
+    snapshot: {
+      ...start,
+      hostMatch: {
+        ...start.hostMatch,
+        version: 1,
+        emojiId: 2,
+        aura: "rainbow",
+      },
+    },
+  });
+  socket.receive(orderedStep());
+  assert.deepEqual(h.snapshots, [
+    materializeMatch(start),
+    materializeMatch(moved),
+  ]);
+  h.channel.stop();
+  pending.resolve(response());
+});
+
+const badFull = { ...moved, actions: whiteTurn.slice(0, -1) };
+const surrender = roundWire(
+  {
+    ...opening,
+    revision: 2,
+    hostMatch: { ...white, version: 2, status: "surrendered" },
+  },
+  whiteTurn,
+  { winner: "black", reason: "surrender" },
+);
+
+test("an unverified bootstrap cannot seed a delta or exclude a corrected welcome", async () => {
+  const pending = deferred();
+  const h = harness({
+    initialSnapshot: materializeMatch(badFull),
+    readMatches: () => pending.promise,
+  });
+  await h.tick();
+  assert.equal(h.reads.length, 1);
+  const socket = required(h.sockets[0]);
+  socket.receive({ ...welcome, snapshot: moved });
+  socket.receive(orderedStep(3));
+  pending.resolve({ ok: true, snapshot: materializeMatch(badFull) });
+  await h.tick(2000);
+  assert.deepEqual(h.snapshots, [
+    materializeMatch(moved),
+    materializeMatch(replied),
+  ]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("repeated malformed full reads back off and a corrected same-revision socket replaces them", async () => {
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    readMatches: async () => ({
+      ok: true,
+      snapshot: materializeMatch(badFull),
+    }),
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive({ ...welcome, snapshot: badFull });
+  await h.tick(2000);
+  assert.equal(h.reads.length, 2);
+  assert.ok(h.channel.retryDelayMs > 0);
+  assert.deepEqual(h.snapshots, []);
+  socket.receive({ ...welcome, snapshot: moved });
+  socket.receive({ ...welcome, snapshot: badFull });
+  await h.tick(7000);
+  assert.deepEqual(h.snapshots, [materializeMatch(moved)]);
+  assert.equal(h.reads.length, 2);
+  h.channel.stop();
+});
+
+test("manual repair can settle a disputed ending after repeated invalid reads", async () => {
+  const invalid = { ...surrender, actions: badFull.actions };
+  let waiting = true;
+  let reply = invalid;
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    awaitingCorrection: () => waiting,
+    readMatches: async () => ({ ok: true, snapshot: materializeMatch(reply) }),
+    onSnapshot: () => {
+      waiting = false;
+    },
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive({ ...welcome, snapshot: invalid });
+  await h.tick(1000);
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.channel.repairStalled, true);
+  reply = moved;
+  h.channel.retryRepair();
+  await h.tick();
+  assert.equal(h.reads.length, 3);
+  assert.equal(h.channel.repairStalled, true);
+  assert.deepEqual(h.snapshots, []);
+  reply = surrender;
+  h.channel.retryRepair();
+  await h.tick(5000);
+  assert.deepEqual(h.snapshots, [materializeMatch(surrender)]);
+  assert.equal(h.reads.length, 4);
+  assert.equal(h.channel.repairStalled, false);
+  h.channel.stop();
+});
+
+test("an active copy cannot displace a disputed ending at the revision being repaired", async () => {
+  const pending = deferred();
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    readMatches: () => pending.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive({
+    ...welcome,
+    snapshot: { ...surrender, actions: badFull.actions },
+  });
+  await h.tick();
+  socket.receive({ ...welcome, snapshot: moved });
+  socket.receive(orderedStep());
+  assert.deepEqual(h.snapshots, []);
+  pending.resolve({ ok: true, snapshot: materializeMatch(surrender) });
+  await h.tick(2000);
+  assert.deepEqual(h.snapshots, [materializeMatch(surrender)]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("a bad HTTP base cannot release a buffered append before a verified replacement", async () => {
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    readMatches: async () => ({
+      ok: true,
+      snapshot: materializeMatch(badFull),
+    }),
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive(welcome);
+  socket.receive(orderedStep(3));
+  await h.tick();
+  assert.deepEqual(h.snapshots, []);
+  socket.receive({ ...welcome, snapshot: moved });
+  await h.tick(2000);
+  assert.deepEqual(h.snapshots, [materializeMatch(replied)]);
+  assert.equal(h.reads.length, 1);
+  h.channel.stop();
+});
+
+test("an invalid buffered actor or offset holds the trusted base and target revision", async () => {
+  for (const change of [{ playerId: "host" }, { from: 0 }]) {
+    const repair = deferred();
+    const rejected = /** @type {unknown[]} */ ([]);
+    const h = harness({
+      initialSnapshot: materializeMatch(start),
+      readMatches: () => repair.promise,
+      sync: new LiveRoundSync({
+        onWait: (wait) => {
+          if (wait.kind === "history")
+            rejected.push([wait.source, wait.revision]);
+        },
+      }),
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(welcome);
+    socket.receive({ ...orderedStep(3), ...change });
+    await h.tick();
+    repair.resolve({ ok: true, snapshot: materializeMatch(moved) });
+    await h.tick();
+    assert.deepEqual(rejected, [
+      [materializeMatch(start), 3],
+      [materializeMatch(moved), 3],
+    ]);
+    assert.deepEqual(h.snapshots, []);
+    socket.receive({ ...welcome, snapshot: replied });
+    assert.deepEqual(h.snapshots, [materializeMatch(replied)]);
+    h.channel.stop();
+  }
+});
+
+for (const kind of [
+  "snapshot",
+  "delta",
+  "buffered delta",
+  "legacy offset",
+  "gap",
+])
+  test(`an invalid legacy read leaves the revision open for correction after a ${kind}`, async () => {
+    const repair = deferred();
+    const h = harness({
+      initialSnapshot: materializeMatch(start),
+      readMatches: () => repair.promise,
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(welcome);
+    if (kind === "buffered delta") socket.receive(orderedStep(3));
+    if (kind === "gap") socket.receive(hint(2));
+    else if (kind === "legacy offset")
+      socket.receive({ ...delta(), host: { ...delta().host, from: 1 } });
+    else
+      socket.receive(
+        kind === "snapshot"
+          ? { ...welcome, snapshot: badFull }
+          : { ...orderedStep(), append: badFull.actions },
+      );
+    await h.tick();
+    repair.resolve(
+      response(2, {
+        ...opening,
+        revision: 2,
+        hostMatch: { ...white, fen: start.checkpoint.white },
+      }),
+    );
+    await h.tick();
+    assert.deepEqual(h.snapshots, []);
+    socket.receive({ ...welcome, snapshot: moved });
+    await h.tick(2000);
+    assert.deepEqual(h.snapshots, [
+      materializeMatch(kind === "buffered delta" ? replied : moved),
+    ]);
+    h.channel.stop();
+  });
+
+for (const receipt of [
+  "partial legacy",
+  "disputed ordered",
+  "inconsistent legacy",
+]) {
+  test(`newer active data cannot displace a disputed ending (${receipt})`, async () => {
+    const repair = deferred();
+    const h = harness({
+      initialSnapshot: materializeMatch(start),
+      readMatches: () => repair.promise,
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive({
+      ...welcome,
+      snapshot:
+        receipt === "disputed ordered"
+          ? { ...surrender, actions: badFull.actions }
+          : badFull,
+    });
+    await h.tick();
+    if (receipt !== "disputed ordered")
+      socket.receive(
+        frame(2, {
+          hostMatch: { ...white, status: "surrendered" },
+          guestMatch:
+            receipt === "partial legacy"
+              ? null
+              : match("black", { fen: black.fen }),
+        }),
+      );
+    socket.receive({ ...welcome, snapshot: { ...moved, revision: 3 } });
+    assert.deepEqual(h.snapshots, []);
+    const final = materializeMatch({ ...surrender, revision: 3 });
+    repair.resolve({ ok: true, snapshot: final });
+    await h.tick(2000);
+    assert.deepEqual(h.snapshots, [final]);
+    assert.equal(h.reads.length, 1);
+    h.channel.stop();
+  });
+}
+for (const gap of ["hint", "rejected snapshot"]) {
+  test(`an ending inside a gap survives a newer ${gap} until a verified result arrives`, async () => {
+    const repair = deferred();
+    const sync = new LiveRoundSync();
+    const h = harness({
+      sync,
+      initialSnapshot: materializeMatch(start),
+      readMatches: () => repair.promise,
+    });
+    await h.tick();
+    const socket = required(h.sockets[0]);
+    socket.receive(welcome);
+    const hinted = gap === "hint";
+    socket.receive(
+      hinted ? hint(3) : { ...welcome, snapshot: { ...badFull, revision: 3 } },
+    );
+    await h.tick();
+    socket.receive(
+      hinted
+        ? { ...welcome, snapshot: surrender }
+        : frame(2, {
+            hostMatch: { ...white, status: "surrendered" },
+            guestMatch: null,
+          }),
+    );
+    socket.receive({ ...welcome, snapshot: { ...moved, revision: 3 } });
+    assert.equal(sync.awaitingResult, true);
+    assert.deepEqual(h.snapshots, []);
+    const final = materializeMatch({ ...surrender, revision: 3 });
+    repair.resolve({ ok: true, snapshot: final });
+    await h.tick(2000);
+    assert.deepEqual(h.snapshots, [final]);
+    assert.equal(h.reads.length, 1);
+    h.channel.stop();
+  });
+}
+
+test("an unverified score still permits newer verified play", async () => {
+  const pending = deferred();
+  const h = harness({
+    initialSnapshot: materializeMatch(start),
+    readMatches: () => pending.promise,
+  });
+  await h.tick();
+  const socket = required(h.sockets[0]);
+  socket.receive({
+    ...welcome,
+    snapshot: { ...moved, result: { reason: "score", winner: "white" } },
+  });
+  await h.tick();
+  socket.receive({ ...welcome, snapshot: moved });
+  assert.deepEqual(h.snapshots, []);
+  socket.receive({ ...welcome, snapshot: replied });
+  assert.deepEqual(h.snapshots, [materializeMatch(replied)]);
+  h.channel.stop();
+  pending.resolve(response());
 });

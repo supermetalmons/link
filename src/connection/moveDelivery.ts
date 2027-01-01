@@ -68,6 +68,7 @@ import {
 } from "@mons/shared/game-sessions";
 import type { MatchSyncSnapshot } from "@mons/shared/match-sync";
 import { hasVerifiedMatchPositions } from "../game/historicalMatchModels.ts";
+import { gameModelFromFen } from "../game/gameVariants.ts";
 import {
   resolveRound,
   type AcceptedRound,
@@ -102,6 +103,7 @@ type MoveDeliveryDependencies = MoveReadDependencies & {
   ) => Promise<SubmitMoveResponse>;
   onError: (error: Error, kind: "storage" | "paused" | "conflict") => void;
   onStorageBlocked?: (block: NonNullable<MoveDelivery["storageBlock"]>) => void;
+  onPendingMovesRestored?: (delivery: MoveDelivery) => void;
   onConfirmed?: (delivery: MoveDelivery, final?: MatchSyncSnapshot) => void;
   onDetachedDrain?: () => void;
   onRejected?: (
@@ -394,6 +396,27 @@ export class MoveDelivery {
 
   get confirmedMoves() {
     return this.moves.confirmed.flatMovesString;
+  }
+
+  get confirmedVariant() {
+    return gameModelFromFen(this.moves.confirmed.fen)?.variant;
+  }
+
+  adoptCorrection(snapshot: MatchSyncSnapshot, variant: string) {
+    const actor = this.actorIn(snapshot);
+    if (!actor || sameState(actor, this.moves.confirmed)) return;
+    if (actor.flatMovesString || this.latest.flatMovesString) {
+      const previous = this.confirmedVariant;
+      if (!previous || previous === variant) return;
+    }
+    this.cancelDelivery();
+    this.transition({
+      type: "replace",
+      reason: "pair",
+      position: actor,
+      variant,
+      resetPair: false,
+    });
   }
 
   get rejectedTargets() {
@@ -1051,6 +1074,8 @@ export class MoveDelivery {
       flushing: !!this.barriers.size,
       currentBoard: this.isCurrentBoard,
     });
+    if (origin !== "initial" && this.store.bound && this.hasPendingMoves)
+      this.dependencies.onPendingMovesRestored?.(this);
     return !this.needsStorageRead;
   }
 

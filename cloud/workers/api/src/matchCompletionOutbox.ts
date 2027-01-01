@@ -80,6 +80,7 @@ export class MatchCompletionOutbox {
     private readonly storage: DurableObjectStorage,
     private readonly now: () => number,
     private readonly scheduleAlarm: ScheduleAlarm,
+    private readonly onResultReview?: (matchId: string) => void,
   ) {}
 
   has(matchId: string): boolean {
@@ -492,7 +493,7 @@ export class MatchCompletionOutbox {
   ) {
     const pending = destinations.some((step) => row[step] === READY);
     const reasons = Object.keys(review).length ? JSON.stringify(review) : null;
-    await this.storage.transaction(async (transaction) => {
+    const reviewed = await this.storage.transaction(async (transaction) => {
       const updated = this.storage.sql.exec(
         `UPDATE match_completions_canonical
          SET ratings = CASE WHEN ?1 = ${DONE} THEN ${DONE} ELSE ratings END,
@@ -523,6 +524,8 @@ export class MatchCompletionOutbox {
         (await transaction.getAlarm()) === retryAt
       )
         await transaction.deleteAlarm();
+      return !!review.result;
     });
+    if (reviewed) this.onResultReview?.(row.matchId);
   }
 }

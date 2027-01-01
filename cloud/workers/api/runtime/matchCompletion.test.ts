@@ -1,7 +1,17 @@
 import { env } from "cloudflare:workers";
 import { Game } from "mons-rules";
 import { expect, it, vi } from "vitest";
-import { compactMove } from "@mons/shared/game-sessions";
+import {
+  materializeMatch,
+  isReadMatchSyncResponse,
+} from "@mons/shared/match-sync";
+import { readRoundProjection, projectRoundMove } from "../src/roundSync.ts";
+import { replaySavedPositions } from "../src/matchRound.ts";
+import type { CommittedMatchMove } from "../src/matchStateTypes.ts";
+import {
+  compactMove,
+  normalizeMatchSnapshot,
+} from "@mons/shared/game-sessions";
 import { formatMatchTimer } from "@mons/shared/timers";
 import { canonicalScoreMatchPair } from "../../../../test/fixtures/completedMatchPair.mjs";
 import { inviteDocumentFixture } from "../test/inviteDocumentFixture.ts";
@@ -562,3 +572,109 @@ it("seals an unpaired surrender only when the second record is created", async (
     await ctx.storage.deleteAlarm();
   });
 });
+
+it.each(["score", "timer"] as const)(
+  "publishes the sealed %s from a cold round without rewriting old histories",
+  async (kind) => {
+    const { room, input, records, move } = await setup();
+    const target = { ...input, playerId: white, opponentId: black };
+    let clock = now;
+    const guest = records[1]!.value;
+    const { fen, flatMovesString } = guest;
+    if (kind === "score") {
+      const { game } = replaySavedPositions(records[0]!.value, guest);
+      expect(game.playFen("z").kind).toBe("complete");
+      guest.fen = game.toFen();
+      guest.flatMovesString = flatMovesString.slice(
+        0,
+        flatMovesString.lastIndexOf("-"),
+      );
+    } else {
+      const initial = new Game().toFen();
+      for (const row of records) {
+        row.value.flatMovesString = "";
+        row.value.fen = initial;
+      }
+    }
+    const read = (store: MatchStateStore, storage: DurableObjectStorage) => {
+      const pair = store.readPair(target);
+      const { inviteId, matchId, epoch } = input;
+      const snapshot = {
+        inviteId,
+        matchId,
+        revision: pair.revision,
+        hostPlayerId: white,
+        guestPlayerId: black,
+        hostMatch: normalizeMatchSnapshot(pair.playerMatch),
+        guestMatch: normalizeMatchSnapshot(pair.opponentMatch),
+      };
+      return {
+        projection: readRoundProjection(storage.sql, snapshot, {
+          revision: pair.revision,
+          epoch,
+        }),
+        snapshot,
+      };
+    };
+    await withWriter(room, async (_, ctx) => {
+      const store = new MatchStateStore(ctx.storage, { now: () => clock });
+      await store.createRecords({ ...input, records });
+      if (kind === "score") {
+        expect(read(store, ctx.storage).projection).toBeUndefined();
+        await store.move({
+          ...input,
+          playerId: black,
+          opponentId: white,
+          previousFlatMovesString: guest.flatMovesString,
+          flatMovesString,
+          fen,
+        });
+        const before = read(store, ctx.storage).projection;
+        if (!before) throw new Error("missing-imported-round");
+        let committed: CommittedMatchMove | undefined;
+        await store.move(move, (change) => {
+          committed = change;
+        });
+        if (!committed) throw new Error("missing-scoring-commit");
+        const final = read(store, ctx.storage);
+        const live = projectRoundMove(before, committed, final.snapshot);
+        expect(live?.projection).toEqual(final.projection);
+        expect(live?.delta).toBeUndefined();
+      } else {
+        const claim = { ...input, playerId: black, opponentId: white };
+        const { timer } = await store.startTimer(claim);
+        clock = timer.deadlineAtMs;
+        await store.claimTimer(claim);
+      }
+      await ctx.storage.deleteAlarm();
+    });
+    await evictCanonicalMatchRoom(room);
+    await withWriter(room, async (_, ctx) => {
+      const { projection, snapshot } = read(
+        new MatchStateStore(ctx.storage, { now: () => clock }),
+        ctx.storage,
+      );
+      if (!projection) throw new Error("missing-ordered-checkpoint");
+      expect(
+        isReadMatchSyncResponse({ ok: true, snapshot: projection.snapshot }),
+      ).toBe(true);
+      expect(projection.snapshot.result).toEqual({
+        winner: "black",
+        reason: kind,
+      });
+      const { ordered, ...compatibility } = materializeMatch(
+        projection.snapshot,
+      );
+      expect(compatibility).toEqual(snapshot);
+      expect(ordered?.count).toBe(kind === "score" ? projection.count : 0);
+      if (kind === "score") expect(projection.snapshot.actions).toContain("|");
+      expect(
+        readRoundProjection(ctx.storage.sql, snapshot, {
+          revision: snapshot.revision - 1,
+          epoch: input.epoch,
+        }),
+      ).toBeUndefined();
+      await ctx.storage.deleteAlarm();
+    });
+  },
+);

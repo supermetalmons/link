@@ -2,13 +2,19 @@ import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { GAME_PROTOCOL_ACCEPT } from "@mons/shared/data-contract";
+import {
+  GAME_PROTOCOL_ACCEPT,
+  ROUND_SYNC_ACCEPT,
+  ROUND_SYNC_HEADER,
+  applicationDataHeaders,
+} from "@mons/shared/data-contract";
 import { MATCH_SYNC_MAX_MESSAGE_BYTES } from "@mons/shared/match-sync";
 
 registerTypeScriptTestHooks();
 
 const {
   createMatchSyncSocketProtocols,
+  createGameSocketProtocols,
   getMatchSyncSocketUrl,
   MatchSyncApiError,
   MATCH_SYNC_REQUEST_TIMEOUT_MS,
@@ -485,4 +491,81 @@ test("preserves raw token and network failures without retrying", async () => {
     assert.equal(tokens, 1);
     assert.equal(fetches, stage === "fetch" ? 1 : 0);
   }
+});
+
+test("a negotiated release opts into v3 on round reads and both sockets, retaining v2 writes and rollback reads", async (t) => {
+  const { readApplicationRelease } =
+    await import("../src/session/applicationDataLifecycle.ts");
+  const active = { state: "active", dataEpoch: 1, generation: 1 };
+  const rollback = () => readApplicationRelease(async () => response(active));
+  t.after(async () => {
+    await rollback();
+  });
+  await readApplicationRelease(async () =>
+    response(active, 200, { [ROUND_SYNC_HEADER]: "3" }),
+  );
+  const token = "header.payload.signature";
+  assert.deepEqual(createGameSocketProtocols(token), [
+    "mons-game-v3",
+    "bearer." + token,
+    "mons-data-v1",
+  ]);
+  assert.equal(createMatchSyncSocketProtocols(token)[0], "mons-match-sync-v3");
+  const accept = (/** @type {string} */ path) =>
+    applicationDataHeaders(
+      undefined,
+      new URL(path, "https://api.mons.link"),
+      true,
+    ).get("Accept");
+  for (const path of [
+    "/invites/invite/bootstrap?selection=approved",
+    "/invites/invite/matches/invite/snapshot?checkResult=1",
+    "/auth/session/refresh?bootstrapInviteId=invite",
+    "/auth/session/anonymous?bootstrapInviteId=invite",
+    "/automatch/start?bootstrap=1",
+  ])
+    assert.equal(accept(path), ROUND_SYNC_ACCEPT);
+  for (const path of [
+    "/matches/move",
+    "/matches/surrender",
+    "/rematches/end",
+    "/automatch/start",
+    "/matches/history",
+  ])
+    assert.equal(accept(path), GAME_PROTOCOL_ACCEPT);
+
+  const seat = (/** @type {string} */ color) => {
+    const { fen: _fen, flatMovesString: _moves, ...seat } = match(color);
+    return seat;
+  };
+  const wire = value({
+    schemaVersion: 3,
+    hostMatch: seat("white"),
+    guestMatch: seat("black"),
+    actions: "a-b|c-z",
+    checkpoint: { white: "before", black: "after" },
+    result: null,
+  });
+  /** @type {(string|null)[]} */
+  const requested = [];
+  globalThis.fetch = async (_input, init) => {
+    requested.push(new Headers(init?.headers).get("Accept"));
+    return requested.length === 1 ? response(wire) : response();
+  };
+  const read = () => readMatchSyncViaApi("invite", "invite");
+  const round = await read();
+  assert.equal(round.snapshot.ordered?.count, 4);
+  assert.equal(round.snapshot.hostMatch?.flatMovesString, "a-b");
+  assert.equal(round.snapshot.guestMatch?.flatMovesString, "c-z");
+  assert.equal(round.snapshot.guestMatch?.fen, "after");
+  assert.deepEqual(await read(), value());
+  await rollback();
+  assert.equal(createGameSocketProtocols(token)[0], "mons-game-v2");
+  assert.equal(createMatchSyncSocketProtocols(token)[0], "mons-match-sync-v2");
+  assert.deepEqual(await read(), value());
+  assert.deepEqual(requested, [
+    ROUND_SYNC_ACCEPT,
+    ROUND_SYNC_ACCEPT,
+    GAME_PROTOCOL_ACCEPT,
+  ]);
 });

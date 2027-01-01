@@ -238,7 +238,7 @@ npm run smoke:invite-metadata -- --base-url https://api.mons.link --invite-id <e
 
 Reaction checks require the match ID for v2 appearance delivery and publish no reaction. Metadata and reaction checks verify HTTP or socket snapshots, heartbeat, and reconnect behavior while preserving canonical data.
 
-For shared game socket changes, promote the API first and add `--live` to the reaction check above. This checks all four initial snapshots, the heartbeat and the current match revision on a single public `mons-game-v2` connection. For a rematch, the requested index must appear in at least one player's rematch list. The initial appearance snapshot must include each player who has a match record or registered that rematch. Individual endpoints support fallback. Gameplay HTTP requests use `applicationDataHeaders(headers, url)` to negotiate v2.
+For shared game socket changes, verify v2 compatibility after API promotion. Add `--live` to the reaction check above. This checks all four initial snapshots, the heartbeat and the current match revision on a single public `mons-game-v2` connection. The check fails if that connection receives a v3 match snapshot or delta. For a rematch, the requested index must appear in at least one player's rematch list. The initial appearance snapshot must include each player who has a match record or registered that rematch. Individual endpoints support fallback. The lifecycle smoke uses v2 HTTP reads. The browser checks below verify ordered delivery.
 
 If clients fall back to individual sockets, check `game_socket_admission_failed` in the API logs. Its `stage` identifies where the room failed. A `wagers-unavailable` reason at `invite-read` or `finalize` means the room could not read, prepare or store the wager snapshot and returned 503. Invalid data still returns 409. Normal access denials, capacity limits and pending game transitions do not emit this event.
 
@@ -252,6 +252,8 @@ After the API supports the candidate protocol, run the prepared frontend against
 node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/benchmark-multiplayer.ts --candidate
 node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/benchmark-multiplayer.ts --production
 ```
+
+The benchmark expects `mons-game-v3` by default. Use `--v2` when measuring an older frontend or a server without the ordered round capability. The flag selects the expected protocol in the observer. Browser negotiation still depends on the release response.
 
 Each run plays 105 legal actions in three isolated Chromium contexts on one machine. The players alternate turns with drainer and mana moves. Each action waits for the expected piece on all three boards and for the sender to clear the saved move after a matching acknowledgement. The benchmark checks the command against the saved action and verifies the player, invite and match on both transports. Socket replies must also match the outgoing request ID. HTTP fallback must reuse the original command.
 
@@ -279,7 +281,17 @@ The v2 rollout used two baseline runs, two candidate runs and a final production
 
 ### Multiplayer protocol upgrades
 
-`MOVE_PROTOCOL` in the API Worker configuration controls the rollout. Production uses `v2`. A new client requests `mons-game-v2` or `mons-match-sync-v2` on the socket and negotiates the game version on HTTP through `applicationDataHeaders(headers, url)`. The move endpoint checks the command version itself.
+[Ordered round delivery](../cloud/README.md#ordered-round-delivery) is additive. Keep `MOVE_PROTOCOL=v2` for compact commands. The change requires no data migration, epoch change or coordinated maintenance.
+
+1. Run `npm run test:multiplayer` locally. It covers both versions, reconnect, duplicate delivery, rejection, rematches, undo across reload and recovery after a missed update.
+2. Promote the API first. Verify that an active `GET /release` exposes `X-Mons-Round-Sync: 3` and that the v2 lifecycle and socket checks still pass.
+3. Run the candidate browser benchmark and its `--drop-update` case with the new API. After frontend promotion repeat the production checks. Confirm one HTTP repair for the spectator and no fallback reads in the normal run.
+
+For rollback, restore the previous frontend first and keep an API that understands both versions for open tabs. A fresh page with an older API uses v2 automatically. A tab that already negotiated v3 may need to reload against an older API. A compatible `v2-snapshots` build can disable deltas for both protocols without changing command validation.
+
+#### Earlier v1 to v2 command upgrade
+
+`MOVE_PROTOCOL` in the API Worker configuration controls the command rollout. The move endpoint checks the command version itself.
 
 1. For the v1 to v2 upgrade, promote the compatible `transition` API first. Verify the lifecycle and live socket checks. Compare the candidate frontend to the baseline before changing public frontend traffic.
 2. Prepare a `v2-snapshots` API version for rollback and a `v2` API version for enforcement. Record both version IDs. Promote the verified frontend and confirm the new assets on `mons.link`.

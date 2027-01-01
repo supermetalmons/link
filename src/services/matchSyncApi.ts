@@ -1,5 +1,9 @@
+import { orderedRoundsEnabled } from "../session/applicationDataLifecycle.ts";
 import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
-import { GAME_SOCKET_PROTOCOL } from "@mons/shared/game-socket";
+import {
+  GAME_SOCKET_PROTOCOL,
+  ORDERED_GAME_SOCKET_PROTOCOL,
+} from "@mons/shared/game-socket";
 import type {
   ApiHttpUrl,
   ApiSocketUrl,
@@ -10,7 +14,10 @@ import { parseInviteMatchIndex } from "@mons/shared/rematches";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   MATCH_SYNC_SOCKET_PROTOCOL,
+  ROUND_SYNC_SOCKET_PROTOCOL,
   isReadMatchSyncResponse,
+  materializeMatch,
+  type ReadMatchSyncResponse,
 } from "@mons/shared/match-sync";
 import {
   REACTION_AUTH_PROTOCOL_PREFIX,
@@ -25,7 +32,7 @@ import {
 } from "./apiTransport";
 import { cancelBody } from "./applicationTransport";
 type SnapshotEndpoint = "GET /invites/:inviteId/matches/:matchId/snapshot";
-type ReadMatchSyncResponse = ApiResponse<SnapshotEndpoint>;
+type MatchWireResponse = ApiResponse<SnapshotEndpoint>;
 
 export const MATCH_SYNC_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -62,12 +69,19 @@ export function getGameSocketUrl(
   return `${API_ROOT.replace("https:", "wss:")}${matchSyncPath(inviteId, matchId)}/live`;
 }
 
+export const matchSocketProtocol = () =>
+  orderedRoundsEnabled
+    ? ROUND_SYNC_SOCKET_PROTOCOL
+    : MATCH_SYNC_SOCKET_PROTOCOL;
+export const gameSocketProtocol = () =>
+  orderedRoundsEnabled ? ORDERED_GAME_SOCKET_PROTOCOL : GAME_SOCKET_PROTOCOL;
+
 export function createMatchSyncSocketProtocols(token: string): string[] {
-  return socketProtocols(MATCH_SYNC_SOCKET_PROTOCOL, token);
+  return socketProtocols(matchSocketProtocol(), token);
 }
 
 export function createGameSocketProtocols(token: string): string[] {
-  return socketProtocols(GAME_SOCKET_PROTOCOL, token);
+  return socketProtocols(gameSocketProtocol(), token);
 }
 
 function socketProtocols(protocol: string, token: string): string[] {
@@ -90,13 +104,13 @@ export async function readMatchSyncViaApi(
   const url =
     `${API_ROOT}${matchSyncPath(inviteId, matchId)}/snapshot` as const;
   let checkResult = options.checkResult === true;
-  return requestChannelJson(
+  const response = await requestChannelJson(
     {
       tokenProvider,
       signal: options.signal,
       timeoutMs: MATCH_SYNC_REQUEST_TIMEOUT_MS,
       maxResponseBytes: MATCH_SYNC_MAX_MESSAGE_BYTES,
-      validate: (payload): payload is ReadMatchSyncResponse =>
+      validate: (payload): payload is MatchWireResponse =>
         isReadMatchSyncResponse(payload) &&
         (checkResult || !payload.unsealed) &&
         payload.snapshot.inviteId === inviteId &&
@@ -129,4 +143,5 @@ export async function readMatchSyncViaApi(
       },
     },
   );
+  return { ...response, snapshot: materializeMatch(response.snapshot) };
 }

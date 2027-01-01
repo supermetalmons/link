@@ -5,6 +5,7 @@ import { MATCH_MOVE_PATH } from "@mons/shared/game-sessions";
 import {
   APPLICATION_DATA_EPOCH,
   GAME_PROTOCOL_ACCEPT,
+  requestsOrderedRound,
   usesGameProtocol,
 } from "@mons/shared/data-contract";
 import {
@@ -272,7 +273,8 @@ async function dispatchRequest(
       pathname !== MATCH_MOVE_PATH &&
       usesGameProtocol(url) &&
       requireMoveProtocolV2(admittedEnv) &&
-      request.headers.get("Accept") !== GAME_PROTOCOL_ACCEPT
+      request.headers.get("Accept") !== GAME_PROTOCOL_ACCEPT &&
+      !requestsOrderedRound(request)
     )
       return applicationContractResponse(request, "update-required");
     if (route.needsContext) {

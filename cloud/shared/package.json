@@ -31,6 +31,7 @@
     "./nfts": "./src/nfts.ts",
     "./profile-game-projections": "./src/profile-game-projections.ts",
     "./profiles": "./src/profiles.ts",
+    "./round-sync": "./src/round-sync.ts",
     "./ratings": "./src/ratings.ts",
     "./reactions": "./src/reactions.ts",
     "./rematches": "./src/rematches.ts",

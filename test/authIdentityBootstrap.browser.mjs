@@ -61,7 +61,7 @@ const presentationProfile = {
   profileMons: { demon: 0, angel: 0, drainer: 0, spirit: 0, mystic: 0 },
 };
 /**
- * @typedef {import("@mons/shared/game-bootstrap").ReadGameBootstrapResponse} IdentityGameFixture
+ * @typedef {Omit<import("@mons/shared/game-bootstrap").ReadGameBootstrapResponse,"match"> & {match:import("@mons/shared/match-sync").MatchSyncSnapshot}} IdentityGameFixture
  * @typedef {{path: string, query: string, method: string, body: Record<string, unknown> | undefined}} IdentityRequest
  * @typedef {{page: import("playwright").Page, context: import("playwright").BrowserContext, origin: string, requests: IdentityRequest[], appGate: PromiseWithResolvers<void>, sessionGate: PromiseWithResolvers<void>, identityGate: PromiseWithResolvers<void>, appRequested: PromiseWithResolvers<void>, sessionRequested: PromiseWithResolvers<void>, identityRequested: PromiseWithResolvers<void>, metadataConnected: PromiseWithResolvers<void>, setAuthoritativeProfile(next: typeof profile): void, fillGuest(): void}} IdentityFixtureContext
  * @typedef {{path?: string, restored?: boolean, holdApp?: boolean, holdSession?: boolean, holdIdentity?: boolean, spectator?: boolean, unpaired?: boolean, quotaKey?: string | null, storedUsername?: string, holdPresentationFrames?: boolean, identity?: unknown, fallbackIdentity?: unknown}} IdentityOptions

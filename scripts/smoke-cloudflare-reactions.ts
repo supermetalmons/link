@@ -119,7 +119,11 @@ function snapshotTracker({ inviteId, matchId }: Options, live: boolean) {
     bytes: number,
   ): "invalid" | "pending" | "ready" | "revision" => {
     if (handshake) {
-      if (!isGameSocketMessage(value, bytes) || !handshake.accept(value))
+      if (
+        !isGameSocketMessage(value, bytes) ||
+        (value.channel === "matches" && value.message.schemaVersion === 3) ||
+        !handshake.accept(value)
+      )
         return "invalid";
       if (value.channel === "matches") {
         const update = value.message;

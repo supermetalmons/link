@@ -14,7 +14,7 @@ import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   isMatchSyncUpdate,
   type MatchSyncUpdate,
-  type MatchSyncSnapshot,
+  type MatchWireSnapshot,
 } from "./match-sync.ts";
 import {
   isInviteReactionForInvite,
@@ -31,11 +31,12 @@ export type GameSocketMessage =
   | { channel: "reaction"; message: InviteRoomMessage };
 
 export const GAME_SOCKET_LEGACY_PROTOCOL = "mons-game-v1";
+export const ORDERED_GAME_SOCKET_PROTOCOL = "mons-game-v3";
 export const GAME_SOCKET_PROTOCOL = "mons-game-v2";
 
 export function hasGameSocketAppearances(
   metadata: InviteMetadataSnapshot,
-  match: MatchSyncSnapshot,
+  match: MatchWireSnapshot,
   index: number,
   players: readonly string[],
 ): boolean {
@@ -60,7 +61,7 @@ export class GameSocketHandshake {
   private pair: PlayerPair | undefined;
   private metadata: { snapshot: InviteMetadataSnapshot; index: number } | null =
     null;
-  private match: MatchSyncSnapshot | null = null;
+  private match: MatchWireSnapshot | null = null;
   private pendingReaction: InviteRoomSnapshot | null = null;
   private validatedReaction: InviteRoomSnapshot | null = null;
 

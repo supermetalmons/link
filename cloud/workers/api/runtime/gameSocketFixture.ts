@@ -1,6 +1,7 @@
 import { classic } from "./roundFixture.ts";
 import {
   GAME_SOCKET_PROTOCOL,
+  type ORDERED_GAME_SOCKET_PROTOCOL,
   type GameSocketMessage,
 } from "@mons/shared/game-socket";
 import { REACTION_HEARTBEAT_RESPONSE } from "@mons/shared/reactions";
@@ -183,10 +184,13 @@ export function acceptRoomSocket(
   return socket;
 }
 
-export function acceptGameSocket(response: Response) {
-  expect(response.headers.get("Sec-WebSocket-Protocol")).toBe(
-    GAME_SOCKET_PROTOCOL,
-  );
+export function acceptGameSocket(
+  response: Response,
+  protocol:
+    | typeof GAME_SOCKET_PROTOCOL
+    | typeof ORDERED_GAME_SOCKET_PROTOCOL = GAME_SOCKET_PROTOCOL,
+) {
+  expect(response.headers.get("Sec-WebSocket-Protocol")).toBe(protocol);
   const raw: string[] = [];
   const frames: GameSocketMessage[] = [];
   const socket = acceptRoomSocket(response, (message) => {

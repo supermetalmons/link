@@ -1,4 +1,12 @@
 import {
+  appendRoundActions,
+  isRoundAppend,
+  projectRound,
+  type OrderedHistory,
+  type RoundDelta,
+  type RoundSnapshot,
+} from "./round-sync.ts";
+import {
   isGameSessionMatch,
   isMoveFen,
   type GameSessionMatch,
@@ -6,6 +14,7 @@ import {
 import { normalizeRecordKey } from "./ids.ts";
 import {
   MAX_MATCH_HISTORY_BYTES,
+  MAX_MATCH_HISTORY_ENTRIES,
   isMatchHistoryWithinLimits,
 } from "./match-protocol.ts";
 import { parseInviteMatchIndex } from "./rematches.ts";
@@ -18,11 +27,15 @@ export type MatchSyncSnapshot = {
   guestPlayerId: string | null;
   hostMatch: GameSessionMatch | null;
   guestMatch: GameSessionMatch | null;
+  ordered?: OrderedHistory;
 };
 
-export type ReadMatchSyncResponse = {
+export type MatchWireSnapshot = MatchSyncSnapshot | RoundSnapshot;
+export type ReadMatchSyncResponse<
+  T extends MatchWireSnapshot = MatchSyncSnapshot,
+> = {
   ok: true;
-  snapshot: MatchSyncSnapshot;
+  snapshot: T;
   unsealed?: true;
 };
 
@@ -47,15 +60,20 @@ export type MatchSyncRevision = {
   revision: number;
 };
 
-export type MatchSyncDelta = Omit<MatchSyncRevision, "type"> & {
+export type PlayerDelta = Omit<MatchSyncRevision, "type"> & {
   type: "delta";
   baseRevision: number;
   host: MatchAppend | null;
   guest: MatchAppend | null;
 };
 
+export type MatchSyncDelta = PlayerDelta | RoundDelta;
 export type MatchSyncUpdate =
-  MatchSyncMessage | MatchSyncDelta | MatchSyncRevision;
+  | MatchSyncMessage
+  | { schemaVersion: 3; type: "snapshot"; snapshot: RoundSnapshot }
+  | MatchSyncDelta
+  | MatchSyncRevision;
+export const ROUND_SYNC_SOCKET_PROTOCOL = "mons-match-sync-v3";
 
 const MATCH_SYNC_LEGACY_SOCKET_PROTOCOL = "mons-match-sync-v1";
 const MATCH_SYNC_SOCKET_PROTOCOL = "mons-match-sync-v2";
@@ -72,6 +90,20 @@ const isKey = (value: unknown): value is string =>
 const isUid = (value: unknown): value is string =>
   isKey(value) && value.length <= 128;
 
+function validSnapshotIdentity(value: Record<string, unknown>) {
+  return (
+    isKey(value.inviteId) &&
+    isKey(value.matchId) &&
+    parseInviteMatchIndex(value.inviteId, value.matchId) !== null &&
+    Number.isSafeInteger(value.revision) &&
+    (value.revision as number) >= 0 &&
+    isUid(value.hostPlayerId) &&
+    (value.guestPlayerId === null ||
+      (isUid(value.guestPlayerId) &&
+        value.guestPlayerId !== value.hostPlayerId))
+  );
+}
+
 function isMatchSyncSnapshot(value: unknown): value is MatchSyncSnapshot {
   return (
     isRecord(value) &&
@@ -84,31 +116,58 @@ function isMatchSyncSnapshot(value: unknown): value is MatchSyncSnapshot {
       "hostMatch",
       "guestMatch",
     ]) &&
-    isKey(value.inviteId) &&
-    isKey(value.matchId) &&
-    parseInviteMatchIndex(value.inviteId, value.matchId) !== null &&
-    Number.isSafeInteger(value.revision) &&
-    (value.revision as number) >= 0 &&
-    isUid(value.hostPlayerId) &&
-    (value.guestPlayerId === null ||
-      (isUid(value.guestPlayerId) &&
-        value.guestPlayerId !== value.hostPlayerId)) &&
+    validSnapshotIdentity(value) &&
     (value.hostMatch === null || isGameSessionMatch(value.hostMatch)) &&
     (value.guestMatch === null ||
       (value.guestPlayerId !== null && isGameSessionMatch(value.guestMatch)))
   );
 }
 
+function isOrderedSnapshot(value: unknown): value is RoundSnapshot {
+  if (
+    !isRecord(value) ||
+    value.schemaVersion !== 3 ||
+    !hasExactKeys(value, [
+      "schemaVersion",
+      "inviteId",
+      "matchId",
+      "revision",
+      "hostPlayerId",
+      "guestPlayerId",
+      "hostMatch",
+      "guestMatch",
+      "actions",
+      "checkpoint",
+      "result",
+    ])
+  )
+    return false;
+  return validSnapshotIdentity(value) && projectRound(value) !== null;
+}
+
+export function isMatchWireSnapshot(
+  value: unknown,
+): value is MatchWireSnapshot {
+  return isMatchSyncSnapshot(value) || isOrderedSnapshot(value);
+}
+
+export function materializeMatch(value: MatchWireSnapshot): MatchSyncSnapshot {
+  if (!("schemaVersion" in value)) return value;
+  const snapshot = projectRound(value);
+  if (!snapshot) throw new TypeError("invalid-ordered-round");
+  return snapshot;
+}
+
 function isReadMatchSyncResponse(
   value: unknown,
-): value is ReadMatchSyncResponse {
+): value is ReadMatchSyncResponse<MatchWireSnapshot> {
   return (
     isRecord(value) &&
     (hasExactKeys(value, ["ok", "snapshot"]) ||
       (value.unsealed === true &&
         hasExactKeys(value, ["ok", "snapshot", "unsealed"]))) &&
     value.ok === true &&
-    isMatchSyncSnapshot(value.snapshot)
+    isMatchWireSnapshot(value.snapshot)
   );
 }
 
@@ -143,9 +202,15 @@ function isAppend(value: unknown): value is MatchAppend | null {
 
 export function isMatchSyncUpdate(value: unknown): value is MatchSyncUpdate {
   if (!isRecord(value)) return false;
-  if (value.type === "snapshot") return isMatchSyncMessage(value);
+  if (value.type === "snapshot")
+    return (
+      isMatchSyncMessage(value) ||
+      (value.schemaVersion === 3 &&
+        hasExactKeys(value, ["schemaVersion", "type", "snapshot"]) &&
+        isOrderedSnapshot(value.snapshot))
+    );
   if (
-    value.schemaVersion !== 2 ||
+    (value.schemaVersion !== 2 && value.schemaVersion !== 3) ||
     !isKey(value.inviteId) ||
     !isKey(value.matchId) ||
     parseInviteMatchIndex(value.inviteId, value.matchId) === null ||
@@ -155,6 +220,27 @@ export function isMatchSyncUpdate(value: unknown): value is MatchSyncUpdate {
   )
     return false;
   const keys = ["schemaVersion", "type", "inviteId", "matchId", "revision"];
+  if (value.schemaVersion === 3)
+    return (
+      value.type === "delta" &&
+      hasExactKeys(value, [
+        ...keys,
+        "baseRevision",
+        "playerId",
+        "from",
+        "append",
+        "checkpoint",
+      ]) &&
+      value.revision > 0 &&
+      value.baseRevision === value.revision - 1 &&
+      isUid(value.playerId) &&
+      typeof value.from === "number" &&
+      Number.isSafeInteger(value.from) &&
+      value.from >= 0 &&
+      value.from < 2 * MAX_MATCH_HISTORY_ENTRIES &&
+      isRoundAppend(value.append) &&
+      isMoveFen(value.checkpoint)
+    );
   if (value.type === "revision") return hasExactKeys(value, keys);
   return (
     value.type === "delta" &&
@@ -188,6 +274,52 @@ function applyAppend(
   return { ...match, flatMovesString, fen: change.fen };
 }
 
+function applyRoundDelta(
+  previous: MatchSyncSnapshot,
+  delta: RoundDelta,
+): MatchSyncSnapshot | null {
+  const { hostMatch, guestMatch, ordered } = previous;
+  if (
+    !hostMatch ||
+    !guestMatch ||
+    !ordered ||
+    ordered.result ||
+    delta.from !== ordered.count ||
+    !isRoundAppend(delta.append) ||
+    !isMoveFen(delta.checkpoint)
+  )
+    return null;
+  const host = hostMatch.color === ordered.next;
+  if (
+    delta.playerId !== (host ? previous.hostPlayerId : previous.guestPlayerId)
+  )
+    return null;
+  const actor = host ? hostMatch : guestMatch;
+  const ends = delta.append.endsWith("|");
+  const moves = ends ? delta.append.slice(0, -1) : delta.append;
+  const flatMovesString = actor.flatMovesString
+    ? actor.flatMovesString + "-" + moves
+    : moves;
+  if (!isMatchHistoryWithinLimits(flatMovesString)) return null;
+  const match = { ...actor, flatMovesString, fen: delta.checkpoint };
+
+  return {
+    ...previous,
+    revision: delta.revision,
+    hostMatch: host ? match : hostMatch,
+    guestMatch: host ? guestMatch : match,
+    ordered: {
+      ...appendRoundActions(
+        ordered.actions,
+        ordered.next,
+        ordered.count,
+        delta.append,
+      ),
+      result: null,
+    },
+  };
+}
+
 export function applyMatchSyncDelta(
   previous: MatchSyncSnapshot,
   delta: MatchSyncDelta,
@@ -199,6 +331,7 @@ export function applyMatchSyncDelta(
     delta.revision !== previous.revision + 1
   )
     return null;
+  if (delta.schemaVersion === 3) return applyRoundDelta(previous, delta);
   const hostMatch = applyAppend(
     previous.hostMatch,
     previous.hostPlayerId,
@@ -210,7 +343,8 @@ export function applyMatchSyncDelta(
     delta.guest,
   );
   if (hostMatch === undefined || guestMatch === undefined) return null;
-  return { ...previous, revision: delta.revision, hostMatch, guestMatch };
+  const { ordered: _ordered, ...pair } = previous;
+  return { ...pair, revision: delta.revision, hostMatch, guestMatch };
 }
 
 export {

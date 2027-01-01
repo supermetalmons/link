@@ -1,7 +1,5 @@
-import {
-  countMoveHistory,
-  type GameSessionMatch,
-} from "@mons/shared/game-sessions";
+import { splitRoundActions } from "@mons/shared/round-sync";
+import { type GameSessionMatch } from "@mons/shared/game-sessions";
 import { Game, type Color } from "mons-rules/rules";
 import type { ProposedAction } from "./matchStateLogic.ts";
 import { movesFromFlatString } from "@mons/shared/match-protocol";
@@ -157,12 +155,18 @@ export function restoreRound(players: MatchSide[], log?: RoundLog) {
   if (!log.move_log || !log.turn_fen) invalid();
   const game = readLivePosition(log.turn_fen);
 
-  // A pipe ends a turn. White owns the first turn, then the seats alternate.
   const moves = decodeMoveLog(log.move_log);
-  const turns = moves.split("|");
+  const history = splitRoundActions(moves);
   const active = game.activeColor;
   const previous = seats[active === "white" ? "black" : "white"].match;
-  if (turns.length !== game.turnNumber) invalid();
+  if (
+    !history ||
+    history.turnNumber !== game.turnNumber ||
+    history.next !== active ||
+    history.white !== white.match.flatMovesString ||
+    history.black !== black.match.flatMovesString
+  )
+    invalid();
 
   if (previous.fen !== log.turn_fen) {
     const restored = importRound(seats);
@@ -171,21 +175,8 @@ export function restoreRound(players: MatchSide[], log?: RoundLog) {
     return { round: restored.round, prefix: "" };
   }
 
-  const histories: Record<Color, string[]> = { white: [], black: [] };
-  for (const [index, turn] of turns.entries()) {
-    if (!turn && index === turns.length - 1) break;
-    if (!turn) invalid();
-    histories[index % 2 ? "black" : "white"].push(turn);
-  }
-  const counts = { white: 0, black: 0 };
-  for (const color of ["white", "black"] as const) {
-    const history = histories[color].join("-");
-    if (history !== seats[color].match.flatMovesString) invalid();
-    counts[color] = countMoveHistory(history);
-  }
-
   // FEN has no undo stack. Only the current turn's surviving actions can be undone.
-  const tail = turns.at(-1)!;
+  const { counts, tail } = history;
   const activeFen = seats[active].match.fen;
   if (tail) {
     const stack: string[] = [];

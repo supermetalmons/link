@@ -6167,6 +6167,7 @@ for (const [kind, update] of Object.entries({
     services.readGameBootstrapViaApi = async (...args) => {
       const value = await bootstrap(...args);
       await pending.promise;
+      assert.ok(!("schemaVersion" in value.match));
       return { ...value, match: { ...value.match, ...update } };
     };
     await h.connect();

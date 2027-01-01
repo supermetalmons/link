@@ -24,6 +24,8 @@ export type MatchStateRecordRequest = MatchStateAuthority & {
 };
 
 export type CommittedMatchMove = MatchStateRecordRequest & {
+  append: string;
+  finished?: { winnerUid: string; loserUid: string };
   revision: number;
   value: MatchStateRecord;
 };

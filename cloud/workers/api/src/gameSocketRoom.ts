@@ -1,6 +1,7 @@
 import type { ApiTransportStatus } from "@mons/shared/api-contracts";
 import {
   GAME_SOCKET_PROTOCOL,
+  ORDERED_GAME_SOCKET_PROTOCOL,
   GAME_SOCKET_LEGACY_PROTOCOL,
   hasGameSocketAppearances,
   type GameSocketMessage,
@@ -23,7 +24,11 @@ import {
 import { readSocketSession, socketSessionCurrent } from "./socketSession.ts";
 import type { SocketCapacityCheck } from "./socketCapacity.ts";
 import { gameSocketTags } from "./socketTags.ts";
-import { acceptRoomSocket } from "./socketUpgrade.ts";
+import {
+  acceptRoomSocket,
+  snapshotMessage,
+  roundSnapshotMessage,
+} from "./socketUpgrade.ts";
 
 type GameEndpoint = "GET /invites/:inviteId/matches/:matchId/live";
 type AdmissionStage =
@@ -64,7 +69,9 @@ function readAdmission(
   const authenticated = header("Authenticated");
   const ip = header("IP");
   const protocol = request.headers.get("Sec-WebSocket-Protocol");
-  const modern = protocol === GAME_SOCKET_PROTOCOL;
+  const modern =
+    protocol === GAME_SOCKET_PROTOCOL ||
+    protocol === ORDERED_GAME_SOCKET_PROTOCOL;
   if (
     (!modern && (requireV2 || protocol !== GAME_SOCKET_LEGACY_PROTOCOL)) ||
     (authenticated !== "1" && authenticated !== "0") ||
@@ -80,6 +87,7 @@ function readAdmission(
     const attachment = decodeSocketAttachment({
       channel: "game",
       schemaVersion: modern ? 2 : 1,
+      ...(protocol === ORDERED_GAME_SOCKET_PROTOCOL && { roundVersion: 3 }),
       ...(modern
         ? { loginUid: login === null ? null : decodeURIComponent(login) }
         : {}),
@@ -117,10 +125,6 @@ function validateInvite(
   return { metadata, index, wagers: wagers.snapshot };
 }
 
-function snapshotMessage<T>(snapshot: T) {
-  return { schemaVersion: 1, type: "snapshot", snapshot } as const;
-}
-
 function upgrade(
   ctx: DurableObjectState,
   attachment: GameSocketAttachment,
@@ -134,9 +138,11 @@ function upgrade(
     messages,
     tags: gameSocketTags(attachment.role, ip),
     protocol:
-      attachment.schemaVersion === 2
-        ? GAME_SOCKET_PROTOCOL
-        : GAME_SOCKET_LEGACY_PROTOCOL,
+      attachment.roundVersion === 3
+        ? ORDERED_GAME_SOCKET_PROTOCOL
+        : attachment.schemaVersion === 2
+          ? GAME_SOCKET_PROTOCOL
+          : GAME_SOCKET_LEGACY_PROTOCOL,
   });
 }
 
@@ -199,9 +205,19 @@ export async function acceptGameSocket(
       stage = "reaction-snapshot";
       const snapshot = prepared.snapshot();
       stage = "upgrade";
+      const round = matches.wireSnapshot(
+        match.snapshot,
+        attachment.roundVersion === 3,
+      );
       return upgrade(ctx, attachment, ip, [
         { channel: "metadata", message: snapshotMessage(metadata) },
-        { channel: "matches", message: snapshotMessage(match.snapshot) },
+        {
+          channel: "matches",
+          message:
+            "schemaVersion" in round
+              ? roundSnapshotMessage(round)
+              : snapshotMessage(round),
+        },
         { channel: "wagers", message: snapshotMessage(wagers) },
         { channel: "reaction", message: snapshot },
       ]);

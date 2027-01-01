@@ -5,6 +5,7 @@ import { chromium, type Browser, type Page } from "playwright";
 import { Game, type Color } from "mons-rules";
 import {
   GAME_SOCKET_PROTOCOL,
+  ORDERED_GAME_SOCKET_PROTOCOL,
   GameSocketHandshake,
   isGameSocketMessage,
 } from "@mons/shared/game-socket";
@@ -239,7 +240,7 @@ export function instrument({
   };
   window.WebSocket = class extends WebSocket {
     #welcome: string[] = [];
-    #droppedDelta?: MatchSyncDelta;
+    #droppedUpdate?: Pick<MatchSyncDelta, "inviteId" | "matchId" | "revision">;
     #sent: { row: Frame; id: string } | null = null;
 
     constructor(...args: ConstructorParameters<typeof WebSocket>) {
@@ -273,12 +274,12 @@ export function instrument({
         }
         const row = window.delivery;
         if (
-          this.#droppedDelta &&
+          this.#droppedUpdate &&
           msg.channel === "matches" &&
           msg.message.type === "revision" &&
-          msg.message.inviteId === this.#droppedDelta.inviteId &&
-          msg.message.matchId === this.#droppedDelta.matchId &&
-          msg.message.revision === this.#droppedDelta.revision
+          msg.message.inviteId === this.#droppedUpdate.inviteId &&
+          msg.message.matchId === this.#droppedUpdate.matchId &&
+          msg.message.revision === this.#droppedUpdate.revision
         )
           row.hinted = true;
         if (msg.type === "move-result") {
@@ -309,9 +310,9 @@ export function instrument({
           row.receive ||= time();
           row.update = data;
           row.updateCount = ++updateCount;
-          if (fault === "update" && msg.message.type === "delta") {
+          if (fault === "update") {
             fault = null;
-            this.#droppedDelta = msg.message;
+            this.#droppedUpdate = msg.message.snapshot ?? msg.message;
             row.dropped = true;
             event.stopImmediatePropagation();
           }
@@ -406,20 +407,34 @@ export class ExpectedUploads {
   }
 }
 
-type Viewer = { page: Page; flipped: boolean; uploads: ExpectedUploads };
+type GameProtocol =
+  typeof GAME_SOCKET_PROTOCOL | typeof ORDERED_GAME_SOCKET_PROTOCOL;
+type Viewer = {
+  page: Page;
+  flipped: boolean;
+  uploads: ExpectedUploads;
+  protocol: GameProtocol;
+};
 type MoveUpdate = "delta" | "snapshot";
 type Target = {
   site: string;
   api: string;
   fetcher: typeof fetch;
   expectedUpdate?: MoveUpdate;
+  protocol?: GameProtocol;
   assets?: string | null;
   configurePage?(page: Page): Promise<void>;
 };
 
 async function startPage(
   browser: Browser,
-  { site, api, assets, configurePage }: Target,
+  {
+    site,
+    api,
+    assets,
+    configurePage,
+    protocol = ORDERED_GAME_SOCKET_PROTOCOL,
+  }: Target,
   inviteId: string,
   viewer: BenchmarkParticipant,
   color: Color | null,
@@ -445,7 +460,7 @@ async function startPage(
     fault: color === (fault === "update" ? null : "white") ? fault : null,
     movePath: MATCH_MOVE_PATH,
     matchUrl: `${api}/invites/${inviteId}/matches/${inviteId}`,
-    gameProtocol: GAME_SOCKET_PROTOCOL,
+    gameProtocol: protocol,
   });
   const seed = site + "/__manual-benchmark";
   await page.route(seed, (r) =>
@@ -531,9 +546,15 @@ async function startPage(
         handshake.accept(frame),
       "Invalid game socket welcome",
     );
+    if (frame.channel === "matches" && frame.message.type === "snapshot")
+      assert.equal(
+        frame.message.schemaVersion,
+        protocol === ORDERED_GAME_SOCKET_PROTOCOL ? 3 : 1,
+        "Unexpected match welcome version",
+      );
   }
   assert(handshake.complete, "Incomplete game socket welcome");
-  return { page, flipped, uploads: new ExpectedUploads() };
+  return { page, flipped, uploads: new ExpectedUploads(), protocol };
 }
 type Path = { from: number; to: number; column: number };
 
@@ -626,6 +647,7 @@ export function matchUpdateBytes(
   viewers: [MatchDelivery, MatchDelivery, ...MatchDelivery[]],
   recoveringSpectator?: MatchDelivery,
   expectedUpdate: MoveUpdate = "delta",
+  protocol: GameProtocol = GAME_SOCKET_PROTOCOL,
 ) {
   for (const viewer of viewers) {
     verifySnapshots(viewer.snapshots, viewer === recoveringSpectator);
@@ -644,6 +666,15 @@ export function matchUpdateBytes(
           : frame.message.revision) ===
           initialRevision + action,
       `Expected a move ${expectedUpdate} for the next match revision`,
+    );
+    assert.equal(
+      frame.message.schemaVersion,
+      protocol === ORDERED_GAME_SOCKET_PROTOCOL
+        ? 3
+        : expectedUpdate === "snapshot"
+          ? 1
+          : 2,
+      "Unexpected match update version",
     );
     assert(
       update === viewers[0].update,
@@ -674,8 +705,8 @@ async function verifyViewers(
       assert(connected, "Game socket closed during measurement");
       assert.deepEqual(
         protocols,
-        [GAME_SOCKET_PROTOCOL],
-        `Expected one ${GAME_SOCKET_PROTOCOL} connection per viewer. Reconnects and scheduled socket renewals invalidate the sample.`,
+        [viewer.protocol],
+        `Expected one ${viewer.protocol} connection per viewer. Reconnects and scheduled socket renewals invalidate the sample.`,
       );
       assert.equal(updateCount, actions, "Unexpected final match update count");
       return ackBytes;
@@ -761,6 +792,7 @@ async function measure(
         await Promise.all([read(opponent), read(spectator)]),
         undefined,
         expectedUpdate,
+        actor.protocol,
       );
       await verifyViewers([opponent, spectator], 1);
       const final = await actor.page.evaluate(() => window.delivery);
@@ -789,6 +821,7 @@ async function measure(
       [local, remote, watch],
       fault === "update" ? watch : undefined,
       expectedUpdate,
+      actor.protocol,
     );
     const dropped = rows.length === 0 ? fault : null;
     actor.uploads.add(local, dropped);
@@ -913,6 +946,7 @@ if (import.meta.main) {
   const { values } = parseArgs({
     options: {
       production: { type: "boolean" },
+      v2: { type: "boolean" },
       candidate: { type: "boolean" },
       actions: { type: "string" },
       "drop-send": { type: "boolean" },
@@ -946,12 +980,18 @@ if (import.meta.main) {
       Number.isInteger(count) &&
       count > 0 &&
       count <= fixtureLength,
-    "Choose --production or --candidate, optionally --actions 1..105 and one of --drop-send, --drop-ack, --drop-update or --reload",
+    "Choose --production or --candidate, optionally --v2, --actions 1..105 and one of --drop-send, --drop-ack, --drop-update or --reload",
   );
   const assets = values.candidate ? await candidateAssets() : null;
   const result = await runMultiplayer(
     await chromium.launch({ headless: true }),
-    { site: benchmarkSite, api: benchmarkApi, fetcher: fetch, assets },
+    {
+      site: benchmarkSite,
+      api: benchmarkApi,
+      fetcher: fetch,
+      assets,
+      protocol: values.v2 ? GAME_SOCKET_PROTOCOL : ORDERED_GAME_SOCKET_PROTOCOL,
+    },
     count,
     fault,
   );

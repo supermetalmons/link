@@ -14,8 +14,10 @@ import {
   guestId,
   hostId,
   inviteId,
+  match,
   present,
   record,
+  roundWire,
   withinDeadline,
 } from "./support/gameData.ts";
 import { benchmark, fixture } from "./support/gameFixture.ts";
@@ -2223,86 +2225,731 @@ test(
   },
 );
 
-test(
-  "an old finished marker without a guest waits for room confirmation before restoring a playable board",
-  {
-    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
-    timeout: 30_000,
-  },
-  async () => {
-    const scope = {
-      loginUid: hostId,
-      playerId: hostId,
-      inviteId,
-      matchId: inviteId,
-    };
-    const key = moveDeliveryStorageKey(scope);
-    const previous = whiteOpening(["l10,5;l9,4"]);
-    const saved = JSON.stringify({
-      version: 1,
-      scope,
-      pending: [],
-      finished: true,
-      confirmed: {
-        fen: previous.fen,
-        flatMovesString: previous.flatMovesString,
-      },
-    });
-    const checked = deferred();
-    const allow = deferred();
-    await fixture(
-      async ({ page }) => {
-        await withinDeadline(checked.promise, 5000);
-        try {
+/** @param {import("playwright").Page} page */
+function canSendMove(page) {
+  return page.evaluate(async (id) => {
+    const { matchClient } = await import("/src/connection/connection.ts");
+    return matchClient.canSendMove(id);
+  }, inviteId);
+}
+
+for (const fault of [
+  "turn marker",
+  "buffered move",
+  "revision hint",
+  "cursor",
+  "actor",
+  "full snapshot",
+  "surrender",
+])
+  test(
+    `ordered recovery holds input through HTTP repair (${fault})`,
+    {
+      smoke: ["turn marker", "surrender", "cursor", "buffered move"].includes(
+        fault,
+      ),
+      skip: benchmark,
+      timeout: 30_000,
+    },
+    async () => {
+      const first = "l10,5;l9,4";
+      const second = "l9,4;l8,5";
+      const gap = fault === "buffered move" || fault === "revision hint";
+      const hostMatch = whiteOpening(gap ? [first, second] : [first]);
+      const terminal = fault === "surrender";
+      const guestMatch = record("black");
+      if (terminal) guestMatch.status = "surrendered";
+      const result = terminal
+        ? /** @type {const} */ ({ winner: "white", reason: "surrender" })
+        : null;
+      const updated = { revision: gap ? 3 : 2, hostMatch, guestMatch };
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          publishMatch,
+          matchSnapshotGate,
+          requests,
+          moveAttempts,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          const repairPath = `/invites/${inviteId}/matches/${inviteId}/snapshot`;
+          const read = page.waitForRequest(
+            (request) =>
+              request.method() === "GET" &&
+              new URL(request.url()).pathname === repairPath,
+          );
+          const { revision } = updated;
+          if (fault === "revision hint") {
+            publishMatch(updated, {
+              schemaVersion: 2,
+              type: "revision",
+              inviteId,
+              matchId: inviteId,
+              revision,
+            });
+          } else
+            publishMatch(
+              updated,
+              terminal || fault === "full snapshot"
+                ? {
+                    type: "snapshot",
+                    schemaVersion: 3,
+                    snapshot: roundWire(
+                      { ...match, ...updated },
+                      first + "|",
+                      result,
+                    ),
+                  }
+                : {
+                    type: "delta",
+                    schemaVersion: 3,
+                    inviteId,
+                    matchId: inviteId,
+                    playerId: fault === "actor" ? guestId : hostId,
+                    baseRevision: revision - 1,
+                    revision,
+                    from: gap || fault === "cursor" ? 1 : 0,
+                    append: gap
+                      ? second
+                      : fault === "turn marker"
+                        ? first + "|"
+                        : first,
+                    checkpoint: hostMatch.fen,
+                  },
+            );
+          await withinDeadline(read, 4000);
+          assert.equal(await canSendMove(page), false);
+          const drainer = '#itemsLayer [data-asset-type="drainer"]';
           assert.equal(
-            await page.evaluate(async (id) => {
+            await page.locator(drainer + '[x="500"][y="1000"]').count(),
+            1,
+          );
+          if (terminal) await assertResultPending(page);
+          if (gap || fault === "cursor" || fault === "actor") {
+            await page.locator('.board-rect[x="500"][y="1000"]').click();
+            await page.locator('.board-rect[x="500"][y="900"]').click();
+            assert.equal(
+              await page.locator(drainer + '[x="500"][y="1000"]').count(),
+              1,
+            );
+          }
+          matchSnapshotGate.resolve();
+          await page
+            .locator(
+              drainer + (gap ? '[x="500"][y="800"]' : '[x="400"][y="900"]'),
+            )
+            .waitFor({ timeout: 4000 });
+          if (terminal)
+            await page
+              .getByRole("button", { name: "Play Again", exact: true })
+              .waitFor({ timeout: 4000 });
+          assert.equal(await canSendMove(page), !terminal);
+          assert.equal(moveAttempts.length, 0);
+          assert.equal(
+            requests.filter((request) => request.path === repairPath).length,
+            1,
+          );
+        },
+        {
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          orderedRound: (pair) =>
+            roundWire(
+              pair,
+              present(pair.hostMatch).flatMovesString,
+              pair.revision === 2 ? result : null,
+            ),
+        },
+      );
+    },
+  );
+
+for (const reason of /** @type {const} */ (["surrender", "timer"])) {
+  for (const partial of [true, false]) {
+    test(
+      `ordered recovery preserves a ${partial ? "partial legacy" : "disputed ordered"} ${reason} through an active successor`,
+      {
+        smoke: reason === "surrender",
+        skip: benchmark,
+        timeout: 30_000,
+      },
+      async () => {
+        const first = "l10,5;l9,4";
+        const hostMatch = whiteOpening([first]);
+        const active = { ...match, hostMatch, revision: 2 };
+        const guestMatch = record("black");
+        if (reason === "surrender") guestMatch.status = "surrendered";
+        else guestMatch.timer = { state: "finished" };
+        const final = { ...active, guestMatch, revision: 3 };
+        const result = {
+          reason,
+          winner:
+            reason === "timer"
+              ? /** @type {const} */ ("black")
+              : /** @type {const} */ ("white"),
+        };
+        await fixture(
+          async ({ page, coreSocketsReady, publishMatch }) => {
+            await withinDeadline(coreSocketsReady);
+            await page
+              .getByRole("button", { name: "Resign", exact: true })
+              .waitFor();
+            const repair = await holdMatchRepair(page);
+            const bad = roundWire(
+              partial ? active : { ...active, guestMatch },
+              first + "|",
+              partial ? null : result,
+            );
+            publishMatch(active, {
+              type: "snapshot",
+              schemaVersion: 3,
+              snapshot: bad,
+            });
+            await withinDeadline(repair.requested, 4000);
+            if (partial)
+              await repair.respond({ ...active, hostMatch: null, guestMatch });
+            await assertResultPending(page);
+            const successor = { ...active, revision: 3 };
+            const next = await holdMatchRepair(page);
+            publishMatch(successor);
+            if (!partial) await repair.respond(successor);
+            await withinDeadline(next.requested, 4000);
+            await assertResultPending(page);
+            assert.equal(await canSendMove(page), false);
+            publishMatch(final, {
+              type: "snapshot",
+              schemaVersion: 3,
+              snapshot: roundWire(final, first, result),
+            });
+            await page
+              .getByRole("button", { name: "Play Again", exact: true })
+              .waitFor({ timeout: 4000 });
+            await next.respond(successor);
+            assert.equal(await canSendMove(page), false);
+          },
+          {
+            healthyCoreSockets: true,
+            orderedRound: (pair) =>
+              roundWire(pair, present(pair.hostMatch).flatMovesString),
+          },
+        );
+      },
+    );
+  }
+}
+
+for (const terminal of [false, true])
+  test(
+    `ordered recovery keeps a confirmed prefix through a conflicting ${terminal ? "ending" : "position"}`,
+    { skip: benchmark, timeout: 30000 },
+    async () => {
+      const first = "l10,5;l9,4";
+      const hostMatch = whiteOpening([first, "l9,4;l8,5"]);
+      const guestMatch = record("black");
+      if (terminal) guestMatch.status = "surrendered";
+      const final = { ...match, hostMatch, guestMatch, revision: 2 };
+      const result = terminal
+        ? /** @type {const} */ ({ winner: "white", reason: "surrender" })
+        : null;
+      const other = "l10,5;l9,5";
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch }) => {
+          await withinDeadline(coreSocketsReady);
+          const drainer = '#itemsLayer [data-asset-type="drainer"]';
+          await page.locator(drainer + '[x="400"][y="900"]').waitFor();
+          publishMatch(final, {
+            schemaVersion: 3,
+            type: "snapshot",
+            snapshot: roundWire(
+              { ...final, hostMatch: whiteOpening([other]) },
+              other,
+              result,
+            ),
+          });
+          await page
+            .locator(drainer + '[x="500"][y="800"]')
+            .waitFor({ timeout: 4000 });
+          if (terminal)
+            await page
+              .getByRole("button", { name: "Play Again", exact: true })
+              .waitFor({ timeout: 4000 });
+          assert.equal(await canSendMove(page), !terminal);
+        },
+        {
+          healthyCoreSockets: true,
+          initialMatch: { hostMatch: whiteOpening([first]) },
+          orderedRound: (pair) =>
+            roundWire(
+              pair,
+              present(pair.hostMatch).flatMovesString,
+              pair.revision === 2 ? result : null,
+            ),
+        },
+      );
+    },
+  );
+
+for (const ordered of [false, true])
+  for (const movesBeforeRepair of [0, 1])
+    test(
+      `a ${ordered ? "v3" : "v2"} variant repair replaces the visible history and the next command after ${movesBeforeRepair} moves`,
+      { ...liveRecovery, smoke: ordered && movesBeforeRepair === 1 },
+      async () => {
+        const steps = ["l10,5;l9,4", "l9,4;l8,5", "l8,5;l7,4"];
+        const opening = whiteOpening(steps.slice(0, movesBeforeRepair));
+        const game = new Game({ variant: "SwappedManaRows" });
+        const guestMatch = { ...record("black"), fen: game.toFen() };
+        const actions = steps.slice(0, movesBeforeRepair + 1);
+        for (const input of actions)
+          assert.equal(game.playFen(input).kind, "complete");
+        const hostMatch = {
+          ...record("white"),
+          fen: game.toFen(),
+          flatMovesString: actions.join("-"),
+        };
+        const corrected = { ...match, hostMatch, guestMatch, revision: 2 };
+        /** @type {PromiseWithResolvers<import("@mons/shared/game-sessions").MoveCommand>} */
+        const sent = Promise.withResolvers();
+        await fixture(
+          async ({ page, coreSocketsReady, publishMatch }) => {
+            await withinDeadline(coreSocketsReady);
+            await page
+              .getByRole("button", { name: "Resign", exact: true })
+              .waitFor();
+            const repair = await holdMatchRepair(page);
+            publishMatch(corrected, {
+              type: "revision",
+              schemaVersion: 2,
+              inviteId,
+              matchId: inviteId,
+              revision: 2,
+            });
+            const route = await withinDeadline(repair.requested, 4000);
+            assert.equal(await canSendMove(page), false);
+            await route.fulfill({
+              json: {
+                ok: true,
+                snapshot: ordered
+                  ? roundWire(corrected, hostMatch.flatMovesString)
+                  : corrected,
+              },
+            });
+            await waitForRevision(page, 2);
+            const displayed = await page.evaluate(async (index) => {
+              const { getFenForMoveHistoryIndex } =
+                await import("/src/game/gameController.ts");
+              return [
+                getFenForMoveHistoryIndex(0),
+                getFenForMoveHistoryIndex(index),
+              ];
+            }, actions.length);
+            assert.deepEqual(displayed, [guestMatch.fen, hostMatch.fen]);
+            assert.equal(await canSendMove(page), true);
+            const cell = (/** @type {number} */ x, /** @type {number} */ y) =>
+              page.locator(`.board-rect[x="${x}"][y="${y}"]`);
+            if (movesBeforeRepair) {
+              await cell(500, 800).click();
+              await cell(400, 700).click();
+            } else {
+              await cell(400, 900).click();
+              await cell(500, 800).click();
+            }
+            const input = present(steps[actions.length]);
+            assert.equal(game.playFen(input).kind, "complete");
+            const command = await withinDeadline(sent.promise, 3500);
+            assert.equal(command.gameVariant, game.variant);
+            assert.equal(command.base, actions.length);
+            assert.deepEqual(command.actions, [[input, game.toFen()]]);
+          },
+          {
+            healthyCoreSockets: true,
+            initialMatch: { hostMatch: opening },
+            orderedRound: (p) =>
+              roundWire(p, present(p.hostMatch).flatMovesString),
+            onMove: sent.resolve,
+          },
+        );
+      },
+    );
+
+for (const fault of ["hint", "turn", "score", "surrender"])
+  test(
+    `a same-round reconnect verifies both saved positions (${fault})`,
+    { ...liveRecovery, smoke: fault === "hint" },
+    async () => {
+      const first = "l10,5;l9,4";
+      const other = "l10,5;l9,5";
+      const ending = fault === "surrender";
+      const revision = fault === "score" ? 3 : 2;
+      const guestMatch = record("black");
+      if (ending) guestMatch.status = "surrendered";
+      const pair = {
+        ...match,
+        revision: 2,
+        hostMatch: whiteOpening([first]),
+        guestMatch,
+      };
+      const result = ending
+        ? /** @type {const} */ ({ winner: "white", reason: "surrender" })
+        : fault === "score"
+          ? /** @type {const} */ ({ winner: "white", reason: "score" })
+          : null;
+      await fixture(
+        async ({
+          page,
+          coreSocketsReady,
+          publishMatch,
+          reconnectHost,
+          moveAttempts,
+        }) => {
+          await withinDeadline(coreSocketsReady);
+          await page
+            .getByRole("button", { name: "Resign", exact: true })
+            .waitFor();
+          const repairing = page.waitForRequest(
+            "**/matches/" + inviteId + "/snapshot",
+            { timeout: 4000 },
+          );
+          publishMatch(
+            pair,
+            fault === "hint"
+              ? {
+                  type: "revision",
+                  schemaVersion: 2,
+                  inviteId,
+                  matchId: inviteId,
+                  revision: 2,
+                }
+              : {
+                  schemaVersion: 3,
+                  type: "snapshot",
+                  snapshot: roundWire(
+                    pair,
+                    fault === "score" ? first : first + "|",
+                    result,
+                  ),
+                },
+          );
+          await repairing;
+          assert.equal(await canSendMove(page), false);
+          await reconnectHost({
+            ...pair,
+            revision,
+            guestMatch: { ...guestMatch, fen: whiteOpening([other]).fen },
+          });
+          assert.equal(await canSendMove(page), false);
+          if (result) await assertResultPending(page);
+          const corrected = {
+            ...pair,
+            revision,
+            hostMatch: whiteOpening([other]),
+          };
+          publishMatch(corrected);
+          await waitForRevision(page, revision);
+          await page
+            .locator(
+              '#itemsLayer [data-asset-type="drainer"][x="500"][y="900"]',
+            )
+            .waitFor({ timeout: 4000 });
+          if (ending)
+            await page
+              .getByRole("button", { name: "Play Again", exact: true })
+              .waitFor({ timeout: 4000 });
+          assert.equal(await canSendMove(page), !ending);
+          assert.equal(moveAttempts.length, 0);
+        },
+        {
+          healthyCoreSockets: true,
+          holdMatchSnapshots: true,
+          orderedRound: (pair) =>
+            pair.revision === 1 ? roundWire(pair, "") : undefined,
+        },
+      );
+    },
+  );
+
+for (const reconnect of [false, true])
+  test(
+    `a broken terminal checkpoint preserves the confirmed result on ${reconnect ? "reconnect" : "the live socket"}`,
+    { ...liveRecovery, smoke: false },
+    async () => {
+      const first = "l10,5;l9,4";
+      const other = "l10,5;l9,5";
+      const final = {
+        ...match,
+        revision: 2,
+        hostMatch: whiteOpening([other]),
+        guestMatch: {
+          ...record("black"),
+          status: /** @type {const} */ ("surrendered"),
+        },
+      };
+      const invalid = {
+        ...final,
+        revision: 3,
+        hostMatch: whiteOpening([first]),
+      };
+      await fixture(
+        async ({ page, coreSocketsReady, publishMatch, reconnectHost }) => {
+          await withinDeadline(coreSocketsReady);
+          publishMatch(final);
+          const again = page.getByRole("button", {
+            name: "Play Again",
+            exact: true,
+          });
+          await again.waitFor({ timeout: 4000 });
+          const repair = await holdMatchRepair(page);
+          if (reconnect) await reconnectHost(invalid);
+          else publishMatch(invalid);
+          await withinDeadline(repair.requested, 4000);
+          assert.equal(
+            await page.evaluate(async () => {
               const { matchClient } =
                 await import("/src/connection/connection.ts");
-              return matchClient.canSendMove(id);
-            }, inviteId),
+              return matchClient.isAwaitingMatchResult();
+            }),
             false,
           );
-        } finally {
-          allow.resolve();
-        }
-        await page.waitForFunction(
-          async (id) => {
-            const { matchClient } =
-              await import("/src/connection/connection.ts");
-            return matchClient.canSendMove(id);
-          },
-          inviteId,
-          { timeout: 5000 },
-        );
-        assert.equal(
-          await page.evaluate((key) => sessionStorage.getItem(key), key),
-          null,
-        );
-        await assertBoardAcceptsInput(page);
+          assert.equal(await again.isVisible(), true);
+          await repair.respond({ ...final, revision: 3 });
+          await waitForRevision(page, 3);
+          assert.equal(await again.isVisible(), true);
+        },
+        {
+          healthyCoreSockets: true,
+          orderedRound: (pair) =>
+            pair.revision === 1
+              ? roundWire(pair, "")
+              : roundWire(pair, other, {
+                  winner: "white",
+                  reason: "surrender",
+                }),
+        },
+      );
+    },
+  );
+
+const conflictingOpening = {
+  hostMatch: record("white"),
+  guestMatch: {
+    ...record("black"),
+    fen: new Game({ variant: "SwappedManaRows" }).toFen(),
+  },
+};
+
+test(
+  "a conflicting opening on bootstrap requests a repair and accepts a verified pair at the same revision",
+  { ...liveRecovery, smoke: false },
+  async () => {
+    await fixture(
+      async ({ page, bootstrapGate, coreSocketsReady }) => {
+        const read = await holdMatchRepair(page);
+        bootstrapGate.resolve();
+        await withinDeadline(coreSocketsReady);
+        await withinDeadline(read.requested, 4000);
+        assert.equal(await canSendMove(page), false);
+        await read.respond(match);
+        await page
+          .getByRole("button", { name: "Resign", exact: true })
+          .waitFor({ timeout: 4000 });
+        assert.equal(await canSendMove(page), true);
       },
       {
         healthyCoreSockets: true,
-        sessionMode: "restored",
-        beforeNavigate: async (page) => {
-          await page.addInitScript(
-            ({ key, saved }) => sessionStorage.setItem(key, saved),
-            { key, saved },
-          );
-          await page.route(
-            `**/invites/${inviteId}/matches/${inviteId}/snapshot?checkResult=1`,
-            async (route) => {
-              checked.resolve();
-              await allow.promise;
-              await route.fulfill({
-                json: { ok: true, snapshot: bootstrap.match, unsealed: true },
-              });
-            },
-          );
-        },
+        holdBootstrap: true,
+        initialMatch: conflictingOpening,
       },
     );
   },
 );
+
+for (const { opening, update } of [
+  { opening: "an incomplete", update: { guestMatch: null } },
+  { opening: "a conflicting", update: conflictingOpening },
+])
+  for (const ordered of [true, false])
+    test(
+      `${opening} opening holds input until a same-revision ${ordered ? "ordered" : "legacy"} surrender arrives`,
+      { ...liveRecovery, smoke: false },
+      async () => {
+        await fixture(
+          async ({ page, coreSocketsReady, publishMatch }) => {
+            await withinDeadline(coreSocketsReady);
+            const read = await holdMatchRepair(page);
+            publishMatch({ revision: 2, ...update });
+            await withinDeadline(read.requested, 4000);
+            assert.equal(await canSendMove(page), false);
+            const final = {
+              ...match,
+              revision: 2,
+              hostMatch: {
+                ...record("white"),
+                status: /** @type {const} */ ("surrendered"),
+              },
+            };
+            if (ordered)
+              publishMatch(final, {
+                type: "snapshot",
+                schemaVersion: 3,
+                snapshot: roundWire(final, "", {
+                  winner: "black",
+                  reason: "surrender",
+                }),
+              });
+            else await read.respond(final);
+            await page
+              .getByRole("button", { name: "Play Again", exact: true })
+              .waitFor({ timeout: 4000 });
+            assert.equal(await canSendMove(page), false);
+            if (ordered) await read.respond(final);
+          },
+          {
+            healthyCoreSockets: true,
+            orderedRound: (pair) =>
+              pair.revision === 1 ? roundWire(pair, "") : undefined,
+          },
+        );
+      },
+    );
+
+for (const ordered of [true, false])
+  for (const terminal of [true, false])
+    test(
+      `a verified ${ordered ? "ordered" : "legacy"} pair replaces a conflicting partial ${terminal ? "surrender" : "position"} at the same revision`,
+      { ...liveRecovery, smoke: false },
+      async () => {
+        const first = "l10,5;l9,4";
+        const hostMatch = whiteOpening([first, "l9,4;l8,5"]);
+        const guestMatch = record("black");
+        const conflict = whiteOpening(["l10,5;l9,5"]);
+        if (terminal) {
+          guestMatch.status = "surrendered";
+          conflict.status = "surrendered";
+        }
+        const final = { ...match, revision: 2, hostMatch, guestMatch };
+        const result = terminal
+          ? /** @type {const} */ ({ winner: "white", reason: "surrender" })
+          : null;
+        await fixture(
+          async ({ page, coreSocketsReady, publishMatch }) => {
+            await withinDeadline(coreSocketsReady);
+            const read = await holdMatchRepair(page);
+            publishMatch({
+              revision: 2,
+              hostMatch: conflict,
+              guestMatch: null,
+            });
+            await withinDeadline(read.requested, 4000);
+            assert.equal(await canSendMove(page), false);
+            if (terminal) await assertResultPending(page);
+            if (ordered)
+              publishMatch(final, {
+                type: "snapshot",
+                schemaVersion: 3,
+                snapshot: roundWire(final, hostMatch.flatMovesString, result),
+              });
+            else await read.respond(final);
+            await page
+              .locator(
+                '#itemsLayer [data-asset-type="drainer"][x="500"][y="800"]',
+              )
+              .waitFor({ timeout: 4000 });
+            if (terminal)
+              await page
+                .getByRole("button", { name: "Play Again", exact: true })
+                .waitFor({ timeout: 4000 });
+            assert.equal(await canSendMove(page), !terminal);
+            if (ordered) await read.respond(final);
+          },
+          {
+            healthyCoreSockets: true,
+            initialMatch: { hostMatch: whiteOpening([first]) },
+            orderedRound: (pair) =>
+              roundWire(
+                pair,
+                present(pair.hostMatch).flatMovesString,
+                pair.revision === 1 ? null : result,
+              ),
+          },
+        );
+      },
+    );
+
+for (const ordered of [false, true])
+  test(
+    ordered
+      ? "a legacy unsealed read clears an old finish after an ordered welcome"
+      : "an old finished marker without a guest waits for room confirmation before restoring a playable board",
+    {
+      smoke: ordered,
+      skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+      timeout: 30_000,
+    },
+    async () => {
+      const scope = {
+        loginUid: hostId,
+        playerId: hostId,
+        inviteId,
+        matchId: inviteId,
+      };
+      const key = moveDeliveryStorageKey(scope);
+      const previous = whiteOpening(["l10,5;l9,4"]);
+      const saved = JSON.stringify({
+        version: 1,
+        scope,
+        pending: [],
+        finished: true,
+        confirmed: {
+          fen: previous.fen,
+          flatMovesString: previous.flatMovesString,
+        },
+      });
+      const checked = deferred();
+      const allow = deferred();
+      await fixture(
+        async ({ page }) => {
+          await withinDeadline(checked.promise, 5000);
+          try {
+            assert.equal(await canSendMove(page), false);
+          } finally {
+            allow.resolve();
+          }
+          await page.waitForFunction(
+            (key) => sessionStorage.getItem(key) === null,
+            key,
+            { timeout: 5000 },
+          );
+          assert.equal(await canSendMove(page), true);
+          await assertBoardAcceptsInput(page);
+        },
+        {
+          ...(ordered && { orderedRound: (pair) => roundWire(pair, "") }),
+          healthyCoreSockets: true,
+          sessionMode: "restored",
+          beforeNavigate: async (page) => {
+            await page.addInitScript(
+              ({ key, saved }) => sessionStorage.setItem(key, saved),
+              { key, saved },
+            );
+            await page.route(
+              `**/invites/${inviteId}/matches/${inviteId}/snapshot?checkResult=1`,
+              async (route) => {
+                checked.resolve();
+                await allow.promise;
+                await route.fulfill({
+                  json: { ok: true, snapshot: bootstrap.match, unsealed: true },
+                });
+              },
+            );
+          },
+        },
+      );
+    },
+  );
 
 test(
   "a rejected undo stays blocked across a stale reload and recovers only the acknowledged opening",

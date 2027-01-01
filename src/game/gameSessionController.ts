@@ -19,7 +19,6 @@ import { createMatchResults, createResignAction } from "./matchResults";
 import { createPuzzleActions } from "./puzzleActions";
 import {
   createMatchHydration,
-  gameModelFromFen,
   type InitialGameHydration,
 } from "./matchHydration";
 import { createMatchReplay, createMatchUpdates } from "./matchUpdates";
@@ -118,6 +117,7 @@ import { getCurrentRouteState } from "../navigation/routeState";
 import {
   buildGameSeedForStoredVariant,
   buildRandomGameSeed,
+  gameModelFromFen,
   legacyDefaultGameVariant,
   StoredGameVariant,
 } from "./gameVariants";

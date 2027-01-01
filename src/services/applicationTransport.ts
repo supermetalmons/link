@@ -5,6 +5,7 @@ import {
 } from "@mons/shared/data-contract";
 import {
   applicationDataGate,
+  orderedRoundsEnabled,
   type ApplicationDataGate,
 } from "../session/applicationDataLifecycle.ts";
 
@@ -27,7 +28,7 @@ export async function fetchApplicationData(
   gate.assertAvailable();
   const response = await fetcher(input, {
     ...init,
-    headers: applicationDataHeaders(init.headers, url),
+    headers: applicationDataHeaders(init.headers, url, orderedRoundsEnabled),
   });
   const state = response.headers.get(APPLICATION_DATA_STATUS_HEADER);
   if (state === "maintenance" || state === "update-required") gate.block(state);

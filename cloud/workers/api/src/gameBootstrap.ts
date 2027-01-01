@@ -17,7 +17,7 @@ import {
   type InviteMetadataReadResult,
 } from "./inviteMetadata.ts";
 import { resolveInviteReadRole } from "./inviteReadRoute.ts";
-import type { MatchSyncReadOptions, MatchSyncReadResult } from "./matchSync.ts";
+import type { MatchSyncReadOptions, MatchWireReadResult } from "./matchSync.ts";
 import type { RequestIdentity } from "./requestIdentity.ts";
 import type { SessionIdentity } from "./sessionAuth.ts";
 
@@ -27,6 +27,7 @@ export type GameBootstrapMeasure = <T>(
 ) => Promise<T>;
 
 export type GameBootstrapDependencies = {
+  ordered?: boolean;
   readAdmission?: (
     inviteId: string,
     signal: AbortSignal,
@@ -38,7 +39,7 @@ export type GameBootstrapDependencies = {
       inviteId: string,
       matchId: string,
       options?: MatchSyncReadOptions,
-    ): Promise<MatchSyncReadResult>;
+    ): Promise<MatchWireReadResult>;
   };
   measure?: GameBootstrapMeasure;
 };
@@ -129,6 +130,7 @@ export async function readAuthenticatedGameBootstrap(
         room.readMatches(inviteId, matchId, {
           fresh,
           metadataOnMissing: true,
+          ...(dependencies.ordered && { ordered: true }),
         }),
       );
       if (read.status === "missing") {

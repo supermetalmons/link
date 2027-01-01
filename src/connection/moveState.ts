@@ -17,6 +17,7 @@ import {
 } from "./moveJournal.ts";
 import {
   preservesHistories,
+  strongestRecovery,
   type InMemoryJournal,
 } from "./roundReconciliation.ts";
 
@@ -200,8 +201,8 @@ export function reduceMoves(
           : event.snapshot.revision;
       let recovery = checkpoint?.recovery ?? null;
       if (verified) recovery = verified.final ? "finish" : null;
-      else if (event.recovery && recovery !== "finish")
-        recovery = event.recovery;
+      else if (event.recovery)
+        recovery = strongestRecovery(recovery, event.recovery);
       const waiting = stale && pending.length && !requirement;
       if (
         !verified &&

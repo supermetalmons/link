@@ -1812,6 +1812,22 @@ test("an acknowledgement saves an offline move after a failed result checkpoint 
   assert.equal(reload.outbox.waitingForResult, false);
 });
 
+test("a weaker score dispute cannot lower the saved verification revision", () => {
+  const { playing, scored, last } = terminalSnapshots();
+  const original = harness({ start: playing.guestMatch, online: false });
+  original.outbox.enqueue(last, scored.guestMatch.fen);
+  original.outbox.waitForResult({ ...scored, revision: 7 }, { verifyAfter: 7 });
+  const restored = harness({
+    records: new Map(original.records),
+    online: false,
+  });
+  restored.outbox.waitForResult(scored, { verifyAfter: 3 });
+  assert.equal(restored.outbox.resultRevision, 7);
+  assert.deepEqual(restored.outbox.resultCheckpoint?.recovery, {
+    verifyAfter: 7,
+  });
+});
+
 test("restored result waits retain the ordered players and revision without rewriting queued moves", async () => {
   const { playing, scored, disputed, surrendered, last } = terminalSnapshots();
   const original = harness({ start: playing.guestMatch, online: false });

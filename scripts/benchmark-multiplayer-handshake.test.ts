@@ -491,6 +491,14 @@ test("benchmark measures a dropped spectator delta and one successful post-hint 
   assert.throws(() => run.bytes(1), /snapshot attempt count/);
 });
 
+test("snapshot-only delivery repairs a dropped spectator update at its own revision", async () => {
+  const run = viewers(true);
+  run.move(8, matchSnapshot(8));
+  run.hint();
+  await run.spectator.page.fetch(snapshotUrl);
+  assert.equal(run.bytes(1, "snapshot"), Buffer.byteLength(matchSnapshot(8)));
+});
+
 test("identical deltas cannot hide an HTTP repair on any board", async () => {
   const unusable = delta(8).replace('"from":0', '"from":1');
   for (const role of ["sender", "opponent", "spectator"] as const) {

@@ -443,6 +443,8 @@ export class MoveJournals {
     if (existing) return existing;
     const { services, endDelivery } = this.deps;
     const recoverBoard = () => this.recover(scope);
+    const attachPendingMoves = (delivery: MoveDelivery) =>
+      this.current(scope)?.board.attachPendingMoves(delivery);
     const recent = this.recent.get(key);
     if (recent?.deferred) this.saveDeferred(key, recent);
     const options: ConstructorParameters<typeof MoveDelivery>[2] = {
@@ -516,6 +518,7 @@ export class MoveJournals {
         );
       },
       onRemoteAdvance: recoverBoard,
+      onPendingMovesRestored: attachPendingMoves,
       onStorageBlocked: (block) =>
         this.current(scope)?.board.waitForStorage(block),
       onConfirmed: this.deps.onConfirmed,
@@ -527,8 +530,7 @@ export class MoveJournals {
     if (delivery) {
       if (recent) delete recent.rejectedTargets;
       this.deliveries.set(key, delivery);
-      if (delivery.hasPendingMoves)
-        this.current(scope)?.board.attachPendingMoves(delivery);
+      if (delivery.hasPendingMoves) attachPendingMoves(delivery);
     }
     return delivery;
   }

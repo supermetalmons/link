@@ -8,6 +8,7 @@ import type {
   InviteMetadataViewer,
 } from "@mons/shared/invite-metadata";
 import type { MatchSyncSnapshot as MatchSnapshot } from "@mons/shared/match-sync";
+import type { RoundResult, RoundSnapshot } from "@mons/shared/round-sync";
 import type { InviteWagersSnapshot as WagersSnapshot } from "@mons/shared/invite-wagers";
 
 export { required as present };
@@ -65,6 +66,39 @@ export const match: MatchSnapshot = {
   hostMatch: record("white"),
   guestMatch: record("black"),
 };
+export function roundWire(
+  pair: MatchSnapshot,
+  actions: string,
+  result: RoundResult | null = null,
+): RoundSnapshot {
+  const {
+    fen: hostFen,
+    flatMovesString: _hostMoves,
+    ...hostMatch
+  } = required(pair.hostMatch);
+  const {
+    fen: guestFen,
+    flatMovesString: _guestMoves,
+    ...guestMatch
+  } = required(pair.guestMatch);
+  return {
+    schemaVersion: 3,
+    inviteId: pair.inviteId,
+    matchId: pair.matchId,
+    revision: pair.revision,
+    hostPlayerId: pair.hostPlayerId,
+    guestPlayerId: required(pair.guestPlayerId),
+    hostMatch,
+    guestMatch,
+    actions,
+    checkpoint:
+      hostMatch.color === "white"
+        ? { white: hostFen, black: guestFen }
+        : { white: guestFen, black: hostFen },
+    result,
+  };
+}
+
 export const bootstrap: ReadGameBootstrapResponse = {
   ok: true,
   schemaVersion: 1,

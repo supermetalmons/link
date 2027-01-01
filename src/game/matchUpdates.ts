@@ -146,7 +146,8 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     const records = [pair.hostMatch, pair.guestMatch].filter(
       (match) => match !== null,
     );
-    for (const match of records) remoteMoveSync.remember(match, matchId);
+    if (!pair.ordered)
+      for (const match of records) remoteMoveSync.remember(match, matchId);
     const terminalTimer = updateTimers(true, records, matchId);
     const finished = session.isGameOver || terminalTimer;
     if (replacing) {
@@ -208,7 +209,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
     current: () => boolean,
     isActive: () => boolean,
   ) {
-    const { matchId, guestPlayerId, hostMatch, guestMatch } = snapshot;
+    const { matchId, guestPlayerId, hostMatch, guestMatch, ordered } = snapshot;
     const changedOwn = ownChange ? own : null;
     const receivingGame = deps.game;
     const stillPlaying = () => current() && deps.game === receivingGame;
@@ -220,12 +221,12 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
       (ownChange === "advanced" || changedOwn.status === "surrendered")
     ) {
       if (session.boardView.isLivePosition) deps.clearBoardViewInputs();
-      ownAccepted = remoteMoveSync.remember(changedOwn, matchId);
+      if (!ordered) ownAccepted = remoteMoveSync.remember(changedOwn, matchId);
     }
 
-    const accepted = observed.filter(({ match }) =>
-      remoteMoveSync.remember(match, matchId),
-    );
+    const accepted = ordered
+      ? observed
+      : observed.filter(({ match }) => remoteMoveSync.remember(match, matchId));
     if (viewingLiveRound && accepted.length)
       presentPlayers(accepted, stillPlaying);
     if (!stillPlaying()) return false;
@@ -237,7 +238,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         guestMatch.timer.state === "finished") &&
       updateTimers(session.isGameOver, [hostMatch, guestMatch], matchId);
     if (session.isGameOver) {
-      if (session.resignedColor && !remoteMoveSync.hasPendingMoves())
+      if (session.resignedColor && !remoteMoveSync.hasPendingMoves(ordered))
         applyFinishedTimer();
       return true;
     }
@@ -246,6 +247,7 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
       matchId,
       viewingLiveRound,
       isActive,
+      ordered,
     );
     if (!stillPlaying()) return false;
     if (!viewingLiveRound && didReplayMoves && deps.game.winner !== undefined) {
@@ -259,9 +261,13 @@ export function createMatchUpdates(deps: MatchUpdatesDependencies) {
         !guestMatch ||
         !ownAccepted ||
         accepted.length !== observed.length ||
-        remoteMoveSync.hasPendingMoves());
+        remoteMoveSync.hasPendingMoves(ordered));
     const surrenderedMatch =
-      !awaitingPair && remoteMoveSync.getSurrenderedMatchWhenDrained();
+      !awaitingPair &&
+      (ordered
+        ? ordered.result?.reason === "surrender" &&
+          (hostMatch?.color === ordered.result.winner ? guestMatch : hostMatch)
+        : remoteMoveSync.getSurrenderedMatchWhenDrained());
     const timerWon = surrenderedMatch && applyFinishedTimer();
     if (surrenderedMatch && !timerWon) {
       const sender =

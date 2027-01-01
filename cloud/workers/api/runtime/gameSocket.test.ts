@@ -1,7 +1,13 @@
 import { classic } from "./roundFixture.ts";
-import { APPLICATION_DATA_SOCKET_PROTOCOL } from "@mons/shared/data-contract";
+import {
+  APPLICATION_DATA_SOCKET_PROTOCOL,
+  APPLICATION_DATA_HEADER,
+  ROUND_SYNC_ACCEPT,
+  GAME_PROTOCOL_ACCEPT,
+} from "@mons/shared/data-contract";
 import {
   GAME_SOCKET_PROTOCOL,
+  ORDERED_GAME_SOCKET_PROTOCOL,
   isGameSocketMessage,
   type GameSocketMessage,
 } from "@mons/shared/game-socket";
@@ -12,6 +18,10 @@ import {
 } from "@mons/shared/invite-wagers";
 import {
   MATCH_SYNC_SOCKET_PROTOCOL,
+  ROUND_SYNC_SOCKET_PROTOCOL,
+  materializeMatch,
+  isMatchSyncUpdate,
+  isReadMatchSyncResponse,
   applyMatchSyncDelta,
 } from "@mons/shared/match-sync";
 import { MATCH_TIMER_TERMINAL } from "@mons/shared/timers";
@@ -27,7 +37,8 @@ import {
 import { exports } from "cloudflare:workers";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { InviteChannelsRoom } from "../src/inviteChannelsRoom.ts";
-import type { MatchStateStore } from "../src/matchStateStore.ts";
+import { MatchStateStore } from "../src/matchStateStore.ts";
+import { CompletionReviewRequired } from "../src/matchCompletionReview.ts";
 import {
   MATCH_SYNC_REPAIR_MS,
   type MatchSyncRoom,
@@ -40,7 +51,9 @@ import { unwrapMatchStateWireFixture } from "../test/matchRecordFixture.ts";
 import { activateCanonicalApplicationFixture } from "./applicationRoomFixture.ts";
 import {
   matchEventEffectsFixture,
+  evictCanonicalMatchRoom,
   runInCanonicalMatchRoom,
+  runInCanonicalMatchWriterFixture,
 } from "./canonicalMatchTestFixture.ts";
 import {
   acceptGameSocket,
@@ -594,7 +607,12 @@ it("delivers the same live updates as all four legacy sockets and restores curre
   const [first, move] = live.frames
     .filter((frame) => frame.channel === "matches")
     .map((frame) => frame.message);
-  if (first?.type !== "snapshot" || move?.type !== "delta")
+  if (
+    first?.type !== "snapshot" ||
+    first.schemaVersion !== 1 ||
+    move?.type !== "delta" ||
+    move.schemaVersion !== 2
+  )
     throw new Error("unexpected-match-frames");
   expect(messages(reconnected.frames, "matches")[0]).toEqual({
     schemaVersion: 1,
@@ -612,4 +630,202 @@ it("delivers the same live updates as all four legacy sockets and restores curre
       players: { "host-login": { emojiId: 1001, aura: "rainbow" } },
     },
   });
+});
+
+it.each(["result", "wagers"])(
+  "a %s review keeps cached and fresh round reads consistent without a revision change",
+  async (review) => {
+    const { inviteId, matchId, room, invite } = await gameSocketFixture();
+    await runInCanonicalMatchWriterFixture(room, async (_, { storage }) => {
+      // Dispatch the review manually after the room caches the winner.
+      const store = new MatchStateStore(storage, {
+        scheduleAlarm: async () => {},
+      });
+      await store.surrender({
+        inviteId,
+        matchId,
+        epoch: 2,
+        playerId: "host-login",
+      });
+    });
+    const read = async (ordered = true, fresh = false) => {
+      const result = await room.readMatches(inviteId, matchId, {
+        ordered,
+        fresh,
+      });
+      if (result.status !== "ok") throw new Error("missing-match");
+      return result.snapshot;
+    };
+    const legacy = await read(false);
+    const ordered = await read();
+    expect(ordered).toMatchObject({
+      schemaVersion: 3,
+      revision: legacy.revision,
+      result: { reason: "surrender", winner: "black" },
+    });
+    await runInCanonicalMatchWriterFixture(room, async (instance, ctx) => {
+      const store: unknown = Reflect.get(instance, "matchState");
+      if (!(store instanceof MatchStateStore)) throw new Error("missing-store");
+      const wagers = vi.fn(async () => {
+        throw new CompletionReviewRequired("wager-blocked");
+      });
+      await store.completions.dispatch({
+        read: async (receipt) => {
+          if (review === "result")
+            throw new CompletionReviewRequired("state-conflict");
+          const hostId = invite.hostId,
+            guestId = invite.guestId!;
+          const pair = store.readPair({
+            inviteId,
+            matchId,
+            epoch: receipt.epoch,
+            playerId: hostId,
+            opponentId: guestId,
+          });
+          return {
+            ...receipt,
+            invite,
+            hostId,
+            guestId,
+            hostMatch: pair.playerMatch!,
+            guestMatch: pair.opponentMatch!,
+          };
+        },
+        event: async () => {},
+        wagers,
+        ratings: async () => {},
+      });
+      expect(wagers).toHaveBeenCalledTimes(review === "wagers" ? 1 : 0);
+      expect(store.completions.sealedResult(matchId)?.quarantined).toBe(
+        review === "result",
+      );
+      await ctx.storage.deleteAlarm();
+    });
+    const expected = review === "result" ? legacy : ordered;
+    expect(await read()).toEqual(expected);
+    expect(await read(true, true)).toEqual(expected);
+    expect(await read(false)).toEqual(legacy);
+    await evictCanonicalMatchRoom(room);
+    expect(await read()).toEqual(expected);
+  },
+);
+
+it("v3 game and match listeners, v2 peers and HTTP observe the same committed round across eviction", async () => {
+  const game = await gameSocketFixture();
+  const { inviteId, matchId, room, rpc } = game;
+  const old = await openGame(game);
+  const open = async (channel: "game" | "matches") => {
+    const request = upgrade(game, channel);
+    const protocol =
+      channel === "game"
+        ? ORDERED_GAME_SOCKET_PROTOCOL
+        : ROUND_SYNC_SOCKET_PROTOCOL;
+    request.headers.set(
+      "Sec-WebSocket-Protocol",
+      protocol + ", " + APPLICATION_DATA_SOCKET_PROTOCOL,
+    );
+    const response = await exports.default.fetch(request);
+    expect(response.headers.get("Sec-WebSocket-Protocol")).toBe(protocol);
+    const updates: unknown[] = [];
+    const socket = acceptRoomSocket(response, (data) => {
+      if (data === REACTION_HEARTBEAT_RESPONSE) return;
+      const value = JSON.parse(data);
+      if (channel === "matches") updates.push(value);
+      else if (value.channel === "matches") updates.push(value.message);
+    });
+    await expect.poll(() => updates.length).toBe(1);
+    return { socket, updates };
+  };
+  const read = async (accept: string) => {
+    const response = await exports.default.fetch(
+      new Request(
+        `https://api.mons.link/invites/${inviteId}/matches/${matchId}/snapshot`,
+        {
+          headers: {
+            Accept: accept,
+            [APPLICATION_DATA_HEADER]: "1",
+            Origin: "https://mons.link",
+            "CF-Connecting-IP": "192.0.2.37",
+          },
+        },
+      ),
+    );
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    if (!isReadMatchSyncResponse(result)) throw new Error("invalid response");
+    return result.snapshot;
+  };
+  const combined = await open("game");
+  const split = await open("matches");
+  const first = combined.updates[0];
+  if (
+    !isMatchSyncUpdate(first) ||
+    first.type !== "snapshot" ||
+    first.schemaVersion !== 3
+  )
+    throw new Error("missing v3 welcome");
+  expect(first.snapshot).toMatchObject({
+    actions: "",
+    checkpoint: { white: classic.initial, black: classic.initial },
+    result: null,
+  });
+  expect(first.snapshot.hostMatch).not.toHaveProperty("flatMovesString");
+  expect(split.updates[0]).toEqual(first);
+  expect(await read(ROUND_SYNC_ACCEPT)).toEqual(first.snapshot);
+  await submitMove(game);
+  await expect.poll(() => combined.updates.length).toBe(2);
+  await expect.poll(() => split.updates).toEqual(combined.updates);
+  await expect.poll(() => old.frames.length).toBe(5);
+  expect(old.frames[4]).toMatchObject({
+    channel: "matches",
+    message: {
+      schemaVersion: 2,
+      type: "delta",
+      host: { append: classic.first.input },
+    },
+  });
+  const move = combined.updates[1];
+  if (
+    !isMatchSyncUpdate(move) ||
+    move.type !== "delta" ||
+    move.schemaVersion !== 3
+  )
+    throw new Error("missing ordered append");
+  expect(move).toMatchObject({
+    from: 0,
+    append: classic.first.input,
+    checkpoint: classic.first.fen,
+  });
+  const next = applyMatchSyncDelta(materializeMatch(first.snapshot), move);
+  expect(next).not.toBeNull();
+  const { ordered, ...compatibility } = next!;
+  expect(ordered?.actions).toBe(classic.first.input);
+  expect(await read(GAME_PROTOCOL_ACCEPT)).toEqual(compatibility);
+  expect(materializeMatch(await read(ROUND_SYNC_ACCEPT))).toEqual(next);
+  combined.socket.send(REACTION_HEARTBEAT_REQUEST);
+  await expect
+    .poll(() => combined.updates[2])
+    .toMatchObject({ type: "revision", revision: next!.revision });
+  combined.socket.close();
+  split.socket.close();
+  old.socket.close();
+  await evictCanonicalMatchRoom(room);
+  expect(materializeMatch(await read(ROUND_SYNC_ACCEPT))).toEqual(next);
+  const reconnected = await open("game");
+  unwrapMatchStateWireFixture(
+    await rpc.surrenderCanonicalMatch({
+      inviteId,
+      matchId,
+      epoch: 2,
+      playerId: "host-login",
+    }),
+  );
+  const final = await read(ROUND_SYNC_ACCEPT);
+  expect(final).toMatchObject({
+    actions: classic.first.input,
+    result: { reason: "surrender", winner: "black" },
+  });
+  await expect
+    .poll(() => reconnected.updates[1])
+    .toEqual({ type: "snapshot", schemaVersion: 3, snapshot: final });
 });

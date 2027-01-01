@@ -4,6 +4,7 @@ const test: typeof import("node:test") = require("node:test");
 const {
   GAME_SOCKET_PROTOCOL,
   GAME_SOCKET_MAX_MESSAGE_BYTES,
+  isGameSocketMessage,
 }: typeof import("@mons/shared/game-socket") = require("@mons/shared/game-socket");
 type Options = {
   baseUrl: string;
@@ -628,6 +629,62 @@ test("--live preserves both legacy checks and verifies one paired rematch socket
   assert.equal(state.timers.size, 0);
   assert.match(state.logs[1]!, /four live game snapshots and heartbeat/);
 });
+
+for (const type of ["snapshot", "delta"]) {
+  test(`--live rejects a v3 ${type} on the v2 game socket`, async () => {
+    const { fen, flatMovesString: _moves, ...seat } = HOST_MATCH;
+    const ordered = {
+      channel: "matches",
+      message: {
+        type: "snapshot",
+        schemaVersion: 3,
+        snapshot: {
+          ...MATCH,
+          schemaVersion: 3,
+          hostMatch: seat,
+          guestMatch: { ...seat, color: "white", emojiId: 2 },
+          checkpoint: { white: fen, black: fen },
+          actions: "",
+          result: null,
+        },
+      },
+    };
+    assert.ok(isGameSocketMessage(ordered));
+    const state = liveHarness((socket) => {
+      for (const value of [
+        frame("metadata", METADATA),
+        type === "snapshot" ? ordered : frame("matches", MATCH),
+        WAGERS_FRAME,
+        REACTION_FRAME,
+      ])
+        socket.emit("message", Buffer.from(JSON.stringify(value)), false);
+      if (type === "delta") {
+        socket.revisionHint = revisionFrame(LIVE.matchId, 2);
+        const update = {
+          channel: "matches",
+          message: {
+            ...INVITE,
+            matchId: LIVE.matchId,
+            type,
+            schemaVersion: 3,
+            baseRevision: 1,
+            revision: 2,
+            from: 0,
+            playerId: "guest",
+            append: "l10,5;l9,4",
+            checkpoint: "next",
+          },
+        };
+        assert.ok(isGameSocketMessage(update));
+        socket.emit("message", Buffer.from(JSON.stringify(update)), false);
+      }
+    });
+    await assert.rejects(
+      smokeReactions(LIVE, state.dependencies),
+      /received an invalid message/,
+    );
+  });
+}
 
 test("--live rejects a heartbeat that exposes a missed update", async () => {
   const state = liveHarness((socket) => {

@@ -7,7 +7,11 @@ import {
   type SocketSessions,
 } from "./socketSession.ts";
 import { admissionSocketTags, type SocketRole } from "./socketTags.ts";
-import { acceptRoomSocket } from "./socketUpgrade.ts";
+import {
+  acceptRoomSocket,
+  snapshotMessage,
+  roundSnapshotMessage,
+} from "./socketUpgrade.ts";
 import {
   socketCanReceiveInvite,
   type InviteSocketAttachment,
@@ -16,7 +20,7 @@ import {
 import type { SocketCapacityCheck } from "./socketCapacity.ts";
 import type { InviteMetadataReadResult } from "./inviteMetadata.ts";
 import type { InviteWagersReadResult } from "./inviteWagers.ts";
-import type { MatchSyncReadResult } from "./matchSync.ts";
+import type { MatchWireReadResult } from "./matchSync.ts";
 
 type Channel = "matches" | "metadata" | "wagers";
 type ChannelStatus = ApiTransportStatus<
@@ -101,14 +105,17 @@ export function validateCurrentSocketAdmission({
   return capacityFull() ? channelFull(channel) : null;
 }
 
-type ChannelWelcome = { admission: SocketAdmission; protocol: string } & (
+type ChannelWelcome = {
+  admission: SocketAdmission;
+  protocol: string;
+} & (
   | {
       attachment: InviteSocketAttachment;
       source: InviteMetadataReadResult | InviteWagersReadResult;
     }
   | {
       attachment: MatchSocketAttachment;
-      source: Extract<MatchSyncReadResult, { status: "ok" }>;
+      source: Extract<MatchWireReadResult, { status: "ok" }>;
     }
 );
 
@@ -146,7 +153,10 @@ export function acceptChannelSnapshot(
     protocol,
     tags: admissionSocketTags(channel, role, admission.ip),
     sessions: socketSessions,
-    message: { schemaVersion: 1, type: "snapshot", snapshot: source.snapshot },
+    message:
+      "schemaVersion" in source.snapshot
+        ? roundSnapshotMessage(source.snapshot)
+        : snapshotMessage(source.snapshot),
   });
 }
 

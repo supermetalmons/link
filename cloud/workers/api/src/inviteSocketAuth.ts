@@ -11,14 +11,14 @@ export function selectMatchSocketProtocol(
   current: string,
   legacy: string,
   requireV2: boolean,
+  ordered: string,
 ): string {
-  return !requireV2 &&
-    request.headers
-      .get("Sec-WebSocket-Protocol")
-      ?.split(",")
-      .some((value) => value.trim() === legacy)
-    ? legacy
-    : current;
+  const offered = request.headers
+    .get("Sec-WebSocket-Protocol")
+    ?.split(",")
+    .map((value) => value.trim());
+  if (offered?.includes(ordered)) return ordered;
+  return !requireV2 && offered?.includes(legacy) ? legacy : current;
 }
 
 export function readInviteSocketToken(

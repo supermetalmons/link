@@ -1,3 +1,4 @@
+import { requestsOrderedRound } from "@mons/shared/data-contract";
 import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiQuery, ApiParameters } from "@mons/shared/api-contracts";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
@@ -133,7 +134,7 @@ export async function handleGameBootstrapRoute(
         signal: request.signal,
       },
       env,
-      { ...dependencies, measure },
+      { ...dependencies, measure, ordered: requestsOrderedRound(request) },
     );
     return finish(
       authJsonResponse<"GET /invites/:inviteId/bootstrap", 200>(

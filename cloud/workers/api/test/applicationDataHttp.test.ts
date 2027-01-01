@@ -5,6 +5,7 @@ import {
   APPLICATION_DATA_STATUS_HEADER,
   APPLICATION_DATA_SOCKET_PROTOCOL,
   MATCH_SETTLEMENT_HEADER,
+  ROUND_SYNC_HEADER,
   SERVER_MATCH_SETTLEMENT,
   isApplicationReleaseStatus,
 } from "@mons/shared/data-contract";
@@ -29,8 +30,9 @@ test("only an active release advertises server settlement across origins", async
   );
   assert.equal(
     response.headers.get("Access-Control-Expose-Headers"),
-    MATCH_SETTLEMENT_HEADER,
+    [MATCH_SETTLEMENT_HEADER, ROUND_SYNC_HEADER].join(", "),
   );
+  assert.equal(response.headers.get(ROUND_SYNC_HEADER), "3");
   assert.deepEqual(await response.json(), {
     state: "active",
     dataEpoch: active.dataEpoch,
@@ -42,6 +44,7 @@ test("only an active release advertises server settlement across origins", async
   ]) {
     assert.ok(closed);
     assert.equal(closed.headers.has(MATCH_SETTLEMENT_HEADER), false);
+    assert.equal(closed.headers.has(ROUND_SYNC_HEADER), false);
   }
 });
 

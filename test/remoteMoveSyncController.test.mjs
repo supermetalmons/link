@@ -321,3 +321,27 @@ test("a historical drain advances the model without output effects", () => {
   assert.deepEqual(outputs, []);
   assert.equal(controller.getProcessedCount("white"), 2);
 });
+
+test("the ordered cursor skips a local move and resumes a paused drain exactly once", () => {
+  const { controller, context, outputs } = harness((_output, _sync, board) => {
+    if (outputs.length === 1) board.session++;
+  });
+  const [first, second] = whiteMoves;
+  assert.equal(context.game.playFen(required(first)).kind, "complete");
+  controller.recordProcessedMove("white");
+  const log = {
+    actions: [first, second, "z", second].join("-"),
+    count: 4,
+    next: /** @type {const} */ ("white"),
+    result: null,
+  };
+  assert.equal(controller.drain("match", true, undefined, log), true);
+  assert.deepEqual(outputs, [second]);
+  assert.equal(controller.hasPendingMoves(log), true);
+  assert.equal(controller.drain("match", true, undefined, log), true);
+  assert.deepEqual(outputs, [second, "z", second]);
+  assert.equal(controller.hasPendingMoves(log), false);
+  assert.equal(controller.drain("match", true, undefined, log), false);
+  assert.equal(controller.getProcessedCount("white"), 4);
+  assert.equal(context.game.toFen(), unverifiedSnapshot().toFen());
+});

@@ -1,5 +1,6 @@
 import {
   GAME_PROTOCOL_ACCEPT,
+  ROUND_SYNC_ACCEPT,
   APPLICATION_DATA_HEADER,
   APPLICATION_DATA_EPOCH,
 } from "@mons/shared/data-contract";
@@ -112,11 +113,12 @@ async function fixture({
 async function bootstrap(
   state: Awaited<ReturnType<typeof fixture>>,
   caller = "host-login",
+  accept = GAME_PROTOCOL_ACCEPT,
 ) {
   const response = await handleGameBootstrapRoute(
     new Request(`https://api.mons.link/invites/${state.inviteId}/bootstrap`, {
       headers: {
-        Accept: GAME_PROTOCOL_ACCEPT,
+        Accept: accept,
         [APPLICATION_DATA_HEADER]: String(APPLICATION_DATA_EPOCH),
         Origin: "https://mons.link",
         Authorization: "Bearer fixture",
@@ -184,6 +186,29 @@ describe("game bootstrap Worker and canonical room", () => {
     const sync = await state.room.readMatches(state.inviteId, state.matchId);
     expect(sync.status).toBe("ok");
     if (sync.status === "ok") expect(body.match).toEqual(sync.snapshot);
+  });
+
+  it("negotiates an ordered bootstrap for a pair and keeps a missing seat readable", async () => {
+    const state = await fixture({ rematch: true });
+    const ordered = await bootstrap(state, "host-login", ROUND_SYNC_ACCEPT);
+    const legacy = await bootstrap(state);
+    expect(ordered.match).toMatchObject({
+      schemaVersion: 3,
+      matchId: state.matchId,
+      actions: "",
+      checkpoint: { white: match.fen, black: match.fen },
+      result: null,
+      revision: legacy.match.revision,
+    });
+    expect(legacy.match.hostMatch).toEqual(match);
+    const incomplete = await fixture({ guest: false });
+    const pending = await bootstrap(
+      incomplete,
+      "host-login",
+      ROUND_SYNC_ACCEPT,
+    );
+    expect(pending.match).toEqual((await bootstrap(incomplete)).match);
+    expect(pending.match.guestMatch).toBeNull();
   });
 
   it("selects a rematch from fresh room metadata after an older admission read", async () => {

@@ -1,3 +1,7 @@
+import {
+  ROUND_SYNC_ACCEPT,
+  GAME_PROTOCOL_ACCEPT,
+} from "@mons/shared/data-contract";
 import { publicMatchFixture } from "./matchRecordFixture.ts";
 import { retainedInviteSourceFixture } from "./inviteDocumentFixture.ts";
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
@@ -160,6 +164,24 @@ test("enrichment reuses the authorized bootstrap reader without changing stored 
     "matchedImmediately",
   ]);
   assert.equal(isStartAutomatchResponse(enriched), false);
+});
+
+test("automatch forwards the negotiated delivery format only to its inline bootstrap", async () => {
+  for (const accept of [ROUND_SYNC_ACCEPT, GAME_PROTOCOL_ACCEPT]) {
+    const input = context();
+    input.request.headers.set("Accept", accept);
+    const ordered = accept === ROUND_SYNC_ACCEPT;
+    const enriched = await enrichAutomatchResponse(
+      response,
+      input,
+      async (_target, _env, dependencies) => {
+        assert.equal(dependencies?.ordered, ordered);
+        return bootstrap();
+      },
+    );
+    assert.ok(enriched.ok && enriched.mode === "matched" && enriched.bootstrap);
+    assert.equal(Object.hasOwn(response, "bootstrap"), false);
+  }
 });
 
 test("receipt replay enriches from current data instead of retaining an earlier pair", async () => {

@@ -19,6 +19,7 @@ import {
   MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
   MATCH_SYNC_SOCKET_PROTOCOL,
   applyMatchSyncDelta,
+  materializeMatch,
   isMatchSyncUpdate,
   type MatchSyncSnapshot,
 } from "@mons/shared/match-sync";
@@ -211,7 +212,7 @@ function accept(response: Response) {
     snapshot: async () => {
       const value: unknown = JSON.parse(await read());
       if (!isMatchSyncUpdate(value)) throw new Error("invalid-match-update");
-      if (value.type === "snapshot") latest = value.snapshot;
+      if (value.type === "snapshot") latest = materializeMatch(value.snapshot);
       else if (value.type === "delta" && latest)
         latest = applyMatchSyncDelta(latest, value);
       else throw new Error("unexpected-match-update");
@@ -1203,6 +1204,7 @@ describe("live match snapshots", () => {
           matchId: mismatch === "match" ? `${inviteId}1` : inviteId,
           playerId: mismatch === "actor" ? "other-login" : "host-login",
           epoch: mismatch === "epoch" ? 2 : source.epoch,
+          append: "a",
           revision: 1,
           value: match,
         });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Locator, Page, WebSocket as GameSocket } from "playwright";
 import {
+  ORDERED_GAME_SOCKET_PROTOCOL,
   GAME_SOCKET_PROTOCOL,
   isGameSocketMessage,
 } from "@mons/shared/game-socket";
@@ -13,9 +14,17 @@ import {
 } from "@mons/shared/game-sessions";
 import {
   applyMatchSyncDelta,
+  isReadMatchSyncResponse,
+  materializeMatch,
   type MatchSyncDelta,
   type MatchSyncSnapshot,
 } from "@mons/shared/match-sync";
+import {
+  ROUND_SYNC_HEADER,
+  ROUND_SYNC_ACCEPT,
+  GAME_PROTOCOL_ACCEPT,
+} from "@mons/shared/data-contract";
+import { isSessionBootstrap } from "@mons/shared/session-bootstrap";
 import { requireUnfilteredTests } from "../test/support/requireUnfilteredTests.ts";
 import { withinDeadline } from "../test/support/gameData.ts";
 import {
@@ -47,7 +56,7 @@ async function submit(action: Locator, path: string): Promise<unknown> {
   return response.json();
 }
 
-async function reconnect(page: Page, inviteId: string) {
+async function reconnect(page: Page, inviteId: string, ordered: boolean) {
   await page.evaluate(() => window.disconnectGameSocket());
   await page.waitForFunction(
     () => window.gameProtocols.length > 1 && window.gameWelcome !== null,
@@ -57,7 +66,10 @@ async function reconnect(page: Page, inviteId: string) {
     welcome: window.gameWelcome,
     revision: window.delivery.initialRevision + window.delivery.updateCount,
   }));
-  assert.deepEqual(protocols, [GAME_SOCKET_PROTOCOL, GAME_SOCKET_PROTOCOL]);
+  const protocol = ordered
+    ? ORDERED_GAME_SOCKET_PROTOCOL
+    : GAME_SOCKET_PROTOCOL;
+  assert.deepEqual(protocols, [protocol, protocol]);
   assert(
     welcome?.some((data) => {
       const frame: unknown = JSON.parse(data);
@@ -65,6 +77,7 @@ async function reconnect(page: Page, inviteId: string) {
         isGameSocketMessage(frame, Buffer.byteLength(data)) &&
         frame.channel === "matches" &&
         frame.message.type === "snapshot" &&
+        frame.message.schemaVersion === (ordered ? 3 : 1) &&
         frame.message.snapshot.matchId === inviteId &&
         frame.message.snapshot.revision === revision
       );
@@ -104,7 +117,7 @@ async function holdIncorrectPosition(page: Page, initialFen: string) {
   }, initialFen);
 }
 
-async function nextUpdate(socket: GameSocket) {
+async function readUpdate(socket: GameSocket, ordered: boolean) {
   let update: MatchSyncDelta | MatchSyncSnapshot | undefined;
   await socket.waitForEvent("framereceived", ({ payload }) => {
     if (typeof payload !== "string" || !payload.startsWith("{")) return false;
@@ -115,9 +128,14 @@ async function nextUpdate(socket: GameSocket) {
       frame.message.type === "revision"
     )
       return false;
+    assert.equal(
+      frame.message.schemaVersion,
+      ordered ? 3 : frame.message.type === "snapshot" ? 1 : 2,
+      "Unexpected rematch update version",
+    );
     update =
       frame.message.type === "snapshot"
-        ? frame.message.snapshot
+        ? materializeMatch(frame.message.snapshot)
         : frame.message;
     return true;
   });
@@ -143,8 +161,10 @@ function applyUpdate(
 async function playRematch(
   { white, black, spectator, inviteId, whiteUid, blackUid }: MultiplayerRound,
   configurePage: (page: Page) => Promise<void>,
+  ordered: boolean,
 ) {
-  await reconnect(white, inviteId);
+  const nextUpdate = (socket: GameSocket) => readUpdate(socket, ordered);
+  await reconnect(white, inviteId, ordered);
   await button(white, "Resign").click();
   const result = await submit(
     white.getByText("Resign", { exact: true }),
@@ -254,10 +274,17 @@ async function playRematch(
     const session: unknown = await refresh.json();
     assert(session && typeof session === "object" && "uid" in session);
     assert.equal(session.uid, nextBlack === white ? whiteUid : blackUid);
+    assert(
+      "gameBootstrap" in session && isSessionBootstrap(session.gameBootstrap),
+    );
+    const { result } = session.gameBootstrap;
+    assert(result.ok, "Missing inline game bootstrap");
+    assert.equal("schemaVersion" in result.match, ordered);
     const { socket, snapshot } = welcome;
     assert(
       "hostMatch" in snapshot && snapshot.hostMatch && snapshot.guestMatch,
     );
+    assert.deepEqual(materializeMatch(result.match), snapshot);
     assert.equal(snapshot.inviteId, inviteId);
     assert.equal(snapshot.matchId, matchId);
     await button(tab, "Resign").waitFor();
@@ -295,7 +322,7 @@ async function playRematch(
   await resignation(spectator).waitFor();
 }
 
-async function main() {
+async function main(ordered: boolean, fault: "ack" | "update") {
   const { createBrowserViteServer, withBrowser } =
     await import("../test/browserViteServer.mjs");
   await using worker = await openLocalMultiplayerWorker();
@@ -320,15 +347,45 @@ async function main() {
     server,
     async ({ browser, origin }) => {
       const errors: Error[] = [];
+      const bootstrapHeaders: string[] = [];
+      const repairHeaders: string[] = [];
+      const repairs: unknown[] = [];
       const configurePage = async (page: Page) => {
         page.on("pageerror", (error) => errors.push(error));
         await page.routeWebSocket(
           (url) => url.origin !== api.replace(/^http/, "ws"),
           (socket) => socket.close(),
         );
-        await page.route("**/*", (route) => {
+        await page.route("**/*", async (route) => {
           const url = new URL(route.request().url());
-          if (url.origin === api) return route.continue();
+          if (url.origin === api) {
+            if (!ordered && url.pathname === "/release") {
+              const response = await route.fetch({ maxRedirects: 0 });
+              const headers = response.headers();
+              delete headers[ROUND_SYNC_HEADER.toLowerCase()];
+              return route.fulfill({ response, headers });
+            }
+            if (route.request().method() !== "OPTIONS") {
+              const accept = route.request().headers().accept ?? "";
+              if (
+                url.searchParams.has("bootstrapInviteId") ||
+                url.pathname.endsWith("/bootstrap")
+              )
+                bootstrapHeaders.push(accept);
+              if (
+                url.pathname.startsWith("/invites/") &&
+                url.pathname.endsWith("/snapshot")
+              ) {
+                repairHeaders.push(accept);
+                if (fault === "update") {
+                  const response = await route.fetch({ maxRedirects: 0 });
+                  repairs.push(await response.json());
+                  return route.fulfill({ response });
+                }
+              }
+            }
+            return route.continue();
+          }
           if (url.origin !== site) return route.abort();
           return route.continue({
             url: origin + url.pathname + url.search,
@@ -340,6 +397,9 @@ async function main() {
         {
           site,
           api,
+          protocol: ordered
+            ? ORDERED_GAME_SOCKET_PROTOCOL
+            : GAME_SOCKET_PROTOCOL,
           expectedUpdate: worker.snapshotsOnly ? "snapshot" : "delta",
           fetcher(input, init) {
             const url = new URL(String(input));
@@ -352,9 +412,25 @@ async function main() {
           configurePage,
         },
         1,
-        "ack",
-        (round) => playRematch(round, configurePage),
+        fault,
+        fault === "ack"
+          ? (round) => playRematch(round, configurePage, ordered)
+          : undefined,
       );
+      const expected = ordered ? ROUND_SYNC_ACCEPT : GAME_PROTOCOL_ACCEPT;
+      assert.ok(
+        bootstrapHeaders.length >= 3 &&
+          bootstrapHeaders.every((value) => value === expected),
+        "Unexpected bootstrap negotiation",
+      );
+      if (fault === "update") {
+        assert.deepEqual(repairHeaders, [expected]);
+        const [repair] = repairs;
+        assert(isReadMatchSyncResponse(repair));
+        const round = materializeMatch(repair.snapshot);
+        assert.equal(round.ordered?.count, 1);
+        assert.equal(round.ordered.result, null);
+      }
       assert.deepEqual(errors, []);
     },
     {
@@ -371,7 +447,11 @@ if (import.meta.main) {
   let started = false;
   await test("local multiplayer verifies retry, rejection, rematch and takebacks across tabs and reload", () => {
     started = true;
-    return main();
+    return main(true, "ack");
   });
   assert(started, "The local multiplayer check did not run.");
+  await test("legacy clients recover the same moves and rematch without the release capability", () =>
+    main(false, "ack"));
+  await test("an ordered spectator repairs a missing update from the heartbeat over HTTP", () =>
+    main(true, "update"));
 }

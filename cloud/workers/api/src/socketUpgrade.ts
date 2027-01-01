@@ -1,3 +1,4 @@
+import type { RoundSnapshot } from "@mons/shared/round-sync";
 import type {
   ApiSocketEndpoint,
   ApiTransportStatus,
@@ -15,7 +16,16 @@ import type {
 } from "./socketAttachmentRecords.ts";
 import type { SocketSessions } from "./socketSession.ts";
 
+export function snapshotMessage<T>(snapshot: T) {
+  return { schemaVersion: 1, type: "snapshot", snapshot } as const;
+}
+
+export function roundSnapshotMessage(snapshot: RoundSnapshot) {
+  return { schemaVersion: 3, type: "snapshot", snapshot } as const;
+}
+
 type SocketSnapshot =
+  | ReturnType<typeof roundSnapshotMessage>
   | {
       schemaVersion: 1;
       type: "snapshot";

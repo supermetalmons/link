@@ -5,10 +5,10 @@ import type {
 } from "@mons/shared/timers";
 import type { SessionUser } from "../session/sessionAuth";
 import type { PlayerProfile } from "./connectionModels";
-import type { LiveMatchBoard, RoundBoardState } from "./liveMatchBoard";
+import type { LiveMatchBoard } from "./liveMatchBoard";
+import { createRoundBoardState, type RoundBoardState } from "./liveRoundSync";
 import type { LiveMatchTransport } from "./liveMatchTransport";
 import type { AdmittedMatch } from "./matchAdmission";
-import { RoundReplay } from "./matchCompletion";
 import { refreshMatchProfiles } from "./matchProfileRefresh";
 
 type Attachment = {
@@ -30,13 +30,7 @@ type Ratings =
 
 export class LiveMatchRound {
   readonly user: SessionUser | null;
-  readonly boardState: RoundBoardState = {
-    replay: new RoundReplay(),
-    observedRevision: -1,
-    progress: null,
-    recovery: null,
-    timer: null,
-  };
+  readonly boardState = createRoundBoardState();
   private refreshed = false;
 
   refreshAfterMatch(refresh: () => void) {
@@ -133,10 +127,26 @@ export class LiveMatchRound {
     );
   }
 
+  private inheritProgress(prior: RoundBoardState) {
+    const state = this.boardState;
+    const progress = prior.progress ?? prior.priorProgress;
+    if (progress?.final) state.progress = progress;
+    else if (progress) state.priorProgress = progress;
+    state.observedRevision = prior.observedRevision;
+    state.recovery = prior.recovery;
+    if (prior.history) state.history = prior.history;
+    if (prior.catchUpTo !== undefined) state.catchUpTo = prior.catchUpTo;
+    if (prior.retained) state.retained = prior.retained;
+  }
+
   changeUser(user: SessionUser | null) {
     const next = new LiveMatchRound(user);
-    if (this.user?.uid === user?.uid && this.boardState.retained)
-      next.boardState.retained = this.boardState.retained;
+    if (user && this.user?.uid === user.uid) {
+      const prior = this.boardState;
+      if (!prior.recovery && !prior.progress?.final)
+        next.inheritProgress(prior);
+      else if (prior.retained) next.boardState.retained = prior.retained;
+    }
     if (this.ratingState === "playing") next.startPlaying();
     return next;
   }
@@ -162,8 +172,16 @@ export class LiveMatchRound {
       return new LiveMatchRound(user);
 
     const samePair = active.invite.guestId === match.guestPlayerId;
-    if (context.matchId === match.matchId && samePair)
-      return user === this.user ? this : this.changeUser(user);
+    if (context.matchId === match.matchId && samePair) {
+      const next = user === this.user ? this : this.changeUser(user);
+      const displayed = active.board.state;
+      if (
+        displayed !== next.boardState &&
+        (displayed.history || displayed.recovery)
+      )
+        next.inheritProgress(displayed);
+      return next;
+    }
 
     const next = new LiveMatchRound(user);
     const firstGuest =

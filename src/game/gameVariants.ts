@@ -22,3 +22,14 @@ export const {
   legacyDefaultGameVariant,
   normalizeStoredGameVariant,
 } = gameVariantHelpers;
+
+export const gameModelFromFen = (fen: unknown): MonsRules.Game | null => {
+  if (typeof fen !== "string") {
+    return null;
+  }
+  try {
+    return MonsRules.Game.fromFen(fen) ?? null;
+  } catch {
+    return null;
+  }
+};

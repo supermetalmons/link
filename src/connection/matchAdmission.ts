@@ -1,3 +1,7 @@
+import {
+  materializeMatch,
+  type MatchSyncSnapshot,
+} from "@mons/shared/match-sync";
 import type { ReadGameBootstrapResponse } from "@mons/shared/game-bootstrap";
 import { isAutoInviteId } from "@mons/shared/ids";
 import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
@@ -60,7 +64,7 @@ export type AdmittedMatch = {
   invite: InviteMetadataSnapshot;
   metadata: InviteMetadataState;
   viewer: ReadGameBootstrapResponse["viewer"];
-  match: ReadGameBootstrapResponse["match"];
+  match: MatchSyncSnapshot;
   hasPendingProposal: boolean;
   reuseInitialIdentity: boolean;
 } & ({ actorUid: string; myMatch: Match } | { actorUid: null; myMatch: null });
@@ -225,7 +229,8 @@ export function createMatchAdmission(deps: Dependencies) {
     if (!metadata || replacement) metadata = new InviteMetadataState(incoming);
     else metadata.accept(incoming);
     const invite = metadata.snapshot;
-    const { viewer, match } = bootstrap;
+    const { viewer } = bootstrap;
+    const match = materializeMatch(bootstrap.match);
     deps.automatch.reconcilePendingRequest(
       uid,
       inviteId,

@@ -7,7 +7,6 @@ import {
 } from "@mons/shared/game-sessions";
 import {
   GAME_SOCKET_MAX_MESSAGE_BYTES,
-  GAME_SOCKET_PROTOCOL,
   GameSocketHandshake,
   isGameSocketMessage,
   type GameSocketMessage,
@@ -16,7 +15,7 @@ import type { InviteMetadataSnapshot } from "@mons/shared/invite-metadata";
 import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
 import type { MatchSyncUpdate } from "@mons/shared/match-sync";
 import type { InviteRoomMessage } from "@mons/shared/reactions";
-import { getGameSocketUrl } from "../services/matchSyncApi";
+import { getGameSocketUrl, gameSocketProtocol } from "../services/matchSyncApi";
 import {
   SocketChannel,
   type SocketChannelDependencies,
@@ -166,7 +165,7 @@ export class GameSocket {
     const socket = new SocketChannel<Frame>({
       ...this.dependencies,
       socketUrl: getGameSocketUrl(inviteId, matchId),
-      socketProtocol: GAME_SOCKET_PROTOCOL,
+      socketProtocol: gameSocketProtocol(),
       maxMessageBytes: GAME_SOCKET_MAX_MESSAGE_BYTES,
       channelError: () => new Error("game-socket-unavailable"),
       parseMessage: (frame, _, bytes) => {

@@ -15,11 +15,13 @@ export type InviteSocketAttachment = InviteAttachment & {
   channel: InviteChannel;
 };
 export type MatchSocketAttachment = InviteAttachment & {
+  roundVersion?: 3;
   schemaVersion: 1 | 2;
   channel: "matches";
   matchId: string;
 };
 export type GameSocketAttachment = InviteAttachment & {
+  roundVersion?: 3;
   channel: "game";
   matchId: string;
   hostId: string;
@@ -68,6 +70,10 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
   const sessionKeys = session.authenticated
     ? ["authenticated", "sid", "authExpiresAtMs"]
     : ["authenticated"];
+  const ordered =
+    row.schemaVersion === 2 &&
+    (row.channel === "game" || row.channel === "matches") &&
+    row.roundVersion === 3;
   const keys =
     row.channel === "reaction"
       ? ["channel", "schemaVersion", "matchId", ...sessionKeys]
@@ -79,6 +85,7 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
             "inviteId",
             "role",
             "actorUid",
+            ...(ordered ? ["roundVersion"] : []),
             ...sessionKeys,
             ...(row.channel === "game"
               ? [
@@ -157,6 +164,7 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
       return null;
     return {
       channel: row.channel,
+      ...(ordered && { roundVersion: 3 as const }),
       ...(row.schemaVersion === 2
         ? {
             schemaVersion: 2 as const,
@@ -177,6 +185,7 @@ export function decodeSocketAttachment(value: unknown): SocketAttachment {
       ? {
           channel: row.channel,
           schemaVersion: row.schemaVersion,
+          ...(ordered && { roundVersion: 3 as const }),
           inviteId: row.inviteId,
           matchId: row.matchId,
           role: row.role,

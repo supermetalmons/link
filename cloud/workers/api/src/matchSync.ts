@@ -7,7 +7,8 @@ import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
   isMatchSyncSnapshot,
   type MatchSyncSnapshot,
-  type MatchSyncDelta,
+  type MatchWireSnapshot,
+  type PlayerDelta,
 } from "@mons/shared/match-sync";
 import { registeredInviteMatchIndex } from "./inviteMatchPolicy.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
@@ -18,17 +19,21 @@ export type MatchSyncMetadata = Extract<
   { status: "ok" }
 >;
 
-export type MatchSyncReadResult =
+export type MatchSyncReadResult<
+  Snapshot extends MatchWireSnapshot = MatchSyncSnapshot,
+> =
   | {
       status: "ok";
-      snapshot: MatchSyncSnapshot;
+      snapshot: Snapshot;
       metadata: MatchSyncMetadata;
       unsealed?: true;
     }
   | { status: "missing"; latestMetadata?: InviteMetadataReadResult }
   | { status: "invalid" };
 
+export type MatchWireReadResult = MatchSyncReadResult<MatchWireSnapshot>;
 export type MatchSyncReadOptions = {
+  ordered?: boolean;
   fresh?: boolean;
   metadataOnMissing?: boolean;
   checkResult?: boolean;
@@ -91,7 +96,7 @@ function matchAppend(
   playerId: string | null,
   previous: GameSessionMatch | null,
   next: GameSessionMatch | null,
-): MatchSyncDelta["host"] | undefined {
+): PlayerDelta["host"] | undefined {
   if (!previous || !next) return previous === next ? null : undefined;
   if (
     !playerId ||
@@ -123,7 +128,7 @@ function matchAppend(
 export function createMatchSyncDelta(
   previous: MatchSyncSnapshot,
   next: MatchSyncSnapshot,
-): MatchSyncDelta | null {
+): PlayerDelta | null {
   if (
     previous.inviteId !== next.inviteId ||
     previous.matchId !== next.matchId ||

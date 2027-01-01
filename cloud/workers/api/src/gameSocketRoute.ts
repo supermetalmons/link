@@ -2,6 +2,7 @@ import { matchApiPath } from "./apiRoutes.ts";
 import type { ApiParameters } from "@mons/shared/api-contracts";
 import {
   GAME_SOCKET_PROTOCOL,
+  ORDERED_GAME_SOCKET_PROTOCOL,
   GAME_SOCKET_LEGACY_PROTOCOL,
 } from "@mons/shared/game-socket";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
@@ -111,6 +112,7 @@ export async function handleGameSocketRoute(
       GAME_SOCKET_PROTOCOL,
       GAME_SOCKET_LEGACY_PROTOCOL,
       requireMoveProtocolV2(env),
+      ORDERED_GAME_SOCKET_PROTOCOL,
     );
     const token = readInviteSocketToken(request, protocol, "invalid-game-auth");
     const identity = token
@@ -172,7 +174,7 @@ export async function handleGameSocketRoute(
           ...(actorUid
             ? { "X-Mons-Game-Actor": encodeURIComponent(actorUid) }
             : {}),
-          ...(protocol === GAME_SOCKET_PROTOCOL && actorUid && identity
+          ...(protocol !== GAME_SOCKET_LEGACY_PROTOCOL && actorUid && identity
             ? { "X-Mons-Game-Login": encodeURIComponent(identity.uid) }
             : {}),
           ...socketSessionHeaders(identity),

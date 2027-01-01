@@ -500,6 +500,8 @@ function openMatchChannel(
         notify();
         return;
       }
+      if (payload.schemaVersion === 3)
+        throw new Error("unexpected v3 update on v2 socket");
       const next =
         payload.type === "snapshot"
           ? payload.snapshot
@@ -742,6 +744,7 @@ async function verifyMatchChannels(
   );
   if (
     !isReadMatchSyncResponse(response) ||
+    "schemaVersion" in response.snapshot ||
     !isDeepStrictEqual(matchSyncState(response.snapshot), expected) ||
     observed.some((snapshot) => snapshot.revision > response.snapshot.revision)
   )
@@ -997,6 +1000,7 @@ async function verifyJoinedBootstrap(
       );
       if (
         !isReadGameBootstrapResponse(payload) ||
+        "schemaVersion" in payload.match ||
         payload.metadata.inviteId !== inviteId ||
         payload.metadata.hostId !== host.uid ||
         payload.metadata.guestId !== guest.uid ||

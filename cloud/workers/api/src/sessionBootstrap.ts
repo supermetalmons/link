@@ -1,3 +1,4 @@
+import { requestsOrderedRound } from "@mons/shared/data-contract";
 import type { ApiQuery } from "@mons/shared/api-contracts";
 import {
   isSessionBootstrap,
@@ -306,7 +307,7 @@ export async function readSessionBootstrap(
           signal: controller.signal,
         },
         env,
-        { ...dependencies, measure },
+        { ...dependencies, measure, ordered: requestsOrderedRound(request) },
       ),
       cancellation,
     ]);

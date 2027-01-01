@@ -8,6 +8,7 @@ import {
 import { INVITE_WAGERS_SOCKET_PROTOCOL } from "@mons/shared/invite-wagers";
 import {
   MATCH_SYNC_SOCKET_PROTOCOL,
+  ROUND_SYNC_SOCKET_PROTOCOL,
   MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
 } from "@mons/shared/match-sync";
 import { AuthApiFailure, authErrorResponse } from "./authErrors.ts";
@@ -198,6 +199,7 @@ export async function handleInviteReadRoute<
             MATCH_SYNC_SOCKET_PROTOCOL,
             MATCH_SYNC_LEGACY_SOCKET_PROTOCOL,
             requireMoveProtocolV2(env),
+            ROUND_SYNC_SOCKET_PROTOCOL,
           )
         : channels[channel].protocol;
     let identityRequest: Request | null = request.headers.has("Authorization")

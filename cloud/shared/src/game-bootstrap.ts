@@ -2,14 +2,14 @@ import type {
   InviteMetadataSnapshot,
   InviteMetadataViewer,
 } from "./invite-metadata.ts";
-import type { MatchSyncSnapshot } from "./match-sync.ts";
+import type { MatchWireSnapshot } from "./match-sync.ts";
 import {
   INVITE_METADATA_MAX_MESSAGE_BYTES,
   isReadInviteMetadataResponse,
 } from "./invite-metadata.ts";
 import {
   MATCH_SYNC_MAX_MESSAGE_BYTES,
-  isMatchSyncSnapshot,
+  isMatchWireSnapshot,
 } from "./match-sync.ts";
 import {
   getLatestApprovedRematchIndex,
@@ -22,7 +22,7 @@ export type ReadGameBootstrapResponse = {
   schemaVersion: 1;
   metadata: InviteMetadataSnapshot;
   viewer: InviteMetadataViewer;
-  match: MatchSyncSnapshot;
+  match: MatchWireSnapshot;
   hasPendingProposal: boolean;
 };
 
@@ -55,7 +55,7 @@ function isGameBootstrapEnvelope(
       snapshot: record.metadata,
       viewer: record.viewer,
     }) ||
-    !isMatchSyncSnapshot(record.match) ||
+    !isMatchWireSnapshot(record.match) ||
     record.match.inviteId !==
       (record.metadata as InviteMetadataSnapshot).inviteId ||
     record.match.hostPlayerId !==
