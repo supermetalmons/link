@@ -20,7 +20,6 @@ import type { AuthTokenProvider } from "../services/apiTransport";
 import type { SessionUser } from "../session/sessionAuth";
 import type { PlayerProfile } from "./connectionModels";
 import { resolvePlayerProfileWithRetry } from "./playerProfileLookup";
-import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
 import {
   captureRatingRead,
   hasNewerPresentation,
@@ -79,16 +78,6 @@ export class ProfileClient {
     );
   }
 
-  private async readLoginProfile(loginId: string, token: AuthTokenProvider) {
-    const revision = nextMiningRevision();
-    const profile = await this.dependencies.api.getProfileByLoginIdViaApi(
-      loginId,
-      token,
-    );
-    recordMiningRead(profile.mining, revision);
-    return profile;
-  }
-
   private async readPublicProfile<T extends ReadablePlayerProfile | null>(
     read: (token: AuthTokenProvider) => Promise<T>,
   ): Promise<T> {
@@ -112,9 +101,15 @@ export class ProfileClient {
     );
   }
 
-  public async getProfileByLoginId(loginId: string): Promise<PlayerProfile> {
+  public async getProfileByLoginId(
+    loginId: string,
+    beforeSend?: () => void,
+  ): Promise<PlayerProfile> {
+    const { api } = this.dependencies;
     return this.readPublicProfile((token) =>
-      this.readLoginProfile(loginId, token),
+      beforeSend
+        ? api.getProfileByLoginIdViaApi(loginId, token, beforeSend)
+        : api.getProfileByLoginIdViaApi(loginId, token),
     );
   }
 
@@ -150,6 +145,7 @@ export class ProfileClient {
   public async getPlayerProfileWithRetry(
     loginId: string,
     isCurrent: () => boolean,
+    onAttempt?: () => void,
   ): Promise<PlayerProfile | null> {
     await this.dependencies.ensureAuthenticated();
     if (!isCurrent()) {
@@ -161,9 +157,11 @@ export class ProfileClient {
       {
         getProfileByLoginId: async (playerLoginId) => {
           const ratings = this.captureRatings();
-          const profile = await this.readLoginProfile(
+          onAttempt?.();
+          const profile = await this.dependencies.api.getProfileByLoginIdViaApi(
             playerLoginId,
             tokenProvider,
+            onAttempt,
           );
           tokenProvider.assertCurrentUser();
           if (!isCurrent()) return profile;

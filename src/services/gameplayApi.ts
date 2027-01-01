@@ -73,6 +73,7 @@ import {
   WAGER_STORAGE_VERSION_HEADER,
   isWagerFrozenReadRequest,
   isWagerFrozenReadResponse,
+  isWagerProposalAcceptRequest,
   isWagerProposalAcceptResponse,
   isWagerProposalRemovalResponse,
   isWagerProposalSendResponse,
@@ -150,19 +151,24 @@ export { readEventSnapshotViaApi } from "./eventReadApi";
 export { readProfileEventPrizesViaApi } from "./profileEventPrizesApi";
 
 const GAMEPLAY_API_MAX_RESPONSE_BYTES = MAX_GAME_SESSION_RESPONSE_BYTES;
-const WAGER_WRITE_PATHS = new Set([
+const WAGER_WRITE_PATHS = new Set<string>([
   "/wagers/proposals/send",
   "/wagers/proposals/accept",
   "/wagers/proposals/cancel",
   "/wagers/proposals/decline",
-]);
+] satisfies GameplayPath[]);
 
 type GameplayMutationPath =
   GameplayPath | EventParticipationPath | EventControlPath;
 export type MatchCommandOptions = {
   assertCanSend?: () => void;
 };
-type GameplayMutationOptions = MatchCommandOptions & {
+type WagerBalanceOptions = {
+  inventory?: boolean;
+  beforeSend?: () => void;
+};
+export type WagerCommandOptions = MatchCommandOptions & WagerBalanceOptions;
+type GameplayMutationOptions = WagerCommandOptions & {
   fetcher?: typeof fetch;
   signal?: AbortSignal;
   maxResponseBytes?: number;
@@ -191,13 +197,19 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
   timeoutMs = GAMEPLAY_API_TIMEOUT_MS,
   options: GameplayMutationOptions = {},
 ): Promise<GameplayResult<Path>> {
+  const wagerWrite = WAGER_WRITE_PATHS.has(path);
+  const inventory =
+    options.inventory &&
+    (path === WAGER_FROZEN_READ_PATH ||
+      (wagerWrite && path !== "/wagers/proposals/decline"));
   const post = (body: GameplayBody<Path>) => {
     options.assertCanSend?.();
+    options.beforeSend?.();
     return {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(WAGER_WRITE_PATHS.has(path)
+        ...(wagerWrite
           ? { [WAGER_STORAGE_VERSION_HEADER]: WAGER_STORAGE_VERSION }
           : {}),
       },
@@ -214,7 +226,7 @@ function gameplayMutation<const Path extends GameplayMutationPath>(
         }
       : { createRequestInit: () => post(input) };
   return authenticatedJsonRequest({
-    url: `${GAMEPLAY_API_ROOT}${path}`,
+    url: `${GAMEPLAY_API_ROOT}${path}${inventory ? "?inventory=1" : ""}`,
     // Chromium can reuse the move preflight while the API keeps responses no-store.
     cache: path === MATCH_MOVE_PATH ? "default" : "no-store",
     ...delivery,
@@ -251,7 +263,7 @@ export function readMatchRatingsViaApi(
 export function readWagerFrozenViaApi(
   request: WagerFrozenReadRequest,
   tokenProvider: AuthTokenProvider,
-  options: { signal?: AbortSignal; inventory?: boolean } = {},
+  options: WagerBalanceOptions & { signal?: AbortSignal } = {},
 ): Promise<WagerFrozenReadResponse> {
   if (!isWagerFrozenReadRequest(request)) {
     return Promise.reject(
@@ -259,9 +271,7 @@ export function readWagerFrozenViaApi(
     );
   }
   return gameplayMutation(
-    options.inventory
-      ? `${WAGER_FROZEN_READ_PATH}?inventory=1`
-      : WAGER_FROZEN_READ_PATH,
+    WAGER_FROZEN_READ_PATH,
     request,
     tokenProvider,
     (value): value is WagerFrozenReadResponse =>
@@ -838,7 +848,7 @@ export function claimMatchVictoryByTimerViaApi(
 export function cancelWagerProposalViaApi(
   request: WagerProposalRemovalRequest,
   tokenProvider: AuthTokenProvider,
-  options: MatchCommandOptions = {},
+  options: WagerCommandOptions = {},
 ): Promise<WagerProposalRemovalResponse> {
   return gameplayMutation(
     "/wagers/proposals/cancel",
@@ -868,7 +878,7 @@ export function declineWagerProposalViaApi(
 export function sendWagerProposalViaApi(
   request: WagerProposalSendRequest,
   tokenProvider: AuthTokenProvider,
-  options: MatchCommandOptions = {},
+  options: WagerCommandOptions = {},
 ): Promise<WagerProposalSendResponse> {
   return gameplayMutation(
     "/wagers/proposals/send",
@@ -881,10 +891,18 @@ export function sendWagerProposalViaApi(
 }
 
 export function acceptWagerProposalViaApi(
-  request: WagerProposalAcceptRequest,
+  request: Required<WagerProposalAcceptRequest>,
   tokenProvider: AuthTokenProvider,
-  options: MatchCommandOptions = {},
+  options: WagerCommandOptions = {},
 ): Promise<WagerProposalAcceptResponse> {
+  if (
+    request.maxCount === undefined ||
+    !isWagerProposalAcceptRequest(request)
+  ) {
+    return Promise.reject(
+      new GameplayApiError("invalid-argument", "invalid-wager-acceptance"),
+    );
+  }
   return gameplayMutation(
     "/wagers/proposals/accept",
     request,

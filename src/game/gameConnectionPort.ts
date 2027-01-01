@@ -58,7 +58,10 @@ export interface GameConnectionPort {
   cancelAutomatch(): Promise<CancelAutomatchResponse>;
   claimVictoryByTimer(): Promise<TimerClaimResponse>;
   startTimer(): Promise<TimerStartResponse>;
-  getProfileByLoginId(loginId: string): Promise<PlayerProfile>;
+  getProfileByLoginId(
+    loginId: string,
+    beforeSend?: () => void,
+  ): Promise<PlayerProfile>;
 }
 
 let boundConnection: GameConnectionPort | null = null;

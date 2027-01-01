@@ -41,6 +41,158 @@ const settledState = {
   },
 };
 
+/**
+ * @param {string} player
+ * @returns {import("@mons/shared/invite-wagers").PublicMatchWagerState}
+ */
+function proposal(player, count = 3) {
+  return {
+    ...agreedState,
+    state: "proposed",
+    agreed: null,
+    proposedBy: { [player]: true },
+    proposals: { [player]: { material: "dust", count, createdAt: 1 } },
+  };
+}
+
+/** @param {test.TestContext} t @param {number} held */
+function legacyBalance(t, held) {
+  const balance = { total: materials.dust, held, revision: 1 };
+  const profile = t.mock.fn(async () =>
+    canonicalProfile({
+      mining: { ...mining, materials: { ...materials, dust: balance.total } },
+    }),
+  );
+  const h = createWagerClientHarness({ readSettlementProfile: profile });
+  t.after(h.stop);
+  const { inventory, api } = h.dependencies;
+  api.readWagerFrozenViaApi = async ({ playerUid }) => ({
+    ok: true,
+    playerUid,
+    revision: balance.revision,
+    frozen: { ...materials, dust: balance.held },
+  });
+  const poll = async () => {
+    const [id, timer] = required([...h.timers][0]);
+    h.timers.delete(id);
+    timer.callback();
+    await flush();
+    return inventory.read();
+  };
+  const confirmBalance = async (
+    /** @type {number} */ before,
+    failFirst = false,
+  ) => {
+    const { total, held } = balance;
+    const reads = profile.mock.callCount();
+    if (failFirst) {
+      profile.mock.mockImplementationOnce(async () => {
+        throw new Error("profile unavailable");
+      });
+      const failed = await poll();
+      assert.equal(failed.frozenMaterialsStatus, "unavailable");
+      assert.equal(failed.frozen.dust, before);
+      assert.equal(failed.availableMaterials.dust, materials.dust - before);
+    }
+    const confirmed = await poll();
+    assert.equal(confirmed.frozenMaterialsStatus, "ready");
+    assert.equal(confirmed.total.dust, total);
+    assert.equal(confirmed.frozen.dust, held);
+    assert.equal(confirmed.availableMaterials.dust, total - held);
+    assert.deepEqual(await poll(), confirmed);
+    assert.equal(profile.mock.callCount() - reads, failFirst ? 2 : 1);
+  };
+  h.client.observeMiningFrozen("actor");
+  return { ...h, balance, inventory, api, poll, profile, confirmBalance };
+}
+
+for (const action of ["send", "accept"]) {
+  for (const replay of [false, true]) {
+    test(`legacy ${action} ${replay ? "does not reserve a replayed stake twice" : "cannot mask a linked loss behind a larger hold"}`, async (t) => {
+      const stake = 3;
+      const previousHolds = 3;
+      const linkedLoss = replay ? 0 : 2;
+      const total = materials.dust - linkedLoss;
+      const held = previousHolds + (replay ? 0 : stake) - linkedLoss;
+      const accepting = action === "accept";
+      const h = legacyBalance(t, previousHolds);
+      h.observe(accepting ? { finished: proposal("opponent", stake) } : {});
+      assert.equal((await h.poll()).availableMaterials.dust, 5);
+      const receipt = await (accepting
+        ? h.client.acceptWagerProposal(stake)
+        : h.client.sendWagerProposal("dust", stake));
+      assert.deepEqual(receipt, { ok: true, count: stake });
+      assert.equal(h.profile.mock.callCount(), 0);
+      if (replay) assert.equal(h.inventory.read().frozen.dust, previousHolds);
+      else Object.assign(h.balance, { total, held, revision: 2 });
+      await h.confirmBalance(previousHolds, accepting);
+    });
+  }
+}
+
+for (const transition of ["reconnect", "rematch"]) {
+  for (const { action, before, preview, total, held } of [
+    { action: "send", before: 2, preview: 5, total: 6, held: 3 },
+    { action: "cancel", before: 3, preview: 0, total: 5, held: 0 },
+  ]) {
+    test(`a same-player ${transition} during a legacy ${action} cannot mask a linked loss`, async (t) => {
+      const sending = action === "send";
+      const h = legacyBalance(t, sending ? before : 6);
+      const offer = proposal("actor");
+      h.observe(sending ? {} : { finished: offer });
+      if (!sending) {
+        assert.equal((await h.poll()).availableMaterials.dust, 2);
+        h.balance.held = before;
+        h.balance.revision++;
+      }
+      const available = materials.dust - before;
+      assert.equal((await h.poll()).availableMaterials.dust, available);
+      const gate = deferred();
+      h.api.sendWagerProposalViaApi = async () => {
+        await gate.promise;
+        return { ok: true, count: 3 };
+      };
+      h.api.cancelWagerProposalViaApi = async () => {
+        await gate.promise;
+        return { ok: true };
+      };
+      const write = sending
+        ? h.client.sendWagerProposal("dust", 3)
+        : h.client.cancelWagerProposal();
+      await flush();
+      const old = required(h.session.activeContext);
+      h.client.bindContext(old);
+      assert.equal(h.inventory.read().frozen.dust, preview);
+      h.client.cleanupWagerObserver(old.contextId);
+      h.session.activeContext = {
+        ...old,
+        contextId: old.contextId + 1,
+        matchId: transition === "reconnect" ? old.matchId : "rematch",
+      };
+      h.client.bindContext(h.session.activeContext);
+      if (sending && transition === "rematch")
+        h.inventory.hydrate(
+          canonicalProfile({ mining }),
+          h.inventory.beginRead(),
+        );
+      const rebound = h.inventory.read();
+      assert.equal(h.client.hasConfirmedSnapshot(), false);
+      assert.equal(rebound.frozen.dust, before);
+      assert.equal(rebound.availableMaterials.dust, available);
+      gate.resolve();
+      assert.deepEqual(await write, { ok: false });
+      assert.equal(h.inventory.read().frozen.dust, before);
+      h.observe({ finished: sending ? offer : { ...offer, proposals: {} } }, 2);
+      Object.assign(h.balance, {
+        total,
+        held,
+        revision: h.balance.revision + 1,
+      });
+      await h.confirmBalance(before, transition === "rematch");
+    });
+  }
+}
+
 test("only a confirmed server payout shows the winner and refreshes mining once", async (t) => {
   const profile = canonicalProfile({ mining });
   const reads = t.mock.fn(async (/** @type {string} */ uid) => {
@@ -347,7 +499,11 @@ test("settled mining follows a rematch but rejects stale identities and newer ba
     h.observe({ finished: agreedState });
     h.observe({ finished: settledState }, 2);
     if (change === "profile") h.session.profileId = "other";
-    if (change === "mined") h.dependencies.mining.getRevision = () => 1;
+    if (change === "mined")
+      h.dependencies.inventory.hydrate(
+        newer,
+        h.dependencies.inventory.beginRead(),
+      );
     if (change === "session")
       h.session.auth.currentUser = {
         ...required(h.session.auth.currentUser),
@@ -374,7 +530,7 @@ test("settled mining follows a rematch but rejects stale identities and newer ba
       h.events.inventory,
       change === "rematch"
         ? [mining]
-        : change === "newer"
+        : change === "newer" || change === "mined"
           ? [newer.mining]
           : [],
     );

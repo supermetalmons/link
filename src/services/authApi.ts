@@ -3,7 +3,7 @@ import type {
   ApiPathRequest,
   ApiPathResponse,
 } from "@mons/shared/api-contracts";
-import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
+import { nextMiningRevision, type MiningRead } from "../island/miningRevision";
 import { storage } from "../utils/storage";
 import { captureIdentityHydration } from "./identityHydration";
 import {
@@ -107,11 +107,14 @@ const authErrorPolicy: ApiErrorPolicy = {
   timeoutMessage: "Auth request timed out.",
 };
 
+type AuthRequestInit<Method extends "GET" | "POST"> = () => Omit<
+  RequestInit,
+  "cache" | "headers" | "signal" | "method"
+> & { method: Method };
+
 async function authRequest<const Path extends AuthGetPath>(
   path: Path,
-  init: Omit<RequestInit, "cache" | "headers" | "signal" | "method"> & {
-    method: "GET";
-  },
+  createRequestInit: AuthRequestInit<"GET">,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is ApiPathResponse<"GET", NoInfer<Path>>,
   timeoutMs?: number,
@@ -119,9 +122,7 @@ async function authRequest<const Path extends AuthGetPath>(
 ): Promise<ApiPathResponse<"GET", Path>>;
 async function authRequest<const Path extends AuthPostPath>(
   path: Path,
-  init: Omit<RequestInit, "cache" | "headers" | "signal" | "method"> & {
-    method: "POST";
-  },
+  createRequestInit: AuthRequestInit<"POST">,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
   timeoutMs?: number,
@@ -129,7 +130,7 @@ async function authRequest<const Path extends AuthPostPath>(
 ): Promise<ApiPathResponse<"POST", Path>>;
 async function authRequest<T>(
   path: string,
-  init: Omit<RequestInit, "cache" | "headers" | "signal">,
+  createRequestInit: AuthRequestInit<"GET" | "POST">,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is T,
   timeoutMs = AUTH_API_TIMEOUT_MS,
@@ -137,7 +138,7 @@ async function authRequest<T>(
 ): Promise<T> {
   return authenticatedJsonRequest({
     url: `${API_ROOT}${path}`,
-    createRequestInit: () => init,
+    createRequestInit,
     tokenProvider,
     validate,
     timeoutMs,
@@ -147,13 +148,12 @@ async function authRequest<T>(
   });
 }
 
-const loginHydrations = new WeakMap<
-  AuthProfileResponse,
-  {
-    hydrate: ReturnType<typeof captureIdentityHydration>;
-    assertCurrentUser: AuthTokenProvider["assertCurrentUser"];
-  }
->();
+type LoginHydration = {
+  hydrate: ReturnType<typeof captureIdentityHydration>;
+  miningReadRevision: MiningRead;
+  assertCurrentUser: AuthTokenProvider["assertCurrentUser"];
+};
+const loginHydrations = new WeakMap<AuthProfileResponse, LoginHydration>();
 
 export function isCurrentLoginResponse(response: AuthProfileResponse): boolean {
   try {
@@ -168,9 +168,11 @@ export function hydrateLoginProfile(
   response: AuthProfileResponse,
   profile: PlayerProfile,
 ) {
-  return (
-    loginHydrations.get(response)?.hydrate(response.uid, profile) ?? profile
-  );
+  const read = loginHydrations.get(response);
+  return {
+    profile: read?.hydrate(response.uid, profile) ?? profile,
+    miningReadRevision: read?.miningReadRevision ?? nextMiningRevision(),
+  };
 }
 
 async function authMutationRequest<const Path extends AuthPostPath>(
@@ -180,24 +182,28 @@ async function authMutationRequest<const Path extends AuthPostPath>(
   validate: (value: unknown) => value is ApiPathResponse<"POST", NoInfer<Path>>,
   timeoutMs = AUTH_MUTATION_TIMEOUT_MS,
 ): Promise<ApiPathResponse<"POST", Path>> {
-  const revision = nextMiningRevision();
   const hydrate =
     validate === isAuthVerificationResponse
       ? captureIdentityHydration(storage)
       : null;
+  const body = JSON.stringify(request);
+  let login: LoginHydration | undefined;
   const result = await authRequest(
     path,
-    { method: "POST", body: JSON.stringify(request) },
+    () => {
+      if (hydrate)
+        login = {
+          hydrate,
+          miningReadRevision: nextMiningRevision(),
+          assertCurrentUser: tokenProvider.assertCurrentUser,
+        };
+      return { method: "POST", body };
+    },
     tokenProvider,
     validate,
     timeoutMs,
   );
-  if ("mining" in result) recordMiningRead(result.mining, revision);
-  if (hydrate && "uid" in result)
-    loginHydrations.set(result, {
-      hydrate,
-      assertCurrentUser: tokenProvider.assertCurrentUser,
-    });
+  if (login && "uid" in result) loginHydrations.set(result, login);
   return result;
 }
 
@@ -219,7 +225,7 @@ export function getLinkedAuthMethodsViaApi(
 ): Promise<LinkedAuthMethodsResponse> {
   return authRequest(
     "/auth/methods",
-    { method: "GET" },
+    () => ({ method: "GET" }),
     tokenProvider,
     isLinkedAuthMethodsResponse,
   );
@@ -239,10 +245,14 @@ export function syncProfileViaApi(
 
 export function getIdentityViaApi(
   tokenProvider: AuthTokenProvider,
+  beforeSend?: () => void,
 ): Promise<ProfileLookupWireResponse> {
   return authRequest(
     "/auth/identity",
-    { method: "GET" },
+    () => {
+      beforeSend?.();
+      return { method: "GET" };
+    },
     tokenProvider,
     isProfileLookupWireResponse,
     AUTH_API_TIMEOUT_MS,

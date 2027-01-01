@@ -465,6 +465,14 @@ export const storage = {
   },
 
   setProfileId: (value: string): void => {
+    if (getItem(STORAGE_KEYS.PROFILE_ID, "") !== value) {
+      localStorage.removeItem(
+        applicationStorageKey(STORAGE_KEYS.PLAYER_MINING_LAST_ROCK_DATE),
+      );
+      localStorage.removeItem(
+        applicationStorageKey(STORAGE_KEYS.PLAYER_MINING_MATERIALS),
+      );
+    }
     setItem(STORAGE_KEYS.PROFILE_ID, value);
   },
 

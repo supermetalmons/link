@@ -3,7 +3,7 @@ import {
   MATERIALS,
   type MaterialName,
 } from "../../services/rocksMiningService";
-import type { FrozenMaterialsStatus } from "../../services/wagerMaterialsService";
+import type { FrozenMaterialsStatus } from "../../services/inventoryStore";
 import { isMobile } from "../../utils/misc";
 import {
   WagerBetButton,

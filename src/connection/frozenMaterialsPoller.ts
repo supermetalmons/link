@@ -1,5 +1,3 @@
-import type { WagerFrozenReadResponse } from "@mons/shared/wagers";
-
 export const FROZEN_MATERIALS_POLL_INTERVAL_MS = 2_000;
 export const FROZEN_MATERIALS_BACKOFF_MS = [
   2_000, 4_000, 8_000, 16_000, 30_000,
@@ -8,25 +6,15 @@ export const FROZEN_MATERIALS_BACKOFF_MS = [
 type Timer = ReturnType<typeof setTimeout>;
 
 type FrozenMaterialsPollerDependencies = {
-  playerUid: string;
   addVisibilityListener: (listener: () => void) => () => void;
   addOnlineListener: (listener: () => void) => () => void;
   clearTimer: (timer: Timer) => void;
   isActive: () => boolean;
-  isSnapshotCurrent?: () => boolean;
+  isBalanceReady: () => boolean;
   isVisible: () => boolean;
-  load: (
-    signal: AbortSignal,
-    previous: WagerFrozenReadResponse | null,
-    resumed: boolean,
-  ) => Promise<{ snapshot: WagerFrozenReadResponse; commit: () => void }>;
-  onPending: () => void;
-  onError: (
-    error: unknown,
-    lastConfirmed: WagerFrozenReadResponse | null,
-    refreshRequired: boolean,
-    delayMs: number,
-  ) => void;
+  load: (signal: AbortSignal) => Promise<() => void>;
+  onPending: (reason: "start" | "resume" | "mutation") => void;
+  onError: (error: unknown, delayMs: number) => void;
   setTimer: (callback: () => void, delayMs: number) => Timer;
 };
 
@@ -38,26 +26,19 @@ export class FrozenMaterialsPoller {
   private inFlight: {
     controller: AbortController;
     generation: number;
-    promise: Promise<boolean>;
+    promise: Promise<void>;
   } | null = null;
   private generation = 0;
   private consecutiveFailures = 0;
   private stopped = false;
   private mutationActive = false;
   private mutationTail: Promise<unknown> = Promise.resolve();
-  private lastConfirmed: WagerFrozenReadResponse | null = null;
-  private refreshRequired = true;
-  private resumed = false;
 
   constructor(dependencies: FrozenMaterialsPollerDependencies) {
     this.dependencies = dependencies;
     const resume = () => {
       if (!this.isActive()) return;
-      if (this.lastConfirmed && !this.resumed) {
-        this.resumed = true;
-        this.refreshRequired = true;
-        dependencies.onPending();
-      }
+      dependencies.onPending("resume");
       this.refresh();
     };
     this.removeVisibilityListener = dependencies.addVisibilityListener(() => {
@@ -65,7 +46,7 @@ export class FrozenMaterialsPoller {
       else this.invalidate();
     });
     this.removeOnlineListener = dependencies.addOnlineListener(resume);
-    dependencies.onPending();
+    dependencies.onPending("start");
     this.schedule(0);
   }
 
@@ -81,17 +62,16 @@ export class FrozenMaterialsPoller {
   ): Promise<T> {
     const run = async () => {
       this.assertActive(options.isCurrent);
-      if (options.requiresSnapshot && !this.hasCurrentSnapshot()) {
-        const loaded = await this.poll();
+      if (options.requiresSnapshot && !this.dependencies.isBalanceReady()) {
+        await this.poll();
         this.assertActive(options.isCurrent);
-        if (!loaded || !this.hasCurrentSnapshot()) {
+        if (!this.dependencies.isBalanceReady()) {
           throw new Error("wager-balance-unavailable");
         }
       }
       this.invalidate();
       this.mutationActive = true;
-      this.refreshRequired = true;
-      this.dependencies.onPending();
+      this.dependencies.onPending("mutation");
       try {
         return await action();
       } finally {
@@ -114,14 +94,6 @@ export class FrozenMaterialsPoller {
 
   private isActive(): boolean {
     return !this.stopped && this.dependencies.isActive();
-  }
-
-  private hasCurrentSnapshot(): boolean {
-    return (
-      !!this.lastConfirmed &&
-      !this.refreshRequired &&
-      this.dependencies.isSnapshotCurrent?.() !== false
-    );
   }
 
   private assertActive(isCurrent: () => boolean): void {
@@ -157,14 +129,14 @@ export class FrozenMaterialsPoller {
     }, delayMs);
   }
 
-  private async poll(): Promise<boolean> {
+  private async poll(): Promise<void> {
     this.clearTimer();
     if (
       !this.isActive() ||
       this.mutationActive ||
       !this.dependencies.isVisible()
     ) {
-      return false;
+      return;
     }
     if (this.inFlight) {
       const previous = this.inFlight;
@@ -182,31 +154,12 @@ export class FrozenMaterialsPoller {
     const run = async () => {
       let delay = FROZEN_MATERIALS_POLL_INTERVAL_MS;
       try {
-        const { snapshot, commit } = await this.dependencies.load(
-          controller.signal,
-          this.lastConfirmed,
-          this.resumed,
-        );
-        if (!current()) return false;
-        if (
-          snapshot.playerUid !== this.dependencies.playerUid ||
-          snapshot.revision < (this.lastConfirmed?.revision ?? 0)
-        ) {
-          throw new Error("invalid-wager-balance-snapshot");
-        }
-        this.refreshRequired = true;
+        const commit = await this.dependencies.load(controller.signal);
+        if (!current()) return;
         commit();
-        this.lastConfirmed = snapshot;
-        this.resumed = false;
-        this.refreshRequired = false;
         this.consecutiveFailures = 0;
-        return true;
       } catch (error) {
-        if (!current()) return false;
-        if (this.dependencies.isSnapshotCurrent?.() === false) {
-          this.lastConfirmed = null;
-          this.refreshRequired = true;
-        }
+        if (!current()) return;
         this.consecutiveFailures += 1;
         delay =
           FROZEN_MATERIALS_BACKOFF_MS[
@@ -215,13 +168,7 @@ export class FrozenMaterialsPoller {
               FROZEN_MATERIALS_BACKOFF_MS.length - 1,
             )
           ]!;
-        this.dependencies.onError(
-          error,
-          this.lastConfirmed,
-          this.refreshRequired,
-          delay,
-        );
-        return false;
+        this.dependencies.onError(error, delay);
       } finally {
         if (this.inFlight?.controller === controller) this.inFlight = null;
         if (this.isActive() && !this.mutationActive) {

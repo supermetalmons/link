@@ -1,46 +1,53 @@
-import { rocksMiningService, type MaterialName } from "./rocksMiningService";
+import type { MiningMaterials } from "@mons/shared/mining";
+import { readCachedMining } from "../island/miningRevision";
+import { loadStoredMiningState } from "../island/miningState";
+import { storage } from "../utils/storage";
 import {
-  computeAvailableMaterials,
-  readFrozenMaterials,
-  subscribeToFrozenMaterials,
+  createInventoryStore,
   type FrozenMaterialsStatus,
-} from "./wagerMaterialsService";
+} from "./inventoryStore";
+
+export const inventory = createInventoryStore({
+  getProfileId: () => storage.getProfileId(""),
+  load: (profileId) => {
+    const stored = readCachedMining();
+    return stored && loadStoredMiningState({ profileId, ...stored });
+  },
+  save: ({ lastRockDate, materials }) => {
+    storage.setMiningLastRockDate(lastRockDate);
+    storage.setMiningMaterials(materials);
+  },
+});
 
 export type AvailableMaterialsSnapshot = {
-  availableMaterials: Record<MaterialName, number>;
+  availableMaterials: MiningMaterials;
   frozenMaterialsStatus: FrozenMaterialsStatus;
   hasConfirmedSnapshot: boolean;
 };
 
-export const readAvailableMaterials = (): AvailableMaterialsSnapshot => {
-  const { materials, status, hasConfirmedSnapshot, hasRetainedHolds } =
-    readFrozenMaterials();
+export function readAvailableMaterials(): AvailableMaterialsSnapshot {
+  const { availableMaterials, frozenMaterialsStatus, hasConfirmedSnapshot } =
+    inventory.read();
   return {
-    availableMaterials: computeAvailableMaterials(
-      rocksMiningService.getSnapshot({ retainedHolds: hasRetainedHolds })
-        .materials,
-      materials,
-    ),
-    frozenMaterialsStatus: status,
+    availableMaterials: { ...availableMaterials },
+    frozenMaterialsStatus,
     hasConfirmedSnapshot,
   };
-};
+}
 
-export const subscribeAvailableMaterials = (
+export function subscribeAvailableMaterials(
   listener: (snapshot: AvailableMaterialsSnapshot) => void,
-): (() => void) => {
-  let active = false;
+): () => void {
   const notify = () => {
-    if (active) listener(readAvailableMaterials());
+    const { availableMaterials, frozenMaterialsStatus, hasConfirmedSnapshot } =
+      inventory.read();
+    listener({
+      availableMaterials,
+      frozenMaterialsStatus,
+      hasConfirmedSnapshot,
+    });
   };
-  const unsubscribeMining = rocksMiningService.subscribe(notify);
-  const unsubscribeFrozen = subscribeToFrozenMaterials(notify);
-  active = true;
+  const unsubscribe = inventory.subscribe(notify);
   notify();
-
-  return () => {
-    active = false;
-    unsubscribeMining();
-    unsubscribeFrozen();
-  };
-};
+  return unsubscribe;
+}

@@ -1,3 +1,4 @@
+import { createInventoryStore } from "../src/services/inventoryStore.ts";
 import {
   activateTestMatch,
   createTestConnectionHarness,
@@ -237,14 +238,13 @@ function harness({
     proposeRematchViaApi: terminalCall("rematch"),
     ...reads,
   };
-  const { wagerStore, materialStore, api, mining } =
+  const { wagerStore, inventory, api } =
     createWagerClientHarness().dependencies;
   const fixture = createTestConnectionHarness({
     ...dependencies,
-    rocksMiningService: mining,
+    inventory,
     wager: {
       wagerStore,
-      materialStore,
       api,
     },
   });
@@ -2418,7 +2418,13 @@ test("a rematch applies earlier payouts after profile hydration, even when retur
     /** @type {{ poll?: () => void }} */
     const timer = {};
     const readBalance = t.mock.fn(async () => latest);
+    const apply = t.mock.fn((/** @type {typeof prior.mining} */ _mining) => {});
     const h = inviteSession({
+      inventory: createInventoryStore({
+        getProfileId: () => prior.id,
+        load: () => prior.mining,
+        save: apply,
+      }),
       initial: inviteResponse(inviteSnapshot(approvedRematches())),
       async getProfileByLoginIdViaApi(uid) {
         if (uid === "host") {
@@ -2457,14 +2463,6 @@ test("a rematch applies earlier payouts after profile hydration, even when retur
       h.instance.detachFromProfileSession();
     });
     const services = h.services;
-    const apply = t.mock.fn(
-      (/** @type {typeof prior.mining | null | undefined} */ _mining) => true,
-    );
-    services.rocksMiningService.getRevision = () => apply.mock.callCount();
-    services.rocksMiningService.setFromServer = apply;
-    services.didGetPlayerProfile = (profile, _, own) => {
-      if (own) apply(profile.mining);
-    };
     services.wager.api.readWagerFrozenViaApi = async ({ playerUid }) => ({
       ok: true,
       playerUid,

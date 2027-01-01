@@ -61,7 +61,7 @@ import {
 } from "./game/gameControlsStore";
 import { updateProfileDisplayName } from "./ui/identity/profileUiPort";
 import { syncTutorialProgress } from "./content/problems";
-import { syncOwnProfileMiningState } from "./services/ownProfileMiningHydration";
+import { inventory } from "./services/availableMaterials";
 import { bindPlayerMetadataRuntime } from "./utils/playerMetadataRuntimePort";
 import { bindProfileSurfaceData } from "./ui/profileSurfaceDataPort";
 import { bindMainMenuRuntime } from "./ui/mainMenuRuntimePort";
@@ -84,7 +84,7 @@ bindTutorialPersistence({
 });
 bindPlayerMetadataRuntime({
   createSessionGuard: () => connection.createPlayerMetadataGuard(),
-  getProfileByLoginId: (loginId) => connection.getProfileByLoginId(loginId),
+  getProfileByLoginId: (...args) => connection.getProfileByLoginId(...args),
   acceptOwnLookup: (profile) => {
     const user = sessionAuth.currentUser;
     return user && ownProfileStore.get(profile.id)
@@ -95,7 +95,7 @@ bindPlayerMetadataRuntime({
   isWatchOnly: getWatchOnlySnapshot,
   updateProfileDisplayName,
   syncTutorialProgress,
-  syncOwnProfileMiningState,
+  syncOwnProfileMiningState: inventory.hydrate,
 });
 bindProfileSurfaceData({
   createEvent: (schedule, options) => connection.createEvent(schedule, options),

@@ -589,7 +589,6 @@ for (const when of ["before", "during"]) {
 function profileLookupHarness(t, lookup, pendingMine) {
   const h = harness(t, "auto_game", "auto_game1", {
     setupPlayerId() {},
-    rocksMiningService: { getPendingMine: () => pendingMine },
     MatchSyncChannel: class {
       stop() {}
     },
@@ -597,6 +596,7 @@ function profileLookupHarness(t, lookup, pendingMine) {
     didGetPlayerProfile: (profile, uid, own) =>
       updatePlayerMetadataWithProfile(profile, uid, own, () => {}),
   });
+  h.services.inventory.getPendingMine = () => pendingMine;
   bindPlayerMetadataRuntime({
     createSessionGuard: () => h.connection.createPlayerMetadataGuard(),
     getProfileByLoginId: (uid) => h.connection.getProfileByLoginId(uid),

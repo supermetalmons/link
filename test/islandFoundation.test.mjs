@@ -1,8 +1,6 @@
-import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
-import { canonicalProfile } from "./fixtures/canonicalData.mjs";
 
 registerTypeScriptTestHooks();
 
@@ -23,8 +21,8 @@ const {
 } = await import("../src/ui/island/geometry.ts");
 const { createWalk, finishWalk, sampleWalk, walkSpeed } =
   await import("../src/ui/island/walk.ts");
-const { decidePendingMiningHydration, decideProfileMiningHydration } =
-  await import("../src/island/miningHydration.ts");
+const { createInventoryStore } =
+  await import("../src/services/inventoryStore.ts");
 const {
   createEmptyMiningMaterials,
   getRockVariantIndex,
@@ -219,51 +217,39 @@ test("mining state keeps anonymous storage empty and rock visibility gated", () 
   );
 });
 
-test("profile mining hydration preserves apply, cache, clear, and wait policies", () => {
-  const profile = canonicalProfile({
-    id: "profile",
-    mining: mining("2026-08-12", 2),
+test("profile mining waits for the owner, copies pending data and discards other profiles", () => {
+  let id = "";
+  const store = createInventoryStore({
+    getProfileId: () => id,
+    load: () => null,
+    save: () => {},
   });
-  assert.deepEqual(decideProfileMiningHydration("profile", profile), {
-    action: "apply",
-    mining: required(profile.mining),
-  });
-  const cached = decideProfileMiningHydration("", profile);
-  assert.deepEqual(cached, {
-    action: "cache",
-    profileId: "profile",
-    mining: required(profile.mining),
-  });
-  assert.ok(cached.action === "cache");
-  assert.notStrictEqual(cached.mining, profile.mining);
-  assert.notStrictEqual(
-    cached.mining.materials,
-    required(profile.mining).materials,
-  );
-  assert.deepEqual(decideProfileMiningHydration("other", profile), {
-    action: "ignore",
-  });
-  assert.deepEqual(decidePendingMiningHydration("", null), { action: "wait" });
-  assert.deepEqual(
-    decidePendingMiningHydration("other", {
-      profileId: "profile",
-      mining: required(profile.mining),
-    }),
-    { action: "clear" },
-  );
-  assert.deepEqual(
-    decidePendingMiningHydration("profile", {
-      profileId: "profile",
-      mining: required(profile.mining),
-    }),
-    { action: "apply", mining: required(profile.mining) },
-  );
+  const profile = { id: "player", mining: mining("2026-08-12", 2) };
+  store.flushProfile();
+  store.hydrate(profile, store.beginRead());
+  profile.mining.materials.dust = 5;
+  store.flushProfile();
+  assert.deepEqual(store.readMining(), mining());
+  id = profile.id;
+  store.flushProfile();
+  assert.deepEqual(store.readMining(), mining("2026-08-12", 2));
+  store.hydrate(profile, store.beginRead());
+  assert.deepEqual(store.readMining(), profile.mining);
+  id = "";
+  store.resetProfile();
+  store.hydrate(profile, store.beginRead());
+  id = "other";
+  store.flushProfile();
+  store.hydrate(profile, store.beginRead());
+  assert.deepEqual(store.readMining(), mining());
+  id = profile.id;
+  store.flushProfile();
+  assert.deepEqual(store.readMining(), mining());
 });
 
 test("mining transport is provided through the typed local port", () => {
   /** @type {Parameters<typeof bindMiningConnection>[0]} */
   const port = {
-    createSessionGuard: () => () => true,
     mineRock: async () => ({ ok: true, mining: mining() }),
   };
   bindMiningConnection(port);

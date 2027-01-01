@@ -1,4 +1,5 @@
 import type { PlayerProfile } from "./connectionModels";
+import type { MiningRead } from "../island/miningRevision";
 import { connection } from "./connection";
 import { setupLoggedInPlayerProfile } from "../game/board";
 import { syncTutorialProgress } from "../content/problems";
@@ -10,10 +11,7 @@ import {
   beginVerifiedProfileApplication,
   queueDeferredProfilePresentation,
 } from "./deferredProfilePresentation";
-import {
-  flushPendingOwnProfileMiningState,
-  syncOwnProfileMiningState,
-} from "../services/ownProfileMiningHydration";
+import { inventory } from "../services/availableMaterials";
 
 import { ownProfileStore } from "./ownProfileStore";
 import { applyVerifiedProfileTo } from "./verifiedProfileApplication";
@@ -21,7 +19,10 @@ import { applyVerifiedProfileTo } from "./verifiedProfileApplication";
 export function applyVerifiedProfile(
   profile: PlayerProfile,
   uid: string,
-  options?: { deferPresentationCache?: boolean },
+  options?: {
+    deferPresentationCache?: boolean;
+    miningReadRevision?: MiningRead;
+  },
 ): void {
   const user = sessionAuth.currentUser;
   const { visible, cached } = ownProfileStore.previewIdentity(
@@ -39,8 +40,8 @@ export function applyVerifiedProfile(
       updateProfileDisplayName,
       beginVerifiedProfileApplication,
       queueDeferredProfilePresentation,
-      flushPendingOwnProfileMiningState,
-      syncOwnProfileMiningState,
+      flushPendingOwnProfileMiningState: inventory.flushProfile,
+      syncOwnProfileMiningState: inventory.hydrate,
     },
     visible,
     uid,

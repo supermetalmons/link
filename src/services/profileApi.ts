@@ -61,7 +61,11 @@ async function profileRequest<
   body: ApiPathRequest<"POST", NoInfer<Path>>,
   tokenProvider: AuthTokenProvider,
   validate: (value: unknown) => value is Result,
-  options: { keepalive?: boolean; timeoutMs?: number } = {},
+  options: {
+    keepalive?: boolean;
+    timeoutMs?: number;
+    beforeSend?: (() => void) | undefined;
+  } = {},
 ): Promise<Result> {
   const reusePreflight =
     path === "/profiles/lookup" ||
@@ -70,13 +74,16 @@ async function profileRequest<
   return authenticatedJsonRequest({
     url: `${API_ROOT}${path}`,
     cache: reusePreflight ? "default" : "no-store",
-    createRequestInit: () => ({
-      method: "POST",
-      body: JSON.stringify(body),
-      ...(options.keepalive === undefined
-        ? {}
-        : { keepalive: options.keepalive }),
-    }),
+    createRequestInit: () => {
+      options.beforeSend?.();
+      return {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...(options.keepalive === undefined
+          ? {}
+          : { keepalive: options.keepalive }),
+      };
+    },
     tokenProvider,
     validate,
     timeoutMs: options.timeoutMs ?? PROFILE_API_TIMEOUT_MS,
@@ -112,6 +119,7 @@ async function readWithProfileRevision<T>(
 async function lookupProfile(
   request: ProfileLookupRequest,
   tokenProvider: AuthTokenProvider,
+  beforeSend?: () => void,
 ): Promise<ProfileLookupWireResponse> {
   return readWithProfileRevision(tokenProvider, (fields, timeoutMs) =>
     profileRequest(
@@ -119,7 +127,7 @@ async function lookupProfile(
       { ...request, ...fields },
       tokenProvider,
       isProfileLookupWireResponse,
-      { timeoutMs },
+      { timeoutMs, beforeSend },
     ),
   );
 }
@@ -127,10 +135,12 @@ async function lookupProfile(
 export async function getProfileByLoginIdViaApi(
   loginId: string,
   tokenProvider: AuthTokenProvider,
+  beforeSend?: () => void,
 ): Promise<ReadablePlayerProfile> {
   const response = await lookupProfile(
     { kind: "login", id: loginId },
     tokenProvider,
+    beforeSend,
   );
   if (!response.profile) {
     throw new ProfileApiError("not-found", "Profile not found");

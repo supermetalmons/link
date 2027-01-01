@@ -381,11 +381,13 @@ for (const action of [
         const { delta, materials } = await page.evaluate(async (id) => {
           const { rocksMiningService } =
             await import("/src/services/rocksMiningService.ts");
+          const { inventory } =
+            await import("/src/services/availableMaterials.ts");
           const { delta } = rocksMiningService.didBreakRock();
-          await rocksMiningService.getPendingMine(id);
+          await inventory.getPendingMine(id);
           return {
             delta,
-            materials: rocksMiningService.getSnapshot().materials,
+            materials: inventory.readMining().materials,
           };
         }, editableProfile.id);
         assert.deepEqual(materials, delta);

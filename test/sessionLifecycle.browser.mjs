@@ -455,8 +455,8 @@ test(
       const restored = await page.evaluate(async () => {
         const { sessionAuth } = await import("/src/session/sessionAuth.ts");
         const { storage } = await import("/src/utils/storage.ts");
-        const { rocksMiningService } =
-          await import("/src/services/rocksMiningService.ts");
+        const { inventory } =
+          await import("/src/services/availableMaterials.ts");
         await sessionAuth.signInAnonymously();
         await sessionAuth.flushRevocations();
         return {
@@ -465,7 +465,7 @@ test(
           loginId: storage.getLoginId(""),
           profileId: storage.getProfileId(""),
           username: storage.getUsername(""),
-          dust: rocksMiningService.getSnapshot().materials.dust,
+          dust: inventory.readMining().materials.dust,
         };
       });
       assert.notEqual(restored.uid, original.uid);
@@ -515,15 +515,15 @@ test(
       const restored = await page.evaluate(async () => {
         const { sessionAuth } = await import("/src/session/sessionAuth.ts");
         const { storage } = await import("/src/utils/storage.ts");
-        const { rocksMiningService } =
-          await import("/src/services/rocksMiningService.ts");
+        const { inventory } =
+          await import("/src/services/availableMaterials.ts");
         await sessionAuth.signInAnonymously();
         return {
           uid: globalThis.requireSessionUser(sessionAuth).uid,
           stopped: sessionAuth.isStoppedForLogout,
           loginId: storage.getLoginId(""),
           profileId: storage.getProfileId(""),
-          dust: rocksMiningService.getSnapshot().materials.dust,
+          dust: inventory.readMining().materials.dust,
         };
       });
       assert.notEqual(restored.uid, oldUid);
@@ -706,8 +706,8 @@ test(
           await import("/src/game/gameControlsStore.ts");
         const { getCurrentRouteState } =
           await import("/src/navigation/routeState.ts");
-        const { readFrozenMaterials } =
-          await import("/src/services/wagerMaterialsService.ts");
+        const { inventory } =
+          await import("/src/services/availableMaterials.ts");
         const { transition } =
           await import("/src/session/AppSessionManager.ts");
         connection.connectToInvite(inviteId);
@@ -717,13 +717,13 @@ test(
             transition(getCurrentRouteState(), { resetProfileScope: true }),
           readyDust: () => {
             const context = connection.getActiveContextSnapshot();
-            const balance = readFrozenMaterials();
+            const balance = inventory.read();
             if (
               context?.inviteId === inviteId &&
               context.canWrite &&
-              balance.status === "ready"
+              balance.frozenMaterialsStatus === "ready"
             )
-              return balance.materials.dust;
+              return balance.frozen.dust;
           },
         };
       }, inviteId);

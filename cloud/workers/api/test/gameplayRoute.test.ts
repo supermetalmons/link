@@ -2234,6 +2234,133 @@ test("routes wager send and accept through the authenticated gameplay surface", 
   ]);
 });
 
+function proposalBalanceFixture() {
+  const values: Record<string, unknown> = {
+    "invites/invite": { hostId: "host", guestId: "guest" },
+  };
+  const profileId = (uid: string) =>
+    "profile-" + (uid === "alias" ? "host" : uid);
+  const repository = wagerRepository({
+    readProfileOwnershipSnapshot: async (query) =>
+      ownershipForLogins(query, profileId),
+    readState: async (path) => values[path] ?? null,
+    patchStateRoot: async (updates) => {
+      Object.assign(values, updates);
+    },
+  });
+  const reservations = createTestWagerReservationRuntime(repository);
+  const reads: [string, string | undefined][] = [];
+  const mining = {
+    materials: { dust: 10, slime: 0, gum: 0, metal: 0, ice: 0 },
+    lastRockDate: null,
+  };
+  reservations.readBalance = async (player, login) => {
+    reads.push([player, login]);
+    return {
+      ...(await repository.wagerFrozen.readBalance(player)),
+      inventory: { profileId: profileId(player), mining },
+    };
+  };
+  async function command(
+    action: "send" | "accept" | "cancel" | "decline",
+    uid: string,
+    query = "?inventory=1",
+  ) {
+    const response = await handleGameplayRoute(
+      request("/wagers/proposals/" + action + query, {
+        body: {
+          inviteId: "invite",
+          matchId: "invite",
+          ...(action === "send" && { material: "dust", count: 3 }),
+        },
+      }),
+      env,
+      context(),
+      {
+        repository,
+        wagerReservations: reservations,
+        verifyIdentity: async () => ({ uid }),
+      },
+    );
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  return { command, reservations, reads, mining };
+}
+
+test("opted-in wagers return a fresh paired balance for the resolved player, including replays", async () => {
+  for (const finish of ["cancel", "accept"] as const) {
+    const { command, reads, mining } = proposalBalanceFixture();
+    const balance = (playerUid: string, dust: number) => ({
+      ok: true,
+      playerUid,
+      revision: 0,
+      frozen: { ...mining.materials, dust },
+      inventory: { profileId: "profile-" + playerUid, mining },
+    });
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(await command("send", "alias"), {
+        ok: true,
+        count: 3,
+        balance: balance("host", 3),
+      });
+    const cancel = finish === "cancel";
+    const player = cancel ? "host" : "guest";
+    const login = cancel ? "alias" : "guest";
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(await command(finish, login), {
+        ok: true,
+        ...(cancel ? {} : { count: 3 }),
+        balance: balance(player, cancel ? 0 : 3),
+      });
+    assert.deepEqual(reads, [
+      ["host", "alias"],
+      ["host", "alias"],
+      [player, login],
+      [player, login],
+    ]);
+  }
+});
+
+test("post-write balance failures and invalid snapshots preserve successful wager receipts", async () => {
+  const { command, reservations, mining } = proposalBalanceFixture();
+  const frozen = { ...mining.materials, dust: 3 };
+  for (const read of [
+    async () => {
+      throw new Error("balance-unavailable");
+    },
+    async () => ({ revision: 2, frozen }),
+    async () => ({ revision: 2, frozen, inventory: null }),
+    async () => ({
+      revision: -1,
+      frozen,
+      inventory: { profileId: "profile-host", mining },
+    }),
+  ]) {
+    reservations.readBalance = read;
+    assert.deepEqual(await command("send", "host"), {
+      ok: true,
+      count: 3,
+      balance: null,
+    });
+  }
+});
+
+test("plain commands, declines and refusals skip balance enrichment", async () => {
+  const { command, reads } = proposalBalanceFixture();
+  assert.deepEqual(await command("accept", "guest"), {
+    ok: false,
+    reason: "proposal-missing",
+  });
+  assert.deepEqual(await command("send", "host", ""), { ok: true, count: 3 });
+  assert.deepEqual(await command("send", "host", "?inventory=0"), {
+    ok: true,
+    count: 3,
+  });
+  assert.deepEqual(await command("decline", "guest"), { ok: true });
+  assert.deepEqual(reads, []);
+});
+
 test("rejects an unsafe wager count before repository work", async () => {
   let reads = 0;
   const response = await handleGameplayRoute(
@@ -2454,6 +2581,17 @@ test("authenticates before body parsing and sanitizes route failures", async () 
     ["/wagers/proposals/cancel", {}],
     ["/wagers/proposals/cancel", { inviteId: "invite", matchId: "unsafe/key" }],
     ["/wagers/proposals/accept", {}],
+    ...[null, "2", 0, -1, 1.5, Number.MAX_SAFE_INTEGER].map(
+      (maxCount) =>
+        [
+          "/wagers/proposals/accept",
+          { inviteId: "invite", matchId: "match", maxCount },
+        ] as const,
+    ),
+    [
+      "/wagers/proposals/cancel",
+      { inviteId: "invite", matchId: "match", maxCount: 1 },
+    ],
     [
       "/wagers/proposals/accept",
       { inviteId: "invite", matchId: "match", extra: true },

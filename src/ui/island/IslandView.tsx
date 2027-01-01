@@ -7,6 +7,10 @@ import React, {
   startTransition,
 } from "react";
 import { isMobile } from "../../utils/misc";
+import {
+  computeAvailableCount,
+  type MiningMaterials,
+} from "@mons/shared/mining";
 import styled, { keyframes } from "styled-components";
 import { didDismissSomethingWithOutsideTapJustNow } from "../controls/outsideTapState";
 import { closeAllKindsOfPopups } from "../controls/menuPort";
@@ -39,10 +43,10 @@ import {
   rocksMiningService,
 } from "../../services/rocksMiningService";
 import {
+  inventory,
   readAvailableMaterials,
   subscribeAvailableMaterials,
 } from "../../services/availableMaterials";
-import { refreshRetainedHolds } from "../../services/wagerMaterialsService";
 import { getMaterialImageUrl } from "../../resources/materialImageResources";
 import { useMaterialImages } from "../../hooks/useMaterialImages";
 import { getImageResource } from "../../resources/imageResources";
@@ -420,6 +424,7 @@ const RockSignInButton = styled.button<{
 `;
 
 const MaterialsBar = styled.div<{ $visible: boolean }>`
+  position: relative;
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -431,6 +436,22 @@ const MaterialsBar = styled.div<{ $visible: boolean }>`
   transition: opacity 220ms ease;
   pointer-events: ${(p) => (p.$visible ? "auto" : "none")};
   cursor: pointer;
+`;
+
+const BalanceNotice = styled.span`
+  position: absolute;
+  bottom: calc(100% + 6px);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--panel-light-90);
+  color: var(--instruction-text-color);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  @media (prefers-color-scheme: dark) {
+    background: var(--panel-dark-90);
+  }
 `;
 
 const MaterialsBarContent = styled.div`
@@ -986,10 +1007,26 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   }, []);
   const starsImgRef = useRef<HTMLImageElement | null>(null);
   const heroWrapRef = useRef<HTMLDivElement | null>(null);
-  const [materialAmounts, setMaterialAmounts] = useState<
-    Record<MaterialName, number>
-  >(() => readAvailableMaterials().availableMaterials);
-  const amountsDecoupledRef = useRef(false);
+  const [materialAmounts, setMaterialAmounts] = useState(
+    () => readAvailableMaterials().availableMaterials,
+  );
+  const [balanceUnverified, setBalanceUnverified] = useState(false);
+  const [uncollected, setUncollected] = useState<MiningMaterials | null>(null);
+  const awaitingDropsRef = useRef(false);
+  const syncMaterials = useCallback(
+    ({ availableMaterials } = readAvailableMaterials()) => {
+      setMaterialAmounts(availableMaterials);
+      setBalanceUnverified(inventory.pending !== null);
+    },
+    [],
+  );
+  const collectMaterial = useCallback((name: MaterialName) => {
+    setUncollected((remaining) =>
+      remaining && remaining[name] > 0
+        ? { ...remaining, [name]: remaining[name] - 1 }
+        : remaining,
+    );
+  }, []);
   const materialUrls = useMaterialImages(islandOverlayVisible || islandOpening);
   const [dudeVisible, setDudeVisible] = useState(false);
   const [monVisible, setMonVisible] = useState(false);
@@ -1003,13 +1040,11 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   });
   const decodedMaterialsRef = useRef<Set<MaterialName>>(new Set());
   useEffect(() => {
-    return subscribeAvailableMaterials(({ availableMaterials }) => {
-      if (!amountsDecoupledRef.current) {
-        setMaterialAmounts(availableMaterials);
-      }
+    return subscribeAvailableMaterials((snapshot) => {
+      if (!awaitingDropsRef.current) syncMaterials(snapshot);
       setRockAvailable(rocksMiningService.shouldShowRock());
     });
-  }, []);
+  }, [syncMaterials]);
   const isMaterialTarget = useCallback(
     (node: Node | null) => {
       if (!node) return false;
@@ -1049,6 +1084,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
   }, [
     islandOverlayShown,
     materialAmounts,
+    uncollected,
     materialUrls,
     updateMaterialsBarScale,
   ]);
@@ -2300,8 +2336,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       getHeroRect: () => islandHeroImgRef.current?.getBoundingClientRect(),
       materialItemRefs,
       fxContainerRef,
-      amountsDecoupledRef,
-      setMaterialAmounts,
+      onCollect: collectMaterial,
       playSheetAnimation,
       playCollectionSound: () => playSounds([Sound.CollectingMaterials]),
     }),
@@ -2326,8 +2361,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     overlayActiveRef.current = false;
     overlayJustOpenedAtRef.current = 0;
     clearAnonSignInDrop();
-    amountsDecoupledRef.current = false;
-    setMaterialAmounts(readAvailableMaterials().availableMaterials);
+    awaitingDropsRef.current = false;
+    setUncollected(null);
     clearIslandEffects();
     const heroImg = islandHeroImgRef.current;
     if (heroImg) {
@@ -2437,9 +2472,8 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       const imgEl = islandButtonImgRef.current;
       if (!imgEl) return;
       overlayPhaseRef.current = "opening";
-      refreshRetainedHolds();
-      amountsDecoupledRef.current = false;
-      setMaterialAmounts(readAvailableMaterials().availableMaterials);
+      inventory.refreshRetainedHolds();
+      syncMaterials();
       const rect = imgEl.getBoundingClientRect();
       const vh = window.innerHeight;
       const vw = window.innerWidth;
@@ -2492,6 +2526,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
       islandNatural,
       setRockBottomY,
       setRockReady,
+      syncMaterials,
       updateRockBox,
     ],
   );
@@ -2608,8 +2643,17 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
         angle?: number;
       },
     ): Promise<MaterialName> => {
+      const openedAt = overlayJustOpenedAtRef.current;
       const url = await getMaterialImageUrl(name);
-      if (!url) return name;
+      if (
+        openedAt !== overlayJustOpenedAtRef.current ||
+        overlayPhaseRef.current !== "open"
+      )
+        return name;
+      if (!url) {
+        collectMaterial(name);
+        return name;
+      }
       const rockLayer = rockLayerRef.current;
       const heroImg = islandHeroImgRef.current;
       if (!rockLayer || !heroImg) return name;
@@ -2818,6 +2862,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
     },
     [
       calculateMaterialZ,
+      collectMaterial,
       setMaterialDropZ,
       settleMaterialDrop,
       updateFlightZoneIfNeeded,
@@ -4512,7 +4557,11 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
                     ref={materialsBarRef}
                     $visible={islandOverlayVisible && !islandClosing}
                   >
-                    <MaterialsBarContent ref={materialsBarContentRef}>
+                    <MaterialsBarContent
+                      ref={materialsBarContentRef}
+                      role="group"
+                      aria-label="Island materials"
+                    >
                       {MATERIALS.map((name) => (
                         <MaterialItem
                           ref={(el) => {
@@ -4534,11 +4583,20 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
                             />
                           )}
                           <MaterialAmount>
-                            {materialAmounts[name]}
+                            {computeAvailableCount(
+                              materialAmounts,
+                              uncollected,
+                              name,
+                            )}
                           </MaterialAmount>
                         </MaterialItem>
                       ))}
                     </MaterialsBarContent>
+                    {balanceUnverified && (
+                      <BalanceNotice role="status">
+                        Balance unverified
+                      </BalanceNotice>
+                    )}
                   </MaterialsBar>
                 </SafeHitbox>
               </SafeBarStack>
@@ -4767,17 +4825,25 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
                           startTransition(() => {
                             setRockReady(false);
                           });
-                          if (!amountsDecoupledRef.current) {
-                            amountsDecoupledRef.current = true;
-                          }
-                          const { drops } = rocksMiningService.didBreakRock();
-                          requestAnimationFrame(() => {
+                          awaitingDropsRef.current = true;
+                          const openedAt = overlayJustOpenedAtRef.current;
+                          const attempt = rocksMiningService.didBreakRock();
+                          requestAnimationFrame(async () => {
                             walkSuppressedUntilRef.current = Math.max(
                               walkSuppressedUntilRef.current,
                               performance.now() + 777,
                             );
                             walkSuppressionHitsRemainingRef.current =
                               WALK_SUPPRESSION_HIT_COUNT;
+                            const drops = await attempt.drops;
+                            if (
+                              overlayJustOpenedAtRef.current !== openedAt ||
+                              overlayPhaseRef.current !== "open" ||
+                              !islandHeroImgRef.current
+                            )
+                              return;
+                            awaitingDropsRef.current = false;
+                            syncMaterials();
                             const count = drops.length;
                             if (count === 0) {
                               if (storage.getProfileId("") === "") {
@@ -4785,6 +4851,7 @@ function IslandButton({ imageUrl = DEFAULT_URL, dimmed = false }: Props) {
                               }
                               return;
                             }
+                            setUncollected(attempt.delta);
                             const now = performance.now();
                             const rect = lastRockRectRef.current;
                             const fallBase = rect ? rect.height * 0.15 : 24;

@@ -1,3 +1,4 @@
+import { nextMiningRevision } from "../island/miningRevision";
 import type { Aura } from "@mons/shared/appearance";
 import type { PlayerProfile } from "../connection/connectionModels";
 import type { EmojiId } from "../content/emojis";
@@ -127,9 +128,6 @@ export function updatePlayerMetadataWithProfile(
 
   if (profile.rating !== undefined && profile.nonce !== undefined) {
     profilesForUids[loginId] = profile;
-    if (own) {
-      syncPlayerMiningState(profile);
-    }
     onSuccess();
   } else {
     const cosmeticBaselines = own
@@ -142,7 +140,10 @@ export function updatePlayerMetadataWithProfile(
         })
       : [];
     const { reconcile } = captureRatingRead();
-    getPlayerProfileByLoginId(loginId)
+    let readRevision = nextMiningRevision();
+    getPlayerProfileByLoginId(loginId, () => {
+      readRevision = nextMiningRevision();
+    })
       .then((fetched) => {
         const currentProfileId = profilesForUids[loginId]?.id;
         if (
@@ -179,7 +180,7 @@ export function updatePlayerMetadataWithProfile(
             } catch {}
           }
 
-          syncPlayerMiningState(profile);
+          syncPlayerMiningState(profile, readRevision);
           if (accepted) return onSuccess();
           createProfileCosmeticWrites(profile).forEach((field, index) => {
             const baseline = cosmeticBaselines[index];

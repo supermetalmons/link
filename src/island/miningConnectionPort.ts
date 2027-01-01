@@ -1,12 +1,14 @@
 import type { PlayerMiningMaterials } from "../connection/connectionModels";
-import type { MineRockResponse } from "@mons/shared/mining";
+import type { MineRockResponse, MiningSnapshot } from "@mons/shared/mining";
+
+export type MiningResult = MineRockResponse & { refreshed?: MiningSnapshot };
 
 export type MiningConnectionPort = {
-  createSessionGuard: () => () => boolean;
   mineRock: (
     date: string,
     materials: PlayerMiningMaterials,
-  ) => Promise<MineRockResponse>;
+    beforeRefresh: () => void,
+  ) => Promise<MiningResult>;
 };
 
 let miningConnectionPort: MiningConnectionPort | null = null;

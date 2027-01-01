@@ -1,9 +1,13 @@
 import type { Aura } from "@mons/shared/appearance";
 import type { PlayerProfile } from "../connection/connectionModels";
+import type { MiningRead } from "../island/miningRevision";
 
 export type PlayerMetadataRuntime = {
   createSessionGuard(): () => boolean;
-  getProfileByLoginId(loginId: string): Promise<PlayerProfile>;
+  getProfileByLoginId(
+    loginId: string,
+    beforeSend?: () => void,
+  ): Promise<PlayerProfile>;
   acceptOwnLookup?(profile: PlayerProfile): PlayerProfile | undefined;
   updateEmojiAndAuraIfNeeded(
     emojiId: number,
@@ -20,7 +24,10 @@ export type PlayerMetadataRuntime = {
     completedProblemIds: string[],
     isTutorialCompleted: boolean,
   ): void;
-  syncOwnProfileMiningState(profile: PlayerProfile): void;
+  syncOwnProfileMiningState(
+    profile: PlayerProfile,
+    readRevision: MiningRead,
+  ): void;
 };
 
 let runtime: PlayerMetadataRuntime | null = null;
@@ -41,9 +48,8 @@ export const bindPlayerMetadataRuntime = (
 export const createPlayerMetadataSessionGuard = (): (() => boolean) =>
   getRuntime().createSessionGuard();
 
-export const getPlayerProfileByLoginId = (
-  loginId: string,
-): Promise<PlayerProfile> => getRuntime().getProfileByLoginId(loginId);
+export const getPlayerProfileByLoginId: PlayerMetadataRuntime["getProfileByLoginId"] =
+  (...args) => getRuntime().getProfileByLoginId(...args);
 
 export const acceptOwnLookup = (profile: PlayerProfile) =>
   getRuntime().acceptOwnLookup?.(profile);
@@ -71,5 +77,7 @@ export const syncPlayerTutorialProgress = (
 ): void =>
   getRuntime().syncTutorialProgress(completedProblemIds, isTutorialCompleted);
 
-export const syncPlayerMiningState = (profile: PlayerProfile): void =>
-  getRuntime().syncOwnProfileMiningState(profile);
+export const syncPlayerMiningState = (
+  profile: PlayerProfile,
+  readRevision: MiningRead,
+): void => getRuntime().syncOwnProfileMiningState(profile, readRevision);

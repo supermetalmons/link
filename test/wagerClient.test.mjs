@@ -1,3 +1,4 @@
+import { confirmBalance } from "./fixtures/inventory.ts";
 import { required } from "./fixtures/canonicalData.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -76,10 +77,7 @@ for (const [action, state, refresh] of /** @type {const} */ ([
   test(`a result during ${refresh ? "token refresh" : "authentication"} stops wager ${action} and rolls back its preview`, async (t) => {
     const dust = action === "cancel" ? 3 : 0;
     const h = harness(t, state, { dust });
-    h.dependencies.materialStore.setFrozenMaterials(
-      { ...emptyMaterials, dust },
-      "ready",
-    );
+    confirmBalance(h.dependencies.inventory, { ...emptyMaterials, dust });
     const api = await import("../src/services/gameplayApi.ts");
     const endpoint = /** @type {const} */ (`${action}WagerProposalViaApi`);
     Object.assign(h.dependencies.api, { [endpoint]: api[endpoint] });
@@ -104,7 +102,9 @@ for (const [action, state, refresh] of /** @type {const} */ ([
     const result =
       action === "send"
         ? h.client.sendWagerProposal("dust", 3)
-        : h.client[`${action}WagerProposal`]();
+        : action === "accept"
+          ? h.client.acceptWagerProposal(3)
+          : h.client[`${action}WagerProposal`]();
     await flush();
     assert.equal(waiting, true);
     assert.notDeepEqual(h.dependencies.wagerStore.getWagerState(), state);
@@ -113,7 +113,7 @@ for (const [action, state, refresh] of /** @type {const} */ ([
     assert.deepEqual(await result, { ok: false });
     assert.equal(request.mock.callCount(), refresh ? 1 : 0);
     assert.deepEqual(h.dependencies.wagerStore.getWagerState(), state);
-    assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, dust);
+    assert.equal(h.dependencies.inventory.read().frozen.dust, dust);
     assert.equal(required(h.events.channels[0]).refreshes, 1);
   });
 }
@@ -132,7 +132,7 @@ test("an already sent wager still applies the accepted count after a result", as
     count: 2,
   });
   assert.equal(request.mock.callCount(), 1);
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 2);
 });
 
 test("sending clamps the optimistic amount and applies the confirmed count", async (t) => {
@@ -154,7 +154,7 @@ test("sending clamps the optimistic amount and applies the confirmed count", asy
     ).count,
     8,
   );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 8);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 8);
   assert.equal(h.client.hasConfirmedSnapshot(), false);
   assert.deepEqual(requests, [
     { inviteId: "invite", matchId: "finished", material: "dust", count: 20 },
@@ -168,7 +168,7 @@ test("sending clamps the optimistic amount and applies the confirmed count", asy
     ).count,
     5,
   );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 5);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 5);
   assert.equal(required(h.events.channels[0]).refreshes, 1);
 });
 
@@ -197,7 +197,7 @@ test("a send that agrees with the opponent publishes the agreement and corrected
     required(h.dependencies.wagerStore.getWagerState()).proposals,
     undefined,
   );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 2);
 });
 
 for (const rejected of [false, true]) {
@@ -209,7 +209,7 @@ for (const rejected of [false, true]) {
     const result = h.client.sendWagerProposal("dust", 3);
     const failure = rejected ? assert.rejects(result, /reload-required/) : null;
     await flush();
-    assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 3);
+    assert.equal(h.dependencies.inventory.read().frozen.dust, 3);
     if (rejected)
       pending.reject(
         Object.assign(new Error("reload-required"), {
@@ -221,7 +221,7 @@ for (const rejected of [false, true]) {
     else
       assert.deepEqual(await result, { ok: false, reason: "invite-not-found" });
     assert.equal(h.dependencies.wagerStore.getWagerState(), null);
-    assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 0);
+    assert.equal(h.dependencies.inventory.read().frozen.dust, 0);
     assert.equal(h.events.banners.length, rejected ? 1 : 0);
     assert.equal(required(h.events.channels[0]).refreshes, 1);
   });
@@ -237,15 +237,15 @@ for (const action of ["cancel", "decline"]) {
     test(`${action} restores the proposal and reservation after an API ${failure}`, async (t) => {
       const state = cancel ? ownProposal : opponentProposal;
       const h = harness(t, state, { dust: 3 });
-      const { materialStore, wagerStore, api } = h.dependencies;
-      materialStore.setFrozenMaterials({ ...emptyMaterials, dust: 3 }, "ready");
+      const { inventory, wagerStore, api } = h.dependencies;
+      confirmBalance(inventory, { ...emptyMaterials, dust: 3 });
       /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerProposalRemovalResponse>} */
       const pending = deferred();
       api[apiMethod] = () => pending.promise;
       const result = h.client[method]();
       await flush();
       assert.equal(required(wagerStore.getWagerState()).proposals, undefined);
-      assert.equal(materialStore.getFrozenMaterials().dust, cancel ? 0 : 3);
+      assert.equal(inventory.read().frozen.dust, cancel ? 0 : 3);
       const beforeRollback = h.events.frozen.length;
       if (failure === "exception") {
         pending.reject(new Error("offline"));
@@ -258,7 +258,7 @@ for (const action of ["cancel", "decline"]) {
         });
       }
       assert.deepEqual(wagerStore.getWagerState(), state);
-      assert.equal(materialStore.getFrozenMaterials().dust, 3);
+      assert.equal(inventory.read().frozen.dust, 3);
       assert.equal(h.events.frozen.length - beforeRollback, cancel ? 1 : 0);
     });
   }
@@ -281,10 +281,7 @@ for (const action of ["cancel", "decline"]) {
 test("declining only removes the opponent proposal and never changes the owner's reservations", async (t) => {
   const state = { proposals: { actor: proposal(2), opponent: proposal(3) } };
   const h = harness(t, state, { dust: 2 });
-  h.dependencies.materialStore.setFrozenMaterials(
-    { ...emptyMaterials, dust: 2 },
-    "ready",
-  );
+  confirmBalance(h.dependencies.inventory, { ...emptyMaterials, dust: 2 });
   await h.client.declineWagerProposal();
   assert.deepEqual(
     required(h.dependencies.wagerStore.getWagerState()).proposals,
@@ -292,7 +289,29 @@ test("declining only removes the opponent proposal and never changes the owner's
       actor: proposal(2),
     },
   );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 2);
+});
+
+test("acceptance keeps the displayed maximum when a hold clears during authentication", async (t) => {
+  const h = harness(t, { proposals: { opponent: proposal(8) } });
+  const { inventory, api } = h.dependencies;
+  confirmBalance(inventory, { ...emptyMaterials, dust: 3 });
+  const displayed = inventory.read().availableMaterials.dust;
+  assert.equal(displayed, 5);
+  h.dependencies.ensureAuthenticated = async () => {
+    confirmBalance(inventory, emptyMaterials);
+  };
+  const gate = deferred();
+  api.acceptWagerProposalViaApi = async ({ maxCount }) => {
+    assert.equal(maxCount, 5);
+    await gate.promise;
+    return { ok: true, count: maxCount };
+  };
+  const accepted = h.client.acceptWagerProposal(displayed);
+  await flush();
+  assert.equal(h.dependencies.wagerStore.getWagerState()?.agreed?.count, 5);
+  gate.resolve();
+  assert.deepEqual(await accepted, { ok: true, count: 5 });
 });
 
 test("accepting replaces a prior reservation and applies a smaller confirmed amount", async (t) => {
@@ -303,14 +322,14 @@ test("accepting replaces a prior reservation and applies a smaller confirmed amo
   /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerProposalAcceptResponse>} */
   const pending = deferred();
   h.dependencies.api.acceptWagerProposalViaApi = () => pending.promise;
-  const result = h.client.acceptWagerProposal();
+  const result = h.client.acceptWagerProposal(5);
   await flush();
   assert.equal(
     required(required(h.dependencies.wagerStore.getWagerState()).agreed).count,
     5,
   );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().slime, 0);
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 5);
+  assert.equal(h.dependencies.inventory.read().frozen.slime, 0);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 5);
   pending.resolve({ ok: true, count: 3 });
   await result;
   assert.equal(
@@ -321,7 +340,7 @@ test("accepting replaces a prior reservation and applies a smaller confirmed amo
     required(required(h.dependencies.wagerStore.getWagerState()).agreed).total,
     6,
   );
-  assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 3);
+  assert.equal(h.dependencies.inventory.read().frozen.dust, 3);
 });
 
 for (const failure of ["refusal", "exception"]) {
@@ -332,12 +351,12 @@ for (const failure of ["refusal", "exception"]) {
       if (failure === "exception") throw new Error("offline");
       return { ok: false, reason: "invite-not-found" };
     };
-    const result = h.client.acceptWagerProposal();
+    const result = h.client.acceptWagerProposal(5);
     if (failure === "exception") await assert.rejects(result, /offline/);
     else
       assert.deepEqual(await result, { ok: false, reason: "invite-not-found" });
     assert.deepEqual(h.dependencies.wagerStore.getWagerState(), state);
-    assert.equal(h.dependencies.materialStore.getFrozenMaterials().dust, 2);
+    assert.equal(h.dependencies.inventory.read().frozen.dust, 2);
   });
 }
 
@@ -346,7 +365,7 @@ test("failed commands cannot roll back a settlement published while they were pe
   /** @type {PromiseWithResolvers<import("@mons/shared/wagers").WagerProposalAcceptResponse>} */
   const pending = deferred();
   h.dependencies.api.acceptWagerProposalViaApi = () => pending.promise;
-  const acceptance = h.client.acceptWagerProposal();
+  const acceptance = h.client.acceptWagerProposal(3);
   await flush();
   const settled = {
     state: /** @type {const} */ ("settled"),
@@ -377,7 +396,7 @@ test("a queued proposal cannot execute after the match context changes", async (
   };
   const first = h.client.sendWagerProposal("dust", 3);
   await flush();
-  const second = h.client.acceptWagerProposal();
+  const second = h.client.acceptWagerProposal(3);
   h.session.activeContext = {
     ...required(h.session.activeContext),
     contextId: 2,
@@ -441,7 +460,7 @@ test("actor cleanup aborts a pending balance read and releases poller listeners 
     frozen: emptyMaterials,
   });
   assert.deepEqual(await result, { ok: false });
-  assert.equal(h.dependencies.materialStore.getFrozenMaterialsStatus(), "idle");
+  assert.equal(h.dependencies.inventory.read().frozenMaterialsStatus, "idle");
   assert.equal(h.events.observers, 1);
 });
 
@@ -464,7 +483,7 @@ test("manual-review wagers keep their holds and never start optimistic mutations
   const beforeState = structuredClone(
     h.dependencies.wagerStore.getWagerState(),
   );
-  const beforeFrozen = h.dependencies.materialStore.getFrozenMaterials();
+  const beforeFrozen = h.dependencies.inventory.read().frozen;
   for (const method of /** @type {const} */ ([
     "sendWagerProposalViaApi",
     "acceptWagerProposalViaApi",
@@ -476,7 +495,7 @@ test("manual-review wagers keep their holds and never start optimistic mutations
   }
   for (const action of [
     () => h.client.sendWagerProposal("dust", 1),
-    () => h.client.acceptWagerProposal(),
+    () => h.client.acceptWagerProposal(1),
     () => h.client.cancelWagerProposal(),
     () => h.client.declineWagerProposal(),
   ]) {
@@ -490,9 +509,6 @@ test("manual-review wagers keep their holds and never start optimistic mutations
     undefined,
   );
   assert.deepEqual(h.dependencies.wagerStore.getWagerState(), beforeState);
-  assert.deepEqual(
-    h.dependencies.materialStore.getFrozenMaterials(),
-    beforeFrozen,
-  );
+  assert.deepEqual(h.dependencies.inventory.read().frozen, beforeFrozen);
   assert.equal(h.events.inventory.length, 0);
 });

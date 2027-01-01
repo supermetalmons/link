@@ -142,6 +142,18 @@ The verified player can also see a newer rating saved in another tab. That local
 
 Invite metadata, automatch, profile-game discovery and projections, wagers and reservations, events, prize withdrawals, and Telegram delivery use D1. Scheduled sweeps and Queues recover durable work. Historical match pairs, rating-completion records, existing IDs, applied SQL migrations, and serialized receipt formats remain application data and must be preserved.
 
+### Material balances
+
+The Island and wager controls use the same [inventory store](src/services/inventoryStore.ts). A balance pairs the player’s total materials with all holds across linked logins. A wager preview changes only what the player sees. Removing it cannot confirm a balance or clear a pending check.
+
+Sending, accepting or cancelling an offer requires a full balance check. A valid [Worker receipt](cloud/workers/api/src/gameplayRoutes/wagers.ts) can satisfy that check immediately. Otherwise [wager polling](src/connection/wagerInventory.ts) verifies the balance, even after a reconnect, rematch or return home. With an older Worker, the client reads the profile between two matching holds snapshots. Until verification, an acknowledged stake can reduce the displayed amount, but a cancellation cannot release other holds.
+
+The board and the request handler use the inventory store’s readiness status. A change to your stake in another tab blocks new stakes until verification succeeds. An ordinary background read failure leaves a verified balance usable. Accept sends the amount shown when you clicked as the maximum the Worker can reserve.
+
+While mining, the rock disappears in the current tab. Only confirmed drops change the balance. The rock date tells the store whether a wager receipt already includes those drops. A profile refresh with identical data preserves that evidence. If a payout changes the total while old holds remain, the display keeps the last paired amounts plus confirmed drops until the server verifies the new pair.
+
+Each HTTP attempt records its own read order. The cache preserves newer writes from other tabs and clears the previous player's data when the profile changes.
+
 ## Setup and development
 
 Use a Node.js version matching `^24.22.0 || ^26.12.0`:

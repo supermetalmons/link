@@ -256,6 +256,87 @@ test("opts in to a coherent inventory read and accepts rolling-upgrade responses
   }
 });
 
+for (const action of ["send", "accept", "cancel"]) {
+  test(`wager ${action} requests the balance without changing its body or losing its version header`, async (t) => {
+    const key = { inviteId: "invite", matchId: "invite" };
+    const offer = /** @type {const} */ ({ ...key, material: "dust", count: 3 });
+    const acceptance = { ...key, maxCount: 3 };
+    const options = { inventory: true, assertCanSend: t.mock.fn() };
+    const token = async (refresh = false) => (refresh ? "fresh" : "original");
+    const run = () =>
+      action === "send"
+        ? sendWagerProposalViaApi(offer, token, options)
+        : action === "accept"
+          ? acceptWagerProposalViaApi(acceptance, token, options)
+          : cancelWagerProposalViaApi(key, token, options);
+    const receipt = action === "cancel" ? { ok: true } : { ok: true, count: 3 };
+    const balance = frozenResponse({
+      inventory: {
+        profileId: "owner",
+        mining: { lastRockDate: null, materials: frozenResponse().frozen },
+      },
+    });
+    for (const body of [
+      receipt,
+      { ...receipt, balance: null },
+      { ...receipt, balance },
+    ]) {
+      let sends = 0;
+      globalThis.fetch = async (url, init) => {
+        assert.equal(
+          url,
+          `https://api.mons.link/wagers/proposals/${action}?inventory=1`,
+        );
+        const request = required(init);
+        assert.equal(request.method, "POST");
+        assert.deepEqual(
+          JSON.parse(String(request.body)),
+          action === "send" ? offer : action === "accept" ? acceptance : key,
+        );
+        const headers = new Headers(request.headers);
+        assert.equal(
+          headers.get(WAGER_STORAGE_VERSION_HEADER),
+          WAGER_STORAGE_VERSION,
+        );
+        assert.equal(
+          headers.get("Authorization"),
+          sends ? "Bearer fresh" : "Bearer original",
+        );
+        return sends++ === 0
+          ? jsonResponse({ error: "unauthenticated" }, 401)
+          : jsonResponse(body);
+      };
+      assert.deepEqual(await run(), body);
+      assert.equal(sends, 2);
+    }
+    assert.equal(options.assertCanSend.mock.callCount(), 6);
+    globalThis.fetch = async () =>
+      jsonResponse({ ...receipt, balance: { ...balance, revision: -1 } });
+    await assert.rejects(run(), GameplayApiError);
+  });
+}
+
+test("the client never sends an acceptance without a valid maximum", async (t) => {
+  const send = t.mock.method(globalThis, "fetch");
+  for (const maxCount of [
+    undefined,
+    null,
+    0,
+    -1,
+    1.5,
+    Number.MAX_SAFE_INTEGER,
+  ]) {
+    await assert.rejects(
+      Reflect.apply(acceptWagerProposalViaApi, undefined, [
+        { inviteId: "invite", matchId: "match", maxCount },
+        async () => "token",
+      ]),
+      /invalid-wager-acceptance/,
+    );
+  }
+  assert.equal(send.mock.callCount(), 0);
+});
+
 test("rejects wrong-actor, malformed, oversized, and unavailable frozen snapshots", async () => {
   const responses = [
     jsonResponse(frozenResponse({ playerUid: "other" })),
@@ -3239,7 +3320,7 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
   );
   assert.deepEqual(
     await acceptWagerProposalViaApi(
-      { inviteId: "invite-1", matchId: "match-1" },
+      { inviteId: "invite-1", matchId: "match-1", maxCount: 2 },
       async () => "session-token",
     ),
     { ok: true, count: 2 },
@@ -3293,7 +3374,7 @@ test("sends exact authenticated gameplay mutations and validates contracts", asy
         material: "dust",
         count: 4,
       },
-      { inviteId: "invite-1", matchId: "match-1" },
+      { inviteId: "invite-1", matchId: "match-1", maxCount: 2 },
     ],
   );
   for (const call of calls) {
@@ -3753,7 +3834,7 @@ test("rejects malformed and oversized gameplay responses", async () => {
   );
   await assert.rejects(
     acceptWagerProposalViaApi(
-      { inviteId: "invite", matchId: "match" },
+      { inviteId: "invite", matchId: "match", maxCount: 1 },
       async () => "token",
     ),
     GameplayApiError,

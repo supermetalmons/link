@@ -372,9 +372,15 @@ export const useBoardWagers = ({
         return;
       }
       clearWagerPanel();
-      connection.acceptWagerProposal().catch(() => {});
+      connection.acceptWagerProposal(acceptCount).catch(() => {});
     },
-    [canAccept, clearWagerPanel, opponentProposal, wagerActionsLocked],
+    [
+      acceptCount,
+      canAccept,
+      clearWagerPanel,
+      opponentProposal,
+      wagerActionsLocked,
+    ],
   );
 
   useEffect(() => {

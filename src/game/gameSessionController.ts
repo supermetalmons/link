@@ -115,8 +115,7 @@ import {
 } from "./gameControlsStore";
 import { createRematchViewing } from "./rematchViewing";
 import { refreshSpectatorMining } from "../island/miningHydration";
-import { syncOwnProfileMiningState } from "../services/ownProfileMiningHydration";
-import { rocksMiningService } from "../services/rocksMiningService";
+import { inventory } from "../services/availableMaterials";
 import { sessionAuth } from "../session/sessionAuth";
 import {
   peekInitialIdentity,
@@ -1864,11 +1863,11 @@ export function createGameSessionController(session: GameSessionState) {
         storage,
         sessionAuth,
         getSessionGuard,
-        getPendingMine: rocksMiningService.getPendingMine,
+        getPendingMine: inventory.getPendingMine,
         wasInitialIdentityConsumed,
         peekInitialIdentity,
         connection,
-        syncOwnProfileMiningState,
+        syncOwnProfileMiningState: inventory.hydrate,
       },
       reuseInitialIdentity,
     ).catch(() => {});

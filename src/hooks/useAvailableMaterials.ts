@@ -1,11 +1,5 @@
-import { useEffect, useState } from "react";
-import {
-  readAvailableMaterials,
-  subscribeAvailableMaterials,
-} from "../services/availableMaterials";
+import { useSyncExternalStore } from "react";
+import { inventory } from "../services/availableMaterials";
 
-export const useAvailableMaterials = () => {
-  const [snapshot, setSnapshot] = useState(readAvailableMaterials);
-  useEffect(() => subscribeAvailableMaterials(setSnapshot), []);
-  return snapshot;
-};
+export const useAvailableMaterials = () =>
+  useSyncExternalStore(inventory.subscribe, inventory.read, inventory.read);

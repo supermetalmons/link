@@ -55,7 +55,6 @@ function harness({
   /** @satisfies {import("./fixtures/connection.mjs").TestConnectionServices} */
   const dependencies = {
     sessionAuth,
-    rocksMiningService: { getPendingMine: () => undefined },
     setupPlayerId: () => {},
     peekInitialIdentity: (/** @type {SessionUser} */ owner) => {
       assert.equal(owner, user);
@@ -79,7 +78,8 @@ function harness({
       sameProfileHydrationRequest: null,
       isSessionEpochActive: (epoch) => epoch === instance.sessionEpoch,
       getLocalProfileId: () => state.profileId,
-      getPlayerProfileWithRetry: async (uid) => {
+      getPlayerProfileWithRetry: async (uid, _, onAttempt) => {
+        onAttempt?.();
         reads.push(uid);
         return freshProfile;
       },
@@ -95,7 +95,11 @@ test("first initial own invite hydration joins identity; subsequent hydration re
   h.instance.hydrateSameProfilePlayer("login", true);
   await flush();
   assert.deepEqual(h.reads, []);
-  required(resolve)({ user: h.user, read: () => ({ ok: true, profile }) });
+  required(resolve)({
+    user: h.user,
+    miningReadRevision: { order: 1, baseline: null },
+    read: () => ({ ok: true, profile }),
+  });
   await flush();
   assert.deepEqual(h.applied, [{ value: profile, uid: "login" }]);
   assert.deepEqual(h.reads, []);
@@ -163,7 +167,11 @@ test("a delayed startup hydration cannot apply after same-UID session replacemen
   const h = harness({ pending: promise });
   h.instance.hydrateSameProfilePlayer("login", true);
   h.sessionAuth.emit({ ...h.user, generation: "replacement" });
-  required(resolve)({ user: h.user, read: () => ({ ok: true, profile }) });
+  required(resolve)({
+    user: h.user,
+    miningReadRevision: { order: 1, baseline: null },
+    read: () => ({ ok: true, profile }),
+  });
   await flush();
   assert.deepEqual(h.applied, []);
   assert.deepEqual(h.reads, []);
@@ -186,6 +194,7 @@ test("a mutation after reading the pending identity preserves newer name and min
   /** @type {InitialRead} */
   const result = {
     user: h.user,
+    miningReadRevision: { order: 1, baseline: null },
     read: () => {
       if (!valid) throw new Error("authentication-changed");
       return { ok: true, profile };

@@ -421,6 +421,94 @@ afterEach(async () => {
 });
 
 describe("gameplay with canonical Durable Object storage", () => {
+  it("caps both stakes at the accepted amount through replay and settlement", async () => {
+    const { workerEnv, post } = runtime();
+    const { host, guest, inviteId } = await series(post);
+    await Promise.all([insertProfile(host), insertProfile(guest)]);
+    const key = { inviteId, matchId: inviteId };
+    const read = (playerUid: string) =>
+      post(playerUid, "/wagers/frozen/read?inventory=1", { playerUid });
+    await post(host, "/wagers/proposals/send", {
+      ...key,
+      material: "dust",
+      count: 3,
+    });
+    const accept = () =>
+      post(guest, "/wagers/proposals/accept?inventory=1", {
+        ...key,
+        maxCount: 2,
+      });
+    const receipt = await accept();
+    expect(receipt).toMatchObject({
+      ok: true,
+      count: 2,
+      balance: { frozen: { dust: 2 } },
+    });
+    expect(await accept()).toEqual(receipt);
+    await post(
+      guest,
+      "/wagers/proposals/accept",
+      { ...key, maxCount: 1 },
+      "proposal-unavailable",
+    );
+    expect(await accept()).toEqual(receipt);
+    expect(await read(host)).toMatchObject({ frozen: { dust: 2 } });
+    await post(host, "/matches/surrender", { ...key, playerId: host });
+    await runDurableObjectAlarm(workerEnv.INVITE_REACTIONS.getByName(inviteId));
+    for (const [uid, dust] of [
+      [host, 1],
+      [guest, 5],
+    ] as const)
+      expect(await read(uid)).toMatchObject({
+        inventory: { mining: { materials: { dust } } },
+        frozen: { dust: 0 },
+      });
+  });
+
+  it("returns current linked holds on wager replay and keeps unrelated stakes on cancellation", async () => {
+    const { post } = runtime();
+    const first = await series(post);
+    const other = await series(post);
+    await Promise.all([
+      insertProfile(first.host, other.host),
+      insertProfile(first.guest),
+      insertProfile(other.guest),
+    ]);
+    const send = "/wagers/proposals/send?inventory=1";
+    const cancel = "/wagers/proposals/cancel?inventory=1";
+    const key = { inviteId: first.inviteId, matchId: first.inviteId };
+    const offer = { ...key, material: "dust", count: 1 };
+    const balance = (playerUid: string, dust: number) => ({
+      playerUid,
+      frozen: { dust },
+      inventory: {
+        profileId: "profile-" + first.host,
+        mining: { materials: { dust: 3 } },
+      },
+    });
+    expect((await post(other.host, send, offer)).balance).toMatchObject(
+      balance(first.host, 1),
+    );
+    expect(
+      (
+        await post(other.host, send, {
+          inviteId: other.inviteId,
+          matchId: other.inviteId,
+          material: "dust",
+          count: 2,
+        })
+      ).balance,
+    ).toMatchObject(balance(other.host, 3));
+    expect((await post(other.host, send, offer)).balance).toMatchObject(
+      balance(first.host, 3),
+    );
+    for (const login of [first.host, other.host]) {
+      expect((await post(login, cancel, key)).balance).toMatchObject(
+        balance(first.host, 2),
+      );
+    }
+  });
+
   it("returns a linked login's inventory and holds together when another login loses a wager", async () => {
     const { workerEnv, post } = runtime();
     const { host, guest, inviteId } = await series(post);

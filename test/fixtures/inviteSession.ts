@@ -10,10 +10,7 @@ import type {
   InviteWagersSnapshot as WagerSnapshot,
   PublicMatchWagerState,
 } from "@mons/shared/invite-wagers";
-import {
-  computeAvailableMaterials,
-  applyMaterialDeltas,
-} from "@mons/shared/mining";
+import { createInventoryStore } from "../../src/services/inventoryStore.ts";
 import { selectInviteMatch } from "@mons/shared/rematches";
 import type { ConnectionServices } from "../../src/connection/browserConnectionServices.ts";
 import type { MatchWagerState } from "../../src/connection/connectionModels.ts";
@@ -60,7 +57,7 @@ type HarnessOptions = {
   >;
   submitMove?: ConnectionServices["submitMoveViaApi"];
   getProfileByLoginIdViaApi?: ConnectionServices["getProfileByLoginIdViaApi"];
-  materialStore?: WagerClientDependencies["materialStore"];
+  inventory?: WagerClientDependencies["inventory"];
   initial?: MetadataResponse;
   loginUid?: string;
   wagers?: WagerSnapshot["wagers"];
@@ -177,7 +174,7 @@ export function harness({
   wagers = { invite: wagerRecord() },
   submitMove = unexpected,
   getProfileByLoginIdViaApi = async (uid) => canonicalProfile({ id: uid }),
-  materialStore,
+  inventory,
   read,
   join,
   propose,
@@ -359,7 +356,6 @@ export function harness({
   let currentResponse = initial;
   let bootstrapMatch: BootstrapMatch = (original) => original;
   let publishedWagerState: MatchWagerState | null = null;
-  let frozen = { ...emptyMaterials };
   const windowEvents = new EventTarget();
   const navigator = { onLine: true, clipboard: { writeText: async () => {} } };
   let storageBlock: "blocked" | "missing" | undefined;
@@ -447,7 +443,7 @@ export function harness({
         else operations.delete(uid);
       },
       getPlayerEmojiAura: () => "none",
-      getProfileId: () => "profile",
+      getProfileId: inventory?.getProfileId ?? (() => "profile"),
     },
     InviteMetadataChannel: metadataChannel ?? InviteMetadataChannel,
     readInviteMetadataViaApi: readMetadata,
@@ -613,17 +609,16 @@ export function harness({
       warn: noop,
       error: (...args) => events.errors.push(args),
     },
-    rocksMiningService: {
-      getRevision: () => 0,
-      getInventoryRevision: () => 0,
-      hasUnpairedTotal: () => false,
-      getPendingMine: () => undefined,
-      getSnapshot: () => ({
-        materials: { ...emptyMaterials, dust: 20 },
-        lastRockDate: null,
+    inventory:
+      inventory ??
+      createInventoryStore({
+        getProfileId: () => "profile",
+        load: () => ({
+          materials: { ...emptyMaterials, dust: 20 },
+          lastRockDate: null,
+        }),
+        save: noop,
       }),
-      setFromServer: () => true,
-    },
     wager: {
       wagerStore: {
         setCurrentWagerMatch: () => {
@@ -632,18 +627,6 @@ export function harness({
         getWagerState: () => publishedWagerState,
         setWagerState: publishWager,
         syncCurrentWagerMatchState: publishWager,
-      },
-      materialStore: materialStore ?? {
-        onInventoryOpen: () => noop,
-        computeAvailableMaterials,
-        getFrozenMaterials: () => frozen,
-        getFrozenMaterialsStatus: () => "ready",
-        setFrozenMaterials: (value) => {
-          frozen = { ...emptyMaterials, ...value };
-        },
-        setFrozenMaterialsStatus: noop,
-        applyFrozenMaterialsDelta: (delta) =>
-          (frozen = applyMaterialDeltas(frozen, delta)),
       },
       createWagerChannel: (options) => new InviteWagersChannel(options),
       createFrozenPoller:

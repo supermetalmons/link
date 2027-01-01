@@ -113,7 +113,7 @@ export interface PlayerMiningData {
   materials: PlayerMiningMaterials;
 }
 
-export type WagerProposal = {
+type WagerProposal = {
   material: MiningMaterialName;
   count: number;
   createdAt?: number;

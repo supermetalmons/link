@@ -183,14 +183,14 @@ export class PendingWagerSettlements {
 
   observe(
     actorUid: string,
-    previous: InviteWagersSnapshot | null,
+    previous: (matchId: string) => MatchWagerState | null,
     snapshot: InviteWagersSnapshot,
   ) {
     let settled = this.reconcile(snapshot, false);
     let proposalChanged = false;
     for (const [id, wager] of Object.entries(snapshot.wagers)) {
       if (wager.state === "blocked") continue;
-      const prior = previous?.wagers[id];
+      const prior = previous(id) ?? undefined;
       if (wager.state === "settled") {
         if (prior?.state !== "settled")
           settled ||=

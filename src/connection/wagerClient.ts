@@ -1,6 +1,5 @@
 import type {
   MatchWagerState,
-  WagerProposal,
   WagerAgreement,
   MiningMaterialName,
   PlayerMiningMaterials,
@@ -10,7 +9,7 @@ import type {
   WritableMatchRuntimeContext,
 } from "./matchRuntimeContext";
 import type { AuthTokenProvider } from "../services/authApi";
-import type { MatchCommandOptions } from "../services/gameplayApi";
+import type { WagerCommandOptions } from "../services/gameplayApi";
 import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
 import type {
   WagerProposalAcceptResponse,
@@ -22,6 +21,7 @@ import type { SocketFeed } from "./socketChannel";
 import {
   WagerInventory,
   type WagerInventoryDependencies,
+  type WagerWrite,
 } from "./wagerInventory";
 import { createInviteWagersSocketProtocols } from "../services/inviteWagersApi";
 import { isWagerClientUpdateRequired, retryWagerApi } from "./wagerApiRetry";
@@ -30,6 +30,17 @@ type WagerApiResponse =
   | WagerProposalAcceptResponse
   | WagerProposalRemovalResponse
   | WagerProposalSendResponse;
+type Action =
+  | { kind: "send"; material: MiningMaterialName; count: number }
+  | { kind: "accept"; maxCount: number }
+  | { kind: "cancel" | "decline" };
+
+type Send<T> = (
+  ids: { inviteId: string; matchId: string },
+  token: AuthTokenProvider,
+  options: WagerCommandOptions,
+) => Promise<T>;
+
 export type WagerOwner = { inviteId: string; loginUid: string };
 type WagerChannel = Pick<InviteWagersChannel, "stop" | "requestRefresh">;
 export type WagerClientDependencies = WagerInventoryDependencies & {
@@ -100,22 +111,99 @@ const summarizeWagerState = (state: MatchWagerState | null) => {
   };
 };
 
+function projectWager(
+  action: Action,
+  current: MatchWagerState | null,
+  actor: string,
+  opponent: string | null,
+  available: PlayerMiningMaterials,
+  now: number,
+) {
+  if (current?.agreed || current?.resolved || current?.blocked) return;
+  const proposals = { ...current?.proposals };
+  const own = proposals[actor];
+  if (action.kind === "cancel" || action.kind === "decline") {
+    const owner = action.kind === "cancel" ? actor : opponent;
+    if (!owner || !proposals[owner]) return;
+    delete proposals[owner];
+    const state = { ...current };
+    if (Object.keys(proposals).length) state.proposals = proposals;
+    else delete state.proposals;
+    return {
+      state,
+      delta:
+        action.kind === "cancel" && own
+          ? { [own.material]: -own.count }
+          : undefined,
+    };
+  }
+
+  const offer =
+    action.kind === "send" ? action : opponent && proposals[opponent];
+  if (!offer) return;
+  const { material } = offer;
+  const replaced =
+    action.kind === "accept" && own?.material === material ? own.count : 0;
+  const requested =
+    action.kind === "accept"
+      ? Math.min(offer.count, action.maxCount)
+      : Math.round(offer.count);
+  const count = Math.min(requested, available[material] + replaced);
+  if (!(count > 0)) return;
+  const delta: Partial<PlayerMiningMaterials> = { [material]: count };
+  if (action.kind === "accept" && own)
+    delta[own.material] = (delta[own.material] ?? 0) - own.count;
+
+  function render(amount: number, agreed?: WagerAgreement): MatchWagerState {
+    if (action.kind === "send" && !agreed) {
+      return {
+        ...current,
+        proposals: {
+          ...proposals,
+          [actor]: { material, count: amount, createdAt: now },
+        },
+        proposedBy: { ...current?.proposedBy, [actor]: true },
+      };
+    }
+    const state = {
+      ...current,
+      agreed: agreed ?? {
+        material,
+        count: amount,
+        total: amount * 2,
+        proposerId: opponent!,
+        accepterId: actor,
+        acceptedAt: now,
+      },
+    };
+    delete state.proposals;
+    return state;
+  }
+  return {
+    state: render(count),
+    delta,
+    stake: { material, replaced, count, render },
+  };
+}
+
 export class WagerClient {
   private inviteWagersSnapshot: InviteWagersSnapshot | null = null;
   private wagerSnapshotGeneration = 0;
   private wagerSnapshotRevisionFloor = -1;
-  private wagerSnapshotNeedsReconciliation = false;
-  private pendingWagerMutations = new Set<object>();
+  private reconciliation: { writing: boolean } | null = null;
   private inviteWagersSubscription: {
     contextId: number;
     channel: WagerChannel;
     stop: () => void;
   } | null = null;
-  private readonly inventory: WagerInventory;
+  private readonly inventorySync: WagerInventory;
   private wagerViewMatchId: string | null = null;
 
-  private owner: WagerOwner | null = null;
-  private wagers: Record<string, MatchWagerState> | null = null;
+  private owner: MatchRuntimeContext | null = null;
+  private localWager: {
+    matchId: string;
+    state: MatchWagerState | null;
+  } | null = null;
   private readonly dependencies: WagerClientDependencies;
   private readonly createWagerChannel: NonNullable<
     WagerClientDependencies["createWagerChannel"]
@@ -123,7 +211,7 @@ export class WagerClient {
 
   constructor(dependencies: WagerClientDependencies) {
     this.dependencies = dependencies;
-    this.inventory = new WagerInventory(dependencies);
+    this.inventorySync = new WagerInventory(dependencies);
     this.createWagerChannel =
       dependencies.createWagerChannel ??
       ((options) => new InviteWagersChannel(options));
@@ -142,30 +230,30 @@ export class WagerClient {
   }
 
   public bindContext(context: MatchRuntimeContext): void {
+    if (this.owner === context) return;
     if (
       this.owner &&
       (this.owner.inviteId !== context.inviteId ||
         this.owner.loginUid !== context.loginUid)
     )
       this.resetMatch();
-    this.owner = { inviteId: context.inviteId, loginUid: context.loginUid };
+    else if (this.owner) this.dependencies.inventory.discardPreview();
+    this.owner = context;
   }
 
   public hasConfirmedSnapshot(): boolean {
-    return (
-      this.inviteWagersSnapshot !== null &&
-      !this.wagerSnapshotNeedsReconciliation
-    );
+    return this.inviteWagersSnapshot !== null && !this.reconciliation;
   }
 
   public handleAuthChange(loginUid: string | null): boolean {
-    const changed = this.inventory.handleAuthChange(loginUid);
+    const changed = this.inventorySync.handleAuthChange(loginUid);
     if (this.owner && this.owner.loginUid !== loginUid) this.resetMatch();
     return changed;
   }
 
   public resetMatch(options: { preserveInvite?: WagerOwner } = {}): void {
     this.cleanupWagerObserver();
+    this.dependencies.inventory.discardPreview();
     const preserve =
       options.preserveInvite &&
       this.owner?.inviteId === options.preserveInvite.inviteId &&
@@ -173,20 +261,19 @@ export class WagerClient {
     this.wagerSnapshotGeneration += 1;
     if (preserve && this.wagerViewMatchId !== null) return;
     if (!preserve) {
-      this.inventory.detach();
+      this.inventorySync.detach();
       this.owner = null;
-      this.wagers = null;
+      this.localWager = null;
       this.inviteWagersSnapshot = null;
       this.wagerSnapshotRevisionFloor = -1;
-      this.wagerSnapshotNeedsReconciliation = false;
-      this.pendingWagerMutations.clear();
+      this.reconciliation = null;
     }
     this.wagerViewMatchId = null;
     this.dependencies.wagerStore.setCurrentWagerMatch(null);
   }
 
   public resetProfile(): void {
-    this.inventory.clear();
+    this.inventorySync.clear();
     this.observeMiningFrozen(null);
   }
 
@@ -207,56 +294,24 @@ export class WagerClient {
     });
   }
 
-  private cloneWagerState(
-    state: MatchWagerState | null,
-  ): MatchWagerState | null {
-    if (!state) {
-      return null;
-    }
-    const proposals = state.proposals
-      ? Object.keys(state.proposals).reduce(
-          (acc, key) => {
-            const proposal = state.proposals ? state.proposals[key] : null;
-            if (proposal) {
-              acc[key] = {
-                material: proposal.material,
-                count: proposal.count,
-                ...(proposal.createdAt === undefined
-                  ? {}
-                  : { createdAt: proposal.createdAt }),
-              };
-            }
-            return acc;
-          },
-          {} as Record<string, WagerProposal>,
-        )
-      : undefined;
-    const proposedBy = state.proposedBy ? { ...state.proposedBy } : undefined;
-    const agreed = state.agreed ? { ...state.agreed } : undefined;
-    const resolved = state.resolved ? { ...state.resolved } : undefined;
-    return {
-      ...state,
-      ...(proposals ? { proposals } : {}),
-      ...(proposedBy ? { proposedBy } : {}),
-      ...(agreed ? { agreed } : {}),
-      ...(resolved ? { resolved } : {}),
-    };
+  private wagerFor(matchId: string) {
+    return this.localWager?.matchId === matchId
+      ? this.localWager.state
+      : (this.inviteWagersSnapshot?.wagers[matchId] ?? null);
   }
 
-  private setLocalWagerState(state: MatchWagerState | null): void {
-    if (!this.matchId) {
-      return;
-    }
-    this.logWagerDebug("set-local-state", {
-      targetMatchId: this.matchId,
-      state: summarizeWagerState(state),
-    });
-    if (this.owner) {
-      this.wagers ??= {};
-      if (state) this.wagers[this.matchId] = state;
-      else delete this.wagers[this.matchId];
-    }
-    this.dependencies.wagerStore.setWagerState(this.matchId, state);
+  private get liveWagerState() {
+    const matchId = this.matchId;
+    if (matchId && this.wagerViewMatchId && this.wagerViewMatchId !== matchId)
+      return this.wagerFor(matchId);
+    return this.dependencies.wagerStore.getWagerState();
+  }
+
+  private setLocalWagerState(state: MatchWagerState | null) {
+    const matchId = this.matchId;
+    if (!matchId) return;
+    this.localWager = { matchId, state };
+    this.dependencies.wagerStore.setWagerState(matchId, state);
   }
 
   private async delay(ms: number): Promise<void> {
@@ -265,32 +320,89 @@ export class WagerClient {
     );
   }
 
-  private async callWagerApiWithRetry<T extends WagerApiResponse>(
-    label: string,
+  private async execute<T extends WagerApiResponse>(
+    action: Action,
     context: WritableMatchRuntimeContext,
-    call: (options: MatchCommandOptions) => Promise<T>,
+    token: AuthTokenProvider,
+    isCurrent: () => boolean,
+    send: Send<T>,
+    receipt?: WagerWrite,
   ): Promise<T | { ok: false }> {
+    const { inviteId, matchId, actorUid } = context;
+    const { inventory, now, getOpponentId, log, logError } = this.dependencies;
+    const label = `wager:${action.kind}`;
     const canSend = () =>
       this.activeContext === context &&
-      !!this.dependencies.requireWritableContext(context.matchId, label);
-    const assertCanSend = () => {
-      if (!canSend()) throw new Error("wager-match-no-longer-writable");
+      !!this.dependencies.requireWritableContext(matchId, label);
+    const current = this.liveWagerState;
+    const preview = projectWager(
+      action,
+      current,
+      actorUid,
+      getOpponentId(actorUid),
+      inventory.read().availableMaterials,
+      now(),
+    );
+    if (preview) this.setLocalWagerState(preview.state);
+    const holds = preview?.delta && inventory.previewHolds(preview.delta);
+    if (receipt) inventory.requireSync("inventory");
+    const replace = (state: MatchWagerState | null) => {
+      if (
+        preview &&
+        this.activeContext === context &&
+        this.liveWagerState === preview.state
+      )
+        this.setLocalWagerState(state);
     };
-    return retryWagerApi(() => call({ assertCanSend }), {
-      delay: (milliseconds) => this.delay(milliseconds),
-      canSend,
-      onRetry: (attempt, error) =>
-        this.dependencies.log(`${label}:retry`, { attempt, error }),
-    });
+    const options: WagerCommandOptions = {
+      assertCanSend() {
+        if (!canSend()) throw new Error("wager-match-no-longer-writable");
+      },
+      ...(receipt && { inventory: true, beforeSend: receipt.beforeSend }),
+    };
+    try {
+      log(`${label}:start`, { inviteId, matchId, ...action });
+      const result = await retryWagerApi(
+        () => {
+          receipt?.beforeSend();
+          return send({ inviteId, matchId }, token, options);
+        },
+        {
+          delay: (ms) => this.delay(ms),
+          canSend,
+          onRetry: (attempt, error) =>
+            log(`${label}:retry`, { attempt, error }),
+        },
+      );
+      if (!isCurrent()) return { ok: false };
+      log(`${label}:done`, result);
+      if (!result.ok) replace(current);
+      else {
+        const stake = preview?.stake;
+        receipt?.commit(result, stake);
+        if (stake && "count" in result) {
+          const agreed = "agreed" in result ? result.agreed : undefined;
+          if (agreed || result.count !== stake.count)
+            replace(stake.render(result.count, agreed));
+        }
+      }
+      return result;
+    } catch (error) {
+      logError(`${label}:error`, error);
+      if (isCurrent()) replace(current);
+      throw error;
+    } finally {
+      holds?.rollback();
+    }
   }
 
-  private async runWagerMutation<T>(
-    action: (tokenProvider: AuthTokenProvider) => Promise<T>,
-    kind: "send" | "accept" | "cancel" | "decline",
+  private async runWagerMutation<T extends WagerApiResponse>(
+    action: Action,
+    send: Send<T>,
   ): Promise<T | { ok: false }> {
-    const requiresSnapshot = kind === "send" || kind === "accept";
+    const requiresSnapshot = action.kind === "send" || action.kind === "accept";
     const requestedContext = this.activeContext;
-    if (requestedContext && this.wagers?.[requestedContext.matchId]?.blocked)
+    if (!requestedContext || this.wagerFor(requestedContext.matchId)?.blocked)
       return { ok: false };
     await this.dependencies.ensureAuthenticated();
     if (requestedContext !== this.activeContext) return { ok: false };
@@ -298,13 +410,13 @@ export class WagerClient {
       undefined,
       "wager-mutation",
     );
-    const poller = this.inventory.poller;
+    const poller = this.inventorySync.poller;
     if (
       !context ||
       !poller ||
       this.inviteWagersSnapshot?.inviteId !== context.inviteId ||
-      this.wagerSnapshotNeedsReconciliation ||
-      this.wagers?.[context.matchId]?.blocked
+      this.reconciliation ||
+      this.wagerFor(context.matchId)?.blocked
     )
       return { ok: false };
     const boundTokenProvider = this.dependencies.getUserBoundAuthTokenProvider(
@@ -328,19 +440,23 @@ export class WagerClient {
           tokenProvider.assertCurrentUser();
           if (
             this.inviteWagersSnapshot?.inviteId !== context.inviteId ||
-            this.wagerSnapshotNeedsReconciliation ||
-            (requiresSnapshot && this.inventory.needsInventory)
+            this.reconciliation
           )
             return { ok: false as const };
           const finish = this.beginWagerSnapshotMutation(context);
           try {
-            const write = action(tokenProvider);
-            if (kind === "decline") return await write;
-            return await this.inventory.mutation(
-              context.actorUid,
-              write,
-              isCurrent,
-            );
+            const run = (receipt?: WagerWrite) =>
+              this.execute(
+                action,
+                context,
+                tokenProvider,
+                isCurrent,
+                send,
+                receipt,
+              );
+            return await (action.kind === "decline"
+              ? run()
+              : this.inventorySync.mutate(context.actorUid, run));
           } finally {
             finish();
           }
@@ -357,13 +473,13 @@ export class WagerClient {
   }
 
   private beginWagerSnapshotMutation(context: MatchRuntimeContext): () => void {
-    const mutation = {};
-    this.pendingWagerMutations.add(mutation);
+    const mutation = { writing: true };
+    this.reconciliation = mutation;
     this.wagerSnapshotGeneration += 1;
-    this.wagerSnapshotNeedsReconciliation = true;
     this.updateWagerStateForCurrentMatch();
     return () => {
-      if (!this.pendingWagerMutations.delete(mutation)) return;
+      if (this.reconciliation !== mutation) return;
+      mutation.writing = false;
       this.wagerSnapshotGeneration += 1;
       if (
         this.activeContext?.inviteId === context.inviteId &&
@@ -375,10 +491,7 @@ export class WagerClient {
     };
   }
 
-  private createWagerContextGuard(
-    context: MatchRuntimeContext | null,
-  ): () => boolean {
-    if (!context) return () => false;
+  private createWagerContextGuard(context: MatchRuntimeContext): () => boolean {
     const matchGuard = this.dependencies.createMatchContextGuard(
       context.inviteId,
       context.matchId,
@@ -389,440 +502,42 @@ export class WagerClient {
       this.dependencies.getSameProfilePlayerUid() === context.actorUid;
   }
 
-  private applyOptimisticWagerChange(
-    current: MatchWagerState | null,
-    next: MatchWagerState,
-    isPending: (latest: MatchWagerState | null) => boolean,
-    reservation?: {
-      frozen: PlayerMiningMaterials;
-      deltas: Partial<PlayerMiningMaterials>;
-    },
-  ): () => void {
-    const previous = this.cloneWagerState(current);
-    this.setLocalWagerState(next);
-    if (reservation) {
-      this.dependencies.materialStore.applyFrozenMaterialsDelta(
-        reservation.deltas,
-      );
-    }
-    return () => {
-      const latest = this.dependencies.wagerStore.getWagerState();
-      if (latest?.resolved || !isPending(latest)) return;
-      this.setLocalWagerState(previous);
-      if (reservation) {
-        this.dependencies.materialStore.setFrozenMaterials(reservation.frozen);
-      }
-    };
-  }
-
-  public async sendWagerProposal(
-    material: MiningMaterialName,
-    count: number,
-  ): Promise<WagerProposalSendResponse | { ok: false }> {
+  public sendWagerProposal(material: MiningMaterialName, count: number) {
     return this.runWagerMutation(
-      (tokenProvider) =>
-        this.performSendWagerProposal(material, count, tokenProvider),
-      "send",
+      { kind: "send", material, count },
+      (ids, token, options) =>
+        this.dependencies.api.sendWagerProposalViaApi(
+          { ...ids, material, count },
+          token,
+          options,
+        ),
     );
   }
 
-  private async performSendWagerProposal(
-    material: MiningMaterialName,
-    count: number,
-    tokenProvider: AuthTokenProvider,
-  ): Promise<WagerProposalSendResponse | { ok: false }> {
-    let rollback: (() => void) | undefined;
-    let sessionGuard: (() => boolean) | null = null;
-    try {
-      const writableContext = this.dependencies.requireWritableContext(
-        undefined,
-        "sendWagerProposal",
-      );
-      if (!writableContext) {
-        return { ok: false };
-      }
-      const inviteId = writableContext.inviteId;
-      const matchId = writableContext.matchId;
-      const playerUid = writableContext.actorUid;
-      if (!playerUid) {
-        this.dependencies.log("wager:send:skipped", { inviteId, matchId });
-        return { ok: false };
-      }
-      sessionGuard = this.createWagerContextGuard(writableContext);
-      let optimisticCount = 0;
-      const pendingProposal = (state: MatchWagerState | null) => {
-        const proposal = state?.proposals?.[playerUid];
-        return !state?.agreed &&
-          !state?.resolved &&
-          proposal?.material === material &&
-          proposal.count === optimisticCount
-          ? proposal
-          : undefined;
-      };
-      const currentState = this.dependencies.wagerStore.getWagerState();
-      if (!currentState?.agreed && !currentState?.resolved) {
-        const totalMaterials = this.dependencies.mining.getSnapshot().materials;
-        const frozenMaterials =
-          this.dependencies.materialStore.getFrozenMaterials();
-        const available =
-          this.dependencies.materialStore.computeAvailableMaterials(
-            totalMaterials,
-            frozenMaterials,
-          );
-        const availableCount = available[material] ?? 0;
-        optimisticCount = Math.max(
-          0,
-          Math.min(Math.round(count), availableCount),
-        );
-        if (optimisticCount > 0) {
-          const proposals = { ...(currentState?.proposals ?? {}) };
-          proposals[playerUid] = {
-            material,
-            count: optimisticCount,
-            createdAt: this.dependencies.now(),
-          };
-          const proposedBy = { ...(currentState?.proposedBy ?? {}) };
-          proposedBy[playerUid] = true;
-          const nextState: MatchWagerState = {
-            ...(currentState ?? {}),
-            proposals,
-            proposedBy,
-          };
-          rollback = this.applyOptimisticWagerChange(
-            currentState,
-            nextState,
-            (latest) => !!pendingProposal(latest),
-            {
-              frozen: frozenMaterials,
-              deltas: { [material]: optimisticCount },
-            },
-          );
-        }
-      }
-      this.dependencies.log("wager:send:start", {
-        inviteId,
-        matchId,
-        material,
-        count,
-      });
-      const data = await this.callWagerApiWithRetry(
-        "wager:send",
-        writableContext,
-        (options) =>
-          this.dependencies.api.sendWagerProposalViaApi(
-            { inviteId, matchId, material, count },
-            tokenProvider,
-            options,
-          ),
-      );
-      if (!sessionGuard()) {
-        return { ok: false };
-      }
-      this.dependencies.log("wager:send:done", data);
-      if (rollback) {
-        if (data && data.ok === false) {
-          rollback();
-        } else if (data && data.agreed) {
-          const agreed: WagerAgreement = data.agreed;
-          const latestState = this.dependencies.wagerStore.getWagerState();
-          if (!latestState?.resolved) {
-            const nextState: MatchWagerState = {
-              ...(latestState ?? {}),
-              agreed,
-            };
-            delete nextState.proposals;
-            this.setLocalWagerState(nextState);
-            const delta = agreed.count - optimisticCount;
-            if (delta !== 0) {
-              this.dependencies.materialStore.applyFrozenMaterialsDelta({
-                [material]: delta,
-              });
-            }
-          }
-        } else if (data && typeof data.count === "number") {
-          const serverCount = Math.max(0, Math.round(data.count));
-          if (serverCount !== optimisticCount) {
-            const latestState = this.dependencies.wagerStore.getWagerState();
-            const proposal = pendingProposal(latestState);
-            if (proposal) {
-              const proposals = { ...(latestState?.proposals ?? {}) };
-              proposals[playerUid] = { ...proposal, count: serverCount };
-              const nextState: MatchWagerState = {
-                ...(latestState ?? {}),
-                proposals,
-              };
-              this.setLocalWagerState(nextState);
-              const delta = serverCount - optimisticCount;
-              if (delta !== 0) {
-                this.dependencies.materialStore.applyFrozenMaterialsDelta({
-                  [material]: delta,
-                });
-              }
-            }
-          }
-        }
-      }
-      return data;
-    } catch (error) {
-      this.dependencies.logError("wager:send:error", error);
-      if (sessionGuard && !sessionGuard()) {
-        return { ok: false };
-      }
-      rollback?.();
-      throw error;
-    }
-  }
-
-  public async cancelWagerProposal(): Promise<
-    WagerProposalRemovalResponse | { ok: false }
-  > {
+  public cancelWagerProposal() {
     return this.runWagerMutation(
-      (tokenProvider) =>
-        this.performRemoveWagerProposal("cancel", tokenProvider),
-      "cancel",
+      { kind: "cancel" },
+      this.dependencies.api.cancelWagerProposalViaApi,
     );
   }
 
-  public async declineWagerProposal(): Promise<
-    WagerProposalRemovalResponse | { ok: false }
-  > {
+  public declineWagerProposal() {
     return this.runWagerMutation(
-      (tokenProvider) =>
-        this.performRemoveWagerProposal("decline", tokenProvider),
-      "decline",
+      { kind: "decline" },
+      this.dependencies.api.declineWagerProposalViaApi,
     );
   }
 
-  private async performRemoveWagerProposal(
-    action: "cancel" | "decline",
-    tokenProvider: AuthTokenProvider,
-  ): Promise<WagerProposalRemovalResponse | { ok: false }> {
-    const label = `wager:${action}`;
-    let rollback: (() => void) | undefined;
-    let sessionGuard: (() => boolean) | null = null;
-    try {
-      const writableContext = this.dependencies.requireWritableContext(
-        undefined,
-        `${action}WagerProposal`,
-      );
-      if (!writableContext) return { ok: false };
-      const { inviteId, matchId, actorUid } = writableContext;
-      if (!actorUid) {
-        this.dependencies.log(`${label}:skipped`, { inviteId, matchId });
-        return { ok: false };
-      }
-      sessionGuard = this.createWagerContextGuard(writableContext);
-      const ownerUid =
-        action === "cancel"
-          ? actorUid
-          : this.dependencies.getOpponentId(actorUid);
-      const currentState = this.dependencies.wagerStore.getWagerState();
-      const proposal = ownerUid && currentState?.proposals?.[ownerUid];
-      if (proposal && !currentState.agreed && !currentState.resolved) {
-        const proposals = { ...currentState.proposals };
-        delete proposals[ownerUid];
-        const nextState: MatchWagerState = { ...currentState, proposals };
-        if (Object.keys(proposals).length === 0) delete nextState.proposals;
-        rollback = this.applyOptimisticWagerChange(
-          currentState,
-          nextState,
-          (latest) => !latest?.agreed && !latest?.proposals?.[ownerUid],
-          action === "cancel"
-            ? {
-                frozen: this.dependencies.materialStore.getFrozenMaterials(),
-                deltas: { [proposal.material]: -proposal.count },
-              }
-            : undefined,
-        );
-      }
-      this.dependencies.log(`${label}:start`, { inviteId, matchId });
-      const data = await this.callWagerApiWithRetry(
-        label,
-        writableContext,
-        (options) =>
-          action === "cancel"
-            ? this.dependencies.api.cancelWagerProposalViaApi(
-                { inviteId, matchId },
-                tokenProvider,
-                options,
-              )
-            : this.dependencies.api.declineWagerProposalViaApi(
-                { inviteId, matchId },
-                tokenProvider,
-                options,
-              ),
-      );
-      if (!sessionGuard()) return { ok: false };
-      this.dependencies.log(`${label}:done`, data);
-      if (data.ok === false) rollback?.();
-      return data;
-    } catch (error) {
-      this.dependencies.logError(`${label}:error`, error);
-      if (sessionGuard && !sessionGuard()) return { ok: false };
-      rollback?.();
-      throw error;
-    }
-  }
-
-  public async acceptWagerProposal(): Promise<
-    WagerProposalAcceptResponse | { ok: false }
-  > {
+  public acceptWagerProposal(maxCount: number) {
     return this.runWagerMutation(
-      (tokenProvider) => this.performAcceptWagerProposal(tokenProvider),
-      "accept",
+      { kind: "accept", maxCount },
+      (ids, token, options) =>
+        this.dependencies.api.acceptWagerProposalViaApi(
+          { ...ids, maxCount },
+          token,
+          options,
+        ),
     );
-  }
-
-  private async performAcceptWagerProposal(
-    tokenProvider: AuthTokenProvider,
-  ): Promise<WagerProposalAcceptResponse | { ok: false }> {
-    let rollback: (() => void) | undefined;
-    let sessionGuard: (() => boolean) | null = null;
-    try {
-      const writableContext = this.dependencies.requireWritableContext(
-        undefined,
-        "acceptWagerProposal",
-      );
-      if (!writableContext) {
-        return { ok: false };
-      }
-      const inviteId = writableContext.inviteId;
-      const matchId = writableContext.matchId;
-      if (!writableContext.actorUid) {
-        this.dependencies.log("wager:accept:skipped", { inviteId, matchId });
-        return { ok: false };
-      }
-      sessionGuard = this.createWagerContextGuard(writableContext);
-      const playerUid = writableContext.actorUid;
-      const opponentUid = this.dependencies.getOpponentId(playerUid);
-      let optimisticAgreement: WagerAgreement | undefined;
-      const currentState = this.dependencies.wagerStore.getWagerState();
-      const proposals = currentState?.proposals ?? null;
-      const opponentProposal =
-        opponentUid && proposals ? proposals[opponentUid] : null;
-      const ownProposal = playerUid && proposals ? proposals[playerUid] : null;
-      if (
-        opponentProposal &&
-        !currentState?.agreed &&
-        !currentState?.resolved
-      ) {
-        const totalMaterials = this.dependencies.mining.getSnapshot().materials;
-        const frozenMaterials =
-          this.dependencies.materialStore.getFrozenMaterials();
-        const available =
-          this.dependencies.materialStore.computeAvailableMaterials(
-            totalMaterials,
-            frozenMaterials,
-          );
-        const opponentCount = Math.max(0, Math.round(opponentProposal.count));
-        const extraAvailable =
-          ownProposal && ownProposal.material === opponentProposal.material
-            ? Math.max(0, Math.round(ownProposal.count))
-            : 0;
-        const acceptedCount = Math.min(
-          opponentCount,
-          (available[opponentProposal.material] ?? 0) + extraAvailable,
-        );
-        if (acceptedCount > 0) {
-          const agreement: WagerAgreement = {
-            material: opponentProposal.material,
-            count: acceptedCount,
-            total: acceptedCount * 2,
-            proposerId: opponentUid,
-            accepterId: playerUid,
-            acceptedAt: this.dependencies.now(),
-          };
-          const nextState: MatchWagerState = {
-            ...(currentState ?? {}),
-            agreed: agreement,
-          };
-          delete nextState.proposals;
-          const deltas: Partial<PlayerMiningMaterials> = {};
-          if (ownProposal) {
-            const ownCount = Math.max(0, Math.round(ownProposal.count));
-            if (ownCount > 0) {
-              deltas[ownProposal.material] =
-                (deltas[ownProposal.material] ?? 0) - ownCount;
-            }
-          }
-          deltas[opponentProposal.material] =
-            (deltas[opponentProposal.material] ?? 0) + acceptedCount;
-          rollback = this.applyOptimisticWagerChange(
-            currentState,
-            nextState,
-            (latest) => {
-              const agreed = latest?.agreed;
-              return (
-                agreed?.material === agreement.material &&
-                agreed.count === agreement.count &&
-                agreed.proposerId === agreement.proposerId &&
-                agreed.accepterId === agreement.accepterId
-              );
-            },
-            { frozen: frozenMaterials, deltas },
-          );
-          optimisticAgreement = agreement;
-        }
-      }
-      this.dependencies.log("wager:accept:start", { inviteId, matchId });
-      const data = await this.callWagerApiWithRetry(
-        "wager:accept",
-        writableContext,
-        (options) =>
-          this.dependencies.api.acceptWagerProposalViaApi(
-            { inviteId, matchId },
-            tokenProvider,
-            options,
-          ),
-      );
-      if (!sessionGuard()) {
-        return { ok: false };
-      }
-      this.dependencies.log("wager:accept:done", data);
-      if (rollback && optimisticAgreement) {
-        if (data && data.ok === false) {
-          rollback();
-        } else if (data && typeof data.count === "number") {
-          const serverCount = Math.max(0, Math.round(data.count));
-          if (serverCount !== optimisticAgreement.count) {
-            const latestState = this.dependencies.wagerStore.getWagerState();
-            const agreed = latestState?.agreed;
-            if (
-              agreed &&
-              !latestState?.resolved &&
-              agreed.material === optimisticAgreement.material &&
-              agreed.proposerId === optimisticAgreement.proposerId &&
-              agreed.accepterId === optimisticAgreement.accepterId
-            ) {
-              const nextAgreed = {
-                ...agreed,
-                count: serverCount,
-                total: serverCount * 2,
-              };
-              const nextState: MatchWagerState = {
-                ...(latestState ?? {}),
-                agreed: nextAgreed,
-              };
-              this.setLocalWagerState(nextState);
-              const delta = serverCount - optimisticAgreement.count;
-              if (delta !== 0) {
-                this.dependencies.materialStore.applyFrozenMaterialsDelta({
-                  [optimisticAgreement.material]: delta,
-                });
-              }
-            }
-          }
-        }
-      }
-      return data;
-    } catch (error) {
-      this.dependencies.logError("wager:accept:error", error);
-      if (sessionGuard && !sessionGuard()) {
-        return { ok: false };
-      }
-      rollback?.();
-      throw error;
-    }
   }
 
   public setWagerViewMatchId(matchId: string | null): void {
@@ -838,19 +553,17 @@ export class WagerClient {
       this.logWagerDebug("publish-state:clear-no-target");
       return;
     }
-    const wagers = this.wagers;
-    const matchWagerState =
-      wagers && wagers[targetMatchId] ? wagers[targetMatchId] : null;
+    const matchWagerState = this.wagerFor(targetMatchId);
     this.logWagerDebug("publish-state", {
       targetMatchId,
-      availableMatchIds: wagers ? Object.keys(wagers) : [],
+      availableMatchIds: Object.keys(this.inviteWagersSnapshot?.wagers ?? {}),
       state: summarizeWagerState(matchWagerState),
     });
     this.dependencies.wagerStore.syncCurrentWagerMatchState(
       targetMatchId,
       matchWagerState,
       this.inviteWagersSnapshot?.inviteId === this.inviteId &&
-        !this.wagerSnapshotNeedsReconciliation,
+        !this.reconciliation,
     );
   }
 
@@ -858,7 +571,7 @@ export class WagerClient {
     context: WritableMatchRuntimeContext,
     write?: Promise<unknown>,
   ) {
-    return this.inventory.end(
+    return this.inventorySync.end(
       context,
       this.hasConfirmedSnapshot() ? this.inviteWagersSnapshot : null,
       this.wagerSnapshotRevisionFloor,
@@ -867,7 +580,7 @@ export class WagerClient {
   }
 
   public cancelProvisionalEnd(context: WritableMatchRuntimeContext) {
-    this.inventory.cancel(context);
+    this.inventorySync.cancel(context);
   }
 
   public observeWagers(
@@ -876,7 +589,7 @@ export class WagerClient {
     if (!context) return;
     if (this.inviteWagersSubscription?.contextId === context.contextId) return;
     this.cleanupWagerObserver();
-    this.inventory.resume();
+    this.inventorySync.resume();
     let stopped = false;
     const isActive = () =>
       !stopped &&
@@ -901,11 +614,15 @@ export class WagerClient {
         return createInviteWagersSocketProtocols(token);
       },
       httpRetryDelayMs: () =>
-        this.inventory.wagerRetryDelayMs(context.loginUid),
+        this.inventorySync.wagerRetryDelayMs(context.loginUid),
       readWagers: (signal) =>
-        this.inventory.readWagers(context.loginUid, context.inviteId, signal),
+        this.inventorySync.readWagers(
+          context.loginUid,
+          context.inviteId,
+          signal,
+        ),
       captureGeneration: () => this.wagerSnapshotGeneration,
-      needsHttpRefresh: () => this.wagerSnapshotNeedsReconciliation,
+      needsHttpRefresh: () => !!this.reconciliation,
       isActive,
       isOnline: () => this.dependencies.isOnline(),
       isVisible: this.dependencies.isVisible,
@@ -918,32 +635,36 @@ export class WagerClient {
         );
         if (
           !this.owner ||
-          this.pendingWagerMutations.size > 0 ||
+          this.reconciliation?.writing ||
           delivery.requestGeneration !== this.wagerSnapshotGeneration ||
           snapshot.revision < this.wagerSnapshotRevisionFloor ||
-          (this.wagerSnapshotNeedsReconciliation && delivery.source !== "http")
+          (this.reconciliation && delivery.source !== "http")
         ) {
           return;
         }
         if (
-          !this.wagerSnapshotNeedsReconciliation &&
+          !this.reconciliation &&
           snapshot.revision === this.inviteWagersSnapshot?.revision
         ) {
-          this.inventory.resume();
+          this.inventorySync.resume();
           return;
         }
-        const previous = this.inviteWagersSnapshot;
+        // Compare against the acknowledged local change so its echo doesn't invalidate a paired receipt.
+        this.inventorySync.observe(
+          context,
+          (id) => this.wagerFor(id),
+          snapshot,
+        );
         this.inviteWagersSnapshot = snapshot;
-        this.wagerSnapshotNeedsReconciliation = false;
-        this.wagers = { ...snapshot.wagers };
-        this.inventory.observe(context, previous, snapshot);
+        this.reconciliation = null;
+        this.localWager = null;
         this.logWagerDebug("observe-wagers:update", {
           availableMatchIds: Object.keys(snapshot.wagers),
           revision: snapshot.revision,
         });
         this.updateWagerStateForCurrentMatch();
         this.dependencies.onInitialWagers();
-        this.inventory.poller?.refresh();
+        this.inventorySync.poller?.refresh();
       },
       onError: (error) =>
         this.dependencies.logError("Error receiving invite wagers:", error),
@@ -983,6 +704,6 @@ export class WagerClient {
   }
 
   public observeMiningFrozen(uid: string | null) {
-    this.inventory.attach(uid);
+    this.inventorySync.attach(uid);
   }
 }

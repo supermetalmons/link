@@ -46,8 +46,14 @@ export interface WagerProposalRemovalRequest {
   matchId: string;
 }
 
+type WagerProposalReceipt = {
+  ok: true;
+  balance?: WagerFrozenReadResponse | null;
+};
+
 export type WagerProposalRemovalResponse =
-  { ok: true } | { ok: false; reason: WagerProposalRemovalFailureReason };
+  | WagerProposalReceipt
+  | { ok: false; reason: WagerProposalRemovalFailureReason };
 
 export type WagerProposalSendFailureReason =
   (typeof WAGER_PROPOSAL_SEND_FAILURE_REASONS)[number];
@@ -62,7 +68,9 @@ export interface WagerProposalSendRequest {
   count: number;
 }
 
-export type WagerProposalAcceptRequest = WagerProposalRemovalRequest;
+export type WagerProposalAcceptRequest = WagerProposalRemovalRequest & {
+  maxCount?: number;
+};
 
 export interface WagerAgreement {
   material: MiningMaterialName;
@@ -74,11 +82,11 @@ export interface WagerAgreement {
 }
 
 export type WagerProposalSendResponse =
-  | { ok: true; count: number; agreed?: WagerAgreement }
+  | (WagerProposalReceipt & { count: number; agreed?: WagerAgreement })
   | { ok: false; reason: WagerProposalSendFailureReason };
 
 export type WagerProposalAcceptResponse =
-  | { ok: true; count: number }
+  | (WagerProposalReceipt & { count: number })
   | { ok: false; reason: WagerProposalAcceptFailureReason };
 
 const WAGER_STORAGE_VERSION_HEADER = "X-Mons-Wager-Storage-Version";
@@ -185,6 +193,23 @@ const isWagerProposalRemovalRequest = (
   typeof value.matchId === "string" &&
   value.matchId.trim() !== "";
 
+const isStakeCount = (count: unknown): count is number =>
+  typeof count === "number" &&
+  Number.isSafeInteger(count) &&
+  Number.isSafeInteger(count * 2) &&
+  count > 0;
+
+function isWagerProposalAcceptRequest(
+  value: unknown,
+): value is WagerProposalAcceptRequest {
+  if (!isRecord(value)) return false;
+  const { maxCount, ...ids } = value;
+  return (
+    isWagerProposalRemovalRequest(ids) &&
+    (!Object.hasOwn(value, "maxCount") || isStakeCount(maxCount))
+  );
+}
+
 const isWagerProposalSendRequest = (
   value: unknown,
 ): value is WagerProposalSendRequest =>
@@ -195,10 +220,7 @@ const isWagerProposalSendRequest = (
   typeof value.matchId === "string" &&
   value.matchId.trim() !== "" &&
   isMaterialName(value.material) &&
-  typeof value.count === "number" &&
-  Number.isSafeInteger(value.count) &&
-  Number.isSafeInteger(value.count * 2) &&
-  value.count > 0;
+  isStakeCount(value.count);
 
 const isWagerOutcomeResolveRequest = (
   value: unknown,
@@ -233,6 +255,19 @@ const isWagerAgreement = (value: unknown): value is WagerAgreement =>
   Number.isSafeInteger(value.acceptedAt) &&
   (value.acceptedAt as number) >= 0;
 
+function isProposalReceipt(
+  value: Record<string, unknown>,
+  keys: readonly string[],
+) {
+  if (!Object.hasOwn(value, "balance")) return hasExactKeys(value, keys);
+  const { balance } = value;
+  return (
+    hasExactKeys(value, [...keys, "balance"]) &&
+    (balance === null ||
+      (isWagerFrozenReadResponse(balance) && balance.inventory != null))
+  );
+}
+
 const isWagerProposalRemovalResponse = (
   value: unknown,
 ): value is WagerProposalRemovalResponse => {
@@ -240,7 +275,7 @@ const isWagerProposalRemovalResponse = (
     return false;
   }
   if (value.ok === true) {
-    return hasExactKeys(value, ["ok"]);
+    return isProposalReceipt(value, ["ok"]);
   }
   return (
     value.ok === false &&
@@ -261,11 +296,11 @@ const isWagerProposalSendResponse = (
     if (!Number.isSafeInteger(value.count) || (value.count as number) <= 0) {
       return false;
     }
-    if (hasExactKeys(value, ["ok", "count"])) {
+    if (isProposalReceipt(value, ["ok", "count"])) {
       return true;
     }
     return (
-      hasExactKeys(value, ["ok", "count", "agreed"]) &&
+      isProposalReceipt(value, ["ok", "count", "agreed"]) &&
       isWagerAgreement(value.agreed) &&
       value.agreed.count === value.count
     );
@@ -287,7 +322,7 @@ const isWagerProposalAcceptResponse = (
   }
   if (value.ok === true) {
     return (
-      hasExactKeys(value, ["ok", "count"]) &&
+      isProposalReceipt(value, ["ok", "count"]) &&
       Number.isSafeInteger(value.count) &&
       (value.count as number) > 0
     );
@@ -344,7 +379,7 @@ export {
   isWagerFrozenReadResponse,
   isWagerOutcomeResolveRequest,
   isWagerOutcomeResolveResponse,
-  isWagerProposalRemovalRequest as isWagerProposalAcceptRequest,
+  isWagerProposalAcceptRequest,
   isWagerProposalAcceptResponse,
   isWagerProposalRemovalRequest,
   isWagerProposalRemovalResponse,

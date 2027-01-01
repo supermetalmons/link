@@ -2,7 +2,7 @@ import { requireValue } from "./browserAssertions";
 import type { BoardSquareTypeGrid } from "../../src/game/boardSquareTypes";
 import type { MaterialName } from "../../src/services/rocksMiningService";
 import type { MatchWagerState } from "../../src/connection/connectionModels";
-import type { FrozenMaterialsStatus } from "../../src/services/wagerMaterialsService";
+import type { FrozenMaterialsStatus } from "../../src/services/inventoryStore";
 import type {
   WagerRenderState,
   WagerPileAnimation,

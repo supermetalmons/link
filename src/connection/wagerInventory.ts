@@ -1,7 +1,7 @@
 import type { InviteWagersSnapshot } from "@mons/shared/invite-wagers";
-import { MATERIAL_KEYS, type MiningMaterials } from "@mons/shared/mining";
+import { MATERIAL_KEYS, type MiningMaterialName } from "@mons/shared/mining";
 import type { WagerFrozenReadResponse } from "@mons/shared/wagers";
-import { nextMiningRevision } from "../island/miningRevision";
+import type { InventoryStore } from "../services/inventoryStore";
 import type { SessionUser } from "../session/sessionAuth";
 import {
   FrozenMaterialsPoller,
@@ -14,7 +14,7 @@ import type {
 import { PendingWagerSettlements } from "./pendingWagerSettlements";
 import { InviteWagersApiError } from "../services/inviteWagersApi";
 import type { AuthTokenProvider } from "../services/authApi";
-import type { PlayerProfile } from "./connectionModels";
+import type { MatchWagerState, PlayerProfile } from "./connectionModels";
 
 type Poller = Pick<FrozenMaterialsPoller, "stop" | "refresh" | "runMutation">;
 
@@ -28,11 +28,12 @@ export type WagerInventoryDependencies = {
       typeof import("../services/inviteWagersApi"),
       "readInviteWagersViaApi"
     >;
-  getProfileId: () => string;
+  inventory: InventoryStore;
   pendingProfileHydration?: () => Promise<void> | undefined;
   readSettlementProfile?: (
     loginUid: string,
     current: () => boolean,
+    onAttempt?: () => void,
   ) => Promise<PlayerProfile | null>;
   now: () => number;
   setTimer: (
@@ -51,25 +52,6 @@ export type WagerInventoryDependencies = {
     expectedUid?: string,
   ) => BoundAuthTokenProvider;
   changeObserverCount: (delta: 1 | -1) => void;
-  materialStore: Pick<
-    typeof import("../services/wagerMaterialsService"),
-    | "applyFrozenMaterialsDelta"
-    | "computeAvailableMaterials"
-    | "getFrozenMaterials"
-    | "getFrozenMaterialsStatus"
-    | "setFrozenMaterials"
-    | "setFrozenMaterialsStatus"
-    | "onInventoryOpen"
-  >;
-  mining: Pick<
-    typeof import("../services/rocksMiningService").rocksMiningService,
-    | "getSnapshot"
-    | "getInventoryRevision"
-    | "hasUnpairedTotal"
-    | "getRevision"
-    | "getPendingMine"
-    | "setFromServer"
-  >;
   addVisibilityListener: (listener: () => void) => () => void;
   addOnlineListener: (listener: () => void) => () => void;
   createFrozenPoller?: (
@@ -77,52 +59,49 @@ export type WagerInventoryDependencies = {
   ) => Poller;
 };
 
-type Inventory = {
+export type WagerWrite = {
+  beforeSend(): void;
+  commit(
+    receipt: { balance?: WagerFrozenReadResponse | null; count?: number },
+    stake?: { material: MiningMaterialName; replaced: number },
+  ): void;
+};
+
+type Account = {
   user: SessionUser;
   profileId: string;
   actor: string | null;
   rounds: PendingWagerSettlements;
-  snapshot?: { balance: WagerFrozenReadResponse; inventoryRevision: number };
-  pending: "holds" | "inventory" | null;
   retryAt: number;
   write?: Promise<void>;
-  preview?: MiningMaterials;
 };
 
-function hasHolds(state: Inventory) {
-  const held = state.preview ?? state.snapshot?.balance.frozen;
-  return !!held && MATERIAL_KEYS.some((key) => held[key] > 0);
-}
-
-function mayAffectBalance(state: Inventory) {
-  return (
-    state.rounds.hasStake ||
-    (state.rounds.nextCheck === "retry" && hasHolds(state))
-  );
-}
-
-// Older Workers return only holds. Even a complete payout can occur between polls.
-function missedPayout(
-  previous: WagerFrozenReadResponse,
-  next: WagerFrozenReadResponse,
+function sameHolds(
+  a: Pick<WagerFrozenReadResponse, "playerUid" | "revision" | "frozen">,
+  b: WagerFrozenReadResponse,
 ) {
-  const gap = next.revision - previous.revision;
   return (
-    gap > 1 ||
-    (gap === 1 &&
-      MATERIAL_KEYS.every((key) => previous.frozen[key] === next.frozen[key]))
+    a.playerUid === b.playerUid &&
+    a.revision === b.revision &&
+    MATERIAL_KEYS.every((key) => a.frozen[key] === b.frozen[key])
   );
 }
 
 export class WagerInventory {
   private readonly deps: WagerInventoryDependencies;
+  private readonly store: InventoryStore;
   private readonly wagerRetryAt = new Map<string, number>();
-  private state: Inventory | null = null;
-  private active: { poller: Poller; loginUid: string } | null = null;
+  private state: Account | null = null;
+  private active: {
+    poller: Poller;
+    loginUid: string;
+    isActive: () => boolean;
+  } | null = null;
   private home: { stop(): void; wake(): void; resume(): void } | null = null;
 
   constructor(deps: WagerInventoryDependencies) {
     this.deps = deps;
+    this.store = deps.inventory;
   }
 
   wagerRetryDelayMs(loginUid: string) {
@@ -157,20 +136,21 @@ export class WagerInventory {
     }
   }
 
-  private current(state: Inventory) {
+  private current(state: Account) {
     return (
       this.state === state &&
       state.user === this.deps.auth.currentUser &&
-      (!state.profileId || state.profileId === this.deps.getProfileId())
+      (!state.profileId || state.profileId === this.store.getProfileId())
     );
   }
 
-  private account(): Inventory {
-    const { auth, getProfileId } = this.deps;
+  private account(): Account {
+    const { auth } = this.deps;
+    const { getProfileId } = this.store;
     const user = auth.currentUser;
     if (!user) throw new Error("wager-session-changed");
     if (!this.state || !this.current(this.state)) {
-      this.home?.stop();
+      if (this.state) this.clear();
       const rounds = new PendingWagerSettlements(() => {
         if (this.state?.rounds === rounds) this.home?.wake();
       });
@@ -178,19 +158,12 @@ export class WagerInventory {
         user,
         profileId: getProfileId(),
         actor: null,
-        pending: null,
         retryAt: 0,
         rounds,
       };
     }
     this.state.profileId ||= getProfileId();
     return this.state;
-  }
-
-  private guard() {
-    const state = this.account();
-    const profileId = state.profileId;
-    return () => this.current(state) && this.deps.getProfileId() === profileId;
   }
 
   handleAuthChange(loginUid: string | null) {
@@ -205,32 +178,72 @@ export class WagerInventory {
   clear() {
     this.home?.stop();
     this.state = null;
+    this.store.clearWagers();
   }
 
   get poller() {
     return this.active?.poller;
   }
 
-  get needsInventory() {
-    return this.state?.pending === "inventory";
-  }
-
-  async mutation<T>(
-    actor: string,
-    write: Promise<T>,
-    isCurrent: () => boolean,
-  ) {
+  mutate<T>(actor: string, send: (write: WagerWrite) => Promise<T>) {
     const state = this.account();
+    const previousWrite = state.write;
+    const watcher = this.active;
+    const profileId = state.profileId;
     state.actor = actor;
-    state.pending ??= "holds";
-    const done = Promise.allSettled([state.write, write]).then(() => {
+    let readRevision = this.store.beginRead();
+    const owns = () =>
+      this.state === state && state.user === this.deps.auth.currentUser;
+    const write = send({
+      beforeSend: () => {
+        readRevision = this.store.beginRead();
+      },
+      commit: ({ balance: snapshot, count }, stake) => {
+        if (
+          !watcher ||
+          this.active !== watcher ||
+          !watcher.isActive() ||
+          !owns() ||
+          !profileId ||
+          this.store.getProfileId() !== profileId
+        )
+          return;
+        if (!snapshot) {
+          if (stake && count)
+            this.store.reserveStake(
+              readRevision,
+              stake.material,
+              count,
+              stake.replaced,
+            );
+          return;
+        }
+        // A receipt can predate an overlapping write from another game.
+        if (
+          previousWrite ||
+          snapshot.playerUid !== actor ||
+          snapshot.inventory?.profileId !== profileId
+        )
+          return;
+        try {
+          this.store.commitBalance(snapshot, {
+            profileId,
+            readRevision,
+            owns,
+            active: watcher.isActive,
+            updating: false,
+            receipt: true,
+          });
+        } catch (error) {
+          this.deps.logError("Could not apply the wager balance:", error);
+        }
+      },
+    });
+    const done = Promise.allSettled([previousWrite, write]).then(() => {
       if (state.write === done) delete state.write;
     });
     state.write = done;
-    const result = await write;
-    if (isCurrent() && this.current(state) && state.write === done)
-      state.preview = this.deps.materialStore.getFrozenMaterials();
-    return result;
+    return write;
   }
 
   end(
@@ -250,7 +263,7 @@ export class WagerInventory {
 
   observe(
     context: MatchRuntimeContext,
-    previous: InviteWagersSnapshot | null,
+    previous: (matchId: string) => MatchWagerState | null,
     snapshot: InviteWagersSnapshot,
   ) {
     if (
@@ -267,16 +280,15 @@ export class WagerInventory {
       snapshot,
     );
     if (settled) this.invalidate();
-    else if (proposalChanged && this.active) state.pending ??= "holds";
+    else if (proposalChanged && this.active) this.store.requireSync("holds");
     else this.resume();
   }
 
   private invalidate() {
     const state = this.account();
-    state.pending = "inventory";
+    this.store.requireSync("inventory");
     state.retryAt = 0;
-    if (this.active)
-      this.deps.materialStore.setFrozenMaterialsStatus("updating");
+    if (this.active) this.store.setStatus("updating");
     else {
       this.home?.stop();
       this.detach();
@@ -288,29 +300,33 @@ export class WagerInventory {
   }
 
   private async read(
-    state: Inventory,
+    state: Account,
     actor: string,
     signal: AbortSignal,
-    resumed: boolean,
-    publish?: (frozen: MiningMaterials) => void,
+    active: (() => boolean) | null,
   ) {
     if (state.write) await state.write;
     signal.throwIfAborted();
-    const { api, mining, materialStore, readSettlementProfile, getProfileId } =
-      this.deps;
+    const { api, readSettlementProfile } = this.deps;
     const profileId = state.profileId;
+    const owns = () =>
+      this.state === state && state.user === this.deps.auth.currentUser;
     const current = () =>
-      !signal.aborted && this.current(state) && getProfileId() === profileId;
-    const readRevision = nextMiningRevision();
+      !signal.aborted && owns() && this.store.getProfileId() === profileId;
+    let readRevision = this.store.beginRead();
+    const beforeSend = () => {
+      readRevision = this.store.beginRead();
+    };
     const token = this.deps.getUserBoundAuthTokenProvider(state.user.uid);
-    const readBalance = () =>
+    const readBalance = (onAttempt?: () => void) =>
       api.readWagerFrozenViaApi({ playerUid: actor }, token, {
         inventory: true,
         signal,
+        ...(onAttempt && { beforeSend: onAttempt }),
       });
-    const snapshot = await readBalance();
+    const snapshot = await readBalance(beforeSend);
     if (!current()) throw new Error("wager-inventory-owner-changed");
-    const prior = state.snapshot?.balance;
+    const prior = this.store.balance;
     if (
       snapshot.playerUid !== actor ||
       (prior?.playerUid === actor && snapshot.revision < prior.revision)
@@ -319,70 +335,61 @@ export class WagerInventory {
 
     let inventory = snapshot.inventory;
     if (inventory === undefined && profileId) {
-      const held = materialStore.getFrozenMaterials();
       if (
-        resumed ||
-        (prior && missedPayout(prior, snapshot)) ||
-        MATERIAL_KEYS.some((key) => snapshot.frozen[key] < held[key])
+        !active ||
+        (!this.store.read().hasConfirmedSnapshot && this.store.hasHolds()) ||
+        (prior && !sameHolds(prior, snapshot))
       )
-        state.pending = "inventory";
-      if (state.pending === "inventory" && !mining.getPendingMine(profileId)) {
-        const profile = await readSettlementProfile?.(state.user.uid, current);
+        this.store.requireSync("inventory");
+      if (
+        this.store.pending === "inventory" &&
+        !this.store.getPendingMine(profileId)
+      ) {
+        const profile = await readSettlementProfile?.(
+          state.user.uid,
+          current,
+          beforeSend,
+        );
         if (profile?.mining && current()) {
           const confirmed = await readBalance();
-          if (
-            confirmed.playerUid !== actor ||
-            confirmed.revision !== snapshot.revision ||
-            MATERIAL_KEYS.some(
-              (key) => confirmed.frozen[key] !== snapshot.frozen[key],
-            )
-          )
+          if (!sameHolds(confirmed, snapshot))
             throw new Error("wager-balance-changed");
           inventory = { profileId: profile.id, mining: profile.mining };
         }
       }
     }
-    return {
-      snapshot,
-      commit: () => {
-        if (!current()) throw new Error("wager-inventory-owner-changed");
-        if (
-          inventory ||
-          state.pending === "inventory" ||
-          (inventory === null && profileId)
-        ) {
-          state.pending = "inventory";
-          if (
-            !inventory ||
-            inventory.profileId !== profileId ||
-            !mining.setFromServer(inventory.mining, {
-              readRevision,
-              paired: true,
-              notify: false,
-            })
-          )
-            throw new Error("wager-inventory-unavailable");
-        }
-        state.snapshot = {
-          balance: snapshot,
-          inventoryRevision: mining.getInventoryRevision(),
-        };
-        state.pending = null;
-        delete state.preview;
-        publish?.(snapshot.frozen);
-      },
+    return () => {
+      if (!current()) throw new Error("wager-inventory-owner-changed");
+      this.store.commitBalance(
+        inventory ? { ...snapshot, inventory } : snapshot,
+        {
+          profileId,
+          readRevision,
+          owns,
+          active,
+          updating: this.mayAffectBalance(
+            state,
+            MATERIAL_KEYS.some((key) => snapshot.frozen[key] > 0),
+          ),
+        },
+      );
     };
+  }
+
+  private mayAffectBalance(state: Account, hasHolds = this.store.hasHolds()) {
+    return (
+      state.rounds.hasStake || (state.rounds.nextCheck === "retry" && hasHolds)
+    );
   }
 
   attach(actor: string | null) {
     const deps = this.deps;
-    const { materialStore } = deps;
     if (this.active) {
       this.active.poller.stop();
       this.active = null;
       deps.changeObserverCount(-1);
     }
-    materialStore.setFrozenMaterials(null, actor ? "loading" : "idle");
+    this.store.changeActor(actor ? "loading" : "idle");
     const loginUid = deps.auth.currentUser?.uid;
     if (!actor || !loginUid) return;
     this.home?.stop();
@@ -391,86 +398,57 @@ export class WagerInventory {
       deps.isSessionEpochActive(epoch) &&
       deps.getSameProfilePlayerUid() === actor &&
       deps.auth.currentUser?.uid === loginUid;
-    let confirmed: (() => boolean) | undefined;
     const create =
       deps.createFrozenPoller ??
       ((options) => new FrozenMaterialsPoller(options));
     const poller = create({
-      playerUid: actor,
       isActive: active,
       addVisibilityListener: deps.addVisibilityListener,
       addOnlineListener: deps.addOnlineListener,
       isVisible: deps.isVisible,
       setTimer: deps.setTimer,
       clearTimer: deps.clearTimer,
-      isSnapshotCurrent: () => !!confirmed?.(),
-      load: (signal, previous, resumed) => {
+      isBalanceReady: () => this.store.read().frozenMaterialsStatus === "ready",
+      load: (signal) => {
         const state = this.account();
         state.actor = actor;
         state.retryAt = 0;
-        const needsPair = (!previous || !confirmed?.()) && hasHolds(state);
-        return this.read(
-          state,
-          actor,
-          signal,
-          resumed || needsPair,
-          (frozen) => {
-            const owned = this.guard();
-            confirmed = () =>
-              active() &&
-              owned() &&
-              !(deps.mining.hasUnpairedTotal() && hasHolds(state));
-            materialStore.setFrozenMaterials(frozen, "ready", confirmed, owned);
-          },
-        );
+        return this.read(state, actor, signal, active);
       },
-      onPending: () =>
-        materialStore.setFrozenMaterialsStatus(
-          materialStore.getFrozenMaterialsStatus() === "loading"
-            ? "loading"
-            : "updating",
-        ),
-      onError: (_, last, required, delay) => {
-        if (this.state?.pending) this.state.retryAt = deps.now() + delay;
-        const ready = last && !required && !this.needsInventory;
-        materialStore.setFrozenMaterials(
-          last?.frozen,
-          ready ? "ready" : "unavailable",
-          confirmed,
-          last ? this.guard() : undefined,
-        );
+      onPending: (reason) => {
+        if (reason === "resume" && this.store.getProfileId())
+          this.store.requireSync("inventory");
+        else if (this.store.read().frozenMaterialsStatus !== "loading")
+          this.store.setStatus("updating");
+      },
+      onError: (_, delay) => {
+        if (this.state && this.store.pending)
+          this.state.retryAt = deps.now() + delay;
+        this.store.failRefresh();
       },
     });
-    this.active = { poller, loginUid };
+    this.active = { poller, loginUid, isActive: active };
     deps.changeObserverCount(1);
     const state = this.account();
     state.actor = actor;
   }
 
-  private publishHome(state: Inventory) {
-    const materials = state.preview ?? state.snapshot?.balance.frozen;
-    if (!materials) return;
-    const { mining, materialStore } = this.deps;
-    const updating = !!state.pending || mayAffectBalance(state);
-    const revision = state.snapshot?.inventoryRevision;
-    materialStore.setFrozenMaterialsStatus("idle", {
-      materials,
-      status: updating ? "updating" : "idle",
-      current: () =>
-        this.current(state) &&
-        (!updating ||
-          revision === undefined ||
-          mining.getInventoryRevision() === revision),
-    });
+  private publishHome(state: Account) {
+    if (this.store.balance)
+      this.store.setStatus(
+        this.store.pending || this.mayAffectBalance(state)
+          ? "updating"
+          : "idle",
+      );
   }
 
-  private async syncHome(state: Inventory, signal: AbortSignal) {
+  private async syncHome(state: Account, signal: AbortSignal) {
     const deps = this.deps;
     const current = () => !signal.aborted && this.current(state);
-    const profileId = (state.profileId ||= deps.getProfileId());
+    const profileId = (state.profileId ||= this.store.getProfileId());
     const pending = () =>
       deps.pendingProfileHydration?.() ??
-      deps.mining.getPendingMine(profileId) ??
+      this.store.getPendingMine(profileId) ??
       state.write;
     for (let write = pending(); write; write = pending()) {
       await write;
@@ -486,26 +464,25 @@ export class WagerInventory {
           (error) => deps.logError("Error refreshing pending wagers:", error),
         ));
       if (!current()) return;
-      if (affected || mayAffectBalance(state)) state.pending = "inventory";
+      if (affected || this.mayAffectBalance(state))
+        this.store.requireSync("inventory");
     }
-    if (!profileId || !state.pending) return;
+    if (!profileId || !this.store.pending) return;
     if (actor) {
-      const result = await this.read(state, actor, signal, true);
-      if (current()) result.commit();
+      const commit = await this.read(state, actor, signal, null);
+      if (current()) commit();
       return;
     }
-    const revision = {
-      ifRevision: deps.mining.getRevision(),
-      readRevision: nextMiningRevision(),
-    };
-    const profile = await deps.readSettlementProfile?.(user.uid, current);
-    if (
-      current() &&
-      profile?.id === profileId &&
-      profile.mining &&
-      deps.mining.setFromServer(profile.mining, revision)
-    )
-      state.pending = null;
+    let commit = this.store.beginSettlementRead();
+    const profile = await deps.readSettlementProfile?.(
+      user.uid,
+      current,
+      () => {
+        commit = this.store.beginSettlementRead();
+      },
+    );
+    if (current() && profile?.id === profileId && profile.mining)
+      commit(profile.mining);
   }
 
   detach() {
@@ -519,12 +496,12 @@ export class WagerInventory {
       !deps.readSettlementProfile
     )
       return;
-    const needed = () => !!state.pending || !!state.rounds.nextCheck;
-    if (!state.pending && !hasHolds(state)) {
+    const needed = () => !!this.store.pending || !!state.rounds.nextCheck;
+    if (!this.store.pending && !this.store.hasHolds()) {
       if (!state.rounds.nextCheck) return;
       if (
-        !deps.getProfileId() &&
-        state.snapshot?.balance.inventory === null &&
+        !this.store.getProfileId() &&
+        this.store.balance?.anonymous &&
         !state.rounds.hasStake
       )
         return this.clear();
@@ -549,6 +526,7 @@ export class WagerInventory {
       abort();
       removeWake();
       removeOpen();
+      removePending();
     };
     const schedule = (delay: number) => {
       timer = deps.setTimer(() => {
@@ -578,14 +556,14 @@ export class WagerInventory {
       request = undefined;
       if (!valid()) return stop();
       if (!needed()) {
-        if (!hasHolds(state)) stop();
+        if (!this.store.hasHolds()) stop();
         return;
       }
       const check = state.rounds.nextCheck;
-      if (!state.pending && check === "waiting") return;
+      if (!this.store.pending && check === "waiting") return;
       const wait =
         check === "retry" ? this.wagerRetryDelayMs(state.user.uid) : 0;
-      if (wait && (state.pending || hasHolds(state))) {
+      if (wait && (this.store.pending || this.store.hasHolds())) {
         const balanceDelay = FROZEN_MATERIALS_BACKOFF_MS[balanceRetries++];
         if (balanceDelay !== undefined && balanceDelay < wait) {
           if (available()) schedule(balanceDelay);
@@ -597,24 +575,29 @@ export class WagerInventory {
         resumeAt = deps.now() + FROZEN_MATERIALS_BACKOFF_MS.at(-1)!;
       else if (available()) schedule(Math.min(wait || delay, 2_147_483_647));
     };
+    const resume = () => void refresh();
     const wake = () => {
       if (!valid()) return stop();
       abort();
       failures = balanceRetries = resumeAt = 0;
-      queueMicrotask(() => void refresh());
+      queueMicrotask(resume);
     };
     const recheck = () => {
-      if (hasHolds(state)) state.pending = "inventory";
+      if (this.store.hasHolds()) this.store.requireSync("inventory");
       wake();
     };
-    const home = { stop, wake, resume: () => void refresh() };
+    const home = { stop, wake, resume };
     const removeWake = deps.addWakeListener(recheck);
-    const removeOpen = deps.materialStore.onInventoryOpen(recheck);
+    const removeOpen = this.store.onInventoryOpen(recheck);
+    const removePending = this.store.subscribe(() => {
+      if (this.store.pending && !request && timer === undefined)
+        queueMicrotask(resume);
+    });
     this.home = home;
     this.publishHome(state);
     const delay = state.retryAt - deps.now();
     if (delay > 0) schedule(delay);
-    else if (state.actor) queueMicrotask(() => void refresh());
-    else void refresh();
+    else if (state.actor) queueMicrotask(resume);
+    else resume();
   }
 }

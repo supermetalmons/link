@@ -8,9 +8,9 @@ const clientChecks: Record<string, string> = {
   "src/services/authApi.ts": `
 declare const endpointToken: AuthTokenProvider;
 authMutationRequest("/auth/intents", { method: "sol" }, endpointToken, isAuthIntentResponse, 15_000);
-authRequest("/auth/methods", { method: "GET" }, endpointToken, isLinkedAuthMethodsResponse);
+authRequest("/auth/methods", () => ({ method: "GET" }), endpointToken, isLinkedAuthMethodsResponse);
 // @ts-expect-error A GET endpoint cannot be requested with POST.
-authRequest("/auth/methods", { method: "POST" }, endpointToken, isLinkedAuthMethodsResponse);
+authRequest("/auth/methods", () => ({ method: "POST" }), endpointToken, isLinkedAuthMethodsResponse);
 // @ts-expect-error The literal intent path controls the pre-serialization body.
 authMutationRequest("/auth/intents", { intentId: "intent" }, endpointToken, isAuthIntentResponse);
 // @ts-expect-error A response validator cannot widen the literal endpoint.

@@ -4,20 +4,11 @@ import {
   setWagerState,
   syncCurrentWagerMatchState,
 } from "../game/wagerState";
-import {
-  applyFrozenMaterialsDelta,
-  computeAvailableMaterials,
-  getFrozenMaterials,
-  getFrozenMaterialsStatus,
-  onInventoryOpen,
-  setFrozenMaterials,
-  setFrozenMaterialsStatus,
-} from "../services/wagerMaterialsService";
+import { inventory } from "../services/availableMaterials";
 import { MoveDelivery } from "./moveDelivery";
 import { readInviteWagersViaApi } from "../services/inviteWagersApi";
 import { getProfileByLoginIdViaApi } from "../services/profileApi";
 import type { WagerClientDependencies } from "./wagerClient";
-import { rocksMiningService } from "../services/rocksMiningService";
 import { sessionAuth } from "../session/sessionAuth";
 import {
   peekInitialIdentity,
@@ -95,26 +86,13 @@ import {
 import { transition, transitionToHome } from "../session/sessionTransitionPort";
 const wager: Pick<
   WagerClientDependencies,
-  | "wagerStore"
-  | "materialStore"
-  | "api"
-  | "createWagerChannel"
-  | "createFrozenPoller"
+  "wagerStore" | "api" | "createWagerChannel" | "createFrozenPoller"
 > = {
   wagerStore: {
     getWagerState,
     setCurrentWagerMatch,
     setWagerState,
     syncCurrentWagerMatchState,
-  },
-  materialStore: {
-    applyFrozenMaterialsDelta,
-    computeAvailableMaterials,
-    getFrozenMaterials,
-    getFrozenMaterialsStatus,
-    onInventoryOpen,
-    setFrozenMaterials,
-    setFrozenMaterialsStatus,
   },
   api: {
     sendWagerProposalViaApi,
@@ -130,7 +108,7 @@ export const browserServices = {
   MoveDelivery,
   getProfileByLoginIdViaApi,
   createInviteViaApi,
-  rocksMiningService,
+  inventory,
   InviteMetadataChannel,
   InviteReactionChannel,
   MatchSyncChannel,

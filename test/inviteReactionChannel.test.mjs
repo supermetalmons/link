@@ -507,8 +507,10 @@ test("the actual session auth callback tears down participant and spectator reso
     const connection = createTestConnection(dependencies);
     const live = activateTestMatch(connection, reactionContext(canWrite));
     const wager = connection["wagerClient"];
-    const pendingMutations = wager["pendingWagerMutations"];
-    pendingMutations.add({});
+    const finish = wager["beginWagerSnapshotMutation"](
+      required(connection.getActiveContextSnapshot()),
+    );
+    const generation = wager["wagerSnapshotGeneration"];
     live.startReactions();
     const [timerId, timer] = required(timers.entries().next().value);
     timers.delete(timerId);
@@ -537,8 +539,9 @@ test("the actual session auth callback tears down participant and spectator reso
     assert.equal(listeners.size, shared ? 4 : 3);
     sessionAuth.emit(newUser);
     assert.equal(signal.aborted, true);
-    assert.equal(pendingMutations.size, 0);
-    assert.equal(wager["wagerSnapshotGeneration"], 1);
+    finish();
+    assert.equal(wager["reconciliation"], null);
+    assert.equal(wager["wagerSnapshotGeneration"], generation + 1);
     assert.equal(presentationSignal.aborted, true);
     assert.equal(required(captured.socket).closes, 1);
     assert.equal(required(captured.socket).onmessage, null);

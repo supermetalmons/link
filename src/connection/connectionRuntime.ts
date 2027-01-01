@@ -1,3 +1,4 @@
+import type { MiningRead } from "../island/miningRevision";
 import { withLatestRatings } from "../utils/playerRatings";
 import {
   classifyGameReadFailure,
@@ -39,7 +40,6 @@ import type {
   RemoveWaitingNavigationGameResult,
 } from "./connectionModels";
 import { withAutomatchOperationLock } from "./automatchOperationLock";
-import { setFrozenMaterials } from "../services/wagerMaterialsService";
 import { mineRockViaApi } from "../services/miningApi";
 import { withdrawEventPrizeViaApi } from "../services/eventPrizeApi";
 import {
@@ -73,7 +73,7 @@ import { resetNftCache } from "../services/nftCache";
 import { resetPlayerMetadataCaches } from "../utils/playerMetadataCache";
 import { resetLeaderboardCache } from "../ui/leaderboardCache";
 import type { RouteState } from "../navigation/routeState";
-import type { MineRockResponse } from "@mons/shared/mining";
+import type { MiningResult } from "../island/miningConnectionPort";
 import {
   getApprovedRematchIndices,
   getLatestApprovedRematchIndex,
@@ -516,7 +516,6 @@ export class Connection {
       getWagerFeed: () => this.live?.transport.socket.feed("wagers"),
       getSessionEpoch: () => this.sessionEpoch,
       getSameProfilePlayerUid: () => this.sameProfilePlayerUid,
-      getProfileId: () => this.services.storage.getProfileId(""),
       requireWritableContext: (expectedMatchId, reason) =>
         this.live?.board.resultPendingOrApplied
           ? null
@@ -537,7 +536,7 @@ export class Connection {
         else this.services.decrementLifecycleCounter("connectionObservers");
       },
       ...this.services.wager,
-      mining: this.services.rocksMiningService,
+      inventory: this.services.inventory,
       pendingProfileHydration: () => {
         const pending = this.sameProfileHydrationRequest;
         return pending &&
@@ -546,8 +545,8 @@ export class Connection {
           ? pending.done
           : undefined;
       },
-      readSettlementProfile: (uid, current) =>
-        this.getPlayerProfileWithRetry(uid, current),
+      readSettlementProfile: (uid, current, beforeSend) =>
+        this.getPlayerProfileWithRetry(uid, current, beforeSend),
       onInitialWagers: this.services.didReceiveInitialWagers,
       onReloadRequired: () =>
         showNotificationBanner(
@@ -608,10 +607,10 @@ export class Connection {
     return this.wagerClient.declineWagerProposal();
   }
 
-  public acceptWagerProposal(): Promise<
-    WagerProposalAcceptResponse | { ok: false }
-  > {
-    return this.wagerClient.acceptWagerProposal();
+  public acceptWagerProposal(
+    maxCount: number,
+  ): Promise<WagerProposalAcceptResponse | { ok: false }> {
+    return this.wagerClient.acceptWagerProposal(maxCount);
   }
 
   public setWagerViewMatchId(matchId: string | null): void {
@@ -1056,13 +1055,12 @@ export class Connection {
     this.detachFromMatchSession();
     this.detachFromProfileSession();
     this.pendingInviteCreation = null;
-    this.services.rocksMiningService.resetProfileMiningState();
+    this.services.inventory.resetProfile();
     const ensResolver = await import("../utils/ensResolver");
     resetNftCache();
     resetPlayerMetadataCaches();
     ensResolver.resetEnsCache();
     resetLeaderboardCache();
-    setFrozenMaterials(null, "idle");
     if (authSignOutError) {
       throw authSignOutError;
     }
@@ -1096,8 +1094,11 @@ export class Connection {
     this.eventClient.reset();
   }
 
-  public getProfileByLoginId(loginId: string): Promise<PlayerProfile> {
-    return this.profileClient.getProfileByLoginId(loginId);
+  public getProfileByLoginId(
+    loginId: string,
+    beforeSend?: () => void,
+  ): Promise<PlayerProfile> {
+    return this.profileClient.getProfileByLoginId(loginId, beforeSend);
   }
 
   public getProfileById(profileId: string): Promise<PlayerProfile | null> {
@@ -1113,8 +1114,13 @@ export class Connection {
   private getPlayerProfileWithRetry(
     loginId: string,
     isCurrent: () => boolean,
+    onAttempt?: () => void,
   ): Promise<PlayerProfile | null> {
-    return this.profileClient.getPlayerProfileWithRetry(loginId, isCurrent);
+    return this.profileClient.getPlayerProfileWithRetry(
+      loginId,
+      isCurrent,
+      onAttempt,
+    );
   }
 
   public getLeaderboard(
@@ -1328,10 +1334,32 @@ export class Connection {
   public async mineRock(
     date: string,
     materials: PlayerMiningMaterials,
-  ): Promise<MineRockResponse> {
+    beforeRefresh: () => void,
+  ): Promise<MiningResult> {
     try {
-      await this.ensureAuthenticated();
-      return mineRockViaApi({ date, materials }, this.getAuthApiToken);
+      const user = this.auth.currentUser;
+      const profileId = this.getLocalProfileId();
+      if (!user || !profileId) throw new Error("mining-profile-unavailable");
+      const token = createUserBoundAuthTokenProvider(user, () =>
+        !this.auth.isStoppedForLogout && this.getLocalProfileId() === profileId
+          ? this.auth.currentUser
+          : null,
+      );
+      const result = await mineRockViaApi({ date, materials }, token);
+      token.assertCurrentUser();
+      if (result.ok || result.reason !== "date-not-advanced") return result;
+      beforeRefresh();
+      const profile = await this.services
+        .getProfileByLoginIdViaApi(user.uid, token, beforeRefresh)
+        .catch(() => null);
+      token.assertCurrentUser();
+      if (
+        profile?.id === profileId &&
+        profile.mining?.lastRockDate &&
+        profile.mining.lastRockDate >= date
+      )
+        return { ...result, refreshed: profile.mining };
+      return result;
     } catch (error) {
       this.services.console.error("Error mining rock:", error);
       throw error;
@@ -2139,12 +2167,13 @@ export class Connection {
     const canUseInitialIdentity =
       reuseInitialIdentity && initialUser?.uid === uid;
     const verifiedIdAtStart = this.currentVerifiedProfile?.id;
+    let miningReadRevision: MiningRead | undefined;
     let fromLookup = false;
     let canApplyProfile = () => true;
     const loadProfile = async (): Promise<PlayerProfile | null> => {
       const profileId = this.getLocalProfileId();
       const mine =
-        profileId && this.services.rocksMiningService.getPendingMine(profileId);
+        profileId && this.services.inventory.getPendingMine(profileId);
       if (mine) {
         await mine;
         canApplyProfile = () =>
@@ -2165,6 +2194,7 @@ export class Connection {
                   result.read();
                   return true;
                 };
+                miningReadRevision = result.miningReadRevision;
                 return identity.profile;
               }
             }
@@ -2186,7 +2216,9 @@ export class Connection {
       }
       if (!isHydrationActive()) return null;
       fromLookup = true;
-      return this.getPlayerProfileWithRetry(uid, isHydrationActive);
+      return this.getPlayerProfileWithRetry(uid, isHydrationActive, () => {
+        miningReadRevision = this.services.inventory.beginRead();
+      });
     };
     request.done = loadProfile()
       .then((profile) => {
@@ -2218,6 +2250,8 @@ export class Connection {
             profile,
           );
         }
+        if (miningReadRevision !== undefined)
+          this.services.inventory.hydrate(profile, miningReadRevision);
         this.services.didGetPlayerProfile(
           withLatestRatings(profile),
           uid,

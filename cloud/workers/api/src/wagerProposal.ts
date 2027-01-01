@@ -37,6 +37,7 @@ import { resolveInviteActor } from "./inviteAccess.ts";
 import { isRegisteredMatch } from "./inviteMatchPolicy.ts";
 import { ensureWagerAgreementLineageReady } from "./wagerAgreementLineage.ts";
 import { observeProposalWrite } from "./wagerProposalWrite.ts";
+import type { ProposalInput } from "./wagerProposalPlan.ts";
 import {
   getLoginProfileId,
   requireProfileOwnershipSnapshot,
@@ -56,6 +57,7 @@ export type WagerProposalDependencies = {
   createCriticalPhaseSignal?: () => AbortSignal;
   mutationLocks: GameSessionMutationLockStore;
   now?: () => number;
+  onPlayerResolved?: (playerUid: string) => void;
   wait?: (milliseconds: number) => Promise<void>;
 };
 
@@ -248,14 +250,6 @@ async function runWagerMutationWithLease<T>(
   throw new Error("wager-mutation-unavailable");
 }
 
-type ProposalInput =
-  | {
-      kind: "send";
-      material: WagerProposalSendRequest["material"];
-      count: number;
-    }
-  | { kind: "accept" };
-
 async function placeProposal(
   identity: RequestIdentity,
   key: WagerKey,
@@ -283,6 +277,7 @@ async function placeProposal(
       if ("ok" in participants) return participants;
       const { playerUid, opponentUid, playerProfileId, opponentProfileId } =
         participants;
+      dependencies.onPlayerResolved?.(playerUid);
       const now = dependencies.now || Date.now;
       const [operationId, snapshot] = await Promise.all([
         createOperationId(
@@ -440,19 +435,23 @@ export async function sendWagerProposal(
   };
 }
 
-export function acceptWagerProposal(
+export async function acceptWagerProposal(
   identity: RequestIdentity,
-  { inviteId, matchId }: WagerProposalAcceptRequest,
+  { inviteId, matchId, maxCount }: WagerProposalAcceptRequest,
   repository: WagerWriteRepository,
   dependencies: WagerProposalDependencies,
 ): Promise<WagerProposalAcceptResponse> {
-  return placeProposal(
+  const result = await placeProposal(
     identity,
     { inviteId, matchId },
-    { kind: "accept" },
+    { kind: "accept", ...(maxCount !== undefined && { maxCount }) },
     repository,
     dependencies,
   );
+  // Another tab may have accepted a larger amount first.
+  if (result.ok && maxCount !== undefined && result.count > maxCount)
+    return { ok: false, reason: "proposal-unavailable" };
+  return result;
 }
 
 export async function removeWagerProposal(
@@ -501,6 +500,7 @@ async function removeWagerProposalUnlocked(
   if ("ok" in participants) {
     return participants;
   }
+  dependencies.onPlayerResolved?.(participants.playerUid);
   const proposalUid =
     action === "cancel" ? participants.playerUid : participants.opponentUid;
   const opponentUid =

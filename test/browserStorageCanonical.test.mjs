@@ -341,6 +341,22 @@ test("storage failures propagate except the muted preference fallback", () => {
   }
 });
 
+test("only switching profiles clears the previous player's mining cache", () => {
+  const previous = { dust: 8, slime: 0, gum: 0, metal: 0, ice: 0 };
+  storage.setProfileId("first");
+  storage.setMiningLastRockDate("2026-12-31");
+  storage.setMiningMaterials(previous);
+  storage.setProfileId("first");
+  assert.equal(storage.getMiningLastRockDate(null), "2026-12-31");
+  assert.deepEqual(
+    storage.getMiningMaterials({ ...previous, dust: 0 }),
+    previous,
+  );
+  storage.setProfileId("second");
+  assert.equal(raw("playerMiningLastRockDate"), undefined);
+  assert.equal(raw("playerMiningMaterials"), undefined);
+});
+
 test("mining material cache requires a complete numeric map and retains the existing fallback", () => {
   const fallback = { dust: 0, slime: 0, gum: 0, metal: 0, ice: 0 };
   const valid = { ...fallback, dust: 5 };

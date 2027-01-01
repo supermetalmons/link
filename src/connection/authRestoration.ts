@@ -163,6 +163,7 @@ export function createAuthRestoration({
           if (identity.ok) {
             if (identity.profile) {
               applyVerifiedProfile(identity.profile, uid, {
+                miningReadRevision: initialIdentity.miningReadRevision,
                 deferPresentationCache: true,
               });
               setAuthStatus("authenticated");

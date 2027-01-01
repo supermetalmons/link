@@ -59,7 +59,10 @@ export function handleLoginSuccess(res: AuthProfileResponse): boolean {
       )
     : [];
   profile.isTutorialCompleted = res.tutorialCompleted === true;
-  applyVerifiedProfile(hydrateLoginProfile(res, profile), res.uid);
+  const login = hydrateLoginProfile(res, profile);
+  applyVerifiedProfile(login.profile, res.uid, {
+    miningReadRevision: login.miningReadRevision,
+  });
 
   notifyOtherTabsAboutSignIn(profileId, res.uid);
   clearPendingLogoutWipeAfterSignIn();

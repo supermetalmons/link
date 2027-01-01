@@ -1,3 +1,5 @@
+import { confirmBalance } from "./fixtures/inventory.ts";
+import { nextMiningRevision } from "../src/island/miningRevision.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -27,7 +29,7 @@ Object.defineProperty(globalThis, "localStorage", {
   },
 });
 
-const { readAvailableMaterials, subscribeAvailableMaterials } =
+const { inventory, readAvailableMaterials, subscribeAvailableMaterials } =
   await import("../src/services/availableMaterials.ts");
 const { rocksMiningService } =
   await import("../src/services/rocksMiningService.ts");
@@ -44,15 +46,6 @@ const { createAuthRestoration } =
   await import("../src/connection/authRestoration.ts");
 const { createInitialIdentityBootstrap } =
   await import("../src/services/initialIdentityBootstrap.ts");
-const { syncOwnProfileMiningState, flushPendingOwnProfileMiningState } =
-  await import("../src/services/ownProfileMiningHydration.ts");
-const materialStore = await import("../src/services/wagerMaterialsService.ts");
-const {
-  applyFrozenMaterialsDelta,
-  resetWagerMaterialsState,
-  setFrozenMaterials,
-  setFrozenMaterialsStatus,
-} = materialStore;
 const { storage } = await import("../src/utils/storage.ts");
 const { InviteWagersApiError } =
   await import("../src/services/inviteWagersApi.ts");
@@ -66,6 +59,13 @@ const mining = (dust = 0) => ({
   lastRockDate: null,
   materials: materials(dust),
 });
+/** @param {import("@mons/shared/mining").MiningSnapshot} value */
+function receiveMining(value) {
+  inventory.hydrate(
+    { id: inventory.getProfileId(), mining: value },
+    nextMiningRevision(),
+  );
+}
 const profile = (dust = 0) =>
   canonicalProfile({ id: "profile-a", mining: mining(dust) });
 /** @type {import("@mons/shared/invite-wagers").PublicMatchWagerState} */
@@ -113,8 +113,8 @@ const proposed = {
 test.beforeEach(() => {
   storedValues.clear();
   storage.setProfileId("profile-a");
-  rocksMiningService.setFromServer(mining(10), { persist: false });
-  resetWagerMaterialsState();
+  inventory.resetProfile();
+  receiveMining(mining(10));
 });
 
 test.after(() => {
@@ -131,13 +131,13 @@ test("reads current availability and distinguishes unknown from confirmed zero r
     frozenMaterialsStatus: "idle",
     hasConfirmedSnapshot: false,
   });
-  setFrozenMaterials(materials(), "ready");
+  confirmBalance(inventory, materials());
   const confirmed = readAvailableMaterials();
   assert.equal(confirmed.hasConfirmedSnapshot, true);
   assert.equal(confirmed.frozenMaterialsStatus, "ready");
   confirmed.availableMaterials.dust = 100;
   assert.equal(readAvailableMaterials().availableMaterials.dust, 10);
-  setFrozenMaterials(materials(15), "ready");
+  confirmBalance(inventory, materials(15));
   assert.equal(readAvailableMaterials().availableMaterials.dust, 0);
 });
 
@@ -157,11 +157,9 @@ function balanceHarness(initialWagers = {}) {
     visibilityChanged: () => {},
     online: () => {},
   };
-  rocksMiningService.setFromServer(mining(state.total));
+  receiveMining(mining(state.total));
   const h = createWagerClientHarness({
-    mining: rocksMiningService,
-    materialStore,
-    getProfileId: () => storage.getProfileId(""),
+    inventory,
     isVisible: () => state.visible,
     addWakeListener: (listener) => {
       wakeListeners.add(listener);
@@ -234,7 +232,6 @@ function balanceHarness(initialWagers = {}) {
     h.session.activeContext = null;
     h.client.observeMiningFrozen(null);
     h.client.resetMatch();
-    resetWagerMaterialsState();
   };
   const reconnect = () => {
     const context = required(h.session.activeContext);
@@ -349,74 +346,154 @@ for (const phase of ["proposed", "settling", "settled", "refreshed"]) {
   });
 }
 
-for (const action of ["send", "cancel", "accept"]) {
-  for (const phase of ["in flight", "acknowledged", "refreshed"]) {
-    test(`home confirms the balance after ${action} when leaving at ${phase}`, async (t) => {
-      const h = balanceHarness();
-      t.after(h.stop);
-      h.state.held = action === "cancel" ? 4 : 1;
-      await h.tick();
-      const gate = deferred();
-      const started = deferred();
-      const update = async () => {
-        started.resolve();
-        await gate.promise;
-        h.state.held = action === "cancel" ? 1 : 4;
-        h.state.revision++;
-        return { ok: true, count: 3 };
-      };
-      const api = h.dependencies.api;
-      const read = t.mock.method(api, "readWagerFrozenViaApi");
-      t.mock.method(api, "sendWagerProposalViaApi", update);
-      t.mock.method(api, "cancelWagerProposalViaApi", update);
-      t.mock.method(api, "acceptWagerProposalViaApi", update);
-      if (action === "cancel") h.observe({ finished: proposed }, 2);
-      if (action === "accept")
-        h.observe(
-          {
-            finished: {
-              ...proposed,
-              proposals: { opponent: required(proposed.proposals.actor) },
-              proposedBy: { opponent: true },
+for (const paired of [true, false]) {
+  for (const action of ["send", "cancel", "accept"]) {
+    for (const phase of ["in flight", "acknowledged", "refreshed"]) {
+      test(`home confirms the balance after ${action} when leaving at ${phase} (${paired ? "paired" : "legacy"} receipt)`, async (t) => {
+        const h = balanceHarness();
+        t.after(h.stop);
+        h.state.held = action === "cancel" ? 4 : 1;
+        await h.tick();
+        const gate = deferred();
+        const started = deferred();
+        const update = async () => {
+          started.resolve();
+          await gate.promise;
+          h.state.held = action === "cancel" ? 1 : 4;
+          h.state.revision++;
+          return {
+            ok: true,
+            ...(action !== "cancel" && { count: 3 }),
+            ...(paired && {
+              balance: {
+                ok: true,
+                playerUid: "actor",
+                revision: h.state.revision,
+                frozen: materials(h.state.held),
+                inventory: {
+                  profileId: h.state.profileId,
+                  mining: mining(h.state.total),
+                },
+              },
+            }),
+          };
+        };
+        const api = h.dependencies.api;
+        const read = t.mock.method(api, "readWagerFrozenViaApi");
+        t.mock.method(api, "sendWagerProposalViaApi", update);
+        t.mock.method(api, "cancelWagerProposalViaApi", update);
+        t.mock.method(api, "acceptWagerProposalViaApi", update);
+        if (action === "cancel") h.observe({ finished: proposed }, 2);
+        if (action === "accept")
+          h.observe(
+            {
+              finished: {
+                ...proposed,
+                proposals: { opponent: required(proposed.proposals.actor) },
+                proposedBy: { opponent: true },
+              },
             },
-          },
-          2,
-        );
-      const mutation =
-        action === "send"
-          ? h.client.sendWagerProposal("dust", 3)
-          : action === "cancel"
-            ? h.client.cancelWagerProposal()
-            : h.client.acceptWagerProposal();
-      await started.promise;
-      const expected = action === "cancel" ? 7 : 4;
-      if (phase === "in flight") {
-        h.leave();
+            2,
+          );
+        const mutation =
+          action === "send"
+            ? h.client.sendWagerProposal("dust", 3)
+            : action === "cancel"
+              ? h.client.cancelWagerProposal()
+              : h.client.acceptWagerProposal(3);
+        await started.promise;
+        const expected = action === "cancel" ? 7 : 4;
+        if (phase === "in flight") {
+          h.leave();
+          await flush();
+          assert.equal(read.mock.callCount(), 0);
+        }
+        gate.resolve();
+        const result = await mutation;
+        if (phase !== "in flight") {
+          assert.equal(result.ok, true);
+          if (phase === "refreshed") await h.tick();
+          h.leave();
+          assert.equal(
+            readAvailableMaterials().availableMaterials.dust,
+            !paired && action === "cancel" && phase === "acknowledged"
+              ? 4
+              : expected,
+          );
+        }
         await flush();
-        assert.equal(read.mock.callCount(), 0);
-      }
-      gate.resolve();
-      const result = await mutation;
-      if (phase !== "in flight") {
-        assert.equal(result.ok, true);
-        if (phase === "refreshed") await h.tick();
-        h.leave();
+        assert.deepEqual(readAvailableMaterials(), {
+          availableMaterials: materials(expected),
+          hasConfirmedSnapshot: false,
+          frozenMaterialsStatus: "idle",
+        });
         assert.equal(
-          readAvailableMaterials().availableMaterials.dust,
-          expected,
+          read.mock.callCount(),
+          paired && phase === "acknowledged" ? 0 : 1,
         );
-      }
-      await flush();
-      assert.deepEqual(readAvailableMaterials(), {
-        availableMaterials: materials(expected),
-        hasConfirmedSnapshot: false,
-        frozenMaterialsStatus: "idle",
+        assert.equal(h.timers.size, 0);
       });
-      assert.equal(read.mock.callCount(), 1);
-      assert.equal(h.timers.size, 0);
-    });
+    }
   }
 }
+
+test("cancelling in another game keeps home verification pending until the first offer finishes", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  await h.tick();
+  const first = required(h.dependencies.requireWritableContext());
+  const api = h.dependencies.api;
+  const read = t.mock.method(api, "readWagerFrozenViaApi");
+  const release = deferred();
+  api.sendWagerProposalViaApi = async () => {
+    await release.promise;
+    h.state.held = 2;
+    h.state.revision++;
+    return { ok: true, count: 2 };
+  };
+  const sent = h.client.sendWagerProposal("dust", 2);
+  await flush();
+  h.leave();
+  h.session.actorUid = first.actorUid;
+  h.session.activeContext = {
+    ...first,
+    inviteId: "other",
+    matchId: "other",
+    contextId: first.contextId + 1,
+    sessionEpoch: h.session.epoch,
+  };
+  h.client.bindContext(h.session.activeContext);
+  h.client.observeMiningFrozen(first.actorUid);
+  h.observe({ other: proposed });
+  await h.tick();
+  api.cancelWagerProposalViaApi = async () => {
+    h.state.held = 0;
+    return {
+      ok: true,
+      balance: {
+        ok: true,
+        playerUid: first.actorUid,
+        revision: ++h.state.revision,
+        frozen: materials(),
+        inventory: {
+          profileId: h.state.profileId,
+          mining: mining(h.state.total),
+        },
+      },
+    };
+  };
+  assert.equal((await h.client.cancelWagerProposal()).ok, true);
+  await h.tick();
+  h.leave();
+  await flush();
+  assert.equal(read.mock.callCount(), 0);
+  release.resolve();
+  await sent;
+  await flush();
+  assert.equal(readAvailableMaterials().availableMaterials.dust, 6);
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(inventory.pending, null);
+});
 
 for (const replacement of ["linked actor", "new session"]) {
   test(`a pending proposal write only delays balance reads for its owner (${replacement})`, async (t) => {
@@ -513,6 +590,93 @@ const opponentOffer = {
   proposals: { opponent: required(proposed.proposals.actor) },
   proposedBy: { opponent: true },
 };
+
+test("a failed background poll keeps an unchanged verified balance usable", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  await h.tick();
+  const api = h.dependencies.api;
+  const read = t.mock.method(api, "readWagerFrozenViaApi", async () => {
+    throw new Error("offline");
+  });
+  await h.tick();
+  assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+  assert.equal((await h.client.sendWagerProposal("dust", 3)).ok, true);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test("a verified cancellation permits accepting the other offer even if the background poll fails", async (t) => {
+  const h = balanceHarness({
+    finished: {
+      ...proposed,
+      proposals: {
+        ...opponentOffer.proposals,
+        actor: { material: "slime", count: 2, createdAt: 1 },
+      },
+      proposedBy: { actor: true, opponent: true },
+    },
+  });
+  t.after(h.stop);
+  const api = h.dependencies.api;
+  const balance = {
+    ok: /** @type {const} */ (true),
+    playerUid: "actor",
+    revision: 1,
+    frozen: { ...materials(), slime: 2 },
+    inventory: {
+      profileId: h.state.profileId,
+      mining: { lastRockDate: null, materials: { ...materials(8), slime: 2 } },
+    },
+  };
+  api.readWagerFrozenViaApi = async () => balance;
+  await h.tick();
+  api.cancelWagerProposalViaApi = async () => ({
+    ok: true,
+    balance: { ...balance, revision: 2, frozen: materials() },
+  });
+  assert.equal((await h.client.cancelWagerProposal()).ok, true);
+  h.observe({ finished: opponentOffer }, 2);
+  const read = t.mock.method(api, "readWagerFrozenViaApi", async () => {
+    throw new Error("offline");
+  });
+  await h.tick();
+  assert.equal(inventory.pending, null);
+  assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+  const accept = t.mock.method(api, "acceptWagerProposalViaApi");
+  assert.equal((await h.client.acceptWagerProposal(3)).ok, true);
+  assert.equal(accept.mock.callCount(), 1);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+for (const released of [false, true]) {
+  test(`a remote ${released ? "release" : "stake"} needs verification before another wager`, async (t) => {
+    const h = balanceHarness(released ? { finished: proposed } : {});
+    t.after(h.stop);
+    h.state.held = released ? 3 : 0;
+    await h.tick();
+    h.state.held = released ? 0 : 3;
+    h.state.revision++;
+    h.observe({ finished: released ? opponentOffer : proposed }, 2);
+    assert.equal(inventory.read().frozenMaterialsStatus, "updating");
+    const api = h.dependencies.api;
+    const read = api.readWagerFrozenViaApi;
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+    const accept = t.mock.method(api, "acceptWagerProposalViaApi");
+    await assert.rejects(
+      h.client.acceptWagerProposal(3),
+      /wager-balance-unavailable/,
+    );
+    assert.equal(accept.mock.callCount(), 0);
+    api.readWagerFrozenViaApi = read;
+    await h.tick();
+    assert.equal(inventory.read().availableMaterials.dust, released ? 8 : 5);
+    assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+  });
+}
 
 test("an opponent's unaccepted offer requires no home balance refresh", async (t) => {
   const h = balanceHarness();
@@ -643,7 +807,7 @@ test("anonymous games without stakes leave no work for a later profile", async (
   storage.setProfileId("profile-a");
   h.state.profileId = "profile-a";
   h.wake();
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(status.mock.callCount(), 0);
 });
@@ -750,7 +914,7 @@ for (const initial of [settling, opponentOffer]) {
         h.state.revision++;
         return { ok: true, count: 3 };
       };
-      assert.equal((await h.client.acceptWagerProposal()).ok, true);
+      assert.equal((await h.client.acceptWagerProposal(3)).ok, true);
       await h.tick();
       assert.equal(h.client.hasConfirmedSnapshot(), false);
       assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
@@ -765,7 +929,7 @@ for (const initial of [settling, opponentOffer]) {
     assert.equal(balance.mock.callCount(), 1);
     assert.equal(readAvailableMaterials().frozenMaterialsStatus, "updating");
     clock.now += 1_000;
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     await flush();
     assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
     assert.equal(required([...h.timers.values()][0]).ms, 2_000);
@@ -873,7 +1037,7 @@ test("home honors the wager Retry-After across wakes without delaying balance re
   h.wake();
   await flush();
   clock.now += 20_000;
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(status.mock.callCount(), 1);
   assert.equal(balance.mock.callCount(), 3);
@@ -981,7 +1145,7 @@ test("home reconciles overlapping rematch losses and retains an unrelated hold",
     hasConfirmedSnapshot: false,
   });
   storage.setProfileId("profile-b");
-  assert.equal(materialStore.getFrozenMaterials().dust, 0);
+  assert.equal(inventory.read().frozen.dust, 0);
 });
 
 for (const change of ["new session", "different profile", "another match"]) {
@@ -1026,7 +1190,7 @@ for (const change of ["new session", "different profile", "another match"]) {
       h.state.total = 12;
       h.state.held = 2;
       await h.tick();
-    } else rocksMiningService.setFromServer(mining(12));
+    } else receiveMining(mining(12));
     gate.resolve();
     await flush();
     assert.equal(storage.getMiningMaterials(materials()).dust, 12);
@@ -1073,7 +1237,6 @@ test("an optimistic rock date and failed mine preserve a confirmed loss while of
   /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
   const mine = deferred();
   bindMiningConnection({
-    createSessionGuard: () => () => true,
     mineRock: () => mine.promise,
   });
   rocksMiningService.didBreakRock();
@@ -1157,10 +1320,10 @@ for (const paired of [true, false]) {
       assert.equal(storage.getMiningMaterials(materials()).dust, 5);
       assert.equal(h.timers.size, 0);
       assert.equal(h.events.observers, 0);
-      rocksMiningService.setFromServer(mining(6));
+      confirmBalance(inventory, materials(1), mining(6));
       assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
       h.client.resetProfile();
-      assert.equal(materialStore.getFrozenMaterials().dust, 0);
+      assert.equal(inventory.read().frozen.dust, 0);
     });
   }
 }
@@ -1259,16 +1422,14 @@ test("home keeps the newer paired balance when an earlier profile hydrates durin
   t.after(h.stop);
   h.state.held = 0;
   await h.tick();
-  const { nextMiningRevision, recordMiningRead } =
-    await import("../src/island/miningRevision.ts");
   const earlier = profile(8);
-  recordMiningRead(earlier.mining, nextMiningRevision());
+  const readRevision = nextMiningRevision();
   const api = h.dependencies.api;
   const read = api.readWagerFrozenViaApi;
   const balances = t.mock.method(api, "readWagerFrozenViaApi");
   balances.mock.mockImplementationOnce(async (...args) => {
     const snapshot = await read(...args);
-    syncOwnProfileMiningState(earlier);
+    inventory.hydrate(earlier, readRevision);
     return snapshot;
   });
   h.state.total = 5;
@@ -1322,7 +1483,7 @@ test("opening Island retries a confirmed payout after home exhausts automatic re
   h.state.total = 11;
   h.state.held = 1;
   h.state.revision++;
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(readAvailableMaterials().availableMaterials.dust, 10);
   assert.equal(readAvailableMaterials().frozenMaterialsStatus, "idle");
@@ -1383,6 +1544,7 @@ for (const change of [
     await h.tick();
     h.state.paired = false;
     h.state.held = 0;
+    h.state.revision++;
     const gate = deferred();
     let latest = 5;
     const read = t.mock.fn(async () => {
@@ -1410,13 +1572,15 @@ for (const change of [
     if (change === "profile") storage.setProfileId("profile-b");
     if (change === "reset") h.client.resetProfile();
     if (change !== "new inventory")
-      assert.equal(materialStore.getFrozenMaterials().dust, 0);
+      assert.equal(inventory.read().frozen.dust, 0);
     latest = 12;
-    rocksMiningService.setFromServer(mining(latest));
+    if (change === "new inventory")
+      confirmBalance(inventory, materials(), mining(latest));
+    else receiveMining(mining(latest));
     assert.equal(readAvailableMaterials().availableMaterials.dust, 12);
     gate.resolve();
     await flush();
-    assert.equal(rocksMiningService.getSnapshot().materials.dust, 12);
+    assert.equal(inventory.readMining().materials.dust, 12);
     assert.equal(storage.getMiningMaterials(materials()).dust, 12);
     if (change === "new inventory") {
       assert.equal(readAvailableMaterials().availableMaterials.dust, 12);
@@ -1425,6 +1589,53 @@ for (const change of [
       assert.equal(readAvailableMaterials().availableMaterials.dust, 12);
     }
     assert.equal(h.timers.size, 0);
+  });
+}
+
+for (const wake of ["before", "after"]) {
+  test(`resuming ${wake} a cancellation receipt requires a fresh balance even after leaving`, async (t) => {
+    const h = balanceHarness({ finished: proposed });
+    t.after(h.stop);
+    await h.tick();
+    const api = h.dependencies.api;
+    const reply = deferred();
+    api.cancelWagerProposalViaApi = async () => {
+      await reply.promise;
+      return {
+        ok: true,
+        balance: {
+          ok: true,
+          playerUid: "actor",
+          revision: 2,
+          frozen: materials(),
+          inventory: { profileId: h.state.profileId, mining: mining(8) },
+        },
+      };
+    };
+    const cancel = h.client.cancelWagerProposal();
+    await flush();
+    h.state.visible = false;
+    h.state.visibilityChanged();
+    h.state.held = 2;
+    h.state.revision = 3;
+    h.state.visible = true;
+    if (wake === "before") h.state.visibilityChanged();
+    reply.resolve();
+    assert.equal((await cancel).ok, true);
+    h.observe({ finished: { ...proposed, proposals: {} } }, 2);
+    if (wake === "after") h.state.visibilityChanged();
+    t.mock
+      .method(api, "readWagerFrozenViaApi")
+      .mock.mockImplementationOnce(async () => {
+        throw new Error("offline");
+      });
+    await h.tick();
+    assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+    h.leave();
+    inventory.refreshRetainedHolds();
+    await flush();
+    assert.equal(inventory.read().availableMaterials.dust, 6);
+    assert.equal(inventory.pending, null);
   });
 }
 
@@ -1464,7 +1675,7 @@ for (const detached of [false, true]) {
     });
     if (detached) {
       h.leave();
-      materialStore.refreshRetainedHolds();
+      inventory.refreshRetainedHolds();
       await flush();
     } else {
       h.state.online();
@@ -1482,15 +1693,6 @@ for (const detached of [false, true]) {
   });
 }
 
-/** @param {import("../src/connection/browserConnectionServices.ts").ConnectionServices} services */
-function bindMiningServices(services) {
-  Object.assign(services.rocksMiningService, rocksMiningService);
-  services.storage.getProfileId = () => storage.getProfileId("");
-  services.didGetPlayerProfile = (player, _, own) => {
-    if (own) syncOwnProfileMiningState(player);
-  };
-}
-
 /**
  * @param {import("node:test").TestContext} t
  * @param {typeof import("../src/services/profileApi.ts").getProfileByLoginIdViaApi} [getProfileByLoginIdViaApi]
@@ -1500,7 +1702,7 @@ function liveBalanceHarness(t, getProfileByLoginIdViaApi) {
   const timers = new Map();
   const h = inviteSession({
     wagers: {},
-    materialStore,
+    inventory,
     ...(getProfileByLoginIdViaApi && { getProfileByLoginIdViaApi }),
     createFrozenPoller: (options) =>
       new FrozenMaterialsPoller({
@@ -1517,14 +1719,12 @@ function liveBalanceHarness(t, getProfileByLoginIdViaApi) {
   const teardown = () => {
     connection.beginMatchSessionTeardown();
     connection.detachFromMatchSession();
-    resetWagerMaterialsState();
     assert.equal(timers.size, 0);
   };
   t.after(() => {
     teardown();
     connection.detachFromProfileSession();
   });
-  bindMiningServices(h.services);
   const tick = async () => {
     const [handle, callback] = required([...timers][0]);
     timers.delete(handle);
@@ -1577,8 +1777,8 @@ test("a delayed rematch profile cannot undo a paired payout that cleared the las
   assert.equal(requested, true);
   balanceGate.resolve();
   await flush();
-  assert.equal(rocksMiningService.getSnapshot().materials.dust, 5);
-  assert.equal(materialStore.getFrozenMaterials().dust, 0);
+  assert.equal(inventory.readMining().materials.dust, 5);
+  assert.equal(inventory.read().frozen.dust, 0);
   profileGate.resolve();
   await flush();
   assert.ok(
@@ -1587,14 +1787,15 @@ test("a delayed rematch profile cannot undo a paired payout that cleared the las
   assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
   assert.equal(readAvailableMaterials().frozenMaterialsStatus, "ready");
   teardown();
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
   assert.equal(storage.getMiningMaterials(materials()).dust, 5);
   assert.equal(reads, 2);
 
   lookup.mock.mockImplementation(async () => profile(9));
-  syncOwnProfileMiningState(await connection.getProfileByLoginId("host"));
+  const newer = nextMiningRevision();
+  inventory.hydrate(await connection.getProfileByLoginId("host"), newer);
   assert.equal(readAvailableMaterials().availableMaterials.dust, 9);
 });
 
@@ -1630,17 +1831,55 @@ for (const overlap of [false, true]) {
     assert.equal(connection.sendRematchProposal(), true);
     await flush();
     assert.equal(h.context()?.matchId, "invite1");
-    assert.equal(rocksMiningService.getSnapshot().materials.dust, 5);
+    assert.equal(inventory.readMining().materials.dust, 5);
     assert.equal(readAvailableMaterials().availableMaterials.dust, 4);
     assert.equal(readAvailableMaterials().hasConfirmedSnapshot, false);
     gate.resolve();
     await flush();
     teardown();
     assert.equal(readAvailableMaterials().availableMaterials.dust, 4);
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     await flush();
-    assert.equal(materialStore.getFrozenMaterials().dust, 1);
+    assert.equal(inventory.read().frozen.dust, 1);
     assert.deepEqual(new Set(visible), new Set([4]));
+  });
+}
+
+for (const paired of [true, false]) {
+  test(`offsetting payouts require fresh holds before another offer (${paired ? "paired" : "legacy"})`, async (t) => {
+    const h = balanceHarness();
+    t.after(h.stop);
+    h.state.paired = paired;
+    h.state.held = 6;
+    await h.tick();
+    assert.equal(inventory.read().availableMaterials.dust, 2);
+    receiveMining(mining(5));
+    assert.equal(inventory.read().hasConfirmedSnapshot, false);
+    receiveMining(mining(8));
+    assert.equal(inventory.read().hasConfirmedSnapshot, false);
+    assert.notEqual(inventory.read().frozenMaterialsStatus, "ready");
+
+    const api = h.dependencies.api;
+    api.sendWagerProposalViaApi = async ({ count }) => ({ ok: true, count });
+    const send = t.mock.method(api, "sendWagerProposalViaApi");
+    t.mock
+      .method(api, "readWagerFrozenViaApi")
+      .mock.mockImplementationOnce(async () => {
+        throw new Error("offline");
+      });
+    await assert.rejects(
+      h.client.sendWagerProposal("dust", 1),
+      /wager-balance-unavailable/,
+    );
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(inventory.read().availableMaterials.dust, 2);
+    h.state.revision += 2;
+    h.state.held = 0;
+    await h.tick();
+    assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+    assert.equal(inventory.read().availableMaterials.dust, 8);
+    assert.equal((await h.client.sendWagerProposal("dust", 1)).ok, true);
+    assert.equal(send.mock.callCount(), 1);
   });
 }
 
@@ -1651,7 +1890,7 @@ test("a changed profile requires fresh holds before another offer", async (t) =>
   h.state.total = 5;
   h.state.held = 0;
   h.state.revision++;
-  syncOwnProfileMiningState(profile(5));
+  inventory.hydrate(profile(5), nextMiningRevision());
   const api = h.dependencies.api;
   const send = t.mock.method(api, "sendWagerProposalViaApi");
   const read = t.mock.method(api, "readWagerFrozenViaApi");
@@ -1682,7 +1921,8 @@ for (const scenario of [
       total = 8,
       online = true,
       checks = 0;
-    connection["getPlayerProfileWithRetry"] = async (uid) => {
+    connection["getPlayerProfileWithRetry"] = async (uid, _, onAttempt) => {
+      onAttempt?.();
       if (uid === "login") checks++;
       return online ? profile(total) : null;
     };
@@ -1745,7 +1985,6 @@ for (const change of ["session", "profile", "no pending loss"]) {
     h.session.epoch++;
     h.client.observeMiningFrozen(null);
     h.client.resetMatch();
-    resetWagerMaterialsState();
     if (change === "session") {
       h.session.auth.currentUser = {
         ...required(h.session.auth.currentUser),
@@ -1753,7 +1992,7 @@ for (const change of ["session", "profile", "no pending loss"]) {
       };
     }
     if (change === "profile") storage.setProfileId("profile-b");
-    rocksMiningService.setFromServer(mining(6));
+    receiveMining(mining(6));
     h.session.activeContext = {
       ...context,
       contextId: 2,
@@ -1801,7 +2040,7 @@ for (const change of ["link", "session"]) {
     if (change === "link") {
       h.state.profileId = "profile-a";
       storage.setProfileId(h.state.profileId);
-      rocksMiningService.setFromServer(mining(8));
+      receiveMining(mining(8));
       h.state.held = 3;
     } else {
       h.session.auth.currentUser = {
@@ -1864,7 +2103,7 @@ for (const paired of [true, false]) {
       }
       assert.equal(readAvailableMaterials().frozenMaterialsStatus, "ready");
       assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
-      assert.equal(rocksMiningService.getSnapshot().materials.dust, 5);
+      assert.equal(inventory.readMining().materials.dust, 5);
       assert.equal(storage.getMiningMaterials(materials()).dust, 5);
       const writes = t.mock.method(storage, "setMiningMaterials");
       await h.tick();
@@ -1924,7 +2163,7 @@ for (const home of [false, true]) {
     assert.equal(writes.mock.callCount(), 1);
     const refresh = async () => {
       if (!home) return h.tick();
-      materialStore.refreshRetainedHolds();
+      inventory.refreshRetainedHolds();
       await flush();
     };
     await refresh();
@@ -1946,7 +2185,7 @@ test("a conflicting profile or unavailable inventory cannot unfreeze a stale bal
     await h.tick();
     assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
     assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
-    assert.equal(rocksMiningService.getSnapshot().materials.dust, 8);
+    assert.equal(inventory.readMining().materials.dust, 8);
   }
   h.state.profileId = "profile-a";
   await h.tick();
@@ -1970,7 +2209,7 @@ test("a replaced session cannot apply the previous poll and recovers on the next
   h.state.held = 0;
   await h.tick();
   assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
-  assert.equal(rocksMiningService.getSnapshot().materials.dust, 8);
+  assert.equal(inventory.readMining().materials.dust, 8);
   h.dependencies.api.readWagerFrozenViaApi = read;
   h.state.total = 5;
   await h.tick();
@@ -1978,47 +2217,152 @@ test("a replaced session cannot apply the previous poll and recovers on the next
   assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
 });
 
-test("a known cancellation needs no fallback inventory lookup", async (t) => {
-  const h = balanceHarness();
+test("a legacy cancellation checks the profile before releasing the stake", async (t) => {
+  const h = balanceHarness({ finished: proposed });
   t.after(h.stop);
   h.state.paired = false;
-  h.observe(
-    {
-      finished: {
-        ...settled,
-        state: "proposed",
-        resolved: null,
-        proposals: { actor: { material: "dust", count: 3, createdAt: 1 } },
-        proposedBy: { actor: true },
-      },
-    },
-    2,
-  );
   await h.tick();
   assert.deepEqual(await h.client.cancelWagerProposal(), { ok: true });
   h.state.revision++;
   h.state.held = 0;
   await h.tick();
-  assert.equal(h.state.reads, 0);
+  assert.equal(h.state.reads, 1);
   assert.equal(readAvailableMaterials().frozenMaterialsStatus, "ready");
   assert.equal(readAvailableMaterials().availableMaterials.dust, 8);
+});
+
+test("a replayed legacy cancellation cannot hide an equal loss in another game", async (t) => {
+  const h = balanceHarness({ finished: proposed });
+  t.after(h.stop);
+  h.state.paired = false;
+  h.state.held = 6;
+  await h.tick();
+  h.state.revision++;
+  h.state.held = 3;
+  await h.tick();
+  assert.equal(inventory.read().availableMaterials.dust, 5);
+  assert.deepEqual(await h.client.cancelWagerProposal(), { ok: true });
+  h.observe({ finished: { ...proposed, proposals: {} } }, 2);
+  t.mock
+    .method(h.dependencies.api, "readWagerFrozenViaApi")
+    .mock.mockImplementationOnce(async () => {
+      throw new Error("offline");
+    });
+  await h.tick();
+  assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+  h.state.total = 5;
+  h.state.revision++;
+  h.state.held = 0;
+  await h.tick();
+  assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+  assert.equal(inventory.read().availableMaterials.dust, 5);
+  assert.equal(storage.getMiningMaterials(materials()).dust, 5);
+});
+
+for (const legacy of [true, false]) {
+  for (const refresh of [false, true]) {
+    test(`the ${legacy ? "legacy" : "actorless"} settlement profile uses the balance after ${refresh ? "401 recovery" : "token acquisition"}`, async (t) => {
+      const { getProfileByLoginIdViaApi } =
+        await import("../src/services/profileApi.ts");
+      let sends = 0;
+      t.mock.method(globalThis, "fetch", async () => {
+        if (++sends === 1 && refresh)
+          return new Response(null, { status: 401 });
+        return Response.json({ ok: true, profile: profile(5) });
+      });
+      /** @param {string} uid @param {() => void} [beforeSend] */
+      const lookup = (uid, beforeSend) =>
+        getProfileByLoginIdViaApi(
+          uid,
+          async (forced) => {
+            if (forced === refresh) receiveMining(mining(8));
+            return "token";
+          },
+          beforeSend,
+        );
+      if (legacy) {
+        let held = 3;
+        const { h, api, tick } = liveBalanceHarness(
+          t,
+          async (uid, _, beforeSend) =>
+            uid === "login" ? lookup(uid, beforeSend) : profile(8),
+        );
+        api.readWagerFrozenViaApi = async ({ playerUid }) => ({
+          ok: true,
+          playerUid,
+          revision: held ? 1 : 2,
+          frozen: materials(held),
+        });
+        await h.connect();
+        await tick();
+        held = 0;
+        await tick();
+        assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+      } else {
+        const h = createWagerClientHarness({
+          inventory,
+          readSettlementProfile: (uid, _, beforeSend) =>
+            lookup(uid, beforeSend),
+        });
+        t.after(h.stop);
+        h.observe({ finished: settled });
+        await flush();
+        assert.equal(h.timers.size, 0);
+      }
+      assert.equal(sends, refresh ? 2 : 1);
+      assert.equal(inventory.readMining().materials.dust, 5);
+      assert.equal(storage.getMiningMaterials(materials()).dust, 5);
+    });
+  }
+}
+
+test("retrying the legacy holds check cannot make an older profile current", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  h.state.paired = false;
+  await h.tick();
+  h.state.total = 5;
+  h.state.held = 0;
+  h.state.revision++;
+  h.dependencies.api.readWagerFrozenViaApi = (
+    await import("../src/services/gameplayApi.ts")
+  ).readWagerFrozenViaApi;
+  let sends = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++sends === 2) {
+      receiveMining(mining(11));
+      return new Response(null, { status: 401 });
+    }
+    return Response.json({
+      ok: true,
+      playerUid: "actor",
+      revision: h.state.revision,
+      frozen: materials(),
+    });
+  });
+  await h.tick();
+  assert.equal(sends, 3);
+  assert.equal(h.state.reads, 1);
+  assert.equal(inventory.readMining().materials.dust, 11);
+  assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
 });
 
 test("an older frozen read cannot replace a newer mining update or release the hold", async (t) => {
   const h = balanceHarness();
   t.after(h.stop);
   await h.tick();
+  h.state.revision++;
   const read = h.dependencies.api.readWagerFrozenViaApi;
   h.dependencies.api.readWagerFrozenViaApi = async (...args) => {
     const snapshot = await read(...args);
-    rocksMiningService.setFromServer(mining(15));
+    confirmBalance(inventory, materials(3), mining(15));
     return snapshot;
   };
   h.state.held = 0;
   h.state.total = 5;
   await h.tick();
   assert.equal(readAvailableMaterials().frozenMaterialsStatus, "unavailable");
-  assert.equal(rocksMiningService.getSnapshot().materials.dust, 15);
+  assert.equal(inventory.readMining().materials.dust, 15);
   assert.equal(readAvailableMaterials().availableMaterials.dust, 12);
   h.dependencies.api.readWagerFrozenViaApi = read;
   h.state.total = 12;
@@ -2033,24 +2377,25 @@ test("delivers mining and reservation changes synchronously with status and conf
   t.after(subscribeAvailableMaterials((snapshot) => changes.push(snapshot)));
   assert.equal(changes.length, 1);
 
-  rocksMiningService.setFromServer(mining(12), { persist: false });
+  receiveMining(mining(12));
   assert.equal(required(changes.at(-1)).availableMaterials.dust, 12);
-  setFrozenMaterials(materials(3), "ready");
+  confirmBalance(inventory, materials(3));
   assert.deepEqual(changes.at(-1), {
     availableMaterials: materials(9),
     frozenMaterialsStatus: "ready",
     hasConfirmedSnapshot: true,
   });
-  setFrozenMaterialsStatus("updating");
-  applyFrozenMaterialsDelta({ dust: 2 });
+  inventory.setStatus("updating");
+  inventory.previewHolds({ dust: 2 });
   assert.deepEqual(changes.at(-1), {
     availableMaterials: materials(7),
     frozenMaterialsStatus: "updating",
     hasConfirmedSnapshot: true,
   });
-  setFrozenMaterialsStatus("unavailable");
+  inventory.setStatus("unavailable");
   assert.equal(required(changes.at(-1)).hasConfirmedSnapshot, true);
-  setFrozenMaterials(null, "loading");
+  inventory.clearWagers();
+  inventory.changeActor("loading");
   assert.deepEqual(changes.at(-1), {
     availableMaterials: materials(12),
     frozenMaterialsStatus: "loading",
@@ -2058,25 +2403,21 @@ test("delivers mining and reservation changes synchronously with status and conf
   });
 });
 
-test("fresh reads and subsequent reservation events include silent mining corrections", (t) => {
+test("publishes the mining total and hold from a paired read exactly once", (t) => {
   /** @type {import("../src/services/availableMaterials.ts").AvailableMaterialsSnapshot[]} */
   const changes = [];
   t.after(subscribeAvailableMaterials((snapshot) => changes.push(snapshot)));
-  rocksMiningService.setFromServer(mining(18), {
-    persist: false,
-    notify: false,
-  });
-  assert.equal(changes.length, 1);
-  assert.equal(readAvailableMaterials().availableMaterials.dust, 18);
-  setFrozenMaterials(materials(4), "ready");
+  confirmBalance(inventory, materials(4), mining(18));
+  assert.equal(changes.length, 2);
+  assert.deepEqual(changes.at(-1), readAvailableMaterials());
   assert.equal(required(changes.at(-1)).availableMaterials.dust, 14);
+  assert.equal(inventory.readMining().materials.dust, 18);
 });
 
 for (const inline of [true, false]) {
   test(`auth retry preserves the newer rematch balance with ${inline ? "an inline identity" : "a fallback identity read"}`, async (t) => {
     const h = createWagerClientHarness({
-      mining: rocksMiningService,
-      getProfileId: () => "profile-a",
+      inventory,
       readSettlementProfile: async () => profile(5),
     });
     t.after(h.stop);
@@ -2100,7 +2441,7 @@ for (const inline of [true, false]) {
       },
     });
     let epoch = 1;
-    const applied = t.mock.fn(syncOwnProfileMiningState);
+    const applied = t.mock.fn(inventory.hydrate);
     const restoration = createAuthRestoration({
       storage,
       connection: {
@@ -2119,7 +2460,11 @@ for (const inline of [true, false]) {
       },
       setAuthState() {},
       didAttemptAuthentication() {},
-      applyVerifiedProfile: (profile) => applied({ ...profile }),
+      applyVerifiedProfile: (profile, _, options) =>
+        applied(
+          structuredClone(profile),
+          required(options?.miningReadRevision),
+        ),
       readInitialIdentity: bootstrap.read,
       repairInitialIdentity: bootstrap.repair,
       consumeInitialIdentity: bootstrap.consume,
@@ -2143,17 +2488,17 @@ for (const inline of [true, false]) {
     );
     await flush();
     epoch++;
-    syncOwnProfileMiningState(profile(8));
+    inventory.hydrate(profile(8), nextMiningRevision());
     h.observe({ earlier: settled });
     await flush();
-    assert.deepEqual(rocksMiningService.getSnapshot(), mining(5));
+    assert.deepEqual(inventory.readMining(), mining(5));
     gate.resolve();
     await flush();
     required(retries.shift())();
     await flush();
     assert.equal(applied.mock.callCount(), 1);
     assert.equal(bootstrap.wasConsumed(user), true);
-    assert.deepEqual(rocksMiningService.getSnapshot(), mining(5));
+    assert.deepEqual(inventory.readMining(), mining(5));
     assert.deepEqual(storage.getMiningMaterials(materials()), materials(5));
     assert.equal(h.timers.size, 0);
   });
@@ -2180,7 +2525,7 @@ test("inventory never regresses across permutations of identity reads, cached re
   for (const order of permutations([1, 2, 3, 4])) {
     for (const delayedProfile of [false, true]) {
       storage.setProfileId("profile-a");
-      rocksMiningService.setFromServer(mining(0));
+      receiveMining(mining(0));
       if (delayedProfile) storage.setProfileId("");
       const reads = [1, 2, 3].map((dust) =>
         createInitialIdentityBootstrap({
@@ -2200,17 +2545,21 @@ test("inventory never regresses across permutations of identity reads, cached re
       for (const value of [...order, ...order]) {
         if (value === 4) {
           storage.setProfileId("profile-a");
-          if (expected !== 4) rocksMiningService.setFromServer(mining(4));
-          flushPendingOwnProfileMiningState();
+          if (expected !== 4) receiveMining(mining(4));
+          inventory.flushProfile();
         } else {
-          const identity = (await required(reads[value - 1])).read();
+          const read = await required(reads[value - 1]);
+          const identity = read.read();
           assert.ok(identity.ok && identity.profile);
-          syncOwnProfileMiningState({ ...identity.profile });
+          inventory.hydrate(
+            structuredClone(identity.profile),
+            required(read.miningReadRevision),
+          );
         }
         expected = Math.max(expected, value);
         if (storage.getProfileId("")) {
           assert.deepEqual(
-            rocksMiningService.getSnapshot(),
+            inventory.readMining(),
             mining(expected),
             order.join(),
           );
@@ -2246,24 +2595,142 @@ test("read order is scoped to the profile and a reset retires cached reads for t
       throw new Error("unexpected fallback");
     },
   }).read();
-  rocksMiningService.setFromServer(mining(8));
+  receiveMining(mining(8));
   storage.setProfileId("profile-b");
-  assert.deepEqual(rocksMiningService.getSnapshot(), mining(0));
-  const identity = (await pendingIdentity).read();
+  assert.deepEqual(inventory.readMining(), mining(0));
+  const read = await pendingIdentity;
+  const identity = read.read();
   assert.ok(identity.ok && identity.profile);
-  syncOwnProfileMiningState(identity.profile);
-  assert.deepEqual(rocksMiningService.getSnapshot(), mining(7));
+  const cached = identity.profile;
+  inventory.hydrate(cached, required(read.miningReadRevision));
+  assert.deepEqual(inventory.readMining(), mining(7));
+  assert.deepEqual(storage.getMiningMaterials(materials()), materials(7));
   storage.setMiningMaterials(materials(5));
-  rocksMiningService.resetProfileMiningState();
-  syncOwnProfileMiningState(identity.profile);
-  assert.deepEqual(rocksMiningService.getSnapshot(), mining(5));
+  inventory.resetProfile();
+  inventory.hydrate(structuredClone(cached), required(read.miningReadRevision));
+  assert.deepEqual(inventory.readMining(), mining(5));
   assert.deepEqual(storage.getMiningMaterials(materials()), materials(5));
 });
+
+for (const dust of [0, 10]) {
+  test(`a delayed identity read cannot replace the next profile's cache of ${dust} dust`, () => {
+    const read = inventory.beginRead();
+    storage.setProfileId("profile-b");
+    storage.setMiningMaterials(materials(dust));
+    inventory.hydrate({ id: "profile-b", mining: mining(7) }, read);
+    inventory.resetProfile();
+    assert.deepEqual(inventory.readMining(), mining(dust));
+  });
+}
+
+for (const transition of ["returning home", "replacing the session"]) {
+  test(`a pending mine follows its signed-in owner when ${transition}`, async (t) => {
+    const { h, connection, teardown } = liveBalanceHarness(t, async (uid) =>
+      uid === "host" ? profile(0) : canonicalProfile({ id: uid }),
+    );
+    await h.connect();
+    bindMiningConnection(connection);
+    /** @type {PromiseWithResolvers<Response>} */
+    const reply = deferred();
+    const request = t.mock.method(globalThis, "fetch", () => reply.promise);
+    const { date, delta } = rocksMiningService.didBreakRock();
+    assert.deepEqual(delta, materials(1));
+    const pending = required(inventory.getPendingMine("profile-a"));
+    await flush();
+    assert.equal(request.mock.callCount(), 1);
+    assert.match(
+      String(request.mock.calls[0]?.arguments[0]),
+      /\/mining\/rock$/,
+    );
+    const home = transition === "returning home";
+    if (home) teardown();
+    else h.authChange({ uid: "login", sessionId: "replacement" });
+    const reward = { lastRockDate: date, materials: delta };
+    reply.resolve(Response.json({ ok: true, mining: reward }));
+    await pending;
+    const expected = home ? reward : mining(0);
+    assert.deepEqual(inventory.readMining(), expected);
+    assert.deepEqual(
+      storage.getMiningMaterials(materials()),
+      expected.materials,
+    );
+    assert.equal(storage.getMiningLastRockDate(null), expected.lastRockDate);
+    assert.equal(rocksMiningService.shouldShowRock(date), !home);
+  });
+}
+
+for (const offline of [false, true]) {
+  test(`an already mined rock stays hidden after a duplicate and profile refresh (offline=${offline})`, async (t) => {
+    const date = rocksMiningService.formatMiningDate(new Date());
+    const confirmed = { ...mining(7), lastRockDate: date };
+    const refresh = t.mock.fn(async () => {
+      if (offline) throw new Error("offline");
+      return { ...profile(), mining: confirmed };
+    });
+    const { h, connection, teardown } = liveBalanceHarness(t, async (uid) =>
+      uid === "login" ? refresh() : profile(0),
+    );
+    await h.connect();
+    teardown();
+    bindMiningConnection(connection);
+    storage.setMiningLastRockDate(date);
+    storage.setMiningMaterials(confirmed.materials);
+    const send = t.mock.method(globalThis, "fetch", async () =>
+      Response.json({ ok: false, reason: "date-not-advanced" }),
+    );
+    assert.equal(rocksMiningService.shouldShowRock(date), true);
+    rocksMiningService.didBreakRock();
+    await inventory.getPendingMine("profile-a");
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.equal(rocksMiningService.shouldShowRock(date), false);
+    assert.deepEqual(
+      inventory.readMining().materials,
+      offline ? materials(0) : confirmed.materials,
+    );
+    assert.deepEqual(
+      storage.getMiningMaterials(materials()),
+      confirmed.materials,
+    );
+  });
+}
+
+for (const phase of ["before", "during"]) {
+  test(`another tab updates the cache ${phase} a duplicate mine's profile refresh`, async (t) => {
+    const date = rocksMiningService.formatMiningDate(new Date());
+    const confirmed = { ...mining(7), lastRockDate: date };
+    const { h, connection, teardown } = liveBalanceHarness(
+      t,
+      async (uid, _token, beforeSend) => {
+        if (uid !== "login") return profile(8);
+        beforeSend?.();
+        if (phase === "during") storage.setMiningMaterials(materials(12));
+        return { ...profile(), mining: confirmed };
+      },
+    );
+    await h.connect();
+    teardown();
+    bindMiningConnection(connection);
+    t.mock.method(globalThis, "fetch", async () => {
+      storage.setMiningLastRockDate(date);
+      storage.setMiningMaterials(materials(10));
+      return Response.json({ ok: false, reason: "date-not-advanced" });
+    });
+    assert.deepEqual(await rocksMiningService.didBreakRock().drops, []);
+    assert.deepEqual(inventory.readMining(), confirmed);
+    inventory.resetProfile();
+    assert.deepEqual(inventory.readMining(), {
+      lastRockDate: date,
+      materials: materials(phase === "before" ? 7 : 12),
+    });
+  });
+}
 
 test("a reconnect during mining refreshes the linked player after the mine settles", async (t) => {
   let reads = 0;
   let current = profile(8);
   const h = inviteSession({
+    inventory,
     getProfileByLoginIdViaApi: async (uid) => {
       if (uid !== "host") return canonicalProfile({ id: uid });
       reads++;
@@ -2271,13 +2738,11 @@ test("a reconnect during mining refreshes the linked player after the mine settl
     },
   });
   t.after(() => h.instance.detachFromMatchSession());
-  bindMiningServices(h.services);
   await h.connect();
   assert.equal(reads, 1);
   /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
   const mine = deferred();
   bindMiningConnection({
-    createSessionGuard: () => h.instance.createSessionGuard(),
     mineRock: () => mine.promise,
   });
   const { date } = rocksMiningService.didBreakRock();
@@ -2288,7 +2753,7 @@ test("a reconnect during mining refreshes the linked player after the mine settl
   mine.resolve({ ok: true, mining: reward });
   await flush();
   assert.equal(reads, 2);
-  assert.deepEqual(rocksMiningService.getSnapshot(), reward);
+  assert.deepEqual(inventory.readMining(), reward);
   assert.deepEqual(storage.getMiningMaterials(materials()), reward.materials);
 });
 
@@ -2297,7 +2762,6 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
     /** @type {PromiseWithResolvers<import("@mons/shared/mining").MineRockResponse>} */
     const mine = deferred();
     bindMiningConnection({
-      createSessionGuard: () => () => true,
       mineRock: () => mine.promise,
     });
     const waitForMine = change === "pending mine";
@@ -2305,15 +2769,14 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
       ? rocksMiningService.didBreakRock().date
       : rocksMiningService.formatMiningDate(new Date());
     if (change === "same-day correction")
-      rocksMiningService.setFromServer({ ...mining(10), lastRockDate: date });
+      receiveMining({ ...mining(10), lastRockDate: date });
     const reward = { lastRockDate: date, materials: materials(15) };
     const payout = { lastRockDate: date, materials: materials(12) };
     /** @type {PromiseWithResolvers<import("@mons/shared/profiles").PlayerProfile>} */
     const pending = deferred();
     let reads = 0;
     const h = createWagerClientHarness({
-      mining: rocksMiningService,
-      getProfileId: () => "profile-a",
+      inventory,
       readSettlementProfile: async () =>
         ++reads === 1
           ? pending.promise
@@ -2323,8 +2786,7 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
     h.observe({ finished: settled });
     assert.equal(reads, waitForMine ? 0 : 1);
     if (change === "new mine") rocksMiningService.didBreakRock();
-    if (change === "same-day correction")
-      rocksMiningService.setFromServer(reward, { notify: false });
+    if (change === "same-day correction") receiveMining(reward);
     else mine.resolve({ ok: true, mining: reward });
     await flush();
     assert.equal(reads, 1);
@@ -2336,7 +2798,7 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
     );
     await flush();
     if (!waitForMine) {
-      assert.deepEqual(rocksMiningService.getSnapshot(), reward);
+      assert.deepEqual(inventory.readMining(), reward);
       assert.deepEqual(
         storage.getMiningMaterials(materials()),
         reward.materials,
@@ -2347,7 +2809,7 @@ for (const change of ["pending mine", "new mine", "same-day correction"]) {
       await flush();
       assert.equal(reads, 2);
     }
-    assert.deepEqual(rocksMiningService.getSnapshot(), payout);
+    assert.deepEqual(inventory.readMining(), payout);
     assert.deepEqual(storage.getMiningMaterials(materials()), payout.materials);
     assert.equal(h.timers.size, 0);
   });
@@ -2357,10 +2819,9 @@ test("follows profile resets without retaining the previous balance or confirmat
   /** @type {import("../src/services/availableMaterials.ts").AvailableMaterialsSnapshot[]} */
   const changes = [];
   t.after(subscribeAvailableMaterials((snapshot) => changes.push(snapshot)));
-  setFrozenMaterials(materials(4), "ready");
+  confirmBalance(inventory, materials(4));
   storage.setProfileId("");
-  rocksMiningService.resetProfileMiningState();
-  resetWagerMaterialsState();
+  inventory.resetProfile();
   assert.deepEqual(changes.at(-1), {
     availableMaterials: materials(),
     frozenMaterialsStatus: "idle",
@@ -2368,9 +2829,9 @@ test("follows profile resets without retaining the previous balance or confirmat
   });
 
   storage.setProfileId("profile-b");
-  rocksMiningService.resetProfileMiningState();
-  rocksMiningService.setFromServer(mining(2), { persist: false });
-  setFrozenMaterials(materials(), "ready");
+  inventory.resetProfile();
+  receiveMining(mining(2));
+  confirmBalance(inventory, materials());
   assert.deepEqual(changes.at(-1), {
     availableMaterials: materials(2),
     frozenMaterialsStatus: "ready",
@@ -2378,7 +2839,7 @@ test("follows profile resets without retaining the previous balance or confirmat
   });
 });
 
-test("cleans up both subscriptions and can subscribe again with a fresh snapshot", () => {
+test("cleans up the inventory subscription and can subscribe again with a fresh snapshot", () => {
   /** @type {import("../src/services/availableMaterials.ts").AvailableMaterialsSnapshot[]} */
   const oldChanges = [];
   const unsubscribe = subscribeAvailableMaterials((snapshot) =>
@@ -2386,8 +2847,8 @@ test("cleans up both subscriptions and can subscribe again with a fresh snapshot
   );
   unsubscribe();
   unsubscribe();
-  rocksMiningService.setFromServer(mining(7), { persist: false });
-  setFrozenMaterials(materials(3), "ready");
+  receiveMining(mining(7));
+  confirmBalance(inventory, materials(3));
   assert.equal(oldChanges.length, 1);
 
   /** @type {import("../src/services/availableMaterials.ts").AvailableMaterialsSnapshot[]} */
@@ -2407,16 +2868,13 @@ test("rejects malformed server mining snapshots without publishing or replacing 
     { lastRockDate: 123, materials: materials(7) },
   ])
     assert.throws(
-      () =>
-        Reflect.apply(rocksMiningService.setFromServer, rocksMiningService, [
-          value,
-          { persist: false },
-        ]),
+      () => Reflect.apply(receiveMining, undefined, [value]),
       /invalid-mining-snapshot/,
     );
-  assert.deepEqual(rocksMiningService.getSnapshot(), mining(10));
-  rocksMiningService.setFromServer(null, { persist: false });
-  assert.deepEqual(rocksMiningService.getSnapshot(), mining());
+  assert.deepEqual(inventory.readMining(), mining(10));
+  storedValues.clear();
+  inventory.resetProfile();
+  assert.deepEqual(inventory.readMining(), mining());
 });
 
 for (const timing of ["during", "after"]) {
@@ -2485,9 +2943,9 @@ for (const paired of [true, false]) {
     h.wake();
     assert.equal(balance.mock.callCount(), 0);
     h.state.visible = true;
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     h.wake();
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     await flush();
     assert.equal(balance.mock.callCount(), paired ? 1 : 2);
     assert.equal(h.wakeListeners.size, 1);
@@ -2495,12 +2953,12 @@ for (const paired of [true, false]) {
     h.state.held = 0;
     h.state.total = 11;
     h.state.revision++;
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     await flush();
     assert.equal(readAvailableMaterials().availableMaterials.dust, 11);
     assert.equal(h.wakeListeners.size, 0);
     h.wake();
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     await flush();
     assert.equal(balance.mock.callCount(), paired ? 2 : 4);
     assert.equal(status.mock.callCount(), 0);
@@ -2532,7 +2990,7 @@ test("idle holds outlive one payout and stop watching on profile reset", async (
   h.client.resetProfile();
   assert.equal(h.wakeListeners.size, 0);
   storage.setProfileId("other");
-  rocksMiningService.setFromServer(mining(12));
+  receiveMining(mining(12));
   gate.resolve();
   await flush();
   assert.equal(readAvailableMaterials().availableMaterials.dust, 12);
@@ -2562,7 +3020,7 @@ for (const next of ["new attempt", "confirmed", "settling"]) {
     h.publish({ finished: settled }, 4);
     h.leave();
     await flush();
-    assert.equal(rocksMiningService.getSnapshot().materials.dust, 5);
+    assert.equal(inventory.readMining().materials.dust, 5);
     assert.equal(h.wakeListeners.size, 0);
     assert.equal(h.timers.size, 0);
   });
@@ -2646,7 +3104,7 @@ for (const trigger of ["visibility", "online", "inventory"]) {
     }
     h.state.held = 0;
     h.state.revision++;
-    if (trigger === "inventory") materialStore.refreshRetainedHolds();
+    if (trigger === "inventory") inventory.refreshRetainedHolds();
     else h.wake();
     h.wake();
     await flush();
@@ -2809,7 +3267,7 @@ for (const trigger of ["wake", "inventory", "immediate inventory"]) {
     h.state.held = 0;
     h.state.revision++;
     if (trigger === "wake") h.wake();
-    else materialStore.refreshRetainedHolds();
+    else inventory.refreshRetainedHolds();
     await flush();
     assert.equal(readAvailableMaterials().availableMaterials.dust, 8);
     assert.equal(balance.mock.callCount(), 1);
@@ -2844,7 +3302,7 @@ test("a status-only acknowledgement cannot drop an in-flight inventory refresh",
   );
   h.leave();
   await flush();
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(balance.mock.callCount(), 1);
   h.state.held = 0;
@@ -2995,7 +3453,6 @@ for (const [phase, timing] of /** @type {const} */ ([
 
     const total = timing === "before" ? 8 : 5;
     bindMiningConnection({
-      createSessionGuard: () => () => true,
       mineRock: async (date, drops) => ({
         ok: true,
         mining: {
@@ -3006,10 +3463,7 @@ for (const [phase, timing] of /** @type {const} */ ([
     });
     const { date, delta } = rocksMiningService.didBreakRock();
     await flush();
-    assert.equal(
-      rocksMiningService.getSnapshot().materials.dust,
-      total + delta.dust,
-    );
+    assert.equal(inventory.readMining().materials.dust, total + delta.dust);
     const pending = {
       availableMaterials: { ...delta, dust: 4 + delta.dust },
       frozenMaterialsStatus: status,
@@ -3020,7 +3474,7 @@ for (const [phase, timing] of /** @type {const} */ ([
     reads.mock.mockImplementationOnce(async () => {
       throw new Error("offline");
     });
-    materialStore.refreshRetainedHolds();
+    inventory.refreshRetainedHolds();
     await flush();
     assert.deepEqual(readAvailableMaterials(), pending);
 
@@ -3043,7 +3497,7 @@ for (const [phase, timing] of /** @type {const} */ ([
       ...pending,
       frozenMaterialsStatus: "idle",
     });
-    assert.equal(materialStore.getFrozenMaterials().dust, 1);
+    assert.equal(inventory.read().frozen.dust, 1);
     assert.equal(reads.mock.callCount(), 2);
     assert.equal(h.timers.size, 0);
   });
@@ -3059,7 +3513,6 @@ test("entering spectator mode during a mine refreshes the profile after the writ
     return () => epoch === h.session.epoch;
   };
   bindMiningConnection({
-    createSessionGuard,
     mineRock: () => mine.promise,
   });
   const { date } = rocksMiningService.didBreakRock();
@@ -3077,11 +3530,11 @@ test("entering spectator mode during a mine refreshes the profile after the writ
       },
       sessionAuth: h.session.auth,
       getSessionGuard: createSessionGuard,
-      getPendingMine: rocksMiningService.getPendingMine,
+      getPendingMine: inventory.getPendingMine,
       wasInitialIdentityConsumed: () => true,
       peekInitialIdentity: () => null,
       connection: { getProfileByLoginId },
-      syncOwnProfileMiningState,
+      syncOwnProfileMiningState: inventory.hydrate,
     },
     true,
   );
@@ -3090,7 +3543,7 @@ test("entering spectator mode during a mine refreshes the profile after the writ
   mine.resolve({ ok: true, mining: reward });
   await refresh;
   assert.equal(getProfileByLoginId.mock.callCount(), 1);
-  assert.deepEqual(rocksMiningService.getSnapshot(), reward);
+  assert.deepEqual(inventory.readMining(), reward);
   assert.deepEqual(storage.getMiningMaterials(materials()), reward.materials);
 });
 
@@ -3111,23 +3564,53 @@ test("a spectator profile refresh cannot apply a loss to the previous game's ret
     },
     sessionAuth: h.session.auth,
     getSessionGuard: () => () => true,
-    getPendingMine: rocksMiningService.getPendingMine,
+    getPendingMine: inventory.getPendingMine,
     wasInitialIdentityConsumed: () => false,
     peekInitialIdentity: () => null,
     connection: { getProfileByLoginId: async () => profile(5) },
-    syncOwnProfileMiningState,
+    syncOwnProfileMiningState: inventory.hydrate,
   });
-  assert.equal(rocksMiningService.getSnapshot().materials.dust, 5);
+  assert.equal(inventory.readMining().materials.dust, 5);
   assert.equal(readAvailableMaterials().availableMaterials.dust, 4);
   h.state.held = 1;
   h.state.total = 5;
   h.state.revision++;
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(readAvailableMaterials().availableMaterials.dust, 4);
-  assert.equal(materialStore.getFrozenMaterials().dust, 1);
+  assert.equal(inventory.read().frozen.dust, 1);
   h.client.resetProfile();
   assert.equal(readAvailableMaterials().availableMaterials.dust, 5);
+});
+
+test("mining that reveals a payout wakes the idle home balance check once", async (t) => {
+  const h = balanceHarness({ finished: { ...settling, state: "agreed" } });
+  t.after(h.stop);
+  await h.tick();
+  h.leave();
+  inventory.refreshRetainedHolds();
+  await flush();
+  assert.equal(inventory.pending, null);
+  assert.equal(h.timers.size, 0);
+  const mined = { ...mining(12), lastRockDate: "2026-12-31" };
+  const read = t.mock.method(
+    h.dependencies.api,
+    "readWagerFrozenViaApi",
+    async () => ({
+      ok: true,
+      playerUid: "actor",
+      revision: 2,
+      frozen: materials(),
+      inventory: { profileId: h.state.profileId, mining: mined },
+    }),
+  );
+  await inventory.mine(mined.lastRockDate, materials(1), async () => mined);
+  await flush();
+  assert.equal(inventory.read().availableMaterials.dust, 12);
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(inventory.pending, null);
+  assert.equal(h.wakeListeners.size, 0);
+  assert.equal(h.timers.size, 0);
 });
 
 test("a failed Island refresh after mining preserves the offer until release", async (t) => {
@@ -3144,7 +3627,6 @@ test("a failed Island refresh after mining preserves the offer until release", a
     ),
   );
   bindMiningConnection({
-    createSessionGuard: () => () => true,
     mineRock: async (date, drops) => ({
       ok: true,
       mining: {
@@ -3156,20 +3638,20 @@ test("a failed Island refresh after mining preserves the offer until release", a
   const { delta } = rocksMiningService.didBreakRock();
   const reward = { ...delta, dust: 8 + delta.dust };
   await flush();
-  const mined = rocksMiningService.getSnapshot();
+  const mined = inventory.readMining();
   assert.deepEqual(mined.materials, reward);
   const reads = t.mock.method(h.dependencies.api, "readWagerFrozenViaApi");
   reads.mock.mockImplementationOnce(async () => {
     throw new Error("offline");
   });
-  materialStore.refreshRetainedHolds();
+  inventory.refreshRetainedHolds();
   await flush();
   assert.equal(reads.mock.callCount(), 1);
   assert.deepEqual(readAvailableMaterials().availableMaterials, {
     ...delta,
     dust: 5 + delta.dust,
   });
-  assert.deepEqual(new Set(displayed), new Set([5]));
+  assert.deepEqual(new Set(displayed), new Set([5, 5 + delta.dust]));
 
   reads.mock.mockImplementationOnce(async ({ playerUid }) => ({
     ok: true,
@@ -3183,3 +3665,875 @@ test("a failed Island refresh after mining preserves the offer until release", a
   assert.equal(displayed.at(-1), reward.dust);
   assert.equal(h.timers.size, 0);
 });
+
+for (const previous of ["none", "zero", "held"]) {
+  test(`an older holds-only poll cannot certify a profile correction that arrived in flight (prior holds ${previous})`, async (t) => {
+    const h = balanceHarness();
+    t.after(h.stop);
+    h.state.paired = false;
+    if (previous !== "none") {
+      h.state.held = previous === "zero" ? 0 : 3;
+      await h.tick();
+    }
+    h.state.held = 3;
+    const gate = deferred();
+    const api = h.dependencies.api;
+    const read = api.readWagerFrozenViaApi;
+    t.mock
+      .method(api, "readWagerFrozenViaApi")
+      .mock.mockImplementationOnce(async (...args) => {
+        const snapshot = await read(...args);
+        await gate.promise;
+        return snapshot;
+      });
+    /** @type {number[]} */
+    const displayed = [];
+    t.after(
+      subscribeAvailableMaterials((value) =>
+        displayed.push(value.availableMaterials.dust),
+      ),
+    );
+    await h.tick();
+    h.state.total = 5;
+    h.state.held = 0;
+    h.state.revision++;
+    inventory.hydrate(profile(5), nextMiningRevision());
+    gate.resolve();
+    await flush();
+    assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+    assert.equal(inventory.read().hasConfirmedSnapshot, previous === "zero");
+    assert.equal(inventory.read().availableMaterials.dust, 5);
+    await h.tick();
+    assert.equal(inventory.read().hasConfirmedSnapshot, true);
+    assert.equal(inventory.read().frozen.dust, 0);
+    assert.deepEqual(
+      new Set(displayed),
+      new Set(previous === "held" ? [5] : [8, 5]),
+    );
+  });
+}
+
+for (const action of ["send", "accept", "cancel"]) {
+  test(`a replayed ${action} preserves an earlier balance update from another tab when the refresh fails`, async (t) => {
+    const h = balanceHarness(
+      action === "send"
+        ? {}
+        : { finished: action === "accept" ? opponentOffer : proposed },
+    );
+    t.after(h.stop);
+    const unrelated = 2;
+    h.state.held = unrelated + (action === "cancel" ? 3 : 0);
+    await h.tick();
+
+    /** @type {typeof proposed} */
+    const after =
+      action === "send"
+        ? proposed
+        : action === "cancel"
+          ? { ...proposed, proposals: {} }
+          : {
+              ...opponentOffer,
+              state: "agreed",
+              proposals: {},
+              agreed: {
+                ...required(settling.agreed),
+                proposerId: "opponent",
+                accepterId: "actor",
+              },
+            };
+    h.publish({ finished: after }, 2);
+    h.state.held = unrelated + (action === "cancel" ? 0 : 3);
+    h.state.revision++;
+    await h.tick();
+    const expected = materials(h.state.total - h.state.held);
+    assert.deepEqual(inventory.read().availableMaterials, expected);
+
+    const receipt = await (action === "send"
+      ? h.client.sendWagerProposal("dust", 3)
+      : action === "accept"
+        ? h.client.acceptWagerProposal(3)
+        : h.client.cancelWagerProposal());
+    assert.equal(receipt.ok, true);
+    h.observe({ finished: after }, 2);
+    t.mock
+      .method(h.dependencies.api, "readWagerFrozenViaApi")
+      .mock.mockImplementationOnce(async () => {
+        throw new Error("offline");
+      });
+    await h.tick();
+    assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+    assert.equal(inventory.read().frozen.dust, h.state.held);
+    assert.deepEqual(inventory.read().availableMaterials, expected);
+    await h.tick();
+    assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+    assert.deepEqual(inventory.read().availableMaterials, expected);
+  });
+}
+
+for (const held of [2, 3, 4]) {
+  test(`cancelling an offer from another tab before the balance poll preserves ${held} unrelated dust`, async (t) => {
+    const h = balanceHarness();
+    t.after(h.stop);
+    h.state.held = held;
+    await h.tick();
+    h.state.held += 3;
+    h.state.revision++;
+    h.observe({ finished: proposed }, 2);
+    const reply = deferred();
+    h.dependencies.api.cancelWagerProposalViaApi = async () => {
+      await reply.promise;
+      return { ok: true };
+    };
+    const cancellation = h.client.cancelWagerProposal();
+    await flush();
+    assert.equal(inventory.read().frozen.dust, held);
+    reply.resolve();
+    assert.equal((await cancellation).ok, true);
+    h.state.held = held;
+    h.state.revision++;
+    h.observe({ finished: { ...proposed, proposals: {} } }, 3);
+    t.mock
+      .method(h.dependencies.api, "readWagerFrozenViaApi")
+      .mock.mockImplementationOnce(async () => {
+        throw new Error("offline");
+      });
+    await h.tick();
+    assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+    assert.equal(inventory.read().frozen.dust, held);
+    assert.equal(inventory.read().availableMaterials.dust, 8 - held);
+    h.leave();
+    assert.equal(inventory.read().availableMaterials.dust, 8 - held);
+  });
+}
+
+test("an acknowledged offer stays reserved through a failed balance refresh and navigation", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  h.state.held = 1;
+  await h.tick();
+  assert.equal((await h.client.sendWagerProposal("dust", 3)).ok, true);
+  assert.equal(inventory.read().availableMaterials.dust, 4);
+  const balances = t.mock.method(h.dependencies.api, "readWagerFrozenViaApi");
+  balances.mock.mockImplementationOnce(async () => {
+    throw new Error("offline");
+  });
+  /** @type {number[]} */
+  const displayed = [];
+  t.after(
+    subscribeAvailableMaterials((value) =>
+      displayed.push(value.availableMaterials.dust),
+    ),
+  );
+  await h.tick();
+  assert.equal(inventory.read().frozenMaterialsStatus, "unavailable");
+  assert.equal(inventory.read().availableMaterials.dust, 4);
+  h.state.held = 4;
+  h.state.revision++;
+  h.leave();
+  await flush();
+  await h.tick();
+  assert.deepEqual(new Set(displayed), new Set([4]));
+  assert.equal(inventory.read().frozen.dust, 4);
+});
+
+test("the balance poller rejects other actors and older revisions and accepts changes at revision zero", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  const api = h.dependencies.api;
+  const read = api.readWagerFrozenViaApi;
+  for (const [revision, dust, actor, expected] of /** @type {const} */ ([
+    [0, 1, "actor", 1],
+    [0, 2, "actor", 2],
+    [3, 3, "actor", 3],
+    [2, 4, "actor", 3],
+    [4, 4, "other", 3],
+    [4, 0, "actor", 0],
+  ])) {
+    h.state.held = dust;
+    h.state.revision = revision;
+    api.readWagerFrozenViaApi = (_, token, options) =>
+      read({ playerUid: actor }, token, options);
+    await h.tick();
+    assert.equal(inventory.read().frozen.dust, expected);
+    assert.equal(
+      inventory.read().availableMaterials.dust,
+      h.state.total - expected,
+    );
+  }
+});
+
+test("a prior acknowledged offer survives leaving during an unsuccessful cancellation", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  h.state.held = 1;
+  await h.tick();
+  assert.equal((await h.client.sendWagerProposal("dust", 3)).ok, true);
+  h.observe({ finished: proposed }, 2);
+  const api = h.dependencies.api;
+  const read = api.readWagerFrozenViaApi;
+  api.readWagerFrozenViaApi = async () => {
+    throw new Error("offline");
+  };
+  await h.tick();
+  assert.equal(inventory.read().frozen.dust, 4);
+  const cancel = deferred();
+  api.cancelWagerProposalViaApi = async () => {
+    await cancel.promise;
+    return { ok: false, reason: "manual-review-required" };
+  };
+  const response = h.client.cancelWagerProposal();
+  await flush();
+  assert.equal(inventory.read().frozen.dust, 1);
+  h.leave();
+  const onLeave = inventory.read();
+  cancel.resolve();
+  await response;
+  await flush();
+  for (let i = 0; i < 6 && h.timers.size; i++) await h.tick();
+  assert.equal(h.timers.size, 0);
+  assert.equal(onLeave.frozen.dust, 4);
+  assert.equal(inventory.read().availableMaterials.dust, 4);
+  api.readWagerFrozenViaApi = read;
+  h.state.revision++;
+  inventory.refreshRetainedHolds();
+  await flush();
+  assert.equal(inventory.read().availableMaterials.dust, 7);
+});
+
+for (const end of ["refusal", "error", "detach"]) {
+  test(`removing the last optimistic hold applies the latest profile total on ${end}`, async (t) => {
+    const h = balanceHarness();
+    t.after(h.stop);
+    h.state.held = 0;
+    await h.tick();
+    const gate = deferred();
+    const api = h.dependencies.api;
+    api.sendWagerProposalViaApi = async () => {
+      await gate.promise;
+      if (end === "error") throw new Error("offline");
+      return { ok: false, reason: "insufficient-materials" };
+    };
+    const send = h.client.sendWagerProposal("dust", 3);
+    await flush();
+    assert.equal(inventory.read().frozen.dust, 3);
+    receiveMining(mining(5));
+    assert.equal(inventory.read().availableMaterials.dust, 5);
+    /** @type {number[]} */
+    const visible = [];
+    t.after(
+      subscribeAvailableMaterials(({ availableMaterials }) =>
+        visible.push(availableMaterials.dust),
+      ),
+    );
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    if (end === "detach") h.leave();
+    gate.resolve();
+    if (end === "error") await assert.rejects(send, /offline/);
+    else assert.equal((await send).ok, false);
+    await flush();
+    if (end !== "detach") await h.tick();
+    assert.equal(inventory.read().frozen.dust, 0);
+    assert.deepEqual(new Set(visible), new Set([5]));
+    assert.equal(inventory.read().total.dust, 5);
+  });
+}
+
+for (const action of ["cancel", "send", "accept"]) {
+  test(`archive view cannot turn a rejected ${action} into a confirmed hold change`, async (t) => {
+    const current =
+      action === "send"
+        ? {}
+        : { finished: action === "cancel" ? proposed : opponentOffer };
+    const h = balanceHarness({ ...current, earlier: settled });
+    t.after(h.stop);
+    h.state.held = action === "cancel" ? 4 : 1;
+    await h.tick();
+    const gate = deferred();
+    const api = h.dependencies.api;
+    const refuse = async () => {
+      await gate.promise;
+      return /** @type {const} */ ({
+        ok: false,
+        reason: "manual-review-required",
+      });
+    };
+    api.sendWagerProposalViaApi = refuse;
+    api.cancelWagerProposalViaApi = refuse;
+    api.acceptWagerProposalViaApi = refuse;
+    const response =
+      action === "send"
+        ? h.client.sendWagerProposal("dust", 3)
+        : action === "cancel"
+          ? h.client.cancelWagerProposal()
+          : h.client.acceptWagerProposal(3);
+    await flush();
+    assert.notEqual(inventory.read().frozen.dust, h.state.held);
+    h.client.setWagerViewMatchId("earlier");
+    gate.resolve();
+    assert.equal((await response).ok, false);
+    assert.equal(h.dependencies.wagerStore.getWagerState(), settled);
+    assert.equal(inventory.read().frozen.dust, h.state.held);
+    h.client.setWagerViewMatchId(null);
+    assert.deepEqual(
+      h.dependencies.wagerStore.getWagerState(),
+      current.finished ?? null,
+    );
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    assert.equal(inventory.read().frozen.dust, h.state.held);
+  });
+}
+
+for (const phase of ["during backoff", "after retry starts"]) {
+  test(`profile retry orders its result against a balance received ${phase}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const retry = deferred();
+    let attempts = 0;
+    const newer = { ...mining(11), lastRockDate: "2026-12-31" };
+    const { h, api, tick } = liveBalanceHarness(t, async (uid) => {
+      if (uid !== "host") return canonicalProfile({ id: uid });
+      if (++attempts === 1) throw new Error("offline");
+      await retry.promise;
+      return { ...profile(), mining: newer };
+    });
+    api.readWagerFrozenViaApi = async ({ playerUid }) => ({
+      ok: true,
+      playerUid,
+      revision: 1,
+      frozen: materials(),
+      inventory: { profileId: "profile-a", mining: mining(8) },
+    });
+    await h.connect();
+    assert.equal(attempts, 1);
+    if (phase === "during backoff") await tick();
+    t.mock.timers.tick(1000);
+    await flush();
+    assert.equal(attempts, 2);
+    if (phase === "after retry starts") await tick();
+    retry.resolve();
+    await flush();
+    const expected = phase === "during backoff" ? newer : mining(8);
+    assert.deepEqual(inventory.readMining(), expected);
+    assert.deepEqual(inventory.read().availableMaterials, expected.materials);
+    assert.deepEqual(
+      storage.getMiningMaterials(materials()),
+      expected.materials,
+    );
+  });
+}
+
+for (const action of ["send", "accept"]) {
+  test(`a corrected ${action} receipt updates only the live round and its holds while viewing an archive`, async (t) => {
+    const h = balanceHarness({
+      earlier: settled,
+      ...(action === "accept" && { finished: opponentOffer }),
+    });
+    t.after(h.stop);
+    h.state.held = 1;
+    await h.tick();
+    const gate = deferred();
+    const api = h.dependencies.api;
+    const confirm = async () => {
+      await gate.promise;
+      return /** @type {const} */ ({ ok: true, count: 2 });
+    };
+    api.sendWagerProposalViaApi = confirm;
+    api.acceptWagerProposalViaApi = confirm;
+    const response =
+      action === "send"
+        ? h.client.sendWagerProposal("dust", 3)
+        : h.client.acceptWagerProposal(3);
+    await flush();
+    assert.equal(inventory.read().frozen.dust, 4);
+    h.client.setWagerViewMatchId("earlier");
+    gate.resolve();
+    assert.equal((await response).ok, true);
+    assert.equal(h.dependencies.wagerStore.getWagerState(), settled);
+    h.client.setWagerViewMatchId(null);
+    const live = required(h.dependencies.wagerStore.getWagerState());
+    assert.equal(
+      action === "send" ? live.proposals?.actor?.count : live.agreed?.count,
+      2,
+    );
+    assert.equal(inventory.read().frozen.dust, 3);
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    h.leave();
+    assert.equal(inventory.read().availableMaterials.dust, 5);
+  });
+}
+
+for (const failure of [401, 400]) {
+  test(`a fresh profile retry after HTTP ${failure} supersedes the intervening balance`, async (t) => {
+    const { getProfileByLoginIdViaApi } =
+      await import("../src/services/profileApi.ts");
+    const { h } = liveBalanceHarness(t, async (uid, token, onRetry) =>
+      uid === "host"
+        ? getProfileByLoginIdViaApi(uid, token, onRetry)
+        : canonicalProfile({ id: uid }),
+    );
+    let attempts = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      if (++attempts === 1) {
+        confirmBalance(inventory, materials(), mining(8));
+        return Response.json(
+          { ok: false, error: "invalid-argument", message: "invalid-request" },
+          { status: failure },
+        );
+      }
+      return Response.json({ ok: true, profile: profile(11) });
+    });
+    await h.connect();
+    await flush();
+    assert.equal(attempts, 2);
+    assert.equal(inventory.read().availableMaterials.dust, 11);
+    assert.equal(storage.getMiningMaterials(materials()).dust, 11);
+  });
+}
+
+for (const action of [
+  "send",
+  "accept",
+  "replay",
+  "late send receipt",
+  "refused mine",
+  "offline mine",
+  "rehydrated mine",
+]) {
+  test(`an overlapping mine preserves the acknowledged stake through a failed poll and navigation (${action})`, async (t) => {
+    const accepting = action === "accept";
+    const replay = action === "replay";
+    const h = balanceHarness(accepting ? { finished: opponentOffer } : {});
+    t.after(h.stop);
+    const unrelated = accepting ? 3 : 0;
+    h.state.held = replay ? 3 : unrelated;
+    await h.tick();
+
+    const failed = action === "refused mine" || action === "offline mine";
+    const hydrate = action === "rehydrated mine";
+    const gate = deferred();
+    const drops = { ...materials(1), slime: 1 };
+    const mined = {
+      lastRockDate: "2026-12-31",
+      materials: { ...materials(9), slime: 1 },
+    };
+    const startMine = () => {
+      inventory.mine(mined.lastRockDate, drops, async () => {
+        await gate.promise;
+        if (action === "offline mine") throw new Error("offline");
+        return failed ? undefined : mined;
+      });
+      return required(inventory.getPendingMine(h.state.profileId));
+    };
+    const pending = failed || hydrate ? null : startMine();
+    const late = !pending || action === "late send receipt";
+    const api = h.dependencies.api;
+    const balance = {
+      ok: /** @type {const} */ (true),
+      playerUid: "actor",
+      revision: replay ? 1 : 2,
+      frozen: materials(3 + unrelated),
+      inventory: {
+        profileId: h.state.profileId,
+        mining: accepting || late ? mining(8) : mined,
+      },
+    };
+    const reply = async () => {
+      if (late) await (pending ?? startMine());
+      if (hydrate) receiveMining(mined);
+      return { ok: /** @type {const} */ (true), count: 3, balance };
+    };
+    api.sendWagerProposalViaApi = reply;
+    api.acceptWagerProposalViaApi = reply;
+    const command = accepting
+      ? h.client.acceptWagerProposal(3)
+      : h.client.sendWagerProposal("dust", 3);
+    await flush();
+    gate.resolve();
+    assert.equal((await command).ok, true);
+    await pending;
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    const expected = failed
+      ? materials(5)
+      : { ...materials(6 - unrelated), slime: 1 };
+    if (!failed) assert.deepEqual(inventory.readMining(), mined);
+    const total = failed ? materials(8) : mined.materials;
+    assert.deepEqual(inventory.read().total, total);
+    assert.deepEqual(inventory.read().frozen, balance.frozen);
+    assert.deepEqual(readAvailableMaterials().availableMaterials, expected);
+    h.leave();
+    await flush();
+    assert.deepEqual(inventory.read().frozen, balance.frozen);
+    assert.deepEqual(readAvailableMaterials().availableMaterials, expected);
+  });
+}
+
+for (const action of ["read", "send", "accept", "cancel"]) {
+  for (const phase of [
+    "token acquisition",
+    "401 recovery",
+    "response delivery",
+  ]) {
+    if (action === "read" && phase === "response delivery") continue;
+    test(`a wager ${action} applies its holds despite a matching profile refresh during ${phase}`, async (t) => {
+      const refresh = phase === "401 recovery";
+      const h = balanceHarness(
+        action === "accept"
+          ? { finished: opponentOffer }
+          : action === "cancel"
+            ? { finished: proposed }
+            : {},
+      );
+      t.after(h.stop);
+      h.state.held = action === "cancel" ? 3 : 0;
+      await h.tick();
+      const api = h.dependencies.api;
+      const gameplay = await import("../src/services/gameplayApi.ts");
+      api.readWagerFrozenViaApi = gameplay.readWagerFrozenViaApi;
+      api.sendWagerProposalViaApi = gameplay.sendWagerProposalViaApi;
+      api.acceptWagerProposalViaApi = gameplay.acceptWagerProposalViaApi;
+      api.cancelWagerProposalViaApi = gameplay.cancelWagerProposalViaApi;
+      t.mock.method(
+        required(h.session.auth.currentUser),
+        "getIdToken",
+        async (forced = false) => {
+          if (phase !== "response delivery" && forced === refresh)
+            receiveMining(mining(8));
+          return "token";
+        },
+      );
+      const held = action === "cancel" ? 0 : 3;
+      const balance = {
+        ok: true,
+        playerUid: "actor",
+        revision: 2,
+        frozen: materials(held),
+        inventory: { profileId: h.state.profileId, mining: mining(8) },
+      };
+      let sends = 0;
+      /** @type {ReturnType<typeof inventory.beginRead> | undefined} */
+      let delayed;
+      t.mock.method(globalThis, "fetch", async () => {
+        if (++sends === 1 && refresh)
+          return new Response(null, { status: 401 });
+        if (phase === "response delivery") {
+          receiveMining(mining(8));
+          delayed = inventory.beginRead();
+        }
+        return Response.json(
+          action === "read"
+            ? balance
+            : {
+                ok: true,
+                ...(action !== "cancel" && { count: 3 }),
+                balance,
+              },
+        );
+      });
+      if (action === "read") await h.tick();
+      else {
+        const receipt =
+          action === "send"
+            ? await h.client.sendWagerProposal("dust", 3)
+            : action === "accept"
+              ? await h.client.acceptWagerProposal(3)
+              : await h.client.cancelWagerProposal();
+        assert.equal(receipt.ok, true);
+      }
+      assert.equal(sends, refresh ? 2 : 1);
+      if (phase === "response delivery") {
+        inventory.hydrate(profile(11), required(delayed));
+        assert.equal(inventory.readMining().materials.dust, 8);
+      }
+      assert.equal(inventory.read().frozenMaterialsStatus, "ready");
+      assert.equal(inventory.balance?.revision, 2);
+      api.readWagerFrozenViaApi = async () => {
+        throw new Error("offline");
+      };
+      await h.tick();
+      assert.equal(inventory.read().availableMaterials.dust, 8 - held);
+      h.leave();
+      await flush();
+      assert.equal(inventory.read().availableMaterials.dust, 8 - held);
+    });
+  }
+}
+
+for (const action of ["send", "accept", "cancel"]) {
+  test(`the paired ${action} receipt replaces both halves of a replayed balance exactly once`, async (t) => {
+    const h = balanceHarness(
+      action === "send"
+        ? {}
+        : { finished: action === "accept" ? opponentOffer : proposed },
+    );
+    t.after(h.stop);
+    h.state.total = 15;
+    h.state.held = action === "cancel" ? 6 : 3;
+    await h.tick();
+    const frozen = action === "cancel" ? 3 : 6;
+    h.state.held = frozen;
+    h.state.revision++;
+    await h.tick();
+    const gate = deferred();
+    const api = h.dependencies.api;
+    const reply = async () => {
+      await gate.promise;
+      return {
+        ok: /** @type {const} */ (true),
+        count: 3,
+        balance: {
+          ok: /** @type {const} */ (true),
+          playerUid: "actor",
+          revision: h.state.revision,
+          frozen: materials(frozen),
+          inventory: { profileId: h.state.profileId, mining: mining(17) },
+        },
+      };
+    };
+    api.sendWagerProposalViaApi = reply;
+    api.acceptWagerProposalViaApi = reply;
+    api.cancelWagerProposalViaApi = async () => {
+      const { ok, balance } = await reply();
+      return { ok, balance };
+    };
+    const mutation =
+      action === "send"
+        ? h.client.sendWagerProposal("dust", 3)
+        : action === "accept"
+          ? h.client.acceptWagerProposal(3)
+          : h.client.cancelWagerProposal();
+    await flush();
+    /** @type {Array<[number, number]>} */
+    const seen = [];
+    t.after(
+      inventory.subscribe(() => {
+        const value = inventory.read();
+        seen.push([value.total.dust, value.frozen.dust]);
+      }),
+    );
+    gate.resolve();
+    assert.equal((await mutation).ok, true);
+    assert.deepEqual(seen, [[17, frozen]]);
+    assert.equal(storage.getMiningMaterials(materials()).dust, 17);
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    assert.equal(inventory.read().availableMaterials.dust, 17 - frozen);
+    h.leave();
+    assert.equal(inventory.read().availableMaterials.dust, 17 - frozen);
+  });
+}
+
+test("a wager receipt cannot undo another tab's mine seen by an overlapping profile read", async (t) => {
+  const h = balanceHarness();
+  t.after(h.stop);
+  h.state.held = 0;
+  await h.tick();
+  const lookup = inventory.beginRead();
+  const mined = { ...mining(10), lastRockDate: "2026-12-31" };
+  h.dependencies.api.sendWagerProposalViaApi = async () => {
+    inventory.hydrate({ id: h.state.profileId, mining: mined }, lookup);
+    return {
+      ok: true,
+      count: 2,
+      balance: {
+        ok: true,
+        playerUid: "actor",
+        revision: 2,
+        frozen: materials(2),
+        inventory: { profileId: h.state.profileId, mining: mining(8) },
+      },
+    };
+  };
+  assert.equal((await h.client.sendWagerProposal("dust", 2)).ok, true);
+  assert.deepEqual(inventory.readMining(), mined);
+  assert.equal(inventory.pending, "inventory");
+  assert.equal(rocksMiningService.shouldShowRock(mined.lastRockDate), false);
+  confirmBalance(inventory, materials(2), mined);
+  assert.equal(inventory.read().availableMaterials.dust, 8);
+  assert.equal(inventory.pending, null);
+});
+
+for (const change of [
+  "actor",
+  "profile",
+  "session",
+  "revision",
+  "mining",
+  "offsetting payouts",
+  "settlement",
+  "rock date",
+  "reconnect",
+  "poll",
+]) {
+  test(`a late wager receipt cannot replace the current balance after a change of ${change}`, async (t) => {
+    const h = balanceHarness();
+    t.after(h.stop);
+    h.state.revision = 6;
+    h.state.held = 1;
+    await h.tick();
+    const receiptTotal =
+      change === "poll"
+        ? 9
+        : ["offsetting payouts", "settlement", "rock date"].includes(change)
+          ? 8
+          : 100;
+    const response = deferred();
+    const send = t.mock.method(
+      h.dependencies.api,
+      "sendWagerProposalViaApi",
+      async () => {
+        await response.promise;
+        return {
+          ok: true,
+          count: 3,
+          balance: {
+            ok: true,
+            playerUid: change === "actor" ? "other" : "actor",
+            revision: change === "revision" ? 5 : 7,
+            frozen: materials(4),
+            inventory: {
+              profileId: change === "profile" ? "other" : h.state.profileId,
+              mining: mining(receiptTotal),
+            },
+          },
+        };
+      },
+    );
+    const result = h.client.sendWagerProposal("dust", 3);
+    await flush();
+    assert.equal(inventory.read().frozen.dust, 4);
+    if (change === "mining") receiveMining(mining(11));
+    if (change === "offsetting payouts") {
+      receiveMining(mining(5));
+      receiveMining(mining(8));
+    }
+    if (change === "settlement") {
+      receiveMining(mining(8));
+      inventory.requireSync("inventory");
+    }
+    if (change === "rock date")
+      receiveMining({ ...mining(8), lastRockDate: "2026-12-31" });
+    if (change === "poll") confirmBalance(inventory, materials(2), mining(9));
+    if (change === "session") {
+      h.session.auth.currentUser = {
+        ...required(h.session.auth.currentUser),
+        sessionId: "replacement",
+      };
+      h.client.handleAuthChange("login");
+    }
+    if (change === "reconnect") h.reconnect();
+    response.resolve();
+    await result;
+    assert.equal(send.mock.callCount(), 1);
+    const total = change === "mining" ? 11 : change === "poll" ? 9 : 8;
+    assert.equal(inventory.readMining().materials.dust, total);
+    assert.equal(storage.getMiningMaterials(materials()).dust, total);
+    if (change === "rock date")
+      assert.equal(inventory.readMining().lastRockDate, "2026-12-31");
+    if (change === "settlement" || change === "offsetting payouts")
+      assert.equal(inventory.pending, "inventory");
+    assert.equal(
+      inventory.read().frozen.dust,
+      change === "session" ? 0 : change === "poll" ? 2 : 1,
+    );
+  });
+}
+
+for (const balance of [undefined, null]) {
+  test(`accepting dust waits for a balance check after a remote slime offer (balance ${balance})`, async (t) => {
+    const h = balanceHarness();
+    t.after(h.stop);
+    const api = h.dependencies.api;
+    const slime = balance === null ? 1 : 0;
+    api.readWagerFrozenViaApi = async ({ playerUid }) => ({
+      ok: true,
+      playerUid,
+      revision: 1,
+      frozen: { ...materials(), slime },
+      inventory: {
+        profileId: h.state.profileId,
+        mining: {
+          lastRockDate: null,
+          materials: { ...materials(8), slime: 3 },
+        },
+      },
+    });
+    await h.tick();
+    h.observe(
+      {
+        finished: {
+          ...opponentOffer,
+          proposedBy: { actor: true, opponent: true },
+          proposals: {
+            ...opponentOffer.proposals,
+            actor: { material: "slime", count: 2, createdAt: 2 },
+          },
+        },
+      },
+      2,
+    );
+    const read = api.readWagerFrozenViaApi;
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    await assert.rejects(
+      h.client.acceptWagerProposal(3),
+      /wager-balance-unavailable/,
+    );
+    api.readWagerFrozenViaApi = read;
+    await h.tick();
+    const response = deferred();
+    api.acceptWagerProposalViaApi = async () => {
+      await response.promise;
+      return { ok: true, count: 3, ...(balance === null && { balance }) };
+    };
+    const result = h.client.acceptWagerProposal(3);
+    await flush();
+    assert.deepEqual(inventory.read().frozen, { ...materials(3), slime });
+    response.resolve();
+    assert.equal((await result).ok, true);
+    api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    h.leave();
+    await flush();
+    assert.deepEqual(inventory.read().availableMaterials, {
+      ...materials(5),
+      slime: 3 - slime,
+    });
+  });
+
+  test(`a cancellation with an ambiguous receipt preserves other holds (balance ${balance})`, async (t) => {
+    const h = balanceHarness({ finished: proposed });
+    t.after(h.stop);
+    h.state.total = 12;
+    h.state.held = 9;
+    await h.tick();
+    h.state.held = 6;
+    h.state.revision++;
+    await h.tick();
+    h.dependencies.api.cancelWagerProposalViaApi = async () =>
+      balance === undefined ? { ok: true } : { ok: true, balance };
+    assert.equal((await h.client.cancelWagerProposal()).ok, true);
+    assert.equal(inventory.read().frozen.dust, 6);
+    h.dependencies.api.readWagerFrozenViaApi = async () => {
+      throw new Error("offline");
+    };
+    await h.tick();
+    assert.equal(inventory.read().frozen.dust, 6);
+    assert.equal(inventory.read().availableMaterials.dust, 6);
+  });
+}

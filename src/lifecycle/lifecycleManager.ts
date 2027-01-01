@@ -4,8 +4,7 @@ import { resetBoardRuntime } from "../game/board";
 import { connection } from "../connection/connection";
 import { resetWagerStore } from "../game/wagerState";
 import { resetMainGameLoadedState } from "../game/mainGameLoadState";
-import { resetWagerMaterialsState } from "../services/wagerMaterialsService";
-import { resetProfileMiningState } from "../services/rocksMiningService";
+import { inventory } from "../services/availableMaterials";
 import { resetNftCache } from "../services/nftCache";
 import { resetPlayerMetadataCaches } from "../utils/playerMetadataCache";
 import { resetEnsCache } from "../utils/ensResolver";
@@ -40,7 +39,6 @@ export const teardownMatchScope = (nextRouteState?: RouteState) => {
   connection.beginMatchSessionTeardown();
   connection.detachFromMatchSession();
   resetWagerStore();
-  resetWagerMaterialsState();
   resetMainGameLoadedState();
   reportMatchScopeCounterDrift();
   return waitingInviteId;
@@ -48,7 +46,7 @@ export const teardownMatchScope = (nextRouteState?: RouteState) => {
 
 export const teardownProfileScope = () => {
   connection.detachFromProfileSession();
-  resetProfileMiningState();
+  inventory.resetProfile();
   resetNftCache();
   resetPlayerMetadataCaches();
   resetEnsCache();

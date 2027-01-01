@@ -118,7 +118,7 @@ function harness({
 } = {}) {
   /** @type {FixtureData} */
   const data = { ...cachedIdentity, ...stored };
-  /** @type {{ statuses: AuthStatus[], profiles: { profile: import("@mons/shared/profiles").PlayerProfile, uid: string }[], displays: Parameters<typeof import("../src/ui/identity/profileUiPort.ts").updateProfileDisplayName>[], syncs: number, lookups: string[], mining: import("@mons/shared/profiles").PlayerProfile[], flushes: number, attempts: number, unsubscribed: boolean, identities: number, consumedIdentities: number, invalidatedIdentities: number, tutorials: Parameters<typeof import("../src/content/problems.ts").syncTutorialProgress>[], presentationErrors: unknown[] }} */
+  /** @type {{ statuses: AuthStatus[], profiles: { profile: import("@mons/shared/profiles").PlayerProfile, uid: string }[], displays: Parameters<typeof import("../src/ui/identity/profileUiPort.ts").updateProfileDisplayName>[], syncs: number, lookups: string[], mining: Pick<import("@mons/shared/profiles").PlayerProfile, "id" | "mining">[], flushes: number, attempts: number, unsubscribed: boolean, identities: number, consumedIdentities: number, invalidatedIdentities: number, tutorials: Parameters<typeof import("../src/content/problems.ts").syncTutorialProgress>[], presentationErrors: unknown[] }} */
   const events = {
     statuses: [],
     profiles: [],
@@ -359,7 +359,11 @@ function harness({
       events.identities++;
       const user = required(connection.auth.currentUser);
       const identity = await initialIdentity();
-      return { user, read: () => identity };
+      return {
+        user,
+        miningReadRevision: { order: events.identities, baseline: null },
+        read: () => identity,
+      };
     },
     /** @type {typeof import("../src/services/initialIdentityBootstrap.ts").consumeInitialIdentity} */
     consumeInitialIdentity: () => {
@@ -381,7 +385,7 @@ function harness({
       checkApplicationError("flushPendingOwnProfileMiningState");
       events.flushes++;
     },
-    /** @type {typeof import("../src/services/ownProfileMiningHydration.ts").syncOwnProfileMiningState} */
+    /** @type {import("../src/services/inventoryStore.ts").InventoryStore["hydrate"]} */
     syncOwnProfileMiningState: (profile) => {
       checkApplicationError("syncOwnProfileMiningState");
       events.mining.push(profile);

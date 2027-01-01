@@ -1,3 +1,4 @@
+import { nextMiningRevision, type MiningRead } from "../island/miningRevision";
 import type { ProfileAppearance } from "@mons/shared/appearance";
 import type { PlayerProfile } from "./connectionModels";
 import type { connection } from "./connection";
@@ -12,10 +13,7 @@ import type {
   beginVerifiedProfileApplication,
   queueDeferredProfilePresentation,
 } from "./deferredProfilePresentation";
-import type {
-  flushPendingOwnProfileMiningState,
-  syncOwnProfileMiningState,
-} from "../services/ownProfileMiningHydration";
+import type { InventoryStore } from "../services/inventoryStore";
 
 import { formatProfileDisplayName } from "../ui/identity/profileUiPort";
 
@@ -45,8 +43,8 @@ type VerifiedProfileDependencies = {
   updateProfileDisplayName: typeof updateProfileDisplayName;
   beginVerifiedProfileApplication: typeof beginVerifiedProfileApplication;
   queueDeferredProfilePresentation: typeof queueDeferredProfilePresentation;
-  flushPendingOwnProfileMiningState: typeof flushPendingOwnProfileMiningState;
-  syncOwnProfileMiningState: typeof syncOwnProfileMiningState;
+  flushPendingOwnProfileMiningState: InventoryStore["flushProfile"];
+  syncOwnProfileMiningState: InventoryStore["hydrate"];
 };
 
 export function applyVerifiedProfileTo(
@@ -67,10 +65,13 @@ export function applyVerifiedProfileTo(
   uid: string,
   options?: {
     deferPresentationCache?: boolean;
+    miningReadRevision?: MiningRead;
     cacheAppearance?: ProfileAppearance;
   },
 ): void {
   const applicationRevision = beginVerifiedProfileApplication();
+  const miningReadRevision =
+    options?.miningReadRevision ?? nextMiningRevision();
   const user = sessionAuth.currentUser;
   const applyOptional = (apply: () => void): void => {
     try {
@@ -120,7 +121,7 @@ export function applyVerifiedProfileTo(
       connection.getSameProfilePlayerUid() ?? uid,
     ),
   );
-  applyOptional(() => syncOwnProfileMiningState(profile));
+  applyOptional(() => syncOwnProfileMiningState(profile, miningReadRevision));
   applyOptional(flushPendingOwnProfileMiningState);
   updateProfileDisplayName(
     profile.username ?? "",

@@ -8,7 +8,7 @@ import {
   presentationOrder,
 } from "../utils/playerRatings";
 import { getProfileByLoginIdViaApi } from "./profileApi";
-import { nextMiningRevision, recordMiningRead } from "../island/miningRevision";
+import { nextMiningRevision, type MiningRead } from "../island/miningRevision";
 import {
   captureIdentityHydration,
   type IdentityRatingStorage,
@@ -31,6 +31,7 @@ import {
 
 export type InitialIdentityRead = {
   readonly user: SessionUser;
+  readonly miningReadRevision: MiningRead;
   readonly read: () => SessionIdentityBootstrap;
   readonly refreshIfEdited?: () => Promise<void> | undefined;
 };
@@ -120,6 +121,9 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
                 user,
                 () => dependencies.auth.currentUser,
               ),
+              () => {
+                miningRevision = nextMiningRevision();
+              },
             );
           } catch (error) {
             if (
@@ -133,11 +137,11 @@ export function createInitialIdentityBootstrap(dependencies: Dependencies) {
         }
         assertCurrent(user);
         if (value.ok) {
-          recordMiningRead(value.profile?.mining, miningRevision);
           markAuthIdentityReady(value.profile !== null);
         }
         const result: InitialIdentityRead = {
           user,
+          miningReadRevision: miningRevision,
           refreshIfEdited() {
             assertCurrent(user);
             if (!value.ok || !value.profile || !dependencies.lookup) return;

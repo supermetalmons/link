@@ -18,7 +18,6 @@ type MaterialTarget = {
   getBoundingClientRect(): PullRect;
   querySelector(selector: "img"): { getBoundingClientRect(): PullRect } | null;
 };
-type MaterialAmounts = Record<MaterialName, number>;
 type EffectsContainer = { current: HTMLDivElement | null };
 
 function getIslandEffectsContainer(fxContainerRef: EffectsContainer) {
@@ -44,8 +43,7 @@ export function createMaterialCollection<Drop extends MaterialDrop>({
   getHeroRect,
   materialItemRefs,
   fxContainerRef,
-  amountsDecoupledRef,
-  setMaterialAmounts,
+  onCollect,
   playSheetAnimation,
   playCollectionSound,
 }: {
@@ -56,10 +54,7 @@ export function createMaterialCollection<Drop extends MaterialDrop>({
     current: Partial<Record<MaterialName, MaterialTarget | null>>;
   };
   fxContainerRef: EffectsContainer;
-  amountsDecoupledRef: { current: boolean };
-  setMaterialAmounts(
-    update: (previous: MaterialAmounts) => MaterialAmounts,
-  ): void;
+  onCollect(name: MaterialName): void;
   playSheetAnimation: ReturnType<typeof createDudeAnimation>["play"];
   playCollectionSound(): void;
 }) {
@@ -183,19 +178,16 @@ export function createMaterialCollection<Drop extends MaterialDrop>({
       img.style.transform = `translate(${bx - w / 2}px, ${by - h / 2}px) scale(1)`;
       img.style.opacity = `${o}`;
     });
-    if (amountsDecoupledRef.current) {
-      setMaterialAmounts((prev) => ({
-        ...prev,
-        [name]: prev[name] + 1,
-      }));
-    }
   }
 
   function flush() {
     frame = null;
     const pulls = queue;
     queue = [];
-    for (const pull of pulls) pullMaterialToBar(pull);
+    for (const pull of pulls) {
+      onCollect(pull.name);
+      pullMaterialToBar(pull);
+    }
   }
 
   function collect() {

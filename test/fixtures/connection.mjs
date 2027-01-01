@@ -25,7 +25,6 @@ const { Connection } =
  * @typedef {{[K in ChannelName]: new (...args: ConstructorParameters<ConnectionServices[K]>) => Pick<InstanceType<ConnectionServices[K]>, "stop"> & Partial<InstanceType<ConnectionServices[K]>>}} Channels
  * @typedef {Channels & {
  *   sessionAuth: ConnectionAuth,
- *   rocksMiningService: Partial<ConnectionServices["rocksMiningService"]> | import("../../src/connection/wagerClient.ts").WagerClientDependencies["mining"],
  *   storage: Partial<ConnectionServices["storage"]>,
  *   console: Partial<ConnectionServices["console"]>,
  *   window: EventSource & {sessionStorage?: Storage | undefined, location?: Partial<Location>},
@@ -78,9 +77,9 @@ export function createTestSessionAuth(currentUser = null) {
 }
 
 function testWagerServices() {
-  const { wagerStore, materialStore, api } =
+  const { wagerStore, inventory, api } =
     createWagerClientHarness().dependencies;
-  return { wagerStore, materialStore, api };
+  return { wager: { wagerStore, api }, inventory };
 }
 
 /** @param {TestConnectionServices} [overrides] */
@@ -110,7 +109,7 @@ export function createTestConnectionHarness(overrides = {}) {
     setMatchRepairStalled() {},
     profilesForUids: {},
     storage: {},
-    wager: overrides.wager ?? testWagerServices(),
+    ...testWagerServices(),
     setTimer: setTimeout,
     clearTimer: clearTimeout,
     ...overrides,

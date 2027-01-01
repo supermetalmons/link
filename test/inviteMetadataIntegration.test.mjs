@@ -5899,7 +5899,7 @@ test("a deferred result blocks all wager mutations including a submission awaiti
   const results = await Promise.all([
     requested,
     h.instance.sendWagerProposal("dust", 1),
-    h.instance.acceptWagerProposal(),
+    h.instance.acceptWagerProposal(1),
     h.instance.declineWagerProposal(),
     h.instance.cancelWagerProposal(),
   ]);

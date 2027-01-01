@@ -69,7 +69,11 @@ test("initial spectator joins verified identity mining; later entry refreshes ov
   const h = harness({ pending: gate.promise });
   const entering = h.enter(true);
   assert.deepEqual(h.reads, []);
-  gate.resolve({ user: h.user, read: () => ({ ok: true, profile }) });
+  gate.resolve({
+    user: h.user,
+    miningReadRevision: { order: 1, baseline: null },
+    read: () => ({ ok: true, profile }),
+  });
   await entering;
   assert.deepEqual(h.applied, [profile]);
   assert.deepEqual(h.reads, []);
@@ -97,6 +101,7 @@ test("missing, unavailable and invalidated identity fall back to fresh own-profi
     const entering = h.enter(true);
     gate.resolve({
       user: h.user,
+      miningReadRevision: { order: 1, baseline: null },
       read: () => {
         if (value === "invalidated") throw new Error("authentication-changed");
         return value ?? { ok: false, status: 503 };
@@ -156,7 +161,11 @@ test("late spectator identity cannot hydrate after logout, same-UID replacement,
     const h = harness({ pending: gate.promise });
     const entering = h.enter(true);
     change(h);
-    gate.resolve({ user: h.user, read: () => ({ ok: true, profile }) });
+    gate.resolve({
+      user: h.user,
+      miningReadRevision: { order: 1, baseline: null },
+      read: () => ({ ok: true, profile }),
+    });
     await entering;
     assert.deepEqual(h.reads, []);
     assert.deepEqual(h.applied, []);

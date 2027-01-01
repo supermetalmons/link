@@ -79,7 +79,7 @@ function setup(t) {
   const clock = mockFrames(t);
   /** @type {(() => void) | undefined} */
   let walkingStep;
-  let amounts = { dust: 0, gum: 0, ice: 0, slime: 0, metal: 0 };
+  const amounts = { dust: 0, gum: 0, ice: 0, slime: 0, metal: 0 };
   let sounds = 0;
   /** @type {TestNode[]} */
   const effectImages = [];
@@ -103,9 +103,8 @@ function setup(t) {
     materialDropsRef,
     materialItemRefs: { current: { dust: createNode(), ice: createNode() } },
     fxContainerRef,
-    amountsDecoupledRef: { current: true },
-    setMaterialAmounts(update) {
-      amounts = update(amounts);
+    onCollect(name) {
+      amounts[name]++;
     },
     getHeroRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
     getDudeBounds: () => ({ left: 0, top: 0, right: 0.5, bottom: 1 }),

@@ -39,15 +39,14 @@ function harness(load = async () => snapshot()) {
    * @type {import("@mons/shared/wagers").WagerFrozenReadResponse[]}
    */
   const updates = [];
-  /** @type {{ error: unknown, confirmed: Snapshot | null, refreshRequired: boolean }[]} */
-  const errors = [];
+  let ready = false;
   /**
    * @type {AbortSignal[]}
    */
   const signals = [];
   let pending = 0;
   const poller = new FrozenMaterialsPoller({
-    playerUid: "actor",
+    isBalanceReady: () => ready,
     addVisibilityListener(listener) {
       visibilityListener = listener;
       return () => (visibilityListener = null);
@@ -62,11 +61,16 @@ function harness(load = async () => snapshot()) {
     load: async (signal) => {
       signals.push(signal);
       const snapshot = await load(signal);
-      return { snapshot, commit: () => updates.push(snapshot) };
+      return () => {
+        updates.push(snapshot);
+        ready = true;
+      };
     },
-    onPending: () => (pending += 1),
-    onError: (error, confirmed, refreshRequired) =>
-      errors.push({ error, confirmed, refreshRequired }),
+    onPending: () => {
+      pending++;
+      ready = false;
+    },
+    onError: () => {},
     setTimer(callback, delayMs) {
       const id = createTimerHandle();
       timers.set(id, { callback, delayMs });
@@ -77,7 +81,7 @@ function harness(load = async () => snapshot()) {
     poller,
     timers,
     updates,
-    errors,
+    ready: () => ready,
     signals,
     pending: () => pending,
     listenerCount: () =>
@@ -147,10 +151,10 @@ test("keeps the confirmed balance on failures and uses bounded backoff", async (
   failed = true;
   await h.next();
   assert.equal(h.pending(), 1);
-  assert.equal(required(h.errors.at(-1)).refreshRequired, false);
+  assert.equal(h.ready(), true);
   for (const expectedDelay of FROZEN_MATERIALS_BACKOFF_MS) {
     assert.equal(await h.next(), expectedDelay);
-    assert.deepEqual(required(h.errors.at(-1)).confirmed, snapshot());
+    assert.deepEqual(h.updates, [snapshot()]);
   }
   assert.equal(await h.next(), 30_000);
   failed = false;
@@ -172,7 +176,7 @@ test("requires the first authoritative snapshot before sending or accepting", as
     /wager-balance-unavailable/,
   );
   assert.equal(mutations, 0);
-  assert.equal(required(h.errors[0]).confirmed, null);
+  assert.equal(h.ready(), false);
   assert.equal(h.updates.length, 0);
   assert.equal(
     await h.poller.runMutation(async () => "cancelled", {
@@ -291,8 +295,8 @@ test("a failed post-mutation refresh retains confirmed counts and keeps new rese
     /ambiguous-write/,
   );
   assert.equal(await h.next(), 0);
-  assert.deepEqual(required(h.errors.at(-1)).confirmed, snapshot());
-  assert.equal(required(h.errors.at(-1)).refreshRequired, true);
+  assert.deepEqual(h.updates, [snapshot()]);
+  assert.equal(h.ready(), false);
   await assert.rejects(
     h.poller.runMutation(async () => assert.fail("unconfirmed reserve"), {
       requiresSnapshot: true,
@@ -345,28 +349,6 @@ test("ignores old actor/session responses and prevents queued old-context action
   await running;
   await rejection;
   next.poller.stop();
-});
-
-test("rejects actor mismatches and revision regression, while allowing bridge revision zero changes", async () => {
-  const results = [
-    snapshot(0, 1),
-    snapshot(0, 2),
-    snapshot(3, 3),
-    snapshot(2, 4),
-    snapshot(4, 4, "other"),
-    snapshot(4, 0),
-  ];
-  const h = harness(async () => required(results.shift()));
-  for (let index = 0; index < 6; index += 1) await h.next();
-  assert.deepEqual(h.updates, [
-    snapshot(0, 1),
-    snapshot(0, 2),
-    snapshot(3, 3),
-    snapshot(4, 0),
-  ]);
-  assert.equal(h.errors.length, 2);
-  assert.deepEqual(required(h.errors[0]).confirmed, snapshot(3, 3));
-  h.poller.stop();
 });
 
 test("stopping during a request aborts it and rejects its late completion", async () => {

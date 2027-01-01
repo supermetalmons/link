@@ -1,57 +1,7 @@
-import type {
-  PlayerMiningData,
-  PlayerProfile,
-} from "../connection/connectionModels";
+import { nextMiningRevision, type MiningRead } from "./miningRevision.ts";
+import type { PlayerProfile } from "../connection/connectionModels";
 import type { SessionUser } from "../session/sessionAuth";
 import type { InitialIdentityRead } from "../services/initialIdentityBootstrap";
-
-export type ProfileMiningHydrationDecision =
-  | { action: "apply"; mining: PlayerMiningData }
-  | { action: "cache"; profileId: string; mining: PlayerMiningData }
-  | { action: "ignore" };
-
-export type PendingMiningHydrationDecision =
-  | { action: "apply"; mining: PlayerMiningData }
-  | { action: "clear" }
-  | { action: "wait" };
-
-const cloneMiningState = (mining: PlayerMiningData): PlayerMiningData => ({
-  lastRockDate: mining.lastRockDate ?? null,
-  materials: { ...mining.materials },
-});
-
-export const decideProfileMiningHydration = (
-  activeProfileId: string,
-  profile: PlayerProfile,
-): ProfileMiningHydrationDecision => {
-  if (!profile.mining) {
-    return { action: "ignore" };
-  }
-  if (activeProfileId === profile.id) {
-    return { action: "apply", mining: profile.mining };
-  }
-  if (!activeProfileId) {
-    return {
-      action: "cache",
-      profileId: profile.id,
-      mining: cloneMiningState(profile.mining),
-    };
-  }
-  return { action: "ignore" };
-};
-
-export const decidePendingMiningHydration = (
-  activeProfileId: string,
-  pending: { profileId: string; mining: PlayerMiningData } | null,
-): PendingMiningHydrationDecision => {
-  if (!pending || !activeProfileId) {
-    return { action: "wait" };
-  }
-  if (pending.profileId !== activeProfileId) {
-    return { action: "clear" };
-  }
-  return { action: "apply", mining: pending.mining };
-};
 
 interface SpectatorMiningContext {
   storage: Pick<
@@ -60,11 +10,19 @@ interface SpectatorMiningContext {
   >;
   sessionAuth: { readonly currentUser: SessionUser | null };
   getSessionGuard(): () => boolean;
-  getPendingMine(profileId: string): Promise<void> | undefined;
+  getPendingMine(profileId: string): Promise<unknown> | undefined;
   wasInitialIdentityConsumed(user: SessionUser): boolean;
   peekInitialIdentity(user: SessionUser): Promise<InitialIdentityRead> | null;
-  connection: { getProfileByLoginId(loginId: string): Promise<PlayerProfile> };
-  syncOwnProfileMiningState(profile: PlayerProfile): void;
+  connection: {
+    getProfileByLoginId(
+      loginId: string,
+      beforeSend?: () => void,
+    ): Promise<PlayerProfile>;
+  };
+  syncOwnProfileMiningState(
+    profile: PlayerProfile,
+    readRevision: MiningRead,
+  ): void;
 }
 
 export async function refreshSpectatorMining(
@@ -105,7 +63,10 @@ export async function refreshSpectatorMining(
           const identity = result.read();
           if (identity.ok) {
             if (identity.profile?.id === storedProfileId)
-              syncOwnProfileMiningState(identity.profile);
+              syncOwnProfileMiningState(
+                identity.profile,
+                result.miningReadRevision,
+              );
             return;
           }
         }
@@ -113,7 +74,10 @@ export async function refreshSpectatorMining(
     }
   }
   if (!isCurrent()) return;
-  const profile = await connection.getProfileByLoginId(storedLoginId);
+  let readRevision = nextMiningRevision();
+  const profile = await connection.getProfileByLoginId(storedLoginId, () => {
+    readRevision = nextMiningRevision();
+  });
   if (isCurrent() && profile.id === storedProfileId)
-    syncOwnProfileMiningState(profile);
+    syncOwnProfileMiningState(profile, readRevision);
 }

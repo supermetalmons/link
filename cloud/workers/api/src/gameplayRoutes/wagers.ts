@@ -76,13 +76,15 @@ function prepareWagerProposalRequest(context: GameplayRequestContext) {
   return { runtime: () => createWagerProposalRuntime(prepared) };
 }
 
-function normalizeWagerIds(value: { inviteId: string; matchId: string }) {
+function normalizeWagerIds<T extends { inviteId: string; matchId: string }>(
+  value: T,
+) {
   const inviteId = value.inviteId.trim();
   const matchId = value.matchId.trim();
   if (!isSafeRecordKey(inviteId) || !isSafeRecordKey(matchId)) {
     throw invalidRequest();
   }
-  return { inviteId, matchId };
+  return { ...value, inviteId, matchId };
 }
 
 function runWager<T>(
@@ -102,6 +104,44 @@ function runWager<T>(
       });
     },
   );
+}
+
+async function runProposal<T extends { ok: boolean }>(
+  runtime: ReturnType<typeof createWagerProposalRuntime>,
+  command: (
+    repository: WagerWriteRepository,
+    dependencies: WagerProposalDependencies,
+  ) => Promise<T>,
+) {
+  const includeBalance =
+    runtime.pathname !== "/wagers/proposals/decline" &&
+    new URL(runtime.request.url).searchParams.get("inventory") === "1";
+  let playerUid: string | undefined;
+  const receipt = await runWager(runtime, (repository, guard) =>
+    command(repository, {
+      ...runtime.wagerDependencies,
+      assertMutationAllowed: guard,
+      ...(includeBalance && {
+        onPlayerResolved: (uid) => {
+          playerUid = uid;
+        },
+      }),
+    }),
+  );
+  if (!includeBalance || !receipt.ok) return receipt;
+  // A failed read after commit must not turn an accepted command into a retry.
+  if (playerUid) {
+    try {
+      const value = await runtime.reservations.readBalance(
+        playerUid,
+        runtime.identity.uid,
+      );
+      const balance = { ...value, ok: true, playerUid };
+      if (isWagerFrozenReadResponse(balance) && balance.inventory)
+        return { ...receipt, balance };
+    } catch {}
+  }
+  return { ...receipt, balance: null };
 }
 
 export const wagerRoutes = [
@@ -150,19 +190,10 @@ export const wagerRoutes = [
   defineGameplayRoute({
     path: "/wagers/proposals/send",
     prepareRequest: prepareWagerProposalRequest,
-    normalize(value) {
-      return {
-        ...normalizeWagerIds(value),
-        material: value.material,
-        count: value.count,
-      };
-    },
+    normalize: normalizeWagerIds,
     handle: (body, runtime) =>
-      runWager(runtime, (admittedRepository, guard) =>
-        sendWagerProposal(runtime.identity, body, admittedRepository, {
-          ...runtime.wagerDependencies,
-          assertMutationAllowed: guard,
-        }),
+      runProposal(runtime, (repository, dependencies) =>
+        sendWagerProposal(runtime.identity, body, repository, dependencies),
       ),
   }),
   defineGameplayRoute({
@@ -170,11 +201,8 @@ export const wagerRoutes = [
     prepareRequest: prepareWagerProposalRequest,
     normalize: normalizeWagerIds,
     handle: (body, runtime) =>
-      runWager(runtime, (admittedRepository, guard) =>
-        acceptWagerProposal(runtime.identity, body, admittedRepository, {
-          ...runtime.wagerDependencies,
-          assertMutationAllowed: guard,
-        }),
+      runProposal(runtime, (repository, dependencies) =>
+        acceptWagerProposal(runtime.identity, body, repository, dependencies),
       ),
   }),
   defineGameplayRoute({
@@ -182,13 +210,13 @@ export const wagerRoutes = [
     prepareRequest: prepareWagerProposalRequest,
     normalize: normalizeWagerIds,
     handle: (body, runtime) =>
-      runWager(runtime, (admittedRepository, guard) =>
+      runProposal(runtime, (repository, dependencies) =>
         removeWagerProposal(
           runtime.identity,
           body,
           "cancel",
-          admittedRepository,
-          { ...runtime.wagerDependencies, assertMutationAllowed: guard },
+          repository,
+          dependencies,
         ),
       ),
   }),
@@ -197,13 +225,13 @@ export const wagerRoutes = [
     prepareRequest: prepareWagerProposalRequest,
     normalize: normalizeWagerIds,
     handle: (body, runtime) =>
-      runWager(runtime, (admittedRepository, guard) =>
+      runProposal(runtime, (repository, dependencies) =>
         removeWagerProposal(
           runtime.identity,
           body,
           "decline",
-          admittedRepository,
-          { ...runtime.wagerDependencies, assertMutationAllowed: guard },
+          repository,
+          dependencies,
         ),
       ),
   }),

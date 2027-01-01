@@ -179,16 +179,16 @@ function harness({
     usingSharedSocket = true;
     stop() {}
   }
-  const { wagerStore, materialStore, api } =
+  const { wagerStore, inventory, api } =
     createWagerClientHarness().dependencies;
   const fixture = createTestConnectionHarness({
     ...dependencies,
     MoveDelivery: OfflineDelivery,
     InviteReactionChannel: PassiveChannel,
     InviteMetadataChannel: PassiveChannel,
+    inventory,
     wager: {
       wagerStore,
-      materialStore,
       api,
       createWagerChannel: () => ({ stop: noop, requestRefresh: noop }),
     },

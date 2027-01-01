@@ -49,14 +49,16 @@ type RoundCommand = {
   operationId: string;
   now: number;
 };
-export type StakeCommand = RoundCommand & {
-  loginUid: string;
-  playerProfileId: string;
-  opponentProfileId: string;
-} & (
-    | { kind: "send"; material: MiningMaterialName; count: number }
-    | { kind: "accept" }
-  );
+export type ProposalInput =
+  | { kind: "send"; material: MiningMaterialName; count: number }
+  | { kind: "accept"; maxCount?: number };
+
+export type StakeCommand = RoundCommand &
+  ProposalInput & {
+    loginUid: string;
+    playerProfileId: string;
+    opponentProfileId: string;
+  };
 
 export type ProposalCommand =
   | StakeCommand
@@ -334,7 +336,6 @@ export async function planProposal(
     !(await validProposal(key, player))
   )
     throw new WagerReservationLineageError();
-  if (command.kind === "cleanup" || command.kind === "repair") return finish();
   if (command.kind === "remove") {
     const decision = removeProposalDecision(current, {
       proposalUid: playerUid,
@@ -352,6 +353,7 @@ export async function planProposal(
     player.release(player.ids.send, send.operation);
     return finish(decision.value);
   }
+  if (command.kind !== "send" && command.kind !== "accept") return finish();
   if (command.kind === "send" && (own || current?.proposedBy[playerUid]))
     return finish();
   if (!player.ids.adjustment || !opponent.ids.adjustment)
@@ -413,7 +415,7 @@ export async function planProposal(
     const reservation = computeAcceptedReservation(
       frozen,
       material,
-      other.count,
+      Math.min(other.count, command.maxCount ?? other.count),
       own,
       availableTotal,
     );

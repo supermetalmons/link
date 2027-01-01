@@ -1371,9 +1371,14 @@ for (const join of [true, false]) {
             materials: { ...profile.mining.materials, dust: 77 },
           };
           await page.evaluate(async (mining) => {
-            const { rocksMiningService } =
-              await import("/src/services/rocksMiningService.ts");
-            rocksMiningService.setFromServer(mining, { persist: true });
+            const { inventory } =
+              await import("/src/services/availableMaterials.ts");
+            const { nextMiningRevision } =
+              await import("/src/island/miningRevision.ts");
+            inventory.hydrate(
+              { id: inventory.getProfileId(), mining },
+              nextMiningRevision(),
+            );
           }, localMining);
           setAuthoritativeProfile({ ...profile, mining: currentMining });
           const ownLookup = page.waitForRequest(
@@ -1404,9 +1409,9 @@ for (const join of [true, false]) {
           });
           assert.deepEqual(
             await page.evaluate(async () => {
-              const { rocksMiningService } =
-                await import("/src/services/rocksMiningService.ts");
-              return rocksMiningService.getSnapshot();
+              const { inventory } =
+                await import("/src/services/availableMaterials.ts");
+              return inventory.readMining();
             }),
             currentMining,
           );

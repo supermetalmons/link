@@ -6,6 +6,9 @@ import {
 import { rememberServerRating } from "../src/utils/playerRatings.ts";
 import { resetPlayerMetadataCaches } from "../src/utils/playerMetadataCache.ts";
 import { storage } from "../src/utils/storage.ts";
+import { confirmBalance } from "./fixtures/inventory.ts";
+import { createInventoryStore } from "../src/services/inventoryStore.ts";
+import { refreshSpectatorMining } from "../src/island/miningHydration.ts";
 import assert from "node:assert/strict";
 import { registerTypeScriptTestHooks } from "./support/typescriptHooks.mjs";
 import test from "node:test";
@@ -175,19 +178,19 @@ test("a missing profile sync route never retries through the retired alias", asy
   assert.deepEqual(attempts, ["https://api.mons.link/auth/profile/sync"]);
 });
 
-/** @param {import("../src/services/authApi.ts").AuthTokenProvider} [provider] */
-async function verifiedLogin(provider = async () => "session-token") {
-  globalThis.fetch = async () =>
-    jsonResponse({
-      ok: true,
-      uid: "login-1",
-      profileId: "profile-1",
-      username: null,
-      linkedMethods: { apple: true, eth: false, sol: false, x: false },
-      appleLinked: true,
-      ...canonicalAppearance(),
-      opId: "operation-1",
-    });
+const loginResponse = {
+  ok: true,
+  uid: "login-1",
+  profileId: "profile-1",
+  username: null,
+  linkedMethods: { apple: true, eth: false, sol: false, x: false },
+  appleLinked: true,
+  ...canonicalAppearance(),
+  opId: "operation-1",
+};
+
+/** @param {import("../src/services/authApi.ts").AuthTokenProvider} provider */
+async function sendAppleVerification(provider) {
   const result = await verifyAppleTokenViaApi(
     {
       intentId: "intent-apple",
@@ -202,13 +205,123 @@ async function verifiedLogin(provider = async () => "session-token") {
   return result;
 }
 
+/** @param {import("../src/services/authApi.ts").AuthTokenProvider} [provider] */
+function verifiedLogin(provider = async () => "session-token") {
+  globalThis.fetch = async () => jsonResponse(loginResponse);
+  return sendAppleVerification(provider);
+}
+
+for (const path of ["identity", "verification", "spectator lookup"]) {
+  for (const phase of [
+    "token acquisition",
+    "401 recovery",
+    "response delivery",
+  ]) {
+    test(`${path} orders mining against a balance received during ${phase}`, async (t) => {
+      const { createInitialIdentityBootstrap } =
+        await import("../src/services/initialIdentityBootstrap.ts");
+      const { getProfileByLoginIdViaApi } =
+        await import("../src/services/profileApi.ts");
+      const empty = canonicalProfile().mining;
+      const profile = canonicalProfile({
+        id: loginResponse.profileId,
+        mining: { ...empty, materials: { ...empty.materials, dust: 5 } },
+      });
+      let saved = empty;
+      t.mock.method(storage, "getMiningMaterials", () => saved.materials);
+      t.mock.method(storage, "getMiningLastRockDate", () => saved.lastRockDate);
+      const inventory = createInventoryStore({
+        getProfileId: () => profile.id,
+        load: () => saved,
+        save: (value) => {
+          saved = value;
+        },
+      });
+      const poll = () =>
+        confirmBalance(inventory, empty.materials, {
+          ...empty,
+          materials: { ...empty.materials, dust: 8 },
+        });
+      const user = {
+        uid: loginResponse.uid,
+        sessionId: "session",
+        generation: "generation",
+        getIdToken: async () => {
+          if (phase === "token acquisition") poll();
+          return "token";
+        },
+      };
+      let attempts = 0;
+      globalThis.fetch = async () => {
+        attempts++;
+        if (phase === "401 recovery" && attempts === 1) {
+          poll();
+          return jsonResponse({ ok: false }, 401);
+        }
+        if (phase === "response delivery") poll();
+        return jsonResponse(
+          path === "verification"
+            ? { ...loginResponse, mining: profile.mining }
+            : { ok: true, profile },
+        );
+      };
+      if (path === "identity") {
+        const bootstrap = createInitialIdentityBootstrap({
+          auth: {
+            currentUser: user,
+            prepareInitialIdentity: async () => ({
+              user,
+              bootstrap: undefined,
+            }),
+          },
+          read: getIdentityViaApi,
+        });
+        const read = await bootstrap.read();
+        const identity = read.read();
+        assert.ok(identity.ok && identity.profile);
+        inventory.hydrate(identity.profile, read.miningReadRevision);
+        assert.equal(await bootstrap.read(), read);
+      } else if (path === "verification") {
+        const response = await sendAppleVerification(user.getIdToken);
+        const login = hydrateLoginProfile(response, profile);
+        inventory.hydrate(login.profile, login.miningReadRevision);
+        assert.equal(
+          hydrateLoginProfile(response, profile).miningReadRevision,
+          login.miningReadRevision,
+        );
+      } else {
+        await refreshSpectatorMining({
+          storage: {
+            getLoginId: () => user.uid,
+            getProfileId: () => profile.id,
+          },
+          sessionAuth: { currentUser: user },
+          getSessionGuard: () => () => true,
+          getPendingMine: inventory.getPendingMine,
+          wasInitialIdentityConsumed: () => false,
+          peekInitialIdentity: () => null,
+          connection: {
+            getProfileByLoginId: (uid, beforeSend) =>
+              getProfileByLoginIdViaApi(uid, user.getIdToken, beforeSend),
+          },
+          syncOwnProfileMiningState: inventory.hydrate,
+        });
+      }
+      assert.equal(attempts, phase === "401 recovery" ? 2 : 1);
+      const expected = phase === "response delivery" ? 8 : 5;
+      assert.equal(inventory.read().availableMaterials.dust, expected);
+      assert.equal(saved.materials.dust, expected);
+    });
+  }
+}
+
 test("a login response keeps stats confirmed after its request began", async (t) => {
   t.after(resetPlayerMetadataCaches);
   const player = canonicalProfile({ id: "profile-1" });
   const result = await verifiedLogin();
   const confirmed = { ...player, rating: 1611, win: true };
   rememberServerRating(confirmed);
-  assert.deepEqual(hydrateLoginProfile(result, player), confirmed);
+  assert.deepEqual(hydrateLoginProfile(result, player).profile, confirmed);
   assert.equal(result.rating, undefined);
 });
 
@@ -252,7 +365,7 @@ for (const [scenario, keepSaved] of /** @type {const} */ ([
     const result = await verifiedLogin();
     current = saved;
     assert.deepEqual(
-      hydrateLoginProfile(result, player),
+      hydrateLoginProfile(result, player).profile,
       keepSaved ? { ...player, ...saved } : player,
     );
   });

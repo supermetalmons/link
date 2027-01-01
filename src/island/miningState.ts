@@ -1,5 +1,4 @@
 import {
-  cloneMaterials,
   createEmptyMaterials,
   parseMiningMaterials,
 } from "@mons/shared/mining";
@@ -11,15 +10,10 @@ import type {
 
 const ROCK_VARIANT_COUNT = 27;
 
-export const isAnonymousProfile = (profileId: string): boolean =>
-  profileId === "";
+const isAnonymousProfile = (profileId: string): boolean => profileId === "";
 
 export const createEmptyMiningMaterials = (): PlayerMiningMaterials =>
   createEmptyMaterials();
-
-export const cloneMiningMaterials = (
-  source: PlayerMiningMaterials,
-): PlayerMiningMaterials => cloneMaterials(source);
 
 export const loadStoredMiningState = ({
   profileId,

@@ -7,8 +7,8 @@ registerTypeScriptTestHooks();
 const { WagerClient } = await import("../src/connection/wagerClient.ts");
 const { createUserBoundAuthTokenProvider } =
   await import("../src/services/authApi.ts");
-const { computeAvailableMaterials, applyMaterialDeltas } =
-  await import("@mons/shared/mining");
+const { createInventoryStore } =
+  await import("../src/services/inventoryStore.ts");
 
 /**
  * @typedef {import("../src/connection/wagerClient.ts").WagerClientDependencies} WagerDependencies
@@ -17,8 +17,8 @@ const { computeAvailableMaterials, applyMaterialDeltas } =
  * @typedef {import("../src/session/sessionAuth.ts").SessionUser} SessionUser
  * @typedef {import("../src/connection/connectionModels.ts").MatchWagerState} WagerState
  * @typedef {import("../src/connection/connectionModels.ts").PlayerMiningData} MiningData
- * @typedef {ReturnType<WagerDependencies["materialStore"]["getFrozenMaterials"]>} Materials
- * @typedef {ReturnType<WagerDependencies["materialStore"]["getFrozenMaterialsStatus"]>} MaterialsStatus
+ * @typedef {import("@mons/shared/mining").MiningMaterials} Materials
+ * @typedef {import("../src/services/inventoryStore.ts").FrozenMaterialsStatus} MaterialsStatus
  * @typedef {Parameters<NonNullable<WagerDependencies["createWagerChannel"]>>[0]} ChannelOptions
  * @typedef {import("@mons/shared/invite-wagers").InviteWagersSnapshot} WagerSnapshot
  * @typedef {import("../src/connection/inviteWagersChannel.ts").InviteWagersDelivery} WagerDelivery
@@ -81,9 +81,20 @@ export function createWagerClientHarness(overrides = {}) {
   let state = null;
   /** @type {string | null} */
   let selectedMatchId = null;
-  let frozen = { ...emptyMaterials };
-  /** @type {MaterialsStatus} */
-  let frozenStatus = "idle";
+  const inventory = createInventoryStore({
+    getProfileId: () => session.profileId,
+    load: () => ({
+      materials: { ...emptyMaterials, dust: 8 },
+      lastRockDate: null,
+    }),
+    save: (value) => {
+      events.inventory.push(value);
+    },
+  });
+  inventory.subscribe(() => {
+    const { frozen, frozenMaterialsStatus } = inventory.read();
+    events.frozen.push({ materials: frozen, status: frozenMaterialsStatus });
+  });
   /** @type {Map<ReturnType<typeof setTimeout>, { callback: () => void, ms: number }>} */
   const timers = new Map();
   /** @type {WagerDependencies} */
@@ -92,7 +103,6 @@ export function createWagerClientHarness(overrides = {}) {
     getActiveContext: () => session.activeContext,
     getSessionEpoch: () => session.epoch,
     getSameProfilePlayerUid: () => session.actorUid,
-    getProfileId: () => session.profileId,
     requireWritableContext: () =>
       session.activeContext?.canWrite && session.activeContext.actorUid
         ? /** @type {WritableContext} */ (session.activeContext)
@@ -141,44 +151,7 @@ export function createWagerClientHarness(overrides = {}) {
         events.states.push({ matchId, state: value, confirmed });
       },
     },
-    materialStore: {
-      onInventoryOpen: () => () => {},
-      getFrozenMaterials: () => ({ ...frozen }),
-      getFrozenMaterialsStatus: () => frozenStatus,
-      setFrozenMaterials: (value, status = frozenStatus) => {
-        frozen = { ...emptyMaterials, ...value };
-        frozenStatus = status;
-        events.frozen.push({ materials: { ...frozen }, status });
-      },
-      setFrozenMaterialsStatus: (status) => {
-        frozenStatus = status;
-      },
-      applyFrozenMaterialsDelta: (delta) => {
-        frozen = applyMaterialDeltas(frozen, delta);
-        return { ...frozen };
-      },
-      computeAvailableMaterials,
-    },
-    mining: {
-      getRevision: () => events.inventory.length,
-      getInventoryRevision: () => events.inventory.length,
-      hasUnpairedTotal: () => false,
-      getPendingMine: () => undefined,
-      getSnapshot: () => ({
-        materials: { ...emptyMaterials, dust: 8 },
-        lastRockDate: null,
-      }),
-      setFromServer: (value, options) => {
-        if (
-          !value ||
-          (options?.ifRevision !== undefined &&
-            options.ifRevision !== dependencies.mining.getRevision())
-        )
-          return false;
-        events.inventory.push(value);
-        return true;
-      },
-    },
+    inventory,
     api: {
       readInviteWagersViaApi: async (inviteId) => ({
         ok: true,

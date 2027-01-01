@@ -1,6 +1,7 @@
 import { canonicalProfile } from "./fixtures/canonicalData.mjs";
 import { canonicalScoreMatchPair } from "./fixtures/completedMatchPair.mjs";
 import assert from "node:assert/strict";
+import { createEmptyMaterials, sumMaterials } from "@mons/shared/mining";
 import { browserTest as test } from "./support/browserTest.ts";
 import { applicationStorageKey } from "../src/session/applicationDataStorage.ts";
 import {
@@ -157,7 +158,7 @@ function wagerBalanceResponse(profile, dust, revision) {
     ok: true,
     playerUid: hostId,
     revision,
-    frozen: { ...profile.mining.materials, dust },
+    frozen: { ...createEmptyMaterials(), dust },
     inventory: { profileId: profile.id, mining: profile.mining },
   };
 }
@@ -295,7 +296,7 @@ for (const [kind, phase, expectedReads] of /** @type {const} */ ([
           try {
             if (mutation) {
               await page.route(
-                `**/wagers/proposals/${phase}`,
+                `**/wagers/proposals/${phase}?inventory=1`,
                 async (route) => {
                   await publishWagers({
                     revision: 2,
@@ -469,7 +470,7 @@ for (const [kind, phase, expectedReads] of /** @type {const} */ ([
 }
 
 /** @param {string} [proposer] @returns {LoadingOptions} */
-function wagerControlsFixture(proposer) {
+function wagerControlsFixture(proposer, withIsland = false) {
   const host = canonicalProfile({ id: "host-profile", username: "Alice" });
   const guest = canonicalProfile({ id: "guest-profile", username: "Bob" });
   host.mining.materials.dust = 8;
@@ -479,7 +480,7 @@ function wagerControlsFixture(proposer) {
     sessionMode: "restored",
     initialWagers: proposer ? { [inviteId]: offerBy(proposer) } : {},
     beforeNavigate: async (page) => {
-      const headers = await mockWagerPlayer(page, host, false);
+      const headers = await mockWagerPlayer(page, host, withIsland);
       await page.route("**/profiles/lookup", (route) =>
         route.request().postDataJSON().id === guestId
           ? route.fulfill({ headers, json: { ok: true, profile: guest } })
@@ -495,6 +496,411 @@ function wagerControlsFixture(proposer) {
   };
 }
 
+test(
+  "the open wager picker applies a changed total and hold together",
+  { skip: benchmark, timeout: 30_000 },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady }) => {
+        await withinDeadline(coreSocketsReady);
+        await page
+          .getByRole("button", { name: "Voice Reaction", exact: true })
+          .click();
+        await page.getByText("Propose a Wager", { exact: true }).click();
+        const original = page.getByRole("button", { name: "8", exact: true });
+        const amounts = await original.evaluateHandle((button) => {
+          const values = new Set([button.textContent]);
+          const observer = new MutationObserver(() =>
+            values.add(button.textContent),
+          );
+          observer.observe(button, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+          return () => {
+            observer.disconnect();
+            return [...values];
+          };
+        });
+        const latest = canonicalProfile({
+          id: "host-profile",
+          username: "Alice",
+        });
+        latest.mining.materials.dust = 12;
+        await page.route("**/wagers/frozen/read?inventory=1", (route) =>
+          route.fulfill({
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: wagerBalanceResponse(latest, 3, 2),
+          }),
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await page
+          .getByRole("button", { name: "9", exact: true, disabled: false })
+          .waitFor();
+        assert.deepEqual(await amounts.evaluate((collect) => collect()), [
+          "8",
+          "9",
+        ]);
+      },
+      {
+        ...wagerControlsFixture(),
+        initialMatch: { hostMatch: claimedTurn().hostMatch },
+      },
+    );
+  },
+);
+
+for (const cancelledHere of [true, false]) {
+  test(
+    cancelledHere
+      ? "a paired cancellation keeps the displayed partial acceptance usable when polling fails"
+      : "a remote release disables acceptance until the new balance is verified",
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      await fixture(
+        async ({ page, coreSocketsReady, publishWagers }) => {
+          await withinDeadline(coreSocketsReady);
+          const headers = { "Access-Control-Allow-Origin": "*" };
+          const host = canonicalProfile({
+            id: "host-profile",
+            username: "Alice",
+          });
+          host.mining.materials.dust = 8;
+          const offer = offerBy(guestId);
+          present(offer.proposals[guestId]).count = 8;
+          offer.proposedBy[hostId] = true;
+          const update = { revision: 3, wagers: { [inviteId]: offer } };
+          const poll = "**/wagers/frozen/read?inventory=1";
+          const failed = deferred();
+          await page.locator('[data-wager-pile="player"]').last().waitFor();
+          await page.route(poll, async (route) => {
+            await route.abort();
+            failed.resolve();
+          });
+          if (cancelledHere) {
+            await page.route(
+              "**/wagers/proposals/cancel?inventory=1",
+              async (route) => {
+                await publishWagers(update);
+                await route.fulfill({
+                  headers,
+                  json: { ok: true, balance: wagerBalanceResponse(host, 3, 3) },
+                });
+              },
+            );
+            await page.locator('[data-wager-pile="player"]').last().click();
+            await page.getByRole("button", { name: "Cancel Proposal" }).click();
+          } else {
+            await publishWagers(update);
+          }
+          await withinDeadline(failed.promise, 4000);
+          await page.locator('[data-wager-pile="opponent"]').last().click();
+          if (!cancelledHere) {
+            await page
+              .getByRole("button", {
+                name: "Balance unavailable",
+                disabled: true,
+              })
+              .waitFor({ timeout: 4000 });
+            await page
+              .getByRole("button", { name: "Decline", disabled: false })
+              .waitFor();
+            await page.route(poll, (route) =>
+              route.fulfill({
+                headers,
+                json: wagerBalanceResponse(host, 0, 2),
+              }),
+            );
+            await page.evaluate(() =>
+              window.dispatchEvent(new Event("online")),
+            );
+          }
+          const accepted = deferred();
+          const maxCount = cancelledHere ? 5 : 8;
+          await page.route(
+            "**/wagers/proposals/accept?inventory=1",
+            async (route) => {
+              assert.deepEqual(route.request().postDataJSON(), {
+                inviteId,
+                matchId: inviteId,
+                maxCount,
+              });
+              await route.fulfill({
+                headers,
+                json: { ok: true, count: maxCount },
+              });
+              accepted.resolve();
+            },
+          );
+          await page
+            .getByRole("button", {
+              name: cancelledHere ? "Accept (5)" : "Accept",
+              exact: true,
+              disabled: false,
+            })
+            .click({ timeout: 4000 });
+          await withinDeadline(accepted.promise, 4000);
+        },
+        {
+          ...wagerControlsFixture(hostId),
+          initialMatch: { hostMatch: claimedTurn().hostMatch },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "Island marks an offer from another tab unverified until its hold arrives",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady, publishWagers }) => {
+        await withinDeadline(coreSocketsReady);
+        await readyWagerBalance(page, 8);
+        const poll = "**/wagers/frozen/read?inventory=1";
+        await page.route(poll, (route) => route.abort());
+        await publishWagers({
+          revision: 2,
+          wagers: { [inviteId]: offeredWager },
+        });
+        await page.getByRole("button", { name: "Island", exact: true }).click();
+        const warning = page.getByText("Balance unverified", { exact: true });
+        await warning.waitFor({ timeout: 4000 });
+        const host = canonicalProfile({ id: "host-profile" });
+        host.mining.materials.dust = 8;
+        await page.route(poll, (route) =>
+          route.fulfill({
+            headers: { "Access-Control-Allow-Origin": "*" },
+            json: wagerBalanceResponse(host, 3, 2),
+          }),
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await warning.waitFor({ state: "hidden", timeout: 4000 });
+        const counters = page.getByRole("group", { name: "Island materials" });
+        assert.equal(await counters.locator("span").first().innerText(), "5");
+      },
+      {
+        ...wagerControlsFixture(undefined, true),
+        initialMatch: { hostMatch: claimedTurn().hostMatch },
+      },
+    );
+  },
+);
+
+for (const scenario of ["paired", "missing", "mining"]) {
+  const withBalance = scenario === "paired";
+  test(
+    withBalance
+      ? "Island uses the balance returned by a replayed offer when the next poll fails"
+      : scenario === "mining"
+        ? "Island updates a verified wager balance while mined drops await collection"
+        : "Island marks a wager balance unverified until the next successful poll",
+    { skip: benchmark, timeout: 30_000 },
+    async () => {
+      await fixture(
+        async ({ page, coreSocketsReady, publishWagers }) => {
+          await withinDeadline(coreSocketsReady);
+          await page
+            .getByRole("button", { name: "Voice Reaction", exact: true })
+            .click();
+          await page.getByText("Propose a Wager", { exact: true }).click();
+          await page.getByRole("button", { name: "8", exact: true }).waitFor();
+          const host = canonicalProfile({
+            id: "host-profile",
+            username: "Alice",
+          });
+          host.mining.materials.dust = withBalance ? 26 : 8;
+          const headers = { "Access-Control-Allow-Origin": "*" };
+          const refresh = deferred();
+          let sent = false;
+          await page.route(
+            "**/wagers/frozen/read?inventory=1",
+            async (route) => {
+              if (!sent)
+                return route.fulfill({
+                  headers,
+                  json: wagerBalanceResponse(host, 3, 2),
+                });
+              await route.abort();
+              refresh.resolve();
+            },
+          );
+          await page.route(
+            "**/wagers/proposals/send?inventory=1",
+            async (route) => {
+              sent = true;
+              await publishWagers({
+                revision: 2,
+                wagers: { [inviteId]: offeredWager },
+              });
+              await route.fulfill({
+                headers,
+                json: {
+                  ok: true,
+                  count: 3,
+                  balance: withBalance
+                    ? wagerBalanceResponse(host, 4, 3)
+                    : null,
+                },
+              });
+            },
+          );
+          await page.evaluate(() => window.dispatchEvent(new Event("online")));
+          await page
+            .getByRole("button", {
+              name: withBalance ? "23" : "5",
+              exact: true,
+            })
+            .click({ clickCount: 3 });
+          await page.getByText("Propose", { exact: true }).click();
+          await withinDeadline(refresh.promise, 5_000);
+          if (scenario === "mining") {
+            await page.route("**/rocks/{gan,materials}/*.webp", (route) =>
+              route.fulfill({
+                headers,
+                contentType: "image/svg+xml",
+                body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>',
+              }),
+            );
+            await page.route("**/mining/rock", (route) => {
+              const { date, materials } = route.request().postDataJSON();
+              host.mining = {
+                lastRockDate: date,
+                materials: sumMaterials(host.mining.materials, materials),
+              };
+              return route.fulfill({
+                headers,
+                json: { ok: true, mining: host.mining },
+              });
+            });
+          }
+          await page
+            .getByRole("button", { name: "Island", exact: true })
+            .click();
+          const warning = page.getByText("Balance unverified", { exact: true });
+          if (withBalance) {
+            await page
+              .getByText("22", { exact: true })
+              .waitFor({ timeout: 4_000 });
+            assert.equal(await warning.isVisible(), false);
+            return;
+          }
+          await warning.waitFor({ timeout: 4_000 });
+          if (scenario === "mining") {
+            await page.evaluate(() => {
+              Math.random = () => 0.5;
+            });
+            await page
+              .locator('img[src*="/rocks/gan/"]')
+              .click({ clickCount: 7 });
+            await page
+              .locator('[data-fx="material-drop"]')
+              .first()
+              .waitFor({ timeout: 4_000 });
+          }
+          await page.route("**/wagers/frozen/read?inventory=1", (route) =>
+            route.fulfill({ headers, json: wagerBalanceResponse(host, 6, 3) }),
+          );
+          await page.evaluate(() => window.dispatchEvent(new Event("online")));
+          await warning.waitFor({ state: "hidden", timeout: 4_000 });
+          const counters = page.getByRole("group", {
+            name: "Island materials",
+          });
+          assert.deepEqual(await counters.locator("span").allTextContents(), [
+            "2",
+            "0",
+            "0",
+            "0",
+            "0",
+          ]);
+        },
+        {
+          ...wagerControlsFixture(undefined, true),
+          initialMatch: { hostMatch: claimedTurn().hostMatch },
+        },
+      );
+    },
+  );
+}
+
+test(
+  "home keeps an acknowledged offer when cancellation fails after navigation",
+  {
+    skip: benchmark || Boolean(process.env.MONS_LOADING_BUILD),
+    timeout: 30_000,
+  },
+  async () => {
+    await fixture(
+      async ({ page, coreSocketsReady, publishWagers }) => {
+        await withinDeadline(coreSocketsReady);
+        const balance = await readyWagerBalance(page, 8);
+        const headers = { "Access-Control-Allow-Origin": "*" };
+        const homeRefresh = deferred();
+        let sent = false;
+        await page.route("**/wagers/frozen/read?inventory=1", async (route) => {
+          if (!sent) return route.fallback();
+          const home = new URL(page.url()).pathname === "/";
+          await route.abort();
+          if (home) homeRefresh.resolve();
+        });
+        await page.route(
+          "**/wagers/proposals/send?inventory=1",
+          async (route) => {
+            sent = true;
+            await publishWagers({
+              revision: 2,
+              wagers: { [inviteId]: offeredWager },
+            });
+            await route.fulfill({ headers, json: { ok: true, count: 3 } });
+          },
+        );
+        /** @type {PromiseWithResolvers<import("playwright").Route>} */
+        const cancellation = Promise.withResolvers();
+        await page.route("**/wagers/proposals/cancel?inventory=1", (route) =>
+          cancellation.resolve(route),
+        );
+        await page
+          .getByRole("button", { name: "Voice Reaction", exact: true })
+          .click();
+        await page.getByText("Propose a Wager", { exact: true }).click();
+        await page
+          .getByRole("button", { name: "8", exact: true })
+          .click({ clickCount: 3 });
+        await page.getByText("Propose", { exact: true }).click();
+        await page.waitForFunction(
+          (read) =>
+            read().dust === 5 && read().frozenMaterialsStatus === "unavailable",
+          balance,
+        );
+        await page.locator('[data-wager-pile="player"]').last().click();
+        await page
+          .getByRole("button", { name: "Cancel Proposal", exact: true })
+          .click();
+        const request = await withinDeadline(cancellation.promise, 4000);
+        assert.equal(await balance.evaluate((read) => read().dust), 8);
+        await navigateWithinApp(page, "/");
+        assert.equal(await balance.evaluate((read) => read().dust), 5);
+        await request.fulfill({
+          headers,
+          json: { ok: false, reason: "manual-review-required" },
+        });
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await withinDeadline(homeRefresh.promise, 5000);
+        assert.equal(await balance.evaluate((read) => read().dust), 5);
+      },
+      {
+        ...wagerControlsFixture(),
+        initialMatch: { hostMatch: claimedTurn().hostMatch },
+      },
+    );
+  },
+);
+
 for (const score of [false, true]) {
   test(
     `a ${score ? "scoring win" : "timer victory"} during a wager request prevents a second submission`,
@@ -507,7 +913,7 @@ for (const score of [false, true]) {
           /** @type {PromiseWithResolvers<import("playwright").Route>} */
           const submitted = Promise.withResolvers();
           let attempts = 0;
-          await page.route("**/wagers/proposals/send", (route) => {
+          await page.route("**/wagers/proposals/send?inventory=1", (route) => {
             if (++attempts > 1) return route.abort();
             submitted.resolve(route);
           });
@@ -870,7 +1276,7 @@ for (const [action, name, rejectResignation] of /** @type {const} */ ([
   );
 }
 
-for (const [scenario, wager, wake] of /** @type {const} */ ([
+for (const [scenario, wager, wake, failFirst] of /** @type {const} */ ([
   ["opponent declines after navigation", offeredWager, "online"],
   [
     "opponent declines while a home read spans a tab switch",
@@ -878,6 +1284,7 @@ for (const [scenario, wager, wake] of /** @type {const} */ ([
     "visible again",
   ],
   ["opening the island after a decline", offeredWager, "inventory"],
+  ["Island refresh fails after a decline", offeredWager, "inventory", true],
   ["opponent surrenders after navigation", agreedWager, "pageshow"],
   ["rejected resignation restores play", agreedWager, null],
 ])) {
@@ -931,11 +1338,25 @@ for (const [scenario, wager, wake] of /** @type {const} */ ([
               held = 0;
               if (wager.agreed)
                 profile.mining.materials.dust += wager.agreed.count;
-              if (wake === "inventory")
+              if (wake === "inventory") {
                 await page
                   .getByRole("button", { name: "Island", exact: true })
                   .click();
-              else
+                if (failFirst) {
+                  await withinDeadline(staleRead.promise, 4000);
+                  const warning = page.getByText("Balance unverified", {
+                    exact: true,
+                  });
+                  await warning.waitFor({ timeout: 4000 });
+                  await page.evaluate(() =>
+                    window.dispatchEvent(new Event("online")),
+                  );
+                  await page
+                    .getByText("8", { exact: true })
+                    .waitFor({ timeout: 4000 });
+                  await warning.waitFor({ state: "hidden", timeout: 4000 });
+                }
+              } else
                 await page.evaluate(
                   (name) => window.dispatchEvent(new Event(name)),
                   wake,
@@ -955,7 +1376,7 @@ for (const [scenario, wager, wake] of /** @type {const} */ ([
           });
           assert.deepEqual(
             reads,
-            wake === "visible again"
+            wake === "visible again" || failFirst
               ? ["balance", "balance"]
               : wake
                 ? ["balance"]
@@ -983,6 +1404,11 @@ for (const [scenario, wager, wake] of /** @type {const} */ ([
                 const json = wagerBalanceResponse(profile, held, held ? 1 : 2);
                 if (new URL(page.url()).pathname === "/") {
                   reads.push("balance");
+                  if (failFirst && reads.length === 1) {
+                    await route.abort();
+                    staleRead.resolve();
+                    return;
+                  }
                   if (wake === "visible again" && reads.length === 1) {
                     staleRead.resolve();
                     await release.promise;
