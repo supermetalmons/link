@@ -28,6 +28,14 @@ import {
   type GameSessionIntentWrite,
 } from "./gameSessionCodec.ts";
 import { isSafeRecordKey } from "./recordKeys.ts";
+import {
+  observeTransition,
+  pendingTransitionSource,
+  transitionQuarantineStatement,
+  type TransitionFields,
+  type TransitionObservation,
+} from "./recoveryQuarantine.ts";
+import { logRecoveryEvent } from "./recoveryReporting.ts";
 import { buildLoginMatchDiscoveryStatements } from "./loginMatchDiscoveryD1.ts";
 import {
   buildMatchPresentationRegistrationStatements,
@@ -72,12 +80,27 @@ export type GameSessionLeaseProof = {
 };
 
 type JsonRecord = Record<string, unknown>;
-type TransitionRow = {
-  transition_id: string;
+type TransitionRow = TransitionFields & {
   invite_id: string;
-  payload_json: string;
   status: "pending" | "completed" | "cancelled" | "blocked";
 };
+const transitionColumns = `CAST(t.transition_id AS BLOB) AS transition_key,
+  CAST(t.invite_id AS BLOB) AS owner_key, t.invite_id, t.payload_json, t.status`;
+
+function parseTransitionRow({
+  transitionId,
+  ownerId,
+  payload,
+}: TransitionObservation) {
+  if (!transitionId || !ownerId || typeof payload !== "string")
+    fail("invalid-intent");
+  return readGameSessionIntent({
+    transition_id: transitionId,
+    invite_id: ownerId,
+    payload_json: payload,
+  });
+}
+
 type TransitionStore = Pick<
   ReturnType<typeof createAutomatchD1Store>,
   "prepareChanges" | "buildCommitStatements" | "buildRevisionGuardStatements"
@@ -89,6 +112,8 @@ type InviteTransitionStore = Pick<
 type InviteAdmission = Awaited<ReturnType<typeof acquireInviteSourceAdmission>>;
 type InviteControl = Awaited<ReturnType<typeof readInviteSourceControl>>;
 type InviteOperation = { admission: InviteAdmission; control: InviteControl };
+type ApplyMode =
+  { kind: "commit" | "recovery" } | { kind: "sweep"; itemIndex: number };
 
 export type GameSessionTransitionsOptions = {
   db: D1Database;
@@ -177,7 +202,7 @@ export function prepareGameSessionResourceTransitionRead(
 ): D1PreparedStatement {
   return db
     .prepare(
-      `SELECT t.transition_id, t.invite_id, t.payload_json, t.status
+      `SELECT ${transitionColumns}
         FROM game_session_transition_resources_canonical r
         JOIN game_session_transitions_canonical t ON t.transition_id = r.transition_id
         WHERE r.resource_key = ?`,
@@ -208,13 +233,15 @@ export async function isPendingRematchApproval(
   request: ExistingRematchApproval,
 ): Promise<boolean> {
   const active = await readGameSessionResourceTransition(db, request.inviteId);
+  if (active?.status !== "pending") return false;
+  const observed = await observeTransition(db, "game-session", active);
   if (
-    active?.transition_id !== request.transitionId ||
-    active.status !== "pending"
+    observed.status !== "pending" ||
+    observed.transitionId !== request.transitionId
   )
     return false;
   const approval = existingRematchApproval(
-    readGameSessionIntent(active),
+    parseTransitionRow(observed),
     request.epoch,
   );
   return (
@@ -295,7 +322,7 @@ export function createGameSessionTransitions({
     db
       .withSession("first-primary")
       .prepare(
-        "SELECT transition_id, invite_id, payload_json, status FROM game_session_transitions_canonical WHERE transition_id = ?",
+        `SELECT ${transitionColumns} FROM game_session_transitions_canonical AS t WHERE transition_id = ?`,
       )
       .bind(transitionId)
       .first<TransitionRow>();
@@ -456,13 +483,39 @@ export function createGameSessionTransitions({
   async function applyState(
     row: TransitionRow,
     operation: InviteOperation,
-    mode: "commit" | "recovery",
+    mode: ApplyMode,
     signal?: AbortSignal,
   ): Promise<void | "cancelled"> {
     if (row.status === "completed") return;
     if (row.status !== "pending") fail("manual-review-required");
     const { epoch } = await requireActiveDurableMatchState(db);
-    const payload = readGameSessionIntent(row);
+    const observed = await observeTransition(db, "game-session", row);
+    if (observed.status === "completed") return;
+    if (observed.status === "cancelled") {
+      if (mode.kind === "commit") fail("manual-review-required");
+      return "cancelled";
+    }
+    let payload: GameSessionIntentWrite;
+    try {
+      payload = parseTransitionRow(observed);
+    } catch (error) {
+      if (mode.kind === "sweep") {
+        const { transitionId } = observed;
+        logRecoveryEvent(console, "error", {
+          event: "game_session_transition_recovery_invalid_intent",
+          ...(isSafeRecordKey(transitionId) &&
+          transitionId === transitionId.trim()
+            ? { transitionId }
+            : { itemIndex: mode.itemIndex }),
+        });
+        await db.batch([
+          ...(await writeGuards()),
+          ...inviteGuards(operation),
+          transitionQuarantineStatement(db, "game-session", observed, now()),
+        ]);
+      }
+      throw error;
+    }
     try {
       await assertInviteOperation(operation);
       if (payload.inviteSourceEpoch !== operation.control.epoch)
@@ -470,7 +523,7 @@ export function createGameSessionTransitions({
       const approval = existingRematchApproval(payload, epoch);
       // Older approvals could reserve an archived seat. A creation may already have written to the room.
       if (
-        mode === "recovery" &&
+        mode.kind !== "commit" &&
         approval &&
         !payload.creations.length &&
         (await cancelConflictingApproval(
@@ -548,7 +601,7 @@ export function createGameSessionTransitions({
     } catch (error) {
       const latest = await read(payload.transitionId);
       if (latest?.status === "completed") return;
-      if (mode === "recovery" && latest?.status === "cancelled")
+      if (mode.kind !== "commit" && latest?.status === "cancelled")
         return "cancelled";
       try {
         await db
@@ -571,7 +624,7 @@ export function createGameSessionTransitions({
   async function apply(
     row: TransitionRow,
     operation: InviteOperation,
-    mode: "commit" | "recovery",
+    mode: ApplyMode,
     signal?: AbortSignal,
   ): Promise<void> {
     if ((await applyState(row, operation, mode, signal)) === "cancelled")
@@ -590,7 +643,7 @@ export function createGameSessionTransitions({
       async (operation) => {
         const row = await pendingResource(resourceKey);
         if (!row) return false;
-        await apply(row, operation, "recovery", signal);
+        await apply(row, operation, { kind: "recovery" }, signal);
         return true;
       },
     );
@@ -748,7 +801,7 @@ export function createGameSessionTransitions({
       }
       const row = await read(transitionId);
       if (!row) fail("intent-missing");
-      await apply(row, operation, "commit", signal);
+      await apply(row, operation, { kind: "commit" }, signal);
       return;
     }
   }
@@ -761,15 +814,17 @@ export function createGameSessionTransitions({
     const rows = await db
       .withSession("first-primary")
       .prepare(
-        "SELECT transition_id, invite_id, payload_json, status FROM game_session_transitions_canonical WHERE status = 'pending' ORDER BY updated_at_ms, transition_id LIMIT ?",
+        `SELECT ${transitionColumns}
+         ${pendingTransitionSource("game-session")}
+         ORDER BY updated_at_ms, transition_id LIMIT ?`,
       )
       .bind(limit)
       .all<TransitionRow>();
     let recovered = 0;
     let failed = 0;
-    for (const row of rows.results) {
+    for (const [itemIndex, row] of rows.results.entries()) {
       try {
-        await apply(row, operation, "recovery");
+        await apply(row, operation, { kind: "sweep", itemIndex });
         recovered++;
       } catch {
         failed++;

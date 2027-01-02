@@ -20,8 +20,12 @@ import {
   sameTransitionIntent,
 } from "./eventTransitionCodec.ts";
 import type { EventIntentEffects } from "./eventD1/types.ts";
-import { scanPendingEventTransitionIntents } from "./eventD1/transitions.ts";
+import {
+  quarantineEventTransitions,
+  scanPendingEventTransitionIntents,
+} from "./eventD1/transitions.ts";
 import { logRecoveryEvent } from "./recoveryReporting.ts";
+import { MissingEventTransition } from "./recoveryQuarantine.ts";
 import { withEventWriteAdmission } from "./eventWriteAdmission.ts";
 import {
   EventD1Conflict,
@@ -434,9 +438,31 @@ async function recoverPendingIntents(
   const control = await readEventRuntimeControl(env.EVENT_DB);
   if (control.storageMode !== "d1") return 0;
   const entries = await scanPendingEventTransitionIntents(env.EVENT_DB, limit);
+  const invalid = entries.flatMap((entry) =>
+    entry.kind === "failure" ? [entry.row] : [],
+  );
   const failures: unknown[] = [];
+  if (invalid.length) {
+    try {
+      await withEventWriteAdmission(
+        env.EVENT_DB,
+        { kind: "mutation", context: "transition-recovery" },
+        (admission) =>
+          quarantineEventTransitions(env.EVENT_DB, invalid, admission),
+      );
+    } catch (error) {
+      if (error instanceof EventWritesDisabled) return 0;
+      failures.push(error);
+    }
+  }
   let processed = 0;
   for (const [itemIndex, entry] of entries.entries()) {
+    if (entry.kind === "unavailable") {
+      // A concurrent event commit deletes its intent in the same batch.
+      if (entry.error instanceof MissingEventTransition) processed++;
+      else failures.push(entry.error);
+      continue;
+    }
     if (entry.kind === "failure") {
       failures.push(entry.error);
       logRecoveryEvent(console, "error", {

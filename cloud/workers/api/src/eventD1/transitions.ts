@@ -1,7 +1,8 @@
-import type {
-  EventD1Connection,
-  EventTransitionIntent,
-  EventWriteAdmission,
+import {
+  EventD1Failure,
+  type EventD1Connection,
+  type EventTransitionIntent,
+  type EventWriteAdmission,
 } from "./types.ts";
 import {
   validateTransitionIntent,
@@ -16,6 +17,13 @@ import {
   guardStatement,
   rethrowEventBatchFailure,
 } from "./guards.ts";
+import {
+  observeTransition,
+  pendingTransitionSource,
+  transitionQuarantineStatement,
+  type TransitionFields,
+  type TransitionObservation,
+} from "../recoveryQuarantine.ts";
 
 export async function createEventTransitionIntent(
   db: EventD1Connection,
@@ -77,63 +85,113 @@ export async function createEventTransitionIntent(
   }
 }
 
-function parseTransitionRow(row: {
-  intent_json: string;
-}): EventTransitionIntent {
-  return validateTransitionIntent(decodeJson(row.intent_json));
+type IntentRow = TransitionFields<unknown> & { expected_revision: number };
+
+const intentIdentity = `CAST(transition_id AS BLOB) AS transition_key,
+  CAST(event_id AS BLOB) AS owner_key, expected_revision`;
+
+function parseTransitionRow(
+  row: IntentRow,
+  observed: TransitionObservation,
+): EventTransitionIntent {
+  if (typeof observed.payload !== "string")
+    throw new EventD1Failure("invalid-event-transition");
+  const intent = validateTransitionIntent(decodeJson(observed.payload));
+  if (
+    intent.transitionId !== observed.transitionId ||
+    intent.eventId !== observed.ownerId ||
+    intent.expectedRevision !== row.expected_revision
+  )
+    throw new EventD1Failure("invalid-event-transition");
+  return intent;
 }
 
 export async function readEventTransitionIntent(
   db: EventD1Connection,
   transitionId: string,
 ): Promise<EventTransitionIntent | null> {
+  // Concurrent recovery can delete the intent before a second read.
   const row = await db
     .prepare(
-      `SELECT intent_json FROM event_transition_intents_canonical
+      `SELECT ${intentIdentity}, CAST(intent_json AS BLOB) AS payload_json
+       FROM event_transition_intents_canonical
        WHERE transition_id = ? AND status = 'pending'`,
     )
     .bind(exactKey(transitionId))
-    .first<{ intent_json: string }>();
-  return row ? parseTransitionRow(row) : null;
+    .first<IntentRow>();
+  if (!row) return null;
+  return parseTransitionRow(row, await observeTransition(db, "event", row));
 }
 
-export async function scanPendingEventTransitionIntents(
+async function pendingIntentRows(
   db: EventD1Connection,
   limit: number,
+  recovery: boolean,
 ) {
   safeInteger(limit, 1);
+  const source = recovery
+    ? pendingTransitionSource("event")
+    : "FROM event_transition_intents_canonical WHERE status = 'pending'";
   const rows = await db
     .prepare(
-      `SELECT transition_id, intent_json, attempts FROM event_transition_intents_canonical
-       WHERE status = 'pending'
+      `SELECT ${intentIdentity}, intent_json AS payload_json, attempts ${source}
        ORDER BY updated_at_ms, transition_id LIMIT ?`,
     )
     .bind(Math.min(limit, 100))
-    .all<{ transition_id: string; attempts: number; intent_json: string }>();
-  return rows.results.map((row) => {
+    .all<IntentRow & { attempts: number }>();
+  const entries = [];
+  for (const row of rows.results) {
+    let observed: TransitionObservation | undefined;
     try {
+      observed = await observeTransition(db, "event", row);
       const intent = {
-        ...parseTransitionRow(row),
+        ...parseTransitionRow(row, observed),
         attempts: safeInteger(row.attempts),
       };
-      return { kind: "intent" as const, intent };
+      entries.push({ kind: "intent" as const, intent });
     } catch (error) {
-      return {
+      if (!observed) {
+        entries.push({ kind: "unavailable" as const, error });
+        continue;
+      }
+      entries.push({
         kind: "failure" as const,
-        transitionId: exactKey(row.transition_id),
+        transitionId: exactKey(observed.transitionId),
+        row: observed,
         error,
-      };
+      });
     }
-  });
+  }
+  return entries;
+}
+
+export function scanPendingEventTransitionIntents(
+  db: EventD1Connection,
+  limit: number,
+) {
+  return pendingIntentRows(db, limit, true);
+}
+
+export async function quarantineEventTransitions(
+  db: EventD1Connection,
+  rows: readonly TransitionObservation[],
+  admission: EventWriteAdmission,
+) {
+  const nowMs = Date.now();
+  await db.batch([
+    eventWriteAdmissionGuard(db, admission),
+    ...rows.map((row) =>
+      transitionQuarantineStatement(db, "event", row, nowMs),
+    ),
+  ]);
 }
 
 export async function listPendingEventTransitionIntents(
   db: EventD1Connection,
   limit = 100,
 ): Promise<Array<EventTransitionIntent & { attempts: number }>> {
-  const entries = await scanPendingEventTransitionIntents(db, limit);
-  return entries.map((entry) => {
-    if (entry.kind === "failure") throw entry.error;
+  return (await pendingIntentRows(db, limit, false)).map((entry) => {
+    if (entry.kind !== "intent") throw entry.error;
     return entry.intent;
   });
 }

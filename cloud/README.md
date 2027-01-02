@@ -297,7 +297,19 @@ For each selected urgent or background page, the sweep checks scheduled starts, 
 
 Rediscovery preserves the original JSON, queue times, and reconciliation deadline, including older three-hour reminders. Event creation and updates still commit their announcement markers atomically with the event. New Workflow instances are inspected directly from the creation result. Duplicate creation results use the existing lookup fallback.
 
-Transition recovery decodes up to 100 pending intents individually. A malformed intent remains pending and keeps its event fenced. The sweep logs `event_transition_recovery_invalid_intent`, continues with valid entries on the page, and reports the failure at the end. Investigate retained records without clearing the fence or rewriting the intent.
+### Transition recovery quarantine
+
+Scheduled recovery reads the oldest 100 eligible event intents and 10 eligible game-session intents per sweep. If decoding fails, the sweep logs `event_transition_recovery_invalid_intent` or `game_session_transition_recovery_invalid_intent`, processes the other entries on the page, and reports the failure. Subsequent sweeps exclude quarantined rows before applying the page limit. Failures while applying a decoded intent still retry normally.
+
+`EVENT_DB.event_transition_quarantine_canonical` and `PROFILE_GAMES_DB.game_session_transition_quarantine_canonical` record the transition ID, decoder revision, reason and detection time. Each write requires a valid admission and the exact pending payload observed by the sweep. The intent stays pending with its original event fence or game-session reservations. Direct reads and operator checks still see it.
+
+Recovery checks the stored transition and invite or event identifiers against the decoded payload. Event reads also check the expected revision. A direct event retry reads the identifiers, revision and original payload bytes in one query so it can compare the plan even if recovery commits immediately afterward. Sweeps read JSON as text and fetch the original bytes from the primary only when the text contains a replacement character. This distinguishes valid text from malformed UTF-8. The quarantine guard compares the original bytes so distinct malformed keys cannot collide. If a transition ID is invalid or padded with whitespace, the log identifies the entry by its zero-based `itemIndex` within that sweep.
+
+If another worker completes a game-session transition before the byte read, the caller accepts the matching completed record without repeating the write. Committing an event deletes its intent. The event sweep counts a listed intent as processed when the primary confirms its key is gone. A changed owner, changed payload or failed read still reports an error and leaves the work eligible for retry.
+
+Investigate using the transition ID and repair the decoder forward when appropriate. Bump the affected `decoderRevision` in [recoveryQuarantine.ts](workers/api/src/recoveryQuarantine.ts) to recheck retained payloads after a decoder fix. A changed payload or a transition leaving pending status automatically clears its marker. Never rewrite an intent, release its reservations or remove a marker to force retries.
+
+### Progress outbox recovery
 
 Progress-outbox recovery uses `event_progress_outboxes_canonical.next_reconcile_at_ms`, independently of the stored outbox JSON and Workflow parameters. A confirmed waiting Workflow more than ten minutes before execution is checked again at the earlier of one hour later or ten minutes before execution. Other nonterminal states, unconfirmed or recreated instances, and provider failures remain eligible at the next five-minute Cron boundary. Initial producer dispatch remains immediate after durable persistence.
 

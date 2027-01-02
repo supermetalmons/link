@@ -10,7 +10,8 @@ import {
   sessionTransitionFixture,
   matchTestPort,
 } from "../test/gameSessionTestPorts.ts";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as quarantine from "../src/recoveryQuarantine.ts";
 import { env as baseEnv } from "cloudflare:workers";
 import { activateCanonicalApplicationFixture } from "./applicationRoomFixture.ts";
 import { eventApplicationEnvironment } from "./eventApplicationFixture.ts";
@@ -37,6 +38,7 @@ import {
   type PrepareMatchPresentations,
 } from "../src/matchPresentationRegistry.ts";
 import { resetMatchPresentationTestState } from "./matchPresentationTestFixture.ts";
+import { prepareCompletedSessionTransition } from "./gameSessionSweepFixture.ts";
 
 const env = eventApplicationEnvironment(baseEnv);
 const testEnv = env as Env & { TEST_D1_MIGRATIONS: D1Migration[] };
@@ -1411,6 +1413,88 @@ describe("recoverable D1 game-session transitions", () => {
     expect(await pendingCount()).toBe(0);
   });
 
+  it.each(["matching", "changed"])(
+    "checks a %s payload when recovery completes before the UTF-8 read",
+    async (kind) => {
+      const state = new MemoryStateRepository();
+      const transitions = coordinator(state, {
+        createId: () => "intent-\uFFFD",
+      });
+      const observe = quarantine.observeTransition;
+      let recovered = false;
+      const check = vi
+        .spyOn(quarantine, "observeTransition")
+        .mockImplementationOnce(async (...args) => {
+          recovered = await coordinator(state).recoverResource(INVITE);
+          if (kind === "changed") {
+            await db
+              .prepare(
+                "UPDATE game_session_transitions_canonical SET payload_json = payload_json || ' ' WHERE transition_id = ? AND status = 'completed'",
+              )
+              .bind("intent-\uFFFD")
+              .run();
+          }
+          return observe(...args);
+        });
+      try {
+        const commit = transitions.commit(createUpdates(), await leases());
+        if (kind === "matching") await commit;
+        else
+          await expect(commit).rejects.toThrow(
+            "transition-observation-changed",
+          );
+      } finally {
+        check.mockRestore();
+      }
+      expect(recovered).toBe(true);
+      expect(state.writes.get(MATCH_PATH)).toBe(1);
+      expect(await pendingCount()).toBe(0);
+      await expect(
+        transitions.assertResourceAvailable(INVITE),
+      ).resolves.toBeUndefined();
+    },
+  );
+
+  it.each(["failed", "stale"])(
+    "keeps the intent pending after a %s byte read",
+    async (kind) => {
+      const state = new MemoryStateRepository();
+      const transitions = coordinator(state, {
+        createId: () => "intent-\uFFFD",
+      });
+      const observe = quarantine.observeTransition;
+      const check = vi
+        .spyOn(quarantine, "observeTransition")
+        .mockImplementationOnce(async (...args) => {
+          if (kind === "failed") throw new Error("primary-unavailable");
+          await db
+            .prepare(
+              "UPDATE game_session_transitions_canonical SET payload_json = payload_json || ' ' WHERE status = 'pending'",
+            )
+            .run();
+          return observe(...args);
+        });
+      try {
+        await expect(
+          transitions.commit(createUpdates(), await leases()),
+        ).rejects.toThrow(
+          kind === "failed"
+            ? "primary-unavailable"
+            : "transition-observation-changed",
+        );
+      } finally {
+        check.mockRestore();
+      }
+      expect(state.writes.size).toBe(0);
+      expect(await pendingCount()).toBe(1);
+      await expect(transitions.assertResourceAvailable(INVITE)).rejects.toThrow(
+        "resource-pending",
+      );
+      expect(await transitions.sweep(1)).toEqual({ recovered: 1, failed: 0 });
+      expect(state.writes.get(MATCH_PATH)).toBe(1);
+    },
+  );
+
   it("allows concurrent recovery but a late create CAS never overwrites live progress", async () => {
     const state = new MemoryStateRepository();
     let release: () => void = () => {};
@@ -1601,7 +1685,134 @@ describe("recoverable D1 game-session transitions", () => {
     });
   }
 
-  it("bounds recovery and leaves failed intents reserved for a later retry", async () => {
+  it.each(["invalid digest", "invalid UTF-8"])(
+    "sweeps past a page of intents with %s and retries them after repair",
+    async (kind) => {
+      const state = new MemoryStateRepository();
+      const transitions = coordinator(state, { createId: () => OPERATION });
+      const stage = async (id: string) => {
+        setFixtureIds(id);
+        state.beforeWriteFailure = MATCH_PATH;
+        await expect(
+          transitions.commit(createUpdates(), await leases([INVITE])),
+        ).rejects.toThrow("before-write-unavailable");
+        return { inviteId: INVITE, matchPath: MATCH_PATH };
+      };
+      const broken = await stage("a-malformed");
+      const healthy = await stage("b-healthy");
+      const readPayload = () =>
+        db
+          .prepare(
+            "SELECT hex(payload_json) AS bytes FROM game_session_transitions_canonical WHERE invite_id = ? AND status = 'pending'",
+          )
+          .bind(broken.inviteId)
+          .first<string>("bytes");
+      const writeDigest = (digest: string | Uint8Array) =>
+        db
+          .prepare(
+            `UPDATE game_session_transitions_canonical
+           SET payload_json = json_set(payload_json, '$.operationDigest', CAST(? AS TEXT))
+           WHERE invite_id = ? AND status = 'pending'`,
+          )
+          .bind(digest, broken.inviteId)
+          .run();
+      const original = await db
+        .prepare(
+          "SELECT json_extract(payload_json, '$.operationDigest') AS digest FROM game_session_transitions_canonical WHERE invite_id = ?",
+        )
+        .bind(broken.inviteId)
+        .first<string>("digest");
+      if (!original) throw new Error("missing-test-digest");
+      await writeDigest(
+        kind === "invalid UTF-8" ? Uint8Array.of(255) : "x".repeat(64),
+      );
+      const malformed = await readPayload();
+      if (kind === "invalid UTF-8") expect(malformed).toContain("FF");
+
+      expect(await transitions.sweep(1)).toEqual({ recovered: 0, failed: 1 });
+      expect(await pendingCount()).toBe(2);
+      expect(await transitions.sweep(1)).toEqual({ recovered: 1, failed: 0 });
+      expect(state.writes.get(healthy.matchPath)).toBe(1);
+      expect(await transitions.sweep(1)).toEqual({ recovered: 0, failed: 0 });
+      expect(await readPayload()).toBe(malformed);
+      expect(state.writes.has(broken.matchPath)).toBe(false);
+      await expect(
+        transitions.assertResourceAvailable(broken.inviteId),
+      ).rejects.toThrow("resource-pending");
+
+      await writeDigest(original);
+      expect(await transitions.sweep(1)).toEqual({ recovered: 1, failed: 0 });
+      expect(state.writes.get(broken.matchPath)).toBe(1);
+      expect(await pendingCount()).toBe(0);
+      await expect(
+        transitions.assertResourceAvailable(broken.inviteId),
+      ).resolves.toBeUndefined();
+    },
+  );
+
+  it("logs exact transition IDs and uses item indices for padded IDs", async () => {
+    await db.batch([
+      prepareCompletedSessionTransition(db, "\t".repeat(800) + "bad", NOW),
+      prepareCompletedSessionTransition(db, "bad\t", NOW),
+      prepareCompletedSessionTransition(db, "good", NOW),
+      db.prepare(
+        "UPDATE game_session_transitions_canonical SET status = 'pending'",
+      ),
+    ]);
+    const transitions = coordinator(new MemoryStateRepository());
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await transitions.sweep(3)).toEqual({ recovered: 0, failed: 3 });
+      const event = "game_session_transition_recovery_invalid_intent";
+      expect(log.mock.calls).toEqual([
+        [JSON.stringify({ event, itemIndex: 0 })],
+        [JSON.stringify({ event, itemIndex: 1 })],
+        [JSON.stringify({ event, transitionId: "good" })],
+      ]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("quarantines distinct raw transition IDs that decode to the same string", async () => {
+    const transitions = coordinator(new MemoryStateRepository());
+    for (const byte of [254, 255]) {
+      await db.batch([
+        prepareCompletedSessionTransition(db, "raw-id", NOW),
+        db
+          .prepare(
+            `UPDATE game_session_transitions_canonical SET status = 'pending',
+           transition_id = CAST(?1 AS TEXT),
+           payload_json = json_set(payload_json, '$.transitionId', CAST(?1 AS TEXT))
+           WHERE transition_id = 'raw-id'`,
+          )
+          .bind(Uint8Array.of(byte)),
+      ]);
+    }
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await transitions.sweep(2)).toEqual({ recovered: 0, failed: 2 });
+      expect(await transitions.sweep(2)).toEqual({ recovered: 0, failed: 0 });
+      expect(log.mock.calls).toEqual(
+        [0, 1].map((itemIndex) => [
+          JSON.stringify({
+            event: "game_session_transition_recovery_invalid_intent",
+            itemIndex,
+          }),
+        ]),
+      );
+    } finally {
+      log.mockRestore();
+    }
+    const rows = await db
+      .prepare(
+        "SELECT hex(transition_id) AS id FROM game_session_transition_quarantine_canonical ORDER BY transition_id",
+      )
+      .all();
+    expect(rows.results).toEqual([{ id: "FE" }, { id: "FF" }]);
+  });
+
+  it("bounds recovery and leaves transient failures reserved for a later retry", async () => {
     const state = new MemoryStateRepository();
     state.beforeWriteFailure = MATCH_PATH;
     const transitions = coordinator(state);
@@ -1611,7 +1822,12 @@ describe("recoverable D1 game-session transitions", () => {
     state.beforeWriteFailure = MATCH_PATH;
     expect(await transitions.sweep(1)).toEqual({ recovered: 0, failed: 1 });
     expect(await pendingCount()).toBe(1);
+    await expect(transitions.assertResourceAvailable(INVITE)).rejects.toThrow(
+      "resource-pending",
+    );
     expect(await transitions.sweep(1)).toEqual({ recovered: 1, failed: 0 });
+    expect(state.writes.get(MATCH_PATH)).toBe(1);
+    expect(await pendingCount()).toBe(0);
     await expect(transitions.sweep(101)).rejects.toThrow("invalid-sweep-limit");
   });
 

@@ -10,6 +10,7 @@ import { matchDocumentFixture } from "../test/matchRecordFixture.ts";
 import {
   commitEventCompatibilityFixture,
   eventDocumentFixture,
+  eventParticipantsFixture,
 } from "../test/eventCompatibilityFixture.ts";
 import { captureLoginMatchDiscovery } from "../src/loginMatchDiscoveryD1.ts";
 import { decodeEventUpdates } from "../test/eventLegacyFixtureCodec.ts";
@@ -40,6 +41,11 @@ import {
   type EventTransitionIntent,
   type EventWriteAdmission,
 } from "../src/eventD1.ts";
+import {
+  quarantineEventTransitions,
+  scanPendingEventTransitionIntents,
+} from "../src/eventD1/transitions.ts";
+import * as quarantine from "../src/recoveryQuarantine.ts";
 import {
   createD1AuthRecoveryPrizeStore,
   createEventGameplayRepository,
@@ -1031,6 +1037,60 @@ describe("typed event repository", () => {
     );
   });
 
+  it.each(["matching", "conflicting"])(
+    "checks a %s event retry when recovery commits after the direct read",
+    async (retry) => {
+      const f = eventTransitionFixture(testEnv);
+      const timerPath = "players/login-one/matches/event-match/timer";
+      await commitEventCompatibilityFixture(
+        f.client,
+        decodeEventUpdates({ [`events/${eventId}`]: eventRecord() }),
+      );
+      const commit = (displayName: string) =>
+        commitEventCompatibilityFixture(
+          f.client,
+          decodeEventUpdates({
+            ...eventStatusFixture(eventId, "active"),
+            [`events/${eventId}/participants`]: eventParticipantsFixture({
+              player: { displayName },
+            }),
+            [timerPath]: { state: "finished" },
+          }),
+        );
+      f.hooks.beforePatch = async () => {
+        delete f.hooks.beforePatch;
+        throw new Error("state-offline");
+      };
+      const original = "Jo\uFFFDe";
+      await expect(commit(original)).rejects.toThrow("state-offline");
+
+      const observe = quarantine.observeTransition;
+      const check = vi
+        .spyOn(quarantine, "observeTransition")
+        .mockImplementationOnce(async (...args) => {
+          expect(await f.recover()).toBe(1);
+          return observe(...args);
+        });
+      try {
+        if (retry === "matching") await commit(original);
+        else
+          await expect(commit("Other")).rejects.toThrow(
+            "event-transition-identity-conflict",
+          );
+      } finally {
+        check.mockRestore();
+      }
+      expect(f.writes).toEqual([timerPath]);
+      expect(await readEventSnapshot(testEnv.EVENT_DB, eventId)).toMatchObject({
+        revision: 2,
+        event: { participants: { player: { displayName: original } } },
+      });
+      expect(await listPendingEventTransitionIntents(testEnv.EVENT_DB)).toEqual(
+        [],
+      );
+    },
+  );
+
   it("publishes actual revisions for event-only commits without notifying for outbox writes", async () => {
     const notifyEvent = vi.fn(async () => undefined);
     const f = eventTransitionFixture(
@@ -1746,10 +1806,10 @@ describe("typed event repository", () => {
     ]);
   });
 
-  async function pendingTransitionPair() {
+  async function pendingTransitionPair(firstId = "a-failing-transition") {
     const f = eventTransitionFixture(testEnv);
     const otherEventId = "eVKpl6f9aBI";
-    for (const [transitionId, targetEventId] of [
+    for (const [matchId, targetEventId] of [
       ["a-failing-transition", eventId],
       ["b-working-transition", otherEventId],
     ] as const) {
@@ -1762,11 +1822,11 @@ describe("typed event repository", () => {
       await createPendingIntent(
         eventDraftFixture({
           schemaVersion: 3,
-          transitionId,
+          transitionId: targetEventId === eventId ? firstId : matchId,
           eventId: targetEventId,
           expectedRevision: 1,
           effects: {
-            [`players/login-one/matches/${transitionId}/timer`]: {
+            [`players/login-one/matches/${matchId}/timer`]: {
               state: "finished",
             },
           },
@@ -1779,62 +1839,231 @@ describe("typed event repository", () => {
     return { ...f, otherEventId };
   }
 
-  it("recovers later events while retaining a malformed pending intent and its fence", async () => {
-    const f = await pendingTransitionPair();
+  const invalidEffect =
+    "json_set(intent_json, '$.effects[0].kind', 'unknown-effect')";
+
+  async function corruptFirstIntent(payloadSql = invalidEffect) {
     const db = testEnv.EVENT_DB;
     const transitionId = "a-failing-transition";
-    await db
-      .prepare(
-        `UPDATE event_transition_intents_canonical
-       SET intent_json = json_set(intent_json, '$.effects[0].kind', 'unknown-effect')
-       WHERE transition_id = ?`,
-      )
-      .bind(transitionId)
-      .run();
     const readRow = () =>
       db
         .prepare(
-          "SELECT * FROM event_transition_intents_canonical WHERE transition_id = ?",
+          `SELECT transition_id, event_id, expected_revision, status,
+                  CAST(intent_json AS BLOB) AS intent_bytes, attempts, last_error,
+                  created_at_ms, updated_at_ms
+           FROM event_transition_intents_canonical WHERE transition_id = ?`,
         )
         .bind(transitionId)
-        .first();
-    const before = await readRow();
-    await expect(readEventTransitionIntent(db, transitionId)).rejects.toThrow(
-      "invalid-event-transition",
-    );
-    await expect(listPendingEventTransitionIntents(db)).rejects.toThrow(
-      "invalid-event-transition",
-    );
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      await expect(f.recover()).rejects.toMatchObject({
-        message: "event-transition-recovery-failed",
-        cause: expect.any(EventD1Failure),
+        .first<{ intent_bytes: number[] }>();
+    const original = await readRow();
+    if (!original) throw new Error("missing-test-transition");
+    await db
+      .prepare(
+        `UPDATE event_transition_intents_canonical
+         SET intent_json = ${payloadSql}
+         WHERE transition_id = ?`,
+      )
+      .bind(transitionId)
+      .run();
+    const repair = () =>
+      db
+        .prepare(
+          "UPDATE event_transition_intents_canonical SET intent_json = CAST(? AS TEXT) WHERE transition_id = ?",
+        )
+        .bind(new Uint8Array(original.intent_bytes), transitionId)
+        .run();
+    return { db, transitionId, readRow, repair };
+  }
+
+  it("skips an intent committed between listing and the byte read while recovering the rest of the page", async () => {
+    const f = await pendingTransitionPair("a-\uFFFD-transition");
+    const observe = quarantine.observeTransition;
+    let concurrentCount = 0;
+    const check = vi
+      .spyOn(quarantine, "observeTransition")
+      .mockImplementationOnce(async (...args) => {
+        concurrentCount = await recoverEventTransitionIntents(
+          testEnv,
+          1,
+          f.raw,
+        );
+        return observe(...args);
       });
-      expect(log).toHaveBeenCalledWith(
-        JSON.stringify({
-          event: "event_transition_recovery_invalid_intent",
-          transitionId,
-        }),
-      );
+    try {
+      await expect(f.recover()).resolves.toBe(2);
     } finally {
-      log.mockRestore();
+      check.mockRestore();
     }
-    expect(await readRow()).toEqual(before);
-    expect(await readEventSnapshot(db, f.otherEventId)).toMatchObject({
-      event: { status: "active" },
-      revision: 2,
-    });
+    expect(concurrentCount).toBe(1);
     expect(f.writes).toEqual([
+      "players/login-one/matches/a-failing-transition/timer",
       "players/login-one/matches/b-working-transition/timer",
     ]);
     await expect(
-      commitEventCompatibilityFixture(
-        f.client,
-        decodeEventUpdates({ [`events/${eventId}/updatedAtMs`]: 300 }),
-      ),
-    ).rejects.toThrow("event-transition-pending");
+      listPendingEventTransitionIntents(testEnv.EVENT_DB),
+    ).resolves.toEqual([]);
   });
+
+  it.each(["owner", "payload"])(
+    "keeps a stale event %s retryable during the byte read",
+    async (field) => {
+      const f = await pendingTransitionPair("a-\uFFFD-transition");
+      const observe = quarantine.observeTransition;
+      const check = vi
+        .spyOn(quarantine, "observeTransition")
+        .mockImplementationOnce((db, target, row) =>
+          observe(db, target, {
+            ...row,
+            ...(field === "owner"
+              ? { owner_key: new TextEncoder().encode(f.otherEventId) }
+              : { payload_json: row.payload_json + " " }),
+          }),
+        );
+      try {
+        await expect(f.recover()).rejects.toMatchObject({
+          cause: { message: "transition-observation-changed" },
+        });
+      } finally {
+        check.mockRestore();
+      }
+      expect(f.writes).toEqual([
+        "players/login-one/matches/b-working-transition/timer",
+      ]);
+      await expect(f.recover()).resolves.toBe(1);
+      expect(f.writes.at(-1)).toBe(
+        "players/login-one/matches/a-failing-transition/timer",
+      );
+    },
+  );
+
+  it("retries a failed byte read and accepts a literal replacement character", async () => {
+    const id = "a-\uFFFD-transition";
+    const f = await pendingTransitionPair(id);
+    const db = testEnv.EVENT_DB;
+    const failure = new Error("primary-unavailable");
+    const session = vi.spyOn(db, "withSession").mockImplementationOnce(() => {
+      throw failure;
+    });
+    try {
+      await expect(f.recover()).rejects.toMatchObject({ cause: failure });
+    } finally {
+      session.mockRestore();
+    }
+    expect(f.writes).toEqual([
+      "players/login-one/matches/b-working-transition/timer",
+    ]);
+    await expect(readEventTransitionIntent(db, id)).resolves.toMatchObject({
+      transitionId: id,
+    });
+    await expect(f.recover()).resolves.toBe(1);
+    expect(f.writes.at(-1)).toBe(
+      "players/login-one/matches/a-failing-transition/timer",
+    );
+  });
+
+  it("keeps an intent eligible when its payload is repaired between scan and quarantine", async () => {
+    const f = await pendingTransitionPair();
+    const { db, repair } = await corruptFirstIntent();
+    const [stale] = await scanPendingEventTransitionIntents(db, 1);
+    if (stale?.kind !== "failure") throw new Error("expected-invalid-intent");
+    await repair();
+    await withD1Admission((admission) =>
+      quarantineEventTransitions(db, [stale.row], admission),
+    );
+    await expect(f.recover()).resolves.toBe(2);
+    await expect(listPendingEventTransitionIntents(db)).resolves.toEqual([]);
+  });
+
+  it.each([
+    { issue: "an invalid effect", limit: 1, payloadSql: invalidEffect },
+    { issue: "an invalid effect", limit: 2, payloadSql: invalidEffect },
+    {
+      issue: "a conflicting duplicate transition ID",
+      limit: 1,
+      payloadSql: `substr(intent_json, 1, length(intent_json) - 1) || ',"transitionId":"missing"}'`,
+    },
+    {
+      issue: "a conflicting duplicate event ID",
+      limit: 1,
+      payloadSql: `substr(intent_json, 1, length(intent_json) - 1) || ',"eventId":"other"}'`,
+    },
+    {
+      issue: "a conflicting duplicate expected revision",
+      limit: 1,
+      payloadSql: `substr(intent_json, 1, length(intent_json) - 1) || ',"expectedRevision":2}'`,
+    },
+    {
+      issue: "invalid UTF-8 in an effect",
+      limit: 1,
+      payloadSql: `replace(${invalidEffect}, 'unknown-effect', CAST(X'80' AS TEXT))`,
+    },
+  ])(
+    "recovers later events and retries $issue only after repair with page size $limit",
+    async ({ limit, payloadSql }) => {
+      const f = await pendingTransitionPair();
+      const { db, transitionId, readRow, repair } =
+        await corruptFirstIntent(payloadSql);
+      const recover = () =>
+        recoverEventTransitionIntents(testEnv, limit, f.raw);
+      const before = await readRow();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await expect(recover()).rejects.toMatchObject({
+          message: "event-transition-recovery-failed",
+          cause: expect.any(EventD1Failure),
+        });
+        expect(log).toHaveBeenCalledWith(
+          JSON.stringify({
+            event: "event_transition_recovery_invalid_intent",
+            transitionId,
+          }),
+        );
+      } finally {
+        log.mockRestore();
+      }
+      if (limit === 1) {
+        expect(f.writes).toEqual([]);
+        await expect(recover()).resolves.toBe(1);
+      }
+      await expect(recover()).resolves.toBe(0);
+      const failure =
+        payloadSql === invalidEffect
+          ? "invalid-event-transition"
+          : EventD1Failure;
+      await expect(readEventTransitionIntent(db, transitionId)).rejects.toThrow(
+        failure,
+      );
+      await expect(listPendingEventTransitionIntents(db)).rejects.toThrow(
+        failure,
+      );
+      expect(await readRow()).toEqual(before);
+      expect(await readEventSnapshot(db, f.otherEventId)).toMatchObject({
+        event: { status: "active" },
+        revision: 2,
+      });
+      expect(f.writes).toEqual([
+        "players/login-one/matches/b-working-transition/timer",
+      ]);
+      await expect(
+        commitEventCompatibilityFixture(
+          f.client,
+          decodeEventUpdates({ [`events/${eventId}/updatedAtMs`]: 300 }),
+        ),
+      ).rejects.toThrow("event-transition-pending");
+
+      await repair();
+      await expect(recover()).resolves.toBe(1);
+      expect(await readEventSnapshot(db, eventId)).toMatchObject({
+        event: { status: "active" },
+        revision: 2,
+      });
+      expect(f.writes).toEqual([
+        "players/login-one/matches/b-working-transition/timer",
+        "players/login-one/matches/a-failing-transition/timer",
+      ]);
+      await expect(listPendingEventTransitionIntents(db)).resolves.toEqual([]);
+    },
+  );
 
   it("isolates transition recovery failures while keeping poison intents fenced", async () => {
     const f = await pendingTransitionPair();

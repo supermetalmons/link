@@ -1,5 +1,6 @@
 import type { AutomatchRecordValue } from "./automatchD1/types.ts";
 import { AuthApiFailure } from "./authErrors.ts";
+import { pendingTransitionSource } from "./recoveryQuarantine.ts";
 import {
   automatchAdmissionGuardStatements,
   createAutomatchD1Store,
@@ -81,7 +82,7 @@ async function hasSessionSweepWork(
     sweep.kind === "receipts"
       ? `SELECT EXISTS (${EXPIRED_RECEIPT_KEYS_SQL}) AS due`
       : `SELECT EXISTS (
-         SELECT 1 FROM game_session_transitions_canonical WHERE status = 'pending'
+         SELECT 1 ${pendingTransitionSource("game-session")}
        ) OR EXISTS (${EXPIRED_TRANSITION_IDS_SQL}) AS due`;
   const [modeRows, inviteRows, workRows] = await session.batch<
     Record<string, unknown>

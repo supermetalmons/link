@@ -145,6 +145,42 @@ describe("batched automatch coordination", () => {
     await expectIdleSweeps(100, 101);
   });
 
+  it("skips quarantined intents without write admissions but still expires completed work and probes changed payloads", async () => {
+    await db.batch([
+      prepareCompletedSessionTransition(db, "malformed", 100),
+      db.prepare(
+        "UPDATE game_session_transitions_canonical SET status = 'pending' WHERE transition_id = 'malformed'",
+      ),
+    ]);
+    const runtime = createAutomatchPersistence(db, raw, {
+      now: () => GAME_SESSION_TRANSITION_RETENTION_MS + 101,
+    });
+    expect(await runtime.sweep()).toEqual({ recovered: 0, failed: 1 });
+    await expectIdleSweeps(100, 101);
+
+    await seedCleanupRows();
+    expect(await runtime.expireReceipts(100, 10)).toBe(1);
+    expect(await runtime.sweep()).toEqual({ recovered: 0, failed: 0 });
+    const remaining = await db
+      .prepare(
+        "SELECT transition_id, status FROM game_session_transitions_canonical",
+      )
+      .all();
+    expect(remaining.results).toEqual([
+      { transition_id: "malformed", status: "pending" },
+    ]);
+
+    await db
+      .prepare(
+        `UPDATE game_session_transitions_canonical
+         SET payload_json = json_set(payload_json, '$.inviteMutations', json('[{}]'))
+         WHERE transition_id = 'malformed'`,
+      )
+      .run();
+    expect(await runtime.sweep()).toEqual({ recovered: 0, failed: 1 });
+    await expectIdleSweeps(100, 101);
+  });
+
   it("reads the three idle projection pages and their controls in three primary batches", async () => {
     const records: Record<string, unknown>[] = [];
     await withAutomatchTelemetry(

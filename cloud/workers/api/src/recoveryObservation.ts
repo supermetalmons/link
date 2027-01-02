@@ -19,7 +19,7 @@ export type RecoveryKeyRow = {
   recovery_key_type: unknown;
 };
 
-function bytes(value: unknown): Uint8Array {
+export function recoveryBytes(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) return value;
   if (
     !Array.isArray(value) ||
@@ -41,7 +41,7 @@ export function parseRecoveryKey(row: RecoveryKeyRow): RecoveryKeyObservation {
     throw new Error("recovery-observation-invalid");
   }
   return {
-    keyBytes: bytes(row.recovery_key_bytes),
+    keyBytes: recoveryBytes(row.recovery_key_bytes),
     keyType: row.recovery_key_type,
   };
 }
@@ -73,7 +73,7 @@ export function parseRecoveryObservation(
     }
     if (storageType === "real") {
       const realValue = row[`recovery_real_${index}`];
-      const raw = bytes(row[`recovery_bytes_${index}`]);
+      const raw = recoveryBytes(row[`recovery_bytes_${index}`]);
       if (typeof realValue === "number" && Number.isFinite(realValue)) {
         return { storageType, bytes: raw, realValue };
       }
@@ -92,7 +92,7 @@ export function parseRecoveryObservation(
     }
     return {
       storageType,
-      bytes: bytes(row[`recovery_bytes_${index}`]),
+      bytes: recoveryBytes(row[`recovery_bytes_${index}`]),
       realValue: null,
     };
   });
@@ -107,7 +107,7 @@ export function parseRecoveryObservation(
   }
   const revisionBytes =
     revision.storageType === "real"
-      ? bytes(row.recovery_revision_bytes)
+      ? recoveryBytes(row.recovery_revision_bytes)
       : revision.bytes;
   if (!revisionBytes) throw new Error("recovery-observation-invalid");
   const value = Object.fromEntries(

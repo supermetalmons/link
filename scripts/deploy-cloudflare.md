@@ -149,6 +149,17 @@ This publication updates code for new instances and does not modify Queue delive
 
 ## Scheduled-event recovery
 
+Before promoting the first API with [transition quarantine](../cloud/README.md#transition-recovery-quarantine), verify that only `0045_game_session_transition_quarantine.sql` and `0014_event_transition_quarantine.sql` are pending in their respective databases. Apply both after candidate validation and upload. The new tables and invalidation triggers work with existing writers, require no backfill and stay in place on rollback.
+
+```sh
+npm run cf:maintenance -- d1 migrations list aea8a323-ba3b-4f1e-9a34-32c5a5b85a39 --dir cloud/workers/api/migrations
+npm run cf:maintenance -- d1 migrations list 446cba4b-31c0-4c5e-8daa-af7d235fbe0f --dir cloud/workers/api/event-migrations
+npm run cf:maintenance -- d1 migrations apply aea8a323-ba3b-4f1e-9a34-32c5a5b85a39 --dir cloud/workers/api/migrations
+npm run cf:maintenance -- d1 migrations apply 446cba4b-31c0-4c5e-8daa-af7d235fbe0f --dir cloud/workers/api/event-migrations
+```
+
+Verify each table and trigger in `sqlite_schema` and check `PRAGMA foreign_key_check` before promotion. Exercise malformed pages, concurrent repair and retry locally with `npm run test:api:runtime -- gameSessionTransitions.test.ts automatchBatchReads.test.ts eventRepository.test.ts`. Use read-only queries for live quarantine and pending counts. Preserve all pending transitions, reservations and receipts.
+
 The current recovery behavior and budgets are documented in [cloud operations](../cloud/README.md#events-wagers-and-withdrawals). Canonical event migrations include the scheduled-announcement index. Validate busy combined recovery, deadline priority, and admission/provider edge cases locally:
 
 ```sh
